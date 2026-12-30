@@ -547,7 +547,7 @@ def test_dew_public_kernel_seams_emit_rime_composites():
     def run_seams(xi, wi, gi, ui, ski, lgi, tbi, lni, mxi, rti, xci, tci, bci):
         with generation.assumed("sm100"):
             y_norm, y_sw, y_sk, yc = run_public(xi, wi, gi, ui, ski, xci, tci, bci)
-        y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane)
+        y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane, plan=None)
         rw, ri, rs, rc = router.routed(lgi, form=router.RouterForm(4), counted=True)
         yg = routed.gather_sum(xi, tbi)
         return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
@@ -564,7 +564,7 @@ def test_dew_public_kernel_seams_emit_rime_composites():
     # of its own dtype; a routed sum from a wider `initial` into its rows' dtype, which Rime's declines, runs
     # XLA's arithmetic.
     with generation.assumed("sm100"):
-        mixed = norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32))
+        mixed, _ = norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32))
         assert mixed == "rime", mixed
         with generation.chosen(routed_sum="rime"):
             assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "xla"

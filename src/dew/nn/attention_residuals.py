@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import math
 from typing import TYPE_CHECKING, Any, NamedTuple, overload
 
 import jax
@@ -1103,128 +1102,400 @@ def _shift_launches(values) -> bool:
             and all(jnp.dtype(leaf.dtype) != wide for leaf in jax.tree.leaves(values)))
 
 
-def _score_per_token_fixed(source: jax.Array, queries: jax.Array | Replicas, at_over: jax.Array, *,
-                           eps: float, factor: jax.Array | None, wide) -> jax.Array:
-    """Compute `[L, *lead]` fixed-source scores for one source `[*lead, D]` under per-token weights `at_over`
-    a tile of tokens a trip (`mixed_sources.over_row_tiles`, `fitting_tile`: 1x HBM read per fixed
-    source, `[tile, L, r]` intermediates within the source's own bytes, ordinary matmul precision, no static
-    `L * r` cap); a source split by its features scores every site at once, its `[L, ..., r]` a few
-    columns a token. Its row map reads each device's own copy of `queries`
-    where the loop's passes hold them so (`sharding.Replicas`, `replica_operand`): the map's transpose leaves
-    each device's partial gradient in its copy, summed once a program, not at each fixed source's map (row
-    19779); every other read takes them whole."""
-    from .kernels import mixed_sources
+def _fixed_dot_fwd(v_c: jax.Array, q: jax.Array, *, wide, batched: bool,
+                   feat_axes: tuple[str, ...] = ()) -> jax.Array:
+    dot = (jnp.einsum('bpd,bld->bpl', v_c, q, preferred_element_type=wide) if batched
+           else jnp.matmul(v_c, q.T, preferred_element_type=wide))
+    return jax.lax.psum(dot, feat_axes) if feat_axes else dot
+
+
+def _fixed_dot_bwd(
+    c_dot: jax.Array, v_c: jax.Array, q: jax.Array, *, wide, batched: bool, need_q: bool, need_src: bool,
+) -> tuple[jax.Array | tuple[()], jax.Array | None]:
+    if batched:
+        d_q = jnp.einsum('bpl,bpd->bld', c_dot, v_c, preferred_element_type=wide) if need_q else ()
+        d_v = jnp.einsum('bpl,bld->bpd', c_dot, q, preferred_element_type=wide) if need_src else None
+        return d_q, d_v
+    d_q = jnp.matmul(c_dot.T, v_c, preferred_element_type=wide) if need_q else ()
+    d_v = jnp.matmul(c_dot, q, preferred_element_type=wide) if need_src else None
+    return d_q, d_v
+
+
+def _fixed_inv_rms(v_c: jax.Array, eps: float, *, wide, total_width: int,
+                   feat_axes: tuple[str, ...] = ()) -> jax.Array:
     from .precision import rms_statistics
-    from .sharding import (
-        automatic_axes,
-        explicit_spec,
-        manual_map,
-        replica_operand,
-        spec_partitions,
-        typed_mesh,
-    )
 
-    whole = whole_tables(queries)
-    sites, knots, width = whole.shape
+    if not feat_axes:
+        return rms_statistics(v_c, eps)[1][..., 0]
+    sq_sum = jax.lax.psum(jnp.sum(v_c * v_c, axis=-1), feat_axes)
+    return jax.lax.rsqrt(sq_sum / jnp.asarray(total_width, wide) + jnp.asarray(eps, wide))
 
-    def local_tiled(src_local: jax.Array, at_local: jax.Array, qs: jax.Array) -> jax.Array:
-        lead = src_local.shape[:-1]
-        tokens = math.prod(lead)
 
-        def score_rows(rowed) -> tuple:
-            v_c, at_c = rowed
-            wide_c = v_c.astype(wide)
-            inv_c = rms_statistics(wide_c, eps)[1][..., 0]
-            dots_r = jnp.einsum('td,lrd->tlr', wide_c, qs, preferred_element_type=wide)
-            scored_c = jnp.einsum('tlr,tr->tl', dots_r, at_c, preferred_element_type=wide) * inv_c[:, None]
-            return (), scored_c if factor is None else scored_c * factor
+def _fixed_cotangent_terms(d_c: jax.Array, out_c: jax.Array, inv_c: jax.Array, *,
+                           factor: float | None, width: int, wide,
+                           need_rms: bool) -> tuple[jax.Array, jax.Array | None]:
+    """Per-tile `(c_dot, c_rms)` shared by `_score_fixed_projected` and `_score_fixed_tokens`."""
+    d_w = d_c.astype(wide)
+    scale_c = inv_c[..., None] if factor is None else inv_c[..., None] * jnp.asarray(factor, wide)
+    c_dot = d_w * scale_c
+    if not need_rms:
+        return c_dot, None
+    c_rms = (-jnp.sum(d_w * out_c, axis=-1, keepdims=True)
+             * (inv_c[..., None] ** 2) * jnp.asarray(1.0 / width, wide))
+    return c_dot, c_rms
 
-        rowed = (src_local.reshape(tokens, width),
-                 jnp.broadcast_to(at_local, (*lead, knots)).reshape(tokens, knots))
-        _, scored = mixed_sources.over_row_tiles(score_rows, rowed)
-        return jnp.moveaxis(scored, -1, 0).reshape(sites, *lead)
 
-    src_spec = explicit_spec(source)
-    if src_spec is None:
-        return local_tiled(source, at_over, whole)
-    parts = spec_partitions(src_spec.spec, source.ndim)
-    lead_parts, feat_part = parts[:-1], parts[-1]
-    if feat_part is None:
-        with typed_mesh(source):
-            if automatic_axes():
-                at_spec = jax.sharding.PartitionSpec(
-                    *(entry if ext == source.shape[axis] else None
-                      for axis, (entry, ext) in enumerate(zip(lead_parts, at_over.shape[:-1], strict=True))),
-                    None)
-                out_spec = jax.sharding.PartitionSpec(None, *lead_parts)
-                taken, held, own = replica_operand(queries)
-                return manual_map(
-                    lambda src_local, at_local, copy: local_tiled(src_local, at_local, own(copy)),
-                    (src_spec.spec, at_spec, held),
-                    out_spec,
-                )(source, at_over, taken)
-        return local_tiled(source, at_over, whole)
-    # Feature-sharded Explicit array: rank-preserving, every site at once (`[L, ..., r]`, a few columns a
-    # token), its contraction over the split width summed as the mesh types it.
-    wide_src = source.astype(wide)
-    inv = rms_statistics(wide_src, eps)[1][..., 0]
-    dots_r = jnp.einsum('...d,lrd->l...r', wide_src, whole, preferred_element_type=wide)
-    scored = jnp.einsum('l...r,...r->l...', dots_r, at_over, preferred_element_type=wide) * inv[None, ...]
-    return scored if factor is None else scored * factor
+def _eval_fixed_projected(piece: jax.Array, q: jax.Array, *, eps: float, factor: float | None,
+                          wide, batched: bool, total_width: int,
+                          feat_axes: tuple[str, ...] = ()) -> tuple[jax.Array, jax.Array]:
+    """Single primal evaluator `(out, inv)` shared by `_score_fixed_projected`'s `meaning` and `forward`."""
+    v_c = piece.astype(wide)
+    inv_c = _fixed_inv_rms(v_c, eps, wide=wide, total_width=total_width, feat_axes=feat_axes)
+    out_c = _fixed_dot_fwd(v_c, q, wide=wide, batched=batched, feat_axes=feat_axes) * inv_c[..., None]
+    return (out_c if factor is None else out_c * jnp.asarray(factor, wide)), inv_c
+
+
+def _eval_fixed_tokens(src_c: jax.Array, at_c: jax.Array, q_flat: jax.Array, *,
+                       sites: int, knots: int, eps: float, factor: float | None,
+                       wide, total_width: int,
+                       feat_axes: tuple[str, ...] = ()) -> tuple[jax.Array, jax.Array]:
+    """Single primal evaluator `(out, inv)` shared by `_score_fixed_tokens`'s `meaning` and `forward`."""
+    v_c = src_c.astype(wide)
+    inv_c = _fixed_inv_rms(v_c, eps, wide=wide, total_width=total_width, feat_axes=feat_axes)
+    dots = jnp.matmul(v_c, q_flat.T, preferred_element_type=wide)
+    if feat_axes:
+        dots = jax.lax.psum(dots, feat_axes)
+    dots_r = dots.reshape(v_c.shape[0], sites, knots)
+    out_c = jnp.sum(dots_r * at_c[:, None, :], axis=-1) * inv_c[:, None]
+    return (out_c if factor is None else out_c * jnp.asarray(factor, wide)), inv_c
+
+
+def _eval_fixed_projected_group(
+    pieces: tuple[jax.Array, ...], q: jax.Array, *, eps: float, factor: float | None,
+    wide, batched: bool, total_width: int, feat_axes: tuple[str, ...] = (),
+) -> tuple[jax.Array, jax.Array]:
+    if len(pieces) == 1:
+        out_0, inv_0 = _eval_fixed_projected(pieces[0], q, eps=eps, factor=factor, wide=wide,
+                                             batched=batched, total_width=total_width, feat_axes=feat_axes)
+        return out_0[..., None], inv_0[..., None]
+
+    def step(_, piece):
+        return None, _eval_fixed_projected(piece, q, eps=eps, factor=factor, wide=wide,
+                                           batched=batched, total_width=total_width, feat_axes=feat_axes)
+
+    _, (outs, invs) = jax.lax.scan(step, None, jnp.stack(pieces, axis=0))
+    return jnp.moveaxis(outs, 0, -1), jnp.moveaxis(invs, 0, -1)
+
+
+def _score_fixed_projected(sources_in: tuple[jax.Array, ...], q_in: jax.Array, *, eps: float,
+                           factor: float | None, wide, batched: bool, total_width: int,
+                           feat_axes: tuple[str, ...] = ()) -> jax.Array:
+    """Tile-streamed normalized fixed-source scores over a same-dtype group of `F` sources (`[T, D]` or
+    `[B, P, D]` -> `[..., L, F]`) for both narrow and wide sources, sharing one tiled grouped evaluator across
+    value, forward-mode JVP, and reverse-mode pullback (saving only `out` and `inv`, O(1) equations in `F`,
+    zero untiled `[F, tokens, D_local]` stack)."""
+    from .kernels import mixed_sources
+    from .sharding import varying_like
+
+    axis = 1 if batched else 0
+    count = len(sources_in)
+    rows = sources_in[0].shape[axis]
+    src_specs = tuple(jax.ShapeDtypeStruct(src.shape, src.dtype) for src in sources_in)
+    q_spec = jax.ShapeDtypeStruct(q_in.shape, q_in.dtype)
+    fwd_traced = jax.make_jaxpr(lambda pieces, q: _eval_fixed_projected_group(
+        pieces, q, eps=eps, factor=factor, wide=wide, batched=batched,
+        total_width=total_width, feat_axes=()))(src_specs, q_spec)
+    fwd_tile = mixed_sources.tiled_rows(fwd_traced, rows, 0, group_scale=count)
+
+    def eval_group(pieces: tuple[jax.Array, ...], q: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return _eval_fixed_projected_group(pieces, q, eps=eps, factor=factor, wide=wide, batched=batched,
+                                           total_width=total_width, feat_axes=feat_axes)
+
+    def forward(*operands: jax.Array) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+        sources, q = operands[:-1], operands[-1]
+
+        def tile_fwd(pieces: tuple[jax.Array, ...]) -> tuple[tuple[()], tuple[jax.Array, jax.Array]]:
+            return (), eval_group(pieces, q)
+
+        _, (out, inv) = mixed_sources.over_row_tiles(tile_fwd, sources, tile=fwd_tile, axis=axis, zero=())
+        return out, (out, inv)
+
+    def pulled(saved, operands, d_out, live):
+        out, inv = saved
+        sources, q = operands[:-1], operands[-1]
+        if feat_axes:
+            d_out = jax.lax.psum(d_out, feat_axes)
+        need_src = any(pos < count for pos in live)
+        need_q = count in live
+
+        def one_bwd(src_c, out_c, inv_c, d_c):
+            v_c = src_c.astype(wide)
+            c_dot, c_rms = _fixed_cotangent_terms(d_c, out_c, inv_c, factor=factor, width=total_width,
+                                                  wide=wide, need_rms=need_src)
+            d_q_part, d_v_base = _fixed_dot_bwd(
+                c_dot, v_c, q, wide=wide, batched=batched, need_q=need_q, need_src=need_src)
+            d_v_c = ((d_v_base + c_rms * v_c).astype(src_c.dtype)
+                     if d_v_base is not None and c_rms is not None else ())
+            return d_q_part, d_v_c
+
+        def tile_bwd(rowed):
+            srcs_c, out_c, inv_c, d_c = rowed
+            if count == 1:
+                d_q_part, d_v_c = one_bwd(srcs_c[0], out_c[..., 0], inv_c[..., 0], d_c[..., 0])
+                return d_q_part, (d_v_c,)
+            init_q = varying_like(jnp.zeros_like(q), srcs_c[0]) if need_q else ()
+
+            def step(acc_q, source_step):
+                d_q_i, d_v_i = one_bwd(*source_step)
+                return (acc_q + d_q_i if need_q else ()), d_v_i
+
+            xs = (jnp.stack(srcs_c, axis=0), jnp.moveaxis(out_c, -1, 0),
+                  jnp.moveaxis(inv_c, -1, 0), jnp.moveaxis(d_c, -1, 0))
+            d_q_sum, d_vs = jax.lax.scan(step, init_q, xs)
+            d_src_tuple = tuple(d_vs[pos] for pos in range(count)) if need_src else ((),) * count
+            return d_q_sum, d_src_tuple
+
+        d_q, d_srcs = mixed_sources.over_row_tiles(tile_bwd, (sources, out, inv, d_out), axis=axis,
+                                                   group_scale=count)
+        cotangents = (*d_srcs, d_q)
+        return tuple(cotangents[pos] for pos in live)
+
+    def value(*operands: jax.Array) -> jax.Array:
+        return forward(*operands)[0]
+
+    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=value),
+                Realization(value, forward=forward, pulled=pulled))
+    return call(*sources_in, q_in)
+
+
+def _score_fixed_tokens(sources_2d: tuple[jax.Array, ...], at_2d: jax.Array, qs: jax.Array, *, eps: float,
+                        factor: float | None, wide, total_width: int,
+                        feat_axes: tuple[str, ...] = ()) -> jax.Array:
+    """Tile-streamed per-token fixed-source scores over a same-dtype group of `F` sources (`[T, D], [T, r],
+    [L, r, D] -> [T, L, F]`) sharing one tiled grouped evaluator across value, forward-mode JVP, and
+    reverse-mode pullback (saving only `out` `[T, L, F]` and `inv` `[T, F]`, O(1) equations in `F`)."""
+    from .kernels import mixed_sources
+    from .sharding import varying_like
+
+    sites, knots, local_width = qs.shape
+    count = len(sources_2d)
+    rows = sources_2d[0].shape[0]
+
+    def eval_group(pieces: tuple[jax.Array, ...], at_c: jax.Array,
+                   q_flat: jax.Array, *, axes: tuple[str, ...] = feat_axes) -> tuple[jax.Array, jax.Array]:
+        if count == 1:
+            out_0, inv_0 = _eval_fixed_tokens(pieces[0], at_c, q_flat, sites=sites, knots=knots, eps=eps,
+                                              factor=factor, wide=wide, total_width=total_width,
+                                              feat_axes=axes)
+            return out_0[..., None], inv_0[..., None]
+
+        def step(_, piece):
+            return None, _eval_fixed_tokens(piece, at_c, q_flat, sites=sites, knots=knots, eps=eps,
+                                            factor=factor, wide=wide, total_width=total_width,
+                                            feat_axes=axes)
+
+        _, (outs, invs) = jax.lax.scan(step, None, jnp.stack(pieces, axis=0))
+        return jnp.moveaxis(outs, 0, -1), jnp.moveaxis(invs, 0, -1)
+
+    src_specs = tuple(jax.ShapeDtypeStruct(src.shape, src.dtype) for src in sources_2d)
+    at_spec = jax.ShapeDtypeStruct(at_2d.shape, at_2d.dtype)
+    q_spec = jax.ShapeDtypeStruct((sites * knots, local_width), qs.dtype)
+    fwd_traced = jax.make_jaxpr(lambda pieces, at_c, q_flat: eval_group(pieces, at_c, q_flat, axes=()))(
+        src_specs, at_spec, q_spec)
+    fwd_tile = mixed_sources.tiled_rows(fwd_traced, rows, 0, group_scale=count)
+
+    def forward(*operands: jax.Array) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+        sources, at, q = operands[:-2], operands[-2], operands[-1]
+        q_flat = q.reshape(sites * knots, local_width)
+
+        def tile_fwd(rowed):
+            srcs_c, at_c = rowed
+            return (), eval_group(srcs_c, at_c, q_flat)
+
+        _, (out, inv) = mixed_sources.over_row_tiles(tile_fwd, (sources, at), tile=fwd_tile, zero=())
+        return out, (out, inv)
+
+    def pulled(saved, operands, d_out, live):
+        out, inv = saved
+        sources, at, q = operands[:-2], operands[-2], operands[-1]
+        if feat_axes:
+            d_out = jax.lax.psum(d_out, feat_axes)
+        need_src = any(pos < count for pos in live)
+        need_at, need_q = count in live, (count + 1) in live
+        q_flat = q.reshape(sites * knots, local_width)
+
+        def one_bwd(src_c, at_c, out_c, inv_c, d_c):
+            v_c = src_c.astype(wide)
+            c_dot, c_rms = _fixed_cotangent_terms(d_c, out_c, inv_c, factor=factor, width=total_width,
+                                                  wide=wide, need_rms=need_src)
+            d_dots_flat = (c_dot[:, :, None] * at_c[:, None, :]).reshape(v_c.shape[0], sites * knots)
+            d_q_part = (jnp.matmul(d_dots_flat.T, v_c, preferred_element_type=wide).reshape(
+                sites, knots, local_width) if need_q else ())
+            d_v_c = ((jnp.matmul(d_dots_flat, q_flat, preferred_element_type=wide)
+                      + c_rms * v_c).astype(src_c.dtype) if c_rms is not None else ())
+            if need_at:
+                # Under split-feature manual_map, un-summed local dots produce shard-local d_at partials that
+                # manual_map's transpose sums across feat_axes with zero extra backward psum.
+                dots_r = jnp.matmul(v_c, q_flat.T, preferred_element_type=wide).reshape(
+                    v_c.shape[0], sites, knots)
+                d_at_c = jnp.sum(dots_r * c_dot[:, :, None], axis=1).astype(at.dtype)
+            else:
+                d_at_c = ()
+            return d_q_part, d_v_c, d_at_c
+
+        def tile_bwd(rowed):
+            srcs_c, at_c, out_c, inv_c, d_c = rowed
+            if count == 1:
+                d_q_part, d_v_c, d_at_c = one_bwd(srcs_c[0], at_c, out_c[..., 0], inv_c[..., 0], d_c[..., 0])
+                return d_q_part, ((d_v_c,), d_at_c)
+            init_q = varying_like(jnp.zeros_like(q), srcs_c[0]) if need_q else ()
+            init_at = varying_like(jnp.zeros_like(at_c), srcs_c[0]) if need_at else ()
+
+            def step(carry, source_step):
+                acc_q, acc_at = carry
+                src_i, out_i, inv_i, d_i = source_step
+                d_q_i, d_v_i, d_at_i = one_bwd(src_i, at_c, out_i, inv_i, d_i)
+                return (acc_q + d_q_i if need_q else (), acc_at + d_at_i if need_at else ()), d_v_i
+
+            xs = (jnp.stack(srcs_c, axis=0), jnp.moveaxis(out_c, -1, 0),
+                  jnp.moveaxis(inv_c, -1, 0), jnp.moveaxis(d_c, -1, 0))
+            (d_q_sum, d_at_sum), d_vs = jax.lax.scan(step, (init_q, init_at), xs)
+            d_src_tuple = tuple(d_vs[pos] for pos in range(count)) if need_src else ((),) * count
+            return d_q_sum, (d_src_tuple, d_at_sum)
+
+        d_q, (d_srcs, d_at) = mixed_sources.over_row_tiles(tile_bwd, (sources, at, out, inv, d_out),
+                                                           group_scale=count)
+        cotangents = (*d_srcs, d_at, d_q)
+        return tuple(cotangents[pos] for pos in live)
+
+    def value(*operands: jax.Array) -> jax.Array:
+        return forward(*operands)[0]
+
+    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=value),
+                Realization(value, forward=forward, pulled=pulled))
+    return call(*sources_2d, at_2d, qs)
+
+
+def _score_fixed_group(sources: tuple[jax.Array, ...], queries: jax.Array | Replicas, at_in: jax.Array, *,
+                       mode: str, eps: float, factor: float | None, wide) -> jax.Array:
+    """Compute `[L, *lead, F]` fixed-source scores for a same-`(dtype, explicit_spec)` group of `F` sources
+    across global (`1d`), batch-row (`batch`), and per-token (`token`) weights via one `rows_per_shard` (or
+    in-place tiled split-feature `manual_map` when Explicit feature axes cannot migrate onto leading rows,
+    row 21299) and one bound tiled custom-VJP scan (`_score_fixed_projected`, `_score_fixed_tokens`)."""
+    from dew.mesh import mesh_axes
+
+    from .kernels import mixed_sources
+    from .kernels.row_maps import mesh_anchor, whole_rows_plan
+    from .sharding import explicit_spec, manual_map, spec_partitions, typed_mesh
+
+    first = sources[0]
+    axes = residual_axes(first)
+    total_width = first.shape[-1]
+    sites = whole_tables(queries).shape[0]
+    count = len(sources)
+    src_spec = explicit_spec(first)
+    feat_axes: tuple[str, ...] = ()
+    planned_lead: tuple = ()
+    if src_spec is not None and (cand_feat := mesh_axes(spec_partitions(src_spec.spec, first.ndim)[-1])):
+        _, planned_lead, _ = whole_rows_plan(first, axes, 1, at_in, peers=((at_in, 0),))
+        moved = {ax for entry in planned_lead for ax in mesh_axes(entry)}
+        if not set(cand_feat) <= moved:
+            feat_axes = cand_feat
+
+    def local_score(sources_local: tuple[jax.Array, ...], at_local: jax.Array,
+                    qs: jax.Array) -> tuple[jax.Array]:
+        lead, local_width = sources_local[0].shape[:-1], sources_local[0].shape[-1]
+        knots = qs.shape[1]
+        if mode == "1d":
+            q_ld = mixed_sources.knot_mix(at_local, jnp.swapaxes(qs, 0, 1))
+            flat_srcs = tuple(src.reshape(-1, local_width) for src in sources_local)
+            scored = _score_fixed_projected(flat_srcs, q_ld, eps=eps, factor=factor, wide=wide,
+                                            batched=False, total_width=total_width, feat_axes=feat_axes)
+        elif mode == "batch":
+            b_local = sources_local[0].shape[0]
+            q_bld = mixed_sources.knot_mix(at_local.reshape(b_local, knots), jnp.swapaxes(qs, 0, 1))
+            if b_local == 1:
+                flat_srcs = tuple(src.reshape(-1, local_width) for src in sources_local)
+                scored = _score_fixed_projected(flat_srcs, q_bld[0], eps=eps, factor=factor, wide=wide,
+                                                batched=False, total_width=total_width, feat_axes=feat_axes)
+            else:
+                batch_srcs = tuple(src.reshape(b_local, -1, local_width) for src in sources_local)
+                scored = _score_fixed_projected(batch_srcs, q_bld, eps=eps, factor=factor, wide=wide,
+                                                batched=True, total_width=total_width, feat_axes=feat_axes)
+        else:
+            at_2d = jnp.broadcast_to(at_local, (*lead, knots)).reshape(-1, knots)
+            flat_srcs = tuple(src.reshape(-1, local_width) for src in sources_local)
+            scored = _score_fixed_tokens(flat_srcs, at_2d, qs, eps=eps, factor=factor, wide=wide,
+                                         total_width=total_width, feat_axes=feat_axes)
+        return (scored.reshape(*lead, sites * count),)
+
+    if feat_axes:
+        assert src_spec is not None
+        P = jax.sharding.PartitionSpec
+        feat_set = set(feat_axes)
+        lead_parts = tuple(
+            None if not kept else kept[0] if len(kept) == 1 else kept
+            for entry in planned_lead
+            for kept in (tuple(ax for ax in mesh_axes(entry) if ax not in feat_set),))
+        feat_part = spec_partitions(src_spec.spec, first.ndim)[-1]
+        src_in_spec = P(*lead_parts, feat_part)
+        at_in_spec = P() if at_in.ndim == 1 else P(*(
+            entry if extent == first.shape[pos] else None
+            for pos, (entry, extent) in enumerate(zip(lead_parts, at_in.shape[:-1], strict=False))), None)
+        out_spec = P(*lead_parts, None)
+        q_spec = P(None, None, feat_part)
+        with typed_mesh(mesh_anchor(first, at_in)):
+            (scored_flat,) = manual_map(
+                local_score, (src_in_spec, at_in_spec, q_spec), (out_spec,))(
+                sources, at_in, whole_tables(queries))
+    else:
+        (scored_flat,) = mixed_sources.rows_per_shard(local_score, (sources, at_in, queries), axes, (False,))
+    scored_shaped = scored_flat.reshape(*first.shape[:-1], sites, count)
+    return jnp.moveaxis(scored_shaped, -2, 0)
 
 
 def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weights, *,
                          eps: float, scaled: bool) -> jax.Array | None:
     """Precompute `q_l · RMSNorm(v_f) (/ sqrt(D))` across all `L` sites of a spanned pass for every fixed
     source `v_f` once (1x HBM read and 1x inv-RMS per fixed source instead of `L`x inside the scan) for both
-    XLA departure and Mosaic `_adapted_shift` (row 18901). Supports global 1D `weights` `[r]`, batch-row
-    `weights` `[B, 1, ..., r]`, and arbitrary per-token weights via row-tiled contractions
-    (`_score_per_token_fixed`) under the run's ordinary matmul precision policy."""
-    from .precision import rms_statistics
+    XLA departure and Mosaic `_adapted_shift` (row 18901). Groups sources by `(dtype, explicit_spec)` so
+    traced equation count stays O(1) in the number of sub-blocks, and streams row tiles across 1D, batch-row,
+    per-token, and split-feature Explicit TP paths with zero saved full-width FP32 source copies."""
+    from .pass_rules import over_streams
     from .sharding import explicit_spec
 
     if not fixed or tables.adapter_a is None or tables.adapter_b is None:
         return None
-    # Its tables whole (`sharding.whole_tables`): a precompute over every site's layer stack, no read's map;
-    # its queries as the passes hold them beside, for its per-token weights' row maps
-    # (`_score_per_token_fixed`).
     held = tables.queries
-    tables = whole_tables(tables)
     leaf = _leaf(fixed[0])
     wide = at_least_fp32(leaf.dtype)
     at_w = jnp.asarray(weights, wide)
-    queries = tables.queries.astype(wide)
-    factor = jnp.asarray(queries.shape[-1] ** -0.5, wide) if scaled else None
+    copies = over_replicas(lambda table: table.astype(wide), held)
+    width = whole_tables(copies).shape[-1]
+    factor = width ** -0.5 if scaled else None
     batch_rows = _batch_rows(at_w, leaf)
-    if at_w.ndim == 1 or batch_rows is not None:
-        if at_w.ndim == 1:
-            q_all = jnp.einsum('r,lrd->ld', at_w, queries, preferred_element_type=wide)
-            eq = '...d,ld->l...'
-        else:
-            assert batch_rows is not None
-            at_b = at_w.reshape(batch_rows, -1)
-            if (src_spec := explicit_spec(leaf)) is not None:
-                want = jax.sharding.PartitionSpec(src_spec.spec[0], None)
-                if (at_spec := explicit_spec(at_b)) is None or at_spec.spec != want:
-                    at_b = jax.sharding.reshard(at_b, jax.sharding.NamedSharding(src_spec.mesh, want))
-            q_all = jnp.einsum('br,lrd->lbd', at_b, queries, preferred_element_type=wide)
-            eq = 'b...d,lbd->lb...'
-
-        def score_of(source: jax.Array) -> jax.Array:
-            wide_src = source.astype(wide)
-            inv = rms_statistics(wide_src, eps)[1][..., 0]
-            scored = jnp.einsum(eq, wide_src, q_all, preferred_element_type=wide) * inv[None, ...]
-            return scored if factor is None else scored * factor
+    if at_w.ndim == 1:
+        mode, at_in = "1d", at_w
+    elif batch_rows is not None:
+        mode, at_in = "batch", over_streams(at_w, leaf.ndim)
     else:
-        from .pass_rules import over_streams
+        mode, at_in = "token", over_streams(at_w, leaf.ndim)
 
-        at_over = over_streams(at_w, leaf.ndim)
-        copies = over_replicas(lambda table: table.astype(wide), held)
-
-        def score_of(source: jax.Array) -> jax.Array:
-            return _score_per_token_fixed(source, copies, at_over, eps=eps, factor=factor, wide=wide)
-
-    return jnp.stack([score_of(source) for source in fixed], axis=-1)
+    groups: dict[tuple, list[tuple[int, jax.Array]]] = {}
+    for pos, source in enumerate(fixed):
+        spec = explicit_spec(source)
+        key = (source.dtype, None if spec is None else spec.spec)
+        groups.setdefault(key, []).append((pos, source))
+    if len(groups) == 1:
+        return _score_fixed_group(fixed, copies, at_in, mode=mode, eps=eps, factor=factor, wide=wide)
+    ordered: list[jax.Array | None] = [None] * len(fixed)
+    for entries in groups.values():
+        group_sources = tuple(src for _, src in entries)
+        group_scores = _score_fixed_group(group_sources, copies, at_in, mode=mode, eps=eps, factor=factor,
+                                          wide=wide)
+        for slot, (pos, _) in enumerate(entries):
+            ordered[pos] = group_scores[..., slot]
+    return jnp.stack([score for score in ordered if score is not None], axis=-1)
 
 
 def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,

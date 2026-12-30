@@ -936,17 +936,37 @@ def span_reads(module, reads: ResidualReads, span: tuple[int, int], run: tuple[i
         partial = jnp.asarray(float(mid or (layer - first) % reads.block_size > 0), wide)
         return tables, jnp.asarray(starts, wide), partial
 
-    def stacked(sites, *, mid: bool = False):
+    def collected(sites, *, mid: bool = False):
         held = sites[first - span[0]:end - span[0]]
-        tables, starts, partial = jax.tree.map(
-            lambda *each: jnp.stack(each),
-            *(row(site, layer, mid=mid) for layer, site in zip(range(first, end), held, strict=True)))
-        fixed_scores = batched_fixed_scores(tables, fixed, weights, eps=eps, scaled=reads.scaled)
-        return tables, starts, partial, fixed_scores
+        rows = [row(site, layer, mid=mid) for layer, site in zip(range(first, end), held, strict=True)]
+        tables, starts, partial = jax.tree.map(lambda *each: jnp.stack(each), *rows)
+        # `tables` stacks each layer on axis 0 for `jax.lax.scan`, placing `L` ahead of `Replicas.stack`'s
+        # device axis (`[L, devices, r, D]`); `batched_fixed_scores` runs outside the scan and expects valid
+        # `Replicas` with the device axis first (`[devices, L, r, D]`).
+        batched_queries = over_replicas(
+            lambda *each: jnp.stack(each), *(layer_tables.queries for layer_tables, _, _ in rows))
+        return tables, starts, partial, batched_queries
 
     eps = module.loop_reads[0].norm_eps
-    parameters = LayerRows(stacked(module.loop_reads),
-                           stacked(module.loop_mid_reads, mid=True) if reads.sublayers else None)
+    read_tables, read_starts, read_partial, read_queries = collected(module.loop_reads)
+    if reads.sublayers:
+        mid_tables, mid_starts, mid_partial, mid_queries = collected(module.loop_mid_reads, mid=True)
+        # Coalesce attention and feed-forward fixed-source queries into one `batched_fixed_scores` pass so
+        # each fixed source is read and RMS-normalized once per pass at 2x GEMM width (row 20922).
+        both_queries = over_replicas(lambda a, b: jnp.concatenate([a, b], axis=0), read_queries, mid_queries)
+        all_fixed = batched_fixed_scores(
+            read_tables._replace(queries=both_queries), fixed, weights, eps=eps, scaled=reads.scaled)
+        split = end - first
+        read_fixed = None if all_fixed is None else all_fixed[:split]
+        mid_fixed = None if all_fixed is None else all_fixed[split:]
+        parameters = LayerRows(
+            (read_tables, read_starts, read_partial, read_fixed),
+            (mid_tables, mid_starts, mid_partial, mid_fixed),
+        )
+    else:
+        read_fixed = batched_fixed_scores(
+            read_tables._replace(queries=read_queries), fixed, weights, eps=eps, scaled=reads.scaled)
+        parameters = LayerRows((read_tables, read_starts, read_partial, read_fixed), None)
     finished, written = stacked_zeros(entered, blocks, entered.dtype), stacked_zeros(entered, blocks, wide)
     state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
     return SpanReads(

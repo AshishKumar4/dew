@@ -998,7 +998,7 @@ def test_a_linear_maps_carried_tables_restore_where_it_runs_and_key_by_their_dig
     expands and transposes under the body's table, though JAX traces both past the body; and the context
     its call carries (`_cache.captured`) keys each table by its digest alone (`_cache.Bound`), its key the
     same size under a table of four thousand entries as under one of none, and apart from it."""
-    from dew import _cache, _keys
+    from dew import _cache, _stated
     from dew.nn import sharding
     from dew.nn.kernels import generation
 
@@ -1020,13 +1020,15 @@ def test_a_linear_maps_carried_tables_restore_where_it_runs_and_key_by_their_dig
     np.testing.assert_array_equal(np.asarray(value), np.full((4,), 3.0, np.float32))
     np.testing.assert_array_equal(np.asarray(cotangent), np.full((4,), 3.0, np.float32))
 
+    small = {("params", "layers_0", "mlp", "kernel"): ("embed", "mlp")}
     large = {("params", f"layers_{layer}", "mlp", "kernel"): ("embed", "mlp") for layer in range(4096)}
     keyed = []
-    for table in ({}, large):
+    for table in ({}, small, large):
         with sharding.boxed(table):
-            keyed.append(repr(_keys.parameter_key(_cache.captured().traced())))
-    assert keyed[0] != keyed[1]
-    assert len(keyed[0]) == len(keyed[1])
+            keyed.append(_stated.stated_with_stats(_cache.captured().traced(), "captured trace"))
+    assert len({entry[0] for entry in keyed}) == 3
+    assert keyed[1][1]["nodes_visited"] == keyed[2][1]["nodes_visited"]
+    assert keyed[1][1]["encoded_bytes"] == keyed[2][1]["encoded_bytes"]
 
 
 def test_a_table_bound_again_is_the_binding_held_and_a_pickled_one_restores_as_it():
@@ -1307,3 +1309,387 @@ def test_a_trees_holes_take_a_mask_as_they_take_a_predicate():
     for mask in ([True, False], [True, False, False, False, True]):
         with pytest.raises(ValueError):
             programs.holes(tree, mask)
+
+
+def _check_loop_reads_keying() -> None:
+    """`loop_gathering.read_dtypes` keys via `forward_module_key` (sharing across backward-only remat changes,
+    separating forward-affecting remat policies, and bypassing `_READS` for unstateable local subclasses)."""
+    import dataclasses
+
+    import jax.numpy as jnp
+    from flax import linen as nn
+
+    from dew import _cache, _facts
+    from dew.batch import unboxed
+    from dew.distributed.placement import Layout, MeshSpec
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones import loop_gathering
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.backbones.looping import Loop
+    from dew.nn.sharding import placing
+
+    model = CausalTransformer(
+        vocab_size=32, emb_features=16, num_layers=2, num_heads=2, mlp_features=32, max_seq_len=8,
+        loop=Loop(steps=2, layers=(0, 2), gathered=True), dtype=jnp.bfloat16,
+        remat=REMAT_POLICIES["save_dot_except_mlp"])
+    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
+    tokens = jnp.zeros((2, 8), jnp.int32)
+    variables = unboxed(model.init(jax.random.key(0), tokens))
+    _cache.cleared(loop_gathering._READS)
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+        sharded = jax.device_put(variables, layout.shardings(mesh, variables))
+        jax.jit(jax.grad(lambda p: jnp.mean(model.apply(p, tokens, train=True)))).trace(sharded)
+        count_after_first = len(loop_gathering._READS)
+        assert count_after_first >= 1
+        same_fwd = model.clone(remat=REMAT_POLICIES["save_qkv_proj"])
+        jax.jit(jax.grad(lambda p: jnp.mean(same_fwd.apply(p, tokens, train=True)))).trace(sharded)
+        assert len(loop_gathering._READS) == count_after_first
+        diff_fwd = model.clone(remat=REMAT_POLICIES["minimal_with_context"])
+        jax.jit(jax.grad(lambda p: jnp.mean(diff_fwd.apply(p, tokens, train=True)))).trace(sharded)
+        assert len(loop_gathering._READS) == count_after_first + 1
+
+        class _LocalDecoder(CausalTransformer):
+            extra: int = dataclasses.field(default=0, repr=False)
+
+        local_a = _LocalDecoder(
+            vocab_size=32, emb_features=16, num_layers=2, num_heads=2, mlp_features=32, max_seq_len=8,
+            loop=Loop(steps=2, layers=(0, 2), gathered=True), dtype=jnp.bfloat16, extra=1)
+        local_b = local_a.clone(extra=2)
+        before_local = len(loop_gathering._READS)
+        jax.jit(jax.grad(lambda p: jnp.mean(local_a.apply(p, tokens, train=True)))).trace(sharded)
+        jax.jit(jax.grad(lambda p: jnp.mean(local_b.apply(p, tokens, train=True)))).trace(sharded)
+        assert len(loop_gathering._READS) == before_local
+    flat = ("layers_0", "mlp", 0)
+    assert _facts.stated(flat) is flat
+
+
+@pytest.mark.mesh(devices=2)
+def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
+    """Rime composite emissions reuse cached `declared_tangent` wrappers and sealed span statements while
+    still re-stating rebound `nonlocal` closures and nested mutable containers; `options.trace_context` masks
+    recording/fact slots cleanly; and `loop_gathering.read_dtypes` reuses its cache across remat rungs."""
+    import jax.numpy as jnp
+
+    from dew._rime import composites
+    from dew._rime.composites import common as composite_common
+    from dew.nn import derivatives, residuals
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.kernels import generation, options, tuning
+
+    _check_loop_reads_keying()
+
+    # 2. `options.trace_context` masks recording/fact contexts cleanly.
+    base_apart = options.trace_context(facts_apart=True)
+    base_full = options.trace_context(facts_apart=False)
+    with tuning.seen(), generation.routes(alone=True), residuals.recomputing(("q_proj",)):
+        assert options.trace_context(facts_apart=True) == base_apart
+        assert options.trace_context(facts_apart=False) != base_full
+
+    # 3. Rime composite wrapper + canonical plan/work + sealed span caches and bit-exact value/grad parity.
+    arr = jnp.linspace(-1.0, 1.0, 64, dtype=jnp.bfloat16).reshape(8, 8)
+    jax.clear_caches()
+    composite_common._plan_of.cache_clear()
+    before_hits = composite_common._declared_composite.cache_info().hits
+    before_plan_hits = composite_common._plan_of.cache_info().hits
+    before_span_hits = derivatives._cached_span_statement.cache_info().hits
+
+    def loss_fn(x):
+        return jnp.sum(composites.swiglu(x, layout="packed")) + jnp.sum(
+            composites.swiglu(x[:4], layout="packed"))
+
+    with generation.assumed("sm90"):
+        jax.make_jaxpr(
+            lambda x: composites.swiglu(x, layout="packed") + composites.swiglu(x, layout="packed")
+        )(arr)
+    assert composite_common._plan_of.cache_info().hits > before_plan_hits
+    val_cached, grad_cached = jax.jit(jax.value_and_grad(loss_fn))(arr)
+    assert composite_common._declared_composite.cache_info().hits > before_hits
+    assert derivatives._cached_span_statement.cache_info().hits > before_span_hits
+    jax.clear_caches()
+    val_fresh, grad_fresh = jax.jit(jax.value_and_grad(loss_fn))(arr)
+    assert np.array_equal(np.asarray(val_cached), np.asarray(val_fresh))
+    assert np.array_equal(np.asarray(grad_cached), np.asarray(grad_fresh))
+
+    factor = 1.0
+    nested_box = ({"scale": 1.0},)
+
+    def scaled(z):
+        return z * factor * nested_box[0]["scale"]
+
+    span_fn = derivatives.marked(Protected(), scaled)
+    first_out = jax.jit(lambda value: span_fn(value))(jnp.ones((4,), jnp.float32))
+    factor = 3.0
+    nested_box[0]["scale"] = 2.0
+    second_out = jax.jit(lambda value: span_fn(value))(jnp.ones((4,), jnp.float32))
+    assert np.array_equal(np.asarray(first_out), np.ones((4,), np.float32))
+    assert np.array_equal(np.asarray(second_out), np.full((4,), 6.0, np.float32))
+
+
+def test_span_statement_cache_collects_short_lived_spans_and_cached_hash_preserves_vars():
+    """Short-lived marked spans and evicted composite wrappers collect without `jax.clear_caches()`, and
+    `@cached_hash` never writes to `__dict__`, keeping `vars()`, pickles, and `rungs.search_policy()`
+    identical before and after hashing."""
+    import dataclasses
+    import gc
+    import pickle
+    import weakref
+
+    import jax.numpy as jnp
+
+    from dew._rime.composites import common as composite_common, rows as composite_rows
+    from dew.nn import derivatives, numerics
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.kernels import generation
+    from dew.training import rungs
+
+    # 1. Evicted `_declared_composite` `launched` wrapper collects immediately without clearing `_SPANS`.
+    def _trace_composite() -> weakref.ref:
+        arr = jnp.ones((4, 8), jnp.bfloat16)
+        composite_common._declared_composite.cache_clear()
+        declared = composite_common._declared_composite(
+            "rime.swiglu", composite_rows._swiglu_decomp, composite_rows._swiglu_decomp,
+            (("accurate", bool, False), ("backward", bool, False), ("layout", str, "packed"),
+             ("uses_pdl", bool, False)), (),
+        )
+        assert isinstance(declared, derivatives._Calling)
+        assert isinstance(declared.primal, derivatives._BoundSpan)
+        ref = weakref.ref(declared.primal.function)
+        before_hits = derivatives._cached_span_statement.cache_info().hits
+        jax.make_jaxpr(declared.primal)(arr)
+        jax.make_jaxpr(declared.primal)(arr[:2])
+        assert derivatives._cached_span_statement.cache_info().hits > before_hits
+        composite_common._declared_composite.cache_clear()
+        return ref
+
+    launched_ref = _trace_composite()
+    gc.collect()
+    assert launched_ref() is None
+
+    # 2. Short-lived user closure span collects immediately without clearing caches.
+    def _trace_ephemeral() -> weakref.ref:
+        bias = 2.0
+
+        def ephemeral(z):
+            return z + bias
+
+        span = derivatives.marked(Protected(), ephemeral)
+        jax.make_jaxpr(span)(jnp.ones((4,), jnp.float32))
+        return weakref.ref(ephemeral)
+
+    ephemeral_ref = _trace_ephemeral()
+    gc.collect()
+    assert ephemeral_ref() is None
+
+    # 3. `@cached_hash` leaves `vars()`, `__getstate__()`, and `rungs.search_policy()` untouched and frees
+    # instances on GC.
+    fresh_assumption = generation.Assumption("sm103")
+    with generation.assumed("sm103"):
+        policy_cold = rungs.search_policy()
+        vars_cold = dict(vars(fresh_assumption))
+        hash_first = hash(fresh_assumption)
+        assert hash(fresh_assumption) == hash_first
+        assert dict(vars(fresh_assumption)) == vars_cold
+        assert rungs.search_policy() == policy_cold
+    assumption_ref = weakref.ref(fresh_assumption)
+    del fresh_assumption
+    gc.collect()
+    assert assumption_ref() is None
+
+    for entry in (
+        numerics.Dtypes(),
+        numerics.LowPrecision(),
+        numerics.Numerics(),
+        generation.Assumption("sm103"),
+    ):
+        before_vars = dict(vars(entry))
+        assert hash(entry) == hash(entry)
+        assert dict(vars(entry)) == before_vars
+        assert set(vars(entry)) == {field.name for field in dataclasses.fields(entry)}
+        assert pickle.loads(pickle.dumps(entry)) == entry
+
+    # 4. `collecting_stated=True` normalizes live traced collectors (`moe.fixed_routers()`, whose `_FIXED`
+    # lives in `trace_context`) so a held marked span reuses across distinct router scopes and replays.
+    from dew.nn import moe
+    from dew.nn.kernels import options
+
+    base_ctx = options.trace_context(facts_apart=True, collecting_stated=True)
+
+    def router_body(w):
+        def loss(x):
+            moe.fixed_router(("layers_0", "router"), x)
+            return jnp.sum(x * 2.0)
+
+        return jax.grad(loss)(w)
+
+    router_span = derivatives.marked(Protected(), router_body)
+    probe_w = jnp.ones((4,), jnp.float32)
+    spans_before = len(derivatives._SPANS.held)
+    with moe.fixed_routers() as seen_first:
+        ctx_first = options.trace_context(facts_apart=True, collecting_stated=True)
+        ctx_raw = options.trace_context(facts_apart=True, collecting_stated=False)
+        jax.make_jaxpr(lambda w: router_span(w))(probe_w)
+    spans_after_first = len(derivatives._SPANS.held)
+    assert spans_after_first > spans_before
+    with moe.fixed_routers() as seen_second:
+        ctx_second = options.trace_context(facts_apart=True, collecting_stated=True)
+        jax.make_jaxpr(lambda w: router_span(w))(probe_w)
+    assert ctx_first == ctx_second != base_ctx
+    assert ctx_first != ctx_raw
+    assert len(derivatives._SPANS.held) == spans_after_first
+    assert seen_first.trained == [("layers_0", "router")] == seen_second.trained
+
+
+class _MutableAuxBox:
+    def __init__(self, arr, reader):
+        self.arr = arr
+        self.reader = reader
+
+
+jax.tree_util.register_pytree_node(
+    _MutableAuxBox,
+    lambda node: ((node.arr,), node.reader),
+    lambda reader, xs: _MutableAuxBox(xs[0], reader),
+)
+
+
+def _apply_mutable_aux_box(boxed: _MutableAuxBox):
+    return boxed.arr * boxed.reader()
+
+
+def _frozen_lib_function(mod_name: str, fn_name: str, template):
+    """Build a frozen synthetic library module and bind a pure function whose globals live in it."""
+    import importlib.machinery
+    import sys
+    import types
+
+    module = types.ModuleType(mod_name)
+    module.__spec__ = importlib.machinery.ModuleSpec(mod_name, loader=None, origin="frozen")
+    bound = types.FunctionType(template.__code__, vars(module), fn_name)
+    bound.__qualname__ = fn_name
+    vars(module)[fn_name] = bound
+    sys.modules[mod_name] = module
+    return module, bound
+
+
+def test_bound_span_descends_mutable_pytree_aux_on_library_consumer():
+    """`bound_span` over a genuine library-module consumer descends mutable `PyTreeDef` aux data without
+    stale aliasing or strong retention, and `gated_product` keeps `sums_first` and eager parity."""
+    import functools
+    import gc
+    import sys
+    import weakref
+
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew import _stated
+    from dew.nn import activations, derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    lib_name = "_dew_probe_lib_consumer"
+    _, apply_box = _frozen_lib_function(lib_name, "apply_box", _apply_mutable_aux_box)
+    try:
+        assert _stated.library_function(apply_box)
+        bound_box_span = derivatives.bound_span(Protected(), apply_box)
+        holder = [2.0]
+
+        def read_scale():
+            return holder[0]
+
+        spans_before = len(derivatives._SPANS.held)
+        first_box = jax.jit(lambda z: bound_box_span(_MutableAuxBox(z, read_scale)))(
+            jnp.ones((4,), jnp.float32))
+        holder[0] = 5.0
+        second_box = jax.jit(lambda z: bound_box_span(_MutableAuxBox(z, read_scale)))(
+            jnp.ones((4,), jnp.float32))
+        assert np.array_equal(np.asarray(first_box), np.full((4,), 2.0, jnp.float32))
+        assert np.array_equal(np.asarray(second_box), np.full((4,), 5.0, jnp.float32))
+        assert len(derivatives._SPANS.held) >= spans_before + 2
+
+        def _state_ephemeral_aux() -> weakref.ref:
+            ephemeral_box = [3.0]
+
+            def ephemeral_reader():
+                return ephemeral_box[0]
+
+            _, tree = jax.tree.flatten(_MutableAuxBox(jnp.ones((2,), jnp.float32), ephemeral_reader))
+            _stated.stated(functools.partial(derivatives._bound_span, tree, (0,), (None,), (None,), (),
+                                             apply_box), "probe", {})
+            return weakref.ref(ephemeral_reader)
+
+        reader_ref = _state_ephemeral_aux()
+        gc.collect()
+        assert reader_ref() is None
+    finally:
+        sys.modules.pop(lib_name, None)
+
+    mesh_sum = Mesh(np.asarray(jax.devices()[:2]), ("dp",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh_sum):
+        part = jax.device_put(jnp.ones((8, 8), jnp.bfloat16), NamedSharding(mesh_sum, P(unreduced={"dp"})))
+        reduced_out = jax.jit(lambda g, u: activations.gated_product("swiglu")(g, u))(part, part)
+        assert not reduced_out.sharding.spec.unreduced
+
+    probe_mat = jnp.ones((32, 32), jnp.bfloat16)
+    eager_swiglu = activations.gated_product("swiglu")
+    assert np.array_equal(
+        np.asarray(eager_swiglu(probe_mat, probe_mat)),
+        np.asarray(eager_swiglu(probe_mat, probe_mat)),
+    )
+
+
+def test_stated_named_leaf_and_record_caches_collect_reloaded_modules():
+    """Canonical `_stated._named_function_entry` and `_record_fields_cached` reuse leaves across `formats`
+    and `activations`, invalidate on attribute rebind, drop replaced modules/functions/dataclasses on GC
+    without cache clears, and keep cached gated-activation ingress/portable bodies."""
+    import dataclasses
+    import gc
+    import sys
+    import weakref
+
+    from dew import _stated
+    from dew.nn import activations
+    from dew.nn.kernels import formats
+
+    _stated._named_function_entry.cache_clear()
+    before_fn_hits = _stated._named_function_entry.cache_info().hits
+    probe_mat = jnp.ones((32, 32), jnp.bfloat16)
+    jax.make_jaxpr(lambda x: formats.MxFp8.quantized(x))(probe_mat)
+    jax.make_jaxpr(lambda x: formats.NvFp4Block.quantized(x))(probe_mat)
+    jax.make_jaxpr(lambda a, b: activations.gated_product("swiglu")(a, b))(probe_mat, probe_mat)
+    jax.make_jaxpr(lambda x: activations.packed_gated_product("swiglu")(x))(
+        jnp.ones((32, 2, 32), jnp.bfloat16))
+    jax.make_jaxpr(lambda x: formats.MxFp8.quantized(x))(probe_mat)
+    jax.make_jaxpr(lambda a, b: activations.gated_product("swiglu")(a, b))(probe_mat, probe_mat)
+    assert _stated._named_function_entry.cache_info().hits > before_fn_hits
+    assert activations._gated_ingress() is activations._gated_ingress()
+    assert (activations._portable_gated("swiglu", "auto", packed=False)
+            is activations._portable_gated("swiglu", "auto", packed=False))
+
+    mod_name = "_dew_probe_named_leaf_mod"
+
+    def _id_code(x):
+        return x
+
+    def _run_module_reload() -> tuple[weakref.ref, weakref.ref, weakref.ref]:
+        first_mod, first_fn = _frozen_lib_function(mod_name, "probe_fn", _id_code)
+        first_cls = dataclasses.make_dataclass("ProbeRec", [("x", int)], frozen=True)
+        first_cls.__module__ = mod_name
+        first_cls.__qualname__ = "ProbeRec"
+        vars(first_mod)["ProbeRec"] = first_cls
+        try:
+            hits_before = _stated._named_function_entry.cache_info().hits
+            bound_digest = _stated.stated(first_fn, "probe", {})
+            assert _stated.stated(first_fn, "probe", {}) == bound_digest
+            assert _stated._named_function_entry.cache_info().hits > hits_before
+            assert _stated.stated(first_cls(1), "probe", {})
+            vars(first_mod)["probe_fn"] = lambda x: x + 1
+            assert _stated.stated(first_fn, "probe", {}) != bound_digest
+            _, second_fn = _frozen_lib_function(mod_name, "probe_fn", _id_code)
+            assert _stated.stated(second_fn, "probe", {}) == bound_digest
+        finally:
+            sys.modules.pop(mod_name, None)
+        return weakref.ref(first_mod), weakref.ref(first_fn), weakref.ref(first_cls)
+
+    old_mod_ref, old_fn_ref, old_cls_ref = _run_module_reload()
+    gc.collect()
+    assert old_mod_ref() is None and old_fn_ref() is None and old_cls_ref() is None

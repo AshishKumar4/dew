@@ -40,14 +40,24 @@ import logging
 import re
 import threading
 import weakref
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypedDict
+from collections.abc import (
+    Callable,
+    Container,
+    Hashable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+    Set as AbstractSet,
+)
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 
 from dew import _cache
+from dew._coordination import Produced
 from dew._devices import RIME_PLATFORMS
-from dew._interrupts import interrupts_held
+from dew._interrupts import interrupts_held, interrupts_held_but
 from dew._records import scoped
 
 if TYPE_CHECKING:
@@ -421,7 +431,8 @@ def walk(module: NativeModule | Module | bytes) -> Module:
     calls = _after_their_own(computations, lambda each: each.id, lambda each: (
         number for instruction in each.instructions for number in instruction.called_computation_ids))
     return Module(native.name, tuple(calls), entry.unique_id, entry.name, sequences,
-                  message_class("xla.HloInputOutputAliasProto").FromString(native.input_output_alias_proto()),
+                  message_class("xla.HloInputOutputAliasProto").FromString(
+                      native.input_output_alias_proto()),
                   native)
 
 
@@ -447,11 +458,16 @@ def computation_held(computation: NativeComputation) -> Computation:
 
 
 _PLAIN = (
-    "Abs", "Add", "And", "Bitcast", "BitcastConvert", "Broadcast", "Clamp", "Compare", "Concatenate",
-    "Constant", "Convert", "Copy", "Cos", "Divide", "DynamicSlice", "DynamicUpdateSlice", "Exp", "Floor",
-    "Gather", "GetTupleElement", "Iota", "IsFinite", "Log", "Logistic", "Maximum", "Minimum", "Multiply",
-    "Negate", "Not", "Or", "Pad", "Parameter", "Power", "Reshape", "Reverse", "Rsqrt", "Select", "Sin",
-    "Slice", "Sqrt", "Subtract", "Tanh", "Transpose", "Tuple", "Xor")
+    "Abs", "Add", "AfterAll", "AllGather", "AllGatherDone", "AllGatherStart", "AllToAll", "And",
+    "Bitcast", "BitcastConvert", "Broadcast", "Ceil", "Clamp", "CollectivePermute",
+    "CollectivePermuteDone", "CollectivePermuteStart", "Compare", "Concatenate", "Constant", "Convert",
+    "Copy", "CopyDone", "CopyStart", "Cos", "Divide", "Domain", "DynamicSlice", "DynamicUpdateSlice",
+    "Erf", "Exp", "Floor", "Gather", "GetTupleElement", "Iota", "IsFinite", "Log", "Logistic",
+    "Maximum", "Minimum", "Multiply", "Negate", "Not", "OptimizationBarrier", "Or", "Pad", "Parameter",
+    "PartitionId", "Power", "RaggedAllToAll", "Recv", "RecvDone", "ReducePrecision", "ReplicaId",
+    "Reshape", "Reverse", "Rng", "RngBitGenerator", "Rsqrt", "Select", "Send", "SendDone", "ShiftLeft",
+    "ShiftRightArithmetic", "ShiftRightLogical", "Sign", "Sin", "Slice", "Sqrt", "Subtract", "Tan",
+    "Tanh", "Transpose", "Tuple", "Xor")
 """The opcodes, as XLA's bindings name them, whose instructions call no computation and run no product: most
 of a module's, which a count of its work reads no further (`working`)."""
 
@@ -460,29 +476,38 @@ of a module's, which a count of its work reads no further (`working`)."""
 def _plain() -> frozenset[Hashable]:
     """`_PLAIN` as the opcodes an instruction of XLA's bindings states."""
     opcodes = importlib.import_module("jaxlib._hlo").HloOpcode
-    return frozenset(getattr(opcodes, f"k{name}") for name in _PLAIN)
+    return frozenset(found for name in _PLAIN if (found := getattr(opcodes, f"k{name}", None)) is not None)
 
 
 class Working(NamedTuple):
     """An instruction `working` decodes, as XLA's schema states it (`xla.HloInstructionProto`), with its
-    operands by name and shape (`xla.ShapeProto`)."""
+    operands by name and shape (`xla.ShapeProto`, None when already present in `seen`)."""
 
     proto: Any
     operands: tuple[tuple[str, Any], ...]
 
 
-def working(computation: NativeComputation) -> Iterator[Working]:
+def working(computation: NativeComputation, *, counted_opcodes: AbstractSet[str] | None = None,
+            seen: Container[str] | None = None) -> Iterator[Working]:
     """Each instruction of `computation` that may call a computation or run a product, decoded through XLA's
     schema (`Working`). The rest, by their opcode alone (`_PLAIN`), are not decoded: a step's module is most
-    of them."""
+    of them. When `counted_opcodes` is supplied, instructions neither in `counted_opcodes` nor calling a
+    subcomputation are skipped before decoding any operand shapes; operands already in `seen` omit shape
+    decoding."""
     decoded = message_class("xla.HloInstructionProto").FromString
     shaped, plain = message_class("xla.ShapeProto").FromString, _plain()
     native: Any = computation
     for instruction in native.instructions():
-        if instruction.opcode not in plain:
-            yield Working(decoded(instruction.as_serialized_proto()), tuple(
-                (operand.name, shaped(operand.shape.to_serialized_proto()))
-                for operand in instruction.operands()))
+        if instruction.opcode in plain:
+            continue
+        proto: Any = decoded(instruction.as_serialized_proto())
+        if (counted_opcodes is not None and proto.opcode not in counted_opcodes
+                and not proto.called_computation_ids):
+            continue
+        yield Working(proto, tuple(
+            (operand.name, None if seen is not None and operand.name in seen
+             else shaped(operand.shape.to_serialized_proto()))
+            for operand in instruction.operands()))
 
 
 def custom_calls(module: NativeModule, classify: Callable[[str], str | None]
@@ -585,14 +610,26 @@ def compiled_modules(compiled: jax.stages.Compiled) -> tuple[NativeModule, ...]:
     (`walk`). Each read takes them from XLA's client, which hands a module copy of its own to each (a PJRT
     plugin's executable deserializes it), so none is kept beside an executable that lives on; within
     `modules_held`, a program's are read once."""
-    reads = _reads(compiled)
-    if reads is not None and "modules" in reads:
-        return reads["modules"]
-    executable = compiled.runtime_executable()
-    modules = () if executable is None or rime_compiled(compiled) else tuple(executable.hlo_modules())
-    if reads is not None:
-        reads["modules"] = modules
-    return modules
+    def read_modules() -> tuple[NativeModule, ...]:
+        executable = compiled.runtime_executable()
+        return () if executable is None or rime_compiled(compiled) else tuple(executable.hlo_modules())
+
+    held = _HELD_MODULES.get()
+    return read_modules() if held is None else held.cached(held.modules, compiled, read_modules)
+
+
+def walked_module(compiled: jax.stages.Compiled) -> Module | None:
+    """`compiled`'s first optimized HLO module decoded via `walk`, or None where it holds none
+    (`compiled_modules`). Within `modules_held`, shares any in-flight decode across concurrent readers and
+    retains at most one decoded `Module` at a time (evicted on next candidate or scope exit) so adjacent
+    readers of one step (`live_buffers.assignment_of`, `instrumentation.gathered_weights`) decode once
+    without holding one proto graph per kept candidate."""
+    modules = compiled_modules(compiled)
+    if not modules:
+        return None
+    native = modules[0]
+    held = _HELD_MODULES.get()
+    return walk(native) if held is None else held.walked(compiled, native)
 
 
 class MemoryStats(Protocol):
@@ -613,13 +650,9 @@ def memory_analysis(compiled: jax.stages.Compiled) -> MemoryStats | None:
     """`compiled`'s memory as XLA analyses it (JAX's `Compiled.memory_analysis`), None where its backend
     states none: within `modules_held`, read once a program, however many of its readers ask (its sizes,
     its outputs' placement, its buffers' walk), as each read serializes its buffer assignment anew."""
-    reads = _reads(compiled)
-    if reads is not None and "memory" in reads:
-        return reads["memory"]
-    analysis = compiled.memory_analysis()
-    if reads is not None:
-        reads["memory"] = analysis
-    return analysis
+    held = _HELD_MODULES.get()
+    return (compiled.memory_analysis() if held is None
+            else held.cached(held.memory, compiled, compiled.memory_analysis))
 
 
 def buffer_assignment(compiled: jax.stages.Compiled) -> bytes | None:
@@ -629,36 +662,148 @@ def buffer_assignment(compiled: jax.stages.Compiled) -> bytes | None:
     return None if analysis is None else analysis.serialized_buffer_assignment_proto or None
 
 
-class _Reads(TypedDict, total=False):
-    """A program's reads held within `modules_held`, each made once: its modules and its memory analysis."""
+class _FieldCache[T]:
+    """Per-executable cache with single-flight coalescing under its owning `_HeldReads` lock."""
 
-    modules: tuple[NativeModule, ...]
-    memory: MemoryStats | None
+    __slots__ = ("entries", "inflight")
+
+    def __init__(self) -> None:
+        self.entries: weakref.WeakKeyDictionary[jax.stages.Compiled, T] = weakref.WeakKeyDictionary()
+        self.inflight: weakref.WeakKeyDictionary[jax.stages.Compiled, Produced[T]] = (
+            weakref.WeakKeyDictionary())
+
+    def detach(self) -> tuple[weakref.WeakKeyDictionary[jax.stages.Compiled, T],
+                              weakref.WeakKeyDictionary[jax.stages.Compiled, Produced[T]]]:
+        prior = (self.entries, self.inflight)
+        self.entries = weakref.WeakKeyDictionary()
+        self.inflight = weakref.WeakKeyDictionary()
+        return prior
 
 
-def _reads(compiled: jax.stages.Compiled) -> _Reads | None:
-    """`compiled`'s reads held within `modules_held`, by the program's weak key; None past it."""
-    held = _HELD_MODULES.get()
-    return None if held is None else held.setdefault(compiled, {})
+class _HeldReads:
+    """Thread-safe per-plan read cache for `modules_held`, coalescing concurrent per-executable reads
+    through `Produced`, holding at most one decoded `Module` at a time, and blocking late publication."""
+
+    __slots__ = ("closed", "entry_arguments", "last_walk", "lock", "memory", "modules", "walk_inflight")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.closed = False
+        self.modules: _FieldCache[tuple[NativeModule, ...]] = _FieldCache()
+        self.memory: _FieldCache[MemoryStats | None] = _FieldCache()
+        self.entry_arguments: _FieldCache[tuple[int | None, ...] | None] = _FieldCache()
+        self.last_walk: tuple[weakref.ref[jax.stages.Compiled], Module] | None = None
+        self.walk_inflight: weakref.WeakKeyDictionary[jax.stages.Compiled, Produced[Module]] = (
+            weakref.WeakKeyDictionary())
+
+    def _single_flight[T](
+        self,
+        inflight: weakref.WeakKeyDictionary[jax.stages.Compiled, Produced[T]],
+        compiled: jax.stages.Compiled,
+        lookup: Callable[[], tuple[tuple[T] | None, jax.stages.Compiled | None]],
+        compute: Callable[[], T],
+        store: Callable[[T], tuple[weakref.ref[jax.stages.Compiled], Module] | None],
+    ) -> T:
+        """Read `compiled` once per open scope under `interrupts_held_but`, coalescing concurrent misses
+        through `Produced` and settling every published handle on success, failure, or SIGINT."""
+        future: Produced[T] | None = None
+        hit: tuple[T] | None = None
+        prior_owner: jax.stages.Compiled | None = None
+        with interrupts_held_but() as let:
+            owner = False
+            with self.lock:
+                if not self.closed:
+                    hit, prior_owner = lookup()
+                    if hit is None:
+                        future = inflight.get(compiled)
+                        if future is None:
+                            future = Produced[T].started()
+                            inflight[compiled] = future
+                            owner = True
+            del prior_owner
+            if owner:
+                assert future is not None
+                prior_walk: tuple[weakref.ref[jax.stages.Compiled], Module] | None = None
+                try:
+                    computed = let(compute)
+                except BaseException as err:
+                    with self.lock:
+                        if not self.closed and inflight.get(compiled) is future:
+                            del inflight[compiled]
+                    future.set_exception(err)
+                    raise
+                with self.lock:
+                    if not self.closed:
+                        prior_walk = store(computed)
+                        if inflight.get(compiled) is future:
+                            del inflight[compiled]
+                del prior_walk
+                future.set_result(computed)
+                return computed
+        if hit is not None:
+            return hit[0]
+        if future is None:
+            return compute()
+        return future.result()
+
+    def cached[T](self, cache: _FieldCache[T], compiled: jax.stages.Compiled, compute: Callable[[], T]) -> T:
+        """Read `compiled` once per open scope, coalescing concurrent misses and refusing late writes."""
+        def lookup() -> tuple[tuple[T] | None, jax.stages.Compiled | None]:
+            return ((cache.entries[compiled],), None) if compiled in cache.entries else (None, None)
+
+        def store(computed: T) -> tuple[weakref.ref[jax.stages.Compiled], Module] | None:
+            cache.entries[compiled] = computed
+            return None
+
+        return self._single_flight(cache.inflight, compiled, lookup, compute, store)
+
+    def walked(self, compiled: jax.stages.Compiled, native: NativeModule) -> Module:
+        """Decode `native` once across concurrent readers of `compiled`, keeping only the newest walk."""
+        def lookup() -> tuple[tuple[Module] | None, jax.stages.Compiled | None]:
+            if self.last_walk is None:
+                return None, None
+            held_owner = self.last_walk[0]()
+            return ((self.last_walk[1],), held_owner) if held_owner is compiled else (None, held_owner)
+
+        def store(decoded: Module) -> tuple[weakref.ref[jax.stages.Compiled], Module] | None:
+            prior = self.last_walk
+            self.last_walk = (weakref.ref(compiled), decoded)
+            return prior
+
+        return self._single_flight(self.walk_inflight, compiled, lookup, lambda: walk(native), store)
+
+    def clear(self) -> None:
+        """Close the scope and detach cached entries and decoded modules, dropping refs outside the lock."""
+        with interrupts_held(), self.lock:
+            self.closed = True
+            prior_walk = self.last_walk
+            self.last_walk = None
+            prior_walks = self.walk_inflight
+            self.walk_inflight = weakref.WeakKeyDictionary()
+            prior_caches = (self.modules.detach(), self.memory.detach(), self.entry_arguments.detach())
+        del prior_walk, prior_walks, prior_caches
 
 
-type _Held = weakref.WeakKeyDictionary[jax.stages.Compiled, _Reads]
-
-_HELD_MODULES: contextvars.ContextVar[_Held | None] = _cache.untraced(
+_HELD_MODULES: contextvars.ContextVar[_HeldReads | None] = _cache.untraced(
     contextvars.ContextVar("dew_held_modules", default=None))
 
 
-def modules_held() -> contextlib.AbstractContextManager[None]:
-    """Within the block, each compiled program's modules and memory analysis read once (`compiled_modules`,
-    `memory_analysis`), and let go past it, the block's outermost: a plan's and a compile ahead's readers
-    (its FLOP count, its buffers' walk, its kernels' and convolutions' checks, its memory's sizes and its
-    outputs' placement) each read the programs it compiles, eight reads of a frontier step compiled ahead
-    for eight sm103 GPUs, 2.1 s of its start (row 16049), and three reads of a live GH200's memory analysis
-    of each step it compiles (row 20727), while the copies a trainer's or a server's live programs would
-    hold are a module each for as long as they run (row 20292). Held by the program's weak key, so a probe
-    a fit search drops within the block frees its reads with it."""
-    return (contextlib.nullcontext() if _HELD_MODULES.get() is not None
-            else scoped(_HELD_MODULES, weakref.WeakKeyDictionary()))
+@contextlib.contextmanager
+def modules_held() -> Iterator[None]:
+    """Within the block, each compiled program's modules, memory analysis, and entry-argument map are read
+    once (`compiled_modules`, `memory_analysis`, `entry_arguments`), and the most recently walked module is
+    reused across adjacent readers (`walked_module`), all cleared synchronously past the outermost block.
+    Held by the program's weak key under a lock so probes drop with their reads and async FLOP readers never
+    race or repopulate a closed scope."""
+    if _HELD_MODULES.get() is not None:
+        yield
+        return
+    held = _HeldReads()
+    with scoped(_HELD_MODULES, held):
+        try:
+            yield
+        finally:
+            held.clear()
 
 
 def rime_compiled(compiled: jax.stages.Compiled) -> bool:
@@ -674,16 +819,21 @@ def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | N
     """For each entry parameter of `compiled`'s module, by its number, the flat index among the call's
     arguments of the one it holds, None for one holding none (an effect's token, a constant JAX hoisted, a
     mutable array's state): JAX's `Compiled.entry_arguments`, which counts the module's entry parameters in
-    the module itself. None where the executable states no such map: its entry takes its arguments as one
-    tuple (a TPU's call of many), which the map does not count, or Rime compiled it (`rime_compiled`), to a
-    plan of which no module is."""
-    if rime_compiled(compiled):
-        return None
-    try:
-        return compiled.entry_arguments()
-    except ValueError as unmapped:  # Its entry parameters are not its tokens, kept arguments and mutables.
-        _log.debug("a program's entry parameters map to none of its arguments: %s", str(unmapped))
-        return None
+    the module itself. Cached per executable within `modules_held`. None where the executable states no such
+    map: its entry takes its arguments as one tuple (a TPU's call of many), which the map does not count, or
+    Rime compiled it (`rime_compiled`), to a plan of which no module is."""
+    def read_arguments() -> tuple[int | None, ...] | None:
+        if rime_compiled(compiled):
+            return None
+        try:
+            return compiled.entry_arguments()
+        except ValueError as unmapped:
+            # Its entry parameters are not its tokens, kept arguments and mutables.
+            _log.debug("a program's entry parameters map to none of its arguments: %s", str(unmapped))
+            return None
+
+    held = _HELD_MODULES.get()
+    return read_arguments() if held is None else held.cached(held.entry_arguments, compiled, read_arguments)
 
 
 def instructions(module: NativeModule | Module | bytes) -> Iterator[Instruction]:

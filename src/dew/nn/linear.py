@@ -2019,7 +2019,11 @@ class GatedDeltaNet(nn.Module):
                 return mixed, z, b, a
             return projected(self.in_proj_qkv), projected(self.in_proj_z), b, a
         else:
-            qkvz, ba = projected(self.in_proj_qkvz), projected(self.in_proj_ba)
+            if (plan := side_by_side((self.in_proj_qkvz, self.in_proj_ba), x)) is not None:
+                qkvz, ba = (checkpoint_name(constrain(part, RESIDUAL), Residual.DELTA_PROJ)
+                            for part in plan())
+            else:
+                qkvz, ba = projected(self.in_proj_qkvz), projected(self.in_proj_ba)
         # One row group per key head: its q, its k, then the v and z of the
         # value heads it serves (modeling_qwen3_next.py:558-586).
         per_key = self.per_v * self.head_v_dim

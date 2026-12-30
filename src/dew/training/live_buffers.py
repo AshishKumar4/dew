@@ -186,7 +186,9 @@ def assignment_of(executable: jax.stages.Compiled) -> Assignment | RimePlan | No
     assignment, argument = _stated(executable)
     if assignment is None or not (modules := hlo.compiled_modules(executable)):
         return None
-    (module,) = modules
+    (_,) = modules
+    module = hlo.walked_module(executable)
+    assert module is not None
     read = Assignment(assignment, module, argument)
     return read if read.buffers else None
 

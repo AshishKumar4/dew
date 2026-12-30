@@ -357,14 +357,14 @@ def _shift_adapter_tile(
     a_flat: jax.Array, *, w_c: jax.Array, grouped: bool, cfg: _ShiftTileConfig,
 ) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None]:
     """Per-tile adapter-A and stream-norm pullback `(a_part, d_stream_c, w_part)` using canonical
-    `mixed_sources._weighed_normed` reconstruction so forward and recomputation round identically."""
+    `mixed_sources.normalized_stream_tile` reconstruction so forward and recomputation round identically."""
     from . import mixed_sources
 
     if d_low_c is None:
         return None, None, (jnp.zeros_like(w_c) if cfg.weighed else None)
     starts_list = [starts_row[0, pos] for pos in range(len(vals))]
     stream_c = mixed_sources._weighed(starts_list, vals)
-    normed_c = mixed_sources._weighed_normed(vals, starts_list, sri_c[:, None], cfg.wide, dtype=cfg.compute)
+    normed_c = mixed_sources.normalized_stream_tile(stream_c, sri_c[:, None], dtype=cfg.compute)
     d_low_w = d_low_c.astype(cfg.compute).astype(cfg.wide)
     d_low_raw_c = (d_low_w * (w_c[None, :, None] if grouped else w_c[..., None])).astype(cfg.compute)
     d_low_flat = d_low_raw_c.reshape(d_low_raw_c.shape[0], -1)
