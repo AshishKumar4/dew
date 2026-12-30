@@ -44,10 +44,11 @@ def test_a_context_registered_while_the_collectors_are_read_leaves_each_read_who
         registering.held = None
 
 
-def test_joined_foreign_reservation_with_different_routing_facts_publishes_to_collected():
+def test_joined_foreign_reservation_with_different_routing_facts_publishes_to_collected(monkeypatch):
     """Row 21297: when a joining batch inside `options.collecting()` traces different routing facts from a
     foreign `compiled_together()` reservation and compiles (or loads ahead) via `_joined`, that executable is
-    published into the passed `collected` set through the same collection path."""
+    published into the passed `collected` set through the same collection path, and `Untuned` on either
+    foreign or joined compiles defers cleanly under `compiling.picks_read()`."""
     import contextvars
     import threading
 
@@ -125,3 +126,66 @@ def test_joined_foreign_reservation_with_different_routing_facts_publishes_to_co
         scale_var.reset(token)
     assert len(explicit_collected.live) == 1 and id(exe3) in explicit_collected.live, explicit_collected.live
     np.testing.assert_array_equal(np.asarray(exe3(x_in)), np.full((4,), 3.0, np.float32))
+
+    # Joining a foreign reservation under `compiling.picks_read()` must defer `Untuned` cleanly through the
+    # shared deferral path both when the foreign owner settles `Untuned` and when `_joined` hits `Untuned`
+    # on a different-fact variant.
+    from dew.nn.kernels import compiling
+
+    untuned_var: contextvars.ContextVar[float] = contextvars.ContextVar("test_join_untuned", default=1.0)
+
+    @_facts.traced_fact
+    def read_untuned() -> float:
+        return untuned_var.get()
+
+    @options.program
+    def untuned_prog(x):
+        return x * jnp.asarray(read_untuned(), x.dtype)
+
+    real_compiled = compiling.compiled
+    raise_on = [1.0, 2.0]
+
+    def fake_compiled(lowered, opts=None, **kw):
+        if read_untuned() in raise_on:
+            raise compiling.Untuned(lowered)
+        return real_compiled(lowered, opts, **kw)
+
+    monkeypatch.setattr(compiling, "compiled", fake_compiled)
+    for owner_val, joiner_val, fail_vals in ((1.0, 1.0, [1.0]), (1.0, 2.0, [2.0])):
+        raise_on[:] = fail_vals
+        untuned_prog._kept.clear()
+        untuned_prog._compiles.clear()
+        owner_r, joiner_q = threading.Event(), threading.Event()
+        owner_errs: list[BaseException] = []
+        owner_deferred: list[list[str]] = []
+
+        def _owner(val=owner_val, ev_r=owner_r, ev_q=joiner_q, errs=owner_errs, defs=owner_deferred):
+            tok = untuned_var.set(val)
+            try:
+                with compiling.picks_read() as d_own, options.collecting(), options.compiled_together():
+                    defs.append(d_own)
+                    untuned_prog(x_in)
+                    ev_r.set()
+                    assert ev_q.wait(timeout=30.0)
+            except BaseException as exc:
+                errs.append(exc)
+            finally:
+                untuned_var.reset(tok)
+
+        t = threading.Thread(target=contextvars.copy_context().run, args=(_owner,), daemon=True)
+        t.start()
+        try:
+            assert owner_r.wait(timeout=30.0)
+            tok = untuned_var.set(joiner_val)
+            try:
+                with compiling.picks_read() as joiner_deferred, options.collecting(), options.compiled_together():
+                    untuned_prog(x_in)
+                    joiner_q.set()
+            finally:
+                untuned_var.reset(tok)
+            t.join(timeout=30.0)
+        finally:
+            joiner_q.set()
+            t.join(timeout=5.0)
+        assert not owner_errs, (owner_val, joiner_val, owner_errs)
+        assert joiner_deferred == [untuned_prog.called], (owner_val, joiner_val, joiner_deferred)

@@ -768,9 +768,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         each candidate compiled and judged by XLA's memory analysis of it on the devices' allocators
         (`step_fits`), the ladder walked from its first rung, each compile that misses naming the split asked
         next (`after`). Once admission succeeds, no optional alternate policy is compiled."""
+        from dew.nn.kernels import admission
+
         held = set(refusals.refused_launches())
         with (refusals.recording() as recorded,
-              self.beside.compiling(min(self.gather(compiling.compile_slots().slot_limit())))):
+              self.beside.compiling(min(self.gather(admission.compile_slots().slot_limit())))):
             split = self.searched(candidates, first, cold=cold)
         spills: list[JSON] = [spill_record(miss) for miss in recorded.missed]
         refused: list[JSON] = [refusal_record(*refusal) for refusal in refusals.refused_launches()
@@ -1692,7 +1694,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 split := self.asked_jump(jump._replace(rung=release), candidates, named, ask)) is not None:
             return split
         twins: list[JSON] = []
-        if len(jump.defaults) > 1:
+        if len(jump.defaults) > 1 and len({int(d.process_index) for d in self.mesh.devices.flat}) <= 1:
             self._precompile_wave([(place, candidates[jump.first]) for place in jump.defaults])
         for place in jump.defaults:
             self.at(place)
@@ -2044,7 +2046,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                      if (split := tried(rung)) is not None), None)
 
     def _precompile_wave(self, targets: Sequence[tuple[Rung, int]]) -> None:
-        """Trace/lower uncached `targets` single-threadedly, then compile their XLA binaries concurrently."""
+        """Trace/lower uncached `targets` single-threadedly, then compile local (non-collective) XLA binaries
+        concurrently (skipping collective lowers that `_ordered_attempts` would only serialize)."""
         if (self.beside.prefetch is None or self.ahead is not None or self.beside.workers < 2
                 or len(targets) < 2):
             return
@@ -2074,7 +2077,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return
         votes = self.gather([(ready, cached_here) for _, _, _, ready, cached_here in staged])
         batch = [(key, low, opt) for index, (key, low, opt, _, _) in enumerate(staged)
-                 if low is not None and all(rank[index][0] for rank in votes)
+                 if low is not None and not compiling.is_collective(low)
+                 and all(rank[index][0] for rank in votes)
                  and not all(rank[index][1] for rank in votes)]
         if len(batch) >= 2:
             for (key, low, opt), att in zip(
@@ -2106,7 +2110,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 read.append(same(rung))
                 todo.append(rung)
         ordered_splits = sorted(candidates)
-        with self.beside.compiling(min(self.gather(compiling.compile_slots().slot_limit()))) as workers:
+        from dew.nn.kernels import admission
+
+        with self.beside.compiling(min(self.gather(admission.compile_slots().slot_limit()))) as workers:
             for start_at in range(0, len(todo), workers):
                 chunk = todo[start_at:start_at + workers]
                 if ordered_splits:

@@ -852,7 +852,7 @@ def test_fit_search_beside_start_compiles_next_split_concurrently_with_serial_pa
     from token_support import token_rows
 
     from dew.distributed.batches import batch_shardings
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
     from dew.nn.kernels.generation import chosen
     from dew.training._candidates import candidate_for
     from dew.training.ahead import _targeted, step_batch, stepping_whole
@@ -867,7 +867,7 @@ def test_fit_search_beside_start_compiles_next_split_concurrently_with_serial_pa
 
     # Run parallel arm first with 2 compile slots so 2-vCPU CI containers exercise overlap deterministically.
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "beside_parallel"))
-    with (compiling.using_slots(compiling.CompileSlots(lambda: 2)),
+    with (admission.using_slots(admission.CompileSlots(lambda: 2)),
           chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"),
           _overlap_listener(hold_beside=True) as observed):
         parallel_plan = planned(hybrid(room), HYBRID_TEXT)
@@ -877,7 +877,7 @@ def test_fit_search_beside_start_compiles_next_split_concurrently_with_serial_pa
     assert isinstance(threads, list) and any(t.startswith("dew-speculate") for t in threads), threads
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "beside_serial"))
-    with (compiling.using_slots(compiling.CompileSlots(lambda: 1)),
+    with (admission.using_slots(admission.CompileSlots(lambda: 1)),
           chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla")):
         serial_plan = planned(hybrid(room), HYBRID_TEXT)
     assert (parallel_plan["split"], parallel_plan["remat"]) == (serial_plan["split"], serial_plan["remat"])
@@ -929,7 +929,7 @@ def test_frontier_below_and_compile_ahead_started_compile_in_parallel_with_seria
 
     from dew.checkpoints import Checkpoints, Keep
     from dew.data.sources.memory import Memory
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
     from dew.nn.kernels.generation import chosen
     from dew.training.ahead import _targeted, compile_ahead, step_batch, stepping_whole
 
@@ -959,14 +959,14 @@ def test_frontier_below_and_compile_ahead_started_compile_in_parallel_with_seria
         return compile_ahead(trainer, batch, fit=fit_args)
 
     # Run parallel arms with 2 compile slots so 2-vCPU CI containers exercise overlap deterministically.
-    with compiling.using_slots(compiling.CompileSlots(lambda: 2)):
+    with admission.using_slots(admission.CompileSlots(lambda: 2)):
         with _overlap_listener(wait_overlap=True) as below_obs:
             par_plan = run_below("below_parallel")
         with _overlap_listener(wait_overlap=True) as started_obs:
             parallel_started = run_started("started_parallel")
     assert below_obs["overlapped"] and started_obs["overlapped"], (below_obs, started_obs)
 
-    with compiling.using_slots(compiling.CompileSlots(lambda: 1)):
+    with admission.using_slots(admission.CompileSlots(lambda: 1)):
         ser_plan = run_below("below_serial")
         serial_started = run_started("started_serial")
     assert set(parallel_started.starts) == set(serial_started.starts)

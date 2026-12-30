@@ -56,7 +56,7 @@ from ..sharding import (
     stored_on,
     typed_on,
 )
-from .decoder_block import Rematted
+from .decoder_block import forward_module_key
 from .decoder_stack import Loop, banked_collections
 from .layer_names import group_layers
 
@@ -176,10 +176,6 @@ class PassReads(NamedTuple):
     vectors: frozenset[tuple[str, ...]]
 
 
-def _is_rematted(module) -> bool:
-    return isinstance(module, Rematted)
-
-
 def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool, store: Mapping | None
                 ) -> PassReads:
     """How a gathered region reads each matrix it sums (`summed_reads`, `PassReads`): read off one pass of the
@@ -205,7 +201,7 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
     summed += [(path, raw) for path, raw in floating if summed_vector(model.loop, span, path, raw.ndim)]
     if not summed:
         return PassReads({}, frozenset(), frozenset())
-    unbound = model.clone(parent=None, **({"remat": None} if _is_rematted(model) else {}))
+    unbound = model.clone(parent=None)
     held = None if store is None else dict(store)
     rngs = {name: jax.random.key(0) for name in model.scope.rngs}
 
@@ -219,7 +215,9 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
     writable = repr(sorted(mutable) if isinstance(mutable, list | tuple | set | frozenset) else mutable)
     from dew.nn.kernels.options import trace_context as kernel_trace_context
 
-    key = (repr(unbound), tuple((path, jax.typeof(raw)) for path, raw in summed), typed(x), typed(inputs),
+    module_key = forward_module_key(unbound)
+    key = (module_key if module_key is not None else repr(unbound),
+           tuple((path, jax.typeof(raw)) for path, raw in summed), typed(x), typed(inputs),
            typed(held), tuple(sorted(rngs)), tuple(sorted(model.variables)), writable, span, train,
            kernel_trace_context(facts_apart=True))
 

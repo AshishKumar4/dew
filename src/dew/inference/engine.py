@@ -609,7 +609,7 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     (`agreed`), so none serves by what its peers lack. The process's exit waits for work still running
     (`begun_behind`), as for any program's compile begun beside its caller (`begun.compiling`). The thread
     and the future its outcome settles."""
-    from dew.nn.kernels.compiling import Admission, Behind, admitting_behind, behind
+    from dew.nn.kernels.admission import Admission, Behind, admitting_behind, behind
 
     settled_by: Behind[T] = Behind()
     admission = (Admission(force_collective=collective, order_key=(1, stream or name))
@@ -621,9 +621,9 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
 
     def compiled() -> None:
         try:
-            with (_yielding(), enter(), context(), behind(settled_by),
-                  contextlib.nullcontext() if stream is None else agreeing_apart(stream),
-                  contextlib.nullcontext() if admission is None else admitting_behind(admission)):
+            with (contextlib.nullcontext() if admission is None else admitting_behind(admission),
+                  _yielding(), enter(), context(), behind(settled_by),
+                  contextlib.nullcontext() if stream is None else agreeing_apart(stream)):
                 outcome = compiling() if stream is None else agreed(f"the work of {name}", compiling)
         except BaseException as failure:
             settled_by.set_exception(failure)

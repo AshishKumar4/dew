@@ -784,11 +784,20 @@ def on_compiled_together(callback: Callable[[], None]) -> None:
         callback()
 
 
+def _defer_untuned(called: str, untuned) -> None:
+    """Record an `Untuned` program on the active `picks_read` deferral list, or re-raise when none is open."""
+    from dew.nn.kernels import compiling
+
+    if (deferred := compiling.deferred_picks()) is None:
+        raise untuned
+    deferred.append(called)
+
+
 @contextlib.contextmanager
 def _batched(publishing: Callable) -> Iterator[None]:
     """Keep all owned reservations pending until compilation, loads and any pool vote succeed.
     Foreign reservations stay with their owners, and are only read once our own are published."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
 
     batch = _Batch()
 
@@ -820,8 +829,7 @@ def _batched(publishing: Callable) -> Iterator[None]:
             for index, (call, executable) in enumerate(zip(held, executables, strict=True)):
                 if executable is None:
                     call.program._released(call.key, call.pending, untuned[index])
-                    if deferred is not None:
-                        deferred.append(call.program.called)
+                    _defer_untuned(call.program.called, untuned[index])
                     continue
                 with call.enter():
                     lowered = call.kept_from[-1] if call.kept_from else call.lowered
@@ -840,7 +848,7 @@ def _batched(publishing: Callable) -> Iterator[None]:
                 call.program._released(call.key, call.pending, failure)
         raise
     took = made([(call.span, None if call.restart is None else call.restart.made) for call, _, _ in settled],
-                compiling.compile_slots().slot_limit())
+                admission.compile_slots().slot_limit())
     for (call, executable, accepted), seconds in zip(settled, took, strict=True):
         lowered = call.kept_from[-1] if call.kept_from else call.lowered
         with call.enter():
@@ -1287,9 +1295,14 @@ class OuterProgram:
                 context.run(_REQUESTED.set, None)
                 if collected is not None and joined is not None:
                     def collect_foreign() -> None:
-                        answer = pending.result()
-                        with enter():
-                            context.run(self._joined, shapes, answer, joined, args, kwargs, collected)
+                        from dew.nn.kernels import compiling
+
+                        try:
+                            answer = pending.result()
+                            with enter():
+                                context.run(self._joined, shapes, answer, joined, args, kwargs, collected)
+                        except compiling.Untuned as untuned:
+                            context.run(_defer_untuned, self.called, untuned)
                     together.waiters.append(collect_foreign)
                 if requested is not None:
                     def resolved():
@@ -1312,9 +1325,7 @@ class OuterProgram:
                 kept = (_holding(self._kept.get(shapes, ()), snapshot)
                         or self._kept_for(shapes, args, kwargs, snapshot))
             except compiling.Untuned as untuned:
-                if (deferred := compiling.deferred_picks()) is None:
-                    raise
-                deferred.append(self.called)
+                _defer_untuned(self.called, untuned)
                 return shapes_of(_visible_outputs(untuned.lowered))
             _facts.replay(kept.reads)
             collected.add(kept.digest, kept.executable)
@@ -1451,14 +1462,14 @@ class OuterProgram:
 
     def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Produced[_Kept | None], bool]:
         """Reserve a compile once. Existing callers share its future until release or invalidation, and one
-        that waits on it waits on the work behind the steps that owns it (`compiling.Behind`). Called with
+        that waits on it waits on the work behind the steps that owns it (`admission.Behind`). Called with
         interrupts held, by an owner whose release of it is armed (`_kept_for`, `_together`)."""
-        from dew.nn.kernels import compiling
+        from dew.nn.kernels import admission
 
         while True:
             with self._compiling:
                 if (pending := self._compiles.get(key)) is None:
-                    pending = self._compiles[key] = compiling.reserved()
+                    pending = self._compiles[key] = admission.reserved()
                     self._bounded()  # One bound over every compile it keeps, never letting this one go.
                     return pending, True
                 self._compiles.move_to_end(key)

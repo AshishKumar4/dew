@@ -214,7 +214,7 @@ from jax.sharding import Mesh
 from dew import _coordination
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import REMAT_POLICIES
-from dew.nn.kernels import compiling
+from dew.nn.kernels import admission
 from dew.objectives.lm.objective import LMObjective
 from dew.training.planning import FitSearch
 
@@ -245,7 +245,7 @@ def run_case(kind: str) -> dict:
     origin = search.rung_now()
     plan = dataclasses.replace(origin, modules=(obj.model.clone(remat=REMAT_POLICIES["full"]),))
     try:
-        with compiling.using_slots(compiling.CompileSlots(lambda: 2)):
+        with admission.using_slots(admission.CompileSlots(lambda: 2)):
             search.below([2], origin, plan)
     except BaseException as failure:
         heard = vars(failure).get(_coordination.HEARD)

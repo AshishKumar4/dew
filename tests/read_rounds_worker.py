@@ -122,10 +122,12 @@ def collective_admission(args) -> dict:
     peers = compiling._peer_processes(low_a)
     assert len(peers) == 2, peers
     opts = {LIMIT_EXIT: (10 - rank) << 30}
+    from dew.nn.kernels import admission
+
     tag_a = compiling._collective_tag(low_a, peers)
-    stream_a = compiling._collective_admit_stream((0, "", tag_a))
+    stream_a = admission._collective_admit_stream((0, "", tag_a))
     tag_b = compiling._collective_tag(low_b, peers)
-    stream_b = compiling._collective_admit_stream((0, "", tag_b))
+    stream_b = admission._collective_admit_stream((0, "", tag_b))
     settled = compiling.attempts([(low_a, opts)])
     assert len(settled) == 1 and settled[0].executable is not None and settled[0].error is None
     assert compiling.xla_compiled(low_b, opts) is not None

@@ -268,17 +268,17 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
     from concurrent.futures import ThreadPoolExecutor
 
     from dew.inference.engine import compiled_behind
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission
 
     asked = threading.Event()
     def slots():
         asked.set()
         return capacity
 
-    gate = compiling.CompileSlots(slots)
+    gate = admission.CompileSlots(slots)
     with gate.held():
         assert not asked.is_set()
-    with compiling.behind(compiling.Behind()), gate.held():
+    with admission.behind(admission.Behind()), gate.held():
         assert not asked.is_set()
     order = []
 
@@ -320,10 +320,10 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
     assert all(running.acquire(timeout=10) for _ in holders)
     bg_thread, _ = begun(functools.partial(compiles, "later behind"))
     waited_thread, waited_future = begun(functools.partial(compiles, "waited on"))
-    left: list[compiling.Behind[None]] = []
+    left: list[admission.Behind[None]] = []
 
     def part() -> None:
-        left.append(compiling.reserved())
+        left.append(admission.reserved())
         compiles("a part waited on")
         left[0].set_result(None)
 
@@ -1197,7 +1197,7 @@ def test_a_thread_reads_the_picks_its_own_stream_settled():
 def _hold_slot(gate, *, reserved: int = 0, collective: bool = False, behind_bg: bool = False,
                order_key: tuple[int, str, str] = (0, "", "hold")
                ) -> tuple[threading.Thread, threading.Event, threading.Event]:
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission
 
     entered, release = threading.Event(), threading.Event()
 
@@ -1207,7 +1207,7 @@ def _hold_slot(gate, *, reserved: int = 0, collective: bool = False, behind_bg: 
                 entered.set()
                 release.wait(10)
         else:
-            ctx = compiling.behind(compiling.Behind()) if behind_bg else contextlib.nullcontext()
+            ctx = admission.behind(admission.Behind()) if behind_bg else contextlib.nullcontext()
             with ctx, gate.held(reserved=reserved):
                 entered.set()
                 release.wait(10)
@@ -1238,10 +1238,10 @@ def test_compile_slots_charge_host_memory_and_order_collective_attempts():
     through one owner (draining conflicting work before collective admission and capping additional
     foreground compiles against active background slots), and `_ordered_attempts` executes multi-process
     collective compiles strictly in agreed order while overlapping local-only compiles."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
 
     mib = 1 << 20
-    gate = compiling.CompileSlots(lambda: 4, available_memory=lambda: 300 * mib)
+    gate = admission.CompileSlots(lambda: 4, available_memory=lambda: 300 * mib)
 
     # 1. Local holds 200/300 MiB -> arriving 200 MiB collective waits until local drains.
     t_loc, loc_in, loc_rel = _hold_slot(gate, reserved=200 * mib)
@@ -1272,7 +1272,7 @@ def test_compile_slots_charge_host_memory_and_order_collective_attempts():
 
     # 3. Strict CPU cap: on a 1-slot owner with 1 behind active, a foreground compile waits (no overbooking);
     # and on a 2-slot owner with 1 behind + 1 foreground active, a 2nd foreground waits.
-    one_cpu = compiling.CompileSlots(lambda: 1)
+    one_cpu = admission.CompileSlots(lambda: 1)
     tb1, b1_in, b1_rel = _hold_slot(one_cpu, behind_bg=True)
     assert b1_in.wait(5)
     tf0, fg0_in, fg0_rel = _hold_slot(one_cpu)
@@ -1302,7 +1302,7 @@ def test_compile_slots_charge_host_memory_and_order_collective_attempts():
             local_overlapped.set()
         return compiling.Attempt(None)
 
-    with compiling.using_slots(compiling.CompileSlots(lambda: 2)):
+    with admission.using_slots(admission.CompileSlots(lambda: 2)):
         settled = compiling._ordered_attempts(
             ["a", "b", "c"], (contextlib.nullcontext,) * 3, [1, 0], [2], run_stub, max_workers=2)
     assert len(settled) == 3 and col_peak[0] == 1 and col_order == ["b", "a"], (col_peak, col_order)
@@ -1315,7 +1315,7 @@ def test_compile_workers_bounds_by_host_memory_and_prefetch_compiles_and_invalid
     invalidated entries."""
     from cold_compiles import uncached
 
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
     from dew.telemetry.compiles import BACKEND
     from dew.training import ladder
     from dew.training.memory import LIMIT_EXIT, limit_exited
@@ -1338,10 +1338,10 @@ def test_compile_workers_bounds_by_host_memory_and_prefetch_compiles_and_invalid
             with contextlib.suppress(threading.BrokenBarrierError):
                 barrier.wait()
 
-    tight_slots = compiling.CompileSlots(lambda: 2, available_memory=lambda: 2 * gib)
+    tight_slots = admission.CompileSlots(lambda: 2, available_memory=lambda: 2 * gib)
     jax.monitoring.register_event_duration_secs_listener(heard)
     try:
-        with (compiling.using_slots(tight_slots),
+        with (admission.using_slots(tight_slots),
               compiling.Prefetch[str](tight_slots.slot_limit()) as prefetch):
             assert prefetch.submit("a", low_a, None) and not prefetch.submit("a", low_a, None)
             assert prefetch.submit("b", low_b, None)
@@ -1398,12 +1398,12 @@ def test_prefetch_quiesce_cancels_queued_speculation_and_submit_failure_never_ru
     from concurrent.futures import Executor
 
     from dew._coordination import produced
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
 
     mib = 1 << 20
     low_a = jax.jit(lambda x: x * 2.0 + 1.0).lower(jax.ShapeDtypeStruct((4,), jnp.float32))
     low_b = jax.jit(lambda x: jnp.sin(x) + 3.0).lower(jax.ShapeDtypeStruct((4,), jnp.float32))
-    mem_slots = compiling.CompileSlots(lambda: 3, available_memory=lambda: 300 * mib)
+    mem_slots = admission.CompileSlots(lambda: 3, available_memory=lambda: 300 * mib)
     t_hold, h_in, h_rel = _hold_slot(mem_slots, reserved=100 * mib)
     assert h_in.wait(5)
     ran_big: list[bool] = []
@@ -1416,7 +1416,7 @@ def test_prefetch_quiesce_cancels_queued_speculation_and_submit_failure_never_ru
             return compiling.Attempt(None)
 
     try:
-        with (compiling.using_slots(mem_slots),
+        with (admission.using_slots(mem_slots),
               compiling.Prefetch[str](2, compile_one=sized_compile) as queued):
             assert queued.submit("big", low_a, None)
             time.sleep(0.05)
@@ -1433,12 +1433,12 @@ def test_prefetch_quiesce_cancels_queued_speculation_and_submit_failure_never_ru
     # 250 MiB step on 300 MiB waits deterministically without deadlock, while 150 MiB step overlaps).
     ticket = mem_slots.acquire_collective(
         reserved=100 * mib, order_key=(0, "", "start"),
-        vote=compiling._collective_vote((0, "", "start"), peers=None),
+        vote=admission._collective_vote((0, "", "start"), peers=None),
     )
     worker_rel, worker_in = threading.Event(), threading.Event()
 
     def ticket_worker():
-        with compiling.using_ticket(ticket):
+        with admission.using_ticket(ticket):
             worker_in.set()
             worker_rel.wait(10)
 
@@ -1453,9 +1453,9 @@ def test_prefetch_quiesce_cancels_queued_speculation_and_submit_failure_never_ru
     # self-deadlock on its own pre-admitted ticket and must release the slot on completion.
     from dew.nn.kernels import begun, options
 
-    one_slot = compiling.CompileSlots(lambda: 1)
+    one_slot = admission.CompileSlots(lambda: 1)
     sample = jax.ShapeDtypeStruct((4,), jnp.float32)
-    with compiling.using_slots(one_slot):
+    with admission.using_slots(one_slot):
         started = begun.compiling(options.owned_program(lambda x: x * 5.0 + 2.0), sample, _pre_admit=True)
         outcome = started.attempt.result(timeout=15)
         assert outcome.executable is not None and outcome.error is None
@@ -1517,10 +1517,10 @@ def test_pooled_compiled_behind_hands_off_admission_and_begun_interrupt_releases
     never leak or prematurely release slots."""
     from dew import _coordination
     from dew.inference.engine import compiled_behind
-    from dew.nn.kernels import begun, compiling, options
+    from dew.nn.kernels import admission, begun, compiling, options
 
     mib = 1 << 20
-    slots = compiling.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib)
+    slots = admission.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib)
     release_p1, entered_p1 = threading.Event(), threading.Event()
     entered_p2, release_p2 = threading.Event(), threading.Event()
 
@@ -1535,7 +1535,7 @@ def test_pooled_compiled_behind_hands_off_admission_and_begun_interrupt_releases
             collective_bytes=250 * mib)
         return first + second
 
-    with compiling.using_slots(slots):
+    with admission.using_slots(slots):
         bg_thread, settled = compiled_behind(
             contextlib.nullcontext, two_phase_work, name="pooled-handoff", collective=True)
         try:
@@ -1563,8 +1563,8 @@ def test_pooled_compiled_behind_hands_off_admission_and_begun_interrupt_releases
     # Real sequential xla_compiled inside pooled compiled_behind on a 1-slot owner + early-return handoff.
     low_a = jax.jit(lambda x: x * 2.0 + 1.0).lower(jax.ShapeDtypeStruct((4,), jnp.float32))
     low_b = jax.jit(lambda x: jnp.sin(x) + 3.0).lower(jax.ShapeDtypeStruct((4,), jnp.float32))
-    one_slot = compiling.CompileSlots(lambda: 1)
-    with compiling.using_slots(one_slot):
+    one_slot = admission.CompileSlots(lambda: 1)
+    with admission.using_slots(one_slot):
         t_seq, f_seq = compiled_behind(
             contextlib.nullcontext,
             lambda: (compiling.xla_compiled(low_a, None), compiling.xla_compiled(low_b, None)),
@@ -1580,28 +1580,28 @@ def test_pooled_compiled_behind_hands_off_admission_and_begun_interrupt_releases
 
     sample = jax.ShapeDtypeStruct((4,), jnp.float32)
     _sweep_slot_interrupts(
-        one_slot, (compiling.CompileSlots.acquire,),
+        one_slot, (admission.CompileSlots.acquire,),
         lambda _step: one_slot.acquire(reserved=64 * mib).release(),
     )
 
     def ordered_foreground(_step: int) -> None:
-        with compiling.using_slots(one_slot):
+        with admission.using_slots(one_slot):
             compiling._ordered_attempts(
                 ["c"], (contextlib.nullcontext,), [0], [], lambda _tag: compiling.Attempt(None),
                 collective_bytes=64 * mib)
 
     _sweep_slot_interrupts(
-        one_slot, (compiling._ordered_attempts, compiling.CompileSlots.acquire_collective),
+        one_slot, (compiling._ordered_attempts, admission.CompileSlots.acquire_collective),
         ordered_foreground)
 
     def pre_admitted_begun(step: int) -> None:
         prog = options.owned_program(lambda x, offset=step: x * 5.0 + offset)
-        with compiling.using_slots(one_slot):
+        with admission.using_slots(one_slot):
             begun.compiling(prog, sample, _pre_admit=True)
 
     _coordination.work_finished()
     _sweep_slot_interrupts(
-        one_slot, (begun.compiling, compiling.CompileSlots.acquire_collective, _coordination.begun_behind),
+        one_slot, (begun.compiling, admission.CompileSlots.acquire_collective, _coordination.begun_behind),
         pre_admitted_begun,
     )
 
@@ -1678,10 +1678,10 @@ def test_two_rank_pooled_phase_transition_avoids_opposite_order_deadlock_and_ram
     """On two 300-MiB ranks, foreground `held_collective` (`150 MiB`) and pooled `Admission` (`100 -> 250`)
     share `CompileSlots.acquire_collective` so opposite-order arrival resolves without deadlocking at either
     2-rank XLA rendezvous or exceeding 300 MiB on either rank."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
 
     mib = 1 << 20
-    rank_slots = [compiling.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(2)]
+    rank_slots = [admission.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(2)]
     peaks = [0, 0]
     p1_bar, fg_bar, p2_bar = (threading.Barrier(2, timeout=5) for _ in range(3))
     r1_fg_entered, r0_holding_p2 = threading.Event(), threading.Event()
@@ -1704,12 +1704,12 @@ def test_two_rank_pooled_phase_transition_avoids_opposite_order_deadlock_and_ram
 
     def run_rank(rank: int) -> None:
         gate = rank_slots[rank]
-        admission = compiling.Admission(
+        bg_admission = admission.Admission(
             force_collective=True, order_key=(1, "scoring-behind/0"), agree_all=make_bg_vote(rank))
 
         def bg_work() -> None:
             try:
-                with compiling.using_slots(gate), compiling.admitting_behind(admission):
+                with admission.using_slots(gate), admission.admitting_behind(bg_admission):
                     compiling._ordered_attempts(
                         ["p1"], (contextlib.nullcontext,), [0], [],
                         _rendezvous_attempt(gate, peaks, rank, p1_bar,
@@ -1724,7 +1724,7 @@ def test_two_rank_pooled_phase_transition_avoids_opposite_order_deadlock_and_ram
         bg = threading.Thread(target=bg_work)
         bg.start()
         try:
-            admission.ready.ended(5)
+            bg_admission.ready.ended(5)
             if rank == 0:
                 assert r0_holding_p2.wait(5)
             with gate.held_collective(reserved=150 * mib, order_key=(0, "", "fg"),
@@ -1751,7 +1751,7 @@ def test_two_rank_pooled_phase_transition_avoids_opposite_order_deadlock_and_ram
 def test_ordered_attempts_threaded_interrupt_keeps_live_workers_ticket():
     """Interrupting `submitted`'s `ThreadPoolExecutor` join during a threaded `meanwhile` call must keep the
     live worker's `SlotTicket` held until the worker itself exits, then release it cleanly."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
 
     mib = 1 << 20
     worker_in, worker_rel, worker_done = threading.Event(), threading.Event(), threading.Event()
@@ -1768,9 +1768,9 @@ def test_ordered_attempts_threaded_interrupt_keeps_live_workers_ticket():
         assert worker_in.wait(5)
         raise KeyboardInterrupt
 
-    live_slots = compiling.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib)
+    live_slots = admission.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib)
     try:
-        with (compiling.using_slots(live_slots), an_interrupt_at(0, threading.Thread.join),
+        with (admission.using_slots(live_slots), an_interrupt_at(0, threading.Thread.join),
               pytest.raises(KeyboardInterrupt)):
             compiling._ordered_attempts(
                 ["live"], (contextlib.nullcontext,), [0], [], live_worker,
@@ -1791,10 +1791,10 @@ def test_two_concurrent_pooled_streams_order_first_and_later_phases_without_dead
     resolve opposite-order first-ticket contention (`200+200 > 300`), overlap in XLA when fitting
     (`100+150 <= 300`), and resolve later-phase contention (`250+250 > 300`), and two concurrent foreground
     pooled callers likewise resolve opposite-order contention through `CompileSlots.acquire_collective`."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
 
     mib = 1 << 20
-    rank_slots = [compiling.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(2)]
+    rank_slots = [admission.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(2)]
     peaks = [0, 0]
     r0_b_held, r1_a_held = threading.Event(), threading.Event()
     a1_bar, b1_bar = threading.Barrier(2, timeout=5), threading.Barrier(2, timeout=5)
@@ -1815,18 +1815,18 @@ def test_two_concurrent_pooled_streams_order_first_and_later_phases_without_dead
                 assert r0_b_held.wait(5)
             elif rank == 1 and stream.endswith("/1"):
                 assert r1_a_held.wait(5)
-            first_adm = compiling.Admission(
+            first_adm = admission.Admission(
                 force_collective=True, order_key=(1, stream), agree_all=rank_vote)
-            with compiling.using_slots(gate), compiling.admitting_behind(first_adm):
+            with admission.using_slots(gate), admission.admitting_behind(first_adm):
                 compiling._ordered_attempts(
                     ["first"], (contextlib.nullcontext,), [0], [],
                     _rendezvous_attempt(
                         gate, peaks, rank, first_bar, order=order, order_lock=order_lock,
                         label=f"first:{stream}" if rank == 0 else None),
                     collective_bytes=200 * mib)
-            overlap = compiling.Admission(
+            overlap = admission.Admission(
                 force_collective=True, order_key=(1, stream), agree_all=rank_vote)
-            with compiling.using_slots(gate), compiling.admitting_behind(overlap):
+            with admission.using_slots(gate), admission.admitting_behind(overlap):
                 compiling._ordered_attempts(
                     ["fit"], (contextlib.nullcontext,), [0], [],
                     _rendezvous_attempt(gate, peaks, rank, fit_bar), collective_bytes=fit_bytes)
@@ -1864,10 +1864,10 @@ def test_foreground_collectives_order_opposite_arrivals_across_overlapping_meshe
     """Two concurrent foreground pooled meshes on overlapping ranks `{0,1,2}` and `{1,2,3}` arriving in
     opposite orders on shared ranks 1 and 2 (`200+200 > 300 MiB`) resolve deterministically via
     `_ordered_attempts` -> `acquire_collective` without deadlocking or exceeding 300 MiB."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
 
     mib = 1 << 20
-    rank_slots = [compiling.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(4)]
+    rank_slots = [admission.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(4)]
     peaks = [0, 0, 0, 0]
     r1_b_held, r2_a_held = threading.Event(), threading.Event()
     fa_bar, fb_bar = threading.Barrier(3, timeout=5), threading.Barrier(3, timeout=5)
@@ -1885,7 +1885,7 @@ def test_foreground_collectives_order_opposite_arrivals_across_overlapping_meshe
                 assert r1_b_held.wait(5)
             elif rank == 2 and tag == "fg_b":
                 assert r2_a_held.wait(5)
-            with compiling.using_slots(gate):
+            with admission.using_slots(gate):
                 compiling._ordered_attempts(
                     [tag], (contextlib.nullcontext,), [0], [],
                     _rendezvous_attempt(gate, peaks, rank, barrier, order=fg_order, order_lock=fg_lock,
@@ -1952,11 +1952,11 @@ def test_asymmetric_head_of_line_admission_and_limit_independent_rendezvous_stre
     collective is parked as globally ineligible on both ranks so a fitting 100-MiB higher-key collective
     commits everywhere without head-of-line blocking, and production admission stream naming ignores
     rank-local `LIMIT_EXIT` options while distinguishing overlapping peer subsets."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
     from dew.training.memory import LIMIT_EXIT
 
     mib = 1 << 20
-    pair_slots = [compiling.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(2)]
+    pair_slots = [admission.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(2)]
     peaks = [0, 0]
     errors: list[BaseException] = []
     r1_thread, r1_entered, r1_release = _hold_slot(pair_slots[1], reserved=150 * mib)
@@ -1984,7 +1984,7 @@ def test_asymmetric_head_of_line_admission_and_limit_independent_rendezvous_stre
             != compiling.option_key(low, {LIMIT_EXIT: 8 << 30}))
     tag_a, tag_b = compiling._collective_tag(low, (0, 1)), compiling._collective_tag(low, (1, 2))
     assert tag_a and tag_a != tag_b
-    assert compiling._collective_admit_stream((0, "", tag_a)) != compiling._collective_admit_stream(
+    assert admission._collective_admit_stream((0, "", tag_a)) != admission._collective_admit_stream(
         (0, "", tag_b))
 
 
@@ -1993,10 +1993,10 @@ def test_commit_during_vote_reconciles_eligibility_without_stale_veto():
     `big` votes `fits_committed=True`, and the peer commits *during* `big`'s vote, `big` reconciles
     eligibility immediately instead of parking with stale `eligible=True` on idle Rank 0, so a fitting
     100-MiB `small` on `{0,1}` commits while the 150-MiB peer is still active."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission
 
     mib = 1 << 20
-    slots = [compiling.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(3)]
+    slots = [admission.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(3)]
     peaks = [0, 0, 0]
     errors: list[BaseException] = []
     p_tentative, allow_p_commit, p_committed = threading.Event(), threading.Event(), threading.Event()
@@ -2052,7 +2052,7 @@ def test_deviceless_multihost_single_basis_ram_and_signal_wake():
     import numpy as np
 
     from dew._coordination import Produced
-    from dew.nn.kernels import compiling, generation
+    from dew.nn.kernels import admission, compiling, generation
 
     # 1. Row 21188 & 21197: multi-host deviceless `compile_only_gpus(..., hosts=2)` compiles locally on 1
     # process, and `CompileSlots.acquire` has no local collective bypass.
@@ -2063,14 +2063,14 @@ def test_deviceless_multihost_single_basis_ram_and_signal_wake():
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
         low_mh = jax.jit(lambda a: a @ a).trace(x).lower(lowering_platforms=("cuda",))
     assert compiling._peer_processes(low_mh) == () and not compiling.is_collective(low_mh)
-    assert "collective" not in inspect.signature(compiling.CompileSlots.acquire).parameters
+    assert "collective" not in inspect.signature(admission.CompileSlots.acquire).parameters
 
     # 2. Row 21194: single-basis RAM budget avoids double-charging active compile RSS, deducts external
     # memory shrinks before active compiles allocate their peak, and never credits retained RSS of a
     # completed compile to a still-running sibling.
     mib = 1 << 20
     live_free, proc_rss = [400 * mib], [100 * mib]
-    mem_slots = compiling.CompileSlots(
+    mem_slots = admission.CompileSlots(
         lambda: 4, available_memory=lambda: live_free[0], process_memory=lambda: proc_rss[0])
     t_a, a_in, a_rel = _hold_slot(mem_slots, reserved=150 * mib)
     assert a_in.wait(5)
@@ -2092,7 +2092,7 @@ def test_deviceless_multihost_single_basis_ram_and_signal_wake():
     # External shrink before active compile peaks (480 MiB baseline, A reserves 300 with 0 RSS spent,
     # sibling takes 120 -> 360 live): 180 MiB B must block (300 + 180 > 360) while 60 MiB D fits.
     ext_free, ext_rss = [480 * mib], [100 * mib]
-    ext_slots = compiling.CompileSlots(
+    ext_slots = admission.CompileSlots(
         lambda: 4, available_memory=lambda: ext_free[0], process_memory=lambda: ext_rss[0])
     ta2, a2_in, a2_rel = _hold_slot(ext_slots, reserved=300 * mib)
     assert a2_in.wait(5)
@@ -2119,7 +2119,7 @@ def test_deviceless_multihost_single_basis_ram_and_signal_wake():
         killer.cancel()
         pending.set_result(None)
 
-    one_slot = compiling.CompileSlots(lambda: 1)
+    one_slot = admission.CompileSlots(lambda: 1)
     t_block, block_in, block_rel = _hold_slot(one_slot)
     assert block_in.wait(5)
     killer2 = threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGINT))
@@ -2138,11 +2138,11 @@ def test_collective_prefetch_overlaps_and_cancels_pre_xla_across_ranks():
     """`Prefetch.submit` admits collective speculative compiles through `acquire_collective` when budget
     fits and aborts queued collective prefetches across ranks via agreed pre-XLA cancellation on `quiesce()`
     without deadlocking peers (row 21198)."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
 
     mib = 1 << 20
     low_cpu = jax.jit(lambda a: a + 1.0).lower(jax.ShapeDtypeStruct((4,), jnp.float32))
-    rank_slots = [compiling.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(2)]
+    rank_slots = [admission.CompileSlots(lambda: 2, available_memory=lambda: 300 * mib) for _ in range(2)]
     fit_vote, _ = _two_rank_stream_vote()
     fit_bar = threading.Barrier(2, timeout=5)
     fit_out: list[compiling.Attempt | None] = [None, None]
@@ -2155,7 +2155,7 @@ def test_collective_prefetch_overlaps_and_cancels_pre_xla_across_ranks():
             worker.join(10)
 
     def run_fit(rank: int) -> None:
-        with (compiling.using_slots(rank_slots[rank]),
+        with (admission.using_slots(rank_slots[rank]),
               compiling.Prefetch[str](
                   2, compile_one=lambda _l, _o: (fit_bar.wait(), compiling.Attempt(None))[1],
                   agree_all=fit_vote(rank)) as pf):
@@ -2173,7 +2173,7 @@ def test_collective_prefetch_overlaps_and_cancels_pre_xla_across_ranks():
     compiled_cancelled: list[int] = []
 
     def run_cancel(rank: int) -> None:
-        with (compiling.using_slots(rank_slots[rank]),
+        with (admission.using_slots(rank_slots[rank]),
               compiling.Prefetch[str](
                   2, compile_one=lambda _l, _o: (compiled_cancelled.append(rank), compiling.Attempt(None))[1],
                   agree_all=cancel_vote(rank)) as pf):

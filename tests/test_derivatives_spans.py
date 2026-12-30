@@ -1334,11 +1334,13 @@ def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
     from dew.nn.kernels import generation, options, tuning
     from dew.nn.sharding import placing
 
-    # 1. `loop_gathering.read_dtypes` hits `_READS` across remat rungs, and `_facts.stated` preserves flat
-    # plain tuples without copying.
+    # 1. `loop_gathering.read_dtypes` keys via `forward_module_key`: shares `_READS` across backward-only
+    # remat changes (`save_dot_except_mlp` vs `save_qkv_proj`) while distinguishing forward-affecting remat
+    # policies (`minimal_with_context`) and tracing the actual configured `remat`.
     model = CausalTransformer(
         vocab_size=32, emb_features=16, num_layers=2, num_heads=2, mlp_features=32, max_seq_len=8,
-        loop=Loop(steps=2, layers=(0, 2), gathered=True), dtype=jnp.bfloat16)
+        loop=Loop(steps=2, layers=(0, 2), gathered=True), dtype=jnp.bfloat16,
+        remat=REMAT_POLICIES["save_dot_except_mlp"])
     mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
     tokens = jnp.zeros((2, 8), jnp.int32)
     variables = unboxed(model.init(jax.random.key(0), tokens))
@@ -1348,9 +1350,12 @@ def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
         jax.jit(jax.grad(lambda p: jnp.mean(model.apply(p, tokens, train=True)))).trace(sharded)
         count_after_first = len(loop_gathering._READS)
         assert count_after_first >= 1
-        rematted = model.clone(remat=REMAT_POLICIES["full"])
-        jax.jit(jax.grad(lambda p: jnp.mean(rematted.apply(p, tokens, train=True)))).trace(sharded)
+        same_fwd = model.clone(remat=REMAT_POLICIES["save_qkv_proj"])
+        jax.jit(jax.grad(lambda p: jnp.mean(same_fwd.apply(p, tokens, train=True)))).trace(sharded)
         assert len(loop_gathering._READS) == count_after_first
+        diff_fwd = model.clone(remat=REMAT_POLICIES["minimal_with_context"])
+        jax.jit(jax.grad(lambda p: jnp.mean(diff_fwd.apply(p, tokens, train=True)))).trace(sharded)
+        assert len(loop_gathering._READS) == count_after_first + 1
     flat = ("layers_0", "mlp", 0)
     assert _facts.stated(flat) is flat
 

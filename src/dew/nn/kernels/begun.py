@@ -52,7 +52,7 @@ def compiling(program: OuterProgram, *args, _pre_admit: bool | None = None, **kw
     saying so (`dew._coordination.begun_behind`), so a run refused or stopped before taking it exits once
     the compile ends, never through a compile XLA's exit tears down under it. A program a block hands
     compiled (`taking`: a file of programs compiled ahead) is that executable, its thread none."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
 
     pallas_backends_imported()
     # Dew's program's trace, the launches it refused and the facts it read, its lowering taken by (`_holds`).
@@ -65,9 +65,9 @@ def compiling(program: OuterProgram, *args, _pre_admit: bool | None = None, **kw
     policy = compiler_policy(compiling.overrides(lowered, None))
     options_key = compiling.option_key(lowered, None)
     if (ahead := taken(lowered, None)) is not None:
-        return Compiling(program, abstract, lowered, compiling.Behind.settled(compiling.Attempt(ahead())),
+        return Compiling(program, abstract, lowered, admission.Behind.settled(compiling.Attempt(ahead())),
                          offline, policy, options_key=options_key, refused=refused, reads=reads)
-    attempt = compiling.Behind()
+    attempt = admission.Behind()
     admit_now = compiling.is_collective(lowered) if _pre_admit is None else _pre_admit
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context, enter = contextvars.copy_context(), _cache.carried()
@@ -83,7 +83,7 @@ def compiling(program: OuterProgram, *args, _pre_admit: bool | None = None, **kw
     with interrupts_held():
         ticket = None
         if admit_now:
-            slots = compiling.compile_slots()
+            slots = admission.compile_slots()
             ticket = slots.acquire_for_lowered(lowered, None)
 
         def attempted() -> None:
@@ -91,9 +91,9 @@ def compiling(program: OuterProgram, *args, _pre_admit: bool | None = None, **kw
             try:
                 with enter():
                     def _run():
-                        with (_facts.detached(), compiling.behind(attempt),
+                        with (_facts.detached(), admission.behind(attempt),
                               contextlib.nullcontext() if ticket is None
-                              else compiling.using_ticket(ticket)):
+                              else admission.using_ticket(ticket)):
                             return compiling.attempted(lowered, None)
 
                     attempt.set_result(context.run(_run))

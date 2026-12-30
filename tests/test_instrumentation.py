@@ -874,7 +874,7 @@ def test_an_interrupt_at_each_point_of_a_programs_first_compile_leaves_a_later_c
     (row 20854's review: from Python 3.14 one landing as the compile point's lock was taken left it taken,
     and every later call waited for ever; one landing between a settling's commits left an executable kept
     whose reservation was gone, and the next call raised)."""
-    from dew.nn.kernels import compiling, options
+    from dew.nn.kernels import admission, compiling, options
     from dew.nn.kernels.options import OuterProgram
 
     def called(held: OuterProgram, x: jax.Array, ran: list[jax.Array]) -> None:
@@ -882,7 +882,7 @@ def test_an_interrupt_at_each_point_of_a_programs_first_compile_leaves_a_later_c
 
     x = jnp.ones((4, 4))
     sweep = (OuterProgram._kept_for, OuterProgram._reserved, OuterProgram._settle, OuterProgram._released,
-             compiling.xla_compiled, inspect.unwrap(compiling.CompileSlots.held),
+             compiling.xla_compiled, inspect.unwrap(admission.CompileSlots.held),
              inspect.unwrap(compiling.InFlight.compiling))
     landing = 0
     while True:
@@ -914,18 +914,18 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
     held (row 20854's review: a wait let in as it handed off the slots' lock, from Python 3.14, left the
     lock let go, and its block's end raised for a lock it no longer held, its count of waits off)."""
     from dew import _waits
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission
 
-    def took(slots: compiling.CompileSlots, taken: threading.Event, release: threading.Event) -> None:
+    def took(slots: admission.CompileSlots, taken: threading.Event, release: threading.Event) -> None:
         with slots.held():
             taken.set()
             release.wait(60)
 
-    def waiting(slots: compiling.CompileSlots) -> bool:
+    def waiting(slots: admission.CompileSlots) -> bool:
         wake = _waits.installed()
-        return wake is not None and wake._on is compiling._CHANGED and slots._waiting > 0
+        return wake is not None and wake._on is admission._CHANGED and slots._waiting > 0
 
-    def let_go(slots: compiling.CompileSlots, release: threading.Event, over: threading.Event,
+    def let_go(slots: admission.CompileSlots, release: threading.Event, over: threading.Event,
                calls: list[int], gated: list[int | None]) -> None:
         # Once the wait blocks on its SignalWake, the event it got there at; the slot let go only where the
         # wait has not ended by itself, an interrupt before it having landed there.
@@ -937,13 +937,13 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
 
     landing = 0
     while True:
-        slots = compiling.CompileSlots(lambda: 1)
+        slots = admission.CompileSlots(lambda: 1)
         taken, release, over, gated = threading.Event(), threading.Event(), threading.Event(), []
         other = threading.Thread(target=took, args=(slots, taken, release), daemon=True)
         other.start()
         assert taken.wait(60)
-        waits = (inspect.unwrap(compiling.CompileSlots.held), compiling.CompileSlots.acquire,
-                 compiling._waited_for)
+        waits = (inspect.unwrap(admission.CompileSlots.held), admission.CompileSlots.acquire,
+                 admission._waited_for)
         with an_interrupt_at(landing, *waits) as calls:
             threading.Thread(
                 target=let_go, args=(slots, release, over, calls, gated), daemon=True
@@ -1231,9 +1231,9 @@ def test_an_interrupt_kept_as_a_compile_begins_lands_at_its_wait_for_a_slot_anot
     and leaves the slots as they were (the review of row 20854's head: kept by the outer hold alone, it
     waited for that hold's end, the compile blocked until the other let its slot go)."""
     from dew._interrupts import interrupts_held
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission
 
-    slots, taken, release = compiling.CompileSlots(lambda: 1), threading.Event(), threading.Event()
+    slots, taken, release = admission.CompileSlots(lambda: 1), threading.Event(), threading.Event()
 
     def took() -> None:
         with slots.held():

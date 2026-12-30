@@ -945,9 +945,11 @@ def test_compiled_together_with_collecting_compiles_in_parallel_preserves_mesh_s
                 if party == 0:
                     met.abort()
 
+    from dew.nn.kernels import admission
+
     jax.monitoring.register_event_duration_secs_listener(heard)
     try:
-        with (compiling.using_slots(compiling.CompileSlots(lambda: 2)),
+        with (admission.using_slots(admission.CompileSlots(lambda: 2)),
               jax.set_mesh(mesh), options.compiled_together()):
             with options.collecting() as parallel:
                 y_par = f1(placed)
