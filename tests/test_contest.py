@@ -26,7 +26,7 @@ from dew.checkpoints import Checkpoints
 from dew.data import Memory, Phase as DataPhase, Steps, phases
 from dew.data.compile import compile
 from dew.data.dataset import Loader
-from dew.distributed.batches import shard_batch
+from dew.distributed.batches import batch_signature, shard_batch
 from dew.state import Open, TrainState, update_open
 from dew.telemetry.records import StepCompiled
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced, contest as contests
@@ -416,6 +416,11 @@ def test_a_deferred_challengers_compile_is_the_fits_own_and_recorded_as_a_compil
                       Deferred(1.5, compile_finer, lambda: True))
     run = _held(contest, 1)
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0))
+    # Its batches placed whole while its challenger's reads are unknown (`contest.placing`).
+    signature = batch_signature({"x": np.zeros((8, FEATURES), np.float32)})
+    run.reads = {trainer.phase_passes.key(signature): (False,)}
+    contests.placing(trainer, run, signature)
+    assert run.reads == {}, run.reads
     state, _ = _run(contest, len(ALONE))
     made = run.compiled.made
     compiled = contests.challenger_compiled(trainer, run, "signature", state, None)
