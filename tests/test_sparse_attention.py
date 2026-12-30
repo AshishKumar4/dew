@@ -720,6 +720,40 @@ def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(hel
         binary.kernel for binary in found]
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("held", ["rows a data axis splits", "lanes sharing them"])
+def test_an_indexers_launch_reads_each_rows_own_offset_beside_its_rows(held):
+    """`summed_agreements` of bf16 queries over four rows' own keys, each row's slice of 256 from an offset of
+    its own `[4]`, lowered for B300s: on rows a data axis of two splits, each shard's launch reads its own
+    rows' offsets `[2]` beside its rows (`sparse_selection._launched`), never every row's; mapped over two
+    lanes of their own keys sharing those offsets (`jax.vmap`, the offsets unmapped), the one launch over
+    both lanes' rows reads each folded row's own `[8]` (`sparse_selection._offset_rows`), the offsets
+    repeated over the lanes."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.sparse_selection import summed_agreements
+
+    def scored(query, keys, offset):
+        return summed_agreements(query, keys, 0.125, offset=offset, window_count=256)
+
+    offset = jax.ShapeDtypeStruct((4,), jnp.int32)
+    if held == "rows a data axis splits":
+        operands = (jax.ShapeDtypeStruct((4, 512, 8, 64), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((4, 1024, 64), jnp.bfloat16), offset)
+        split = Expected((("data", 2),), (PartitionSpec("data"),) * 3, frozenset())
+        lowered, expected = lowered_for(jax.jit(scored), operands, "sm103", split), (2,)
+    else:
+        operands = (jax.ShapeDtypeStruct((2, 4, 512, 8, 64), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((2, 4, 1024, 64), jnp.bfloat16), offset)
+        lowered = lowered_for(jax.vmap(scored, in_axes=(0, 0, None)), operands, "sm103")
+        expected = (8,)
+    (call,) = [each for each in kernel_calls(lowered, unrun=True) if each.name.startswith("indexer_scores")]
+    offsets = [shape for shape, kind in call.signature[0] if kind == "i32" and len(shape) == 1]
+    assert offsets == [expected], call.signature
+
+
 @pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
 def test_the_keys_an_indexer_scores_at_each_rows_own_offset_are_each_rows_slice(paged):
     """The keys an indexer's scores read (`taken_keys`, its launch's decomposition's) over two rows of 96
