@@ -461,7 +461,7 @@ def opened[Opened: pygrain.DatasetIterator](reader: Opened, read: object, advanc
     way a part a repeat reopens reads its own next passes, as a part the repeat holds open throughout its
     pass is moved on by the repeat's rewind (`rewound`)."""
     if advancing and read is not None:
-        reader.set_state(_placed(reader.get_state(), _following(read)))
+        reader.set_state(record(_placed(reader.get_state(), _following(read)), "a reopened part's position"))
     return reader
 NUMBERS = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == COUNT)
 BY_KIND = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == KINDS)
