@@ -272,7 +272,8 @@ def _pulled_back(attended):
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("read", ["runs beside cross documents", "packed bits beside its own documents",
-                                  "runs a tensor axis splits by rows"])
+                                  "runs a tensor axis splits by rows", "causal runs beside cross documents",
+                                  "windowed runs beside cross documents"])
 def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read):
     """An xla attention call whose queries' and keys' positions an Explicit mesh splits over a tensor axis of
     two beside a sequence axis of one: the keys come whole and the queries keep their split, and so do the
@@ -281,7 +282,10 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
     gathered whole beside the queries each device keeps: a call's documents as `segment_ids` beside the keys'
     own `key_segment_ids` are its cross documents too, paired before either is placed (here the keys' given
     whole, so a gather of documents is the queries'); and runs given split by their rows over that tensor
-    axis come to their queries' split, the axis off their rows, never on two dimensions. It computes what the
+    axis come to their queries' split, the axis off their rows, never on two dimensions. A causal or windowed
+    cross call of no slots places each query among its document's keys by its rank among the document's
+    queries (`documents.aligned_places`), which reads every query's document of its row: those come whole for
+    the ranks alone, laid back on the queries each device keeps, its runs never gathered. It computes what the
     call off any mesh does, forward and back."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
@@ -301,11 +305,14 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
     words = jnp.asarray(np.broadcast_to(bits.T.astype(np.uint32).view(np.int32), (2, 2, 64)))
     packed = read.startswith("packed")
 
+    ranked = read.startswith(("causal", "windowed"))
+
     def attended(query, key, value, documents, keyed, runs, slots):
         return attention.scaled_dot_product_attention(
             query, key, value, segment_ids=documents, key_segment_ids=None if packed else keyed,
-            key_runs=attention_masks.KeyBits(runs) if packed else runs, query_slots=None if packed else slots,
-            implementation="xla")
+            key_runs=attention_masks.KeyBits(runs) if packed else runs,
+            query_slots=None if packed or ranked else slots, causal=ranked,
+            sliding_window=8 if read.startswith("windowed") else None, implementation="xla")
 
     pulled = _pulled_back(attended)
 
@@ -319,9 +326,9 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
         split = NamedSharding(mesh, PartitionSpec(None, positions))
         held = (*(jax.device_put(each, split) for each in (query, key, value, documents)),
                 jax.device_put(documents, NamedSharding(mesh, PartitionSpec())))
-        laid = {"runs beside cross documents": split, "runs a tensor axis splits by rows": NamedSharding(
-            mesh, PartitionSpec("tensor")), "packed bits beside its own documents": NamedSharding(
-            mesh, PartitionSpec(None, None, positions))}[read]
+        laid = {"runs a tensor axis splits by rows": NamedSharding(mesh, PartitionSpec("tensor")),
+                "packed bits beside its own documents": NamedSharding(
+                    mesh, PartitionSpec(None, None, positions))}.get(read, split)
         held = (*held, jax.device_put(read_runs, laid), jax.device_put(slots, split))
         step = jax.jit(pulled)
         found = step(*held)
@@ -331,7 +338,7 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
     assert found[0].sharding.spec[1] == "tensor", found[0].sharding
     gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
                 if op.opcode.startswith("all-gather")]
-    queries_own = {words.shape} if packed else {runs.shape, documents.shape}
+    queries_own = {words.shape} if packed else {runs.shape} if ranked else {runs.shape, documents.shape}
     assert not queries_own & set(gathered), gathered
 
 
