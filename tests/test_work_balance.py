@@ -1014,9 +1014,13 @@ def test_a_balance_reads_packed_rows_work_by_the_names_they_reach_the_batch_hold
     assert balance.balance_rules(chain)["balance_fields"] == WorkBalance.CARRIED
 
 
-def unpickled(record: bytes) -> dict:
-    """A row held as its pickled bytes, read back."""
-    return pickle.loads(record)
+@dataclasses.dataclass(frozen=True)
+class Unpickled(pygrain.MapTransform):
+    """A row held as its pickled bytes, read back: a transform of the element as it is, which a record
+    step of named fields is not."""
+
+    def map(self, element: bytes) -> dict:
+        return pickle.loads(element)
 
 
 @pytest.mark.parametrize("held", ["missing", "bytes"])
@@ -1029,7 +1033,7 @@ def test_a_balanced_memory_read_whose_first_slot_states_no_columns_deals_its_row
     record, and the read refused)."""
     lengths = drawn(32, 3)
     read = (Pipeline(Memory([None, *rows(lengths)])) if held == "missing" else Pipeline(
-        Memory([pickle.dumps(each) for each in rows(lengths)])).map(unpickled, identity="unpickled@1"))
+        Memory([pickle.dumps(each) for each in rows(lengths)])).map(Unpickled()))
     balanced = read.batch(4, balance=WorkBalance(steps=2))
     assert balance.arriving_work(balanced) == balance.RowWork("text")
     assert balance.balance_rules(balanced) == {"balance": WorkBalance.DEALING}
