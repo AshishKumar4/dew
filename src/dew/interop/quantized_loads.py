@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -110,6 +111,10 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
     return scheme.apply(model), {**variables, QUANTIZATION: held}
 
 
+_LAYER = re.compile(r"\.layers\.(\d+)\.")
+"""The decoder layer a stored tensor's name numbers."""
+
+
 class Rounded(NamedTuple):
     """The input rows a model rounds as it runs, at scales formed of them: the format
     (`dew.nn.coded_rows.row_format`) of each expert layer's, by its index, and of each Linear's, by its scope
@@ -123,20 +128,27 @@ def declared_rounding(layouts: tuple[WeightLayout, ...], codec: SourceQuantizati
                       names: Collection[str]) -> Rounded:
     """The input rows a source's config declares rounded as its model runs (`SourceQuantization.input_rows`):
     those of each weight it stores quantized, by its stored `names`, a routed expert's in its layer's format.
-    A layer it leaves dense reads its input as it is, whatever the scheme. An expert bank of Inkling 2's with
-    a factor an expert is NVFP4 and any other MXFP8 (`codecs.inkling2_bank`; vLLM's `Inkling2Experts` at
-    627372b04)."""
+    A layer it leaves dense reads its input as it is, whatever the scheme. Inkling 2 stores a layer's experts
+    as banks (`codecs.inkling2_bank`), whose layouts are each expert's, so its layer is the one its name
+    numbers: NVFP4 where it holds a factor an expert, else MXFP8 (vLLM's `Inkling2Experts` at 627372b04)."""
     experts, linears = {}, {}
-    for layout in layouts if codec is not None else ():
-        assert codec is not None
-        form = codec.input_rows(layout.name)
-        if form is None or not any(part in names for part in codec.partners(layout.name)):
+    if codec is None:
+        return Rounded(experts, linears)
+    declared, partners = codec.input_rows, codec.partners
+
+    def form_of(name: str) -> str | None:
+        return declared(name) if any(part in names for part in partners(name)) else None
+
+    for name in filter(inkling2_bank, names):
+        if form_of(name) is not None:
+            numbered = _LAYER.search(name)
+            assert numbered is not None, f"{name} is a decoder layer's bank"
+            experts[int(numbered[1])] = "nvfp4" if name + "_amax" in names else "mxfp8"
+    for layout in layouts:
+        if (form := form_of(layout.name)) is None:
             continue
-        bank = inkling2_bank(layout.name)
-        if bank:
-            form = "nvfp4" if layout.name + "_amax" in names else "mxfp8"
         for path in layout.paths:
-            if bank or layout.expert_index is not None:
+            if layout.expert_index is not None:
                 experts.update({int(part.removeprefix(LAYERS)): form for part in path
                                 if part.startswith(LAYERS)})
             elif path[-1] == "kernel":
