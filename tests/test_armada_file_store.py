@@ -54,17 +54,35 @@ def test_a_baseline_listing_never_returns_the_readable_part_of_an_unreadable_pre
         list(store.keys("baseline/"))
 
 
-def test_a_version_whose_bytes_have_not_come_is_unavailable_and_read_once_they_have(tmp_path):
-    """A mount names a version, its size right, before its bytes have come: a record of zeros read as one
-    ended the task that parsed it."""
+@pytest.mark.parametrize("body", [bytes(4096), b"one" * 1000, json.dumps(["row"] * 5000).encode()],
+                         ids=["all zero", "kept as it is", "kept compressed"])
+def test_a_version_is_read_once_all_its_bytes_have_come_and_never_before(tmp_path, body):
+    """A mount names a version, its size right, before all its bytes have come, zeros for the rest: a record
+    read so ended the task that parsed it. An object of zeros is one as any other."""
+    store = FileStore(tmp_path)
+    store.put("records/a", b"an earlier version")
+    store.put("records/a", body)
+    version = max(path for path in store.versions("records/a").iterdir() if path.name.isdigit())
+    written = version.read_bytes()
+    for come in {0, 1, len(written) // 2, len(written) - 1}:
+        partly = written[:come] + bytes(len(written) - come)
+        version.write_bytes(partly)
+        if partly == written:
+            continue
+        with pytest.raises(r2.Unavailable):
+            store.get("records/a")
+    version.write_bytes(written)
+    assert store.get("records/a") == body
+
+
+def test_a_version_from_before_digests_is_read_as_it_is(tmp_path):
     store = FileStore(tmp_path)
     store.put("records/a", b"one")
-    [version] = [path for path in store.versions("records/a").iterdir() if path.name.isdigit()]
-    version.write_bytes(bytes(3))
-    with pytest.raises(r2.Unavailable):
-        store.get("records/a")
-    version.write_bytes(b"one")
+    [digest] = store.versions("records/a").glob(f"*{r2.DIGEST}*")
+    digest.unlink()
     assert store.get("records/a") == b"one"
+    store.put("records/a", b"two")
+    assert store.get("records/a") == b"two"
 
 
 def test_directory_prefixes_do_not_walk_class_contents(tmp_path, monkeypatch):
