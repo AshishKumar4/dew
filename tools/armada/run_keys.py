@@ -756,9 +756,9 @@ def digest_key(commit: str) -> str:
     return f"{records.CACHE_PREFIX}-digests/{digests.VERSION}/{commit}"
 
 
-def read_tables(token: str, until: float | None = None) -> tuple[str, object] | None:
+def read_tables(token: str, until: float | None = None) -> tuple[str, dict] | None:
     """The table of module units and code digests (digests.py's `table`) kept of this checkout's commit read
-    into digests.py's UNITS and CODES, else its mainline's (records.py's `mainline`: a train's base, most of
+    into digests.py's DIGESTS, else its mainline's (records.py's `mainline`: a train's base, most of
     whose modules it holds unchanged), which a commit's own holds once a task of it kept one. Each entry is
     read for the text whose digest names it alone, so a table of another commit, kept partly, or by a task
     that raced another, makes no key wrong, and spares only the digesting of the texts it shares (a plan
@@ -778,8 +778,8 @@ def read_tables(token: str, until: float | None = None) -> tuple[str, object] | 
 
 
 def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
-    """This commit's table of module units and code digests, else its mainline's, read into digests.py's UNITS
-    and CODES (`read_tables`), and the call that keeps this commit's, grown by what this task's keys
+    """This commit's table of module units and code digests, else its mainline's, read into digests.py's
+    DIGESTS (`read_tables`), and the call that keeps this commit's, grown by what this task's keys
     digested, once they are made: a commit's every task keys its rows on the same modules' units, which each
     digested again (11.7 s of a task's 24 s outside pytest), and a train's first tasks find none of their own
     commit's kept yet. One not written costs only the digesting. Nothing where the checkout names no
@@ -790,11 +790,11 @@ def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
     read = read_tables(token, until)
     # Kept already is what this commit's own table holds alone: every other entry, its mainline's table's and
     # what this task's earlier lookups digested (its reused rows', a miss among them) among them, is kept.
-    held = digests.texts(read[1]) if read is not None and read[0] == commit else (set(), set())
+    held = read[1] if read is not None and read[0] == commit else {}
 
     def kept() -> None:
         table = digests.table()
-        if set(table["units"]) <= held[0] and set(table["codes"]) <= held[1]:
+        if table.keys() <= held.keys():
             return
         body = json.dumps(table, separators=(",", ":")).encode()
         if len(body) > records.r2.MAX_BYTES:

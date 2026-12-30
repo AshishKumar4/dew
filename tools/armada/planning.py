@@ -149,38 +149,50 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
     return answers
 
 
-def digested_once() -> None:
-    """The units and the code of each Python file of the checkout's that digests.py's UNITS and CODES lack,
-    made once, over as many processes as this one may use CPUs: those the lookups are dealt to each digested
-    every module their rows read, most of the 880 s of processor time of a plan whose base had kept no table
-    (2026-12-30)."""
-    digests = ci.digests
+def prepared() -> "Reading":
+    """The plan's one reading of the checkout, which the key of each row and site of every Python reads its
+    inputs from: each Python file of src/, tests/ and tools/ read once and digested once, but those whose text
+    its commit's table or its mainline's holds (`run_keys.digest_table`), over as many processes as this one
+    may use CPUs, before those the lookups are dealt to are forked from it; and what this checkout's texts are
+    digested to kept for its commit's tasks (2026-12-30: six times a plan, for each Python's rows and sites,
+    every file was read and the table fetched, and each process digested what it lacked)."""
+    writes = os.environ.get("DEW_XLA_CACHE_TOKEN")
+    keep = ci.run_keys.digest_table(writes or os.environ[ci.READ_TOKEN])
+    digests, reading = ci.digests, ci.run_keys.Reading()
+    files = {str(path): path.read_bytes() for root in ("src", "tests", "tools")
+             for path in Path(root).rglob("*.py")}
+    texts = {path: hashlib.sha256(data).digest() for path, data in files.items()}
+    lacked = {text: path for path, text in texts.items() if text not in digests.DIGESTS}
 
-    def lacks(path: Path) -> bool:
-        text = hashlib.sha256(path.read_bytes()).digest()
-        return text not in digests.UNITS or text not in digests.CODES
+    def made(some: list[tuple[str, str]]) -> tuple:
+        return tuple((texts[path], *digests.digested(files[path], path)) for path, _ in some)
 
-    lacked = [(str(path), "") for root in ("src", "tests", "tools") for path in Path(root).rglob("*.py")
-              if lacks(path)]
+    for each in _over_processes(made, [(path, "") for path in lacked.values()], most=len(lacked)):
+        digests.DIGESTS.update({text: digests.Digested(code, units) for text, code, units in each})
+    for text in digests.DIGESTS.keys() - texts.values():
+        del digests.DIGESTS[text]
+    if writes:
+        keep()
+    for path, text in texts.items():
+        held = digests.DIGESTS[text]
+        reading.modules[path] = text if held.units is None else held.units
+        reading.parts[f"{path}{ci.followed.CODE}{ci.followed.WHOLE}"] = held.code
+    return reading
 
-    def made(some: list[tuple[str, str]]) -> tuple[dict, dict]:
-        units, codes = set(digests.UNITS), set(digests.CODES)
-        for path, _ in some:
-            digests.units(path)
-            digests.code_of(path)
-        return ({text: digests.UNITS[text] for text in digests.UNITS.keys() - units},
-                {text: digests.CODES[text] for text in digests.CODES.keys() - codes})
 
-    for units, codes in _over_processes(made, lacked, most=len(lacked)):
-        digests.UNITS.update(units)
-        digests.CODES.update(codes)
+def unlooked() -> str | None:
+    """Why this plan can look no row up in the test cache, or None where it can: it holds the read token and
+    the store's address, and names a class its tasks run on."""
+    return ("no read token" if not os.environ.get(ci.READ_TOKEN) else
+            "no cache endpoint" if "DEW_XLA_CACHE_URL" not in os.environ else
+            "no class the tasks run on" if not ci.pinned_classes() else None)
 
 
 def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
              changed: dict[str, float] | None = None, weights: Mapping[tuple[str, str], float] | None = None,
              alone: dict[str, float] | None = None,
-             impact: dict | None = None, proved: dict[str, dict] | None = None
-             ) -> dict[tuple[str, str], str]:
+             impact: dict | None = None, proved: dict[str, dict] | None = None,
+             reading: "Reading | None" = None) -> dict[tuple[str, str], str]:
     """The rows of `rows` (each a file and its group, "" for the whole file) that ran green on exactly these
     inputs (`common`, and each file's own, `fresh`) on any class the tasks run on (`pinned_classes`),
     which a task of theirs could land on, read at plan time with the cache's read token (`READ_TOKEN`): a
@@ -196,29 +208,21 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     last run (`green_record`'s `changed`, its first class's), each by the seconds of the rows it reran
     (`weights`, a row's planned seconds, one where none is given). `proved`, where given, takes each kept row
     by its name, as its green run left it (`hit_row`), for a caller that would else read every one again
-    (2026-12-25: 1,275 of a warm plan's 8,638 reads, 0.8 of its 2.8 GB)."""
-    token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
+    (2026-12-25: 1,275 of a warm plan's 8,638 reads, 0.8 of its 2.8 GB). `reading`, the plan's (`prepared`),
+    is given what the lookups' processes find of the checkout, for the lookups after them."""
     # A lookup the plan cannot make is said, each row counted under why (2026-12-13: a plan with no read token
     # kept nothing and said nothing).
-    endpoint = "DEW_XLA_CACHE_URL" in os.environ
-    if refused := ("no read token" if not token else "no cache endpoint" if not endpoint
-                   else "no class the tasks run on" if not held else None):
+    if refused := unlooked():
         if rows:
             missed[refused] = missed.get(refused, 0) + len(rows)
         return {}
-    # The plan's one reading of the checkout, which every row's key reads its inputs from, its modules' units
-    # and code digests those its commit's tasks or its mainline's kept where they hold the same texts, the
-    # others made here, and all of them kept for this commit's tasks.
-    writes = os.environ.get("DEW_XLA_CACHE_TOKEN")
-    keep = ci.run_keys.digest_table(writes or token)
-    digested_once()
-    if writes:
-        keep()
-    reading = ci.run_keys.Reading()
+    token, held = os.environ[ci.READ_TOKEN], ci.pinned_classes()
+    reading = ci.run_keys.Reading() if reading is None else reading
+    known = frozenset(reading.parts)
 
     def looked(some: list[tuple[str, str]]) -> tuple:
-        """The rows of `some` kept, and each one's misses, changes and probes; and what the kept records
-        name in common, and of how many (`KeyCoverage`)."""
+        """The rows of `some` kept, and each one's misses, changes and probes; what the kept records name in
+        common, and of how many (`KeyCoverage`); and the parts of keys `reading` found here."""
         coverage = KeyCoverage()
         greens: dict[str, dict] = {}
         misses: dict[tuple[str, str], list[str]] = {each: [] for each in some}
@@ -240,16 +244,18 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
 
         with concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE) as pool:
             kept = {each: at for each, at in zip(some, pool.map(hit, some), strict=True) if at}
-        return kept, misses, changes, probes, coverage.parts, coverage.rows, greens
+        found = {path: part for path, part in reading.parts.items() if path not in known}
+        return kept, misses, changes, probes, coverage.parts, coverage.rows, greens, found
 
     kept: dict[tuple[str, str], str] = {}
     misses: dict[tuple[str, str], list[str]] = {}
     changes: dict[tuple[str, str], list[list[str]]] = {}
     probes: dict[tuple[str, str], list[dict[str, str]]] = {}
     coverage = KeyCoverage()
-    for each_kept, each_misses, each_changes, each_probes, parts, observed, greens in _over_processes(
+    for each_kept, each_misses, each_changes, each_probes, parts, observed, greens, read in _over_processes(
             looked, rows):
         kept.update(each_kept)
+        reading.parts.update(read)
         if proved is not None:
             proved.update(greens)
         misses.update(each_misses)
@@ -684,7 +690,8 @@ def site_classes(python: str, name: str, test: str) -> list[str]:
 
 
 def kept_sites(python: str, marked: "Mapping[str, Mapping[str, Mark]]", common: str | None,
-               proved: dict[str, dict] | None) -> tuple[list[tuple[str, str]], dict[tuple[str, str], str]]:
+               proved: dict[str, dict] | None, reading: "Reading"
+               ) -> tuple[list[tuple[str, str]], dict[tuple[str, str], str]]:
     """The check-1 sites of `marked` (`sites`, by its file) under `python`, and those kept whole: a site whose
     verdict ran green on exactly these inputs, its map tasks' among them (its judge's key covers every draw's
     executed inputs, `run_keys.site_inputs`), its judge's row read where it was found, no draw and no judge
@@ -692,7 +699,8 @@ def kept_sites(python: str, marked: "Mapping[str, Mapping[str, Mark]]", common: 
     (`afforded`), so the queue runs the site again whole."""
     sites = [(name, test) for name, held in marked.items() for test in held]
     missed: dict[str, int] = {}
-    found = ci.reusable(python, sites, common, missed, proved=proved) if common is not None else {}
+    found = (ci.reusable(python, sites, common, missed, proved=proved, reading=reading)
+             if common is not None else {})
     if sites:
         print(f"plan: {python}: sites kept {len(found)} of {len(sites)}; not kept: {missed}", file=sys.stderr)
     return sites, found
@@ -964,7 +972,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     for name in every:
         ci.session.shared_setups(name)
     recorded = ci.recorded_plan(set(every) if selected is not None else None)
-    reading = ci.run_keys.Reading()
+    reading = prepared() if cache != "off" and unlooked() is None else ci.run_keys.Reading()
     heavy = ci.session.heavy_files()
     entries = []
     for python in pythons:
@@ -997,8 +1005,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         }
         impact = {} if key_impact is not None else None
         common = ci.shared(python) if cache != "off" else None
-        found = ci.reusable(python, rows_of, common, missed, changed, weighed, sole, impact, proved) \
-            if common is not None else {}
+        found = ci.reusable(python, rows_of, common, missed, changed, weighed, sole, impact, proved,
+                            reading) if common is not None else {}
         if impact is not None and key_impact is not None and common is not None:
             key_impact[python] = {**impact, "declared": ci.run_keys.SHARED_PARTS[common]}
         print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}", file=sys.stderr)
@@ -1010,7 +1018,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                 ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
                       + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
-        sites, site_found = kept_sites(python, marked, common, proved)
+        sites, site_found = kept_sites(python, marked, common, proved, reading)
         # Export the possible cost of misses and active deadline bounds for scheduling. Only
         # the task knows which rows missed and can price them together. Site judges are lookup-only
         # (`afforded` emits stale on miss), so keep them under lookup-count and byte budgets (`19255`).
