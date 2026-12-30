@@ -58,16 +58,40 @@ def compiled_seconds(executable: jax.stages.Compiled, target: GpuTarget) -> floa
     return max(counted.hardware / peak, moved / rate)
 
 
-def update_seconds(executable: jax.stages.Compiled, companions: Sequence[jax.stages.Compiled], split: int,
-                   target: GpuTarget) -> float | None:
-    """The seconds an update at `split` microbatches of a step compiled to `executable` takes a device
-    (`compiled_seconds`): its microbatch's program each, plus each of its `companions` (its prepare's, its
-    commit's) once per logical step (row 19026); None where any is unread."""
-    each = [compiled_seconds(program, target) for program in (executable, *companions)]
-    if any(seconds is None for seconds in each):
+def update_seconds(programs: Sequence[tuple[jax.stages.Compiled, float]], target: GpuTarget) -> float | None:
+    """The seconds a step's loader batch takes a device (`compiled_seconds`): each of its `programs` at the
+    calls the batch makes of it (`scheduled`: its microbatch's, its prepare's, its
+    commit's; row 19026); None where any is unread."""
+    each = [(compiled_seconds(program, target), calls) for program, calls in programs]
+    if any(seconds is None for seconds, _ in each):
         return None
-    program, *once = (seconds for seconds in each if seconds is not None)
-    return split * program + sum(once)
+    return sum(calls * seconds for seconds, calls in each if seconds is not None)
+
+
+def gated(executable: jax.stages.Compiled, prepare: jax.stages.Compiled | None) -> bool:
+    """Whether a step compiled to `executable`, its batch prepared by `prepare`, gates its commit on the
+    devices: its prepare states the step's admission (its second output), or its step's last output names one
+    (`Committed.admitted`), so its commit is called after each microbatch and reads there whether the window
+    filled (`dew.training.planning.Planned.dispatch`); else the host counts the window and calls its commit
+    as it fills."""
+    from dew.training.transaction import Committed
+
+    last = executable.output_shardings[5]
+    return ((prepare is not None and prepare.output_shardings[1] is not None)
+            or (isinstance(last, Committed) and last.admitted is not None))
+
+
+def scheduled(executable: jax.stages.Compiled, split: int, accumulation: int,
+              prepare: jax.stages.Compiled | None = None, commit: jax.stages.Compiled | None = None
+              ) -> list[tuple[jax.stages.Compiled, float]]:
+    """Each program a step's loader batch calls, and how many times, as its plan's dispatch calls them
+    (`dew.training.planning.Planned.dispatch`): its microbatch's `split` times, its prepare once, and its
+    commit after each microbatch where gated on the devices (`gated`), else once an update, at the last of
+    its `accumulation` loader batches (row 21392: an accumulated step's commit priced once a batch cost its
+    update `accumulation` times over)."""
+    commits = float(split) if gated(executable, prepare) else 1 / accumulation
+    return [(executable, float(split)), *([(prepare, 1.0)] if prepare is not None else []),
+            *([(commit, commits)] if commit is not None else [])]
 
 
 class Floor(NamedTuple):
@@ -256,13 +280,14 @@ class Staged(NamedTuple):
         return Updated(self.seconds, *priced_exchanges(self.crossings, mesh, rates, self.memory))
 
 
-def staged(executable: jax.stages.Compiled, companions: Sequence[jax.stages.Compiled], split: int,
-           target: GpuTarget, mesh: Mesh) -> Staged | None:
-    """The update at `split` microbatches of the step compiled to `executable` over `mesh` and its
-    `companions` as its compiles state it (`Staged`), what it exchanges its compile's (`_exchanged`); None
-    where a program's count or what it exchanges is unread, or its device states no memory rate."""
-    seconds = update_seconds(executable, companions, split, target)
-    read = _exchanged(executable, mesh)
+def staged(programs: Sequence[tuple[jax.stages.Compiled, float]], target: GpuTarget, mesh: Mesh
+           ) -> Staged | None:
+    """The update of a step over `mesh` whose loader batch calls `programs` so (`update_seconds`), the
+    first its microbatch's, as their compiles state it (`Staged`), what it exchanges its microbatch's
+    compile's (`_exchanged`); None where a program's count or what it exchanges is unread, or its device
+    states no memory rate."""
+    seconds = update_seconds(programs, target)
+    read = _exchanged(programs[0][0], mesh)
     if seconds is None or read is None or not target.memory_rate:
         return None
     return Staged(seconds, crossings([*read.gathers, *read.others], mesh), target.memory_rate)

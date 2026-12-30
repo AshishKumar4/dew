@@ -111,8 +111,10 @@ from dew.training.repricing import (
     coarsened,
     defaulted,
     floor,
+    gated,
     lightened,
     outpaced,
+    scheduled,
     staged,
 )
 from dew.training.rollout import rows_split
@@ -431,9 +433,8 @@ class Planned:
     def dispatch(self, moving: TrainState, frozen, batch: Batch, parts: Sequence[jax.Array],
                  count: WindowCount | None, *, sampled: bool = False,
                  outputs: list[tuple] | None = None) -> TrainState:
-        """Run a step's microbatches. AutoPGLE records these same calls without the metrics reduction."""
-        from dew.training.transaction import Committed
-
+        """Run a step's microbatches, its programs called as `repricing.scheduled` counts them. AutoPGLE
+        records these same calls without the metrics reduction."""
         executable = self.judged if sampled else self.executable
         prepared_slots: list[Batch | None] | None = None
         step_admitted = None
@@ -442,9 +443,8 @@ class Planned:
                 self.prepare.executable, functools.partial(self.prepare.executable, batch, moving.updates))
             prepared_slots = None if prepared_tuple is None else list(prepared_tuple)
             del prepared_tuple
-        out_last = self.executable.output_shardings[5]
-        device_gated = self.commit is not None and (
-            step_admitted is not None or (isinstance(out_last, Committed) and out_last.admitted is not None))
+        device_gated = self.commit is not None and gated(
+            self.executable, None if self.prepare is None else self.prepare.executable)
         if count is not None and not device_gated:
             count.read(moving.accumulation)
         for index, part in enumerate(parts):
@@ -504,6 +504,7 @@ class Planned:
         challenger = None if self.challenger is None else self.challenger.released()
         return dataclasses.replace(self, candidate=candidate, sampled=sampled, commit=commit, prepare=prepare,
                                    challenger=challenger)
+
 
 
 HeldExecutables = CodeBounded[ExecutableKey, jax.stages.Compiled]
@@ -660,6 +661,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """Whether the step it lowers reads its looped decoder's block gathered once (`Rung.loop_gathered`)."""
     pipelined: bool = True
     """Whether the step it lowers compiles its own options at XLA's effort (`Rung.pipelined`)."""
+    accumulation: int = 1
+    """The loader batches an update of the step spans, its commit called once at the last of them where the
+    host counts its window (`scheduled`)."""
     token_axes: tuple[str, ...] = ()
     """The mesh axes the run's layout may split a step's tokens over (`loop_gathering.stream_axes`), which a
     gathered
@@ -1574,8 +1578,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if (candidate.commit is not None and commit is None) or (candidate.prepare is not None
                                                                    and prepare is None):
             return None
-        companions = [each.executable for each in (prepare, commit) if each is not None]
-        read = staged(executable, companions, split, target, self.mesh)
+        programs = scheduled(executable, split, self.accumulation,
+                             *(None if each is None else each.executable for each in (prepare, commit)))
+        read = staged(programs, target, self.mesh)
         return None if read is None else read.updated(self.mesh, self.links)
 
     def floored(self, target: GpuTarget) -> Floor | None:

@@ -1014,7 +1014,7 @@ def _check_prepare_code_pretrace_and_streaming(
     )
     from dew.training._fit import FitRun
     from dew.training.memory import CodeBounded, code_bytes
-    from dew.training.repricing import compiled_seconds, update_seconds
+    from dew.training.repricing import compiled_seconds, scheduled, update_seconds
     from dew.training.startup import Startup
 
     with pytest.MonkeyPatch.context() as mp:
@@ -1038,13 +1038,13 @@ def _check_prepare_code_pretrace_and_streaming(
         assert adm_tr._compiler.ahead is None
 
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
-    # A logical step's prepare priced once beside each microbatch's program (`repricing.update_seconds`), each
-    # as its compiled module states its work.
+    # A loader batch's prepare priced once beside each microbatch's program (`repricing.scheduled`), each as
+    # its compiled module states its work.
     prepared = planned.prepare.executable
     step, prep = (compiled_seconds(executable, h100) for executable in (planned.executable, prepared))
     assert step is not None and prep is not None and prep > 0
-    assert update_seconds(planned.executable, [prepared], 2, h100) == 2 * step + prep
-    assert update_seconds(planned.executable, [], 2, h100) == 2 * step
+    assert update_seconds(scheduled(planned.executable, 2, 1, prepared), h100) == 2 * step + prep
+    assert update_seconds(scheduled(planned.executable, 2, 1), h100) == 2 * step
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(streaming_mod, "step_flops",
                    lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable

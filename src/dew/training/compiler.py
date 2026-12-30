@@ -2006,7 +2006,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
-            pipelined=self.pipelined, tuned=settings.tune_kernels,
+            pipelined=self.pipelined, tuned=settings.tune_kernels, accumulation=settings.accumulation,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
             frontier=frontier, links=self._calibrated[mesh], known=self._known)
         self._known = {}
