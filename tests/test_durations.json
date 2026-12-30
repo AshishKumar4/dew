@@ -41089,61 +41089,61 @@ null,
 ],
 "tests/test_precision_policy.py::test_a_batched_correctly_rounded_division_rounds_each_quotient_once": [
 0.063,
-0.284,
+0.211,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_bf16_head_under_a_configured_dot_algorithm_keeps_the_bf16_algorithm": [
-0.278,
+0.107,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_bf16_head_under_a_runs_highest_precision_leaves_the_bf16_algorithm": [
 0.372,
-2.6,
+0.907,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_bf16_product_is_its_rounded_operands_exact_product_at_every_shape[1-2048-64]": [
 0.106,
-0.491,
+0.215,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_bf16_product_is_its_rounded_operands_exact_product_at_every_shape[1-37-16]": [
 0.066,
-0.451,
+0.168,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_bf16_product_is_its_rounded_operands_exact_product_at_every_shape[12-40-16]": [
 0.062,
-0.193,
+0.122,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_bf16_product_is_its_rounded_operands_exact_product_at_every_shape[6-1-8]": [
 0.058,
-0.382,
+0.163,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_bf16_product_is_its_rounded_operands_exact_product_at_every_shape[6-3-8]": [
 0.088,
-0.252,
+0.107,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_bf16_product_is_its_rounded_operands_exact_product_at_every_shape[8-1-16]": [
 0.06,
-0.219,
+0.121,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_bfloat16_host_factor_leaves_a_bfloat16_product_residual": [
 0.013,
-0.048,
+0.046,
 1099153408,
 "task"
 ],
@@ -41155,61 +41155,61 @@ null,
 ],
 "tests/test_precision_policy.py::test_a_compensated_primitive_under_jit_is_its_eager_arithmetic[multiplied into product-barriered]": [
 0.07,
-0.82,
+0.374,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_compensated_primitive_under_jit_is_its_eager_arithmetic[multiplied into product-marked]": [
 0.078,
-1.063,
+0.342,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_compensated_primitive_under_jit_is_its_eager_arithmetic[product into sum-barriered]": [
 0.038,
-0.189,
+0.089,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_compensated_primitive_under_jit_is_its_eager_arithmetic[product into sum-marked]": [
 0.037,
-0.216,
+0.091,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_compensated_primitive_under_jit_is_its_eager_arithmetic[scaled into pair-barriered]": [
 0.034,
-0.212,
+0.084,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_compensated_primitive_under_jit_is_its_eager_arithmetic[scaled into pair-marked]": [
 0.035,
-0.227,
+0.091,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_compensated_primitive_under_jit_is_its_eager_arithmetic[scaled into sum-barriered]": [
 0.026,
-0.131,
+0.068,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_compensated_primitive_under_jit_is_its_eager_arithmetic[scaled into sum-marked]": [
 0.033,
-0.165,
+0.078,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_compensated_primitive_under_jit_is_its_eager_arithmetic[turned-barriered]": [
 0.109,
-0.609,
+0.278,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_compensated_primitive_under_jit_is_its_eager_arithmetic[turned-marked]": [
 0.131,
-1.099,
+0.549,
 1099153408,
 "task"
 ],
@@ -41245,13 +41245,13 @@ null,
 ],
 "tests/test_precision_policy.py::test_a_compensated_running_sum_holds_its_value_rounded_in_its_high_half": [
 0.019,
-0.077,
+0.051,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_compensated_sum_over_axes_of_one_element_is_its_values": [
 0.056,
-0.298,
+0.219,
 1099153408,
 "task"
 ],
@@ -41262,7 +41262,7 @@ null,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_configured_dot_algorithm_reads_as_the_precision_it_asks[F32_F32_F32-False-False]": [
-0.003,
+0.004,
 null,
 1099153408,
 "task"
@@ -41274,99 +41274,99 @@ null,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_configured_dot_algorithm_reads_as_the_precision_it_asks[bfloat16-True-True]": [
-0.003,
+0.004,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_configured_dot_algorithm_reads_as_the_precision_it_asks[default-True-True]": [
-0.003,
+0.004,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_configured_dot_algorithm_reads_as_the_precision_it_asks[highest-False-False]": [
-0.002,
+0.004,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_configured_dot_algorithm_reads_as_the_precision_it_asks[tensorfloat32-False-True]": [
-0.003,
+0.004,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_constant_factor_splits_on_the_host_outside_its_protected_span": [
 0.012,
-0.046,
+0.027,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_correctly_rounded_division_is_ieee_divisions_at_its_edges[in software]": [
 0.229,
-1.356,
+0.975,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_correctly_rounded_division_is_ieee_divisions_at_its_edges[this backend's lowering]": [
 0.115,
-0.826,
+0.517,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_correctly_rounded_division_keeps_an_explicit_axis_through_its_gradient": [
 0.031,
-0.203,
+0.075,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_correctly_rounded_divisions_derivatives_divide_as_ieee_division": [
 0.087,
-0.638,
+0.243,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_dot_algorithm_reads_as_its_own_precision_past_the_default": [
 0.007,
-0.038,
+0.024,
 1099153408,
 "task"
 ],
-"tests/test_precision_policy.py::test_a_dtype_is_lossless_in_another_that_holds_its_every_value": 0.912,
+"tests/test_precision_policy.py::test_a_dtype_is_lossless_in_another_that_holds_its_every_value": 0.772,
 "tests/test_precision_policy.py::test_a_float64_value_asked_for_without_x64_fails_rather_than_computing_in_float32": [
 0.015,
-0.03,
+0.028,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_float_widens_exactly_from_its_bits[bf16-fp32]": [
 0.028,
-0.074,
+0.06,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_float_widens_exactly_from_its_bits[e2m1-fp32]": [
 0.012,
-0.036,
+0.033,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_float_widens_exactly_from_its_bits[e4m3-fp32]": [
 0.012,
-0.048,
+0.046,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_float_widens_exactly_from_its_bits[e4m3fnuz-fp32]": [
 0.01,
-0.048,
+0.042,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_float_widens_exactly_from_its_bits[e5m2fnuz-fp32]": [
 0.01,
-0.046,
+0.045,
 1099153408,
 "task"
 ],
@@ -41378,7 +41378,7 @@ null,
 ],
 "tests/test_precision_policy.py::test_a_float_widens_exactly_from_its_bits[fp16-fp32]": [
 0.02,
-0.046,
+0.047,
 1099153408,
 "task"
 ],
@@ -41390,66 +41390,66 @@ null,
 ],
 "tests/test_precision_policy.py::test_a_float_widens_exactly_from_its_bits[fp32-fp32]": [
 0.009,
-0.015,
+0.017,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_floats_raw_fields_are_its_bits[bfloat16]": [
 0.009,
-0.096,
+0.033,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_floats_raw_fields_are_its_bits[float16]": [
 0.009,
-0.08,
+0.03,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_floats_raw_fields_are_its_bits[float32]": [
 0.044,
-0.623,
+0.2,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_floats_raw_fields_are_its_bits[float64]": [
 0.044,
-0.699,
+0.213,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_floats_raw_fields_are_its_bits[float8_e4m3fn]": [
 0.014,
-0.112,
+0.041,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_floats_raw_fields_are_its_bits[float8_e5m2]": [
 0.014,
-0.106,
+0.032,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_gated_norms_gate_gradient_is_a_number_where_its_exp_overflows[sigmoid]": [
-0.046,
+0.041,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_gated_norms_gate_gradient_is_a_number_where_its_exp_overflows[silu]": [
 0.118,
-0.49,
+0.453,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_kernels_logistic_slope_is_the_declared_tangents_past_its_value_rounding_to_one[accurate--17.0]": [
-0.011,
+0.009,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_kernels_logistic_slope_is_the_declared_tangents_past_its_value_rounding_to_one[accurate-17.0]": [
-0.062,
+0.059,
 null,
 1099153408,
 "task"
@@ -41461,14 +41461,14 @@ null,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_kernels_logistic_slope_is_the_declared_tangents_past_its_value_rounding_to_one[fast--17.0]": [
-0.011,
+0.009,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_kernels_logistic_slope_is_the_declared_tangents_past_its_value_rounding_to_one[fast-17.0]": [
 0.093,
-0.262,
+0.253,
 1099153408,
 "task"
 ],
@@ -41480,403 +41480,403 @@ null,
 ],
 "tests/test_precision_policy.py::test_a_layer_over_bf16_parameters_fed_float32_multiplies_at_jax_s_configured_precision": [
 0.316,
-4.684,
+1.595,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_marked_calls_top_level_names_reach_an_enclosing_remat_policy": [
 0.087,
-0.536,
+0.406,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_model_with_no_dtype_multiplies_each_product_as_its_operands_compute[bfloat16 kernels-False]": [
-0.862,
+0.156,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_model_with_no_dtype_multiplies_each_product_as_its_operands_compute[bfloat16 kernels-True]": [
-0.851,
+0.153,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_model_with_no_dtype_multiplies_each_product_as_its_operands_compute[bfloat16-False]": [
 0.166,
-0.487,
+0.182,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_model_with_no_dtype_multiplies_each_product_as_its_operands_compute[bfloat16-True]": [
 0.266,
-1.034,
+0.377,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_model_with_no_dtype_multiplies_each_product_as_its_operands_compute[float32-False]": [
-0.283,
+0.303,
 0.432,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_model_with_no_dtype_multiplies_each_product_as_its_operands_compute[float32-True]": [
 1.358,
-9.619,
+5.208,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_power_of_two_scales_exactly_under_jit_at_every_exponent[bfloat16-None-int32]": [
 0.053,
-0.208,
+0.092,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_power_of_two_scales_exactly_under_jit_at_every_exponent[float32-252-int32]": [
 0.053,
-0.174,
+0.082,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_power_of_two_scales_exactly_under_jit_at_every_exponent[float32-252-int8]": [
 0.031,
-0.107,
+0.056,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_power_of_two_scales_exactly_under_jit_at_every_exponent[float32-None-float32]": [
 0.057,
-0.179,
+0.104,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_power_of_two_scales_exactly_under_jit_at_every_exponent[float32-None-int32]": [
 0.076,
-0.13,
+0.095,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_power_of_two_scales_exactly_under_jit_at_every_exponent[float32-None-int8]": [
 0.043,
-0.141,
+0.078,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_power_of_two_scales_exactly_under_jit_at_every_exponent[float32-None-uint8]": [
 0.036,
-0.149,
+0.063,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_power_of_two_scales_exactly_under_jit_at_every_exponent[float64-None-int32]": [
 0.377,
-0.832,
+0.437,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_power_of_two_scales_exactly_under_jit_at_every_exponent[float8_e4m3fn-None-int32]": [
 0.051,
-0.175,
+0.093,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_power_of_two_scales_exactly_under_jit_at_every_exponent[float8_e5m2-252-int32]": [
 0.051,
-0.214,
+0.072,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_program_holding_an_ieee_fp32_dot_compiles_its_gemm_on_cublas[an operation's fp32 at highest]": [
 0.053,
-0.221,
+0.138,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_program_holding_an_ieee_fp32_dot_compiles_its_gemm_on_cublas[bf16 at highest]": [
 0.013,
-0.156,
+0.177,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_program_holding_an_ieee_fp32_dot_compiles_its_gemm_on_cublas[fp32 at the default]": [
 0.019,
-0.44,
+0.271,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_program_holding_an_ieee_fp32_dot_compiles_its_gemm_on_cublas[int8]": [
 0.01,
-0.095,
+0.178,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_program_holding_an_ieee_fp32_dot_compiles_its_gemm_on_cublas[the run's fp32 at highest]": [
-0.036,
+0.014,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_projection_factory_keeps_the_contraction_its_caller_gives": [
 0.05,
-0.506,
+0.419,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_raise_by_powers_of_two_and_a_binade_are_ieee_from_the_bits_on_a_flushing_cpu": [
 0.029,
-0.12,
+0.092,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_recording_holds_the_matmul_precision_its_caller_read_past_a_block_setting_its_own": [
-0.003,
+0.004,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_rounding_survives_the_reduction_it_feeds[rounded_operand]": [
 0.076,
-0.192,
+0.166,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_rounding_survives_the_reduction_it_feeds[rounded_to]": [
 0.031,
-0.061,
+0.05,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_states_none": [
-0.159,
+0.062,
 0.038,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_runs_matmul_precision_takes_every_level_jax_names": [
-0.006,
+0.009,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_runs_precision_policy_sets_every_product_that_states_none[accurate]": [
-0.723,
+0.188,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_runs_precision_policy_sets_every_product_that_states_none[default]": [
-0.602,
+0.205,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_signed_quiet_nan_is_the_formats_own_however_it_is_formed[bfloat16]": [
 0.007,
-0.022,
+0.03,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_signed_quiet_nan_is_the_formats_own_however_it_is_formed[float16]": [
 0.094,
-0.845,
+0.7,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_signed_quiet_nan_is_the_formats_own_however_it_is_formed[float32]": [
-0.007,
+0.01,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_signed_quiet_nan_is_the_formats_own_however_it_is_formed[float64]": [
 0.016,
-0.078,
+0.11,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_sum_of_products_rounded_once_cancels_a_product_made_in_its_program[barriered]": [
 0.02,
-0.152,
+0.061,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_sum_of_products_rounded_once_cancels_a_product_made_in_its_program[marked]": [
 0.03,
-0.169,
+0.062,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_sum_of_products_rounded_once_keeps_its_residuals_apart_from_its_running_value": [
 0.077,
-0.573,
+0.203,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_tiled_head_takes_each_tile_as_the_whole_head_takes_its_logits[False]": [
 0.754,
-1.648,
+1.077,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_tiled_head_takes_each_tile_as_the_whole_head_takes_its_logits[True]": [
 1.511,
-10.282,
+6.069,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_transform_given_its_operands_by_name_computes_and_differentiates_as_by_position": [
 0.033,
-0.098,
+0.068,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_two_float_product_keeps_the_exact_float64_residual[False-division]": [
-0.008,
+0.007,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_two_float_product_keeps_the_exact_float64_residual[False-norm]": [
 0.016,
-0.091,
+0.078,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_two_float_product_keeps_the_exact_float64_residual[False-projection]": [
 0.021,
-0.125,
+0.092,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_two_float_product_keeps_the_exact_float64_residual[True-division]": [
 0.012,
-0.053,
+0.037,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_two_float_product_keeps_the_exact_float64_residual[True-norm]": [
 0.014,
-0.105,
+0.066,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_two_float_product_keeps_the_exact_float64_residual[True-projection]": [
 0.015,
-0.055,
+0.043,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_two_float_product_preserves_float64_projection_arithmetic": [
 0.012,
-0.064,
+0.035,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_weighted_total_rounds_once_and_keeps_excluded_values_out[-1]": [
-0.027,
+0.02,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_weighted_total_rounds_once_and_keeps_excluded_values_out[1]": [
 0.019,
-0.146,
+0.044,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_weighted_total_rounds_once_and_keeps_excluded_values_out[None]": [
 0.025,
-0.09,
+0.05,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_weighted_total_rounds_once_and_keeps_excluded_values_out[axis2]": [
-0.037,
+0.019,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_a_whole_power_of_two_is_the_integer_forms_at_every_exponent_it_takes": [
 0.021,
-0.086,
+0.081,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_einsum_at_the_bf16_algorithm_sums_without_a_product_in_fp32": [
 0.011,
-0.077,
+0.073,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_error_free_transform_is_one_protected_span_its_derivative_keeps[compensated_add]": [
-0.033,
+0.014,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_error_free_transform_is_one_protected_span_its_derivative_keeps[compensated_difference]": [
-0.011,
+0.008,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_error_free_transform_is_one_protected_span_its_derivative_keeps[rounded significand]": [
-0.043,
+0.029,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_error_free_transform_is_one_protected_span_its_derivative_keeps[two_product bit-split]": [
-0.021,
+0.015,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_error_free_transform_is_one_protected_span_its_derivative_keeps[two_product]": [
-0.027,
+0.02,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_error_free_transform_is_one_protected_span_its_derivative_keeps[two_sum by name]": [
-0.008,
+0.006,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_error_free_transform_is_one_protected_span_its_derivative_keeps[two_sum by names]": [
-0.008,
+0.006,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_error_free_transform_is_one_protected_span_its_derivative_keeps[two_sum]": [
 0.018,
-0.038,
+0.022,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_exact_power_of_two_in_e8m0_is_every_biased_exponent": [
 0.02,
-0.086,
+0.082,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits[bfloat16]": [
 0.02,
-0.084,
+0.082,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits[float16]": [
 0.02,
-0.084,
+0.08,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits[float32]": [
 0.028,
-0.104,
+0.107,
 1099153408,
 "task"
 ],
@@ -41888,540 +41888,540 @@ null,
 ],
 "tests/test_precision_policy.py::test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits[float64]": [
 0.029,
-0.09,
+0.088,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits[float6_e2m3fn]": [
 0.028,
-0.124,
+0.097,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits[float6_e3m2fn]": [
 0.028,
-0.121,
+0.105,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits[float8_e4m3fn]": [
 0.024,
-0.094,
+0.093,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits[float8_e5m2]": [
 0.018,
-0.079,
+0.07,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_exact_widenings_transpose_keeps_its_sources_placement": [
 0.047,
-0.101,
+0.093,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_fp32_call_stating_highest_multiplies_every_product_at_highest[rime-None]": [
-0.119,
+0.101,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_fp32_call_stating_highest_multiplies_every_product_at_highest[tpu-None]": [
-0.625,
+0.308,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_fp32_call_stating_highest_multiplies_every_product_at_highest[xla-sm90]": [
 0.069,
-1.927,
+1.361,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_fp32_call_stating_highest_takes_its_forward_derivative_on_jax_nn_s_xla_attention[forward mode]": [
-0.023,
+0.022,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_fp32_call_stating_highest_takes_its_forward_derivative_on_jax_nn_s_xla_attention[plain]": [
-0.03,
+0.088,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_fp32_delta_rules_route_computes_the_runs_declared_products": [
-1.736,
+0.939,
 7.487,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_integer_compensated_sum_includes_a_supplied_residual": [
 0.009,
-0.035,
+0.024,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_an_unsigned_64_bit_word_rounds_once_to_binary64": [
 0.045,
-0.123,
+0.109,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_any_einsum_at_the_bf16_algorithm_multiplies_bf16_operands[chain]": [
 0.059,
-0.499,
+0.217,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_any_einsum_at_the_bf16_algorithm_multiplies_bf16_operands[diagonal]": [
 0.09,
-0.464,
+0.155,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_any_einsum_at_the_bf16_algorithm_multiplies_bf16_operands[ellipsis]": [
 0.037,
-0.344,
+0.12,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_any_einsum_at_the_bf16_algorithm_multiplies_bf16_operands[implicit]": [
 0.035,
-0.182,
+0.14,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_any_einsum_at_the_bf16_algorithm_multiplies_bf16_operands[three]": [
 0.069,
-0.514,
+0.277,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_auto_computes_arithmetic_only_the_reference_path_performs[arguments0]": [
 0.632,
-2.743,
+2.462,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_auto_computes_arithmetic_only_the_reference_path_performs[arguments1]": [
 0.059,
-0.498,
+0.189,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_auto_computes_arithmetic_only_the_reference_path_performs[arguments2]": [
 0.057,
-0.511,
+0.205,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_auto_computes_arithmetic_only_the_reference_path_performs[arguments3]": [
 0.121,
-0.434,
+0.298,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_bf16_logits_round_as_rounded_to_and_are_held_as_bf16_under_cuda": [
 0.053,
-0.487,
+0.181,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-0.001, 0.001)-<class 'jax.numpy.bfloat16'>-exp2]": [
-0.093,
+0.069,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-0.001, 0.001)-<class 'jax.numpy.bfloat16'>-exp]": [
-0.094,
+0.074,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-0.001, 0.001)-<class 'jax.numpy.bfloat16'>-silu]": [
-0.056,
+0.044,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-0.001, 0.001)-<class 'jax.numpy.bfloat16'>-softplus]": [
-0.055,
+0.045,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-0.001, 0.001)-<class 'jax.numpy.float32'>-exp2]": [
-0.101,
+0.066,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-0.001, 0.001)-<class 'jax.numpy.float32'>-exp]": [
-0.181,
+0.068,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-0.001, 0.001)-<class 'jax.numpy.float32'>-silu]": [
-0.071,
+0.047,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-0.001, 0.001)-<class 'jax.numpy.float32'>-softplus]": [
-0.062,
+0.048,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-20.0, -0.001)-<class 'jax.numpy.bfloat16'>-exp2]": [
-0.093,
+0.079,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-20.0, -0.001)-<class 'jax.numpy.bfloat16'>-exp]": [
-0.1,
+0.074,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-20.0, -0.001)-<class 'jax.numpy.bfloat16'>-silu]": [
-0.057,
+0.042,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-20.0, -0.001)-<class 'jax.numpy.bfloat16'>-softplus]": [
-0.063,
+0.047,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-20.0, -0.001)-<class 'jax.numpy.float32'>-exp2]": [
-0.094,
+0.069,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-20.0, -0.001)-<class 'jax.numpy.float32'>-exp]": [
-0.095,
+0.075,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-20.0, -0.001)-<class 'jax.numpy.float32'>-silu]": [
-0.059,
+0.04,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-20.0, -0.001)-<class 'jax.numpy.float32'>-softplus]": [
-0.055,
+0.045,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-88.0, -20.0)-<class 'jax.numpy.bfloat16'>-exp2]": [
 0.11,
-0.308,
+0.229,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-88.0, -20.0)-<class 'jax.numpy.bfloat16'>-exp]": [
 0.122,
-0.646,
+0.241,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-88.0, -20.0)-<class 'jax.numpy.bfloat16'>-silu]": [
 0.101,
-0.72,
+0.253,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-88.0, -20.0)-<class 'jax.numpy.bfloat16'>-softplus]": [
 0.188,
-0.669,
+0.36,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-88.0, -20.0)-<class 'jax.numpy.float32'>-exp2]": [
 0.127,
-0.384,
+0.32,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-88.0, -20.0)-<class 'jax.numpy.float32'>-exp]": [
 0.131,
-0.389,
+0.329,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-88.0, -20.0)-<class 'jax.numpy.float32'>-silu]": [
 0.154,
-0.519,
+0.308,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(-88.0, -20.0)-<class 'jax.numpy.float32'>-softplus]": [
 0.232,
-1.079,
+0.442,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(0.001, 20.0)-<class 'jax.numpy.bfloat16'>-exp2]": [
-0.189,
+0.07,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(0.001, 20.0)-<class 'jax.numpy.bfloat16'>-exp]": [
-0.206,
+0.081,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(0.001, 20.0)-<class 'jax.numpy.bfloat16'>-silu]": [
-0.144,
+0.052,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(0.001, 20.0)-<class 'jax.numpy.bfloat16'>-softplus]": [
-0.15,
+0.052,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(0.001, 20.0)-<class 'jax.numpy.float32'>-exp2]": [
-0.293,
+0.122,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(0.001, 20.0)-<class 'jax.numpy.float32'>-exp]": [
-0.089,
+0.083,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(0.001, 20.0)-<class 'jax.numpy.float32'>-silu]": [
-0.053,
+0.056,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(0.001, 20.0)-<class 'jax.numpy.float32'>-softplus]": [
-0.055,
+0.049,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(20.0, 88.0)-<class 'jax.numpy.bfloat16'>-exp2]": [
-0.228,
+0.066,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(20.0, 88.0)-<class 'jax.numpy.bfloat16'>-exp]": [
-0.296,
+0.072,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(20.0, 88.0)-<class 'jax.numpy.bfloat16'>-silu]": [
-0.212,
+0.044,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(20.0, 88.0)-<class 'jax.numpy.bfloat16'>-softplus]": [
-0.107,
+0.046,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(20.0, 88.0)-<class 'jax.numpy.float32'>-exp2]": [
-0.154,
+0.068,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(20.0, 88.0)-<class 'jax.numpy.float32'>-exp]": [
-0.208,
+0.072,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(20.0, 88.0)-<class 'jax.numpy.float32'>-silu]": [
-0.116,
+0.041,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range[(20.0, 88.0)-<class 'jax.numpy.float32'>-softplus]": [
-0.129,
+0.044,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_fused_attention_default_precision_matches_the_attention_equation": [
 0.209,
-2.146,
+1.481,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_local_attention_under_auto_computes_the_precision_it_is_asked_for[span0]": [
 0.268,
-7.587,
+4.34,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_local_attention_under_auto_computes_the_precision_it_is_asked_for[span1]": [
 0.145,
-0.685,
+0.352,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_quantizer_division_rounds_midpoint_neighbours_as_ieee_division": [
 0.015,
-0.174,
+0.07,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_soft_embeddings_over_a_bf16_table_multiply_at_jax_s_configured_precision": [
 0.085,
-1.29,
+0.853,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[F16_F16_F32-batched]": [
-0.047,
+0.042,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[F16_F16_F32-broadcast]": [
-0.042,
+0.064,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[F16_F16_F32-decode]": [
-0.042,
+0.032,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[F16_F16_F32-ellipsis]": [
-0.037,
+0.031,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[F16_F16_F32-head]": [
-0.04,
+0.03,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[F16_F16_F32-token]": [
-0.04,
+0.032,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[None-batched]": [
 0.053,
-0.574,
+0.334,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[None-broadcast]": [
 0.046,
-0.298,
+0.167,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[None-decode]": [
 0.043,
-0.313,
+0.244,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[None-ellipsis]": [
 0.037,
-0.169,
+0.122,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[None-head]": [
 0.036,
-0.16,
+0.112,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands[None-token]": [
 0.039,
-0.276,
+0.225,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_two_product_promotes_a_python_literal_without_double_rounding": [
 0.014,
-0.067,
+0.031,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_two_product_splits_a_mixed_operand_in_its_promoted_format[host]": [
 0.014,
-0.058,
+0.036,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_two_product_splits_a_mixed_operand_in_its_promoted_format[traced]": [
 0.016,
-0.052,
+0.043,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_two_scales_preserve_normal_results_and_the_chosen_gradient": [
 0.025,
-0.261,
+0.105,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_widening_uses_the_destination_type_and_transposes_to_the_source": [
 0.024,
-0.052,
+0.042,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_xla_attention_multiplies_at_jax_s_configured_precision_or_a_stated_one[HIGHEST-bfloat16]": [
-0.01,
+0.007,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_xla_attention_multiplies_at_jax_s_configured_precision_or_a_stated_one[HIGHEST-float32]": [
-0.023,
+0.018,
 null,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_xla_attention_multiplies_at_jax_s_configured_precision_or_a_stated_one[None-bfloat16]": [
 0.01,
-0.037,
+0.028,
 1099153408,
 "task"
 ],
 "tests/test_precision_policy.py::test_xla_attention_multiplies_at_jax_s_configured_precision_or_a_stated_one[None-float32]": [
-0.029,
+0.024,
 null,
 1099153408,
 "task"
@@ -45353,187 +45353,187 @@ null,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-a fading memory]": [
-16.768,
+17.677,
 null,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-a long sequence]": [
-18.774,
+10.853,
 13.943,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-aligned keys]": [
-2.586,
+1.801,
 2.015,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-decays near one]": [
-4.994,
+2.688,
 6.514,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-decays near zero]": [
-10.076,
+6.483,
 9.247,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-resets on chunk edges]": [
-5.97,
+4.214,
 8.438,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-saturated gates]": [
-3.644,
+2.858,
 3.965,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-spread gates]": [
-1.768,
+1.801,
 null,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-steep then mild]": [
-3.143,
+2.876,
 3.132,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-the decay bound]": [
-2.13,
+2.022,
 10.688,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[mamba3-aligned keys]": [
 6.62,
-11.355,
+3.179,
 1522589696,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[mamba3-decays near one]": [
 7.306,
-9.29,
+11.747,
 848281600,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[mamba3-decays near zero]": [
 23.826,
-15.258,
+17.568,
 848281600,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[mamba3-resets on chunk edges]": [
 10.61,
-11.685,
+11.904,
 848281600,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[mamba3-saturated gates]": [
-2.87,
+3.125,
 6.536,
 848281600,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[mamba3-spread gates]": [
-2.71,
+2.917,
 null,
 848281600,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[mamba3-steep then mild]": [
 6.073,
-5.146,
+4.031,
 848281600,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[mamba3-the decay bound]": [
-2.64,
+3.046,
 16.333,
 848281600,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[rated-aligned keys]": [
 3.624,
-3.52,
+6.921,
 848281600,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[rated-decays near one]": [
-3.048,
+1.859,
 3.574,
 848281600,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[rated-decays near zero]": [
-27.979,
+13.0,
 15.492,
 1143877632,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[rated-resets on chunk edges]": [
-3.7,
+2.433,
 4.719,
 1143877632,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[rated-saturated gates]": [
-1.943,
+1.08,
 1.394,
 1143877632,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[rated-spread gates]": [
-3.945,
+3.829,
 11.186,
 1143877632,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[rated-steep then mild]": [
-9.703,
+5.359,
 6.047,
 1143877632,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[rated-the decay bound]": [
-2.873,
+3.662,
 6.526,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-a fading memory]": [
-2.524,
+2.274,
 4.892,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-a long sequence]": [
-6.874,
+3.266,
 5.436,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-aligned keys-tpu]": [
-0.0,
+0.001,
 null,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-aligned keys]": [
-0.428,
+0.257,
 0.289,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-decays near one]": [
-3.85,
+1.486,
 3.845,
 870940672,
 "task"
@@ -45545,157 +45545,157 @@ null,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-decays near zero]": [
-10.265,
+5.321,
 7.503,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-resets on chunk edges-tpu]": [
-0.534,
+0.62,
 null,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-resets on chunk edges]": [
-2.563,
+1.733,
 4.618,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-saturated gates]": [
-0.789,
+0.6,
 1.358,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-spread gates]": [
-0.256,
+0.238,
 null,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-steep then mild]": [
-0.68,
+0.434,
 0.831,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar delta-the decay bound]": [
-0.477,
+1.686,
 5.104,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar write-a fading memory]": [
-2.016,
+1.717,
 null,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar write-a long sequence]": [
-5.268,
+2.544,
 4.277,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar write-aligned keys]": [
-0.221,
+0.214,
 0.279,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar write-decays near one]": [
-1.609,
+0.897,
 2.568,
 870940672,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar write-decays near zero]": [
-8.124,
+3.848,
 8.113,
 767488000,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar write-resets on chunk edges]": [
-1.905,
+1.197,
 3.891,
 767488000,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar write-saturated gates]": [
-0.65,
+0.484,
 0.948,
 767488000,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar write-spread gates]": [
-0.221,
+0.26,
 null,
 767488000,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar write-steep then mild]": [
-0.566,
+0.386,
 0.522,
 767488000,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[scalar write-the decay bound]": [
-0.269,
+0.207,
 3.088,
 767488000,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[turned-aligned keys]": [
-2.595,
+3.105,
 3.462,
 767488000,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[turned-decays near one]": [
-9.754,
+4.774,
 11.711,
 973103104,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[turned-resets on chunk edges]": [
-10.117,
+5.668,
 13.223,
 973103104,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[turned-saturated gates]": [
-2.702,
+2.906,
 null,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[turned-spread gates]": [
-2.669,
+2.84,
 null,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[turned-steep then mild]": [
-3.548,
+3.824,
 14.387,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[turned-the decay bound]": [
-4.391,
+6.009,
 12.593,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-a fading memory]": [
-2.652,
+3.501,
 null,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-a long sequence]": [
-3.656,
+5.236,
 18.767,
 917037056,
 "task"
@@ -45707,65 +45707,79 @@ null,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-aligned keys]": [
-0.251,
+0.447,
 0.74,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-decays near one]": [
-1.788,
+2.068,
 9.25,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-decays near zero-tpu]": [
-0.001,
+0.0,
 null,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-decays near zero]": [
-6.448,
+8.78,
 26.95,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-resets on chunk edges-tpu]": [
-0.249,
+0.139,
 null,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-resets on chunk edges]": [
-1.708,
+3.061,
 15.408,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-saturated gates]": [
-0.603,
+1.049,
 4.053,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-spread gates]": [
-0.264,
+0.373,
 null,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-steep then mild]": [
-0.243,
+0.407,
 null,
 917037056,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[vector delta-the decay bound]": [
-0.493,
+0.714,
 1.183,
 917037056,
 "task"
 ],
+"tests/test_recurrence_stability.py::test_the_rated_scans_16_bit_decay_gradient_at_an_h100s_facts_is_as_exact_as_the_portable_maths[aligned keys]": 2.838,
+"tests/test_recurrence_stability.py::test_the_rated_scans_16_bit_decay_gradient_at_an_h100s_facts_is_as_exact_as_the_portable_maths[decays near zero]": [
+9.826,
+9.826
+],
+"tests/test_recurrence_stability.py::test_the_rated_scans_16_bit_decay_gradient_at_an_h100s_facts_is_as_exact_as_the_portable_maths[saturated gates]": [
+3.539,
+3.539
+],
+"tests/test_recurrence_stability.py::test_the_rated_scans_16_bit_decay_gradient_at_an_h100s_facts_is_as_exact_as_the_portable_maths[spread gates]": [
+4.87,
+4.87
+],
+"tests/test_recurrence_stability.py::test_the_rated_scans_16_bit_decay_gradient_at_an_h100s_facts_is_as_exact_as_the_portable_maths[the decay bound]": 2.484,
 "tests/test_recurrent_sequence_split.py::test_a_delta_rule_split_over_the_sequence_runs_its_rows_as_whole_ones[gated delta net-all_valid]": [
 26.315,
 34.375,
@@ -52908,215 +52922,215 @@ null,
 ],
 "tests/test_short_conv.py::test_a_16_bit_convs_weight_gradients_round_once_with_its_rows_split": [
 0.796,
-1.956,
+1.483,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_a_convs_taps_read_at_both_widths_jax_makes_arrays_are_drawn_at_each": [
 1.438,
-1.438
+0.73
 ],
 "tests/test_short_conv.py::test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv1d[bfloat16]": [
 1.177,
-3.399,
+1.631,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv1d[float32]": [
 0.846,
-2.209,
+1.09,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_a_scanned_stack_of_convs_on_rimes_launches_keeps_its_stored_taps_for_the_backward": [
 0.539,
-3.372,
+1.317,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_documents_that_continue_another_convolve_after_their_chain_as_their_own_rows_do[one token each]": [
 1.561,
-6.736,
+3.365,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_documents_that_continue_another_convolve_after_their_chain_as_their_own_rows_do[permuted]": [
 2.449,
-10.047,
+4.6,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_documents_that_continue_another_convolve_after_their_chain_as_their_own_rows_do[tree]": [
 1.779,
-8.235,
+3.771,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape0-parts0-4-False-False-False-True]": [
 1.07,
-2.803,
+1.741,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape1-parts1-4-False-True-False-True]": [
 0.86,
-2.931,
+1.506,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape10-parts10-10-False-False-True-True]": [
 1.528,
-6.034,
+2.447,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape2-parts2-4-False-False-True-True]": [
 0.878,
-2.926,
+1.588,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape24-parts24-2-True-False-False-False]": [
 0.502,
-1.322,
+0.756,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape25-parts25-4-True-False-False-False]": [
 0.741,
-2.501,
+1.148,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape3-parts3-4-True-False-False-True]": [
 0.992,
-3.419,
+1.506,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape4-parts4-4-True-False-True-True]": [
 0.997,
-3.506,
+1.47,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape5-parts5-3-True-True-False-True]": [
 1.201,
-3.44,
+1.698,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape6-parts6-3-True-True-True-True]": [
 0.871,
-3.062,
+1.669,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape7-parts7-3-True-True-False-True]": [
 0.903,
-2.454,
+1.597,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape8-parts8-2-True-False-False-True]": [
 0.596,
-2.361,
+1.046,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape9-parts9-3-True-True-False-True]": [
 0.981,
-3.414,
+1.767,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-float32-shape22-parts22-4-True-False-True-True]": [
 0.677,
-1.534,
+0.831,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-float32-shape23-parts23-3-True-True-True-True]": [
 0.595,
-2.254,
+0.903,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape11-parts11-4-False-False-False-True]": [
 0.576,
-1.528,
+0.947,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape12-parts12-4-False-True-False-True]": [
 0.613,
-2.518,
+1.149,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape13-parts13-4-False-False-True-True]": [
 0.55,
-2.31,
+1.0,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape14-parts14-4-True-False-False-True]": [
 0.644,
-1.596,
+0.822,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape15-parts15-4-True-False-True-True]": [
 0.661,
-1.5,
+0.883,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape16-parts16-3-True-True-False-True]": [
 0.747,
-2.482,
+1.19,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape17-parts17-3-True-True-True-True]": [
 0.649,
-2.23,
+1.129,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape18-parts18-3-True-True-False-True]": [
 0.656,
-1.891,
+1.101,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape19-parts19-2-True-False-False-True]": [
 0.45,
-1.307,
+0.596,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape20-parts20-3-True-True-False-True]": [
 0.738,
-2.628,
+1.151,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape21-parts21-10-False-False-True-True]": [
 0.98,
-2.328,
+1.245,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape26-parts26-2-True-False-False-False]": [
 0.308,
-0.985,
+0.474,
 2096017408,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape27-parts27-4-True-False-False-False]": [
 0.539,
-1.56,
+0.719,
 2096017408,
 "task"
 ],
@@ -54513,13 +54527,13 @@ null,
 ],
 "tests/test_stacked_blocks.py::test_a_rows_blocks_step_as_the_literal_chunk_loop_reads_them[banked, weighed by probability]": [
 22.176,
-38.618,
+23.906,
 1574367232,
 "task"
 ],
 "tests/test_stacked_blocks.py::test_a_rows_blocks_step_as_the_literal_chunk_loop_reads_them[layers]": [
 17.731,
-33.668,
+21.071,
 1574367232,
 "task"
 ],
