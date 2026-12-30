@@ -279,7 +279,8 @@ SEEDS = {
     ('sm90', 'rated scan', 'xla', 'float32', 'one'): 512,
     ('sm80', 'gated delta net', 'rime', 'bfloat16', 'packed'): 64,
     ('sm90', 'kimi delta attention', 'rime', 'bfloat16', 'one'): 8,
-    ('sm80', 'rated scan', 'xla', 'bfloat16', 'packed'): 512,
+    ('sm90', 'rated scan', 'xla', 'bfloat16', 'packed'): 512,
+    ('sm80', 'rated scan', 'xla', 'bfloat16', 'one'): 512,
 }
 """Each GPU case's declared draws, paired with its independent oracle (`_reference`). Rime's bf16
 cases take the draws of their port or portable counterparts. The rated scan's rate gradient
