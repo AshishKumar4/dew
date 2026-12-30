@@ -76,17 +76,17 @@ def row_work_of(balance: WorkBalance, pipeline: Pipeline, unnamed: frozenset[str
     else what its rows arrive at the batch holding it in (`arriving_work`). Read on from a position that names
     no such rule (`unnamed`, `dew.data.plan.SINCE`), what the Dew that saved it read: of windows a step laid
     out itself, their first token field (`earlier_work`); of others, the field by the name a pack gave it
-    where the rows still hold one so named (`named_field`), read before what they arrive holding, which that
-    Dew never read. Read on from one naming the carried names as the Dew that first recorded them read them
-    (`WorkBalance.ARRIVING`, `dew.data.plan.EARLIER`), what they arrive holding as that Dew carried them."""
+    where the rows still hold one so named, else what they arrive holding as the Dew that first carried names
+    carried them (`unmarked_field`). Read on from one naming the carried names as that Dew read them
+    (`WorkBalance.ARRIVING`, `dew.data.plan.EARLIER`), what they arrive holding as it carried them."""
     if balance.field is not None:
         return RowWork(balance.field)
     if _arriving(pipeline).laid:
         return earlier_work(pipeline) if "balance_work" in unnamed else RowWork(LAID_DOCUMENTS, laid=True)
     if earlier("balance_fields", WorkBalance.ARRIVING) in unnamed:
         return arriving_work(pipeline, landed=True)
-    if "balance_fields" in unnamed and (named := named_field(pipeline)) is not None:
-        return RowWork(named)
+    if "balance_fields" in unnamed and (unmarked := unmarked_field(pipeline)) is not None:
+        return RowWork(unmarked)
     return arriving_work(pipeline)
 
 
@@ -103,17 +103,19 @@ def earlier_work(pipeline: Pipeline) -> RowWork:
     return RowWork(TOKEN_FIELDS[0])
 
 
-def named_field(pipeline: Pipeline) -> str | None:
-    """The field a Dew before `WorkBalance.CARRIED` read a balance's rows along where it is not the one the
-    rows' work arrives under (`arriving_work`) and the batch still holds it or a work column of it under that
-    name (`WORK`): its packs' first token field by the name they were packed under, of a join the one its
-    chains held in common so, past no column step; None where it is that field, or one the batch no longer
-    holds, which no read of that Dew read on."""
-    named, arrived = _arriving(pipeline, carry=False), _arriving(pipeline)
-    if named.laid or arrived.laid or not named.fields or arrived.fields[:1] == named.fields[:1]:
+def unmarked_field(pipeline: Pipeline) -> str | None:
+    """The field a read restored to a position naming no `balance_fields` rule reads its rows' work along, as
+    the Dew that saved it read it: a pack's first token field by the name it was packed under, of a join the
+    one its chains held in common so, where the batch still holds it or a work column of it under that name
+    (`WORK`), as every Dew before `WorkBalance.CARRIED` read it; else the first the rows arrive holding as the
+    Dew that first recorded that rule carried them (`WorkBalance.ARRIVING`), which named none where no
+    earlier field survived. None where neither reads one, or the rows hold laid windows."""
+    named, landed = _arriving(pipeline, carry=False), _arriving(pipeline, landed=True)
+    if named.laid or landed.laid:
         return None
-    field = named.fields[0]
-    return field if {field, *(f"{field}_{part}" for part in WORK)} & arrived.held else None
+    if named.fields and {named.fields[0], *(f"{named.fields[0]}_{part}" for part in WORK)} & landed.held:
+        return named.fields[0]
+    return landed.fields[0] if landed.fields else None
 
 
 def arriving_work(pipeline: Pipeline, *, landed: bool = False) -> RowWork:
@@ -175,7 +177,9 @@ def _carried(fields: Sequence[str], columns: Sequence[str], stages: Sequence[Wri
         names = [name for name, _ in held]
         if (after := fields_past(stage, names)) is None or (landed and after != frozenset(names)):
             return None
-        held = [(name, dict(held).get(name)) for name in after] if not landed else held
+        if not landed:
+            origins = dict(held)
+            held = [(name, origins.get(name)) for name in after]
     arrived = {origin: name for name, origin in held if origin is not None}
     names, owned = [], []
     for field in fields:
@@ -256,12 +260,13 @@ def balance_rules(pipeline: Pipeline) -> dict[str, str]:
     """The rules a balanced read's plan states (`dew.data.lowering._Build.rules`, docs/design/data.md): its
     dealing (`WorkBalance.DEALING`) where a chain's batch balances its rows, the work it reads of windows a
     step lays out itself (`WorkBalance.LAID`, `row_work_of`) where a balance reads it, and the field it reads
-    by the name the rows arrive holding it under (`WorkBalance.CARRIED`) where an earlier Dew read another
-    they still hold (`named_field`); none where no batch balances."""
+    by the name the rows arrive holding it under (`WorkBalance.CARRIED`) wherever that reads otherwise than
+    a position naming no such rule would (`unmarked_field`); none where no batch balances."""
     balances = [(chain, stage.balance) for chain in chains(pipeline) for stage in chain.stages
                 if isinstance(stage, BatchStage) and stage.balance is not None]
     laid = any(balance.field is None and _arriving(chain).laid for chain, balance in balances)
-    carried = any(balance.field is None and named_field(chain) is not None for chain, balance in balances)
+    carried = any(balance.field is None and not (arrived := _arriving(chain)).laid and arrived.fields
+                  and arrived.fields[0] != unmarked_field(chain) for chain, balance in balances)
     return {**({"balance": WorkBalance.DEALING} if balances else {}),
             **({"balance_work": WorkBalance.LAID} if laid else {}),
             **({"balance_fields": WorkBalance.CARRIED} if carried else {})}

@@ -85,6 +85,20 @@ def overwritten() -> Pipeline:
     return overwritten.batch(4, balance=WorkBalance(steps=2))
 
 
+def renamed_overwritten() -> Pipeline:
+    """Documents packed along `text` into windows of 16 tokens, each beside an `ids` entry of another length,
+    `text` renamed to `tokens` and its segment ids to `x_segment_ids`, then `ids`' renamed over them, in
+    batches of four balanced by their windows' work: main 6d8bbaa51 read `x`, the segment ids `ids`' rename
+    left, and named no rule, as no column of `text` was left by that name; read as records are projected,
+    `tokens` is read by its size."""
+    rows = Pipeline(Memory([{"text": np.full(2 + index % 6, 200 + index, np.int32),
+                             "ids": np.full(1 + index % 3, 300 + index, np.int32)} for index in range(12)]))
+    packed = rows.pack(16, fields=("text",), along=(("ids", 16),))
+    renamed = packed.rename_columns({"text": "tokens", "text_segment_ids": "x_segment_ids"})
+    overwritten = renamed.rename_columns({"ids_segment_ids": "x_segment_ids"})
+    return overwritten.batch(4, balance=WorkBalance(steps=2))
+
+
 def overwritten_validity() -> Pipeline:
     """Rows of one document each, unequal, held in memory with `text`'s segment ids and validity beside
     another layout's segment ids: `text`'s validity renamed to `v_validity`, its segment ids to
@@ -119,8 +133,9 @@ def seen(batch) -> dict:
     each document's tokens one value of its own."""
     if "i" in batch or "index" in batch:
         return {key: np.asarray(batch[key]).tolist() for key in ("i", "index") if key in batch}
-    return {"text": [[int(token) for token in dict.fromkeys(row.tolist()) if token]
-                     for row in np.asarray(batch["text"])]}
+    field = "text" if "text" in batch else "tokens"
+    return {field: [[int(token) for token in dict.fromkeys(row.tolist()) if token]
+                    for row in np.asarray(batch[field])]}
 
 
 SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2),
@@ -128,6 +143,7 @@ SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2),
          "two_fields": (lambda: compile(two_fields(), seed=0, loading=READ), 2),
          "two_fields_carried": (lambda: compile(two_fields(), seed=0, loading=READ), 2),
          "overwritten": (lambda: compile(overwritten(), seed=0, loading=READ), 2),
+         "renamed_overwritten": (lambda: compile(renamed_overwritten(), seed=0, loading=READ), 2),
          "overwritten_validity": (
              lambda: compile(overwritten_validity(), read="indexed", seed=0, loading=READ), 2)}
 """Each read whose position a main saved, and the steps it read before."""

@@ -987,9 +987,10 @@ class WorkBalance:
     reach the batch holding it, or its layout, under, past every column step, each column projected as the
     step projects a record (`rename_columns`, `remove_columns`, `select_columns`:
     `dew.data.balance.arriving_work`), where an earlier Dew read a pack's field by the name it was packed
-    under. Recorded in the plan of such a balanced read whose rows still hold a field of that earlier name
-    (its `balance_fields` rule); a read restored to a saved position naming none reads that field, as the
-    earlier Dew did, and names none (`dew.data.plan.SINCE`, `dew.data.balance.named_field`)."""
+    under. Recorded in the plan of such a balanced read wherever it reads otherwise than a position naming
+    no rule would (its `balance_fields` rule): a read restored to a saved position naming none reads as the
+    Dew that saved it did, a pack's field by that earlier name where the rows still hold it, else as
+    `ARRIVING` reads, and names none (`dew.data.plan.SINCE`, `dew.data.balance.unmarked_field`)."""
 
     ARRIVING: ClassVar[str] = "arriving-names"
     """`CARRIED`'s reading as the Dew that first recorded it read it, each column projected alone, so a column

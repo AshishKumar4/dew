@@ -917,6 +917,7 @@ def test_a_balance_reads_packed_rows_work_by_the_names_they_reach_the_batch_hold
         overwritten,
         overwritten_validity,
         renamed_join,
+        renamed_overwritten,
         renamed_packs,
         seen,
         two_fields,
@@ -942,6 +943,13 @@ def test_a_balance_reads_packed_rows_work_by_the_names_they_reach_the_batch_hold
         stated = WorkBalance.CARRIED if field == "v" else None
         assert balance.balance_rules(chain).get("balance_fields") == stated
         assert balance.row_work_of(WorkBalance(steps=2), chain, landed) == balance.RowWork("x")
+    # No column of `text` left by that name, a position naming no rule reads `x`, as the Dew that saved it
+    # carried it and named none (Code-12's review: it read `tokens`, unmarked); a fresh read reads `tokens`
+    # and says so.
+    moved = renamed_overwritten()
+    assert balance.arriving_work(moved) == balance.RowWork("tokens")
+    assert balance.balance_rules(moved)["balance_fields"] == WorkBalance.CARRIED
+    assert balance.row_work_of(WorkBalance(steps=2), moved, unnamed) == balance.RowWork("x")
     train = renamed_packs().train
     with positioned(train) as stream:
         given = [seen(batch) for batch in itertools.islice(stream, 5)]

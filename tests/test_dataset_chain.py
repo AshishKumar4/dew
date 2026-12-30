@@ -521,7 +521,8 @@ def test_a_read_cut_per_share_draws_each_row_of_a_share_once_a_pass_in_an_order_
 
 
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
-                                  "two_fields_carried", "overwritten", "overwritten_validity"])
+                                  "two_fields_carried", "overwritten", "overwritten_validity",
+                                  "renamed_overwritten"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
@@ -529,7 +530,8 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     layouts renamed apart and a pack of two fields, its first's layout renamed, both of whose fields survive,
     each read along `text` by its size where no rule was named (row 21342); that pack, and segment ids renamed
     over others', which main 6d8bbaa51 read by the names it carried them under and named so
-    (`WorkBalance.ARRIVING`), one of them a rule's name this Dew names over another reading. Each reads on the
+    (`WorkBalance.ARRIVING`), one of them a rule's name this Dew names over another reading, and one it read
+    so naming no rule, as no column of `text` was left by that name (`unmarked_field`). Each reads on the
     batches that main read next, whole where it recorded them (`WHOLE`), and a position it saves past the
     first reads on the rest alike, naming the rule it was read by."""
     import saved_share_reads
