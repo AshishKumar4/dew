@@ -443,9 +443,8 @@ def _shift_tile_pullback(
             if cfg.need_starts:
                 st_parts[pos] = st_parts[pos] + jnp.sum(d_stream_c * v_c)
         if pos >= cfg.pre:
-            dv_score, q_acc = mixed_sources.score_source_cotangent(
-                v_c, q_rows_c, cd_c, cr_c, pos - cfg.pre, q_acc, need_q_acc=need_q_acc)
-            dv = dv + dv_score
+            dv, q_acc = mixed_sources.score_source_cotangent(
+                dv, v_c, q_rows_c, cd_c, cr_c, pos - cfg.pre, q_acc, need_q_acc=need_q_acc)
         if cfg.shifted_partial and pos == n - 1:
             assert isinstance(src, mixed_sources.Partial)
             out_sources.append(mixed_sources.Partial((dv + d_out_w).astype(src.state.dtype),
