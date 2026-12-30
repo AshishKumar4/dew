@@ -544,8 +544,8 @@ FLOWS = (
 cell): each family that takes a distinct default route on a GPU, its bf16 attention flows twice, under the
 lane's deterministic ops (the template on a GPU's own mainloop) and as a user's process runs it (a
 library's fused kernel where one takes the call, FlashAttention among them, which refuses the lane's), the
-dense fp32 flow on XLA's declared fp32 route, and the SSD port in fp32 too, as a user's process runs it (its
-products in TF32 at the default precision, which the lane's whole fp32 products refuse).
+dense fp32 flow on XLA's declared fp32 route, and the SSD scan on Rime's linear rule in fp32 too, as a user's
+process runs it (its products in TF32 at the default precision, which the lane's whole fp32 products refuse).
 Lightning attention's decay without the delta rule takes the recurrence template on a Hopper or an Ampere GPU
 (an A100's once its output launch's phases were stated apart, row 6233), and its training on a Hopper GPU
 (the fast backward's intermediates in fp32's three parts, `mainloop_backward.fast_backward_form`), an A100's

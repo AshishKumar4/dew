@@ -67,6 +67,7 @@ class GptOssProjection:
     dtype: Dtype
     delayed: tuple[bool, bool]
     accepts_mxfp8: ClassVar[bool] = True
+    accepts_wide_copy: ClassVar[bool] = True
 
     def __call__(self, tokens: jax.Array | MxFp8, sizes: jax.Array, _expert_ids: jax.Array,
                  parameters: tuple) -> Projected:

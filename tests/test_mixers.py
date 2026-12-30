@@ -145,7 +145,7 @@ its own: the portable math this site runs has no width-specific code, and the po
 below 64 to 64 (`recurrence_chunk._blocked_rule`), which tests/test_fla_gdn.py's any-width site holds at
 32. The packed row no longer runs a 16-wide Kimi layer or Mamba2's defaults (128 heads of 64 over a state
 of 128 in 256-token chunks, where these documents sit in one chunk); the scan's packed resets within a
-chunk stay held by tests/test_mamba2.py and tests/test_mamba_ssd.py at their own geometries. Lightning
+chunk stay held by tests/test_mamba2.py at its own geometries. Lightning
 attention runs 8 heads of 16 in 64-token chunks (`KIND_FIELDS`): at the model's 4 heads, of 8, 16 or 32
 channels, the reference compared with itself did not resolve within 512 seeds (2048 at 8); at 8 heads
 of 16 it resolves at 16. Kimi delta attention's 64 are sized paired (`seeds_for` with

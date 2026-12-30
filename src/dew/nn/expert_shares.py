@@ -22,7 +22,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew.mesh import LogicalAxes, mesh_axes, spec_partitions
 
-from .copies import WideCopy, wide_copy_of, wide_read, wide_reads
+from .copies import WideCopy
 from .expert_parameters import EXPERT_AXES, Layered, _parameter_specs, recipe_takes_experts
 from .expert_routes import Gathered
 from .kernels import formats
@@ -123,32 +123,28 @@ def gated_shares(gate: Bank, up: Bank, down: Bank) -> tuple[Shares, ...] | None:
 
 def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gathered, banks: tuple[Bank, ...],
               group_sizes: jax.Array, scatter: jax.Array | Combined | None = None,
-              bias: jax.Array | None = None) -> jax.Array:
-    """`product(x, banks, group_sizes, scatter, bias)` on each device over its `shares` of `banks`: the rows
-    `x` split as the first bank's depth, the output's columns, with a `bias`'s and a combine's initial term,
-    as the last's width, and the rest whole. The rows enter in at least fp32 (`_widened`), so the devices'
-    shares of their gradient add in fp32 and round once, as one device's product rounds it."""
+              bias: jax.Array | None = None, extra: tuple[tuple, tuple] = ((), ())) -> jax.Array:
+    """`product(x, banks, group_sizes, scatter, bias, *extra_values)` on each device over its `shares` of
+    `banks`: the rows `x` split as the first bank's depth, the output's columns, with a `bias`'s and a
+    combine's initial term, as the last's width, and the rest whole; optional `extra = (values, specs)`
+    passes auxiliary tensors (such as down-only LoRA factors sharded along the hidden axis) alongside them.
+    The rows enter in at least fp32 (`_widened`), so the devices' shares of their gradient add in fp32 and
+    round once, as one device's product rounds it."""
     rows, columns = P(None, shares[0].depth or None), P(None, shares[-1].width or None)
 
     def whole(value):
         """`value` whole on every device: each of its arrays unsplit, its absent fields absent."""
         return jax.tree.map(lambda _: P(), value)
 
-    banks = tuple(wide_copy_of(bank) or bank for bank in banks)
     x, banks = _laid_depth(x, banks, shares[0])
     tokens = whole(x)._replace(tokens=rows) if isinstance(x, Gathered) else rows
     landed = (dataclasses.replace(whole(scatter), initial=None if scatter.initial is None else columns)
               if isinstance(scatter, Combined) else whole(scatter))
+    extra_vals, extra_specs = extra
     placed = (tokens, tuple(each.placed(bank) for each, bank in zip(shares, banks, strict=True)), P(), landed,
-              None if bias is None else columns)
-
-    def inner(x, banks, sizes, landed, bias):
-        with wide_reads():
-            opened = tuple(wide_read(bank.master, bank.copy) if isinstance(bank, WideCopy) else bank
-                           for bank in banks)
-            return product(x, opened, sizes, landed, bias)
-
-    return manual_map(inner, placed, columns)(_widened(x), banks, jnp.asarray(group_sizes), scatter, bias)
+              None if bias is None else columns, *extra_specs)
+    return manual_map(product, placed, columns)(
+        _widened(x), banks, jnp.asarray(group_sizes), scatter, bias, *extra_vals)
 
 
 def _padded(bank: Bank) -> tuple[formats.NvFp4, int] | None:

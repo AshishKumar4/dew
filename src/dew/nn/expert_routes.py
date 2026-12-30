@@ -6,9 +6,12 @@ dispatch reads them); the rows a dispatch hands its projections, read where they
 rows of some of its groups apart from the others' (`Groups`), a group an expert or, over an adapter set, an
 expert and an adapter (`Variants`)."""
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
+from collections.abc import Iterator
 from typing import NamedTuple
 
 import jax
@@ -17,12 +20,13 @@ from flax.typing import Dtype
 from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
+from dew._records import scoped
 from dew.mesh import logical_spec, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
-from .kernels.combined import Combined, weighted
-from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
+from .kernels.combined import Combined, summed_routes, weighted
+from .kernels.routed import gather_dot, routed_kernel, routes_summed
 from .precision import at_least_fp32, widened
 from .sharding import explicit_placement, mapped_part, spec_partitions, with_partitions
 
@@ -244,14 +248,10 @@ def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array
 
 def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
                     *initial: jax.Array, wide: bool = False) -> jax.Array:
-    """`_combined_routes`' value: its meaning, summed by the rows' launch where its selector takes it
-    (`routed.ROUTED`), from the `initial` term where given."""
-    table = inverse.reshape(weights.shape)
-    init = next(iter(initial), None)
-    out_dtype = at_least_fp32(projected.dtype) if wide else None
-    if routed_kernel(projected, table, weights, initial=init, output=out_dtype) == 'rime':
-        return gather_sum(projected, table, weights, initial=init, dtype=out_dtype)
-    return _combined_meaning(projected, weights, order, inverse, *initial, wide=wide)
+    """`_combined_routes`' value: delegates forward combine routing to `kernels.combined.summed_routes`."""
+    del order
+    return summed_routes(projected, inverse.reshape(weights.shape), weights, next(iter(initial), None),
+                         wide=wide)
 
 
 def _combined_pulled(saved, operands, cotangent, live) -> tuple:
@@ -430,6 +430,30 @@ def exchanged() -> tuple[str, ...]:
     """The mesh axes the expert exchange tracing runs over (`expert_axes`), none outside one: what
     `dew.nn.moe`'s map of it binds (`_cache.EXCHANGED`)."""
     return _cache.EXCHANGED.value
+
+
+_ROW_AXES: contextvars.ContextVar[tuple[str, ...]] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_expert_row_axes", default=()))
+"""Manual mesh axes along which the enclosing expert dispatch or share map varies its input rows
+(`row_axes`, `with_row_axes`), carried across unchecked maps so adapter dropout folds only over
+input-varying axes and never over replicated output-column splits."""
+
+
+def row_axes() -> tuple[str, ...]:
+    """Manual mesh axes the enclosing expert dispatch or share map varies its input rows along."""
+    return _ROW_AXES.get()
+
+
+@contextlib.contextmanager
+def with_row_axes(axes: tuple[str, ...]) -> Iterator[None]:
+    """Record `axes` as additional input-varying manual axes inside the enclosing expert map."""
+    cur = _ROW_AXES.get()
+    merged = tuple(dict.fromkeys((*cur, *axes)))
+    if merged == cur:
+        yield
+        return
+    with scoped(_ROW_AXES, merged):
+        yield
 
 
 class RowRun(NamedTuple):

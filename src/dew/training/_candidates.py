@@ -683,13 +683,10 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     prep_micro_sharding = prep_admitted_sharding = None
     if prepares_apart:
         prep_prog = prepare_program(stepping, placement, replicated, split)
-        if replicated.mesh.size == 1:
-            prep_micros_aval, prep_admitted_aval = jax.eval_shape(prep_prog, given, prepared.updates)
-        else:
-            # Over a mesh its lowering says where the parts it makes lie, which the step takes them by, and
-            # is the one it compiles (row 21092: it was lowered again).
-            preparing, (prep_micros_aval, prep_admitted_aval) = laid_lowering(
-                prep_prog.trace(given, prepared.updates), platforms)
+        # Its lowering says where the parts it makes lie, which the step takes them by, and is the one it
+        # compiles, on one device or many (rows 21092, 21157: it was traced and lowered again).
+        preparing, (prep_micros_aval, prep_admitted_aval) = laid_lowering(
+            prep_prog.trace(given, prepared.updates), platforms)
         prep_micro_aval = None if prep_micros_aval is None else prep_micros_aval[0]
         prep_micro_sharding = jax.tree.map(lambda leaf: leaf.sharding, prep_micro_aval)
         prep_admitted_sharding = None if prep_admitted_aval is None else replicated

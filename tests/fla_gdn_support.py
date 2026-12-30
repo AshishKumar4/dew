@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 from gdn_cases import CASES
 
-from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, mamba_ssd, recurrence, tuning
+from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, recurrence, tuning
 from dew.nn.precision import l2norm
 
 if TYPE_CHECKING:
@@ -26,32 +26,20 @@ with the declared support."""
 
 
 def port_training(module, dtype=jnp.bfloat16, *, interpret: bool = True) -> tuple[Callable, tuple]:
-    """A training step's forward and backward on the port of `module` (`fla_gdn`, `fla_kda`, `mamba_ssd`) at
-    64-wide heads over one 64-token chunk, its output returned so every forward launch is live (a dead one
-    is DCE'd, jax 0.12), and its abstract operands, the activations in `dtype`."""
-    if module is mamba_ssd:
-        x = jax.ShapeDtypeStruct((1, 64, 2, 64), dtype)
-        rates = jax.ShapeDtypeStruct((1, 64, 2), jnp.float32)
-        heads = jax.ShapeDtypeStruct((2,), jnp.float32)
-        rows = jax.ShapeDtypeStruct((1, 64, 1, 64), dtype)
-        state = jax.ShapeDtypeStruct((1, 2, 64, 64), jnp.float32)
+    """A training step's forward and backward on the port of `module` (`fla_gdn`, `fla_kda`) at 64-wide heads
+    over one 64-token chunk, its output returned so every forward launch is live (a dead one is DCE'd, jax
+    0.12), and its abstract operands, the activations in `dtype`."""
+    per_key = module is fla_kda
+    q = jax.ShapeDtypeStruct((1, 64, 1, 64), dtype)
+    v = jax.ShapeDtypeStruct((1, 64, 2, 64), dtype)
+    g = jax.ShapeDtypeStruct((1, 64, 2, *(64,) * per_key), jnp.float32)
+    h0 = jax.ShapeDtypeStruct((1, 2, 64, 64), jnp.float32)
+    port = fla_kda.chunk_kda if per_key else fla_gdn.chunk_gated_delta_rule
 
-        def rule(*args):
-            return mamba_ssd.ssd_scan(*args, None, 64, interpret, generation.numerics().accurate)
+    def rule(*args):
+        return port(*args, None, 0.125, 64, interpret=interpret)
 
-        operands = (x, rates, heads, rows, rows, heads, state)
-    else:
-        per_key = module is fla_kda
-        q = jax.ShapeDtypeStruct((1, 64, 1, 64), dtype)
-        v = jax.ShapeDtypeStruct((1, 64, 2, 64), dtype)
-        g = jax.ShapeDtypeStruct((1, 64, 2, *(64,) * per_key), jnp.float32)
-        h0 = jax.ShapeDtypeStruct((1, 2, 64, 64), jnp.float32)
-        port = fla_kda.chunk_kda if per_key else fla_gdn.chunk_gated_delta_rule
-
-        def rule(*args):
-            return port(*args, None, 0.125, 64, interpret=interpret)
-
-        operands = (q, q, v, g, g.update(shape=g.shape[:3], dtype=dtype), h0)
+    operands = (q, q, v, g, g.update(shape=g.shape[:3], dtype=dtype), h0)
 
     def both(*args):
         (out, final), pull = jax.vjp(rule, *args)

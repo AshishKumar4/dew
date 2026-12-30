@@ -446,6 +446,45 @@ def computation_held(computation: NativeComputation) -> Computation:
     return Computation(computation.unique_id, computation.name, root_id, protos)
 
 
+_PLAIN = (
+    "Abs", "Add", "And", "Bitcast", "BitcastConvert", "Broadcast", "Clamp", "Compare", "Concatenate",
+    "Constant", "Convert", "Copy", "Cos", "Divide", "DynamicSlice", "DynamicUpdateSlice", "Exp", "Floor",
+    "Gather", "GetTupleElement", "Iota", "IsFinite", "Log", "Logistic", "Maximum", "Minimum", "Multiply",
+    "Negate", "Not", "Or", "Pad", "Parameter", "Power", "Reshape", "Reverse", "Rsqrt", "Select", "Sin",
+    "Slice", "Sqrt", "Subtract", "Tanh", "Transpose", "Tuple", "Xor")
+"""The opcodes, as XLA's bindings name them, whose instructions call no computation and run no product: most
+of a module's, which a count of its work reads no further (`working`)."""
+
+
+@functools.cache
+def _plain() -> frozenset[Hashable]:
+    """`_PLAIN` as the opcodes an instruction of XLA's bindings states."""
+    opcodes = importlib.import_module("jaxlib._hlo").HloOpcode
+    return frozenset(getattr(opcodes, f"k{name}") for name in _PLAIN)
+
+
+class Working(NamedTuple):
+    """An instruction `working` decodes, as XLA's schema states it (`xla.HloInstructionProto`), with its
+    operands by name and shape (`xla.ShapeProto`)."""
+
+    proto: Any
+    operands: tuple[tuple[str, Any], ...]
+
+
+def working(computation: NativeComputation) -> Iterator[Working]:
+    """Each instruction of `computation` that may call a computation or run a product, decoded through XLA's
+    schema (`Working`). The rest, by their opcode alone (`_PLAIN`), are not decoded: a step's module is most
+    of them."""
+    decoded = message_class("xla.HloInstructionProto").FromString
+    shaped, plain = message_class("xla.ShapeProto").FromString, _plain()
+    native: Any = computation
+    for instruction in native.instructions():
+        if instruction.opcode not in plain:
+            yield Working(decoded(instruction.as_serialized_proto()), tuple(
+                (operand.name, shaped(operand.shape.to_serialized_proto()))
+                for operand in instruction.operands()))
+
+
 def custom_calls(module: NativeModule, classify: Callable[[str], str | None]
                  ) -> Iterator[tuple[str, str, str, bytes]]:
     """Classified calls in all computations, with target, first operand type and backend config.
@@ -624,12 +663,11 @@ def modules_held() -> contextlib.AbstractContextManager[None]:
 
 def rime_compiled(compiled: jax.stages.Compiled) -> bool:
     """Whether Rime's PJRT plugin compiled `compiled` (`RIME_PLATFORMS`): to a plan of its own, of which no
-    HLO module is. A program compiled for devices this process has not (`communicators.loaded_program`) XLA
-    compiled."""
-    from dew.communicators import loaded_program
-
-    loaded = loaded_program(compiled)
-    return loaded is not None and any(device.platform in RIME_PLATFORMS for device in loaded.devices)
+    HLO module is. Read off the devices its first sharding places it on, one program's platform, attached or
+    compile-only (`compile_only_gpus`): a program compiled ahead for Rime's GPUs on a host that has none is
+    Rime's too."""
+    shardings = jax.tree.leaves((compiled.input_shardings, compiled.output_shardings))
+    return bool(shardings) and next(iter(shardings[0].device_set)).platform in RIME_PLATFORMS
 
 
 def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | None:
