@@ -1311,7 +1311,6 @@ def test_a_trees_holes_take_a_mask_as_they_take_a_predicate():
             programs.holes(tree, mask)
 
 
-@pytest.mark.mesh(devices=2)
 def _check_loop_reads_keying() -> None:
     """`loop_gathering.read_dtypes` keys via `forward_module_key` (sharing across backward-only remat changes,
     separating forward-affecting remat policies, and bypassing `_READS` for unstateable local subclasses)."""
@@ -1365,6 +1364,7 @@ def _check_loop_reads_keying() -> None:
     assert _facts.stated(flat) is flat
 
 
+@pytest.mark.mesh(devices=2)
 def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
     """Rime composite emissions reuse cached `declared_tangent` wrappers and sealed span statements while
     still re-stating rebound `nonlocal` closures and nested mutable containers; `options.trace_context` masks
