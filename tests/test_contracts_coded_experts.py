@@ -270,34 +270,22 @@ def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
 
 
 def _coded_values(rows, form: str):
-    """`rows` `[..., depth]` rounded as vLLM rounds an expert's inputs (`rounded`, in at least fp32): NVFP4,
-    a row's scale its largest over 1536 and each sixteen's an E4M3 one taking its largest to six or, where
-    that errs less, to four; or MXFP8, each 32 under the power of two at or above its largest's 448th."""
+    """`rows` `[..., depth]` rounded as vLLM rounds an expert's inputs, in at least fp32: MXFP8, each 32 under
+    the power of two at or above its largest's 448th; or NVFP4, whose codes are those vLLM's fp32 arithmetic
+    decides (`rounded`, which `bits.nvfp4_rows_coded` is held to bit for bit): bf16 rows often lie midway
+    between two codes, where another order of the same divisions takes the other."""
     wide = jnp.promote_types(rows.dtype, jnp.float32)
     given = rows.astype(wide)
-
-    def largest(values):
-        peak = jnp.max(jnp.abs(values), axis=-1, keepdims=True)
-        return jnp.where(peak > 0, peak, 1)
-
-    if form == 'mxfp8':
-        blocks = given.reshape(*given.shape[:-1], -1, 32)
-        mantissa, exponent = jnp.frexp(largest(blocks) / 448)
-        scale = jnp.ldexp(jnp.ones((), wide), exponent - (mantissa == 0.5))
-        codes = jnp.clip(blocks / scale, -448, 448).astype(jnp.float8_e4m3fn).astype(wide)
-        return (codes * scale).reshape(given.shape)
-    blocks, row = given.reshape(*given.shape[:-1], -1, 16), largest(given)[..., None] / 1536
-
-    def taken_to(bound):
-        tallest = jnp.max(jnp.abs(blocks), axis=-1, keepdims=True)
-        scale = jnp.minimum(tallest / (row * bound), 448).astype(jnp.float8_e4m3fn).astype(wide) * row
-        codes = jnp.clip(blocks / jnp.where(scale > 0, scale, 1), -6, 6).astype(jnp.float4_e2m1fn)
-        values = codes.astype(wide) * scale
-        return values, jnp.sum(jnp.abs(values - blocks), axis=-1, keepdims=True)
-
-    tried, losses = (jnp.stack(each) for each in zip(taken_to(6), taken_to(4), strict=True))
-    nearest = jnp.argmin(losses, axis=0, keepdims=True)
-    return jnp.take_along_axis(tried, nearest, axis=0)[0].reshape(given.shape)
+    if form == 'nvfp4':
+        codes, blocks, row = bits.nvfp4_rows_coded(given.astype(jnp.float32))
+        scale = jnp.repeat(blocks.astype(wide), 16, axis=-1) * row[..., None].astype(wide)
+        return bits.decoded(codes, bits.E2M1).astype(wide) * scale
+    blocks = given.reshape(*given.shape[:-1], -1, 32)
+    peak = jnp.max(jnp.abs(blocks), axis=-1, keepdims=True)
+    mantissa, exponent = jnp.frexp(jnp.where(peak > 0, peak, 1) / 448)
+    scale = jnp.ldexp(jnp.ones((), wide), exponent - (mantissa == 0.5))
+    codes = jnp.clip(blocks / scale, -448, 448).astype(jnp.float8_e4m3fn).astype(wide)
+    return (codes * scale).reshape(given.shape)
 
 
 GATE_CAP, UP_CAP = 4.0, 25.0
