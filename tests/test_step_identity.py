@@ -1601,9 +1601,13 @@ PROVIDERS = {
                   "        return dict(__classdict__)\n\n    return provide\n"),
     "partial": ("import functools\n\n\ndef provide(schema, format):\n    return dict(schema)\n\n\n"
                 "def provided(schema):\n    return functools.partial(provide, schema)\n"),
+    "generated": ("def provided(schema):\n    scope = {'schema': schema}\n"
+                  "    exec('def provide(format):\\n    return dict(schema)\\n', scope)\n"
+                  "    return scope['provide']\n"),
 }
 """A module of a user's annotation providers, each made of a schema (`provided(SCHEMA)`): a closure over it by
-any name, the compiler's own among them, or a `functools.partial` of it."""
+any name, the compiler's own among them, a `functools.partial` of it, or a function the module generates
+reading it, whose code no file holds (the review of row 21653's fix: read as Python's, it was dropped)."""
 
 
 @pytest.mark.parametrize("form", PROVIDERS)
