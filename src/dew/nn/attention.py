@@ -274,18 +274,18 @@ def dense_bias(bias, keys: int | None = None):
 
 
 def one_head_width(query, key, value) -> tuple[jax.Array, jax.Array, jax.Array, float]:
-    """`query`, `key` and `value` zero-padded out to one head width, the wider of the query's and the
-    value's, and the logits' scale at the query's own width: a zero query and key column adds nothing to a
-    logit and a zero value column gives a zero output column the caller crops (DeepSeek's latent attention,
-    values of 128 beside queries of 192; transformers pads FlashAttention alike), so a kernel taking an
-    explicit scale (jax's cuDNN attention) computes the call of any widths at the one it runs, and one of
-    none a call of values no wider than its queries (`attention_kernels.VALUE_WIDTH`)."""
-    width = max(query.shape[-1], value.shape[-1])
+    """`query`, `key` and `value` zero-padded out to one head width, the wider of the query's and the value's,
+    the queries and keys by the same columns (keys of another width reach the kernel unlike, refused there,
+    row 21627), and the logits' scale at the query's width: a zero query and key column adds nothing to a
+    logit, a zero value column gives a zero output column the caller crops (DeepSeek's latent attention, 128
+    values beside 192 queries; transformers pads FlashAttention alike), so a kernel of explicit scale (jax's
+    cuDNN attention) runs any widths at one, one of none values no wider than queries (`VALUE_WIDTH`)."""
+    width, own = max(query.shape[-1], value.shape[-1]), query.shape[-1]
 
-    def padded(x):
-        return jnp.pad(x, ((0, 0),) * (x.ndim - 1) + ((0, width - x.shape[-1]),))
+    def padded(x, wide=own):
+        return jnp.pad(x, ((0, 0),) * (x.ndim - 1) + ((0, width - wide),))
 
-    return padded(query), padded(key), padded(value), query.shape[-1] ** -0.5
+    return padded(query), padded(key), padded(value, value.shape[-1]), own ** -0.5
 
 
 def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
