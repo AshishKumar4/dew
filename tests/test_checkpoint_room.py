@@ -785,6 +785,21 @@ def test_an_interrupt_arriving_as_a_local_saves_listing_ends_lands_in_its_next_a
 
 
 @pytest.mark.distributed
+@pytest.mark.parametrize("mode", ["write_settling", "write_submitting"])
+def test_an_interrupt_in_a_local_save_leaves_each_write_in_flight_for_the_next_wait_on_every_process(
+        tmp_path, mode):
+    """Two processes saving a local step, an interrupt arriving on process 0 as the save settles the step
+    before it, still in flight (`write_settling`), or past its room's agreement (`write_submitting`): the
+    save ends in that agreement on both, the write in flight (the step before, or the save's own, begun on
+    process 1 alone) stays registered on both, and a wait then drains it on both, the pool reading the first
+    step (the review of the swept reads' fix: each was let go unregistered, and no wait drained it)."""
+    reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [
+        {"raised": "KeyboardInterrupt", "registered": True, "drained": True, "first": True},
+        {"raised": "PeerCancelled", "registered": True, "drained": True, "first": True}], reports
+
+
+@pytest.mark.distributed
 def test_a_process_reading_a_lost_local_copys_replica_names_the_directory_its_holder_holds_it_in(tmp_path):
     """Two processes whose hosts' local copies lie under directories of their own, rank 1's copies lost: the
     pool reads the step from rank 0's copy, and rank 1 names the directory rank 0 holds it in as its replica's

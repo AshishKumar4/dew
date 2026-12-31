@@ -447,22 +447,30 @@ def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[],
     """`save`, this process's local save of `step`, `size` bytes, handed to its writer past its copy of the
     step set aside (`_set_aside`), on every process or on none: a disk already short of room is settled where
     the save is waited for (`landed`), any other failure raised on each, before one waits for a save another
-    never began."""
+    never began. In flight on every process from before its round (`_local_unlanded`), whatever the round
+    says: a round one process cancels leaves each one's write, begun or not, for a wait to drain, every
+    process alike (the review of the swept reads' fix: a process that began its write as another cancelled
+    the round held it unregistered, and no wait drained it)."""
     def submitting() -> Exception | None:
         interrupts_landed()  # What the save kept lands in its agreement (`Checkpoints.save_local`).
-        return (_lacking(checkpoints, lambda: _set_aside(checkpoints, step), 0)
-                or _lacking(checkpoints, save, size))
+        lacking = (_lacking(checkpoints, lambda: _set_aside(checkpoints, step), 0)
+                   or _lacking(checkpoints, save, size))
+        checkpoints._local_unlanded = Unlanded(step, size, lacking)
+        return lacking
 
-    lacking = agreed("a local save's submission", submitting)
-    checkpoints._local_unlanded = Unlanded(step, size, lacking)
+    checkpoints._local_unlanded = Unlanded(step, size, None)
+    agreed("a local save's submission", submitting)
 
 
 def landed(checkpoints: Checkpoints) -> None:
     """The local save in flight waited for on every process and its outcome settled alike, as every wait on
     the persistent writer settles its own (`_room.landed`): a step any process's disk had no room for is
     skipped (`Checkpoints.skips`), its partial write there cleared, the steps before it left as they were; any
-    other failure ends every process."""
-    unlanded, checkpoints._local_unlanded = checkpoints._local_unlanded, None
+    other failure ends every process. In flight until that round has passed on every process: a round one
+    process cancels, as an interrupt it kept lands there (`interrupts_landed`), leaves it for the next wait
+    on every one (the review of the swept reads' fix: it was let go as the wait began, and the retry drained
+    nothing)."""
+    unlanded = checkpoints._local_unlanded
     if unlanded is None:
         return
 
@@ -479,6 +487,7 @@ def landed(checkpoints: Checkpoints) -> None:
         return unlanded.size
 
     _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
+    checkpoints._local_unlanded = None
     if needed := max(integers(told, "the bytes each local save lacked")):
         assert checkpoints.local_directory is not None
         checkpoints._local_written = None

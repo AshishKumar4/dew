@@ -598,6 +598,67 @@ def room_interrupt(args) -> dict:
     return {"raised": raised, "first": latest == first}
 
 
+def write_interrupt(args) -> dict:
+    """Two processes, each with a local directory of its own, copying a step and, with that write still in
+    flight, the next, an interrupt arriving on process 0 as the second save settles the first (`landed`), or,
+    the first waited for, as the second's room is agreed: it lands in that save's next agreement. Reports what
+    each process's save raised, whether the write in flight then (the first's, or the second's own) stands
+    registered for a wait, and, once a wait drained it on every process, whether the pool reads the first
+    step (the review of the swept reads' fix: the first was let go as its settling began, and the second
+    begun on one process as the other cancelled its round, each unregistered, so no wait drained it)."""
+    import dataclasses
+    import signal
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.checkpoints import Checkpoints, _local
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints = Checkpoints(str(args.out.parent / "run"), local_every=1,
+                              local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+    first, settling = int(state.step), args.mode == "write_settling"
+    checkpoints.save_local(first, state, None)
+    if not settling:
+        checkpoints.wait()
+    agreed_values, agreed, armed = _local.agreed_values, _local.agreed, [True]
+
+    def interrupting(phase: str) -> None:
+        if phase == ("the local save in flight" if settling else "a local save's room made") and armed:
+            armed.clear()
+            if jax.process_index() == 0:
+                signal.raise_signal(signal.SIGINT)
+
+    def agreeing_values(phase, operation, said):
+        interrupting(phase)  # Before the round: the save's hold keeps it for the round's operation.
+        return agreed_values(phase, operation, said)
+
+    def agreeing(phase, operation):
+        held = agreed(phase, operation)
+        interrupting(phase)  # Past the round: the save's hold keeps it for its next round.
+        return held
+
+    _local.agreed_values, _local.agreed = agreeing_values, agreeing
+    raised = None
+    try:
+        checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    finally:
+        _local.agreed_values, _local.agreed = agreed_values, agreed
+    unlanded = checkpoints._local_unlanded
+    registered = unlanded is not None and unlanded.step == (first if settling else first + 1)
+    checkpoints.wait()
+    report = {"raised": raised, "registered": registered, "drained": checkpoints._local_unlanded is None,
+              "first": checkpoints.latest == first}
+    checkpoints.close()
+    return report
+
+
 def replica_local(args) -> dict:
     """Two processes, one device each, copying every step of a fit replicated on both to their hosts' own
     disks, each under a local directory of its own (`local<rank>`); rank 1's copies then lost, and the pool's
@@ -814,6 +875,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "unlockable_resume": unclearable, "unprunable_save": unclearable, "unlistable_save": unclearable,
          "interrupted_deletion": interrupted_deletion, "replica_local": replica_local,
          "late_interrupt": late_interrupt, "cut_commit": cut_commit, "room_interrupt": room_interrupt,
+         "write_settling": write_interrupt, "write_submitting": write_interrupt,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 
