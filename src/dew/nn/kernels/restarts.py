@@ -42,7 +42,7 @@ from dew._stated import HeldTraceback, Unestablished
 from dew.nn.kernels import refusals
 from dew.telemetry.compiles import Took
 
-from . import generation, tuning
+from . import generation, value_json
 
 if TYPE_CHECKING:
     from .options import OuterProgram
@@ -76,7 +76,7 @@ def _digest(*parts: _records.JSON) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
-def _parts(held: tuning.Rebuilt) -> tuple:
+def _parts(held: value_json.Rebuilt) -> tuple:
     """The tuple `held` is: a question or answer of a fact's as `_facts` holds it, or one a record holds."""
     assert isinstance(held, tuple)
     return held
@@ -86,7 +86,7 @@ def _asks(name: str, question: _records.JSON) -> Callable[[], Hashable]:
     """What asks the declared fact `name` (`_facts.traced_fact`) `question` again, as `_facts` holds it."""
     module, _, reader = name.rpartition(".")
     asked = getattr(importlib.import_module(module), reader).__wrapped__
-    given, named = _parts(tuning.decoded(question))
+    given, named = _parts(value_json.decoded(question))
     return lambda: _facts.stated(asked(*given, **dict(named)))
 
 
@@ -212,7 +212,7 @@ def _refused(launch: str) -> frozenset:
 
 def _configs(written: _records.JSON) -> frozenset:
     """`_refused`'s, as a record holds it."""
-    held = tuning.decoded(written)
+    held = value_json.decoded(written)
     assert isinstance(held, frozenset)
     return held
 
@@ -236,7 +236,7 @@ def facts_told(reads: Facts, processes: tuple[int, ...]) -> list[_records.JSON]:
     no record holds one, and where the trace read what no fact states (`_facts.reusable`)."""
     if not _facts.reusable(reads):
         raise Unestablished("its trace read what no fact states (a provider stating none of its dispatch)")
-    return sorted(([name, tuning.encoded(question), _answered(name, answer, processes)]
+    return sorted(([name, value_json.encoded(question), _answered(name, answer, processes)]
                    for name, question, answer in _asked(reads) if name != _REFUSALS), key=json.dumps)
 
 
@@ -257,13 +257,14 @@ def moved_fact(processes: tuple[int, ...]
 
 def _written(tree) -> _records.JSON:
     """`tree` (a `PyTreeDef`) as a record holds it: a leaf, None; an empty node of None, nothing; any other
-    node, its class and static data (`tuning.encoded`) and its children."""
+    node, its class and static data (`value_json.encoded`) and its children."""
     if (node := tree.node_data()) is None:
         return None
     kind, static = node
     if kind is types.NoneType:
         return []
-    return [tuning.encoded(kind), tuning.encoded(static), [_written(child) for child in tree.children()]]
+    return [value_json.encoded(kind), value_json.encoded(static),
+            [_written(child) for child in tree.children()]]
 
 
 def _rebuilt(written: _records.JSON):
@@ -273,7 +274,7 @@ def _rebuilt(written: _records.JSON):
     assert isinstance(written, list)
     kind, static, children = written
     assert isinstance(children, list)
-    node = tuning.decoded(kind), tuning.decoded(static)
+    node = value_json.decoded(kind), value_json.decoded(static)
     return jax.tree_util.PyTreeDef.from_node_data_and_children(
         jax.tree_util.default_registry, node, [_rebuilt(child) for child in children])
 
@@ -315,17 +316,17 @@ class _Checks:
             check = tree.unflatten(range(tree.num_leaves))
             if type(check) is not checkify.FailedCheckError:
                 raise TypeError(f"a {type(check).__name__}, whose text names the operation it met")
-            checks.append([int(code), check.fmt_string, tuning.encoded((check.args, check.kwargs))])
-        said = [[tuning.encoded((kind.error_type, kind.shape_dtypes)) for kind in kinds], checks]
+            checks.append([int(code), check.fmt_string, value_json.encoded((check.args, check.kwargs))])
+        said = [[value_json.encoded((kind.error_type, kind.shape_dtypes)) for kind in kinds], checks]
         return _Checks(([error._pred[kind] for kind in kinds], [error._code[kind] for kind in kinds],
                         [error._payload[kind] for kind in kinds]), json.dumps(said))
 
     def error(self) -> checkify.Error:
         kinds, checks = json.loads(self.said)
-        kinds = [checkify.ErrorEffect(*_parts(tuning.decoded(kind))) for kind in kinds]
+        kinds = [checkify.ErrorEffect(*_parts(value_json.decoded(kind))) for kind in kinds]
         said = {}
         for code, text, values in checks:
-            args, kwargs = _parts(tuning.decoded(values))
+            args, kwargs = _parts(value_json.decoded(values))
             check = checkify.FailedCheckError(HeldTraceback(()), text, *args, **kwargs)
             said[code] = jax.tree.structure(check)
         flags, codes, payloads = (dict(zip(kinds, part, strict=True)) for part in self.held)
@@ -612,9 +613,9 @@ class Restart:
         _log.info("%s runs as an earlier process traced it", self.program.called)
         self.made = Took(*held.record["took"])
         asked = [*((name, question) for name, question, _ in held.record["facts"]),
-                 *((_REFUSALS, tuning.encoded(((launch,), ()))) for launch, _ in held.record["refused"])]
+                 *((_REFUSALS, value_json.encoded(((launch,), ()))) for launch, _ in held.record["refused"])]
         return lowered, refusals._snapshot(), {
-            (name, tuning.decoded(question)): (_asks(name, question), _asks(name, question)())
+            (name, value_json.decoded(question)): (_asks(name, question), _asks(name, question)())
             for name, question in asked}
 
     def read(self) -> _Held | None:
@@ -694,7 +695,7 @@ class Restart:
             launches = sorted(_parts(question)[0][0] for name, question, _ in _asked(reads)
                               if name == _REFUSALS)
             record = {"facts": told, "refused": [
-                [launch, tuning.encoded(frozenset((config, kernels) for of, config, kernels in refused
+                [launch, value_json.encoded(frozenset((config, kernels) for of, config, kernels in refused
                                                   if of == launch))] for launch in launches],
                       "tree": tree(), "types": [*types], "took": [*took]}
         except (TypeError, Unestablished) as unstated:

@@ -34,7 +34,7 @@ dependencies = [
     "jaxlib==0.12.2.post57",
     # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as
     # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64 by Dew's package index (pypi.dewml.dev).
-    "rime>=0.2.23rc17,<0.3",
+    "rime>=0.2.23rc18,<0.3",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -120,7 +120,7 @@ Issues = "https://github.com/AshishKumar4/dew/issues"
 Changelog = "https://github.com/AshishKumar4/dew/blob/main/CHANGELOG.md"
 
 [project.scripts]
-dew = "dew._cli.main:main"
+dew = "dew._cli.main:command"
 
 [project.optional-dependencies]
 # FlashAttention-2 (kernels/flash_attn), which attention_impl 'auto' runs on an

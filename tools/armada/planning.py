@@ -9,17 +9,18 @@ import functools
 import hashlib
 import json
 import math
-import multiprocessing
 import os
-import resource
+import pickle
+import signal
 import sys
+import tempfile
 import threading
 import time
+import traceback
 from collections import Counter
 from collections.abc import Callable, Collection, Container, Iterator, Mapping, Sequence
-from multiprocessing.connection import Connection
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeGuard
 
 ci: Any = __spec__.loader_state
 """tools/armada/ci.py's names, read as each is used (`ci._Names`), which ci.py hands as this file's spec's
@@ -125,38 +126,65 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
     `EACH_AT_ONCE` of them at least: a row's key is hashed in Python, a thread
     at a time however many there are (2026-12-22: a plan's 32 threads kept 1.1 of its node's 30 cores busy
     for 80 of its 115 s). Each is forked from this one as it stands, which runs no other thread then, and
-    sends back what its share came to, in Python's own types: no import finds this module's, which `ci` loads
-    by its path. Rows enough for one process stay in this one."""
+    leaves what its share came to in a file, in Python's own types: no import finds this module's, which `ci`
+    loads by its path. A pipe to each is more than the 1,024 files a process may open where a machine has 360
+    CPUs. Rows enough for one process stay in this one."""
     host = ci.digests.host()
     count = int(min(host.cgroups().usable_cpus(root=host.cgroup_root()), most,
                     math.ceil(len(rows) / EACH_AT_ONCE)))
     if count <= 1:
         return [work(rows)]
-    forked = multiprocessing.get_context("fork")
-    # Three descriptors a process: 341 of them are past the 1,024 that most shells give, and a machine has 360 CPUs.
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
-
-    def answered(some: list[tuple[str, str]], sends: Connection) -> None:
-        sends.send(work(some))
-
-    asked = []
-    for at in range(count):
-        receives, sends = forked.Pipe(duplex=False)
-        child = forked.Process(target=answered, args=(rows[at::count], sends), daemon=True)
-        child.start()
-        sends.close()
-        asked.append((child, receives))
-    answers = []
-    for child, receives in asked:
+    with tempfile.TemporaryDirectory() as shares:
+        answers = [Path(shares, str(at)) for at in range(count)]
+        running: list[int] = []
+        # From the first child made to the last reaped an interrupt waits, and is waited for beside their ends:
+        # one that came between a child's end and its note left the others running, and as another error.
+        stops = {each for each in (signal.SIGINT, signal.SIGTERM) if signal.getsignal(each) != signal.SIG_IGN}
+        before, came = signal.pthread_sigmask(signal.SIG_BLOCK, ()), None
         try:
-            answers.append(receives.recv())
-        except EOFError:
-            child.join()
-            raise RuntimeError(f"a process of the plan's lookups exited {child.exitcode} with no answer: its "
-                               "error is above") from None
-        child.join()
-    return answers
+            signal.pthread_sigmask(signal.SIG_BLOCK, {*stops, signal.SIGCHLD})
+            for at, answer in enumerate(answers):
+                if (child := os.fork()) == 0:
+                    _answered(work, rows[at::count], answer, stops, before)
+                running.append(child)
+            # Ended and not reaped: its number is no other process's until all are, at once.
+            ended = os.WEXITED | os.WNOWAIT | os.WNOHANG
+            while came not in stops and any(os.waitid(os.P_PID, child, ended) is None for child in running):
+                told = signal.sigtimedwait({*stops, signal.SIGCHLD}, 1)
+                came = None if told is None else told.si_signo
+        finally:
+            for child in running:
+                os.kill(child, signal.SIGKILL)
+            exits = [os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) for child in running]
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        if came is not None and came in stops:
+            signal.raise_signal(came)
+        if any(exits):
+            raise RuntimeError(f"processes of the plan's lookups exited {sorted(set(exits) - {0})} with no "
+                               "answer: their errors are above")
+        return [pickle.loads(answer.read_bytes()) for answer in answers]
+
+
+def _answered(work: Callable[[list[tuple[str, str]]], tuple], some: list[tuple[str, str]],
+              answer: Path, stops: set[signal.Signals], mask: set[int | signal.Signals]) -> NoReturn:
+    """A forked process's whole life: `work` over `some`, pickled at `answer`; its error told where it raised,
+    if anything reads it.
+    It ends at one of `stops` where it stands, `mask` its signals' again: an interrupt raised here, as in the
+    plan, would come out in the plan's own code, which ends the other processes and takes their answers."""
+    code = 1
+    try:
+        for each in stops:
+            signal.signal(each, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        answer.write_bytes(pickle.dumps(work(some)))
+        code = 0
+    finally:
+        try:
+            if code:
+                traceback.print_exc()
+            sys.stderr.flush()
+        finally:
+            os._exit(code)
 
 
 def looking(token: str) -> tuple[float, int]:
@@ -314,8 +342,11 @@ class Stop(NamedTuple):
 
 def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[str, str], Stop]:
     """The check-1 sites of `sites` (each its file and test) by the look their judge's last run on a class the
-    tasks run on (`pinned_classes`) passed at (`STOPPED`), and each cell's (`CELL_STOPS`), the latest of the
-    classes', which the plan's first wave then draws to (`costs.waves_of`, `site_entries`): read with the
+    tasks run on (`pinned_classes`) passed at (`STOPPED`), and each cell's (`CELL_STOPS`), the later look of
+    the two classes whose judge ran last (its record's `at`), which the plan's first wave then draws to
+    (`costs.waves_of`, `site_entries`): the latest of every class's kept one's 2,560 of the morning for each
+    of the day's trains, whose judges all passed at 512 on another (over 2,687 judgements of 2026-12-30,
+    168,000 units past the stop and 49 looks short of it, by the two 105,000 and 74). Read with the
     plan's read token from each class's last-run record (`record_key`, whatever inputs it ran on and whatever
     its key), apart from reuse, which it never grants. A red judge's stop says nothing of where its site
     passes once mended (2026-12-30: three sites red at their last look were drawn whole in each train after,
@@ -332,7 +363,8 @@ def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[s
 
     def stop(site: tuple[str, str]) -> tuple[int, dict[str, int]]:
         found = [ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) for each in held]
-        rows = [record["row"] for record in found if record is not None and record["row"]["exitCode"] == 0]
+        green = [record for record in found if record is not None and record["row"]["exitCode"] == 0]
+        rows = [record["row"] for record in sorted(green, key=lambda record: record.get("at", 0.0))[-2:]]
         cells: dict[str, int] = {}
         for row in rows:
             for cell, look in (row.get(ci.CELL_STOPS) or {}).items():

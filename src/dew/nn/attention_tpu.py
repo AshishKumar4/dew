@@ -5,10 +5,12 @@ older pallas flash kernel behind it for the masks splash cannot carry (`tpu_atte
 import dataclasses
 import functools
 import math
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax._src import config as jax_config
 
 from .attention_kernels import SPLASH_LANES
 from .attention_masks import (
@@ -20,6 +22,8 @@ from .attention_masks import (
     visibility_rows,
 )
 from .attention_parallel import four_dimensional, on_attention_shards, visibility_axes
+from .derivative_kinds import KernelGlue
+from .derivatives import Realization, Reverse, Statement, bind
 from .documents import CrossDocuments, document_ids
 from .precision import at_precision
 from .precision_values import asks_default_precision
@@ -38,7 +42,7 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
     ids are a kernel argument. A device mask is sharded with the call and supplied
     to Splash's dynamic block processor. Flash takes bias, per-query sinks,
     and lengths that do not tile Splash's grid.
-    `interpret` runs Splash's arithmetic off a TPU for an explicit 'tpu'.
+    `interpret` runs Splash's and Flash's arithmetic off a TPU for an explicit 'tpu'.
     """
     if descriptor is None and softcap is not None:
         raise ValueError(
@@ -51,11 +55,14 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
                        if "key_ids" in ids else ids.get("segment_ids"))
         if descriptor is None:
             return pallas_flash_attention(query, key, value, bias, mask, causal,
-                                          sliding_window, segment_ids, sinks)
+                                          sliding_window, segment_ids, sinks, interpret=interpret)
         return splash_attention(query, key, value, descriptor if mask is None else mask,
                                 softcap=softcap, sinks=sinks, segment_ids=segment_ids, interpret=interpret)
 
-    def attend(query, key, value, bias, sinks):
+    # The call's mask and documents are operands of the precision's reverse law, as a fused call's are in
+    # `attention._attention_kernel`: a rule staged past the trace that made them (a gradient taken outside a
+    # jit) closes over none of them.
+    def attend(query, key, value, bias, sinks, mask, segment_ids):
         held = descriptor if isinstance(descriptor, jax.Array) else None
         if descriptor is None and mask is not None:
             held = four_dimensional(mask)
@@ -70,15 +77,16 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
                                        ("activation_batch", None)),
                           key_ids=(ids, None if ids is None else visibility_axes("key_ids", ids)))
 
+    operands = (query, key, value, bias, sinks, mask, segment_ids)
     if descriptor is None:
         # Mosaic multiplies 16-bit operands at the default precision only; Splash holds its precision inside
         # its own `linear_tangent` rules (row 2654), while the reverse-only Flash fallback wraps here.
         if jnp.finfo(query.dtype).bits == 16 and not interpret:
-            return at_precision('default', parameters=(3, 4))(attend)(query, key, value, bias, sinks)
+            return at_precision('default', parameters=(3, 4))(attend)(*operands)
         configured = jax.config.jax_default_matmul_precision
         if configured is not None and not asks_default_precision(configured):
-            return at_precision(configured, parameters=(3, 4))(attend)(query, key, value, bias, sinks)
-    return attend(query, key, value, bias, sinks)
+            return at_precision(configured, parameters=(3, 4))(attend)(*operands)
+    return attend(*operands)
 
 
 def splash_attention(query, key, value, descriptor, *, softcap, sinks, segment_ids,
@@ -315,26 +323,40 @@ def _host_mask():
     return _HostMask
 
 
-def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window, segment_ids, sinks=None):
+def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window, segment_ids, sinks=None, *,
+                           interpret: bool):
     """Run the pallas TPU flash kernel, with every mask but the documents as
     an additive bias.
 
-    A window and an explicit mask become one [B, H, Q, K] array of zeros and the
-    dtype's minimum; causality is a flag and packed documents its `segment_ids`,
+    A window and an explicit mask become one [B, H, Q, K] array of zeros and a
+    hidden logit; causality is a flag and packed documents its `segment_ids`,
     with splash's padding rule. That rectangle is what splash avoids, so only the
     calls `tpu_attention` names come here. 1/sqrt(d) goes onto the query and
     `sm_scale` stays 1, because the kernel adds `ab` before it multiplies by
     `sm_scale` (flash_attention.py:402-409), which would scale T5's bias too.
 
     The kernel walks whole blocks of queries and keys (`_flash_blocks`), so the call's
-    are padded to them, a padded key hidden by the minimum. `sinks`, a logit of no
+    are padded to them, a padded key hidden too. A hidden logit is half the room the
+    kernel's own mask value (`DEFAULT_MASK_VALUE`, which it adds to each logit it masks
+    by causality or the documents) leaves below float32's least. A key the mask hides, or
+    its bias does (-inf, an additive mask), takes the dtype's least in place of its bias,
+    and a logit the kernel masks holds its term no lower than the hidden logit, a key it
+    sees keeping its bias: a logit hidden by both stays finite, where the least plus the
+    mask value overflowed to -inf, and a row whose first key block was hidden whole (a
+    padded query of a packed call, a document whose first keys are invalid, keys padded
+    on the left by an additive mask) took exp(-inf + inf) as its weights, NaN through
+    every key's gradient. `sinks`, a logit of no
     value a head (`[H]`) or a query and head (`[B, Q, H]`), are one more key of zero
     values past the call's, its logit the sink (the kernel differentiates `ab`, so
     its gradient is the column's); that key sits past every query, so causality and
     the documents join the mask there. A query that sees no key reads zeros, as
     every other path's does.
     """
-    from jax.experimental.pallas.ops.tpu.flash_attention import SegmentIds, flash_attention
+    from jax.experimental.pallas.ops.tpu.flash_attention import (
+        DEFAULT_MASK_VALUE,
+        SegmentIds,
+        flash_attention,
+    )
 
     heads = query.shape[-2]
     key = repeat_kv_heads(key, heads)
@@ -358,10 +380,21 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         query_ids, key_ids = document_ids(segment_ids)
         own = (query_ids[:, None, :, None] == key_ids[:, None, None, :]) & (query_ids[:, None, :, None] != 0)
         mask = own if mask is None else jnp.logical_and(mask, own)
-    hidden = jnp.finfo(q.dtype).min
+    hidden = jnp.asarray((float(jnp.finfo(jnp.float32).min) - DEFAULT_MASK_VALUE) / 2, q.dtype)
+    least = jnp.finfo(q.dtype).min
+    if combined is not None:
+        # A key the call's own bias hides (-inf, an additive mask) is one the mask hides.
+        shown = combined != -jnp.inf
+        mask = shown if mask is None else jnp.logical_and(mask, shown)
     if mask is not None:
-        seated = jnp.broadcast_to(jnp.where(mask, 0, hidden).astype(q.dtype), rectangle)
-        combined = seated if combined is None else combined + seated
+        # A key the mask hides takes the dtype's least in place of the bias, never added to it.
+        combined = jnp.where(jnp.broadcast_to(mask, rectangle),
+                             jnp.zeros((), q.dtype) if combined is None else combined, least)
+    masked = None if folded else _kernel_masked(segment_ids, causal, queries, keys)
+    if combined is not None and masked is not None:
+        # Where the kernel masks a logit itself, adding its mask value, the logit's own term held no lower
+        # than the hidden logit stays finite; a key it sees keeps its bias as it is.
+        combined = jnp.where(masked, jnp.maximum(combined, hidden), combined)
     if folded:
         sink = (jnp.broadcast_to(sinks.astype(q.dtype)[None, :, None], (batch, heads, queries))
                 if sinks.ndim == 1 else jnp.moveaxis(sinks.astype(q.dtype), 2, 1))
@@ -382,12 +415,70 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         # A padded key is no query's document (-1); a padded query's row is cut.
         segments = SegmentIds(jnp.pad(query_ids, ((0, 0), (0, padded_q - queries))),
                               jnp.pad(key_ids, ((0, 0), (0, padded_k - keys)), constant_values=-1))
-    out = jnp.moveaxis(flash_attention(q, k, v, ab=combined, segment_ids=segments,
-                                       causal=causal and not folded)[:, :, :queries], -3, -2)
+    run = functools.partial(flash_attention, causal=causal and not folded)
+    flashed = (_interpreted_flash(run, q, k, v, combined, segments) if interpret
+               else run(q, k, v, combined, segments))
+    out = jnp.moveaxis(flashed[:, :, :queries], -3, -2)
     if mask is None:
         return out
-    seen = jnp.any(jnp.broadcast_to(mask, rectangle), axis=-1)  # [B, H, Q]
+    # A query sees a key both the mask and the kernel's own leave it: [B, H, Q].
+    seen = jnp.any(jnp.broadcast_to(mask if masked is None else mask & ~masked, rectangle), axis=-1)
     return jnp.where(jnp.moveaxis(seen, 1, 2)[..., None], out, jnp.zeros((), out.dtype))
+
+
+def _interpreted() -> jax_config.UserContext:
+    """Pallas's interpreter for the TPU kernels traced inside: upstream's `flash_attention` takes no
+    `interpret` of its own, so it is the TPU interpret mode its `pallas_call`s read."""
+    return jax_config.UserContext(jax_config.pallas_tpu_interpret_mode_context_manager, new_value=True)
+
+
+def _interpreted_flash(run: Callable, q, k, v, ab, segments):
+    """`run(q, k, v, ab, segments)`, upstream's flash kernel (its causality bound), interpreted off a TPU
+    forward and backward (`_interpreted`): its backward's `pallas_call`s are formed where its pullback is
+    traced, past any scope around its forward, so a reverse law of its own (its forward's pullback over the
+    differentiable operands the residual) runs each part within one. Every array is an operand, the
+    documents' ids too (no cotangent of theirs), so a forward staged past the trace that made them (a
+    gradient taken outside a jit) closes over none of that trace's values."""
+    from jax.experimental.pallas.ops.tpu.flash_attention import SegmentIds
+
+    biased = ab is not None
+    ids = () if segments is None else (segments.q, segments.kv)
+    # The ids' structural zero cotangents, static: no rule holds a value of the trace that made the ids.
+    unmoved = (None,) * len(ids)
+
+    def call(q, k, v, *rest):
+        return run(q, k, v, rest[0] if biased else None,
+                   SegmentIds(*rest[biased:]) if rest[biased:] else None)
+
+    def primal(*operands):
+        with _interpreted():
+            return call(*operands)
+
+    def forward(*operands):
+        differentiable, held = operands[:3 + biased], operands[3 + biased:]
+        with _interpreted():
+            return jax.vjp(lambda *moving: call(*moving, *held), *differentiable)
+
+    def backward(pull, cotangent):
+        with _interpreted():
+            return (*pull(cotangent), *unmoved)
+
+    flashed = bind(Statement("test_the_tpu_flash_fallback_holds_its_reverse_orders",
+                             law=Reverse(forward, backward)), Realization(primal, kind=KernelGlue()))
+    return flashed(q, k, v, *((ab,) if biased else ()), *ids)
+
+
+def _kernel_masked(segment_ids, causal: bool, queries: int, keys: int) -> jax.Array | None:
+    """Where the flash kernel masks a call's logit itself, `[B or 1, 1, Q, K]`: a key past its query where
+    `causal`, and one of another document (`segment_ids`); None where it masks none."""
+    masked = None
+    if causal:
+        masked = (jnp.arange(keys)[None, :] > jnp.arange(queries)[:, None])[None, None]
+    if segment_ids is not None:
+        query_ids, key_ids = document_ids(segment_ids)
+        apart = query_ids[:, None, :, None] != key_ids[:, None, None, :]
+        masked = apart if masked is None else masked | apart
+    return masked
 
 
 def _flash_blocks() -> tuple[int, int]:

@@ -311,12 +311,15 @@ def unclearable(args) -> dict:
     it clears a save that failed for room (`unclearable_save`, step 2's every save refused), or as its
     projection's worker deletes the payloads a step kept for its weights alone no longer holds
     (`undeletable_projection`), or a bucket's transport failing as it deletes them, which raises no `OSError`
-    (`untransported_projection`), or as that worker cannot start (`unstartable_projection`). Reports the
-    failure each process raised."""
+    (`untransported_projection`), or as that worker cannot start (`unstartable_projection`), or as it deletes
+    step 1 for the room step 3's save, refused once, needs (`unprunable_save`); or, that deletion done,
+    process 1 cannot list the steps standing past it (`unlistable_save`). Reports the failure each process
+    raised."""
     import threading
     import types
 
     import jax
+    import orbax.checkpoint as ocp
     from affine_run import Regression
     from etils import epath
     from room_support import Quota, Quoted, nospace, scheduled
@@ -330,8 +333,10 @@ def unclearable(args) -> dict:
     name, module = {"unclearable_projection": ("cleared", checkpointing),
                     "unclearable_save": ("cleared", _room),
                     "undeletable_projection": ("_rmtrees", checkpointing),
-                    "unstartable_projection": ("threading", checkpointing),
-                    "untransported_projection": ("rmtree", type(epath.Path(run)))}[args.mode]
+                    "unstartable_projection": ("threading", _room),
+                    "untransported_projection": ("rmtree", type(epath.Path(run))),
+                    "unprunable_save": ("rmtree", type(epath.Path(run))),
+                    "unlistable_save": ("reload", ocp.CheckpointManager)}[args.mode]
     held = getattr(module, name)
 
     class Unstarted(threading.Thread):
@@ -344,7 +349,15 @@ def unclearable(args) -> dict:
         """A bucket's transport failing, which no backend raises as an `OSError`."""
 
     def refused(*options) -> None:
+        if name == "reload":
+            if jax.process_index() == 1:
+                raise PermissionError(13, f"Permission denied listing {run}")
+            held(*options)
+            return
         if name == "rmtree":
+            pruned = args.mode == "unprunable_save" and options[0].name.isdigit()
+            if jax.process_index() == 0 and pruned:
+                raise PermissionError(13, f"Permission denied deleting {options[0]}")
             if jax.process_index() == 0 and threading.current_thread().name == "checkpoint projection":
                 raise TransportError(f"the transport ended deleting {options[0]}")
             held(*options)
@@ -360,8 +373,9 @@ def unclearable(args) -> dict:
         refused = types.SimpleNamespace(**{**vars(threading), "Thread": Unstarted if jax.process_index() == 0
                                            else threading.Thread})
 
-    if args.mode == "unclearable_save":
-        checkpoints = Quoted(run, scheduled({2: 1 << 30}), nospace, room=Quota(0), keep=10)
+    if args.mode in ("unclearable_save", "unprunable_save", "unlistable_save"):
+        refusals = {2: 1 << 30} if args.mode == "unclearable_save" else {3: 1}
+        checkpoints = Quoted(run, scheduled(refusals), nospace, room=Quota(0), keep=10)
     else:
         kept = Keep(latest=1, every=1, weights_only=True) if "projection" in args.mode else 10
         checkpoints = Checkpoints(run, keep=kept)
@@ -374,6 +388,423 @@ def unclearable(args) -> dict:
     finally:
         setattr(module, name, held)
     return {"raised": None}
+
+
+def interrupted_deletion(args) -> dict:
+    """Two processes saving every step of a fit, process 0's projection's first deletion of what a step kept
+    for its weights alone no longer holds held up until 10 s after an interrupt lands on it as it waits for
+    that deletion (`_room.deletion_settled`), a second landing 2 s after the first: reports the failure each
+    process's run raised, and whether the deletion had deleted all it cut as the run raised (row 21411: the
+    interrupt left the run at once, the deletion running on unjoined, which no close waited for; Code-12's
+    review: so did the second, landing as the first's drain waited; row 21473: CPython 3.12's interrupted
+    `Thread.join` read the deletion's worker as ended while it ran on, which its liveness read alike)."""
+    import os
+    import signal
+    import sys
+    import time
+
+    import jax
+    from affine_run import Regression
+
+    import dew.checkpoints as checkpointing
+    from dew.checkpoints import Checkpoints, Keep
+
+    held, started, release, deleted = checkpointing._rmtrees, threading.Event(), threading.Event(), []
+
+    def slow(paths, failures) -> None:
+        first = not started.is_set()
+        if first:
+            started.set()
+            release.wait(120)
+        held(paths, failures)
+        if first:
+            deleted.append(True)
+
+    def waiting() -> bool:
+        """Whether the run's thread waits for the projection's deletion to end, settling it."""
+        frame, names = sys._current_frames().get(threading.main_thread().ident), set()
+        while frame is not None:
+            names.add(frame.f_code.co_name)
+            frame = frame.f_back
+        return {"deletion_settled", "joined"} <= names and bool(names & {"wait", "join"})
+
+    def interrupting() -> None:
+        started.wait(120)
+        while not waiting():
+            time.sleep(0.01)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(2)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(8)
+        release.set()
+
+    checkpointing._rmtrees = slow
+    if jax.process_index() == 0:  # The deletion's owner, whose worker it joins.
+        threading.Thread(target=interrupting, daemon=True).start()
+    raised = None
+    try:
+        fitted(Checkpoints(str(args.out.parent / "run"), keep=Keep(latest=1, every=1, weights_only=True)),
+               Regression(), steps=4)
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    finally:
+        ended = bool(deleted) or jax.process_index() != 0
+        checkpointing._rmtrees = held
+        release.set()
+    return {"raised": raised, "ended": ended}
+
+
+def late_interrupt(args) -> dict:
+    """Two processes saving every step of a fit into one directory, keeping its older steps' weights alone,
+    then closing their checkpoints, process 1 three seconds late: an interrupt lands on process 0 as it waits
+    at the meeting that settles the projection's deletion (`_room.deletion_settled`), past its own word, and
+    its close raises it; both close again. Reports the failure each first close raised (Code-12's review:
+    process 0 kept the deletion it settled with its peers, and its second close met them at that settle
+    alone)."""
+    import os
+    import signal
+    import sys
+    import time
+
+    import jax
+    from affine_run import Regression
+
+    from dew.checkpoints import Checkpoints, Keep
+
+    checkpoints = Checkpoints(str(args.out.parent / "run"), keep=Keep(latest=1, every=1, weights_only=True))
+    fitted(checkpoints, Regression(), steps=4)
+
+    def meeting() -> bool:
+        """Whether the run's thread waits at the deletion's settling meeting."""
+        frame, names = sys._current_frames().get(threading.main_thread().ident), set()
+        while frame is not None:
+            names.add(frame.f_code.co_name)
+            frame = frame.f_back
+        return {"deletion_settled", "_round"} <= names
+
+    def interrupting() -> None:
+        while not meeting():
+            time.sleep(0.005)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    if jax.process_index() == 0:
+        threading.Thread(target=interrupting, daemon=True).start()
+    else:
+        time.sleep(3)
+    raised = None
+    try:
+        checkpoints.close()
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    checkpoints.close()
+    return {"raised": raised}
+
+
+def cut_commit(args) -> dict:
+    """Two processes saving two steps, keeping their older steps' weights alone, each step's items held as the
+    handle reads them (`kept`), then waiting for the saves, whose projection cuts the older step: an
+    interrupt arrives on process 0 as the pool agrees that cut, held to the cut's hold's end. Reports what
+    each process's wait raised, the cut, and the items its handle then reads each step the cut kept by, and
+    whether it reads them from what it holds (the review of row 21477's fix: the interrupt landed as the hold
+    ended, the handle still reading each step by the items its deletion takes)."""
+    import dataclasses
+    import signal
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    import dew.checkpoints as checkpointing
+    from dew.checkpoints import Checkpoints, Keep
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    # Each process's share of a batch of `BATCH` rows.
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints = Checkpoints(str(args.out.parent / "run"), keep=Keep(latest=1, every=1, weights_only=True))
+    first = int(state.step)
+    checkpoints.save(first, state)
+    checkpoints.save(first + 1, dataclasses.replace(state, step=state.step + 1))
+    checkpoints.kept()
+    agreed, cut = checkpointing.agreed_values, {}
+
+    def agreeing(phase, operation, said):
+        values = agreed(phase, operation, said)
+        if phase == "a projection's cut of the steps" and values[1][0] and not cut:
+            cut.update(values[1][0])
+            if jax.process_index() == 0:
+                signal.raise_signal(signal.SIGINT)
+        return values
+
+    checkpointing.agreed_values = agreeing
+    raised = None
+    try:
+        checkpoints.wait()
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    finally:
+        checkpointing.agreed_values = agreed
+    read = {step: [list(checkpoints._payloads(int(step))), checkpoints._known(int(step)) is not None]
+            for step in cut}
+    checkpoints.close()
+    return {"raised": raised, "cut": cut, "read": read}
+
+
+def room_interrupt(args) -> dict:
+    """Two processes, each with a local directory of its own, copying a step and then the next, an interrupt
+    arriving on process 0 as the pool's listing of their local saves for the second ends (`_local.held`): it
+    lands in the save's next agreement, its room's, on both. Reports what each process's save raised and
+    whether the pool then reads the first step as its latest, every process reading it together (the review of
+    the swept reads' fix: it landed between the listing and the room's agreement, process 1 waiting at the
+    room's for process 0, which went on to its next read)."""
+    import dataclasses
+    import signal
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.checkpoints import Checkpoints, _local
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints = Checkpoints(str(args.out.parent / "run"), local_every=1,
+                              local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+    first = int(state.step)
+    checkpoints.save_local(first, state, None)
+    checkpoints.wait()
+    agreed, armed = _local.agreed_values, [True]
+
+    def agreeing(phase, operation, said):
+        values = agreed(phase, operation, said)
+        if phase == "this process's local steps" and armed and jax.process_index() == 0:
+            armed.clear()
+            signal.raise_signal(signal.SIGINT)
+        return values
+
+    _local.agreed_values = agreeing
+    raised = None
+    try:
+        checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    finally:
+        _local.agreed_values = agreed
+    latest = checkpoints.latest
+    checkpoints.close()
+    return {"raised": raised, "first": latest == first}
+
+
+def write_interrupt(args) -> dict:
+    """Two processes, each with a local directory of its own, copying a step and, with that write still in
+    flight, the next, an interrupt arriving on process 0 as the second save settles the first (`landed`), or,
+    the first waited for, as the second's room is agreed: it lands in that save's next agreement. Reports what
+    each process's save raised, whether a write stands registered in flight then (the first's; none of the
+    second, which no process began, its admission cancelled), and, once a wait drained it on every process,
+    whether the pool reads the first step (the review of the swept reads' fix: the first was let go as its
+    settling began, and the second began on one process as the other cancelled its round)."""
+    import dataclasses
+    import signal
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.checkpoints import Checkpoints, _local
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints = Checkpoints(str(args.out.parent / "run"), local_every=1,
+                              local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+    first, settling = int(state.step), args.mode == "write_settling"
+    checkpoints.save_local(first, state, None)
+    if not settling:
+        checkpoints.wait()
+    agreed_values, agreed, armed = _local.agreed_values, _local.agreed, [True]
+
+    def interrupting(phase: str) -> None:
+        if phase == ("the local save in flight" if settling else "a local save's room made") and armed:
+            armed.clear()
+            if jax.process_index() == 0:
+                signal.raise_signal(signal.SIGINT)
+
+    def agreeing_values(phase, operation, said):
+        interrupting(phase)  # Before the round: the save's hold keeps it for the round's operation.
+        return agreed_values(phase, operation, said)
+
+    def agreeing(phase, operation):
+        held = agreed(phase, operation)
+        interrupting(phase)  # Past the round: the save's hold keeps it for its next round.
+        return held
+
+    _local.agreed_values, _local.agreed = agreeing_values, agreeing
+    raised = None
+    try:
+        checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    finally:
+        _local.agreed_values, _local.agreed = agreed_values, agreed
+    unlanded = checkpoints._local_unlanded
+    registered = unlanded is not None and unlanded.step == first
+    checkpoints.wait()
+    report = {"raised": raised, "registered": registered, "drained": checkpoints._local_unlanded is None,
+              "first": checkpoints.latest == first}
+    checkpoints.close()
+    return report
+
+
+def settled_interrupt(args) -> dict:
+    """Two processes, each with a local directory of its own, copying a step and waiting for it, process 1
+    three seconds late: an interrupt arrives on process 0 as it waits at the round that settles the write,
+    which goes on to pass, and lands past it. Reports what each first wait raised, whether a write stands in
+    flight after it, and whether a second wait on both then reads the step (the review of the swept reads'
+    fix: it landed before process 0 let its write go, which process 1 had, and process 0's next wait met no
+    peer)."""
+    import os
+    import signal
+    import sys
+    import time
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.checkpoints import Checkpoints
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    def settling() -> bool:
+        frame = sys._current_frames().get(threading.main_thread().ident)
+        while frame is not None:
+            if frame.f_code.co_name == "_round" and frame.f_locals.get("phase") == "the local save in flight":
+                return True
+            frame = frame.f_back
+        return False
+
+    def interrupting() -> None:
+        while not settling():
+            time.sleep(0.01)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints = Checkpoints(str(args.out.parent / "run"), local_every=1,
+                              local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+    first = int(state.step)
+    checkpoints.save_local(first, state, None)
+    if jax.process_index() == 0:
+        threading.Thread(target=interrupting, daemon=True).start()
+    else:
+        time.sleep(3)
+    raised = None
+    try:
+        checkpoints.wait()
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    in_flight = checkpoints._local_unlanded is not None
+    checkpoints.wait()
+    report = {"raised": raised, "in_flight": in_flight, "first": checkpoints.latest == first}
+    checkpoints.close()
+    return report
+
+
+def _own_local(args):
+    """A handle on the run's directory beside `args.out`, copying every step to a local directory of this
+    process's own."""
+    import jax
+
+    from dew.checkpoints import Checkpoints
+
+    return Checkpoints(str(args.out.parent / "run"), local_every=1,
+                       local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+
+
+def refused_write(args) -> dict:
+    """Two processes, each with a local directory of its own, copying a step and waiting for it, then the
+    next, process 0's writer refusing it past the save's admission as process 1 writes its whole copy, a
+    replica of every shard: reports what each save raised, whether a second handle on the run's directories
+    then reads the first step as the latest, before any wait, and whether the pool does once a wait settled
+    the write. As `refused_withdrawal`, process 1's withdrawal of its copy fails as the refused save ends,
+    and the wait withdraws it (the review of the swept reads' fix: that copy stood, and a handle read the
+    refused save from it; a withdrawal failing on one process left the write in flight there alone)."""
+    import contextlib
+    import dataclasses
+    from unittest import mock
+
+    import jax
+    import optax
+    import orbax.checkpoint as ocp
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints, first = _own_local(args), int(state.step)
+    checkpoints.save_local(first, state, None)
+    checkpoints.wait()
+    save, reload, refusals = ocp.CheckpointManager.save, ocp.CheckpointManager.reload, []
+
+    def saving(manager, *given, **asked):
+        if jax.process_index() == 0:
+            raise RuntimeError("writer refused")
+        return save(manager, *given, **asked)
+
+    def reloading(manager) -> None:
+        # The withdrawal's reload alone, the save refused by then (`Unlanded.withdrawn`).
+        refused = checkpoints._local_unlanded is not None and checkpoints._local_unlanded.withdrawn
+        if args.mode == "refused_withdrawal" and jax.process_index() == 1 and refused and not refusals:
+            refusals.append(True)
+            raise RuntimeError("reload refused")
+        reload(manager)
+
+    raised = None
+    try:
+        with mock.patch.object(ocp.CheckpointManager, "save", saving), \
+                mock.patch.object(ocp.CheckpointManager, "reload", reloading):
+            checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
+    except Exception as failure:  # the refusal's outcome is the report
+        raised = type(failure).__name__
+    with contextlib.closing(_own_local(args)) as other:
+        before = other.latest == first
+    checkpoints.wait()
+    report = {"raised": raised, "before": before, "first": checkpoints.latest == first}
+    checkpoints.close()
+    return report
+
+
+def replica_local(args) -> dict:
+    """Two processes, one device each, copying every step of a fit replicated on both to their hosts' own
+    disks, each under a local directory of its own (`local<rank>`); rank 1's copies then lost, and the pool's
+    checkpoints opened again: reports the step the pool reads and the directory each process names as the
+    one it reads it from (`Checkpoints.source`), rank 1 the holder's replica."""
+    import shutil
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+    from jax.experimental import multihost_utils
+
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    rows = Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH)
+    with _own_local(args) as checkpoints:
+        Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
+            rows, steps=2, checkpoint_final=False)
+    if jax.process_index() == 1:
+        shutil.rmtree(checkpoints.local_path)
+    multihost_utils.sync_global_devices("rank 1's local copies lost")
+    with _own_local(args) as reopened:
+        latest = reopened.latest
+        return {"latest": latest, "source": None if latest is None else reopened.source(latest)}
 
 
 def unlockable_local(args) -> dict:
@@ -392,7 +823,9 @@ def unlockable_local(args) -> dict:
     flock, resumed = fcntl.flock, args.mode == "unlockable_resume"
 
     def refused(fd, operation):
-        if operation & (fcntl.LOCK_SH if resumed else fcntl.LOCK_EX) and jax.process_index() == 0:
+        # The run's own lock, its writer's publication on its thread untouched.
+        moving = operation & fcntl.LOCK_EX and threading.current_thread() is threading.main_thread()
+        if (operation & fcntl.LOCK_SH if resumed else moving) and jax.process_index() == 0:
             raise (PermissionError(errno.EACCES, "Permission denied") if resumed
                    else OSError(errno.ENOLCK, "No locks available"))
         return flock(fd, operation)
@@ -555,7 +988,12 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "undeletable_projection": unclearable, "unstartable_projection": unclearable,
          "local_backend_full": local_backend_full, "local_open_refused": local_backend_full,
          "untransported_projection": unclearable, "unlockable_local": unclearable,
-         "unlockable_resume": unclearable,
+         "unlockable_resume": unclearable, "unprunable_save": unclearable, "unlistable_save": unclearable,
+         "interrupted_deletion": interrupted_deletion, "replica_local": replica_local,
+         "late_interrupt": late_interrupt, "cut_commit": cut_commit, "room_interrupt": room_interrupt,
+         "write_settling": write_interrupt, "write_submitting": write_interrupt,
+         "settled_interrupt": settled_interrupt, "refused_write": refused_write,
+         "refused_withdrawal": refused_write,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 

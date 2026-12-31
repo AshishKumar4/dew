@@ -14,10 +14,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 21281, 21282, 21284]
 - The kernel challenge's lessons in the templates. [5271]
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 21224, 21235]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 21224]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 19380, 19640, 19641, 19914, 19967, 20007, 20390, 20400, 20729, 20731, 20748, 20749, 20769, 20922, 21100, 21151]
 - P0 findings. [16706, 20045, 20046, 20063, 20885]
-- The full November-December audit's findings, each fixed at its cause. [19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20728, 20732, 20753]
+- The full November-December audit's findings, each fixed at its cause. [19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20728, 20732]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [20829]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
@@ -32,7 +32,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
-- P2 findings. [17163, 17164, 21106, 21124, 21180]
+- P2 findings. [17163, 17164, 21106, 21124, 21180, 21465]
 - P3 findings. [21441]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
@@ -51,7 +51,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 20727, 21391, 21443]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 20727, 21511]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
@@ -69,7 +69,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [21354]
+- A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [21493]
 - RL: lossless records, composed methods and real publication. [729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
@@ -90,7 +90,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- dew-ops: the land queue, the GPU fleet and its tier. [19469, 21365, 21366]
 - Final post18 native wheels and Python correction. [19945]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580]
+- dew-ops: the land queue, the GPU fleet and its tier. [19469]
 - Dew's CI, test cache and compile-ahead tests. [11756, 14356]

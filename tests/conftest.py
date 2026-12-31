@@ -92,8 +92,7 @@ def pytest_runtestloop(session):
     collection imported is then frozen: it lives as long as the run, so no collection of a test's walks it."""
     if not session.config.option.collectonly:
         jax.jit(lambda x: x + 1)(0).block_until_ready()
-        gc.collect()
-        gc.freeze()
+        rare_collection.freeze_imports()
 
 
 _COMPILE_MARK = pytest.StashKey[int]()

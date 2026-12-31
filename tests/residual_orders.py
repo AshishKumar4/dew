@@ -114,23 +114,37 @@ def residual_width(variables, axes=None) -> int:
     return width
 
 
-def permuted(variables, order: np.ndarray, axes=None):
-    """`variables` with the residual stream's units in `order` (a host array, or one a program is
-    handed), each leaf where it is: a device array reordered on its device, a host array on the host. A
-    plain tree's axes are the run's `axes` (`Objective.parameter_axes`) or the table a caller holds."""
+def residual_axes(variables, width: int, axes=None):
+    """The axes of each parameter of `variables` that hold the residual stream's `width` units, a tree like
+    its params, read once for a tree `moved` reorders many times. A plain tree's axes are the run's `axes`
+    (`Objective.parameter_axes`) or the table a caller holds."""
+    with _axes_of(variables, axes):
+        return jax.tree_util.tree_map_with_path(
+            lambda path, leaf: _residual_axes(path, leaf, width), unboxed(variables)["params"])
+
+
+def moved(params, order: np.ndarray, held):
+    """`params` with the residual stream's units in `order` (a host array, or one a program is handed), over
+    each parameter's own axes in `held` (`residual_axes`), each leaf where it is: a device array reordered on
+    its device, a host array on the host."""
     width = len(order)
 
-    def reorder(path, leaf):
+    def reorder(leaf, residual: tuple[int, ...]):
         # A device array's indices made beside it, so an order a program is handed reorders it too.
         xp = jnp if isinstance(leaf, jax.Array) else np
-        for axis in _residual_axes(path, leaf, width):
+        for axis in residual:
             grouped = (xp.arange(leaf.shape[axis] // width)[:, None] * width + xp.asarray(order)).reshape(-1)
             leaf = xp.take(xp.asarray(leaf), grouped, axis=axis)
         return leaf
 
-    with _axes_of(variables, axes):
-        plain = unboxed(variables)
-        return {**plain, "params": jax.tree_util.tree_map_with_path(reorder, plain["params"])}
+    return jax.tree.map(reorder, params, held)
+
+
+def permuted(variables, order: np.ndarray, axes=None):
+    """`variables` with the residual stream's units in `order` (`moved`), their axes read for this call
+    (`residual_axes`)."""
+    plain = unboxed(variables)
+    return {**plain, "params": moved(plain["params"], order, residual_axes(variables, len(order), axes))}
 
 
 def _grouped(rng, width: int, group: int) -> np.ndarray:

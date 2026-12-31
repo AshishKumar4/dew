@@ -11,8 +11,20 @@ import jax
 import jax.numpy as jnp
 from jax.core import ShapedArray
 
-from dew.mesh import explicit_placement, kept_axes, mesh_axes, spec_axes, spec_partitions
+from dew.mesh import explicit_placement, kept_axes, mesh_axes, spec_axes, spec_partitions, summed_over
 from dew.nn.sharding import mapped_part, placed_like
+
+
+def requested_partial(placed: jax.sharding.NamedSharding | None, unreduced: frozenset[str]
+                      ) -> tuple[jax.sharding.NamedSharding | None, frozenset[str]]:
+    """A product's output placement with no axis left unreduced, and the contracted axes its call asks to keep
+    partial (`partial_contraction`'s `requested`): those it names (`unreduced`) and those its placement holds
+    unreduced. The XLA products' one unreduced rule (`dew.nn.kernels.xla_products`'s dense dot and grouped
+    rows' contraction, row 20753)."""
+    if placed is None or not placed.spec.unreduced:
+        return placed, frozenset(unreduced)
+    whole = jax.sharding.NamedSharding(placed.mesh, summed_over(placed.spec, frozenset()))
+    return whole, frozenset(unreduced) | frozenset(placed.spec.unreduced)
 
 
 def kept_partial(requested: frozenset[str], summed: tuple[str, ...],

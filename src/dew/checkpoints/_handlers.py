@@ -1,6 +1,6 @@
 """How every save of Dew's checkpoints writes through Orbax: its type handlers (`_types`, Dew's own jax.Array
-handler, `dew.checkpoints.submesh`), the codec each array is stored in (`CODEC`), the PyTree handler that
-takes both (`_handler`) and the local tier's ordered directory creation (`ORDERED_DIRECTORIES`)."""
+handler, `dew.checkpoints.submesh`), the codec each array is stored in (`CODEC`) and the PyTree handler that
+takes both (`_handler`)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import numpy as np
 import orbax.checkpoint as ocp
 from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import DEFAULT_CONCURRENT_GB
 from orbax.checkpoint._src.serialization.types import CompressionSpec, ZstdCompression
-from orbax.checkpoint.checkpoint_manager import AsyncOptions
 
 from dew.checkpoints._planes import _DEFAULT_FALLBACK, PlaneCodec
 from dew.checkpoints.submesh import PlaneNumpyArrays, SubmeshArrays
@@ -85,22 +84,3 @@ def _handler(codec: CompressionSpec | PlaneCodec = CODEC, **options) -> ocp.PyTr
             compression_spec=orbax_codec, save_concurrent_bytes=budget, restore_concurrent_bytes=budget,
             **options))
 
-
-ORDERED_DIRECTORIES = AsyncOptions(create_directories_asynchronously=False)
-"""A local save creates its step's tmp directory, then its items', before it returns.
-
-orbax 0.12.4 creates them by default in background threads that wait on
-signals keyed by the save's operation id alone (google/orbax#3621), so in a
-pool another process's "directories created" can release this process's
-item writer early. Its `parents=True` mkdir then creates the step's
-directory, and the step's own `exist_ok=False` mkdir raises FileExistsError
-(a CI shard's pool hung on it). Two-process local runs on two cores raised
-it in 13 of 53 with the threads unordered and in 0 of 70 with them in
-order. In order, a save call on local disk took 14.0 ms against 6.9.
-
-Only the local manager, whose processes each write a directory of their
-own, takes it. The persistent manager's primary creates one shared
-directory, and its signal is meant to release every process's writer, so
-a key shared across processes is the design there; its saves keep
-creating directories in the background, which matters on GCS, where a
-synchronous mkdir chain costs far more than on local disk."""

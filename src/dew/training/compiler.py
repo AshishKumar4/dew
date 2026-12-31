@@ -8,10 +8,8 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-import gc
 import json
 import logging
-import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
@@ -25,6 +23,7 @@ from dew._cache import Carried, untraced
 from dew._cleanup import attempted
 from dew._coordination import Produced, agreed, agreed_count, agreed_values, from_every_process
 from dew._devices import cuda_lowering, deviceless
+from dew._heap import held_objects
 from dew._interrupts import interrupts_held
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
@@ -80,7 +79,7 @@ from dew.training._candidates import (
     split_preparation,
 )
 from dew.training._lowering import KernelReport, Lowered, routed
-from dew.training._windows import allocated_window, laid_out, resumed_stepping, window_shapes
+from dew.training._windows import allocated_window, laid_out, resumed_stepping, window_for, window_shapes
 from dew.training.ahead import handed as handed_ahead, pretrace_key_for, reproducing, stepping_whole
 from dew.training.distributed import (
     link_axes,
@@ -155,43 +154,6 @@ if TYPE_CHECKING:
     from dew.training.execution import HostExecution, HostPlan
     from dew.training.interval import Interval
     from dew.training.transaction import Committed
-
-
-TRACING_COLLECTIONS = 50_000
-"""The allocations between collections of Python's youngest generation while a plan search runs
-(`held_objects`), past CPython's 700: its traces allocate millions of short-lived objects."""
-
-_HELD = 0
-"""The blocks of `held_objects` open, across nesting and threads."""
-
-_HELD_GUARD = threading.Lock()
-
-_THRESHOLDS: list[int] = []
-"""Python's collection thresholds as the first open block of `held_objects` found them."""
-
-
-@contextlib.contextmanager
-def held_objects() -> Iterator[None]:
-    """Within the block, the youngest generation of Python's collector collects every `TRACING_COLLECTIONS`
-    allocations: a plan search's traces, compiles and bookkeeping make millions of short-lived objects, and
-    each full collection their collections led to walked the long-lived ones beside them (row 2440). The
-    process's permanent generation is no part of it: a freeze is the process's own to make and undo (one made
-    before Dew was imported reads as CPython 3.12's own immortal objects do, which each collection returns to
-    it), so the block never freezes nor unfreezes. Nested and concurrent blocks share one threshold; the last
-    to leave restores the process's."""
-    global _HELD
-    with _HELD_GUARD:
-        if not _HELD:
-            _THRESHOLDS[:] = gc.get_threshold()
-            gc.set_threshold(TRACING_COLLECTIONS, *_THRESHOLDS[1:])
-        _HELD += 1
-    try:
-        yield
-    finally:
-        with _HELD_GUARD:
-            _HELD -= 1
-            if not _HELD:
-                gc.set_threshold(*_THRESHOLDS)
 
 
 _log = logging.getLogger(__name__)
@@ -288,11 +250,10 @@ def held_beside(candidate: Candidate, current: TrainState, window: int,
         copies = narrowing(candidate.copies, candidate.shardings.compute, handed)
         current = dataclasses.replace(current, compute=copies(current.variables))
     if (expected := candidate.new_window(current)) is not None:
-        # The window, and with it the split, is the state's from here on, built over the one it replaces (a
-        # window laid out for another split, or a ramp's stage's of other shapes), the moving state alone
-        # placed (the frozen tree stays the arrays the run holds).
-        pending = allocated_window(expected, candidate.shardings.window,
-                                   current.window if donor is None else donor)
+        # The window, and with it the split, is the state's from here on (`window_for`: its own relaid, or
+        # one built over a window laid out for another split, or a ramp's stage's of other shapes), the
+        # moving state alone placed (the frozen tree stays the arrays the run holds).
+        pending = window_for(current, expected, candidate.shardings, donor)
         made = dataclasses.replace(current.with_window(pending),
                                    window_size=jax.device_put(np.int32(window)))
         moving, frozen = apart(made)
@@ -537,7 +498,7 @@ class HostRun:
         if current.window is None and self.empty is not None:
             allocated, self.empty = self.empty, None
         else:
-            allocated = allocated_window(pending, self.placement.window, current.window)
+            allocated = window_for(current, pending, self.placement)
         return dataclasses.replace(current.with_window(allocated),
                                    window_size=jax.device_put(np.int32(self.window)))
 
@@ -1986,7 +1947,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
-            pipelined=self.pipelined, tuned=settings.tune_kernels,
+            pipelined=self.pipelined, tuned=settings.tune_kernels, accumulation=settings.accumulation,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
             frontier=frontier, links=self._calibrated[mesh], known=self._known)
         self._known = {}

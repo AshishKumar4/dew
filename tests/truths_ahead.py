@@ -208,13 +208,13 @@ class CompiledTruths:
         own compiler options traced again inside another, `eval_shape`'s, was refused) and its kept
         lowering's launches, noted as its run reports them (`ran`); refused where the call is another program
         (`name`, its role and its inputs' shapes) than the one its label names."""
-        from dew.nn.kernels import tuning
+        from dew.nn.kernels import generation
 
         compiled, shapes, launches = self.arms[label]
         if name != compiled:
             raise ValueError(f"{label}: called in one prepare at two programs (another role or other "
                              "inputs' shapes than its first call's): one label names one program")
-        tuning.noted(launches)
+        generation.noted(launches)
         return jax.tree.map(lambda shape: np.zeros(shape.shape, shape.dtype), shapes)
 
     def holds(self, label: str) -> bool:
@@ -387,14 +387,14 @@ class CompiledTruths:
     def ran(self, label: str, role: str, inputs):
         """The site's arm `role` run on `inputs` (`called`), reporting the routes its prepare's trace of it
         reported (`generation.reported`) and recording the launches it took and their configs
-        (`tuning.noted`), as a trace of it in the run would: the run calls its executable and traces none
+        (`generation.noted`), as a trace of it in the run would: the run calls its executable and traces none
         (row 8374: a matrix cell's routes were empty on its GPU; row 8580: a pinned cell's launches)."""
-        from dew.nn.kernels import generation, tuning
+        from dew.nn.kernels import generation
 
         found = self.called(label, role, inputs)
         record = self._site(label)[1][named(role, inputs)]
         generation.reported(record["routes"])
-        tuning.noted(record["launches"])
+        generation.noted(record["launches"])
         return found
 
     def walked(self, label: str, role: str, inputs) -> str | None:

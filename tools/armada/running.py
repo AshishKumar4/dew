@@ -20,10 +20,10 @@ import subprocess
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 ci: Any = __spec__.loader_state
 """tools/armada/ci.py's names, read as each is used (`ci._Names`), which ci.py hands as this file's spec's
@@ -92,7 +92,7 @@ def stopped_at_deadline(command: list[str], environment: Mapping[str, str], dead
     began = time.monotonic()
     spy = Path(f".venv-{python}/bin/py-spy")
     with _console() as console:
-        status, output, expired, record, _ = _run_group(
+        status, output, expired, record, *_ = _run_group(
             command, environment, deadline, ci.session.GRACE, None, spy, console)
         if not expired:
             return status
@@ -366,25 +366,41 @@ def task_files(out: Path) -> tuple[Path, Path, Path, Path]:
     return log, collection, report, pid
 
 
+class Finished(NamedTuple):
+    """What a task's pytest came to."""
+    returncode: int | None
+    output: str = ""
+    expired: bool = False
+    """Whether it passed its deadline."""
+    dump: str = ""
+    """Its threads' stacks as it did (`stalls.dumped`)."""
+    opened: set[str] | None = None
+    """The data files it opened (`watched`), None where its group outlived the kill."""
+    wrote: Set[str] = frozenset()
+    """The checkout's files it wrote (`watched.changed`)."""
+    ended: float | None = None
+    """When it ended, before what is read, stopped and removed after it; None where no kill ended it."""
+    evidence: Mapping[str, Any] = MappingProxyType({})
+    """What a red row of it says of its evidence (`watched_pytest`)."""
+
+
 def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: float, grace: float,
-               pid: Path, spy: Path) -> tuple[int | None, str, bool, str, set[str] | None, set[str]]:
-    """A task's pytest `command` run to its `deadline`: its exit code, output, whether it passed the deadline,
-    its threads' stacks then (`stalls.dumped`), the data files it opened (`watched`), none where its group
-    outlived the kill, and the checkout's files it wrote (`watched.changed`). pytest leads its own process
-    group; its output streams through a reader nothing waits on past its end, so a child holding the pipe
-    open cannot keep the verdict from being written."""
+               pid: Path, spy: Path) -> Finished:
+    """A task's pytest `command` run to its `deadline`. pytest leads its own process group; its output streams
+    through a reader nothing waits on past its end, so a child holding the pipe open cannot keep the verdict
+    from being written."""
     # Every data file the task's processes open, held from before pytest starts until its group stopped
     # (`watched`): each is the input of every file the task runs; and every file of the checkout as it stood
     # then, so a file the run wrote is told from one it read alone (`watched.changed`, `record`).
     before = ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS)
     opens = ci.watched.Opens(os.getcwd(), frozenset({str(ci.invocation.DURATIONS)}))
     with _console() as console:
-        status, output, expired, dump, left = _run_group(command, environment, deadline, grace, pid, spy,
-                                                         console)
+        status, output, expired, dump, left, ended = _run_group(
+            command, environment, deadline, grace, pid, spy, console)
     # A process of the group still running may yet open a file: no record of this task keeps a key.
     closed = opens.closed()
     wrote = ci.watched.changed(before, ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS))
-    return status, output, expired, dump, None if left else closed, wrote
+    return Finished(status, output, expired, dump, None if left else closed, wrote, ended)
 
 
 @dataclasses.dataclass
@@ -465,8 +481,12 @@ def _say(message: str) -> None:
 
 
 def _run_group(command: list[str], environment: Mapping[str, str], deadline: float, grace: float,
-               pid: Path | None, spy: Path, console: _Console) -> tuple[int, str, bool, str, bool]:
-    """Run and reap a pytest group. Retain its pipe for the artifact even when pytest captures nothing."""
+               pid: Path | None, spy: Path, console: _Console
+               ) -> tuple[int, str, bool, str, bool, float | None]:
+    """Run and reap a pytest group: its exit, output, whether it passed `deadline`, how it stood then, whether
+    any of it outlived the kill, and when pytest itself ended, whatever it left running and however long its
+    stop took, None where no kill ended it. Retain its pipe for the artifact even when pytest captures
+    nothing."""
     done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
                                  env=dict(environment))
     if pid is None:
@@ -475,21 +495,36 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
     finished, signal_end = os.pipe()
     reader = threading.Thread(target=console.relay, args=(done.stdout, finished))
     reader.start()
+    # Told by the kernel as pytest itself ends, whoever reaps it and whatever it leaves running.
+    leader, ended = os.pidfd_open(done.pid), list[float]()
+
+    def leader_ended() -> None:
+        poller = select.poll()
+        poller.register(leader, select.POLLIN)
+        poller.poll()
+        ended.append(time.time())
+
+    watcher = threading.Thread(target=leader_ended, daemon=True)
+    watcher.start()
     expired, dump, spent = False, "", 0.0
     try:
-        done.wait(deadline)
-    except subprocess.TimeoutExpired:
+        watcher.join(deadline)
+        expired = watcher.is_alive()
         # pytest as it stands at its deadline, before the interrupt below: its threads' activity, every
         # thread's stack and the host it stood on (`stalls.stood`), read within its grace, so a stalled
         # task's whole stop stays inside armada's own timeout (`SETTLE`'s sum).
-        reading = time.monotonic()
-        expired, dump = True, ci.stalls.stood(pid, spy, ci.host.state)
-        spent = time.monotonic() - reading
+        if expired:
+            reading = time.monotonic()
+            dump = ci.stalls.stood(pid, spy, ci.host.state)
+            spent = time.monotonic() - reading
     finally:
         # Keep draining through ^C and group shutdown, even if the supervisor itself is interrupted.
         try:
             left = ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
                                         interrupt=signal.SIGINT, settle=ci.SETTLE)
+            if done.returncode is not None:
+                watcher.join()
+                os.close(leader)
         finally:
             os.close(signal_end)
             reader.join()
@@ -499,7 +534,8 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
         message = f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL"
         dump += f"\n{message}"
         console.say(message)
-    return done.returncode, console.output.decode(errors="replace"), expired, dump, bool(left)
+    return (done.returncode, console.output.decode(errors="replace"), expired, dump, bool(left),
+            ended[0] if done.returncode is not None else None)
 
 
 def evidence_name(python: str, tests: list[str], group: str) -> str:
@@ -510,33 +546,30 @@ def evidence_name(python: str, tests: list[str], group: str) -> str:
 
 
 def watched_pytest(command: list[str], environment: dict[str, str], deadline: float, grace: float, pid: Path,
-                   python: str, name: str, began: float
-                   ) -> tuple[int | None, str, bool, str, set[str] | None, set[str], dict]:
+                   python: str, name: str, began: float) -> Finished:
     """pytest run as a task runs it (`ran_pytest`), with the task environment's py-spy reading a stalled run's
     stacks (`stalls.dumped`) and a collector outside it reading those of any process of it a signal ends
-    (`natives.Capture`): its exit, output, whether it expired, a stall's stacks, the files it opened and
-    wrote, and what a red row of it says of its evidence: its capture's (`Capture.evidence`), and among the
-    task's artifacts, named `name`, a stall's record, or a red run's whole output with the native stacks where
-    a signal ended it or a process of it (a worker its test started), as one record (`stalls.kept`)."""
+    (`natives.Capture`), and what a red row of it says of its evidence: its capture's (`Capture.evidence`),
+    and among the task's artifacts, named `name`, a stall's record, or a red run's whole output with the
+    native stacks where a signal ended it or a process of it (a worker its test started), as one record
+    (`stalls.kept`)."""
     spy = Path(f".venv-{python}/bin/py-spy")
     capture = ci.natives.Capture(spy, dict(environment))
     try:
-        returncode, output, expired, dump, opened, wrote = ci.ran_pytest(
-            command, {**environment, **capture.variables}, deadline, grace, pid, spy)
+        ran = ci.ran_pytest(command, {**environment, **capture.variables}, deadline, grace, pid, spy)
     finally:
         stacks = capture.stacks()
     root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)
-    signalled = returncode is not None and returncode < 0
+    signalled = ran.returncode is not None and ran.returncode < 0
     evidence = capture.evidence((ci.read_text(pid) or "") if signalled else None)
     if "natives" in evidence:
-        name, record = f"signalled-{name}", f"{dump}\n== native stacks\n{stacks}"
-    elif expired:
-        record = dump
+        name, record = f"signalled-{name}", f"{ran.dump}\n== native stacks\n{stacks}"
+    elif ran.expired:
+        record = ran.dump
     else:
-        return returncode, output, expired, dump, opened, wrote, evidence
-    kept = ci.stalls.kept(root, name, record, time.time() - (time.monotonic() - began), streamed=output)
-    return returncode, output, expired, dump, opened, wrote, {**evidence,
-                                                              "artifacts": [str(kept.relative_to(root))]}
+        return ran._replace(evidence=evidence)
+    kept = ci.stalls.kept(root, name, record, time.time() - (time.monotonic() - began), streamed=ran.output)
+    return ran._replace(evidence={**evidence, "artifacts": [str(kept.relative_to(root))]})
 
 
 def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None, cache: str, common: str,
@@ -593,7 +626,8 @@ def _emit_verdict(out: Path, rows: list[dict], on_local_verdict: Callable[[], No
 def _record_and_flush(
     python: str, rows: list[dict], ran: list[dict], out: Path, log: Path,
     common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
-    reads: tuple[set[str] | None, set[str], list[set[str]] | None], publish_by: float | None,
+    reads: tuple[set[str] | None, set[str], list[set[str]] | None], ended: float | None,
+    publish_by: float | None,
     held_class: str | None, on_local_verdict: Callable[[], None] | None,
 ) -> None:
     """Persist unit verdict and notify the lane BEFORE `kept_records`, ensuring a failure in either never
@@ -616,7 +650,7 @@ def _record_and_flush(
             found.pop("pending_revocations", None)
     updated = ci.kept_records(
         python, rows, ran, out, log, common, network, began_in, recording,
-        reads, reds, publish_by, held_class=held_class,
+        reads, reds, ended, publish_by, held_class=held_class,
     )
     if failure is not None:
         raise failure
@@ -646,7 +680,7 @@ class Processes:
     """A task's pytest runs (`ran_in_processes`): its last's `watched_pytest` result, each earlier one's
     reported cases and output, how many ran, what its first selected (recycle.py's `SELECTED`), and its
     first segment's post-deselection skip eligibility (`tools/armada/eligibility.py`)."""
-    last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict]
+    last: Finished
     earlier: list[ET.Element]
     outputs: list[str]
     segments: int
@@ -697,7 +731,7 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
                        ci.recycle.RECYCLED: str(recycled), ci.recycle.SELECTED: str(selected)}
     earlier: list[ET.Element] = []
     outputs: list[str] = []
-    last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict] | None = None
+    last: Finished | None = None
     first_selected: list[str] = []
     first_elig: dict[str, Any] = {}
     import_skips: set[tuple[str, str]] = set()
@@ -716,17 +750,15 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
                 return None
             # Its time spent before the tests left could start: they are the deadline's, its last report
             # (cleared above) none.
-            returncode, output, _, dump, opened, wrote, evidence = last
-            last = (returncode, output, True, dump, opened, wrote, evidence)
+            last = last._replace(expired=True)
             outputs.pop()
             break
-        ran: tuple[int | None, str, bool, str, set[str] | None, set[str], dict] = ci.watched_pytest(
-            command, environment, left, grace, pid, python, ci.evidence_name(python, tests, group), began)
+        ran: Finished = ci.watched_pytest(command, environment, left, grace, pid, python,
+                                          ci.evidence_name(python, tests, group), began)
         last = ran
-        returncode, output, expired = last[0], last[1], last[2]
-        opens.append(last[4])
-        writes |= last[5]
-        captures.append(last[6])
+        opens.append(ran.opened)
+        writes |= ran.wrote
+        captures.append(ran.evidence)
         provenance = (ci.read_json(collection) or {}).get("import_skips")
         if not recycles:
             first_selected = (ci.read_json(selected) or {}).get("selected", [])
@@ -740,19 +772,18 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
                     node = ci.grading.node_of(case) if case.get("classname") else ci.grading.file_of(case)
                     import_skips.add((node, "skipped without a collection record"))
         stopped = recycled.read_text() if recycled.is_file() else None
-        if (expired or stopped is None or returncode != ci.INTERRUPTED
+        if (ran.expired or stopped is None or ran.returncode != ci.INTERRUPTED
                 or stopped not in {ci.grading.node_of(case) for case in done}):
             break
         earlier += done
-        outputs.append(output)
+        outputs.append(ran.output)
         recycles += 1
-        ci.restored(last[5], before, out)
+        ci.restored(ran.wrote, before, out)
         aside.write_text(json.dumps(sorted({ci.grading.node_of(case) for case in earlier})))
     # Its last's result, its output and what it opened and wrote every process's.
-    returncode, output, expired, dump, _, _, _ = last
-    evidence = ci.natives.combined(captures)
     opened = None if None in opens else {path for each in opens for path in each or ()}
-    last = (returncode, "\n".join([*outputs, output]), expired, dump, opened, writes, evidence)
+    last = last._replace(output="\n".join([*outputs, last.output]), opened=opened, wrote=writes,
+                         evidence=ci.natives.combined(captures))
     return ci.Processes(last, earlier, outputs, recycles + 1, first_selected, first_elig, import_skips)
 
 
@@ -827,7 +858,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
         if on_local_verdict:
             on_local_verdict()
         return code
-    returncode, output, expired, dump, opened, wrote, evidence = processes.last
+    returncode, output, expired, dump, opened, wrote, ended, evidence = processes.last
     peak = ci.peaks.task_peak(ci.host)
     terminal, reported = ci.reported_cases(report)
     cases = processes.earlier + terminal
@@ -875,7 +906,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     **cause, **ci.asked(site), **ci.stopped(site)})
     _record_and_flush(
         python, rows, ran, out, log, common, network, began_in, recording,
-        (opened, set(wrote), written), publish_by,
+        (opened, set(wrote), written), ended, publish_by,
         held_class, on_local_verdict,
     )
     return 0
@@ -884,10 +915,10 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
 def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, log: Path,
                  common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
                  reads: tuple[set[str] | None, set[str], list[set[str]] | None],
-                 reds: Mapping[str, tuple[str, dict[str, str]]], until: float | None = None,
-                 held_class: str | None = None) -> bool:
-    """A task's graded rows `ran`, where it is `recording`, recorded (`run_keys.record`), its reds' epochs
-    begun by the names in `reds` (`run_keys.revocations`), with what its pytest read (`log`: its executed
+                 reds: Mapping[str, tuple[str, dict[str, str]]], ended: float | None,
+                 until: float | None = None, held_class: str | None = None) -> bool:
+    """A task's graded rows `ran`, whose pytest ended at `ended`, where it is `recording`, recorded
+    (`run_keys.record`), its reds' epochs begun by the names in `reds` (`run_keys.revocations`), with what its pytest read (`log`: its executed
     log; `reads`: what it opened, what it wrote, and each earlier process's checkout writes, `written`, which
     it adds its own to whether it records or not), `out` written again where a green row says what it
     publishes (`run_keys.result_pointer`). A row run in more than one process is keyed by what all of them ran
@@ -899,7 +930,7 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, log:
         written.append(wrote)
     if recording:
         ci.run_keys.record(python, ran, log, common, network, opened, carried, began_in, until, reds=reds,
-                           held_class=held_class)
+                           ended=ended, held_class=held_class)
     if any("result_pointer" in found for found in ran):
         ci.running.write_verdict(out, rows + ran)
         return True
@@ -964,7 +995,7 @@ def untracked() -> set[str]:
     return found
 
 
-def restored(wrote: set[str], before: set[str], out: Path) -> None:
+def restored(wrote: Set[str], before: set[str], out: Path) -> None:
     """The checkout as its commit holds it again after a process that wrote `wrote` (`tested`'s), so the next
     process runs on the commit's files, not on what this one left (row 3932's review: a file rewriting a
     later file's source, or making a conftest.py or a link under it, ran it green on code the commit does

@@ -494,12 +494,14 @@ def test_a_pool_of_two_host_classes_left_undecided_passes_where_each_class_passe
     judged class by class over each class's own draws, and passes where each does (train 1598's decision
     step over a scanned context backbone, on par on an EPYC 7713 alone and on a 9684X alone), each class
     judged on every draw it holds: one with a fault on a later draw of its own, passing on its first
-    stage's draws, fails (row 15169). A pool the check decides over (GateFailure) stays a failure, no class
-    judged for it."""
+    stage's draws, fails (row 15169). A weighed check asks each class what it asks the pool
+    (`still_undecided`): a leaf the unweighted check passed leaves no class undecided, one it left undecided
+    does, and a leaf a class finds over fails it whichever it is (row 21456). A pool the check decides over
+    (GateFailure) stays a failure, no class judged for it."""
     import check1_judge
     from check1_judge import Verdict, _by_class, _judged_pooled, _passes_alone, _pooled_draws, _verdicts
 
-    from dew.parity import Inconclusive
+    from dew.parity import NO_ZERO_ROWS, Finding, _Draws, conditioned, still_undecided
 
     verdict = Verdict(seeds=32, labels=("two classes",), powers=(1,), library=False)
 
@@ -524,6 +526,36 @@ def test_a_pool_of_two_host_classes_left_undecided_passes_where_each_class_passe
     drawn, held = _by_class("two classes", 1, late)["A"]
     _verdicts(drawn, dataclasses.replace(verdict, labels=("A's first stage",)), [], lambda: None)
     assert held == 80 and not _passes_alone("A", drawn, held, verdict, None)
+
+    def weighed(spread: float, over: float = 0.0) -> list:
+        """The undecided pool's leaf, `['decay']`, beside a leaf `['fn']` of log errors `spread` wide, Dew's
+        `over` past the reference's."""
+        rng, pieces = np.random.default_rng(21456), []
+        for start, stop, payload in undecided:
+            (draws,), count = payload["draws"], stop - start
+            mine, theirs = rng.standard_normal((2, count, 1)) * spread
+            both = _Draws(["['decay']", "['fn']"], np.hstack([draws.mine, mine + over]),
+                          np.hstack([draws.theirs, theirs]),
+                          np.concatenate([draws.worst, np.zeros((count, 1, 2))], axis=1),
+                          [[NO_ZERO_ROWS] * 2 for _ in range(count)], np.ones((count, 2), bool), (8, 8))
+            pieces.append((start, stop, {**payload, "draws": [both]}))
+        return pieces
+
+    def asking(leaf: str):
+        left = [Finding(f"two classes{leaf}", "inconclusive", 0.1, f"{leaf}: undecided")]
+        return functools.partial(still_undecided, left, "two classes")
+
+    label = conditioned("two classes")
+    deciding, wide = dataclasses.replace(verdict, labels=(label,)), weighed(6.0)
+    pooled(wide)
+    with pytest.raises(Inconclusive):
+        _judged_pooled(label, deciding)
+    _judged_pooled(label, deciding, asking("['decay']"))
+    with pytest.raises(Inconclusive) as left:
+        _judged_pooled(label, deciding, asking("['fn']"))
+    assert [finding.leaf for finding in left.value.findings] == [f"{label}['fn']"]
+    for host, (drawn, held) in _by_class(label, 1, weighed(0.1, over=2 * np.log(3))).items():
+        assert not _passes_alone(host, drawn, held, deciding, None, asking("['decay']"))
 
     over = _two_class_pool((1.444, 0.206), (1.221, 0.639), 8, 870)
     with pytest.raises(GateFailure) as decided:

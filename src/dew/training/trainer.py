@@ -36,7 +36,7 @@ from dew._process import pooled, ready_process
 from dew._records import JSON
 from dew.batch import TOKENS, TRAINING_FLOPS, Batch, Variables, at_path, owned_dicts, placed_at, unboxed
 from dew.checkpoints import Checkpoints, Resume
-from dew.checkpoints._step_records import selecting
+from dew.checkpoints._step_records import scope_closed, selecting
 from dew.data.dataset import (
     Checkpointable,
     DataPartition,
@@ -142,7 +142,7 @@ from dew.training._written import read_taken, reported_outcome, saved_checkpoint
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
-from dew.training.contest import admitted, contested, contests_ended
+from dew.training.contest import admitted, challenger_compiled, contested, contests_ended, placing, unproven
 from dew.training.cooldown import Cooldowns, check_branches
 from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
 from dew.training.display import TRAINER_SHOWN, TrainingDisplay
@@ -158,7 +158,6 @@ from dew.training.distributed import (
     ruled,
     stage_microbatches,
     start_compiling,
-    step_reads,
     transferred_copy,
 )
 from dew.training.evaluation import EvalSuite, Evaluator, admitting, episodic
@@ -426,8 +425,8 @@ class Trainer(Generic[Loss, Effects]):
         self._compiler = StepCompiler(objective, links, None, self.phase_passes, fit.remat,
                                       run=None if checkpoints is None else checkpoints.directory)
         self._compiled: Compiled | None = None
-        # Whether a step has run since the last compile proved its plan fits (`memory`).
-        self._unproven = False
+        # The compile whose fit the next first run proves (`first_run`), a challenger's run first (row 21508).
+        self._unproven: Compiled | None = None
         # The last validation of the state between steps (`validate`): as placed, then as each step holds it.
         self.validation: Validation | None = None
         self._display, self._draws = TrainingDisplay(), OwnedDraws()
@@ -830,14 +829,16 @@ class Trainer(Generic[Loss, Effects]):
         """
         self._ready()
         _restoring.reset_objective(self)
-        with selecting(self.checkpoints):
+
+        def placed(_: contextlib.ExitStack) -> tuple[TrainState, Placement[TrainState], bytes | None]:
             start = self._started()
             with self._taking():
                 state, shardings, position = self._placed(start, positioned=True)
             checkpoints, resume = self.checkpoints, start.resume
             training = None if checkpoints is None or resume is None else checkpoints.training(resume)
-        # The state returned draws its pass counts as its checkpoint's run drew them (row 17806).
-        return self.placed_passes(state, training), shardings, position
+            # The state returned draws its pass counts as its checkpoint's run drew them (row 17806).
+            return self.placed_passes(state, training), shardings, position
+        return selecting(self.checkpoints, placed)
 
     @in_trainer_scope
     def placed_passes(self, state: TrainState, training: JSON) -> TrainState:
@@ -1167,9 +1168,9 @@ class Trainer(Generic[Loss, Effects]):
             with _compiler.host_admitted():
                 return train_step(state, device, sampled=sampled)
         except jax.errors.JaxRuntimeError as error:
-            if not self._unproven:
+            if self._unproven is None:
                 raise
-            raise first_run_failed(error, step, self.memory, self.device_mesh) from error
+            raise first_run_failed(error, step, self._unproven.memory, self.device_mesh) from error
 
     @property
     def step_flops(self) -> StepFlops | None:
@@ -1271,8 +1272,7 @@ class Trainer(Generic[Loss, Effects]):
         directory = None if self.checkpoints is None else self.checkpoints.directory
         self._ready()
         cache = _cache.kept_compilations()  # As the fit finds it, before any of its traces or compiles.
-        with (signal_wake(), _faults.recording(directory),
-              selecting(self.checkpoints if state is None else None) as scope):
+        def fitting(scope: contextlib.ExitStack, admitted: Resumed | None) -> TrainState:
             if resume == "require" and (self.checkpoints is None or state is not None):
                 raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
             plan = None
@@ -1335,6 +1335,9 @@ class Trainer(Generic[Loss, Effects]):
                         after(returned)
                     return returned
                 return run.over(returning)
+        with signal_wake(), _faults.recording(directory):
+            reading = self.checkpoints if state is None else None
+            return selecting(reading, lambda scope: fitting(scope, admitted))
 
     def _fit_plan(
         self,
@@ -1422,14 +1425,15 @@ class Trainer(Generic[Loss, Effects]):
     def _started_fit(self, plan: FitPlan, run: FitRun, scope: contextlib.ExitStack,
                      initial: TrainState | None):
         """Join the state read and release its future and snapshot before the first donation."""
-        with scope:
+        def started():
             with run.startup.phase("start", "tracing the state's start"):
                 current, position, placed, abstract, fresh = self._starting(run, plan.dataset, initial, scope)
             run.last_checkpoint = time.perf_counter()
             interval = self._interval(run, current, self.checkpoints, abstract)
-            placed_state = self._opened(
+            return interval, position, self._opened(
                 plan, run, interval, current, position, placed, abstract,
                 resumed=initial is None and interval.resumable is not None, fresh=fresh)
+        interval, position, placed_state = scope_closed(scope, started)
         # The fit's states draw their pass counts as the checkpoint it resumes drew them, else under this
         # trainer's key: a state it was handed starts its run afresh (`PhasePasses.began`).
         run.passes_words = self._placed_words(
@@ -1484,14 +1488,13 @@ class Trainer(Generic[Loss, Effects]):
                 (batch, device, ahead), read = read, None  # the batch's buffers held by `batch` alone
                 # The step's pass count and device steps, its batch's phase's, which it trains in (`took`).
                 self.phase_passes.took(batch)
-                known, began, before = compiled.made, time.perf_counter(), interval.compiling
+                known, compiles = compiled.made, run.compiles
+                began, before = time.perf_counter(), interval.compiling
                 with run.startup.phase("compile", "compiling the step", when=not known):
                     train_step, flops, state = self._compiled_for(compiled, state, device, run, interval)
-                if compiled.made > known and self.executable is not None and not self.host_master:
-                    sig = batch_signature(device)
-                    prep = None if self._compiled is None else self._compiled.prepare_executable
-                    run.reads[self.phase_passes.key(sig)] = step_reads(self.executable, sig, prepare=prep)
-                interval.compiles = compiled.made
+                if run.compiles > compiles and self.executable is not None and not self.host_master:
+                    placing(self, run, batch_signature(device))
+                interval.compiles = run.compiles
                 if not known:
                     # Rebound once the step is compiled, so the first tick measures steps, not the compile.
                     interval.last_log_time = time.time()
@@ -1500,6 +1503,7 @@ class Trainer(Generic[Loss, Effects]):
                     # A shape met later compiles inside the interval, which reports that time apart from
                     # its steps', its first draw's admissions (`DrawingStep.drawn`) among it.
                     interval.compiling = before + time.perf_counter() - began
+                self._unproven = unproven(run) or self._unproven
                 with (region("train.step"),
                       run.startup.phase("dispatch", "dispatching the first step", when=not seen)):
                     state, loss, aux, finite, accepted, committed = self._run_step(
@@ -1514,15 +1518,15 @@ class Trainer(Generic[Loss, Effects]):
                 # Written off the loop, which never waits on it (row 2313), its clock the step it sees done.
                 interval.seen()
                 read_taken(self, run, wait=False)
-                waited = self._unproven
-                if waited:
+                if (awaited := self._unproven) is not None:
                     # A step's failure on the devices surfaces at the next program that reads its
                     # outputs, the loss counters, so a newly compiled step's first run is awaited here,
                     # where its failure can be named.
-                    self._unproven = False
+                    self._unproven = None
                     with run.startup.phase("wait", "waiting on the dispatched step", when=not seen):
-                        first_run(loss, run.current, self.memory, self.device_mesh)
+                        first_run(loss, run.current, awaited.memory, self.device_mesh)
                 run.loss = loss
+                run.ended_by(committed, self.accumulation)
                 assert run.train is not None
                 position = run.train.place if ahead is None else ahead
                 run.current, seen = run.current + 1, seen + 1
@@ -1534,7 +1538,7 @@ class Trainer(Generic[Loss, Effects]):
                 # The step's batch is no cooldown branch's to hold beside its own (`_cooled`).
                 batch = device = None
                 if run.first_step is None:
-                    if not waited:
+                    if awaited is None:
                         loss.block_until_ready()
                     run.first_step = run.startup.first_step(run.started)
             self._warmed(plan, run, state, shardings, interval)
@@ -2465,12 +2469,14 @@ class Trainer(Generic[Loss, Effects]):
             run.hold_step(key, (step, counted), self.executable, planned, self.phase_passes.program)
             seconds = time.perf_counter() - began
             settled_heap(run, compiled=True)
-            links = {axis: AxisLink(link.bytes_per_second, link.spread) for axis, link in self.links.items()}
             run.signatures[key] = signature_digest(key)
-            self._report(StepCompiled(seconds, recompute_record(self.objective), links, self.memory,
-                                      self.plan, run.signatures[key]),
+            self._report(StepCompiled(seconds, recompute_record(self.objective), AxisLink.of(self.links),
+                                      self.memory, self.plan, run.signatures[key]),
                          int(trials.state.step) if reported is None else reported)
-            self._unproven = True
+            self._unproven = self._compiled
+        elif (decided := challenger_compiled(self, run, key, state, batch)) is not None:
+            interval.compiling += decided.seconds  # A compile's, none of the step's.
+            self._report(decided, int(trials.state.step) if reported is None else reported)
         settled_heap(run)  # A step the process held, its fit's start collected all the same.
         # The step admitted on the devices as its reads left them, its stream places batches ahead of it.
         run.placed_ahead()

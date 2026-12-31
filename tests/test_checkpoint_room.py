@@ -47,6 +47,7 @@ from test_multiprocess import (
 )
 
 from dew.checkpoints import Checkpoints, Keep
+from dew.checkpoints._local import ASIDE
 from dew.checkpoints._room import MARGIN, need
 from dew.checkpoints._step_records import selecting, step_header
 from dew.config import RunConfig, TrainerConfig
@@ -324,10 +325,10 @@ def test_a_local_step_its_hosts_disk_has_no_room_for_is_skipped_and_the_run_trai
     last, or as it is written where its state lies in the host's own memory; the one before it is kept until
     the next lands. Under `faults="raise"` the run ends at it, the step before it still there to resume
     from."""
-    def fitted(name: str, full: int, host: tuple[str, ...] = (), **options):
+    def fitted(name: str, full: int, host: tuple[str, ...] = (), failure=nospace, **options):
         tracker = RecordingTracker()
-        checkpoints = LocalFull(str(tmp_path / name), full, local_directory=str(tmp_path / f"{name}-local"),
-                                local_every=1, **options)
+        checkpoints = LocalFull(str(tmp_path / name), full, failure, local_every=1,
+                                local_directory=str(tmp_path / f"{name}-local"), **options)
         trainer = Trainer(Regression(), optax.sgd(0.01, momentum=0.9), key=jax.random.key(0), tracker=tracker,
                           checkpoints=checkpoints, advanced=TrainerAdvanced(layout=Layout(host=host)))
         steps = Loader(lambda partition: Counting(), None, None, BATCH)
@@ -347,6 +348,14 @@ def test_a_local_step_its_hosts_disk_has_no_room_for_is_skipped_and_the_run_trai
     with pytest.raises(OSError):
         fit()
     assert raising.latest == 1
+    # A copy whose wait passes its deadline on a disk stating no room: the deadline ends the run, no want of
+    # room (row 21412: a `TimeoutError`, an `OSError` stating no errno, was read as a full disk's, and the
+    # step skipped).
+    late, _, fit = fitted("late", 2, room=Stated(0),
+                          failure=lambda step: TimeoutError(f"local step {step} past its deadline"))
+    with pytest.raises(TimeoutError):
+        fit()
+    assert late.skipped == [] and late.latest == 1
 
 
 @pytest.mark.distributed
@@ -388,14 +397,16 @@ def test_a_local_step_written_again_is_read_where_each_of_its_saves_stands(tmp_p
     assert (reader.latest, reader.local_save(2)) == (2, second)
 
 
-@pytest.mark.parametrize("moved", ["set_aside", "deleted"])
+@pytest.mark.parametrize("moved", ["set_aside", "deleted", "published"])
 def test_a_local_save_a_second_handle_chose_stands_whole_until_its_read_ends(tmp_path, monkeypatch, moved):
     """A second handle on a run's directories chooses the local save of step 2 (`selecting`), and the run
     then moves that save: writing step 2 again, which sets it aside, or making room for step 4, which
-    deletes it. The move waits until the handle's read ends (`Checkpoints.standing`), so the handle
-    restores the save it chose, whole (Code-12's review of the set-aside: a handle listing the save before
-    the rewrite opened it after, its metadata gone, or the new save). Its waiting move is told by the
-    lock the run asks of the step's directory, then the move goes on."""
+    deletes it; or publishes step 3 beside it. The move or the publication waits until the handle's read
+    ends (`Checkpoints.standing`), so the handle restores the save it chose, whole, the saves standing as it
+    listed them (Code-12's review of the set-aside: a handle listing the save before the rewrite opened it
+    after, its metadata gone, or the new save; row 21407: a read listing the saves twice found a step Orbax
+    published between). Its waiting move is told by the lock the run asks of the step's directory, then the
+    move goes on."""
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
         Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
     local = str(tmp_path / "local")
@@ -408,16 +419,19 @@ def test_a_local_save_a_second_handle_chose_stands_whole_until_its_read_ends(tmp
     flock = fcntl.flock
 
     def flocking(fd, operation):
-        if operation & fcntl.LOCK_EX and threading.current_thread() is threading.main_thread():
+        # The writer's move asks it on the run's thread, its publication on Orbax's writer's.
+        if operation & fcntl.LOCK_EX and threading.current_thread() is not thread:
             asked.set()
         return flock(fd, operation)
 
+    def chose_and_restored(_) -> None:
+        chosen.set()
+        outcome.append(asked.wait(30))
+        restored, _ = reader.restore(state, 2)
+        outcome.append(int(restored.step))
+
     def reading() -> None:
-        with selecting(reader):
-            chosen.set()
-            outcome.append(asked.wait(30))
-            restored, _ = reader.restore(state, 2)
-            outcome.append(int(restored.step))
+        selecting(reader, chose_and_restored)
 
     monkeypatch.setattr(fcntl, "flock", flocking)
     thread = threading.Thread(target=reading)
@@ -426,14 +440,38 @@ def test_a_local_save_a_second_handle_chose_stands_whole_until_its_read_ends(tmp
     later = dataclasses.replace(state, step=state.step + 5)
     if moved == "set_aside":
         writer.save_local(2, later, None)
-    else:
+    elif moved == "deleted":
         writer.save_local(3, later, None)
         writer.wait()
         writer.save_local(4, later, None)
+    else:
+        writer.save_local(3, later, None)
     thread.join()
     writer.wait()
     assert outcome == [True, int(state.step)], outcome
-    assert (writer.local_save(2) not in (None, first)) if moved == "set_aside" else writer.latest == 4
+    assert ((writer.local_save(2) not in (None, first)) if moved == "set_aside"
+            else writer.latest == (4 if moved == "deleted" else 3))
+
+
+def test_a_local_save_inside_a_kept_read_lets_its_listing_go_so_the_read_after_it_lists_again(tmp_path):
+    """A kept read of a run's local saves (`Checkpoints.standing`) names where step 2's save stands, then
+    writes step 2 again, which sets that save aside: the read after it names the set-aside copy, the pool's
+    saves listed again (the review of the swept reads' fix: a move inside a kept read left its listing naming
+    the save's old place, as a writer's move in the wait for it did)."""
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "local"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+
+    def read_around_a_save() -> tuple[str, str]:
+        before = writer.source(2)
+        writer.save_local(2, dataclasses.replace(state, step=state.step + 5), None)
+        return before, writer.source(2)
+
+    sources = writer.standing(read_around_a_save)
+    writer.wait()
+    assert sources == (writer.local_path, str(Path(writer.local_path) / ASIDE)), sources
 
 
 def test_a_configured_resumes_after_hook_waits_on_a_second_handles_local_save_of_its_last_step(tmp_path):
@@ -537,8 +575,9 @@ def test_a_first_local_copy_one_host_has_no_room_to_make_its_directory_for_is_sk
     its writer opens: every process skips that copy alike, as one with no space is, and trains on, the
     copies after it landing on both disks. Where that copy is the run's one, every process settles it as the
     run ends, rank 0 keeping its own copy and rank 1 holding none. Where rank 1 is refused its directory for
-    want of permission, every process raises it. After each, the pool's own save lands on every process, rank
-    0's count of Orbax's saves ahead by the copy it began (`operations_aligned`)."""
+    want of permission, every process raises it, rank 1's writer never opened and nothing in flight there.
+    After each, the pool's own save lands on every process, rank 0's count of Orbax's saves ahead by the copy
+    it began (`operations_aligned`)."""
     flags = {"script": ROOM_WORKER, "devices": 1}
     first, only, refused = run_pools(("first_local_full", tmp_path / "first", 2, flags),
                                      ("only_local_full", tmp_path / "only", 2, flags),
@@ -686,19 +725,115 @@ def test_a_pool_commits_a_save_each_process_wrote_in_time_by_its_own_clock(tmp_p
 def test_a_pool_whose_storage_owner_cannot_clear_a_saves_leftovers_ends_on_every_process(tmp_path):
     """Two processes on one shared directory where process 0 cannot delete what a save left, as its first
     projection clears what a killed save left, as it clears a save that failed for room, as its projection's
-    worker deletes the payloads a step kept for its weights alone no longer holds, or as it starts that
-    worker: every process ends at once, process 0 on its own failure and process 1 on a `PeerFailure`, none
-    left waiting for a process 0 that never came to their meeting. As `unlockable_local`, process 0's lock
+    worker deletes the payloads a step kept for its weights alone no longer holds, as it starts that worker,
+    or as it deletes an older step for a save's room (row 21409: Orbax's own deletion left process 1 at its
+    barrier): every process ends at once, process 0 on its own failure and process 1 on a `PeerFailure`, none
+    left waiting for a process 0 that never came to their meeting. Where process 0 deleted it and process 1
+    cannot list the steps standing past it, process 1 ends on its own failure and process 0 on a
+    `PeerFailure`. As `unlockable_local`, process 0's lock
     of its local directory, as its local save's room deletes a save there, is refused (`_local.standing`):
     the agreement on that room ends both alike; as `unlockable_resume`, its shared lock, as a resume lists
     the pool's local saves: the agreement on that listing ends both alike (Code-12's review: the lock was
     taken before any agreement, and process 1 waited in the listing for a process 0 that had left)."""
     flags = {"script": ROOM_WORKER, "devices": 1}
-    modes = ("unclearable_projection", "unclearable_save", "undeletable_projection",
-             "unstartable_projection", "untransported_projection", "unlockable_local", "unlockable_resume")
+    modes = ("unclearable_projection", "unclearable_save", "undeletable_projection", "unstartable_projection",
+             "untransported_projection", "unlockable_local", "unlockable_resume", "unprunable_save",
+             "unlistable_save")
     owners = {"unstartable_projection": "RuntimeError", "untransported_projection": "TransportError",
               "unlockable_local": "OSError"}
     pools = run_pools(*((mode, tmp_path / mode, 2, flags) for mode in modes), timeout=300)
     for mode, reports in zip(modes, pools, strict=True):
-        owner = owners.get(mode, "PermissionError")
-        assert [report["raised"] for report in reports] == [owner, "PeerFailure"], (mode, reports)
+        raised = (["PeerFailure", "PermissionError"] if mode == "unlistable_save"
+                  else [owners.get(mode, "PermissionError"), "PeerFailure"])
+        assert [report["raised"] for report in reports] == raised, (mode, reports)
+
+
+@pytest.mark.distributed
+def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_the_run_once_it_has_ended(
+        tmp_path):
+    """Two processes saving every step, keeping their older steps' weights alone, process 0's projection's
+    first deletion held up until 10 s after an interrupt lands on it as it waits for that deletion, a second
+    landing as it drains: the interrupts end process 0's run once that deletion has deleted all it cut, and
+    process 1's on the cancellation (row 21411: the run left at once, the deletion running on, which its close
+    no longer waited for; Code-12's review: so it did on the second interrupt; row 21473: CPython 3.12's
+    interrupted join read the worker as ended while it deleted on). One arriving as the pool agrees a cut
+    lands once the handle reads each step by the items the cut kept (row 21477's review)."""
+    reports = run_pool("interrupted_deletion", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": "KeyboardInterrupt", "ended": True},
+                       {"raised": "PeerCancelled", "ended": True}], reports
+    # Two processes, an interrupt landing on process 0 as it waits at the deletion's settling meeting past
+    # its word: its close raises it, the deletion let go on both, and both close again together.
+    late = run_pool("late_interrupt", tmp_path / "late", 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert late == [{"raised": "KeyboardInterrupt"}, {"raised": None}], late
+    # An interrupt arriving on process 0 as the pool agrees a wait's cut: it lands once its handle, as its
+    # peer's, reads each step the cut kept by the items kept, from what it holds.
+    commit = run_pool("cut_commit", tmp_path / "commit", 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert [report["raised"] for report in commit] == ["KeyboardInterrupt", None], commit
+    for report in commit:
+        kept = {step: [items, True] for step, items in report["cut"].items()}
+        assert report["cut"] and report["read"] == kept, commit
+
+
+@pytest.mark.distributed
+def test_an_interrupt_arriving_as_a_local_saves_listing_ends_lands_in_its_next_agreement_on_both(tmp_path):
+    """Two processes copying a second step, an interrupt arriving on process 0 as the pool's listing of their
+    local saves ends: process 0's save raises it and process 1's the cancellation, both in the room's
+    agreement, and the pool reads the first step after it, together (the review of the swept reads' fix: it
+    landed between the two agreements, process 1 waiting at the room's while process 0 went on)."""
+    reports = run_pool("room_interrupt", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": "KeyboardInterrupt", "first": True},
+                       {"raised": "PeerCancelled", "first": True}], reports
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("mode", ["write_settling", "write_submitting"])
+def test_an_interrupt_in_a_local_save_leaves_each_write_in_flight_for_the_next_wait_on_every_process(
+        tmp_path, mode):
+    """Two processes saving a local step, an interrupt arriving on process 0 as the save settles the step
+    before it, still in flight (`write_settling`), or past its room's agreement (`write_submitting`): the
+    save ends in that agreement on both, the write before it stays registered on both, and a wait drains it
+    on both; the save's own begins on neither, its admission cancelled; the pool reads the first step (the
+    review of the swept reads' fix: the step before was let go as its settling began, and the save's own
+    began on process 1 alone as process 0 cancelled)."""
+    settling = mode == "write_settling"
+    reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [
+        {"raised": "KeyboardInterrupt", "registered": settling, "drained": True, "first": True},
+        {"raised": "PeerCancelled", "registered": settling, "drained": True, "first": True}], reports
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("mode", ["refused_write", "refused_withdrawal"])
+def test_a_local_save_one_process_refuses_past_its_admission_is_withdrawn_from_every_process(tmp_path, mode):
+    """Two processes saving a local step, process 0's writer refusing it past the save's admission as process
+    1 writes its whole copy: both saves raise once the write is drained and process 1's copy withdrawn by its
+    id, so a second handle on the run reads the step before it, before any wait, as the pool does after one;
+    where process 1's withdrawal fails as the save ends (`refused_withdrawal`), the save raises that on both
+    and the wait withdraws it (the review of the swept reads' fix: that copy stood and a handle read it as
+    the latest, and a withdrawal failing on one process left the write in flight there alone)."""
+    reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    raised = (["PeerFailure", "RuntimeError"] if mode == "refused_withdrawal"
+              else ["RuntimeError", "PeerFailure"])
+    assert reports == [{"raised": raised[0], "before": True, "first": True},
+                       {"raised": raised[1], "before": True, "first": True}], reports
+
+
+@pytest.mark.distributed
+def test_an_interrupt_arriving_as_a_waits_settling_round_passes_lands_past_its_write_let_go(tmp_path):
+    """Two processes waiting for a local step, an interrupt arriving on process 0 at the round that settles
+    it, which passes: it lands past the round, the write let go on both, so both wait again together and read
+    the step (the review of the swept reads' fix: it landed before process 0 let its write go, which process
+    1 had, and process 0's next wait met no peer)."""
+    settled = run_pool("settled_interrupt", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert settled == [{"raised": "KeyboardInterrupt", "in_flight": False, "first": True},
+                       {"raised": None, "in_flight": False, "first": True}], settled
+
+
+@pytest.mark.distributed
+def test_a_process_reading_a_lost_local_copys_replica_names_the_directory_its_holder_holds_it_in(tmp_path):
+    """Two processes whose hosts' local copies lie under directories of their own, rank 1's copies lost: the
+    pool reads the step from rank 0's copy, and rank 1 names the directory rank 0 holds it in as its replica's
+    (row 21413: it named its own local directory's place for rank 0)."""
+    reports = run_pool("replica_local", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    holder = str(tmp_path / "local0" / "process0")
+    assert reports == [{"latest": 2, "source": holder}, {"latest": 2, "source": f"{holder} (a replica)"}]

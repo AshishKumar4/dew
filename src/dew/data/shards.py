@@ -19,6 +19,7 @@ from dew import _position
 from dew._records import boolean, integer, integers, listed, record
 
 from .dataset import LONG_RUN, DataPartition, Loading, logged_run, restore_parent
+from .mixing import ADVANCING, READ, STOOD, Parts, frontier, opened, reached, stood
 from .sources.base import IndexedShards, Shard, ShardManifest, ShardOpener, ShardRows
 
 if TYPE_CHECKING:
@@ -311,6 +312,14 @@ class _SequentialIterator(grain.DatasetIterator):
         super().__init__()
         self.places, self.reader, self.loading = places, reader, loading
         self.place, self.rows = 0, None
+        # The passes of indexed rows each place reached when last read (`READ`), by its place's number as a
+        # position's, the open place's as it stands among them, and whether each opens past them
+        # (`ADVANCING`), as a repeat's rewind marks it (`dew.data.mixing.opened`).
+        self._last: dict[str, Parts] = {}
+        self._advancing = False
+        # The whole position of each place that opens again where it stood (`STOOD`), as it ended or a
+        # repeat's rewind closed it, by its place.
+        self._stood: dict[str, Parts] = {}
         # Each place's records by index, read as a window asks for them (`window`), by its place: none holds
         # its file open between reads (`ShardRows`).
         self._indexed: dict[Hashable, ShardRows | None] = {}
@@ -377,21 +386,43 @@ class _SequentialIterator(grain.DatasetIterator):
         # Each place read to its end, then the next opened, until the last ends.
         while self.place < len(self.places):
             if self.rows is None:
-                self.rows = iter(self.reader(self.places[self.place]))
+                last, place = self._last.get(str(self.place)), str(self.place)
+                self.rows = opened(iter(self.reader(self.places[self.place])), last, self._advancing,
+                                   self._stood.pop(place, None))
             row = next(self.rows, _ENDED)
             if row is not _ENDED:
                 return row
+            ended = self.rows.get_state()
+            if (passes := reached(ended)) is not None:
+                self._last[str(self.place)] = passes
+                if stood(passes):
+                    self._stood[str(self.place)] = ended
             self.rows.close()
             self.rows, self.place = None, self.place + 1
         raise StopIteration
 
     def get_state(self) -> Mapping[str, object]:
-        return {"place": self.place, "rows": None if self.rows is None else self.rows.get_state()}
+        rows = None if self.rows is None else self.rows.get_state()
+        return {"place": self.place, "rows": rows, READ: self._read(rows), ADVANCING: self._advancing,
+                **({STOOD: dict(self._stood)} if self._stood else {})}
+
+    def _read(self, rows: Mapping[str, object] | None = None) -> Mapping[str, Parts]:
+        """What each place reached when last read (`READ`), the open place's as `rows`, its position, or as it
+        stands, holds it: a copy, a position's, of what it keeps (`_last`)."""
+        if self.rows is None:
+            return dict(self._last)
+        passes = frontier(self.rows.get_state() if rows is None else rows)
+        return {**self._last, **({} if passes is None else {str(self.place): passes})}
 
     def set_state(self, state: Mapping[str, object]) -> None:
         self._close_rows()
         position = _sequential_position(state)
         self.place = integer(position["place"], "sequential shard pass's place")
+        read = record(position.get(READ) or {}, "a sequential read's places read")
+        self._last = {place: record(passes, "a place's passes read") for place, passes in read.items()}
+        self._advancing = bool(position.get(ADVANCING, False))
+        held = record(position.get(STOOD) or {}, "a sequential read's parts stood")
+        self._stood = {place: record(part, "a place's position stood") for place, part in held.items()}
         rows = position["rows"]
         if rows is not None:
             self.rows = iter(self.reader(self.places[self.place]))

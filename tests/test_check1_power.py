@@ -9,6 +9,9 @@ draw it asks for. Each of the gate's faults past PARITY (`parity.FAULTS`: ten ti
 draws, three times off on a fifth, every leaf) is planted in every site, and the sequential procedure's
 passes of a faulted site counted against the two stages' (TWO_STAGES)."""
 
+import functools
+from collections.abc import Iterator
+
 import numpy as np
 import pytest
 from reference_error import recording
@@ -17,6 +20,26 @@ from dew import parity
 from dew.parity_stages import staged_units
 
 FIXTURE = "tests/fixtures/check1/power_draws.npz"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def resamples_drawn_once() -> Iterator[None]:
+    """The judge's resamples of a look's seeds are one fixed key's at each count of them
+    (`parity._resampled_counts`), so every site judged at a count reads the ones drawn for the first: drawn
+    again at every look of every site they were 44% of the test."""
+    drawn = parity._resampled_counts
+
+    @functools.cache
+    def held(count: int, resamples: int) -> list[tuple[slice, np.ndarray]]:
+        return [(rows, counts.astype(np.min_scalar_type(int(counts.max()))))
+                for rows, counts in drawn(count, resamples)]
+
+    def read(count: int, resamples: int) -> Iterator[tuple[slice, np.ndarray]]:
+        return ((rows, counts.astype(np.float64)) for rows, counts in held(count, resamples))
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(parity, "_resampled_counts", read)
+        yield
 
 
 def _draws(mine: np.ndarray, theirs: np.ndarray) -> parity._Draws:

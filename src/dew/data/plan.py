@@ -29,6 +29,7 @@ from dew._position import PER_SHARE, STAGES, PlanChanged, unplaced
 from dew._records import ADDED, JSON, MOVED_PATHS, earlier_described_fields, json_value, listed, record
 from dew._stated import Left, Unestablished, called_on, config_key, imported_code, stated
 from dew.data.compilation import checkout_now, once
+from dew.data.pipeline import WorkBalance
 
 _log = logging.getLogger(__name__)
 
@@ -1098,12 +1099,21 @@ rows once in an order of its own. A Dew before it repeated the share under the s
 with replacement, and a read restored to a position that Dew saved, which names none, reads on so (`SINCE`).
 Taken only where such a shuffle stands."""
 
-LOWERED = ("windows", "completion", "passes")
+STREAM_PASSES = "own-epoch"
+"""How a repeat of a stream reads the indexed rows under it (`dew.data.passes.Passes`): each pass its own
+pass of them, as a repeat of those rows reads them, a shuffle's draws and a random step's anew, rows that
+never end read on where the last pass left them (`dew.data.mixing.ENDLESS`), where every other step restarts
+each pass as it started the first (a pack ends each pass with what it holds). A Dew
+before it replayed the first pass's draws in every pass, and a read restored to a position that Dew saved,
+which names none, reads on so (`SINCE`). Taken wherever a stream is repeated."""
+
+LOWERED = ("windows", "completion", "passes", "stream_passes")
 """The rules a read's lowering takes as it makes its datasets (`dew.data.lowering._Build.noted`): how a window
 shuffle by index windows each pass (`WINDOWS`), how a reorder holds the counts of its examples where it
-holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`), and where a read cut per share
-repeats past its whole shuffle (`PASSES`). A reader names them in the positions it saves and compares them as
-it restores one (`lowered_alike`), on the read it makes there."""
+holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`), where a read cut per share
+repeats past its whole shuffle (`PASSES`), and how a repeat of a stream reads its passes (`STREAM_PASSES`). A
+reader names them in the positions it saves and compares them as it restores one (`lowered_alike`), on the
+read it makes there."""
 
 
 def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None:
@@ -1132,20 +1142,20 @@ def lowered(plan: Mapping[str, object], noted: Mapping[str, str], unnamed: froze
     return {**plan, "rules": {**held, **named, **noted}}
 
 
-SINCE = ("balance_work", "balance_fields", "passes")
+SINCE = ("balance_work", "balance_fields", "passes", "stream_passes")
 """The rules a position names only since Dew came to record them, each a way of reading beside an earlier one
 a read still takes: a balance's work of the windows a step lays out (`dew.data.pipeline.WorkBalance.LAID`),
-the name a balance reads its field by (`dew.data.pipeline.WorkBalance.CARRIED`), and where a read cut per
-share repeats past its whole shuffle (`PASSES`). A read restored to a position naming
-none (`unnamed`) reads on to its end as the Dew that saved it did, and saves positions that name none; one
-naming another way is refused as any rule's is. A plan is identified without them (`Plan.parts`), as a saved
-run's finished phases were before Dew recorded them."""
+the name a balance reads its field by (`dew.data.pipeline.WorkBalance.CARRIED`), where a read cut per
+share repeats past its whole shuffle (`PASSES`), and how a repeat of a stream reads its passes
+(`STREAM_PASSES`). A read restored to a position naming none (`unnamed`) reads on to its end as the Dew that
+saved it did, and saves positions that name none; one naming another way is refused as any rule's is. A plan
+is identified without them (`Plan.parts`), as a saved run's finished phases were before Dew recorded them."""
 
 
-EARLIER: Mapping[str, tuple[str, ...]] = {"balance_fields": ("arriving-names",)}
+EARLIER: Mapping[str, tuple[str, ...]] = {"balance_fields": (WorkBalance.ARRIVING, WorkBalance.PROJECTED)}
 """Values a rule held under an earlier Dew whose reading this Dew still takes: a read restored to a position
 naming one reads on by it, as that Dew read, to its end, and names it in the positions it saves; this Dew's
-plan states its own value (`dew.data.pipeline.WorkBalance.ARRIVING` beside `CARRIED`)."""
+plan states its own value (`dew.data.pipeline.WorkBalance.ARRIVING` and `PROJECTED` beside `CARRIED`)."""
 
 
 def earlier(name: str, value: str) -> str:

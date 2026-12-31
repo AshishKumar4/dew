@@ -63,7 +63,7 @@ from dew.nn.kernels.options import owned_program
 from dew.nn.protocols import prediction_depths
 from dew.nn.sharding import abstract
 from dew.objectives.base import Variables
-from dew.parity import _scaled_rms
+from dew.parity_rows import _scaled_rms
 from dew.registry import from_record, models, record_fields, to_record
 
 if TYPE_CHECKING:
@@ -944,8 +944,8 @@ def _departed(ours: Mapping[str, np.ndarray], theirs: Mapping[str, np.ndarray],
     with both: tier 2's verdict at one draw (docs/design/testing.md, "Tier 2's verdict"). A row the
     float32 source computes exactly must be exact. A leaf's RMS alone would let a departure on one row (an
     embedding row, one head's parameter) hide by its share. Each RMS is scaled by its row's largest
-    magnitude first (`dew.parity._scaled_rms`), so no square underflows to an exact zero or overflows, and a
-    value any arm holds that is not finite departs, which no comparison of RMS would show."""
+    magnitude first (`dew.parity_rows._scaled_rms`), so no square underflows to an exact zero or overflows,
+    and a value any arm holds that is not finite departs, which no comparison of RMS would show."""
     found = []
     for name in ours:
         arms = {"Dew's": ours[name], "the source's float32": theirs[name], "the twin's": truth[name]}

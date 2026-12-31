@@ -1092,6 +1092,71 @@ def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_sha
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("layout", ["queries along sequence alone",
+                                    "rows along data, queries along sequence",
+                                    "one row's entries along sequence"])
+def test_a_top_k_mask_of_scores_split_by_rows_and_queries_keeps_both_on_their_devices(layout):
+    """`top_k_keys` of scores whose queries an Explicit sequence axis splits, alone or beside rows an Explicit
+    data axis splits (row 21505), traced with no mesh set (its rows mapped by `sparse_selection._rows_held`,
+    every leading dimension named): each device searches its own rows and queries, the mask placed as the
+    scores are, the scores and the keep mask never gathered over the queries, and the unplaced call's bit for
+    bit; and one row of entries `[T]` the sequence axis splits, its k chosen among them all, never each
+    shard's own k as though its entries were rows."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import generation
+    from dew.nn.sparse_selection import top_k_keys
+
+    rng = np.random.default_rng(21481)
+    shape, spec = {"queries along sequence alone": ((1, 8, 160), (None, "sequence", None)),
+                   "rows along data, queries along sequence": ((2, 8, 160), ("data", "sequence", None)),
+                   "one row's entries along sequence": ((160,), ("sequence",))}[layout]
+    scores = rng.integers(-3, 4, shape).astype(np.float32) / 2
+    keep = rng.random(scores.shape) < 0.6
+    axes = ("data", "sequence") if "data" in spec else ("sequence",)
+    mesh = jax.make_mesh((2,) * len(axes), axes, (AxisType.Explicit,) * len(axes),
+                         devices=jax.devices()[:2 ** len(axes)])
+    split = NamedSharding(mesh, PartitionSpec(*spec))
+    with generation.chosen(top_k="xla"):
+        unplaced = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
+        mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(jax.device_put(scores, split),
+                                                         jax.device_put(keep, split))
+    np.testing.assert_array_equal(np.asarray(mask), np.asarray(unplaced))
+    # The entries a row chooses among come whole to each device; its leading dimensions stay as they lie.
+    laid = split if len(shape) > 1 else NamedSharding(mesh, PartitionSpec())
+    assert mask.sharding.is_equivalent_to(laid, mask.ndim), mask.sharding
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("layout", ["scores along data beside a keep along tensor", "heads along tensor"])
+def test_a_top_k_mask_within_an_active_mesh_lays_its_operands_alike_and_keeps_every_leading_split(layout):
+    """Row 21519: `top_k_keys` within an active Explicit mesh of data and tensor (`jax.set_mesh`), as outside
+    one (`sparse_selection._rows_held`): scores `[B, Q, T]` whose rows data splits beside a keep whose rows
+    tensor splits, laid alike at the scores' split (the first splitting them), or scores `[B, Q, H, T]` whose
+    rows data splits and heads tensor splits: each device searches its own rows and heads, the mask placed
+    as the scores are, and the unplaced call's bit for bit."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import generation
+    from dew.nn.sparse_selection import top_k_keys
+
+    rng = np.random.default_rng(21519)
+    heads = layout.startswith("heads")
+    scores = rng.integers(-3, 4, (4, 6, 2, 160) if heads else (4, 6, 160)).astype(np.float32) / 2
+    keep = rng.random(scores.shape) < 0.6
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), (AxisType.Explicit,) * 2, devices=jax.devices()[:4])
+    by_scores = NamedSharding(mesh, PartitionSpec("data", None, "tensor") if heads else PartitionSpec("data"))
+    by_keep = by_scores if heads else NamedSharding(mesh, PartitionSpec("tensor"))
+    with generation.chosen(top_k="xla"):
+        unplaced = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
+        with jax.set_mesh(mesh):
+            mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(jax.device_put(scores, by_scores),
+                                                             jax.device_put(keep, by_keep))
+    np.testing.assert_array_equal(np.asarray(mask), np.asarray(unplaced))
+    assert mask.sharding.is_equivalent_to(by_scores, mask.ndim), mask.sharding
+
+
+@pytest.mark.mesh(devices=4)
 def test_a_selections_bits_are_placed_as_its_queries_on_an_explicit_data_and_sequence_mesh():
     """`selected_bits` packed by XLA's program (`generation.chosen(selected_bits="xla")`) of a selection whose
     rows an Explicit data axis splits and whose queries an Explicit sequence axis splits (a 2 x 2 mesh), with
@@ -1128,12 +1193,13 @@ def test_a_selections_bits_are_placed_as_its_queries_on_an_explicit_data_and_seq
     assert words.sharding.is_equivalent_to(NamedSharding(mesh, PartitionSpec("data", None, "sequence")), 3)
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_its_rows():
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("layout", ["rows along data", "rows along data, queries along sequence"])
+def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_its_rows(layout):
     """`selected_runs` of a selection whose rows an Explicit axis splits (a gathered loop's step, row 16548),
-    with each query's own run and without: each row's runs, sorted, a repeat and an empty run after the
-    rest, are the runs of the same rows unplaced, bit for bit, split as the selection is; its sorts' iotas
-    were asked to be placed as the selection is."""
+    its queries along another or not, with each query's own run and without: each row's runs, sorted, a
+    repeat and an empty run after the rest, are the runs of the same rows unplaced, bit for bit, split as the
+    selection is, its queries never gathered; its sorts' iotas were asked to be placed as the selection is."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.sparse_selection import selected_runs
@@ -1144,8 +1210,10 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
     bounds = np.stack([np.arange(blocks) * 2, np.arange(blocks) * 2 + 3], axis=-1).astype(np.int32)
     own = np.broadcast_to(np.stack([np.arange(queries), np.arange(queries) + 1], axis=-1),
                           (rows, queries, 2)).astype(np.int32)
-    mesh = jax.make_mesh((2,), ("data",), (AxisType.Explicit,), devices=jax.devices()[:2])
-    split = NamedSharding(mesh, PartitionSpec("data"))
+    axes = ("data",) if layout == "rows along data" else ("data", "sequence")
+    mesh = jax.make_mesh((2,) * len(axes), axes, (AxisType.Explicit,) * len(axes),
+                         devices=jax.devices()[:2 ** len(axes)])
+    split = NamedSharding(mesh, PartitionSpec(*axes))
     for given in (None, own):
         alone = selected_runs(jnp.asarray(selected), jnp.asarray(bounds),
                               own=None if given is None else jnp.asarray(given))

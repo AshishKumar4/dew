@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/qwix-0.1.8.post10/cbf35d6dab6f5624/simple/
+--extra-index-url https://pypi.dewml.dev/staging/rime-0.2.23rc18/cffa1b850b9bd08e/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
@@ -3184,9 +3184,9 @@ rich==15.0.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') a
     #   dewml (pyproject.toml)
     #   flax
     #   typer
-rime==0.2.23rc17 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:5a321bfa134e3d1287da0112b230e5bfe5c74533a0e96d95d5befa4c04db827e \
-    --hash=sha256:e343b7e32a5509be43907982e3a9f4d223255ae35acb00480b4ae83a09954f6f
+rime==0.2.23rc18 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
+    --hash=sha256:4ad53a8a3b0ffd03466fce76b8acc13e6d5b4653fd7fc371f096aa1d93477d22 \
+    --hash=sha256:a8c013ad6625724068c271418f7a2bf3c6231a1194d02db97ef492c434cbeda6
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt

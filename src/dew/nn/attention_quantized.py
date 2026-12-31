@@ -155,20 +155,17 @@ def _attend_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: K
 
 def _attend_backward(saved: tuple, dout: jax.Array) -> tuple:
     """The straight-through gradients (`_straight_through`) of the query, key, value and bias terms; the
-    spans take none. Traced where the derivative is taken, with any quantization provider's interception
-    off too (`attend`'s)."""
-    def pulled(saved, dout):
-        query, key, value, spans, scored = saved
+    spans take none. Traced where the derivative is taken, Qwix's dispatch suspended there as every declared
+    backward's is (`dew.nn.derivatives._InContext.suspended`)."""
+    query, key, value, spans, scored = saved
 
-        def through(q, k, v, *terms):
-            return _straight_through(q, k, v, spans, dataclasses.replace(scored, terms=terms))
+    def through(q, k, v, *terms):
+        return _straight_through(q, k, v, spans, dataclasses.replace(scored, terms=terms))
 
-        _, pullback = jax.vjp(through, query, key, value, *scored.terms)
-        d_query, d_key, d_value, *d_terms = pullback(dout)
-        (d_query, d_key, d_value), d_terms = with_gradients_formed((d_query, d_key, d_value), tuple(d_terms))
-        return d_query, d_key, d_value, None, dataclasses.replace(scored, terms=d_terms, origins=None)
-
-    return unintercepted(pulled)(saved, dout)
+    _, pullback = jax.vjp(through, query, key, value, *scored.terms)
+    d_query, d_key, d_value, *d_terms = pullback(dout)
+    (d_query, d_key, d_value), d_terms = with_gradients_formed((d_query, d_key, d_value), tuple(d_terms))
+    return d_query, d_key, d_value, None, dataclasses.replace(scored, terms=d_terms, origins=None)
 
 
 _attend = bind(

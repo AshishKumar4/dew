@@ -9,7 +9,6 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 import numpy as np
-import scipy.special
 from flax import linen as nn
 from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
@@ -70,6 +69,8 @@ def gaussian_cutoff(x, sparsity: float):
     `norm.ppf(sparsity)` times its population standard deviation. The quantile is formed as the
     reference's icdf of a float32 tensor forms it, erfinv(2 p - 1) sqrt(2), each step in fp32, or in
     the row's own dtype where that is wider (`at_least_fp32`). `sparsity` must be within (0, 1)."""
+    import scipy.special
+
     # modeling_gemma3n.py, Gemma3nTextMLP._gaussian_topk. The erfinv is taken on
     # the host in float64 and rounded once: jax's fp32 erfinv lands two ulps from
     # torch's at 0.95, a cutoff the reference never computes. Python's default

@@ -692,7 +692,7 @@ def test_an_interrupt_at_each_point_of_a_prefetchs_begin_leaves_its_close_to_end
     fit's cleanup calls and which begins it again, to end it: no lock the begin took is left taken (Python
     3.14: one landing past the start lock's taking, before its block armed its release, left it taken, and a
     fit's cleanup, closing the prefetch on the same thread, waited on it for ever)."""
-    from process_support import an_interrupt_at
+    from process_support import interrupted_at
 
     from dew.distributed.batches import DevicePrefetchIterator
 
@@ -700,14 +700,7 @@ def test_an_interrupt_at_each_point_of_a_prefetchs_begin_leaves_its_close_to_end
     landing = 0
     while True:
         stream = DevicePrefetchIterator(Source(), mesh)
-        with an_interrupt_at(landing, DevicePrefetchIterator.begin) as calls:
-            try:
-                next(stream)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, (DevicePrefetchIterator.begin,), next, stream)
         # Closed off the main thread, so a lock left taken holds that thread alone.
         closing = threading.Thread(target=stream.close, daemon=True)
         closing.start()
@@ -777,7 +770,9 @@ def test_an_interrupt_at_each_point_of_a_prefetchs_hold_its_held_read_and_its_ca
         next(stream)
         with an_interrupt_at(landing, DevicePrefetchIterator._cancel) as calls:
             try:
-                stream.close(timeout=30)
+                # One landing before the stop is published leaves this close to wait its deadline out, on a
+                # source it never asked; the next asks it.
+                stream.close(timeout=3)
             except KeyboardInterrupt:
                 interrupted = True
             else:
@@ -793,11 +788,12 @@ def test_an_interrupt_at_each_point_of_a_prefetchs_hold_its_held_read_and_its_ca
 
 def test_an_interrupt_at_each_point_of_a_main_threads_wait_on_a_prefetch_leaves_its_condition_whole():
     """An interrupt landing at each point of the main thread's wait on a prefetch outside a fit
-    (`DevicePrefetchIterator._waited` and the wake it makes and waits on, `SignalWake.wait`) leaves the
-    prefetch's condition whole, its next read and its close taking it as ever (the review of row 20864's
-    head: Python's own `Condition.wait` gives its lock back before it arms taking it again, and an interrupt
-    there left the reader's block without it)."""
-    from process_support import an_interrupt_at
+    (`DevicePrefetchIterator._waited` and the wake it makes and waits on, `SignalWake.wait`) ends the wait
+    while the source is still reading, where it landed before the wait blocked, and leaves the prefetch's
+    condition whole, its next read and its close taking it as ever (the review of row 20864's head: Python's
+    own `Condition.wait` gives its lock back before it arms taking it again, and an interrupt there left the
+    reader's block without it)."""
+    from process_support import interrupted_wait
 
     from dew import _waits
     from dew.distributed.batches import DevicePrefetchIterator
@@ -814,22 +810,15 @@ def test_an_interrupt_at_each_point_of_a_main_threads_wait_on_a_prefetch_leaves_
             self.release = release
 
         def __next__(self):
-            self.release.wait(60)
+            self.release.wait()
             return super().__next__()
 
     landing = 0
     while True:
         release = threading.Event()
         stream = DevicePrefetchIterator(Late(release), mesh)
-        threading.Timer(0.5, release.set).start()
-        with an_interrupt_at(landing, *waiting) as calls:
-            try:
-                next(stream)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_wait(landing, waiting, release, lambda on, ready=stream._ready: on is ready,
+                                       next, stream)
         assert _waits.installed() is None, f"an interrupt at {landing} left a wake installed"
         next(stream)
         stream.close(timeout=30)
@@ -847,7 +836,7 @@ def test_an_interrupt_at_each_point_of_a_fits_start_ends_it_or_lets_it_run_and_l
     whole: the process's SIGINT handler and wakeup fd as they were, no wake left installed, and the
     trainer's next fit runs on (row 20864: from Python 3.14 one landing past a block's opening, before its
     exit was armed, left what it opened to no one)."""
-    from process_support import an_interrupt_at
+    from process_support import interrupted_at
 
     from dew import _waits
     from dew.training import Layout, runtime
@@ -861,14 +850,8 @@ def test_an_interrupt_at_each_point_of_a_fits_start_ends_it_or_lets_it_run_and_l
     landing = 0
     while True:
         run = trainer(tmp_path / str(landing), advanced=TrainerAdvanced(layout=Layout()))
-        with an_interrupt_at(landing, Trainer._fit, runtime.signal_wake.__wrapped__) as calls:
-            try:
-                run.fit(loader(Source), steps=1)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, (Trainer._fit, runtime.signal_wake.__wrapped__), run.fit,
+                                     loader(Source), steps=1)
         assert signals() == before, f"an interrupt at {landing} left {signals()}"
         assert int(run.fit(loader(Source), steps=2).step) == 2
         if not interrupted:
