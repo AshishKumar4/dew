@@ -617,9 +617,11 @@ def test_a_causal_cross_calls_dense_mask_takes_its_documents_rows_split_unlike(r
     started = read.endswith("starts")
 
     def computed(query, key, value, query_documents, key_documents, starts):
+        documents = CrossDocuments(query_documents, key_documents)
+        if read == "the dense mask":
+            return cross_document_mask(documents, causal=True, sliding_window=None)
         if read.startswith("the dense mask"):
-            return cross_document_mask(CrossDocuments(query_documents, key_documents), causal=True,
-                                       sliding_window=None, starts=starts if started else None)
+            return cross_document_mask(documents, causal=True, sliding_window=None, starts=starts)
         return attention.scaled_dot_product_attention(
             query, key, value, segment_ids=query_documents, key_segment_ids=key_documents, causal=True,
             key_value_seq_starts=starts if started else None, implementation="xla")
