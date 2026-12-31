@@ -25,8 +25,8 @@ from test_step_phases import _Holds
 from dew.checkpoints import Checkpoints
 from dew.data import Memory, Phase as DataPhase, Steps, phases
 from dew.data.compile import compile
-from dew.data.pipeline import DeviceStep
 from dew.data.dataset import Loader
+from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_signature, shard_batch
 from dew.state import Open, TrainState, update_open
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced, contest as contests
@@ -358,13 +358,7 @@ def test_a_rejected_closing_attempts_update_and_the_next_one_are_told_apart_at_o
     `Open.at`) tells from the one dropped by the step each window began at (row 21449)."""
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=1, accumulation=2,
                       checkpoints=None, advanced=TrainerAdvanced(dynamic_scale=True))
-    state = trainer.place()[0]
-
-    def batch(position: int) -> dict:
-        x = np.random.default_rng(position).normal(size=(8 * jax.device_count(), FEATURES)).astype(np.float32)
-        x = x * np.float32(1e20) if position == 1 else x
-        return shard_batch(trainer.device_mesh, {"x": x, "y": 2 * x[:, :2]})
-
+    state, batch = trainer.place()[0], functools.partial(_scaled_batch, trainer, overflowing=1)
     step, opened = trainer.compile(state, batch(0)), []
     for position in range(3):
         state, *_ = step(state, batch(position))
@@ -385,13 +379,7 @@ def test_a_sampled_contests_update_a_rejection_dropped_counts_for_neither_plan(m
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=1, accumulation=2,
                       checkpoints=None, advanced=TrainerAdvanced(dynamic_scale=True,
                                                                  inspection=Inspection(every=1)))
-    state = trainer.place()[0]
-
-    def batch(position: int) -> dict:
-        x = np.random.default_rng(position).normal(size=(8 * jax.device_count(), FEATURES)).astype(np.float32)
-        x = x * np.float32(1e20) if position == 5 else x
-        return shard_batch(trainer.device_mesh, {"x": x, "y": 2 * x[:, :2]})
-
+    state, batch = trainer.place()[0], functools.partial(_scaled_batch, trainer, overflowing=5)
     step = trainer.compile(state, batch(0))
 
     def timed(seconds: float) -> CompiledStep:
@@ -447,6 +435,14 @@ class _Featured(DeviceStep):
         moved = dict(batch)
         moved["x"] = moved.pop("raw")
         return moved
+
+
+def _scaled_batch(trainer: Trainer, position: int, overflowing: int) -> dict:
+    """The run's batch at `position`, its rows out of float32's range at `overflowing`, where a dynamic loss
+    scale rejects its attempt."""
+    x = np.random.default_rng(position).normal(size=(8 * jax.device_count(), FEATURES)).astype(np.float32)
+    x = x * np.float32(1e20) if position == overflowing else x
+    return shard_batch(trainer.device_mesh, {"x": x, "y": 2 * x[:, :2]})
 
 
 def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower_than_its_floor(faked):

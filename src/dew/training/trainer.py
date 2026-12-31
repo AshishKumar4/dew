@@ -425,8 +425,7 @@ class Trainer(Generic[Loss, Effects]):
         self._compiler = StepCompiler(objective, links, None, self.phase_passes, fit.remat,
                                       run=None if checkpoints is None else checkpoints.directory)
         self._compiled: Compiled | None = None
-        # The compile whose fit the next step's first run proves (`first_run`), none once one has: the last
-        # compile's, or the challenger's a contest runs first, its own (`contest.unproven`, row 21508).
+        # The compile whose fit the next first run proves (`first_run`), a challenger's run first (row 21508).
         self._unproven: Compiled | None = None
         # The last validation of the state between steps (`validate`): as placed, then as each step holds it.
         self.validation: Validation | None = None
