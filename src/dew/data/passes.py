@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Sequence, Set
+from typing import NamedTuple
 
 import grain.experimental as gx
 import grain.python as pygrain
@@ -40,15 +41,28 @@ def varies(stage: Stage) -> bool:
             or _volatile(stage))
 
 
-def moving(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = frozenset()) -> tuple[str, ...]:
+class Moves(NamedTuple):
+    """What the rows a chain reads in place of a store (the chains it mixes, reads in phases or joins) do on
+    a later pass of a stream's repeat over them (`dew.data.lowering._Build.joined_moves`): the steps that make
+    other rows each pass (`varying`), and the shuffles that order indexed rows by their pass (`ordering`),
+    which a cut past them turns into other rows."""
+
+    varying: tuple[str, ...] = ()
+    ordering: tuple[str, ...] = ()
+
+
+def moving(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = frozenset(),
+           joined: Moves = Moves()) -> tuple[str, ...]:
     """The steps of `stages`, those a stream's repeat reads each pass through, that may make another row on a
     later pass: a step that varies, and where each pass reads its own pass of the indexed rows (`advancing`),
     a shuffle a cut follows that orders those rows, which keeps other rows each pass: one lowered over the
     indexed rows (`reordered`, by its place in `stages`), whose order reads their pass. A shuffle of the
     stream (a window of it, `dew.data.ordering.WindowShuffle`) draws each pass as it drew the first, so a cut
-    past it keeps the same rows."""
-    named: list[str] = []
-    shuffles: list[str] = []
+    past it keeps the same rows. The chains `stages` read in place of a store count as steps before them
+    (`joined`): those that vary, and the shuffles that order their indexed rows, which a cut in `stages`
+    turns into other rows (row 21532)."""
+    named: list[str] = list(joined.varying)
+    shuffles: list[str] = list(joined.ordering) if advancing else []
     for at, stage in enumerate(stages):
         if varies(stage):
             named.append(_identity(stage).name)
