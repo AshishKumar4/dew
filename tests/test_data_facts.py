@@ -8,7 +8,7 @@ import json
 import threading
 from collections import defaultdict
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypedDict
 
 import pytest
 
@@ -503,6 +503,45 @@ def test_a_generated_step_resumes_on_its_deciding_fields_including_keys_and_sequ
     _label_resume(labelled({1: (2, 5)}), labelled({1: (2, 5)}, lambda _: None), 7,
                   [(labelled({"1": (2, 5)}), 0), (labelled({1: [2, 5]}), 2),
                    (labelled({1: WeightedLabel(2, 5)}), 2)])
+
+
+class TypedLabel(TypedDict):
+    label: int
+    weight: int
+
+
+@dataclasses.dataclass(frozen=True)
+class DataLabel:
+    label: int
+    weight: int
+
+
+@dataclasses.dataclass(frozen=True)
+class NamedRecord:
+    def __call__(self, row):
+        return {"x": row["x"] + WeightedLabel(2, 5).label}
+
+
+@dataclasses.dataclass(frozen=True)
+class TypedRecord:
+    def __call__(self, row):
+        return {"x": row["x"] + TypedLabel(label=2, weight=5)["label"]}
+
+
+@dataclasses.dataclass(frozen=True)
+class DataRecord:
+    def __call__(self, row):
+        return {"x": row["x"] + DataLabel(2, 5).label}
+
+
+@pytest.mark.parametrize("step", [NamedRecord, TypedRecord, DataRecord])
+def test_a_step_making_a_record_of_a_class_its_annotations_declare_resumes_exactly(step):
+    """A step that makes a record of a class whose annotations declare its fields, a named tuple, a typed
+    dict or a dataclass, resumes exactly where its read was saved, on Python 3.12 and 3.14 alike: on 3.14 the
+    provider a library made around the class body's annotations is Python's machinery, as 3.12's
+    `__annotations__` is (row 21653: a named tuple's provider was read as the program's code, the namespace
+    of its class body walked and its cell refused, so the step had no identity on 3.14)."""
+    _label_resume(step(), step(), 2, [])
 
 
 @dataclasses.dataclass(frozen=True)

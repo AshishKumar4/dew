@@ -892,10 +892,65 @@ def test_a_repeated_join_reads_on_past_an_empty_pass_its_shuffled_member_fills(f
     assert first != second and read(first, 1) == [second], (first, second)
 
 
+def _drawn(row, rng):
+    return {**row, "draw": np.int64(rng.integers(0, 1 << 30))}
+
+
+def _drawn_rows(batches) -> list[tuple[int, int]]:
+    """Each batch's row and its draw (`_drawn`)."""
+    return [(int(np.asarray(batch["i"])[0]), int(np.asarray(batch["draw"])[0])) for batch in batches]
+
+
+def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repeat_does():
+    """Two rows given a draw each (`random_map`), repeated, read as a stream and by index, the repeat written
+    or the read's own: each read draws each pass anew, every one alike, the rows' places counted on through
+    the passes, and the stream, its repeat written or the read's own, restored to a position it saved in its
+    first pass reads on through the next pass as though it never stopped (row 21652: a written repeat of a
+    stream drew every pass's rows as its first pass drew them; its review: the read's own repeat refused the
+    draws' rule its position named)."""
+    def chain(written: bool) -> Pipeline:
+        drawn = Memory([{"i": np.int64(index)} for index in range(2)]).random_map(_drawn, identity="drawn@1")
+        return (drawn.repeat() if written else drawn).batch(1)
+
+    def read(mode: str, *, written: bool) -> list[tuple[int, int]]:
+        with contextlib.closing(compile(chain(written), read=mode, seed=0, loading=READ).train(
+                DataPartition())) as stream:
+            return _drawn_rows(itertools.islice(stream, 6))
+
+    streamed = read("streamed", written=True)
+    assert streamed[2:4] != streamed[:2], streamed
+    assert streamed == read("streamed", written=False) == read("indexed", written=True), streamed
+    for written in (True, False):
+        data = compile(chain(written), read="streamed", seed=0, loading=READ)
+        with positioned(data.train) as stream:
+            next(stream)
+            saved = stream.get_state()
+        with positioned(data.train, state=saved) as resumed:
+            assert _drawn_rows(itertools.islice(resumed, 5)) == streamed[1:], written
+
+
+def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_anew():
+    """A join of two streams read in turn, the first giving its two rows a draw each, repeated as written:
+    each pass opens the first afresh past the draws it counted, so its rows draw anew each pass, and the read
+    restored to a position it saved in its first pass reads on through the next as though it never stopped
+    (row 21652: a joined member opened again each pass drew its rows as its first pass drew them)."""
+    drawn = Memory([{"i": np.int64(index)} for index in range(2)]).random_map(_drawn, identity="drawn@1")
+    kept = Memory([{"i": np.int64(10 + index), "draw": np.int64(0)} for index in range(2)])
+    data = compile(concat([drawn, kept]).repeat().batch(1), read="streamed", seed=0, loading=READ)
+    with positioned(data.train) as stream:
+        read = _drawn_rows(itertools.islice(stream, 8))
+    assert [row for row, _ in read] == [0, 1, 10, 11] * 2 and read[4:6] != read[:2], read
+    with positioned(data.train) as stream:
+        next(stream)
+        saved = stream.get_state()
+    with positioned(data.train, state=saved) as resumed:
+        assert _drawn_rows(itertools.islice(resumed, 7)) == read[1:]
+
+
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
                                   "two_fields_carried", "overwritten", "overwritten_validity",
                                   "renamed_overwritten", "inventoried", "masked_apart", "run_packed",
-                                  "renamed_alone", "labels_left", "dropped_text", "unmasked"])
+                                  "renamed_alone", "labels_left", "dropped_text", "unmasked", "drawn_stream"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
@@ -917,7 +972,9 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     (`WorkBalance.PROJECTED`; row 21559's review: the restored reading gave the step its fields apart from
     that mapping, and read the dropped `text`); and rows whose mask a step of the program's own leaves of no
     fixed shape, which main 517d5a7d0 read as gone, dealing the rows by the size of `tokens`, and named so
-    (`WorkBalance.LAYOUTS`; row 21559's review: the facts-aware reading kept the mask under that name). Each
+    (`WorkBalance.LAYOUTS`; row 21559's review: the facts-aware reading kept the mask under that name); and a
+    stream given a draw a row and repeated as written, each pass of which main 7cb5d7ee3 drew as its first
+    (`dew.data.plan.STREAM_DRAWS`, row 21652). Each
     reads on the batches that main read next, whole where it
     recorded them (`WHOLE`), and a position it saves past the first reads on the rest alike, naming the rule
     it was read by."""
