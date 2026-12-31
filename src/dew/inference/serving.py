@@ -409,8 +409,8 @@ class Server:
         `prompts`, each a count of tokens or a prompt as `submit` takes it, seated alone and as many as a step
         seats of a burst that fills the server (`serving_sizes.Padding`), prompts of each length in turn.
         Where prompts prefill in a forward of their own (`StepSizes.two_forwards`) it compiles counts between
-        those too, each a quarter of the next: a wave smaller than a burst then runs in a step of about its
-        size, neither a prompt a step nor padded to the burst's.
+        those too, every count of whole prompts, of pieces going on from a prefix's pages each a quarter of
+        the next: a wave smaller than a burst runs in a step of its size, not a prompt a step nor a burst's.
         They read every slot of every row and feed each its widest reachable block, so a step waits on no
         compile, however far its rows draw and however many come together. A step that reads fewer slots, runs
         fewer rows or seats another number compiles behind them once they have spent as long in its place as
@@ -465,14 +465,13 @@ class Server:
         judges = 2 if self.sizes.repeatable else 1
         self.programs.judged(size for size in admitted(fitted=False) if size.rows <= judges)
         sizes = admitted(fitted=True)
-        coming: Counter[int] = Counter()
-        if self.sizes.by_width:
-            # How many prompts of a burst that fills an admission, the named in turn, have a piece of each
-            # width.
+        coming, opening = Counter[int](), set[int]()
+        if self.sizes.two_forwards:
+            # How many prompts of a burst filling an admission (the named in turn) have a piece of each width.
             widths = [{piece.width for piece in pieces(row, ends, fitted=True)}
                       for row, ends in zip(rows, kept, strict=True)]
-            coming.update(width for each in itertools.islice(itertools.cycle(widths), self.admission)
-                          for width in each)
+            coming.update(itertools.chain(*itertools.islice(itertools.cycle(widths), self.admission)))
+            opening = {max(each) for each in widths}  # The widths prompts begin in, each one's widest.
         fitting: list[AdmittedSize] = []
         for _, more in itertools.groupby(sorted(sizes, key=lambda size: (size[1:], size.rows)),
                                          key=lambda size: size[1:]):
@@ -483,8 +482,10 @@ class Server:
                 if (most := self.programs.fitting(every[::-1])[0]) is not None:
                     counts = {one.rows, most.rows}
                     if self.sizes.two_forwards:
-                        counts |= {padded_count(most.rows >> shift, self.sizes.share)
-                                   for shift in range(0, most.rows.bit_length(), 2)}
+                        # The burst's counts up to the most: each of whole prompts, of pieces every second.
+                        ladder = [size.rows for size in reversed(every) if size.rows <= most.rows]
+                        whole = most.piece.width in opening and not most.piece.continues
+                        counts |= set(ladder[::1 if whole else 2])
                     fitting += [size for size in every if size.rows in counts]
                 continue
             # As many rows as a step has room for, worked up to from one as a step does.
@@ -629,13 +630,14 @@ class Server:
     def _in_a_burst(self, sizes: list[AdmittedSize], coming: Counter[int]) -> list[AdmittedSize]:
         """Of `sizes`, an admission at each count of rows up to as many prompts as come together, the fewest
         first, those up to the count a step of theirs takes (`_least_lost`): of the prompts of a burst, as
-        many as are `coming` at their width where a step takes one width of them (`StepSizes.bucketed`);
-        each, where they lie in lanes, as `_lanes_taken` chose them."""
+        many as are `coming` at their width where a step takes one width of them (`StepSizes.bucketed`), its
+        steps untimed and able to take them all; each, where they lie in lanes, as `_lanes_taken` chose."""
         if sizes[0].laned:
             return sizes
         most, width = sizes[-1].rows, sizes[0].piece.width
         if self.sizes.by_width:
-            most = min(most, max(1, -(-coming[width] // self.groups)))
+            most = padded_count(max(1, -(-coming[width] // self.groups)), self.sizes.share)
+            return [size for size in sizes if size.rows <= most]
         counts, _, _ = self._least_lost([[width] * most], width, drawing=0, counted=sizes[0].counted,
                                         cuts=False)
         return [size for size in sizes if size.rows <= counts[0]]

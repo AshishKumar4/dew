@@ -6,6 +6,7 @@ the same draft from a fresh prefill of each row's fed history: its emitted token
 block feeds first (`DecoderState.pending`)."""
 
 import dataclasses
+import functools
 from pathlib import Path
 
 import jax
@@ -13,8 +14,10 @@ import jax.numpy as jnp
 import numpy as np
 from arm_forms import dew_path
 from jax.experimental import checkify
+from model_support import draft_taps
 from reference_error import as_given, assert_as_exact, widened
 
+from dew.layout import coordinates as laid_out
 from dew.nn.inputs import ModelInputs
 from dew.sampling import Sampling, Speculative, decoding, generate
 from dew.sampling.decoding import StepState
@@ -97,18 +100,24 @@ def checked(program):
     return run
 
 
-def _draft(ops, state, first, fed):
-    """The drafter's logits at each place of its next block from `state`, drafted from each row's `first`
-    token, the token fed back at each place `fed`'s (`[rows, places]`), so no place's logits decide the
-    next's input: each place's logits a continuous function of the state."""
+def _fed_back(draft, fed):
+    """The logits at each place of the block `draft` drafts by the choice it is handed, the token fed back at
+    each place `fed`'s (`[rows, places]`), so no place's logits decide the next's input: each place's logits a
+    continuous function of what the drafter reads."""
     logits = []
 
     def choose(index, scores):
         logits.append(scores)
         return fed[:, min(index, fed.shape[1] - 1)]
 
-    ops.draft(state, first, choose)
+    draft(choose)
     return {f"draft {index}": scores for index, scores in enumerate(logits)}
+
+
+def _draft(ops, state, first, fed):
+    """The drafter's logits at each place of its next block from `state`, drafted from each row's `first`
+    token (`_fed_back`)."""
+    return _fed_back(functools.partial(ops.draft, state, first), fed)
 
 
 def _controlled(ops, proposals):
@@ -186,6 +195,24 @@ def _arms(model, params, *, mask_on_host: bool):
     return replayed, fresh
 
 
+def _assert_drafts_alike(dew, fresh, wide, draw, label: str, *, seeds: int) -> None:
+    """Check 1 of the drafts `dew` makes against `fresh`'s, `wide` their float64 truth, over `draw`; and the
+    token that opens each (`next`) the same one, read off the draws check 1 evaluated, which holds integers by
+    their distance."""
+    @as_given
+    def truth(*inputs):
+        with jax.enable_x64(new_val=True):
+            return wide(*inputs)
+
+    evaluated = assert_as_exact(dew, dew_path(fresh), draw, label, seeds=seeds, truth_fn=truth,
+                                returns=True)
+    for seed, drawn in (evaluated or {}).items():
+        ours = {jax.tree_util.keystr(path): leaf for path, leaf in drawn.dew}
+        reference = dict(zip(sorted(ours), drawn.reference, strict=True))
+        np.testing.assert_array_equal(ours["['next']"], reference["['next']"],
+                                      err_msg=f"{label}, seed {seed}")
+
+
 def assert_replay_drafts_as_a_prefill(model, params, draw, label: str, *, seeds: int,
                                       mask_on_host: bool = False) -> None:
     """The drafter's next draft after one speculative block whose rows kept their own counts (`_arms`'
@@ -196,19 +223,64 @@ def assert_replay_drafts_as_a_prefill(model, params, draw, label: str, *, seeds:
     with jax.enable_x64(new_val=True):
         _, wide = _arms(model.clone(dtype=jnp.float64), widened(params), mask_on_host=mask_on_host)
 
-    @as_given
-    def truth(*inputs):
-        with jax.enable_x64(new_val=True):
-            return wide(*inputs)
+    _assert_drafts_alike(replayed, fresh, wide, draw, label, seeds=seeds)
 
-    evaluated = assert_as_exact(replayed, dew_path(fresh), draw, label, seeds=seeds, truth_fn=truth,
-                                returns=True)
-    # The next token each arm's logits choose, the same one, read off the draws check 1 evaluated: check 1
-    # holds integers by their distance.
-    for seed, drawn in (evaluated or {}).items():
-        dew = {jax.tree_util.keystr(path): leaf for path, leaf in drawn.dew}
-        reference = dict(zip(sorted(dew), drawn.reference, strict=True))
-        np.testing.assert_array_equal(dew["['next']"], reference["['next']"], err_msg=f"{label}, seed {seed}")
+
+def _chained_arms(model, params, block: int):
+    """The drafts along a chain of blocks of `block` candidates, each row keeping its own count of each, in
+    two programs over a draw's prompts `[rows, P]`, the target's greedy walk after them, the counts
+    `[blocks, rows]` (the target's own first token among them) and the tokens fed back to each draft: the
+    logits before each block (`_fed_back`) and the token that opens it (`next`), stacked by block. The first
+    decodes, each block's draft reading the windows the prefill and the blocks before it left; the second
+    drafts each uncached, from the walk's taps in one call of the target and the tokens before it alone."""
+    ops = decode_ops(model, params, 0, 0)
+
+    def chained(prompts, greedy, counts, fed):
+        budget, depth = greedy.shape[1] + block, jnp.arange(1, block)[None, :]
+        policy = Sampling(temperature=0.0, strategy=Speculative(block=block))
+        plan, (state, step, _, *rules) = opened(model, params, prompts, policy, budget, ops)
+
+        def stepped(carry, kept):
+            state, step, terminated, origin = carry
+            walked = jnp.take_along_axis(greedy, origin[:, None] + depth, axis=1)
+            # The walk's own candidates, but the one after a row's count, which the target rejects.
+            proposals = jnp.where(depth == kept[:, None], jnp.where(walked == 0, 1, 0), walked)
+            drawn = jnp.argmax(state.logits, axis=-1).astype(jnp.int32)
+            first = jnp.where(state.pending >= 0, state.pending, drawn)
+            drafts = {**_draft(ops, state, first, fed), "next": first}
+            left = block_step(state, step, terminated, plan, _controlled(ops, proposals), *rules, budget)
+            return (left.state, left.step, left.terminated, origin + kept), drafts
+
+        rows = prompts.shape[0]
+        opening = (state, step, jnp.zeros(rows, bool), jnp.zeros(rows, jnp.int32))
+        return jax.lax.scan(stepped, opening, counts)[1]
+
+    def whole(prompts, greedy, counts, fed):
+        ids = jnp.concatenate([prompts, greedy], axis=1)
+        context = draft_taps(model, params, ids)
+
+        def drafted(origin):
+            first = jnp.take_along_axis(greedy, origin[:, None], axis=1)[:, 0]
+            before = jnp.arange(ids.shape[1])[None, :] < prompts.shape[1] + origin[:, None]
+            return {**_fed_back(lambda choose: model.apply(
+                params, context, first, decode=False, choose=choose, method="draft",
+                coordinates=laid_out(before.shape, valid=before)), fed), "next": first}
+
+        return jax.lax.map(drafted, jnp.cumsum(counts, axis=0) - counts)
+
+    return checked(chained), jax.jit(whole)
+
+
+def assert_chained_blocks_draft_as_whole_calls(model, params, draw, label: str, *, block: int,
+                                               seeds: int) -> None:
+    """Every draft along a chain of speculative blocks whose rows keep their own counts on par with the
+    uncached draft of its row's history, from that draft's float64 run, each opened by the walk's token
+    (`_chained_arms`; check 1, over `draw`'s prompts, walks, counts and fed tokens)."""
+    chained, whole = _chained_arms(model, params, block)
+    with jax.enable_x64(new_val=True):
+        _, wide = _chained_arms(model.clone(dtype=jnp.float64), widened(params), block)
+
+    _assert_drafts_alike(chained, whole, wide, draw, label, seeds=seeds)
 
 
 def greedy_walk(model, params):

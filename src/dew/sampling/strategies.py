@@ -1209,6 +1209,16 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
         """The candidate `chain` comes to, drawn by `key` from the draft's logits for it; a row the chain
         leaves no draft token to draw (a ban of every token the draft offers) offers none from here."""
         wide = logits.astype(jnp.float32)
+        if best:
+            # The draft's likeliest token, all a block judged by the target's own reads of it (`_Best`).
+            token, _, sound = categorical.highest_token(wide)
+            drafting = chain.live & sound[:, 0]
+            likelihood = jnp.zeros(token.shape, jnp.float32)
+            offered = chain.sure & drafting
+            candidate = _Candidate(chain.step, ended, token,
+                                   Kept(token[:, None], jnp.zeros((token.shape[0], 1), jnp.float32)),
+                                   likelihood, offered)
+            return chain._replace(token=token, step=chain.step.commit(token, active), sure=offered), candidate
         kept = transform.kept(chain.step, wide) if isinstance(transform, LogitsChain) else None
         scores = transform(chain.step, wide) if kept is None else kept.scores
         drafting = chain.live & wellformed(scores)

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import math
+from collections.abc import Sequence
 from typing import Literal
 
 import jax
@@ -33,11 +34,12 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.float_bits import exact_power2
 from dew.nn.precision import at_least_fp32, widened_reduction
 
-__all__ = ["TokenGate", "brier", "cross_entropy", "entropy", "group_divergence", "kl_divergence",
-           "label_derivative", "label_entry", "label_logit", "label_terms", "likeliest", "log_probs",
-           "partition", "probabilities", "ranked_probability", "rescaled", "segment_log_partition",
-           "segment_partition", "smoothed", "soft_cross_entropy", "softmax_tangent", "spherical",
-           "supported_likelihoods", "tangent_at_logits", "target_loss", "token_gate", "token_log_probs"]
+__all__ = ["TokenGate", "brier", "cross_entropy", "entropy", "group_divergence", "highest_token",
+           "kl_divergence", "label_derivative", "label_entry", "label_logit", "label_terms", "likeliest",
+           "log_probs", "parted_softmax", "partition", "probabilities", "ranked_probability", "rescaled",
+           "segment_log_partition", "segment_partition", "smoothed", "soft_cross_entropy",
+           "softmax_tangent", "spherical", "supported_likelihoods", "tangent_at_logits", "target_loss",
+           "token_gate", "token_log_probs"]
 
 TokenGate = Literal["none", "entropy_top20", "entropy_full", "probability"]
 """Per-token detached cross-entropy gate: uniform (`none`), EAFT top-20 normalized entropy (`entropy_top20`,
@@ -69,6 +71,17 @@ def probabilities(logits: jax.Array, where: jax.Array | None = None) -> jax.Arra
 
     # The reverse its forward's forms take, whenever its pullback runs (`softmax_tangent`'s `accurate`).
     return _probabilities[numerics().accurate](widened(logits, where))
+
+
+def parted_softmax(parts: Sequence[jax.Array], axis: int) -> list[jax.Array]:
+    """The one softmax along `axis` over logits that lie in `parts`, each part's probabilities in turn: the
+    parts share one maximum and one mass, so none is normalized apart and merged after, and none is copied
+    beside another. Some entry of each row is finite; a part may hold none of the axis."""
+    peak = jax.lax.stop_gradient(functools.reduce(jnp.maximum, (
+        jnp.max(part, axis=axis, keepdims=True, initial=-jnp.inf) for part in parts)))
+    shares = [jnp.exp(part - peak) for part in parts]
+    mass = functools.reduce(jnp.add, (jnp.sum(share, axis=axis, keepdims=True) for share in shares))
+    return [share / mass for share in shares]
 
 
 def _softmax(logits: jax.Array) -> jax.Array:
@@ -328,14 +341,22 @@ def token_log_probs(logits: jax.Array, tokens: jax.Array) -> jax.Array:
     return -cross_entropy(logits, tokens)
 
 
-def likeliest(logits: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Each row's likeliest token over the last axis (int32), its log probability as `token_log_probs` takes
-    it, and whether the row holds a distribution (`dew._distributions.wellformed`): two walks of the row, the
-    argmax, whose logit is the row's maximum, and the sum of exponentials scaled to it."""
-    logits = widened(logits)
+def highest_token(logits: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Each row's likeliest token over the last axis (int32, the first of several tied), and, each
+    `[..., 1]`, its logit and whether that is finite, which is whether the row holds a distribution
+    (`dew._distributions.wellformed`): one walk of the row, whose argmax lies at its maximum, a NaN's or an
+    infinity's place where it holds one."""
     token = jnp.argmax(logits, axis=-1).astype(jnp.int32)
     peak = jnp.take_along_axis(logits, token[..., None], axis=-1)
-    held = jnp.isfinite(peak)
+    return token, peak, jnp.isfinite(peak)
+
+
+def likeliest(logits: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Each row's likeliest token over the last axis (int32), its log probability as `token_log_probs` takes
+    it, and whether the row holds a distribution: two walks of the row, the argmax (`highest_token`), whose
+    logit is the row's maximum, and the sum of exponentials scaled to it."""
+    logits = widened(logits)
+    token, peak, held = highest_token(logits)
     mass, = widened_reduction(lambda rows, peak: (jnp.log(jnp.sum(jnp.exp(rows - peak), axis=-1)),),
                               logits, jnp.where(held, peak, 0))
     return token, -mass, held[..., 0]

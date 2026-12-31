@@ -11,6 +11,8 @@ the exchange dispatch with the global one, whose gradients the oracle checks.
 """
 
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import ml_dtypes
@@ -320,6 +322,52 @@ def test_an_untied_heads_table_gradient_is_its_products_fp32_sum_however_the_hea
                 if eq.primitive in (jax.lax.slice_p, jax.lax.dynamic_slice_p, jax.lax.gather_p)
                 and programs.shape_of(eq.invars[0]) == kernel.shape]
         assert not cuts, cuts
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_a_wide_head_reads_its_bf16_products_fp32_sums_wherever_it_is_read(tied):
+    """A bf16 decoder of `wide_logits`: its call's logits, its output table's, some columns of it and the
+    tiled loss read the fp32 sums of the products of its bf16 operands, over eighths the exact ones bit for
+    bit. The same head without it rounds each to bf16."""
+    from flax import linen as nn
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.protocols import OutputTable
+    from dew.objectives.lm import chunked
+
+    model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, num_kv_heads=1,
+                              mlp_features=64, max_seq_len=32, dtype=jnp.bfloat16, tie_embeddings=tied,
+                              final_logit_softcap=30.0, wide_logits=True)
+    rng = np.random.default_rng(0x31DE)
+    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((2, 32), jnp.int32)))["params"]
+    rows, hidden = rng.integers(-32, 33, (64, 32)) / 8, rng.integers(-32, 33, (2, 32, 32)) / 8
+    held = jnp.asarray(rows, jnp.float32)
+    params |= {"embed_tokens": {"embedding": held}} if tied else {"lm_head": {"kernel": held.T}}
+    states, sums = jnp.asarray(hidden, jnp.bfloat16), np.einsum("btd,vd->btv", hidden, rows)
+    capped = 30.0 * jnp.tanh(jnp.asarray(sums, jnp.float32) / 30.0)
+    rounded = 30.0 * jnp.tanh(jnp.asarray(sums, jnp.float32).astype(jnp.bfloat16).astype(jnp.float32) / 30.0)
+
+    # A user's default precision, at which a bf16 head multiplies bf16 operands (`precision.rounds_to_bf16`).
+    with jax.default_matmul_precision("default"):
+        table = model.apply({"params": params}, method="output_table")
+        logits = model.apply({"params": params}, states, method="head_logits")
+        assert isinstance(table, OutputTable) and isinstance(logits, jax.Array)
+        for read in (logits, table.logits(states)):
+            assert read.dtype == jnp.float32
+            np.testing.assert_array_equal(read, capped)
+        np.testing.assert_array_equal(table.columns(states, [3, 9]), capped[..., jnp.array([3, 9])])
+        np.testing.assert_array_equal(
+            model.clone(wide_logits=False).apply({"params": params}, states, method="head_logits"), rounded)
+        assert jnp.any(rounded != capped)
+        # The tiled loss over an fp32 head's products, exact alike here, and over the rounded head's.
+        targets = jnp.asarray(rng.integers(0, 64, (2, 32)), jnp.int32)
+        heads = ((states, table),
+                 (states.astype(jnp.float32), dataclasses.replace(table, compute=jnp.float32)),
+                 (states, dataclasses.replace(table, wide=False)))
+        losses, whole, narrow = (chunked.chunked_cross_entropy(given, head, targets, chunks=4)[0]
+                                 for given, head in heads)
+        np.testing.assert_array_equal(losses, whole)
+        assert jnp.any(narrow != losses)
 
 
 def test_an_expert_layer_over_no_tokens_steps_to_no_rows():

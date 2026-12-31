@@ -2178,16 +2178,19 @@ def unrounded_head(dtype: Dtype | None, precision: jax.lax.PrecisionLike, *, nar
 
 @dataclasses.dataclass(frozen=True)
 class _HeadDotGeneral:
-    """`head_dot_general`'s product of a model computing in `dtype`, at the precision `asked`."""
+    """`head_dot_general`'s product of a model computing in `dtype`, at the precision `asked`, a bf16
+    product's logits its fp32 sums where `wide`."""
 
     dtype: Dtype | None
     asked: PrecisionLike
+    wide: bool = False
 
     def __call__(self, lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None):
         del precision, preferred_element_type  # this head's policy, not the layer's
         if rounds_to_bf16(self.dtype, self.asked):
             # The bf16 product, exact in fp32 (`bf16_product`).
-            return bf16_logits(bf16_dot_general(lhs, rhs, dimension_numbers))
+            summed = bf16_dot_general(lhs, rhs, dimension_numbers)
+            return summed if self.wide else bf16_logits(summed)
         return accumulated(functools.partial(
             jax.lax.dot_general, dimension_numbers=dimension_numbers,
             precision=exact_float32(operand_precision(self.dtype, self.asked))),
@@ -2201,7 +2204,7 @@ class _HeadDotGeneral:
         """The head over states its source rounds to bf16 numbers: bf16's where a stated algorithm, no
         default, makes it so."""
         if asks_bf16(self.asked) and rounds_to_bf16(self.dtype, self.asked):
-            return bf16_dot_general, bf16_logits
+            return bf16_dot_general, as_summed if self.wide else bf16_logits
         wide = unrounded_head(self.dtype, self.asked, narrow=True)
         return dataclasses.replace(self, dtype=wide), as_summed
 
@@ -2215,11 +2218,13 @@ def plainly_summed(product: Callable[..., jax.Array] | None) -> bool:
         product, (_Fp32Result, _HeadDotGeneral))
 
 
-def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None) -> _HeadDotGeneral:
+def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None, *,
+                     wide: bool = False) -> _HeadDotGeneral:
     """Flax adapter for `head_product`. Use the model's compute dtype to decide bf16 rounding
-    before the layer promotes operands. Otherwise use the layer's dtype at the requested precision,
-    IEEE float32 by default, so the sampler and loss read the same logits."""
-    return _HeadDotGeneral(dtype, precision)
+    before the layer promotes operands, its logits kept as the product's fp32 sums where `wide`. Otherwise
+    use the layer's dtype at the requested precision, IEEE float32 by default, so the sampler and loss read
+    the same logits."""
+    return _HeadDotGeneral(dtype, precision, wide)
 
 
 def scaled_logits(logits: jax.Array, scale: jax.Array | None, bias: jax.Array | None) -> jax.Array:
@@ -2240,18 +2245,19 @@ def capped_logits(logits: jax.Array, softcap, temperature: float = 1.0) -> jax.A
 
 
 def head_product(subscripts: str, hidden: jax.Array, head: jax.Array,
-                 precision: PrecisionLike = None, *, compute: DTypeLike | None = None) -> jax.Array:
+                 precision: PrecisionLike = None, *, compute: DTypeLike | None = None,
+                 wide: bool = False) -> jax.Array:
     """Compute vocabulary logits with at least fp32 accumulation. With bf16 states at the default
     precision or 'tensorfloat32' (`rounds_to_bf16`) both operands, logits and the logit cotangent round
-    to bf16. Otherwise multiply fp32 or wider
+    to bf16, the logits kept as their fp32 sums where `wide`. Otherwise multiply fp32 or wider
     states by the head as stored. Set `compute` if states arrived in a different dtype, and
     `matmul_precision='highest'` for fp32 logits across layouts or a mesh change."""
     if rounds_to_bf16(hidden.dtype if compute is None else compute, precision):
-        return bf16_product(subscripts, hidden, head)
-    wide = at_least_fp32(hidden.dtype)
+        return (bf16_einsum if wide else bf16_product)(subscripts, hidden, head)
+    work = at_least_fp32(hidden.dtype)
     # The logits feed the loss's logsumexp and the sampler (`exact_float32`, as `head_dot_general`'s).
-    return float32_einsum(subscripts, hidden.astype(wide), head, precision=exact_float32(precision),
-                          preferred_element_type=wide)
+    return float32_einsum(subscripts, hidden.astype(work), head, precision=exact_float32(precision),
+                          preferred_element_type=work)
 
 
 def bf16_product(subscripts: str, hidden: jax.Array, head: jax.Array) -> jax.Array:

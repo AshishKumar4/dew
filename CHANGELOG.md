@@ -30,6 +30,20 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   Linear multiplies at the precision its sum policy states, and one of its own sums refuses a rule or recipe
   over it (`RuleRefused`, `RecipeRefused`). A declared half or narrow sum over an FP8 depth a mesh splits is
   one accumulation.
+- Where prompts prefill in a forward of their own, `Server.prepare` compiles every count of whole prompts a step
+  may take up to a full burst, and of the pieces that go on from a cached prefix each a quarter of the next. A
+  server that takes the waiting prompts of one width together prepares for as many as come at that width.
+- A bank's variables keep an empty collection their placement names (`batch_stats`), which a bank's read
+  dropped, so the tree and its placement no longer paired.
+- A server packs a block drafter's projections with the decoder's: each draft layer's query, key and value,
+  its context's keys and values and its MLP's gate and up are one product each. A greedy draft takes each
+  place's likeliest token in one walk of its logits, no log-softmax of them.
+- A Markov block drafter sums each correction and its bias in fp32 and rounds once, and every rounding of its
+  logits and its cell is one the compiler keeps. A server folds its readout into every row the head stores,
+  its padding too, so the correction's product stores rows of whole vectors.
+- `CausalTransformer.wide_logits` keeps a bf16 head's logits as its products' fp32 sums, through the soft cap,
+  the draw and the losses. An Inkling 2 load sets it, as its release's unembedding returns fp32: its logits
+  were rounded to bf16, where its likeliest tokens could tie and a greedy draw took the lowest id.
 - A gated MLP or a mixture whose activation is a `Situ` (Kimi K3's, Inkling 2's) runs its gate and up products
   and its activation in one launch wherever the cost model prices that below the three apart, as SwiGLU's and
   GeGLU's do, and in an FP8 recipe's one chain. It ran them apart everywhere.

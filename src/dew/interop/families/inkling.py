@@ -22,7 +22,7 @@ Dew's backbone under these fields, each a general building block:
   and merging each site's message from the pass before through a rank-`gate_rank` controller (`CrossPass`:
   raw messages, no additive term, joined at unit scale, scores over the root of the width);
 - an embedding norm on the lookup, an untied head scoring the first `unpadded_vocab_size` of its rows
-  (`output_vocab`) and soft-capped at `final_logit_softcapping`.
+  (`output_vocab`), its fp32 logits (`wide_logits`) soft-capped at `final_logit_softcapping`.
 The vision tower, the multi-token-prediction draft and the variable-loop variant are read by none of
 this yet: a checkpoint holding them loads its text decoder alone.
 """
@@ -248,7 +248,8 @@ def _text_config(text: Mapping[str, object], small: bool) -> DecoderFields:
         max_seq_len=max_seq_len, layer_types=types, kinds={},
         norm_eps=record_float(text, 'rms_norm_eps', 1e-6),
         qk_norm=False, v_norm=True, output_gate=True, embedding_norm=True, embedding_norm_reads='lookup',
-        tie_embeddings=False, final_logit_softcap=record_float(text, 'final_logit_softcapping'),
+        tie_embeddings=False, wide_logits=True,
+        final_logit_softcap=record_float(text, 'final_logit_softcapping'),
         mixture=None, attention_residuals=None)
     # The gated activation's record beside the typed fields, as a native record (Kimi's SiTU is so too).
     config.update(

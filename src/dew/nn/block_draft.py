@@ -36,6 +36,7 @@ from dew.layout import prefix_sum
 from dew.nn.activations import logistic, silu
 from dew.nn.attention import chosen_attention, scaled_dot_product_attention
 from dew.nn.attention_masks import KeySpans
+from dew.nn.categorical import parted_softmax
 from dew.nn.dense import Dense, watched_or_owned
 from dew.nn.kernels.generation import Choice, backend, route
 from dew.nn.kernels.selection import Refusal
@@ -61,10 +62,11 @@ from dew.nn.precision import (
     float32_dot_general,
     float32_einsum,
     operand_precision,
+    rounded_to,
     rounds_to_bf16,
     widened,
 )
-from dew.nn.protocols import OutputTable
+from dew.nn.protocols import OutputTable, ProjectionGroup, declared_groups
 from dew.nn.rope import rotary_freqs, rotate
 
 CARRIED = 'taps'
@@ -314,13 +316,33 @@ class DraftAttention(nn.Module):
     dtype: Dtype | None = None
     precision: PrecisionLike = None
 
+    def _qkv_group(self) -> ProjectionGroup:
+        spec = self.spec
+        q_w, kv_w = spec.num_heads * spec.head_dim, spec.num_kv_heads * spec.head_dim
+        return ProjectionGroup(tuple(self.path), 'qkv_proj', ('q_proj', 'k_proj', 'v_proj'),
+                               (q_w, kv_w, kv_w))
+
+    def _ctx_group(self) -> ProjectionGroup:
+        kv_w = self.spec.num_kv_heads * self.spec.head_dim
+        return ProjectionGroup(tuple(self.path), 'kv_proj_ctx', ('k_proj_ctx', 'v_proj_ctx'), (kv_w, kv_w))
+
+    def projection_groups(self) -> tuple[ProjectionGroup, ...]:
+        params = self.variables.get('params', {})
+        return tuple(group for group in (self._qkv_group(), self._ctx_group()) if group.held(params))
+
     def setup(self):
         spec = self.spec
         dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision)
         keys = spec.num_kv_heads * spec.head_dim
-        self.q_proj = dense(spec.num_heads * spec.head_dim)
-        self.k_proj, self.v_proj = dense(keys), dense(keys)
-        self.k_proj_ctx, self.v_proj_ctx = dense(keys), dense(keys)
+        if self.has_variable('params', 'qkv_proj'):
+            self.qkv_proj = dense(spec.num_heads * spec.head_dim + 2 * keys, name='qkv_proj')
+        else:
+            self.q_proj = dense(spec.num_heads * spec.head_dim)
+            self.k_proj, self.v_proj = dense(keys), dense(keys)
+        if self.has_variable('params', 'kv_proj_ctx'):
+            self.kv_proj_ctx = dense(2 * keys, name='kv_proj_ctx')
+        else:
+            self.k_proj_ctx, self.v_proj_ctx = dense(keys), dense(keys)
         self.o_proj = dense(self.emb_features)
         norm = functools.partial(RMSNorm, epsilon=spec.norm_eps, dtype=self.dtype)
         self.q_norm, self.k_norm, self.k_norm_ctx = norm(), norm(), norm()
@@ -339,8 +361,12 @@ class DraftAttention(nn.Module):
         """The context's rotated keys and values `[B, M, kv_heads, head_dim]` from the layer's mix of the
         target's taps `mixed` `[B, M, D]` at `places` `[B, M]` (`store_context_kv`)."""
         heads = self.spec.num_kv_heads
-        keys = self._rotated(self.k_norm_ctx(self._heads(self.k_proj_ctx(mixed), heads)), places)
-        return keys, self._heads(self.v_proj_ctx(mixed), heads)
+        if self.has_variable('params', 'kv_proj_ctx'):
+            k_raw, v_raw = self._ctx_group().split(self.kv_proj_ctx(mixed))
+        else:
+            k_raw, v_raw = self.k_proj_ctx(mixed), self.v_proj_ctx(mixed)
+        keys = self._rotated(self.k_norm_ctx(self._heads(k_raw, heads)), places)
+        return keys, self._heads(v_raw, heads)
 
     def held(self, mixed, valid, rows: int, dtype: jnp.dtype) -> StoredContext:
         """The cached context of `rows` rows of `dtype` after writing `mixed`'s real tokens (`valid`, every
@@ -370,9 +396,13 @@ class DraftAttention(nn.Module):
         spec = self.spec
         rows, length = x.shape[:2]
         places = context.anchor[:, None] + jnp.arange(length)[None]
-        query = self._rotated(self.q_norm(self._heads(self.q_proj(x), spec.num_heads)), places)
-        keys = self._rotated(self.k_norm(self._heads(self.k_proj(x), spec.num_kv_heads)), places)
-        values = self._heads(self.v_proj(x), spec.num_kv_heads)
+        if self.has_variable('params', 'qkv_proj'):
+            q_raw, k_raw, v_raw = self._qkv_group().split(self.qkv_proj(x))
+        else:
+            q_raw, k_raw, v_raw = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        query = self._rotated(self.q_norm(self._heads(q_raw, spec.num_heads)), places)
+        keys = self._rotated(self.k_norm(self._heads(k_raw, spec.num_kv_heads)), places)
+        values = self._heads(v_raw, spec.num_kv_heads)
         attended = context.attended(query, keys, values, self.precision)
         return self.o_proj(attended.astype(x.dtype).reshape(rows, length, spec.num_heads * spec.head_dim))
 
@@ -409,19 +439,16 @@ def attended_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.
                     seen: jax.Array | None, precision: PrecisionLike = None) -> jax.Array:
     """A block's queries `[B, K, H, D]` over the context's keys and its own, `[B, M, KV, D]` and `[B, K, KV,
     D]`, each where it lies, `[B, K, H, Dv]` in at least fp32: one softmax over both, each context key where
-    `seen` `[B, M]`, every one where None, the block's every key by every query. The two share one maximum
-    and one mass, so neither is normalized apart and merged after, and no context key is copied beside the
-    block's; a row that sees no context reads its block alone."""
+    `seen` `[B, M]`, every one where None, the block's every key by every query
+    (`categorical.parted_softmax`). The two share one maximum and one mass, so neither is normalized apart and
+    merged after, and no context key is copied beside the block's; a row that sees no context reads its block
+    alone."""
     context = block_scores(query, keys[0], precision)
     logits = (context if seen is None else jnp.where(seen[:, None, None, None, :], context, -jnp.inf),
               block_scores(query, keys[1], precision))
     # Every query sees its block, so the maximum is finite whatever it sees of the context.
-    peak = jax.lax.stop_gradient(functools.reduce(jnp.maximum, (
-        jnp.max(each, axis=-1, keepdims=True, initial=-jnp.inf) for each in logits)))
-    shares = [jnp.exp(each - peak) for each in logits]
-    mass = functools.reduce(jnp.add, (jnp.sum(each, axis=-1, keepdims=True) for each in shares))
-    return functools.reduce(jnp.add, (weighed_values(share / mass, held, query.dtype, precision)
-                                      for share, held in zip(shares, values, strict=True)))
+    return functools.reduce(jnp.add, (weighed_values(weights, held, query.dtype, precision) for weights, held
+                                      in zip(parted_softmax(logits, -1), values, strict=True)))
 
 
 def block_state(query, keys, values, precision: PrecisionLike = None) -> composites.Carried:
@@ -473,13 +500,27 @@ class DraftMLP(nn.Module):
     dtype: Dtype | None = None
     precision: PrecisionLike = None
 
+    def _group(self) -> ProjectionGroup:
+        return ProjectionGroup(tuple(self.path), 'gate_up_proj', ('gate_proj', 'up_proj'),
+                               (self.features, self.features))
+
+    def projection_groups(self) -> tuple[ProjectionGroup, ...]:
+        group = self._group()
+        return (group,) if group.held(self.variables.get('params', {})) else ()
+
     def setup(self):
         dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision)
-        self.gate_proj, self.up_proj = dense(self.features), dense(self.features)
+        if self.has_variable('params', 'gate_up_proj'):
+            self.gate_up_proj = dense(2 * self.features, name='gate_up_proj')
+        else:
+            self.gate_proj, self.up_proj = dense(self.features), dense(self.features)
         self.down_proj = dense(self.emb_features)
 
     def __call__(self, x):
-        gate, up = self.gate_proj(x), self.up_proj(x)
+        if self.has_variable('params', 'gate_up_proj'):
+            gate, up = self._group().split(self.gate_up_proj(x))
+        else:
+            gate, up = self.gate_proj(x), self.up_proj(x)
         wide = at_least_fp32(gate.dtype)
         return self.down_proj((silu(gate.astype(wide)) * up.astype(wide)).astype(gate.dtype))
 
@@ -506,6 +547,9 @@ class DraftLayer(nn.Module):
         self.self_attn = DraftAttention(spec, self.emb_features, self.local, self.kv_cache, self.max_seq_len,
                                         dtype=self.dtype, precision=self.precision)
         self.mlp = DraftMLP(spec.mlp_features, self.emb_features, dtype=self.dtype, precision=self.precision)
+
+    def projection_groups(self) -> tuple[ProjectionGroup, ...]:
+        return declared_groups(self.self_attn, self.mlp)
 
     def __call__(self, x, residual, context: Context | StoredContext):
         """The layer's MLP output and the stream before it, from the layer before's output `x` and its
@@ -556,7 +600,7 @@ class MarkovHead(nn.Module):
         narrow, wide = state.dtype, at_least_fp32(state.dtype)
 
         def rounded(x):
-            return x.astype(narrow).astype(wide)
+            return rounded_to(x, narrow)
 
         embedded = jnp.take(self.markov_w1, previous, axis=0).astype(narrow)
         raw = context + self.rnn_step(jnp.concatenate([state, embedded], axis=-1))
@@ -564,7 +608,7 @@ class MarkovHead(nn.Module):
         gate, candidate = rounded(logistic(gate)), rounded(jnp.tanh(candidate))
         kept_state = rounded(gate * state.astype(wide))
         update = rounded(rounded(1.0 - gate) * candidate)
-        return (kept_state + update).astype(narrow), jnp.tanh(out).astype(narrow)
+        return rounded(kept_state + update).astype(narrow), rounded(jnp.tanh(out)).astype(narrow)
 
     def readout(self, latent):
         """The correction to a place's states `[B, D]` of a step's `latent` `[B, r]`."""
@@ -606,6 +650,9 @@ class BlockDrafter(nn.Module):
         self.mask_embed = self.param('mask_embed', nn.initializers.normal(0.02), (self.emb_features,),
                                      jnp.float32)
         self.carried = Carried(self.emb_features)
+
+    def projection_groups(self) -> tuple[ProjectionGroup, ...]:
+        return declared_groups(*self.layers)
 
     @nn.nowrap
     def cache_spec(self, rows: int) -> CacheSpec:
@@ -688,8 +735,9 @@ class BlockDrafter(nn.Module):
         """The Markov head's readout matrix as the target's head scores it: its rows' scores `[vocab, r]` in
         `narrow`, the states' dtype, laid out as a product reads its second operand's rows (`nk`, a
         vocabulary row's `r` values together), and its bias's `[vocab]`. A server holds them for the weights
-        it serves, folded once (`hold_folded`, `MARKOV_FOLDED`); any other draft scores them once a block by
-        the head's own product (`scores_of`). None where the readout is no matrix."""
+        it serves, folded once in float64 (`hold_folded`, `MARKOV_FOLDED`), a row for each the head stores,
+        its scored ones first; any other draft scores them once a block by the head's own product
+        (`scores_of`). None where the readout is no matrix."""
         if self.has_variable(MARKOV_FOLDED, 'spread'):
             return self.get_variable(MARKOV_FOLDED, 'spread'), self.get_variable(MARKOV_FOLDED, 'offset')
         out = self.markov_matrix()
@@ -721,12 +769,14 @@ def folded_rows(table: OutputTable, kernel: jax.Array, bias: jax.Array, narrow
     """The scores the linear head `table` gives a readout's `kernel` `[r, D]` and `bias` `[D]`, `[vocab, r]`
     and `[vocab]` in `narrow`: each summed in float64 from the operands the two products multiply (the head's
     rows in its product's dtype, the readout in `narrow`) and rounded once, as vLLM's
-    `Inkling2MarkovHead.fold` holds them. The head is read where it lies, a tile of its rows at a time, the
-    most whose float64 copy takes no more room than the folded table: a reload folds beside a cache that
-    holds the rest of the device."""
+    `Inkling2MarkovHead.fold` holds them. It folds every row the head stores, those past the ones it scores
+    too (`OutputTable.scored`), as a cached step's head multiplies them all: a vocabulary stored padded gives
+    the product rows of whole vectors to store, and what reads it takes the scored columns (`draft`). The
+    head is read where it lies, a tile of its rows at a time, the most whose float64 copy takes no more room
+    than the folded table: a reload folds beside a cache that holds the rest of the device."""
     from dew.nn.kernels import mixed_sources
 
-    head, over = table.scored_matrix(), 0 if table.vocab_major else 1
+    head, over = table.decoded_matrix(), 0 if table.vocab_major else 1
     vocab, width = head.shape[over], head.shape[1 - over]
     multiplied = (jnp.bfloat16 if rounds_to_bf16(narrow if table.compute is None else table.compute,
                                                  table.precision) else head.dtype)
@@ -766,13 +816,14 @@ def draft(drafter: BlockDrafter, taps, valid, tokens, embed: Callable, scores_of
     returns None. `embed` embeds the anchor as the target's first layer reads it. A place's logits are the
     target head's scores (`scores_of`, before its cap) of its states and of its correction, each rounded to
     the states' dtype, summed and rounded again, then capped at `softcap` (vLLM's `markov_logits`,
-    `add_softcap`). Where the scores are `linear` in their states and the Markov head reads its correction
-    out by a matrix, each place's correction is its latent's product with the target head's scores of that
-    matrix's rows (`BlockDrafter.folded`, `[vocab, r]`), scored once a block, or once a snapshot where a
-    server holds them: the head's own matrix, many times as large, was read again for each token drafted. The
-    rows are scored apart from the places, which lie split over the devices where a server's rows do, and
-    which no device then needs whole. A block's base scores are held in the states' dtype, which each place
-    rounds them to."""
+    `add_softcap`), each rounding one the compiler keeps (`rounded_to`). Where the scores are `linear` in
+    their states and the Markov head reads its correction out by a matrix, each place's correction is its
+    latent's product with the target head's scores of that matrix's rows (`BlockDrafter.folded`, `[vocab,
+    r]`) and their bias, summed in at least fp32 before the one rounding, as torch's `addmm` sums them. They
+    are scored once a block, or once a snapshot where a server holds them: the head's own matrix, many times
+    as large, was read again for each token drafted. The rows are scored apart from the places, which lie
+    split over the devices where a server's rows do, and which no device then needs whole. A block's base
+    scores are held in the states' dtype, which each place rounds them to."""
     rows = (tokens if tokens is not None else taps).shape[0]
     contexts, carried = drafter.contexts(taps, valid, rows, decode)
     if tokens is None:
@@ -781,24 +832,29 @@ def draft(drafter: BlockDrafter, taps, valid, tokens, embed: Callable, scores_of
     narrow, wide = hidden.dtype, at_least_fp32(hidden.dtype)
 
     def rounded(x):
-        return x.astype(narrow).astype(wide)
+        return rounded_to(x.astype(wide), narrow)
 
-    base = scores_of(hidden).astype(narrow)
+    base = rounded(scores_of(hidden)).astype(narrow)
     folded = drafter.folded(scores_of, narrow) if linear else None
 
     def correction(latent):
         if folded is None:
-            return scores_of(drafter.markov_readout(latent))
+            return rounded(scores_of(drafter.markov_readout(latent))).astype(narrow)
         spread, offset = folded
-        return float32_dot_general(latent, spread, (((1,), (1,)), ((), ())),
-                                   precision=drafter.precision) + offset
+        summed = float32_dot_general(latent, spread, (((1,), (1,)), ((), ())),
+                                     precision=operand_precision(narrow, drafter.precision),
+                                     preferred_element_type=wide) + offset.astype(wide)
+        # A held fold has a row for each the head stores; narrow right after the bias add so the
+        # product writes `narrow` directly (matching torch.addmm) and halves vocab bandwidth.
+        return summed.astype(narrow)[:, :base.shape[-1]]
 
     context = drafter.markov_context(hidden, carried)
     state = jnp.zeros((rows, drafter.spec.markov_rank), narrow)
     drafted, scored = [tokens.astype(jnp.int32)], []
     for index in range(drafter.spec.block_size - 1):
         state, latent = drafter.markov_step(state, drafted[-1], context[:, index])
-        logits = rounded(capped_logits(rounded(base[:, index].astype(wide) + rounded(correction(latent))),
+        corr = correction(latent)
+        logits = rounded(capped_logits(rounded(base[:, index].astype(wide) + rounded(corr)),
                                        softcap))
         chosen = jnp.argmax(logits, axis=-1) if choose is None else choose(index, logits)
         drafted.append(chosen.astype(jnp.int32))

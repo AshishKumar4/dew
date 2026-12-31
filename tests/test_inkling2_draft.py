@@ -5,6 +5,7 @@ taps: tools/inkling2_fixture.py --draft writes the tiny draft beside tests/fixtu
 and records both there (recorded_draft.npz)."""
 
 import contextlib
+import dataclasses
 import functools
 import json
 from pathlib import Path
@@ -17,7 +18,12 @@ from contract_support import normal_drawn
 from flax import linen as nn
 from model_support import attending, decoder, draft_taps, initialized, moved
 from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
-from speculative_support import assert_replay_drafts_as_a_prefill, block_draw, greedy_walk
+from speculative_support import (
+    assert_chained_blocks_draft_as_whole_calls,
+    assert_replay_drafts_as_a_prefill,
+    block_draw,
+    greedy_walk,
+)
 
 from dew.interop import Pretrained
 from dew.layout import coordinates as laid_out
@@ -60,6 +66,22 @@ def drafted(model, variables, inputs, valid=None):
     draft = model.apply(variables, context, inputs['anchor'], decode=False, choose=forcing(inputs['forced']),
                         coordinates=coordinates, method='draft')
     return {'context': context, 'logits': draft.logits}
+
+
+def clearing_routes(source, drawn):
+    """`drawn`'s draws (its prompts and the walk after them first) whose tokens clear the release's expert
+    selection margins at every pass of its looped layers (`selection_margins.clearing`), so a cached call and
+    a whole one route each token alike."""
+    import selection_margins
+
+    captured = selection_margins.capture(source.model)
+
+    def clears(block):
+        ids = jnp.asarray(np.concatenate(block[:2], axis=1))
+        least = selection_margins.margin(source.model_config, captured(source.variables, ids), "Inkling 2")
+        return least > selection_margins.MARGIN
+
+    return selection_margins.clearing(drawn, clears)
 
 
 @pytest.fixture(scope='module')
@@ -108,23 +130,55 @@ def test_a_replayed_block_drafts_as_a_prefill_of_its_history(source):
     within rounding of a routing tie took another expert in one of them and parted their tokens (row 16819:
     seed 312 of a verdict's redraws, its fifth token's second pass through layer 4, 121 in one and 103 in
     the other, swapped between instruction sets)."""
-    import selection_margins
-
     walk = greedy_walk(source.model, source.variables)
-    captured = selection_margins.capture(source.model)
 
     def drawn(seed):
         return block_draw(walk, draw(seed)['input_ids'], 20, 4, np.random.default_rng([0x1331, seed]))
 
-    def clears(block):
-        prompts, walked, _, _ = block
-        ids = jnp.asarray(np.concatenate([prompts, walked], axis=1))
-        least = selection_margins.margin(source.model_config, captured(source.variables, ids), "Inkling 2")
-        return least > selection_margins.MARGIN
-
-    cleared = selection_margins.clearing(drawn, clears)
-    assert_replay_drafts_as_a_prefill(source.model, source.variables, cleared,
+    assert_replay_drafts_as_a_prefill(source.model, source.variables, clearing_routes(source, drawn),
                                       "Inkling 2's replayed block's draft", seeds=64)
+
+
+@attending('reference')
+@pytest.mark.check1_shards(seeds=64, per_task=2)
+def test_a_chain_of_blocks_kept_in_part_drafts_each_as_its_whole_history(source):
+    """Three speculative blocks after a prompt, each row keeping its own count of each block's candidates, one
+    to all four: the draft before each block, from the taps, windows and places the prefill and the blocks
+    before it left, is the uncached draft of the row's tokens so far, opened by the walk's own token. The
+    history passes the drafter's local window, whose ring wraps under a block the row keeps in part, and no
+    draft reads a tap, a place or a target's state of a candidate the row dropped."""
+    block, blocks, prompt = 4, 3, 20
+    assert source.model.block_draft.window < prompt
+    walk = greedy_walk(source.model, source.variables)
+
+    def drawn(seed):
+        rows, generator = draw(seed)['input_ids'], np.random.default_rng([0x1332, seed])
+        prompts = rows[:, :prompt]
+        counts = generator.integers(1, block + 1, (blocks, len(rows)), dtype=np.int32)
+        return prompts, walk(prompts, blocks * block + 1), counts, rows[:, prompt:prompt + block]
+
+    assert_chained_blocks_draft_as_whole_calls(source.model, source.variables, clearing_routes(source, drawn),
+                                               "Inkling 2's drafts along a chain of blocks", block=block,
+                                               seeds=64)
+
+
+@attending('reference')
+def test_every_pass_opens_on_the_tap_the_prelude_left(source):
+    """A tap at the first layer of a loop's pass records the partial block the pass restarts from, the
+    prelude's, the same at every pass (vLLM's `Inkling2LoopModel.forward` restores it before it clones a
+    tap), where the taps one layer on are each pass's own."""
+    model = source.model
+    first, _ = model.loop.layers
+    visits = model.visits()
+    opening = [visit for visit, layer in enumerate(visits) if layer == first]
+    assert len(opening) == model.loop.steps > 1
+    taps = (*sorted([*opening, *(visit + 1 for visit in opening)]), len(visits))
+    tapped = model.clone(block_draft=dataclasses.replace(model.block_draft, taps=taps))
+    context = np.asarray(draft_taps(tapped, source.variables, jnp.asarray(draw(0)['input_ids'])))
+    record = dict(zip(taps, np.split(context, len(taps), axis=-1), strict=True))
+    for visit in opening[1:]:
+        np.testing.assert_array_equal(record[visit], record[opening[0]])
+        assert not np.array_equal(record[visit + 1], record[opening[0] + 1])
 
 
 def test_a_head_that_rounds_its_input_scores_each_correction_alone():
@@ -191,7 +245,9 @@ def test_a_server_folds_the_drafts_readout_in_float64_as_the_reference_does():
     """The fold a server of the release's own bf16 weights holds is the float64 product of the operands the
     two products multiply, the head's rows and the readout's kernel and bias each in bf16, rounded as torch
     copies a double into a bf16 tensor (vLLM's `Inkling2MarkovHead.fold`), its bias's among them: bit for bit
-    the same product made in NumPy, where the head's own bf16 product accumulates in fp32 and rounds twice."""
+    the same product made in NumPy, where the head's own bf16 product accumulates in fp32 and rounds twice.
+    It has a row for each the head stores, the padding past the vocabulary it scores among them, as the
+    head's own product in a cached step does."""
     from dew.nn.block_draft import MARKOV_FOLDED
 
     narrow = Pretrained.load(TINY, dtype='bfloat16', param_dtype='bfloat16')
@@ -202,7 +258,8 @@ def test_a_server_folds_the_drafts_readout_in_float64_as_the_reference_does():
     def double(leaf):
         return np.asarray(leaf).astype(bf16).astype(np.float64)
 
-    rows = double(nn.unbox(narrow.model.apply(narrow.variables, method='output_table')).rows())
+    rows = double(nn.unbox(narrow.model.apply(narrow.variables, method='output_table')).decoded_matrix()).T
+    assert rows.shape[0] == narrow.model.vocab_size > narrow.model.logits_width
     for name, folded in (('spread', rows @ double(readout['kernel']).T),
                          ('offset', rows @ double(readout['bias']))):
         assert held[name].dtype == bf16
@@ -320,14 +377,30 @@ def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
     np.testing.assert_array_equal(np.asarray(speculated.lengths), 6)
 
 
+def test_a_drafters_projections_packed_as_a_server_packs_them_draft_alike(source):
+    """A server's layout of the release's projections (`projections.inference_projections`) packs its block
+    drafter's too, as it packs the decoder's: each draft layer's query, key and value (`qkv_proj`), its
+    context's keys and values (`kv_proj_ctx`) and its MLP's gate and up (`gate_up_proj`), one product each
+    where three or two ran. The packed drafter's context and logits are the unpacked one's, each column the
+    same product of the same row."""
+    from dew.nn.projections import inference_projections, projection_groups
+
+    model, variables = source.model, source.variables
+    drafters = {group.packed for group in projection_groups(model, variables)
+                if 'block_drafter' in group.path}
+    assert drafters == {'qkv_proj', 'kv_proj_ctx', 'gate_up_proj'}
+    inputs, layout = draw(0), inference_projections(model, variables)
+    packed, plain = (drafted(model, held, inputs) for held in (layout, variables))
+    for name in ('context', 'logits'):
+        np.testing.assert_array_equal(np.asarray(packed[name]), np.asarray(plain[name]), err_msg=name)
+
+
 @pytest.mark.parametrize('paged', [False, True], ids=['dense', 'paged'])
 def test_a_local_draft_layer_caches_its_window_alone(source, paged):
     """A local draft layer's cached context holds its window's places alone (row 13541): its stores are
     `window` slots long, a ring unpaged even where the target's cache is paged (pages of 64 slots, which
     no window of 16 divides), where a global layer's hold the decoder's capacity, or the pages the target
     names; the cached draft is opened and drafts."""
-    import dataclasses
-
     model = source.model if not paged else source.model.clone(
         kv_cache=dataclasses.replace(source.model.kv_cache or KVCache(), page_size=64))
     _, opened = model.apply(source.variables, SHAPE[0], method='init_draft_cache', mutable=['cache'])
