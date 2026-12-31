@@ -41,6 +41,15 @@ _log = logging.getLogger(__name__)
 _late_policy_warned = False
 
 
+def _write_xla_flags(updated: str) -> None:
+    """Write `XLA_FLAGS` (clearing the variable when empty) and refresh `_UNPARSED`/`_UNOPENED`."""
+    if updated:
+        os.environ['XLA_FLAGS'] = updated
+    else:
+        os.environ.pop('XLA_FLAGS', None)
+    _seen()
+
+
 def apply_xla_flags(flags: str | None) -> None:
     """Append flags to XLA_FLAGS, which XLA parses at its first use of its debug options.
 
@@ -51,8 +60,7 @@ def apply_xla_flags(flags: str | None) -> None:
     """
     if not flags:
         return
-    os.environ['XLA_FLAGS'] = _xla_flags.appended(os.environ.get('XLA_FLAGS', ''), flags)
-    _seen()
+    _write_xla_flags(_xla_flags.appended(os.environ.get('XLA_FLAGS', ''), flags))
 
 
 _UNPARSED: str | None = None
@@ -225,17 +233,25 @@ def xla_flag(name: str) -> str | None:
     return _xla_flags.flag(os.environ.get('XLA_FLAGS', ''), name)
 
 
+def _policy_default(name: str) -> str | None:
+    """The single value Dew's policy (`_POLICY` / `_CUDA_POLICY`) appends for `name`, or None."""
+    setting = _POLICY.get(name) or _CUDA_POLICY.get(name)
+    return None if setting is None else _xla_flags.flag(setting, name)
+
+
 def run_flag(name: str) -> str | None:
     """The value the run itself names for `--<name>` in XLA_FLAGS (`xla_flag`), None where it names none or
-    holds the setting `keep_roundings` appended there (`APPLIED`, inherited by a process `import dew`
-    started): an option a program's compiler options may take over
-    (`dew.nn.kernels.options.compiler_options`), where a flag the run named wins, though it is Dew's own
-    value."""
-    value = xla_flag(name)
-    policy = _POLICY.get(name) or _CUDA_POLICY.get(name)
-    applied = (name in (_environment.read(APPLIED) or "").split() and policy is not None
-               and _xla_flags.flag(policy, name) == value)
-    return None if value is None or applied else value
+    holds only the single setting `keep_roundings`/`graph_loops` appended there (`APPLIED`, inherited by a
+    process `import dew` started): an option a program's compiler options may take over
+    (`dew.nn.kernels.options.compiler_options`), where a flag the run named or appended wins, though it
+    carries Dew's own value."""
+    values = _occurrences(os.environ.get('XLA_FLAGS', '')).get(f"--{name}", [])
+    if not values:
+        return None
+    default = _policy_default(name)
+    sole_default = (name in (_environment.read(APPLIED) or "").split() and default is not None
+                    and values == [default])
+    return None if sole_default else values[-1]
 
 
 def _apply_policy(policy: Mapping[str, str]) -> None:
@@ -244,6 +260,30 @@ def _apply_policy(policy: Mapping[str, str]) -> None:
         if xla_flag(name) is None:
             apply_xla_flags(setting)
             os.environ[APPLIED] = " ".join(sorted({*(_environment.read(APPLIED) or "").split(), name}))
+
+
+def _strip_policy(policy: Mapping[str, str]) -> None:
+    """Remove each provenance-tagged Dew default occurrence in `policy` (always the first occurrence, since
+    `_apply_policy` appends only when unset) from `XLA_FLAGS` and `APPLIED`, refreshing `_seen()` and leaving
+    any unmarked caller pin or later caller-appended override intact."""
+    applied = set((_environment.read(APPLIED) or "").split())
+    to_check = applied & policy.keys()
+    if not to_check:
+        return
+    flags = os.environ.get("XLA_FLAGS", "")
+    changed = False
+    for name in to_check:
+        target = _policy_default(name)
+        if flags and target is not None:
+            flags, removed = _xla_flags.without_first(flags, name, target)
+            changed = changed or removed
+    if changed:
+        _write_xla_flags(flags)
+    remaining = sorted(applied - to_check)
+    if remaining:
+        os.environ[APPLIED] = " ".join(remaining)
+    else:
+        os.environ.pop(APPLIED, None)
 
 
 def keep_roundings() -> None:
@@ -322,9 +362,13 @@ def graph_loops() -> None:
     kinds) when opening XLA's CUDA backend (`opens_cuda`), unless the run named the kinds: outside one, each
     trip's predicate is read back to the host before the next trip launches, the GPU idle meanwhile
     (row 15421, row 21577). Records provenance in `APPLIED` so child processes distinguish Dew's default from
-    an explicit user pin."""
-    if not backend_open() and opens_cuda():
+    an explicit user pin and strip inherited Dew defaults when settling a non-CUDA environment (row 21659)."""
+    if backend_open():
+        return
+    if opens_cuda():
         _apply_policy(_CUDA_POLICY)
+    else:
+        _strip_policy(_CUDA_POLICY)
 
 
 ASYNC_DISPATCH = "PJRT_GPU_ENABLE_ASYNC_DISPATCH"
