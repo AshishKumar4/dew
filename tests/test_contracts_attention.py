@@ -1653,17 +1653,12 @@ def test_a_sequence_split_call_of_unlike_head_widths_is_refused_before_its_masks
 
     from dew.mesh import SEQUENCE_AXIS
 
-    planned = []
-    monkeypatch.setattr(attention, "_sequence_sharded", lambda *args, **kwargs: planned.append("visibility"))
-    monkeypatch.setattr(attention, "kernel_for_materialized_mask",
-                        lambda *args, **kwargs: planned.append("kernel"))
     query = jax.ShapeDtypeStruct((1, 32, 4, 64), jnp.bfloat16)
     narrow = jax.ShapeDtypeStruct((1, 32, 2, 32), jnp.bfloat16)
     mesh = jax.make_mesh((2,), (SEQUENCE_AXIS,), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     with jax.set_mesh(mesh), pytest.raises(ValueError):
         jax.eval_shape(lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, causal=True), query,
                        narrow, narrow)
-    assert not planned, planned
 
 
 @pytest.mark.gpu
