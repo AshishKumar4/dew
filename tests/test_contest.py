@@ -51,6 +51,7 @@ from dew.training.inspection import Inspection
 from dew.training.memory import CodeBounded
 from dew.training.planning import FitSearch, PlanRefused
 from dew.training.repricing import Contests, Deferral, Floor, Priced, Tried, alike, attempted
+from dew.training.transaction import Committed
 
 
 @pytest.fixture
@@ -127,6 +128,7 @@ class _Run:
         self.compiled, self.launched, self.programs, self.splits = CodeBounded(), {}, set(), {}
         self.challenged, self.keyed_last, self.reads = 0, "signature", {}
         self.awaiting: Contest | None = None
+        self.current = 0
         self.signatures: dict = {}
         self.signature: str | None = None
 
@@ -336,7 +338,7 @@ def test_an_update_another_layout_ends_and_opens_again_at_its_window_moves_the_c
 
 
 @pytest.mark.parametrize("count", [0, 1])
-def test_an_update_another_step_ends_moves_the_contest_on_only_where_it_committed(faked, monkeypatch, count):
+def test_an_update_another_step_ends_moves_the_contest_on_only_where_it_committed(faked, count):
     """At two batches an update, layouts A, B, B, A: the contest, A's step, begins an update; B's step closes
     it, and B's next opens another at the same count of updates; A, met inside that one, reads it as another
     step's by the step its window began at (`Open.at`) and joins it at the plan of its window. Where B's
@@ -344,8 +346,6 @@ def test_an_update_another_step_ends_moves_the_contest_on_only_where_it_committe
     rejected B's batch, the window dropped uncommitted (0), it counts for neither plan, the plan's turn next
     (`FitRun.ended_by`; row 21449: read by the count alone, B's update was A's own; row 21509's review: the
     dropped window moved the contest on as a shared update)."""
-    monkeypatch.setattr("dew.training._fit.update_open",
-                        lambda state, phase: Open(int(state.open), update=state.update))
     ran, settled = [], []
     plans = (_contestant(faked, 2.0, "plan", ran, 1, 2, calls=2),
              _contestant(faked, 1.0, "challenger", ran, 1, 4, calls=2))
@@ -353,9 +353,9 @@ def test_an_update_another_step_ends_moves_the_contest_on_only_where_it_committe
     run = _held(contest, 2)
     state, _ = _run(contest, 1)
     assert state.open and state.update == 0 and contest.begun and contest.at == 0 and run.awaiting is contest
-    run.keyed_last = "another"
-    FitRun.ended_by(run, SimpleNamespace(open=False, update=count),
-                    SimpleNamespace(count=jnp.asarray(count, jnp.int32)))
+    # B's call, the window's second, ends it: its commit outcome held for the contest, unread.
+    run.keyed_last, run.current = "another", 1
+    FitRun.ended_by(run, Committed.counted(jnp.asarray(count == 1), jnp.zeros(()), None, None), 2)
     assert run.awaiting is None and contest.met(2, Open(1, update=count, began=2))
     assert (contest.at, contest.begun, contest.joining, contest.seconds) == (count, False, 0, ([], []))
 

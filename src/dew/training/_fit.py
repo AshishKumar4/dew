@@ -92,7 +92,7 @@ from dew.telemetry.records import EvaluationFailed
 from dew.training._lowering import LaunchedStep, launched_step
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
-from dew.training.contest import Contest, branched, dropped
+from dew.training.contest import Contest, branched
 from dew.training.cooldown import Branch, Cooldowns
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
@@ -1075,19 +1075,18 @@ class FitRun:
         self.keyed_last = key
         return key, opened
 
-    def ended_by(self, state: TrainState, committed: Committed | None) -> None:
-        """Past a call of another step than the contest whose update stands open (`awaiting`), where that
-        call ended the update, its outcome, the call's own, kept for the contest to move on by as it next
-        meets the run's state (`Contest.met`): a window it dropped uncommitted counts for neither plan, one
-        it committed moves the contest on untimed (row 21509's review: a window another step's rejected
-        closing attempt dropped moved the contest on as a shared update). Read in a round of the pool's
-        (`update_open`), every process past the same call."""
+    def ended_by(self, committed: Committed | None, accumulation: int) -> None:
+        """Past the run's call of another step than the contest whose update stands open (`awaiting`), the
+        commit outcome of the call that ends that update, the `accumulation`th from its first, a rejected
+        attempt's among them (`window_stepped`), held unread for the contest to move on by as it next meets
+        the run's state (`Contest.met`): a window it dropped uncommitted counts for neither plan, one it
+        committed moves the contest on untimed (row 21509's review: a window another step's rejected closing
+        attempt dropped moved the contest on as a shared update)."""
         contest = self.awaiting
         if contest is None or (owner := contest.owner()) is None or self.keyed_last == owner[1]:
             return
-        opened = update_open(state, "a contest's update another step ran")
-        if not opened or opened.at != contest.within:
-            self.awaiting, contest.dropped_by = None, dropped(committed)
+        if self.current - contest.opened_at == accumulation - 1:
+            self.awaiting, contest.closed_by = None, committed
 
     def placing(self, phases: PhasePasses) -> Reads:
         """What placement reads a batch's mask by (`shard_batch`'s `reads`): the mask of the step of the batch
