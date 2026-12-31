@@ -1099,12 +1099,6 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     return gathered_over_many(((x, spec, reduced, dtype, copy),), axes)[0]
 
 
-def _picked_spec(parts: Sequence, keep: Collection[str]) -> jax.sharding.PartitionSpec:
-    return jax.sharding.PartitionSpec(*(
-        None if not (ax := tuple(a for a in mesh_axes(e) if a in keep)) else ax[0] if len(ax) == 1 else ax
-        for e in parts))
-
-
 def gathered_over_many(requests: Sequence[tuple], axes: str | Collection[str]) -> tuple[jax.Array, ...]:
     """Batch `gathered_over` in one `shard_map` and one `_narrow_move` span per mapped axis set."""
     if not requests:
@@ -1122,15 +1116,17 @@ def gathered_over_many(requests: Sequence[tuple], axes: str | Collection[str]) -
         if not reduced or not stacked:
             out[pos] = jax.sharding.reshard(placed, kept_axes(aligned, (explicit - dropped).__contains__))
             continue
-        parts = spec_partitions(jax.typeof(placed).sharding.spec, x.ndim)
+        placed_spec = jax.typeof(placed).sharding.spec
+        parts = spec_partitions(placed_spec, x.ndim)
         retained = {a for e in parts if set(mesh_axes(e)) & stacked_set
                     for a in mesh_axes(e) if a not in stacked_set}
         mapped = frozenset(stacked_set | retained)
         dt = None if dtype is None or not narrower(jnp.dtype(dtype), placed.dtype) else jnp.dtype(dtype)
         grouped.setdefault(mapped, []).append((
             pos, placed, None if copy is None else jax.sharding.reshard(copy, lying),
-            _picked_spec(parts, mapped), _picked_spec(parts, retained).update(reduced=frozenset(stacked)),
-            _picked_spec(parts, stacked_set), dt))
+            mapped_part(placed_spec, mapped),
+            mapped_part(placed_spec, retained).update(reduced=frozenset(stacked)),
+            mapped_part(placed_spec, stacked_set), dt))
     for mapped, entries in grouped.items():
         owns, dts = tuple(e[5] for e in entries), tuple(e[6] for e in entries)
         narrow_at = tuple(i for i, dt in enumerate(dts) if dt is not None)

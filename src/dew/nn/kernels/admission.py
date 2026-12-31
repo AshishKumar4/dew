@@ -214,8 +214,9 @@ class SlotTicket:
         self._leaves = None
 
     def _release_locked(self) -> bool:
-        """Release this ticket's counters while the caller holds `_CHANGED` and wake waiters even if the
-        post-release RSS sample fails; return whether it changed."""
+        """Release this ticket's counters while the caller holds `_CHANGED`, invalidate `_rss_baseline`
+        without sampling host memory (keeping release strictly non-fallible outside collective agreement),
+        and wake waiters; return whether it changed."""
         if self._released:
             return False
         self._released = True
@@ -229,16 +230,13 @@ class SlotTicket:
         else:
             self._slots._waited -= 1
         self._slots._reserved = max(0, self._slots._reserved - self._reserved)
-        try:
-            if self._slots._total_active() == 0:
-                self._slots._reset_wave_if_idle_locked()
-            elif self._slots._process_memory is not None:
-                # Clear the pre-release baseline before sampling so a transient sampler failure never lets a
-                # subsequent admission credit this retired compile's retained pages against a live sibling.
-                self._slots._rss_baseline = None
-                self._slots._rss_baseline = self._slots._process_memory()
-        finally:
-            _woken()
+        if self._slots._total_active() == 0:
+            self._slots._reset_wave_if_idle_locked()
+        else:
+            # Invalidate the pre-release baseline without sampling `_process_memory()` so release never fails
+            # outside collective agreement; the next agreed admission refreshes it in `_fits_budget_locked()`.
+            self._slots._rss_baseline = None
+        _woken()
         return True
 
     def release(self) -> None:
