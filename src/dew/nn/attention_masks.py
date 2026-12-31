@@ -791,12 +791,13 @@ def visibility_rows(*, segment_ids=None, key_value_seq_lengths=None, key_value_s
 
 def _query_plan(named: list) -> jax.sharding.NamedSharding | None:
     """The one placement of a call's bounds `[B, Q]`: its rows and its queries as the arrays `named` (each
-    beside the name of each of its dimensions, `rows`, `queries` or None) lie on an Explicit mesh
-    (`mesh.named_partitions`: an axis the rows take the queries take no more), None off one. Where `spans`
-    lays each query's index, slot and documents."""
+    beside the name of each of its dimensions, `rows`, `queries` or None) lie on an Explicit mesh, each split
+    as the first array splitting it splits it, an axis the rows take the queries' no more
+    (`mesh.named_partitions`' `first`, the placement every read of the bounds takes, `sharding.row_shards`),
+    None off one. Where `spans` lays each query's index, slot and documents."""
     from dew.mesh import named_partitions
 
-    found = named_partitions(named, ("rows", "queries"))
+    found = named_partitions(named, ("rows", "queries"), first=True)
     if found is None:
         return None
     mesh, entries = found

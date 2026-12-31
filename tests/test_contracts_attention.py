@@ -430,32 +430,37 @@ def test_an_explicit_calls_documents_are_read_on_each_devices_own_rows_as_off_an
 
 
 @pytest.mark.mesh(devices=8)
-def test_a_row_map_of_operands_split_on_overlapping_axes_takes_each_axis_once():
-    """`sharding.row_shards` of a key-side table `[B, K]` whose rows two Explicit axes split (data and
-    sequence) beside entries `[B, Q]` whose queries two split (sequence and context), reading each query's
-    entry of its row's table: the rows split as the table splits them and the queries over the context axis
-    the rows leave them (`mesh.named_partitions`' first rule, each axis placing the first name that holds
-    it), so the map runs on each device's own rows and queries, its read the unplaced one."""
+def test_a_cross_calls_keys_on_overlapping_axes_are_read_on_each_devices_own_rows_and_queries():
+    """A causal cross call's key spans (`key_spans`) on an Explicit mesh of data, sequence and context, its
+    key documents' rows split over data and sequence and its query documents' queries over sequence and
+    context, and their reads (`dense`, `reads`): its bounds lie at one placement, each axis placing the first
+    dimension that names it (the rows on data and sequence, the queries on the context the rows leave),
+    which every read takes, each device reading its own rows and queries, as the call off any mesh does."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    from dew.nn import sharding
+    from dew.nn.documents import CrossDocuments
 
-    rng = np.random.default_rng(21482)
-    table = jnp.asarray(rng.integers(0, 100, (4, 16)), jnp.int32)
-    at = jnp.asarray(rng.integers(0, 16, (4, 8)), jnp.int32)
+    rng = np.random.default_rng(21481)
+    rows, queries, keys = 4, 8, 16
+    query_documents = jnp.asarray(np.sort(rng.integers(1, 4, (rows, queries)), axis=1), jnp.int32)
+    key_documents = jnp.asarray(np.sort(rng.integers(1, 4, (rows, keys)), axis=1), jnp.int32)
+
+    def read(query_documents, key_documents):
+        spans = attention_masks.key_spans(queries, keys, True, None,
+                                          CrossDocuments(query_documents, key_documents))
+        return attention_masks.dense(spans), attention_masks.reads(spans)
+
+    alone = read(query_documents, key_documents)
     mesh = jax.make_mesh((2, 2, 2), ("data", "sequence", "context"), (AxisType.Explicit,) * 3)
-
-    def read(table, at):
-        return sharding.row_shards(lambda table, at: jnp.take_along_axis(table, at, axis=1), table, at,
-                                   sides=(("rows", None), ("rows", "queries")), out=("rows", "queries"))
-
+    by_query = NamedSharding(mesh, PartitionSpec(None, ("sequence", "context")))
+    by_row = NamedSharding(mesh, PartitionSpec(("data", "sequence"), None))
     with jax.set_mesh(mesh):
-        placed = (jax.device_put(table, NamedSharding(mesh, PartitionSpec(("data", "sequence"), None))),
-                  jax.device_put(at, NamedSharding(mesh, PartitionSpec(None, ("sequence", "context")))))
+        placed = jax.device_put(query_documents, by_query), jax.device_put(key_documents, by_row)
         found = jax.jit(read)(*placed)
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(jnp.take_along_axis(table, at, axis=1)))
-    assert found.sharding.is_equivalent_to(
-        NamedSharding(mesh, PartitionSpec(("data", "sequence"), "context")), 2), found.sharding
+    for got, expected in zip(found, alone, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+        assert got.sharding.is_equivalent_to(
+            NamedSharding(mesh, PartitionSpec(("data", "sequence"), "context")), got.ndim), got.sharding
 
 
 @pytest.mark.mesh(devices=4)
