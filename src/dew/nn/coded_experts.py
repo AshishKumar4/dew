@@ -20,13 +20,14 @@ from dew.nn.coded_rows import (
     CodedRows,
     ExpertForms,
     RoundedRows,
+    expert_projections,
     formed_in,
     fp8_bank_product,
     fp8_share,
     projection_form,
 )
 from dew.nn.derivatives import Realization, Statement, bind, straight_through
-from dew.nn.expert_parameters import EXPERT_AXES, Layered
+from dew.nn.expert_parameters import EXPERT_AXES, Layered, recipe_takes_experts
 from dew.nn.expert_routes import Gathered, _scattered, gathered
 from dew.nn.expert_rules import parted_rows, ruled
 from dew.nn.expert_shares import block_shares, gated_shares, on_shares, summed_shares, whole_blocks
@@ -44,7 +45,7 @@ from dew.nn.moe import (
     adapted_rows,
     expert_projection,
 )
-from dew.nn.numerics import projection_role
+from dew.nn.numerics import projection_role, refuse_recipe
 from dew.nn.precision import at_least_fp32
 from dew.nn.residuals import Residual
 
@@ -177,7 +178,18 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     products apart is answered there, no launch planned, each product then its own selector's
     (`generation.consumed`), as the layer's own `implementation` names them first (`moe._named`). Where a mesh
     splits MXFP8 banks into shares of whole blocks of the hidden features, each device runs the layer over its
-    own (`_block_shares`), `partial` there the axes the down product's sums are added over."""
+    own (`_block_shares`), `partial` there the axes the down product's sums are added over. A quantization's
+    rule over the layer's grouped products or a recipe over its packed banks (`expert_rules.ruled`), or a
+    recipe taking a projection whose rows the release rounds, is refused before any realization is chosen,
+    the launches over the codes taking none of them, the layer's own `implementation` naming its products
+    first (`moe._named`), as each product's own check reads it."""
+    with _named(implementation):
+        ruled(kernels)
+    with projection_role("experts"):
+        for name, kernel in zip(expert_projections(activation), kernels, strict=True):
+            stack = kernel.stack if isinstance(kernel, Layered) else kernel
+            if projection_form(forms, name) is not None and recipe_takes_experts(stack):
+                refuse_recipe(f"the mixture's expert_inputs ({forms})", *stack.shape[-2:])
     plain = _plain_rows(x, compute)
     if adapted is None and forms == "mxfp8" and (shares := _block_shares(kernels)) is not None:
         def own(x, gate, up, down, sizes, compute, implementation, precision, activation, limit, landed, *,

@@ -358,9 +358,10 @@ GATE_CAP, UP_CAP = 4.0, 25.0
 """The caps of the SiTU gating Inkling 2's experts, the release that stores NVFP4 or MXFP8 banks."""
 
 
-def _experts(form: str, x, weights, indices, gate, up, down, coded=None):
+def _experts(form: str, x, weights, indices, gate, up, down, coded=None, *, down_rounded: bool = True):
     """vLLM's quantized experts: each token's row rounded once, its gate and up products in its dtype, the
-    gated activation rounded again, and the down rows summed in fp32. Inkling 2's, SiTU's, take the routing
+    gated activation rounded again (read as it is where not `down_rounded`: a release storing its down
+    projections unconverted), and the down rows summed in fp32. Inkling 2's, SiTU's, take the routing
     weight in fp32, round to the rows' dtype and are coded from that (activation.py's `_situ`, line 79:
     `(((gate * sigmoid) * up) * gamma).to(tl.bfloat16)`); an FP8 release's are SwiGLU's, weighed after. An
     NVFP4 row's values follow its weight, their scale its own largest's, so the weight's derivative is their
@@ -392,7 +393,9 @@ def _experts(form: str, x, weights, indices, gate, up, down, coded=None):
             taken = jax.lax.stop_gradient(weight)
             hidden, landed = hidden * taken, weight / taken
     hidden = hidden.astype(x.dtype)
-    out = (wide(product(hidden, down[chosen])) * landed).reshape(*indices.shape, -1)
+    lowered = (product(hidden, down[chosen]) if down_rounded
+               else jnp.einsum('...d,...dn->...n', wide(hidden), wide(down[chosen])).astype(x.dtype))
+    out = (wide(lowered) * landed).reshape(*indices.shape, -1)
     return jnp.sum(out, axis=1).astype(x.dtype)
 
 
@@ -403,19 +406,28 @@ def _experts(form: str, x, weights, indices, gate, up, down, coded=None):
         pytest.param(form, held, 'exchange', marks=pytest.mark.mesh(devices=2))
         for form, held in (('mxfp8', 'dense'), ('mxfp8', 'launched'), ('nvfp4', 'launched'))),
     *(pytest.param('mxfp8', 'launched', routed, marks=pytest.mark.mesh(devices=2))
-      for routed in ('tensor', 'tensor, each projection named'))])
+      for routed in ('tensor', 'tensor, each projection named', 'own experts')),
+    pytest.param('mxfp8', 'launched', 'own experts and tensor', marks=pytest.mark.mesh(devices=4)),
+    pytest.param('mxfp8', 'launched', 'own experts of split rows', marks=pytest.mark.mesh(devices=4))])
 def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     """A layer whose release declares its experts' inputs quantized, its banks dense or packed as the release
     stores them, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing
     weight, which the combine takes; MXFP8's powers of two do not, so the hidden rows take it before their
-    rounding: the rows on their device, under a capacity or none, exchanged between two, or the hidden
-    features split by a tensor axis into shares of whole blocks, whose down sums are added before they round.
+    rounding: the rows on their device, under a capacity or none, exchanged between two, the hidden features
+    split by a tensor axis into shares of whole blocks, whose down sums are added before they round, or rows
+    no batch axis divides, every device's whole, each device projecting its own experts' under an expert
+    axis, alone or beside a tensor axis, or rows the expert axis splits beside an fsdp axis splitting the
+    experts too, each device projecting its own rows' routes to its own experts over fsdp, their routing
+    weights handed in beside them.
     An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over
     its rows' codes (`coded_launches.CODED`), here as those launches' own meaning. A packed layer's input and
     routing weights take their gradients either way, each token's routes summed wide and rounded once. Its
     format named for each of its projections alike is its one format, launched and split alike."""
     # Six routes a token: added in bfloat16, their cotangents' roundings show past the check.
-    experts, width, inner, tokens, chosen = 8, 256, 256, 48, 6
+    experts, width, inner, chosen = 8, 256, 256, 6
+    # Rows no batch axis divides, or that the expert axis alone does beside fsdp.
+    tokens = {'own experts': 47, 'own experts and tensor': 47, 'own experts of split rows': 46}.get(
+        routed_by, 48)
     named, routed_by = routed_by.endswith('each projection named'), routed_by.split(',')[0]
     forms = dict.fromkeys(('gate_proj', 'up_proj', 'down_proj'), form) if named else form
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=forms,
@@ -455,9 +467,11 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
         del banks
         return _experts(form, x, routed, indices, *values)
 
-    devices = 2 if routed_by in ('exchange', 'tensor') else 1
-    mesh = (MeshSpec(tensor=devices) if routed_by == 'tensor' else MeshSpec(expert=devices)).build(
-        jax.devices()[:devices])
+    axes = {'exchange': {'expert': 2}, 'tensor': {'tensor': 2}, 'own experts': {'expert': 2},
+            'own experts and tensor': {'expert': 2, 'tensor': 2},
+            'own experts of split rows': {'expert': 2, 'fsdp': 2}}.get(routed_by, {'expert': 1})
+    devices = int(np.prod(list(axes.values())))
+    mesh = MeshSpec(**axes).build(jax.devices()[:devices])
     with (jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(),
           nn.logical_axis_rules(DEFAULT_RULES),
           generation.assumed('sm103') if held == 'launched' else contextlib.nullcontext()):
@@ -704,6 +718,13 @@ def test_a_load_rounds_the_fp8_inputs_its_release_declares(source, form, tmp_pat
         named = dataclasses.replace(declared, model=declared.model.with_expert_inputs(dict.fromkeys(
             declared.model.sparse_layers, dict.fromkeys(('gate_proj', 'up_proj', 'down_proj'), form))))
         assert set(named.export()) == set(stored)
+
+        def specs(model):
+            types = model.per_layer_types
+            return model.layer_specs(types, model.layer_kinds(types), model.layer_mixer)
+
+        # One spelling a layer: its spec, so the runs its layers scan in, the one format's.
+        assert specs(named.model) == specs(declared.model)
     ids = jnp.asarray(np.random.default_rng(0).integers(0, declared.model.vocab_size, (2, 12)), jnp.int32)
     computed = []
     for name, loaded in (('declared', declared), ('alone', alone)):
@@ -809,6 +830,59 @@ def test_a_recipe_taking_experts_refuses_a_model_that_rounds_their_inputs():
         under('experts')
 
 
+@pytest.mark.parametrize('named', [False, True], ids=['one format', 'each projection named'])
+def test_an_expert_layer_launched_over_its_codes_refuses_a_rule_or_a_recipe_over_it(named):
+    """On a Blackwell an MXFP8 release's expert layer launches over its rows' codes (`coded_launches`), its
+    format stated once or projection by projection alike, and takes neither a quantization's rule over its
+    grouped products nor a recipe over its experts, both of which those launches would ignore: each is
+    refused before the launches or the products apart are chosen (`expert_rules.ruled`), as each product
+    apart refuses them."""
+    qwix = pytest.importorskip('qwix')
+    experts, width, inner, tokens = 8, 256, 256, 16
+    forms = dict.fromkeys(('gate_proj', 'up_proj', 'down_proj'), 'mxfp8') if named else 'mxfp8'
+    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=forms,
+                      activation=Situ(GATE_CAP, UP_CAP), dtype=jnp.bfloat16)
+    rng = np.random.default_rng(0x642)
+    banks = {name: {'kernel': formats.MxFp8Bank.of(jnp.asarray(rng.standard_normal((experts, *shape)),
+                                                               jnp.bfloat16))}
+             for name, shape in (('gate_proj', (width, inner)), ('up_proj', (width, inner)),
+                                 ('down_proj', (inner, width)))}
+    given = (jnp.ones((tokens, width), jnp.bfloat16), jnp.full((tokens, 2), 0.5, jnp.float32),
+             jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32))
+
+    def traced(model):
+        return jax.make_jaxpr(lambda *given: model.apply({QUANTIZATION: banks}, *given))(*given)
+
+    ruled = qwix.quantize_model(layer, qwix.QtProvider([
+        qwix.QtRule(module_path='.*', op_names=('ragged_dot',), weight_qtype=jnp.int8)]))
+    recipe = Numerics(DTYPE_PRESETS['bf16-mixed'],
+                      low_precision=LowPrecision(recipe='nvfp4', roles=('experts',)))
+    with generation.assumed('sm103'):
+        assert _rows_coded(traced(layer)) == 2
+        with pytest.raises(RuleRefused):
+            traced(ruled)
+        with run_precision(recipe), pytest.raises(RecipeRefused):
+            traced(layer)
+
+
+def test_an_expert_layer_naming_xla_takes_a_rule_over_its_dense_banks_whatever_the_run_names():
+    """A Qwix rule over an expert layer's grouped products, its banks dense and its rows rounded to FP8,
+    under a run naming Rime's grouped launch: the layer's own `implementation='xla'` names its products first
+    (`moe._named`), so the rule's product, XLA's, is taken, as each product apart takes it."""
+    qwix = pytest.importorskip('qwix')
+    experts, width, inner, tokens = 4, 256, 256, 8
+    layer = qwix.quantize_model(ExpertMLP(
+        num_experts=experts, hidden_features=inner, out_features=width, input_format='fp8_128',
+        implementation='xla', dtype=jnp.bfloat16), qwix.QtProvider([
+            qwix.QtRule(module_path='.*', op_names=('ragged_dot',), weight_qtype=jnp.int8)]))
+    given = (jnp.ones((tokens, width), jnp.bfloat16), jnp.full((tokens, 2), 0.5, jnp.float32),
+             jnp.asarray(np.stack([np.arange(2) + at % 3 for at in range(tokens)]), jnp.int32))
+    variables = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width,
+                          dtype=jnp.bfloat16).init(jax.random.key(0), *given)
+    with generation.chosen(grouped_matmul='rime'):
+        jax.make_jaxpr(lambda *given: layer.apply(variables, *given))(*given)
+
+
 def _fp8_bank(rng, depth: int, width: int, count: int | None = None):
     """`count` weights `[depth, width]` as an FP8 release stores them, its blocks 128 inputs deep under fp32
     scales of thirty magnitudes, and as its load packs them, stacked where there are several."""
@@ -836,16 +910,24 @@ SIZES = pytest.mark.parametrize('width, inner', [(256, 256), (300, 200)], ids=['
 
 
 @SIZES
-@pytest.mark.parametrize('form, devices', [('fp8_128', 1), *(
-    pytest.param(form, 2, marks=pytest.mark.mesh(devices=2)) for form in ('fp8_128', 'fp8'))])
-def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inner, form, devices):
-    """An expert layer whose banks are an FP8 release's own codes under its fp32 scales, and its input's
-    gradient, on par with vLLM's arithmetic (check 1): each block's fp32 sum of the codes' products times its
-    row's scale and its column's, one expert no token chose, an odd count of tokens; its banks whole, or
-    split over a tensor axis, whose shares end on a block or within one, or within a row of one scale."""
+@pytest.mark.parametrize('form, devices, axis, rounds', [
+    ('fp8_128', 1, 'tensor', 'every'), ('fp8_128', 1, 'tensor', 'gate and up'), *(
+        pytest.param(form, 2, axis, rounds, marks=pytest.mark.mesh(devices=2)) for form, axis, rounds in (
+            ('fp8_128', 'tensor', 'every'), ('fp8', 'tensor', 'every'), ('fp8_128', 'expert', 'every'),
+            ('fp8_128', 'tensor', 'gate and up')))])
+def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inner, form, devices, axis,
+                                                                     rounds):
+    """An expert layer whose banks are an FP8 release's own codes under its fp32 scales, and its input's and
+    routing weights' gradients, on par with vLLM's arithmetic (check 1): each block's fp32 sum of the codes'
+    products times its row's scale and its column's, one expert no token chose, an odd count of tokens; its
+    banks whole, split over a tensor axis, whose shares end on a block or within one, or within a row of one
+    scale, or split by an expert axis under the global dispatch, each device multiplying the rows its own
+    experts are routed. A release storing its down projections unconverted (`modules_to_not_convert`) rounds
+    its gate and up projections' rows alone, its down projections reading the hidden rows as they are."""
     experts, tokens, chosen = 6, 47, 2
-    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
-                      dtype=jnp.bfloat16)
+    forms = form if rounds == 'every' else {'gate_proj': form, 'up_proj': form}
+    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=forms,
+                      dtype=jnp.bfloat16, dispatch='global' if axis == 'expert' else 'auto')
     choice = np.random.default_rng(5)
     indices = jnp.asarray(np.stack([choice.permutation(experts - 1)[:chosen] for _ in range(tokens)]),
                           jnp.int32)
@@ -857,28 +939,36 @@ def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inne
         rows, moved = (jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16) for _ in range(2))
         # Each bank's columns of one size, so no product overflows bf16.
         banks = {name: _fp8_bank(rng, *sizes, experts) for name, sizes in names.items()}
-        return rows, {name: dataclasses.replace(bank, scales=bank.scales / np.abs(bank.scales).max(
-            axis=-2, keepdims=True) / 448) for name, bank in banks.items()}, moved
+        banks = {name: dataclasses.replace(bank, scales=bank.scales / np.abs(bank.scales).max(
+            axis=-2, keepdims=True) / 448) for name, bank in banks.items()}
+        if rounds != 'every':
+            # The down projections stored as their values, which the load holds as they are.
+            banks['down_proj'] = _values(banks['down_proj'], jnp.bfloat16).astype(jnp.bfloat16)
+        return rows, routed, banks, moved
 
     def pulled(run):
-        def both(x, banks, moved):
-            out, pull = jax.vjp(functools.partial(run, banks), x)
+        def both(x, routed, banks, moved):
+            out, pull = jax.vjp(lambda x, routed: run(banks, x, routed), x, routed)
             return out, *pull(moved)
         return both
 
-    def dew(banks, x):
-        held = {name: {'kernel': bank} for name, bank in banks.items()}
-        return layer.apply({QUANTIZATION: held}, x, routed, indices)
+    def dew(banks, x, routed):
+        packed = {name: {'kernel': bank} for name, bank in banks.items() if isinstance(bank, formats.Fp8Bank)}
+        dense = {name: {'kernel': bank} for name, bank in banks.items() if name not in packed}
+        return layer.apply({QUANTIZATION: packed, **({'params': dense} if dense else {})}, x, routed, indices)
 
-    def stated(banks, x):
-        return _experts(form, x, routed, indices, *(_values(banks[name], x.dtype) for name in names))
+    def stated(banks, x, routed):
+        values = (bank if not isinstance(bank, formats.Fp8Bank) else _values(bank, x.dtype)
+                  for bank in (banks[name] for name in names))
+        return _experts(form, x, routed, indices, *values, down_rounded=rounds == 'every')
 
-    mesh = MeshSpec(tensor=devices).build(jax.devices()[:devices])
+    mesh = MeshSpec(**{axis: devices}).build(jax.devices()[:devices])
     with jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(), nn.logical_axis_rules(
             DEFAULT_RULES):
         run = jax.jit(pulled(dew))
         assert_as_exact(run, jax.jit(pulled(stated)), draw,
-                        f'{form} rows, banks of {width} and {inner}, {devices} devices', seeds=16)
+                        f'{form} rows, {rounds} rounded, banks of {width} and {inner}, {devices} devices '
+                        f'on {axis}', seeds=16)
 
 
 @SIZES
@@ -1004,18 +1094,22 @@ def test_an_fp8_banks_product_declaring_half_sums_multiplies_its_values():
     np.testing.assert_array_equal(np.asarray(pull(jnp.ones_like(out))[0]), np.full((tokens, depth), width))
 
 
-@pytest.mark.parametrize('devices', [1, pytest.param(2, marks=pytest.mark.mesh(devices=2))])
+@pytest.mark.parametrize('devices, axis', [(1, 'tensor'), *(
+    pytest.param(2, axis, marks=pytest.mark.mesh(devices=2)) for axis in ('tensor', 'expert'))])
 @pytest.mark.parametrize('target', ['sm90', 'sm103'])
 @pytest.mark.parametrize('rule', [None, 'another', '.*'], ids=['unquantized', 'another ruled', 'ruled'])
-def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target, devices, rule):
+def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target, devices, axis, rule):
     """On a Hopper and on a Blackwell every product of an expert layer over an FP8 release's codes is Rime's
     launch over the codes and their fp32 scales, each device's over its share where a tensor axis splits
-    the banks, and none is decoded for XLA's, its gradient taken too: alike in a model Qwix quantizes by a
-    rule over another layer, whose products' interception passes them by. A rule over the layer's own grouped
-    products, whose quantized kernel a launch over codes would ignore, is refused."""
-    experts, width, inner, tokens, shape = 8, 1024, 2048, 16, jax.ShapeDtypeStruct
+    the banks, or over its own experts where an expert axis splits them and the global dispatch multiplies
+    rows no batch axis divides where they lie, and none is decoded for XLA's, its gradient taken too: alike
+    in a model Qwix quantizes by a rule over another layer, whose products' interception passes them by. A
+    rule over the layer's own grouped products, whose quantized kernel a launch over codes would ignore, is
+    refused."""
+    experts, width, inner, shape = 8, 1024, 2048, jax.ShapeDtypeStruct
+    tokens = 15 if axis == 'expert' else 16
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format='fp8_128',
-                      dtype=jnp.bfloat16)
+                      dtype=jnp.bfloat16, dispatch='global' if axis == 'expert' else 'auto')
 
     def bank(depth, out):
         return {'kernel': formats.Fp8Bank(shape((experts, out, depth), jnp.float8_e4m3fn),
@@ -1035,7 +1129,7 @@ def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target
         return out, jax.vjp(call, x)[1](out)
 
     banks = {'gate_proj': bank(width, inner), 'up_proj': bank(width, inner), 'down_proj': bank(inner, width)}
-    mesh = generation.gpu_mesh(MeshSpec(tensor=devices).build(jax.devices()[:devices]), target)
+    mesh = generation.gpu_mesh(MeshSpec(**{axis: devices}).build(jax.devices()[:devices]), target)
     refused = pytest.raises(RuleRefused) if rule == '.*' else contextlib.nullcontext()
     with (refused, generation.assumed(target), jax.sharding.use_abstract_mesh(mesh) if devices > 1 else
           contextlib.nullcontext(), nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes):

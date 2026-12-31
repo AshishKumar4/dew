@@ -84,10 +84,10 @@ from .expert_parameters import (
     Layered,
     _layered,
     _parameter_specs,
-    _read_parameter,
+    _read_parameters,
     _read_wide,
     banks_placed_over,
-    over_experts,
+    expert_bank,
     own_split,
     recipe_takes_experts,
 )
@@ -130,7 +130,8 @@ from .kernels import formats, gemm, generation, projections, xla_products
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, WEIGHT_SUM_EPSILON, RouterCase, RouterForm, routed
 from .kernels.selection import select
-from .numerics import projection_role, recipe_role, refuse_recipe
+from .numerics import projection_role, recipe_role
+from .own_experts import own_projects
 from .parameters import stored_param
 from .pass_rules import RowWeights, weighed_rows
 from .precision import (
@@ -1380,7 +1381,9 @@ def expert_dispatch[Parameters](
     gathered every layer's 256 experts, 24.4% of its time). `dispatch='global'` routes the tokens where they
     are, in a `shard_map` that holds them as the residual stream does, so each device runs its own rows
     through every expert on device-local rows, as the Pallas kernels need (MaxText's
-    `sparse_matmul_route_and_compute`).
+    `sparse_matmul_route_and_compute`). Where an axis splitting the experts' banks splits none of the rows
+    (rows no batch axis divides, or a batch axis's share no other divides), each of its devices projects its
+    rows through its own experts alone, their outputs summed once (`own_experts.OwnExperts`).
     `'exchange'` is expert parallelism with the exchange's axes manual: each device sends each shard owning
     experts its slots' rows in one `ragged_all_to_all` and takes them back in another (`_exchange_shard`),
     keeping every slot; a combined dispatch's tokens each once to each shard holding any of its experts, its
@@ -1580,14 +1583,6 @@ _stored_primal = bind(Statement("test_a_stored_expert_primal_holds_every_order",
                       Realization(_stored, kind=KernelGlue(), schedule=_formed, differentiated_meaning=True))
 
 
-def expert_bank(axes: LogicalAxes | None) -> bool:
-    """Whether a parameter of logical `axes` is an expert bank, `[experts, in, out]` (`EXPERT_AXES`, GPT
-    OSS's, value experts'): what an expert dispatch reads, each projection rounding it to the dispatch's
-    compute dtype as it reads it, so a gather of it moves that dtype's bits alone (`sharding.narrowly`);
-    its biases and a packed bank's scales keep their storage precision."""
-    return axes is not None and len(axes) == 3 and axes[0] == 'exp'
-
-
 def _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes, *,
                     groups: int, gathered_project, combined: bool, dropped: bool, mesh,
                     outer_rows: RowPlacement) -> Projected:
@@ -1675,6 +1670,10 @@ def _dispatched[Parameters](
     if pipeline_stages() > 1 and STAGE_AXIS not in mesh.manual_axes:
         split.add(STAGE_AXIS)
     if not split and mesh.size > 1:
+        # Rows every device holds whole: where axes split the experts' banks, each device projects its own
+        # experts' rows, else each product maps its banks' shares itself.
+        project, gathered_project = own_projects(project, gathered_project, parameters, parameter_axes,
+                                                 num_experts, groups, output_dtype, mesh)
         return _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes,
                                groups=groups, gathered_project=gathered_project, combined=combined,
                                dropped=capacity is not None, mesh=mesh, outer_rows=outer_rows)
@@ -1683,9 +1682,11 @@ def _dispatched[Parameters](
     explicit = manual <= set(mesh.explicit_axes)
     stored, experts = _parameter_specs(parameters, parameter_axes, manual, explicit=explicit)
     held = jax.tree.unflatten(jax.tree.structure(parameters), stored)
-    # Each leaf's narrowest read, a bank's the dispatch's compute dtype (`expert_bank`).
-    reads = [output_dtype if expert_bank(axes) else None for axes in parameter_axes]
-    owned = [num_experts // shards if exchanging and over_experts(axes) else None for axes in parameter_axes]
+    if not exchanging:
+        # The banks' experts split by axes the map leaves, which split none of its rows: each device of them
+        # projects its own experts' rows.
+        project, gathered_project = own_projects(project, gathered_project, parameters, parameter_axes,
+                                                 num_experts, groups, output_dtype, mesh, manual)
     inner = _dispatch_inner(exchanging, combined, experts, stored, project, groups=groups, axes=axes,
                             output_dtype=output_dtype, capacity=capacity, gathered_project=gathered_project,
                             wire=wire, wire_dtype=wire_dtype)
@@ -1701,8 +1702,6 @@ def _dispatched[Parameters](
     dispatch_rep = (*outer_rows.replicated, *sorted(map_rep))
 
     def body(x, indices, parameters, input_weights, initial, sizes, ordinals):
-        specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
-        leaves = jax.tree.leaves(parameters, is_leaf=_layered)
         # Each product's current scales its own rows' as this device sees them (`expert_dispatch`): no
         # collective inside `project`, whose branches each device takes by its own rows, but a rule's over its
         # experts, whose statistics span each expert's rows on every device (`expert_rules.ruled_product`).
@@ -1712,9 +1711,8 @@ def _dispatched[Parameters](
               _cache.ROWS_SPLIT(new_value=rows_axes if order is None else order),
               with_row_axes(dispatch_var, replicated=dispatch_rep)):
             projected, observed = inner(
-                x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
-                                               [_read_parameter(*leaf, axes) for leaf in
-                                                zip(leaves, specs, reads, owned, strict=True)]),
+                x, indices, _read_parameters(parameters, held, parameter_axes, output_dtype,
+                                             num_experts // shards if exchanging else None, axes),
                 input_weights, **({} if sizes is None else {"sizes": sizes}),
                 **({} if initial is None else {"initial": initial}),
                 **({} if ordinals is None else {"ordinals": ordinals}))
@@ -2151,10 +2149,6 @@ class ExpertProjection(BankProjection):
         # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
         slots = tokens.slots if isinstance(tokens, Gathered) else None
         if self.input_format is not None:
-            stack = kernels[0].stack if isinstance(kernels[0], Layered) else kernels[0]
-            if recipe_takes_experts(stack):
-                with projection_role("experts"):
-                    refuse_recipe(f"the mixture's expert_inputs ({self.input_format})", *stack.shape[-2:])
             from .coded_experts import coded_experts
 
             return coded_experts(tokens, kernels, sizes, self.dtype, self.implementation, self.precision,

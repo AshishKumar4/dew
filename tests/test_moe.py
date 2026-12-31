@@ -333,6 +333,16 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     assert any(c.name == 'grouped_gmm' for c, _ in kernel_launches(served))
 
 
+def _layer_pulled(layer, weights, ids):
+    """`layer`'s output at its routes `weights` and `ids`, and its gradients of its parameters and input at
+    that output as their cotangent."""
+    def pulled(params, x):
+        out, pull = jax.vjp(lambda params, x: layer.apply({"params": params}, x, weights, ids), params, x)
+        return out, pull(out)
+
+    return pulled
+
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("axes", [{"tensor": 2}, {"fsdp": 2, "tensor": 2}], ids=["tensor", "fsdp and tensor"])
 def test_experts_a_tensor_axis_splits_compute_as_one_device_does_forward_and_back(axes):
@@ -355,9 +365,7 @@ def test_experts_a_tensor_axis_splits_compute_as_one_device_does_forward_and_bac
     weights = jnp.asarray(rng.uniform(size=(tokens, 2)), jnp.float32)
     params = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))["params"]
 
-    def pulled(params, x):
-        out, pull = jax.vjp(lambda params, x: layer.apply({"params": params}, x, weights, ids), params, x)
-        return out, pull(out)
+    pulled = _layer_pulled(layer, weights, ids)
 
     sizes = jnp.asarray([3, 0, 2, 1], jnp.int32)
     rows, bank, bias = (jnp.asarray(rng.integers(-3, 4, shape), jnp.bfloat16)
@@ -459,6 +467,200 @@ def test_experts_a_tensor_axis_splits_read_their_packed_nvfp4_shares_where_they_
             shape((tokens, 2), jnp.int32)).lower(lowering_platforms=("cuda",))
     packed = {route.kernel for route in routes if route.choice is generation.Choice.NVFP4}
     assert packed == {gemm.PACKED.name}, packed
+
+
+OWN_EXPERTS = pytest.mark.parametrize("axes", [
+    pytest.param({"expert": 2}, marks=pytest.mark.mesh(devices=2)),
+    pytest.param({"expert": 2, "tensor": 2}, marks=pytest.mark.mesh(devices=4)),
+    pytest.param({"expert": 2, "fsdp": 2}, marks=pytest.mark.mesh(devices=4))],
+    ids=["expert", "expert and tensor", "expert and fsdp"])
+"""An expert axis splitting the experts' banks, alone, beside a tensor axis splitting their hidden
+features, or beside an fsdp axis splitting them too, over rows its devices divide and no more: the
+rows split over the expert axis, each device's own over fsdp."""
+
+
+def _own_rows(axes: dict, odd: int) -> int:
+    """`odd` rows, which no batch axis divides, or one fewer beside fsdp, which the expert axis alone does."""
+    return odd - 1 if "fsdp" in axes else odd
+
+
+@OWN_EXPERTS
+@pytest.mark.parametrize("form", ["bf16", "nvfp4"])
+def test_experts_an_expert_axis_splits_launch_their_products_over_rows_every_device_holds(form, axes):
+    """A global dispatch over rows the axes splitting its banks by their experts leave whole (`OWN_EXPERTS`):
+    each device projects its own experts' rows (`own_experts.OwnExperts`), every product Rime's
+    grouped GEMM or the packed NVFP4 launch over its own banks or its share of them, none a placement's
+    refusal handed to XLA, which multiplied the banks the partitioner split."""
+    from flax import linen as nn
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels import formats, gemm, generation
+    from dew.training import MeshSpec
+
+    experts, width, hidden, tokens, shape = 8, 256, 256, _own_rows(axes, 15), jax.ShapeDtypeStruct
+    layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global")
+
+    def bank(depth: int, out: int) -> dict:
+        if form == "bf16":
+            return {"kernel": shape((experts, depth, out), jnp.bfloat16)}
+        return {"kernel": formats.NvFp4(shape((experts, out, depth // 8), jnp.uint32),
+                                        shape((experts, out, depth // 16), jnp.float8_e4m3fn),
+                                        shape((experts,), jnp.float32))}
+
+    banks = {name: bank(*((hidden, width) if name == "down_proj" else (width, hidden)))
+             for name in ("gate_proj", "up_proj", "down_proj")}
+
+    def drawn(banks, x, weights, ids):
+        def call(x):
+            return layer.apply({"params" if form == "bf16" else QUANTIZATION: banks}, x, weights, ids)
+
+        with moe.inference_exchanges():
+            out = call(x)
+        return out, jax.vjp(call, x)[1](out) if form == "bf16" else ()
+
+    devices = int(np.prod(list(axes.values())))
+    mesh = generation.gpu_mesh(MeshSpec(**axes).build(jax.devices()[:devices]), "sm90")
+    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
+          jax.default_matmul_precision("default"), nn.logical_axis_rules(DEFAULT_RULES),
+          generation.routes() as routes):
+        jax.jit(drawn).trace(
+            banks, shape((tokens, width), jnp.bfloat16), shape((tokens, 2), jnp.float32),
+            shape((tokens, 2), jnp.int32)).lower(lowering_platforms=("cuda",))
+    placed = [route for route in routes if route.refusal is not None and route.refusal.code == "placement"]
+    products = {route.kernel for route in routes
+                if route.choice in (generation.Choice.GROUPED_MATMUL, generation.Choice.NVFP4)}
+    assert not placed and products == ({"rime"} if form == "bf16" else {gemm.PACKED.name}), (placed, products)
+
+
+@OWN_EXPERTS
+def test_experts_an_expert_axis_splits_compute_over_rows_every_device_holds_as_one_device_does(axes):
+    """A global dispatch over rows the axes splitting its banks by their experts leave whole (`OWN_EXPERTS`):
+    each device projects its own experts' rows, and the layer's output and every gradient are one
+    device's."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.training import MeshSpec
+
+    experts, width, hidden, tokens = 8, 64, 128, _own_rows(axes, 31)
+    rng = np.random.default_rng(0x7F)
+    layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global")
+    x = jnp.asarray(rng.normal(size=(tokens, width)), jnp.bfloat16)
+    ids = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(size=(tokens, 2)), jnp.float32)
+    params = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))["params"]
+
+    pulled = _layer_pulled(layer, weights, ids)
+
+    whole = jax.jit(pulled)(params, x)
+    mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split = jax.jit(pulled)(params, x)
+    for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(split), jax.tree.leaves(whole),
+                                 strict=True):
+        assert_rows_near(np.asarray(got, np.float32).reshape(-1, got.shape[-1]),
+                         np.asarray(want, np.float32).reshape(-1, want.shape[-1]),
+                         jax.tree_util.keystr(path), scaled=2e-2)
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_adapters_dropout_over_each_devices_own_experts_draws_each_devices_own_mask():
+    """A global dispatch's own experts (`own_experts.OwnExperts`) under an adapter's dropout over their down
+    projections: a token every device holds routed to an expert of each of two devices, its experts and
+    their adapters alike and its routes weighed 1 and -1, so that the two cancel where their masks agree.
+    Each device draws its own mask over the rows it holds, at the same offsets as the other's, so the output
+    is the masks' difference; and the pullback reads the masks the forward drew: the output, linear in the
+    adapter's B, is its gradient's product with B."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.lora import LoRA
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.nn.sharding import LOW_RANK_FACTORS
+    from dew.training import MeshSpec
+
+    width, rng = 32, np.random.default_rng(0x5EED)
+
+    class Routed(nn.Module):
+        # The expert layer as a mixture holds it (`experts`), whose banks an adapter finds by that name.
+        @nn.compact
+        def __call__(self, x, weights, ids):
+            return moe.ExpertMLP(4, width, width, dtype=jnp.float32, dispatch="global", implementation="xla",
+                                 name="experts")(x, weights, ids)
+
+    layer = Routed()
+    x = jnp.asarray(rng.standard_normal((1, width)), jnp.float32)
+    ids, weights = jnp.asarray([[0, 2]], jnp.int32), jnp.asarray([[1.0, -1.0]], jnp.float32)
+    adapter = LoRA(rank=2, modules=("down_proj",), dropout=0.5).apply(
+        layer, nn.unbox(layer.init(jax.random.key(0), x, weights, ids)), key=1)
+
+    def alike(path, leaf):
+        # Every expert's matrices its first's, the bank's and the adapter's, the adapter's B drawn whole.
+        name = getattr(path[-1], "key", None)
+        if name == LOW_RANK_FACTORS[1]:
+            leaf = jnp.asarray(rng.standard_normal(leaf.shape), leaf.dtype)
+        return jnp.broadcast_to(leaf[:1], leaf.shape) if name in ("kernel", *LOW_RANK_FACTORS) else leaf
+
+    variables = jax.tree_util.tree_map_with_path(alike, adapter.variables)
+    moved = jnp.asarray(rng.standard_normal((1, width)), jnp.float32)
+
+    def run(params):
+        return adapter.model.apply({**variables, "params": params}, x, weights, ids,
+                                   rngs={"dropout": jax.random.key(2)})
+
+    def unadapted(params):
+        # The adapter's B zero: the layer's own routes, which cancel.
+        return jax.tree_util.tree_map_with_path(lambda path, leaf: jnp.zeros_like(leaf) if getattr(
+            path[-1], "key", None) == LOW_RANK_FACTORS[1] else leaf, params)
+
+    params = variables["params"]
+    with jax.set_mesh(MeshSpec(expert=2).build(jax.devices()[:2])), nn.logical_axis_rules(DEFAULT_RULES):
+        out, base = jax.jit(run)(params), jax.jit(run)(unadapted(params))
+        pulled = jax.jit(jax.grad(lambda params: jnp.sum(run(params) * moved)))(params)
+    np.testing.assert_array_equal(np.asarray(base), np.zeros_like(base))
+    assert np.abs(np.asarray(out)).max() > 0, out
+    b = [(leaf, grad) for (path, leaf), grad in zip(
+        jax.tree_util.tree_leaves_with_path(params), jax.tree.leaves(pulled), strict=True)
+        if getattr(path[-1], "key", None) == LOW_RANK_FACTORS[1]]
+    assert b
+    assert_rows_near(np.asarray([[sum(float(jnp.sum(leaf * grad)) for leaf, grad in b)]]),
+                     np.asarray([[float(jnp.sum(out * moved))]]), "the output by B's gradient", scaled=1e-5)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_tokens_routes_to_two_devices_own_experts_add_their_gradient_before_it_rounds():
+    """A global dispatch over a row every device holds, its experts split over an expert axis: a token's
+    routes to experts of two devices each give its gradient a part, added before their one rounding, so
+    where two large parts cancel, the small one beside them is the gradient, which a device's part rounded
+    to bf16 by itself has lost."""
+    from flax import linen as nn
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.nn.expert_parameters import EXPERT_AXES
+    from dew.training import MeshSpec
+
+    bank = jnp.broadcast_to(jnp.eye(128, dtype=jnp.bfloat16), (4, 128, 128))
+    ids = jnp.asarray([[0, 1, 2]], jnp.int32)
+    moved = jnp.zeros((1, 3, 128), jnp.bfloat16).at[0, :, 0].set(jnp.asarray([1, 2.0**-12, -1], jnp.bfloat16))
+
+    def project(rows, sizes, experts, kernel):
+        return moe.expert_projection(rows, kernel, sizes, jnp.bfloat16, "auto", None), ()
+
+    def dispatched(x):
+        out, _ = moe.expert_dispatch(project, x, ids, bank, [EXPERT_AXES["gate_proj"]], num_experts=4,
+                                     dispatch="global", output_dtype=jnp.bfloat16)
+        return out
+
+    with jax.set_mesh(MeshSpec(expert=2).build(jax.devices()[:2])), nn.logical_axis_rules(DEFAULT_RULES):
+        back = jax.jit(lambda x: jax.vjp(dispatched, x)[1](moved)[0])(jnp.ones((1, 128), jnp.bfloat16))
+    np.testing.assert_array_equal(np.asarray(back, np.float32)[0],
+                                  np.eye(128, dtype=np.float32)[0] * 2.0**-12)
 
 
 def test_router_pass_change_sm103_hlo_eliminates_knot_buffers_and_extra_gemms() -> None:

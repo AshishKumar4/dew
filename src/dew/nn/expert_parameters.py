@@ -5,7 +5,7 @@ exchange's rounds read through one widened value each."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -169,14 +169,17 @@ def over_experts(axes: LogicalAxes) -> bool:
 
 
 def banks_placed_over(parameters, parameter_axes: Sequence[LogicalAxes], axes: tuple[str, ...],
-                mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh) -> tuple[str, ...]:
+                mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh, mapped: Collection[str] = ()
+                ) -> tuple[str, ...]:
     """The leading part of `axes` (the rules' split of a dispatch's experts, `expert_routes.expert_axes`)
     every expert's own parameter (`over_experts`) holds its experts over as placed on `mesh`
     (`_parameter_specs`: as its type places it over Explicit axes, else as the rule table places its whole
     shape, a bank too small to split kept whole), split over it or held whole with its sum still to take
-    (`own_split`): the axes an exchange of their rows runs over, none where the layout keeps a bank whole."""
+    (`own_split`): the axes an exchange of their rows runs over, none where the layout keeps a bank whole.
+    Past the axes a map over the dispatch's rows holds (`mapped`), which reads its banks whole over them."""
     explicit = bool(axes) and set(axes) <= set(mesh.explicit_axes)
-    _, experts = _parameter_specs(parameters, parameter_axes, set(mesh.axis_names), explicit=explicit)
+    _, experts = _parameter_specs(parameters, parameter_axes, set(mesh.axis_names) - set(mapped),
+                                  explicit=explicit)
     held = len(axes)
     while held and any(own_split(entry, axes[:held]) is None for entry in experts):
         held -= 1
@@ -223,6 +226,28 @@ def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | Non
     narrow = (dtype if (isinstance(parameter, jax.Array) and jnp.issubdtype(parameter.dtype, jnp.floating)
                         and parameter.dtype.itemsize >= 2) else None)
     return _gathered(parameter, spec, held, narrow)
+
+
+def expert_bank(axes: LogicalAxes | None) -> bool:
+    """Whether a parameter of logical `axes` is an expert bank, `[experts, in, out]` (`EXPERT_AXES`, GPT
+    OSS's, value experts'): what an expert dispatch reads, each projection rounding it to the dispatch's
+    compute dtype as it reads it, so a gather of it moves that dtype's bits alone (`sharding.narrowly`);
+    its biases and a packed bank's scales keep their storage precision."""
+    return axes is not None and len(axes) == 3 and axes[0] == 'exp'
+
+
+def _read_parameters[Parameters](parameters: Parameters, held, parameter_axes: Sequence[LogicalAxes],
+                                  output_dtype: Dtype, own: int | None, axes: tuple[str, ...]) -> Parameters:
+    """`parameters` as a device of a dispatch's map over the `axes` its experts split over reads them, placed
+    there as `held` (`_parameter_specs`): each leaf by `_read_parameter`, a bank in the dispatch's compute
+    dtype (`expert_bank`), an expert's own at the device's `own` experts where it holds some (an exchange's,
+    or a global dispatch's over rows every device holds, `own_experts.OwnExperts`)."""
+    specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
+    leaves = jax.tree.leaves(parameters, is_leaf=_layered)
+    read = [_read_parameter(leaf, spec, output_dtype if expert_bank(each) else None,
+                            own if own is not None and over_experts(each) else None, axes)
+            for leaf, spec, each in zip(leaves, specs, parameter_axes, strict=True)]
+    return jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered), read)
 
 
 def _own_read(spec: P, own_experts: int | None, axes: tuple[str, ...]

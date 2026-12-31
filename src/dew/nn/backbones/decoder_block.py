@@ -431,16 +431,10 @@ class Mixture:
         rather than in its place: Gemma 4's parallel branch (`build`)."""
         return self.parallel
 
-    @property
-    def held_inputs(self) -> ExpertForms | tuple[ExpertForms, ...]:
-        """`expert_inputs` as it holds them (`coded_rows.expert_forms`), one for every sparse layer or one a
-        layer."""
-        stated = self.expert_inputs
-        return tuple(map(expert_forms, stated)) if isinstance(stated, tuple) else expert_forms(stated)
-
     def inputs_at(self, index: int) -> ExpertForms:
-        """The formats the decoder layer at `index` rounds its experts' inputs to (`expert_inputs`)."""
-        held = self.held_inputs
+        """The formats the decoder layer at `index` rounds its experts' inputs to (`expert_inputs`, held as
+        `coded_rows.expert_forms` holds them since construction)."""
+        held = self.expert_inputs
         return held[index] if isinstance(held, tuple) else held
 
     def fork_refusal(self) -> str | None:
@@ -519,7 +513,7 @@ class Mixture:
                 num_local_experts=self.experts, num_experts_per_tok=self.top_k,
                 implementation=self.implementation, dispatch=self.dispatch,
                 capacity_factor=self.capacity_factor, dtype=dtype, precision=precision)
-        held = self.held_inputs
+        held = self.expert_inputs
         inputs = None if isinstance(held, tuple) else held
         if self.parallel:
             return functools.partial(
