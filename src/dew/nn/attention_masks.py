@@ -554,13 +554,13 @@ def _coordinates_laid(plan: jax.sharding.NamedSharding | None, lengths, starts, 
     """`spans`' coordinates at its one placement `plan` (`_coordinate_laid` each), whichever split each was
     given, so a read of two (a group table at each query's place, validity beside the documents) meets them
     alike (row 21503)."""
-    lengths, starts = (_coordinate_laid(plan, x, ("rows",)) for x in (lengths, starts))
-    groups = tuple(_coordinate_laid(plan, x, ("rows", None)) for x in (block_groups, image_groups))
-    valid = _coordinate_laid(plan, valid, ("rows", "heads", None))
+    lengths, starts = (_coordinate_laid(plan, x, "row") for x in (lengths, starts))
+    groups = tuple(_coordinate_laid(plan, x, "keys") for x in (block_groups, image_groups))
+    valid = _coordinate_laid(plan, valid, "validity")
     if isinstance(runs, KeyBits):
-        runs = dataclasses.replace(runs, words=_coordinate_laid(plan, runs.words, ("rows", None, "queries")))
-    elif runs is not None:
-        runs = _coordinate_laid(plan, runs, ("rows", "queries", None, None)[4 - jnp.ndim(runs):])
+        runs = dataclasses.replace(runs, words=_coordinate_laid(plan, runs.words, "words"))
+    else:
+        runs = _coordinate_laid(plan, runs, "runs")
     return lengths, starts, *groups, valid, runs
 
 
@@ -800,26 +800,30 @@ def worded(bits: jax.Array, words: int) -> jax.Array:
 
 def _named_ids(segment_ids, key_value_seq_lengths, key_value_seq_starts, block_groups, image_groups,
                key_valid, key_runs, places, query_slots) -> list:
-    """A call's visibility coordinates whose dimensions name its rows, each beside the name of each of its
-    dimensions (`_query_plan`'s): `rows` its first, `queries` a query side's (slots, a pair's query places
-    and documents, runs of keys and packed bits' words), None every other (a key's, a head's, a run's, a
-    word's): a row's lengths and starts of rank one (a scalar every row's), every id of rank two or more, and
-    a run list of rank three its queries' alone."""
+    """A call's visibility coordinates, each beside the name of each of its dimensions (`_query_plan`'s), as
+    their schema names them by rank (`_form`), which their placement reads alike (`_coordinates_laid`)."""
     documents = tuple(segment_ids) if isinstance(segment_ids, CrossDocuments) else (None, segment_ids)
     pair = places if isinstance(places, tuple) else (None, places)
-    named: list[tuple[jax.Array, tuple[str | None, ...]]] = [
-        (x, ("rows",)) for x in (key_value_seq_lengths, key_value_seq_starts)
-        if x is not None and jnp.ndim(x) >= 1]
-    named.extend((x, ("rows", side, *(None,) * (jnp.ndim(x) - 2)))
-                 for x, side in ((documents[0], "queries"), (documents[1], None), (block_groups, None),
-                                 (image_groups, None), (key_valid, None), (query_slots, "queries"),
-                                 (pair[0], "queries"), (pair[1], None))
-                 if x is not None and jnp.ndim(x) >= 2)
-    if isinstance(key_runs, KeyBits):
-        named.append((key_runs.words, ("rows", None, "queries")))
-    elif key_runs is not None and jnp.ndim(key_runs) >= 3:
-        named.append((key_runs, ("rows", "queries", None, None)[4 - jnp.ndim(key_runs):]))
-    return named
+    packed = isinstance(key_runs, KeyBits)
+    coordinates = ((key_value_seq_lengths, "row"), (key_value_seq_starts, "row"), (documents[0], "queries"),
+                   (documents[1], "keys"), (block_groups, "keys"), (image_groups, "keys"),
+                   (key_valid, "validity"), (query_slots, "queries"), (pair[0], "queries"), (pair[1], "keys"),
+                   (key_runs.words if packed else key_runs, "words" if packed else "runs"))
+    return [(x, _form(kind, jnp.ndim(x))) for x, kind in coordinates if x is not None]
+
+
+def _form(kind: str, ndim: int) -> tuple[str | None, ...]:
+    """The names of a visibility coordinate's `ndim` dimensions by its `kind` (row 21518), its trailing ones
+    where it has fewer: a row's lengths or starts (`row`, `[B]`, a scalar every row's), a key side (`keys`,
+    `[B, K]` or every row's `[K]`), a query side (`queries`, `[B, Q]`), key validity (`validity`, `[K]`,
+    `[B, K]` or by query head `[B, H, K]`), runs of keys (`runs`, `[B, Q, R, 2]`, `[Q, R, 2]` or `[R, 2]`)
+    and packed bits' words (`words`, `[B, W, Q]`): `rows`, `queries` and a query head's `heads` (as they
+    lie, `_spec_on`), None a key's, a run's or a word's, the one schema of the spans' plan and placement."""
+    if ndim == 0:
+        return ()
+    return {"row": ("rows",), "keys": ("rows", None), "queries": ("rows", "queries"),
+            "validity": ("rows", "heads", None) if ndim == 3 else ("rows", None),
+            "runs": ("rows", "queries", None, None), "words": ("rows", None, "queries")}[kind][-ndim:]
 
 
 def visibility_rows(*, segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None,
@@ -828,7 +832,8 @@ def visibility_rows(*, segment_ids=None, key_value_seq_lengths=None, key_value_s
     """The batch shared by the visibility coordinates (`_named_ids`)."""
     named = _named_ids(segment_ids, key_value_seq_lengths, key_value_seq_starts, block_groups, image_groups,
                        key_valid, key_runs, places, query_slots)
-    return int(np.broadcast_shapes(*(jnp.shape(x)[:1] for x, names in named if names[0] == "rows"), (1,))[0])
+    return int(np.broadcast_shapes(*(jnp.shape(x)[:1] for x, names in named if names[:1] == ("rows",)),
+                                   (1,))[0])
 
 
 def _query_plan(named: list) -> jax.sharding.NamedSharding | None:
@@ -876,18 +881,14 @@ def _laid(plan: jax.sharding.NamedSharding | None, x: jax.Array,
     return jax.sharding.reshard(x, jax.sharding.NamedSharding(plan.mesh, spec))
 
 
-def _coordinate_laid(plan: jax.sharding.NamedSharding | None, x, names: tuple[str | None, ...]):
-    """A call's coordinate `x` (None for none) at `plan` (`_laid`), its dimensions named by the leading
-    `names` its rank holds, as `_named_ids` names them: a row's lengths `("rows",)`, a key side
-    `("rows", None)`, a key side by query head `("rows", "heads", None)` (the heads as they lie, `_spec_on`),
-    runs of keys `("rows", "queries", None, None)`; one of fewer dimensions than its rows and a second (a key
-    side every row shares, `[K]`, a scalar length) as it is."""
+def _coordinate_laid(plan: jax.sharding.NamedSharding | None, x, kind: str):
+    """A call's coordinate `x` of `kind` (None for none) at `plan` (`_laid`), its dimensions named as its
+    schema names them by rank (`_form`): a key side every row shares `[K]` whole over its keys, as a key
+    side of each row's is."""
     if x is None:
         return None
     x = jnp.asarray(x)
-    if x.ndim < min(len(names), 2):
-        return x
-    return _laid(plan, x, names[:x.ndim])
+    return _laid(plan, x, _form(kind, x.ndim))
 
 
 def _sides_laid(plan: jax.sharding.NamedSharding | None,

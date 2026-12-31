@@ -530,6 +530,40 @@ def test_a_calls_validity_by_query_head_keeps_its_heads_split_beside_its_laid_do
     assert found.sharding.is_equivalent_to(placed, found.ndim), found.sharding
 
 
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("layout", ["every row's keys along data", "each row's keys along tensor"])
+def test_a_calls_validity_of_either_rank_is_laid_at_the_spans_placement(layout):
+    """Row 21518: a causal call's key validity every row shares `[K]` split over data, or each row's `[B, K]`
+    with its keys split over tensor, beside documents whose rows data splits, on an Explicit mesh of data
+    and tensor: the validity's keys are laid whole at the spans' placement (a key side's, by its rank), never
+    a rows axis on its keys nor its keys taken as a head's, and its mask and the valid keys' ids it reads are
+    the call's off any mesh, on each row's own devices."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(21518)
+    rows, length = 4, 16
+    documents = jnp.asarray(np.sort(rng.integers(1, 4, (rows, length)), axis=1), jnp.int32)
+    shared = layout.startswith("every")
+    valid = jnp.asarray(rng.random((length,) if shared else (rows, length)) < 0.8)
+
+    def read(documents, valid):
+        spans = attention_masks.key_spans(length, length, causal=True, sliding_window=None,
+                                          segment_ids=documents, key_valid=valid)
+        return attention_masks.dense(spans), spans.key_ids
+
+    alone = read(documents, valid)
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), (AxisType.Explicit,) * 2)
+    spec = PartitionSpec("data") if shared else PartitionSpec(None, "tensor")
+    with jax.set_mesh(mesh):
+        found = jax.jit(read)(jax.device_put(documents, NamedSharding(mesh, PartitionSpec("data"))),
+                              jax.device_put(valid, NamedSharding(mesh, spec)))
+    # The mask, and the valid keys' ids it reads, on each row's own devices, the keys whole.
+    laid = NamedSharding(mesh, PartitionSpec("data"))
+    for got, expected in zip(found, alone, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+        assert got.sharding.is_equivalent_to(laid, got.ndim), got.sharding
+
+
 @pytest.mark.parametrize("narrowing", ["causal", "causal window of 2", "window of 3"])
 @pytest.mark.parametrize("read", ["key spans", "key spans over runs of every key", "the dense mask"])
 def test_a_cross_calls_document_keys_count_in_index_order_past_other_keys_between_them(read, narrowing):
@@ -559,12 +593,15 @@ def test_a_cross_calls_document_keys_count_in_index_order_past_other_keys_betwee
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("read", ["the dense mask", "an xla call"])
+@pytest.mark.parametrize("read", ["the dense mask", "the dense mask from its key starts", "an xla call",
+                                  "an xla call from its key starts"])
 def test_a_causal_cross_calls_dense_mask_takes_its_documents_rows_split_unlike(read):
     """Row 21506: a causal cross call of no runs (its mask dense, `documents.cross_document_mask`, as an xla
     call builds it) on an Explicit mesh of data and sequence, its query documents' rows split over data and
-    its key documents' over sequence: the mask is the spans' own, the two sides laid at one placement, and it
-    and the call compute what they do off any mesh."""
+    its key documents' over sequence, or (row 21520) its tokens' and both documents' rows over data and its
+    key starts' over sequence: the mask is the spans' own, the two sides and the starts laid at one
+    placement (the dense route's mask and starts composed apart met on two splits), and it and the call
+    compute what they do off any mesh."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.documents import CrossDocuments, cross_document_mask
@@ -576,20 +613,30 @@ def test_a_causal_cross_calls_dense_mask_takes_its_documents_rows_split_unlike(r
     query = jnp.asarray(rng.normal(size=(rows, queries, 2, 16)), jnp.float32)
     key, value = (jnp.asarray(rng.normal(size=(rows, keys, 2, 16)), jnp.float32) for _ in range(2))
 
-    def computed(query_documents, key_documents):
+    starts = jnp.asarray([0, 2, 5, 1], jnp.int32)
+    started = read.endswith("starts")
+
+    def computed(query, key, value, query_documents, key_documents, starts):
+        documents = CrossDocuments(query_documents, key_documents)
         if read == "the dense mask":
-            return cross_document_mask(CrossDocuments(query_documents, key_documents), causal=True,
-                                       sliding_window=None)
+            return cross_document_mask(documents, causal=True, sliding_window=None)
+        if read.startswith("the dense mask"):
+            return cross_document_mask(documents, causal=True, sliding_window=None, starts=starts)
         return attention.scaled_dot_product_attention(
             query, key, value, segment_ids=query_documents, key_segment_ids=key_documents, causal=True,
-            implementation="xla")
+            key_value_seq_starts=starts if started else None, implementation="xla")
 
-    alone = computed(query_documents, key_documents)
+    alone = computed(query, key, value, query_documents, key_documents, starts)
     mesh = jax.make_mesh((2, 2), ("data", "sequence"), (AxisType.Explicit,) * 2)
     with jax.set_mesh(mesh):
         by_data, by_sequence = (NamedSharding(mesh, PartitionSpec(axis)) for axis in ("data", "sequence"))
-        found = jax.jit(computed)(jax.device_put(query_documents, by_data),
-                                  jax.device_put(key_documents, by_sequence))
+        # From its key starts: the tokens and both documents' rows along data, the starts' along sequence.
+        tokens = (query, key, value)
+        operands = (*((jax.device_put(x, by_data) for x in tokens) if started else tokens),
+                    jax.device_put(query_documents, by_data),
+                    jax.device_put(key_documents, by_data if started else by_sequence),
+                    jax.device_put(starts, by_sequence))
+        found = jax.jit(computed)(*operands)
     np.testing.assert_array_equal(np.asarray(found), np.asarray(alone))
 
 
