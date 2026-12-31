@@ -415,10 +415,10 @@ _READY_CLIENT: contextvars.ContextVar[Any] = contextvars.ContextVar("dew_ready_c
 
 @contextlib.contextmanager
 def ready_through(client) -> Iterator[None]:
-    """Within the block, this context's waits for the pool's first ready process (`first_ready`) tell, hear and
-    forget it through `client`, an object answering the jax.distributed client's key-value calls, such as
-    one that observes or holds the pool's own as it speaks: the process's client and every other agreement
-    stay as they are."""
+    """Within the block, this context's waits for the pool's first ready process (`first_ready`) tell,
+    hear and forget it through `client`, an object answering the jax.distributed client's key-value calls,
+    such as one that observes or holds the pool's own as it speaks: the process's client and every other
+    agreement stay as they are."""
     token = _READY_CLIENT.set(client)
     try:
         yield
