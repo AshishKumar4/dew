@@ -2165,9 +2165,11 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                   any(x is not None for x in (mask, bias, lengths, starts)))))
     if segment_ids is not None and not packed:
         if aligned:
-            inside = cross_document_mask(segment_ids, causal=causal, sliding_window=sliding_window)
+            # The call's key lengths and starts at the documents' one placement (row 21520).
+            inside = cross_document_mask(segment_ids, causal=causal, sliding_window=sliding_window,
+                                         lengths=lengths, starts=starts)
             mask = inside if mask is None else jnp.logical_and(mask, inside)
-            causal, sliding_window = False, None
+            causal, sliding_window, lengths, starts = False, None, None, None
         else:
             mask = with_documents(mask, segment_ids)
         # cuDNN takes the documents it runs no packed sequences of as their mask, an additive bias
@@ -2416,9 +2418,11 @@ def _sequence_sharded(query, key, shards: int, *, causal, sliding_window, mask, 
         return False, None, mask, None, True, None
     built = False
     if isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None):
-        aligned = cross_document_mask(segment_ids, causal=causal, sliding_window=sliding_window)
+        # The call's key lengths and starts at the documents' one placement (row 21520).
+        aligned = cross_document_mask(segment_ids, causal=causal, sliding_window=sliding_window,
+                                      lengths=lengths, starts=starts)
         mask = aligned if mask is None else jnp.logical_and(aligned, mask)
-        causal, sliding_window, segment_ids, built = False, None, None, True
+        causal, sliding_window, segment_ids, lengths, starts, built = False, None, None, None, None, True
     if starts is not None:
         mask, built = with_key_starts(mask, starts, keys), True
     if segment_ids is not None:

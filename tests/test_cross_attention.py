@@ -145,6 +145,31 @@ def idefics_block(wide: bool):
     return run
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_blocks_documents_split_unlike_its_contexts_find_each_tokens_context_on_its_own_rows():
+    """Row 21521: the block over a packed context whose call's documents (`CrossContext.queries`) an Explicit
+    data axis splits by row and whose context's documents (`segments`) an Explicit tensor axis splits by row,
+    a document of the call's with no context tokens beside two with: where each token joins its context's
+    read (`documents.holds_keys`, the spans' reads at one placement of both sides) and the block's output
+    are the call's off any mesh."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    x, context, params, _, _ = block_draw(21521)
+    lengths = jnp.full((B,), 4, jnp.int32)
+    queries = jnp.asarray([[1, 3, 2, 2, 0]] * B, jnp.int32)
+    segments = jnp.asarray([[1, 1, 2, 2, 0, 0, 0]] * B, jnp.int32)
+
+    def apply(queries, segments):
+        return BLOCK.apply({"params": params}, x, CrossContext(context, lengths, segments, queries))
+
+    alone = apply(queries, segments)
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), (AxisType.Explicit,) * 2)
+    with jax.set_mesh(mesh):
+        found = jax.jit(apply)(jax.device_put(queries, NamedSharding(mesh, PartitionSpec("data"))),
+                               jax.device_put(segments, NamedSharding(mesh, PartitionSpec("tensor"))))
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(alone))
+
+
 @attending("reference")
 @pytest.mark.parametrize("precision", ["float32", "bfloat16"])
 def test_the_block_computes_and_differentiates_as_idefics(precision):

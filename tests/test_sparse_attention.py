@@ -1097,11 +1097,11 @@ def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_sha
                                     "one row's entries along sequence"])
 def test_a_top_k_mask_of_scores_split_by_rows_and_queries_keeps_both_on_their_devices(layout):
     """`top_k_keys` of scores whose queries an Explicit sequence axis splits, alone or beside rows an Explicit
-    data axis splits (row 21505), traced with no mesh set (its rows mapped by `sharding.row_shards`, every
-    leading dimension named): each device searches its own rows and queries, the mask placed as the scores
-    are, the scores and the keep mask never gathered over the queries, and the unplaced call's bit for bit;
-    and one row of entries `[T]` the sequence axis splits, its k chosen among them all, never each shard's
-    own k as though its entries were rows."""
+    data axis splits (row 21505), traced with no mesh set (its rows mapped by `sparse_selection._rows_held`,
+    every leading dimension named): each device searches its own rows and queries, the mask placed as the
+    scores are, the scores and the keep mask never gathered over the queries, and the unplaced call's bit for
+    bit; and one row of entries `[T]` the sequence axis splits, its k chosen among them all, never each
+    shard's own k as though its entries were rows."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import generation
@@ -1125,6 +1125,35 @@ def test_a_top_k_mask_of_scores_split_by_rows_and_queries_keeps_both_on_their_de
     # The entries a row chooses among come whole to each device; its leading dimensions stay as they lie.
     laid = split if len(shape) > 1 else NamedSharding(mesh, PartitionSpec())
     assert mask.sharding.is_equivalent_to(laid, mask.ndim), mask.sharding
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("layout", ["scores along data beside a keep along tensor", "heads along tensor"])
+def test_a_top_k_mask_within_an_active_mesh_lays_its_operands_alike_and_keeps_every_leading_split(layout):
+    """Row 21519: `top_k_keys` within an active Explicit mesh of data and tensor (`jax.set_mesh`), as outside
+    one (`sparse_selection._rows_held`): scores `[B, Q, T]` whose rows data splits beside a keep whose rows
+    tensor splits, laid alike at the scores' split (the first splitting them), or scores `[B, Q, H, T]` whose
+    rows data splits and heads tensor splits: each device searches its own rows and heads, the mask placed
+    as the scores are, and the unplaced call's bit for bit."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import generation
+    from dew.nn.sparse_selection import top_k_keys
+
+    rng = np.random.default_rng(21519)
+    heads = layout.startswith("heads")
+    scores = rng.integers(-3, 4, (4, 6, 2, 160) if heads else (4, 6, 160)).astype(np.float32) / 2
+    keep = rng.random(scores.shape) < 0.6
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), (AxisType.Explicit,) * 2, devices=jax.devices()[:4])
+    by_scores = NamedSharding(mesh, PartitionSpec("data", None, "tensor") if heads else PartitionSpec("data"))
+    by_keep = by_scores if heads else NamedSharding(mesh, PartitionSpec("tensor"))
+    with generation.chosen(top_k="xla"):
+        unplaced = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
+        with jax.set_mesh(mesh):
+            mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(jax.device_put(scores, by_scores),
+                                                             jax.device_put(keep, by_keep))
+    np.testing.assert_array_equal(np.asarray(mask), np.asarray(unplaced))
+    assert mask.sharding.is_equivalent_to(by_scores, mask.ndim), mask.sharding
 
 
 @pytest.mark.mesh(devices=4)
