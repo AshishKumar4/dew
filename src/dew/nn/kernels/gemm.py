@@ -47,7 +47,7 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
 from dew._facts import Held
-from dew._rime.composites import packing as _rime_packing
+from dew._rime.composites.gemm import packing as _rime_packing
 from dew.nn import float_bits
 from dew.nn.copies import WideCopy
 from dew.nn.derivative_kinds import KernelGlue, Protected
@@ -141,7 +141,7 @@ from dew.nn.programs import narrow_reads, read_by
 from dew.nn.sharding import launched_whole, placed_zeros, rows_taken, varying_like
 
 if TYPE_CHECKING:
-    from dew._rime.composites import Quote
+    from dew._rime.composites.common import Quote
 
 
 def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | PackedBank | TernaryWeights | Bf16Window,
@@ -949,12 +949,12 @@ def _gradients_together(multiplied: tuple, indices: Sequence[int], products: tup
 @dataclasses.dataclass(frozen=True)
 class RimeRead:
     """How Rime's GEMM reads a word-packed matrix where it lies (`word_packed`): its words' `packing`
-    (`dew._rime.composites.packing`; None where its B is its own elements, each a lane), its element program
-    (`program(grouped=...)`'s canonical text, `dew._rime.hooks.program`: each depth's codes its lanes, its
-    sides the arrays `sides` makes of its bank's leaves past its words, each `[..., width, depth / span]`,
-    a bank's led by its group), and of A's rows where they too are read through one (`rows`, the program
-    the rows' elements are, None where they are bfloat16 as given). Its product is the decoded matrix's, a
-    scale the caller applies after it."""
+    (`dew._rime.composites.gemm.packing`; None where its B is its own elements, each a lane), its element
+    program (`program(grouped=...)`'s canonical text, `dew._rime.hooks.program`: each depth's codes its lanes,
+    its sides the arrays `sides` makes of its bank's leaves past its words, each `[..., width, depth / span]`,
+    a bank's led by its group), and of A's rows where they too are read through one (`rows`, the program the
+    rows' elements are, None where they are bfloat16 as given). Its product is the decoded matrix's, a scale
+    the caller applies after it."""
 
     packing: str | None
     program: Callable[..., str]
@@ -993,21 +993,21 @@ def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.A
     """`rows` (bfloat16, or as `read.rows` reads them; `gather`'s rows of them where given) times each group's
     matrix read from its words where they lie on Rime's GEMM (`RimeRead`), a stack's layer's from `first`
     where given, in fp32, frozen. Rime reads a bank's words and its read's `sides` from `first` in place."""
-    from dew._rime import composites as rime
+    from dew._rime.composites import gemm as rime_gemm
 
     rows = rows if read.rows is not None else rows.astype(jnp.bfloat16)
     words, *held = (jax.lax.stop_gradient(as_groups(each)) for each in (words, *sides))
     reads = {'prologue_a': read.rows, 'prologue_b': read.program(grouped=not dense),
              'prologue_b_packing': read.packing}
     if dense:
-        made = rime.gemm(rows, words[0], *(side[0] for side in held), output_dtype=jnp.dtype(jnp.float32),
-                         **reads)
+        made = rime_gemm.gemm(rows, words[0], *(side[0] for side in held),
+                              output_dtype=jnp.dtype(jnp.float32), **reads)
     else:
         tables = () if gather is None else (gather.astype(jnp.int32),)
-        made = rime.grouped_gmm(rows, words, group_offsets(sizes), *tables, *held,
-                                output_dtype=jnp.dtype(jnp.float32),
-                                gather_mode='gathered_rows' if tables else 'none',
-                                first=first, **reads)
+        made = rime_gemm.grouped_gmm(rows, words, group_offsets(sizes), *tables, *held,
+                                     output_dtype=jnp.dtype(jnp.float32),
+                                     gather_mode='gathered_rows' if tables else 'none',
+                                     first=first, **reads)
     assert isinstance(made, jax.Array), "an unpaired product has one output"
     return made
 
@@ -1042,7 +1042,7 @@ def _read_bank(rows, stored, scales, sizes, gather, first, *, read: RimeRead, de
 
 def _weight_only(rows, stored, scales, sizes, gather, first) -> jax.Array:
     """A grouped bank's native weight-only ABI takes byte scales before its gather table."""
-    from dew._rime import composites as rime
+    from dew._rime.composites import gemm as rime_gemm
 
     weights, blocks = (jax.lax.stop_gradient(as_groups(each)) for each in (stored, scales))
     packed = weights.dtype == jnp.uint32
@@ -1050,7 +1050,7 @@ def _weight_only(rows, stored, scales, sizes, gather, first) -> jax.Array:
         shape = (*weights.shape[:-1], weights.shape[-1] * weights.dtype.itemsize)
         weights = jax.lax.bitcast_convert_type(weights, jnp.uint8).reshape(shape)
     tables = () if gather is None else (gather.astype(jnp.int32),)
-    made = rime.grouped_gmm(
+    made = rime_gemm.grouped_gmm(
         rows.astype(jnp.bfloat16), weights, group_offsets(sizes),
         jax.lax.bitcast_convert_type(blocks, jnp.uint8), *tables,
         scale_mode="nvfp4_w" if packed else "mxfp8_w", output_dtype=jnp.dtype(jnp.float32),
@@ -1106,12 +1106,12 @@ class PackedCase:
     @functools.cached_property
     def packed(self) -> tuple[Callable, Quote]:
         """Compare the actual prologue and weight-only calls once, including any gather and first group."""
-        from dew._rime import composites as rime
+        from dew._rime.composites import common as rime_common
 
         read = functools.partial(_read_bank, read=self.read, dense=self.dense)
-        best = rime.quote_here(read, *self.operands)
+        best = rime_common.quote_here(read, *self.operands)
         if not self.dense:
-            native = rime.quote_here(_weight_only, *self.operands)
+            native = rime_common.quote_here(_weight_only, *self.operands)
             if native.beats(best):
                 return _weight_only, native
         return read, best
@@ -1454,18 +1454,18 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
 
     def launched(program, read):
         def launch(lhs, kernel, sizes, row_scales, column_scales, gather, first, *sides):
-            from dew._rime import composites as rime
+            from dew._rime.composites import gemm as rime_gemm
 
             # Rime reads 128×128 weight block scales directly (`input_tiled_scales = true`) when the last
             # axis holds `ceil(N / 128) != N`; only repeat for non-128 block widths or single-column N.
             columns = (column_scales if per == 1 or (per == 128 and kernel.shape[1] > 1)
                        else jnp.repeat(column_scales, per, axis=-1))
             table = () if gather is None else (gather.astype(jnp.int32),)
-            made = rime.grouped_gmm(lhs, kernel, group_offsets(sizes), row_scales.astype(jnp.float32),
-                                    columns.astype(jnp.float32), *table, *read(sides), first=first,
-                                    gather_mode='gathered_rows' if table else 'none',
-                                    scale_mode='step_scales_1x128', hook=program,
-                                    output_dtype=_scaled_stored(program, epilogue, dtypes))
+            made = rime_gemm.grouped_gmm(lhs, kernel, group_offsets(sizes), row_scales.astype(jnp.float32),
+                                         columns.astype(jnp.float32), *table, *read(sides), first=first,
+                                         gather_mode='gathered_rows' if table else 'none',
+                                         scale_mode='step_scales_1x128', hook=program,
+                                         output_dtype=_scaled_stored(program, epilogue, dtypes))
             return _scaled_outputs(made, sides, epilogue, program, dtypes, out_forms)
 
         return launch
@@ -1515,12 +1515,12 @@ def blockwise_fp8_kernel_gradient(lhs_t: jax.Array, rhs_t: jax.Array, group_bloc
     stored = jnp.dtype(out_dtype)
 
     def launch(lhs_t, rhs_t, group_blocks, row_scales, column_scales):
-        from dew._rime import composites as rime
+        from dew._rime.composites import gemm as rime_gemm
 
         # Rime's kernel gradient reads its operands' rows first, the cotangent's then the tokens'.
-        return rime.grouped_tgmm(lhs_t.T, rhs_t.T, group_offsets(group_blocks * SCALE_DEPTH),
-                                 row_scales.astype(jnp.float32), column_scales.astype(jnp.float32),
-                                 scale_mode='step_scales_1x128', output_dtype=stored)
+        return rime_gemm.grouped_tgmm(lhs_t.T, rhs_t.T, group_offsets(group_blocks * SCALE_DEPTH),
+                                      row_scales.astype(jnp.float32), column_scales.astype(jnp.float32),
+                                      scale_mode='step_scales_1x128', output_dtype=stored)
 
     def portable(*operands):
         return _blocks_summed(*operands).astype(stored)
@@ -1631,12 +1631,12 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
 
     def launched(lhs, rhs, prog, read_sides):
         def launch(lhs_codes, lhs_scales, rhs_codes, rhs_scales, group_blocks, *values):
-            from dew._rime import composites as rime
+            from dew._rime.composites import gemm as rime_gemm
 
-            summed = rime.grouped_tgmm(lhs_codes, rhs_codes, group_offsets(group_blocks * SCALE_DEPTH),
-                                       *laid_alike(lhs, lhs_scales, (rhs, rhs_scales)), *read_sides(values),
-                                       scale_mode=mode, hook=prog,
-                                       output_dtype=_scaled_stored(prog, epilogue.fn, (stored,)))
+            summed = rime_gemm.grouped_tgmm(lhs_codes, rhs_codes, group_offsets(group_blocks * SCALE_DEPTH),
+                                            *laid_alike(lhs, lhs_scales, (rhs, rhs_scales)),
+                                            *read_sides(values), scale_mode=mode, hook=prog,
+                                            output_dtype=_scaled_stored(prog, epilogue.fn, (stored,)))
             return finished(summed, values, in_kernel=prog is not None)
 
         return launch
@@ -1709,7 +1709,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
 
     def launched(lhs, matrices, paired_spec, program, read):
         def launch(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
-            from dew._rime import composites as rime
+            from dew._rime.composites import gemm as rime_gemm
 
             paired_args, gather_arg, ep_scale_args, side_args = _split_scaled_rest(
                 rest, paired_count, len(tables), ep_scale_count)
@@ -1721,15 +1721,15 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
                             'has_a_tensor_scale': native_scales, 'has_b_tensor_scale': native_scales,
                             'hook': program}
             if use_dense:
-                made = rime.gemm(lhs_codes, mat_codes[0], lhs_sc, mat_scs[0][0], *ep_scale_args,
-                                 *read(side_args), **stated)
+                made = rime_gemm.gemm(lhs_codes, mat_codes[0], lhs_sc, mat_scs[0][0], *ep_scale_args,
+                                      *read(side_args), **stated)
             elif has_paired:
                 made = paired_grouped_gmm(
                     lhs_codes, mat_codes, paired_args[0], group_offsets(group_blocks * SCALE_DEPTH),
                     lhs_sc, mat_scs[0], mat_scs[1], (*gather_arg, *ep_scale_args, *read(side_args)),
                     gather_mode='gathered_rows' if gather_arg else 'none', stated=stated)
             else:
-                made = rime.grouped_gmm(
+                made = rime_gemm.grouped_gmm(
                     lhs_codes, mat_codes, group_offsets(group_blocks * SCALE_DEPTH),
                     lhs_sc, *mat_scs, *gather_arg, *ep_scale_args, *read(side_args),
                     gather_mode='gathered_rows' if gather_arg else 'none', **stated)

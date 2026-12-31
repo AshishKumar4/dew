@@ -1061,7 +1061,7 @@ def _check_tp_scale_inputs_preserves_gathered_prologue():
     from jax.core import ShapedArray
     from jax.sharding import NamedSharding, PartitionSpec as P
 
-    from dew._rime import composites
+    from dew._rime.composites import gemm as rime_gemm
     from dew.mesh import DEFAULT_RULES
     from dew.nn import programs
     from dew.nn.expert_routes import Gathered
@@ -1108,13 +1108,13 @@ def _check_tp_scale_inputs_preserves_gathered_prologue():
     # `prologue_a` is declined rather than silently misindexing `weights[gather[slot]]` on `top_k=1`.
     for e in shard_eqns:
         inner = e.params["jaxpr"]
-        eqs = programs.equations(inner) if composites.ROUTED_PROLOGUE_A else inner.eqns
+        eqs = programs.equations(inner) if rime_gemm.ROUTED_PROLOGUE_A else inner.eqns
         bad = [eq for eq in eqs if eq.primitive.name == "gather"
                and any(isinstance(v.aval, ShapedArray) and v.aval.shape == (64, FEATURES)
                        for v in eq.outvars)]
         assert not bad, bad
     gmm2 = [c for c in kernel_calls(low2, unrun=True) if c.kind == "rime" and c.name == "grouped_gmm"]
-    if composites.ROUTED_PROLOGUE_A:
+    if rime_gemm.ROUTED_PROLOGUE_A:
         assert any('gather_mode = "gathered_rows"' in c.config and 'prologue_a =' in c.config
                    and 'routed_prologue_a = true' in c.config for c in gmm2), gmm2
     else:
@@ -1541,7 +1541,7 @@ def _check_train_2710_lora_and_scaled_contracts(ad_bf):
     assert float(grad_sc["params"]["up_proj"]["kernel"][0, 0, 0]) == expected_out, grad_sc
     # `pair_case` forwards `prologue` and its side specs so `GatedCase.launch_refusal()` reflects
     # `grouped_matmul` prologue admission (declined when `not ROUTED_PROLOGUE_A`, admitted on `rc.19+`).
-    from dew._rime import composites as rime_comp
+    from dew._rime.composites import gemm as rime_gemm
     from dew.nn.gated_mlp import grouped_case
     from dew.nn.kernels.hooks import Hook, Side
     from dew.nn.moe import _scaled
@@ -1557,7 +1557,7 @@ def _check_train_2710_lora_and_scaled_contracts(ad_bf):
     )
     with generation.assumed("sm103"):
         sc_refusal = sc_case.launch_refusal()
-    if not rime_comp.ROUTED_PROLOGUE_A:
+    if not rime_gemm.ROUTED_PROLOGUE_A:
         assert sc_refusal is not None, "row-addressed gathered prologue must refuse without ROUTED_PROLOGUE_A"
     else:
         assert sc_refusal is None, sc_refusal

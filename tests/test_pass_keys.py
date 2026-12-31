@@ -677,11 +677,11 @@ def test_rime_reads_a_later_passs_two_sources_apart_as_the_reference_reads_them_
 
 
 def test_a_decode_step_carried_from_another_caches_keys_reads_both_as_one():
-    """A decode step over a second cache's keys carried from its step over a first's (`composites.Carried`
+    """A decode step over a second cache's keys carried from its step over a first's (`rime_attention.Carried`
     of the first's log-sum-exp, a total of one and its output; `attention_decode_direct`'s and
     `attention_decode_split`'s `carried`, the split's merge folding it): one launch or several merged, it
     computes, as exactly, the step over both caches' keys as one, its sinks the first's alone."""
-    from dew._rime import composites
+    from dew._rime.composites import attention as rime_attention
     from dew._rime.composites.attention import LOG2E
 
     scale, lengths = 32 ** -0.5, (16, 8)
@@ -698,22 +698,22 @@ def test_a_decode_step_carried_from_another_caches_keys_reads_both_as_one():
 
     def apart(query, caches, sinks):
         (first_keys, first_values), (keys, values) = caches
-        first = composites.DecodeCache(first_keys, first_values)
-        out, lse = composites.attention_decode_direct(query, first, full(lengths[0]), scale=scale,
-                                                      sinks=sinks)
-        carried = composites.Carried(lse / LOG2E, jnp.ones_like(lse), out)
-        cache = composites.DecodeCache(keys, values)
-        return (composites.attention_decode_direct(query, cache, full(lengths[1]), scale=scale,
-                                                   carried=carried)[0],
-                composites.attention_decode_split(query, cache, full(lengths[1]), scale=scale, splits=2,
-                                                  carried=carried))
+        first = rime_attention.DecodeCache(first_keys, first_values)
+        out, lse = rime_attention.attention_decode_direct(query, first, full(lengths[0]), scale=scale,
+                                                          sinks=sinks)
+        carried = rime_attention.Carried(lse / LOG2E, jnp.ones_like(lse), out)
+        cache = rime_attention.DecodeCache(keys, values)
+        return (rime_attention.attention_decode_direct(query, cache, full(lengths[1]), scale=scale,
+                                                       carried=carried)[0],
+                rime_attention.attention_decode_split(query, cache, full(lengths[1]), scale=scale, splits=2,
+                                                      carried=carried))
 
     def joined(query, caches, sinks):
         (first_keys, first_values), (keys, values) = caches
-        cache = composites.DecodeCache(jnp.concatenate([first_keys, keys], axis=1),
-                                       jnp.concatenate([first_values, values], axis=1))
-        out, _ = composites.attention_decode_direct(query, cache, full(sum(lengths)), scale=scale,
-                                                    sinks=sinks)
+        cache = rime_attention.DecodeCache(jnp.concatenate([first_keys, keys], axis=1),
+                                           jnp.concatenate([first_values, values], axis=1))
+        out, _ = rime_attention.attention_decode_direct(query, cache, full(sum(lengths)), scale=scale,
+                                                        sinks=sinks)
         return out, out
 
     def truth(query, caches, sinks):

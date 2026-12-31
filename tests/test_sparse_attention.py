@@ -313,12 +313,12 @@ def test_a_selection_of_no_keys_packs_no_word():
 
 
 def test_a_packing_sets_each_keys_bit_as_its_entrys_choice():
-    """Rime's packing of a selection's keys (`composites.packed_bits`, a GPU's own launch: row 17106, XLA's
+    """Rime's packing of a selection's keys (`rime_rows.packed_bits`, a GPU's own launch: row 17106, XLA's
     packing took 6.13 ms of a B200's QSA step at 32768 queries), its meaning here, over blocks a launch fills
     in part (100 queries, 11 words), its own runs and ids each given or not (the operands' count): key k's bit
     of a query's word is its entry's choice, a key of no entry none's, or within the query's own run where it
     has one; with documents, for the queries of its id alone, a key of id 0 for none."""
-    from dew._rime import composites
+    from dew._rime.composites import rows as rime_rows
 
     rng = np.random.default_rng(17106)
     rows, queries, entries, words = 2, 100, 80, 11
@@ -344,13 +344,13 @@ def test_a_packing_sets_each_keys_bit_as_its_entrys_choice():
                                       (None, (query_ids, key_ids), picked & alike)):
         held = None if documents is None else tuple(map(jnp.asarray, documents))
         bounds = None if runs is None else jnp.asarray(runs)
-        got = composites.packed_bits(jnp.asarray(chosen), jnp.asarray(entry), bounds, held)
+        got = rime_rows.packed_bits(jnp.asarray(chosen), jnp.asarray(entry), bounds, held)
         np.testing.assert_array_equal(np.asarray(got), words_of(expected))
     # Disjoint document IDs across query tiles and word blocks must short-circuit to exact zeros (row 19032).
     disjoint_q = np.full((rows, queries), 5, np.int32)
     disjoint_k = np.full((rows, keys), 2, np.int32)
-    got_empty = composites.packed_bits(jnp.asarray(chosen), jnp.asarray(entry), jnp.asarray(own),
-                                       (jnp.asarray(disjoint_q), jnp.asarray(disjoint_k)))
+    got_empty = rime_rows.packed_bits(jnp.asarray(chosen), jnp.asarray(entry), jnp.asarray(own),
+                                      (jnp.asarray(disjoint_q), jnp.asarray(disjoint_k)))
     np.testing.assert_array_equal(np.asarray(got_empty), np.zeros_like(np.asarray(got_empty)))
     # Multi-document packed sequence with both contiguous blocks and an interleaved document ID (row 19032).
     p_rows, p_queries, p_entries, p_words = 2, 256, 64, 16
@@ -369,8 +369,8 @@ def test_a_packing_sets_each_keys_bit_as_its_entrys_choice():
     p_expected = ((p_picked & p_alike).reshape(p_rows, p_queries, p_words, 32).astype(np.uint64)
                   << np.arange(32, dtype=np.uint64)).sum(-1).astype(np.uint32).view(np.int32).transpose(
                       0, 2, 1)
-    p_got = composites.packed_bits(jnp.asarray(p_chosen), jnp.asarray(p_entry), None,
-                                   (jnp.asarray(p_q_ids), jnp.asarray(p_k_ids)))
+    p_got = rime_rows.packed_bits(jnp.asarray(p_chosen), jnp.asarray(p_entry), None,
+                                  (jnp.asarray(p_q_ids), jnp.asarray(p_k_ids)))
     np.testing.assert_array_equal(np.asarray(p_got), p_expected)
 
 
@@ -462,9 +462,9 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
 def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted(label):
     """`rime.indexer_scores`, a GPU's own launch of a lightning indexer's scores (row 17199: XLA wrote a QSA
     layer's per-head agreements, 8.59 GB of fp32 at 32768 queries, only to sum them), its meaning here
-    (`composites.indexer_scores`; the launch on a GPU), over 100 queries or a decode step's one against 200
-    keys, 3 heads of 48: on par with `sum_h relu(q_h . k) * scale` written out (Check 1)."""
-    from dew._rime.composites import indexer_scores
+    (`composites.rows.indexer_scores`; the launch on a GPU), over 100 queries or a decode step's one against
+    200 keys, 3 heads of 48: on par with `sum_h relu(q_h . k) * scale` written out (Check 1)."""
+    from dew._rime.composites.rows import indexer_scores
 
     scale, length = 48 ** -0.5, 1 if "one query" in label else 100
 
@@ -490,7 +490,7 @@ def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
     windows' written scores (Check 1), zero past them. Every page neither row holds
     keeps another's keys, thousands wide, which the tables name past each row's own, so a score that reads
     one is far off."""
-    from dew._rime.composites import indexer_scores
+    from dew._rime.composites.rows import indexer_scores
     from dew.nn.paged_entries import PagedEntries
 
     per, size, columns, live, scale = 4, 6, 134, np.array([70, 150], np.int32), 48 ** -0.5
@@ -529,7 +529,7 @@ def test_a_key_no_row_holds_scores_zero_even_against_a_nan_query():
     row's live ones (5 of 8) and in a page its table names none of (a sentinel, which the cache's readers of
     entries read as zero too), while a held key's score is the whole keys' (a NaN query's NaN), dense keys
     and a paged cache's alike."""
-    from dew._rime.composites import indexer_scores
+    from dew._rime.composites.rows import indexer_scores
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.sparse_selection import held_scores, index_agreements
 
@@ -1342,18 +1342,19 @@ def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_priced_
 def test_a_mixed_price_quotes_the_launches_its_program_keeps_beside_the_work_around_them():
     """`launches.mixed_seconds` of a product on Rime's GEMM (bf16 [256, 512] by [384, 512]^T) whose rows XLA
     then sums, for a B200, from one trace held for a call alike: the launch as Rime's planner quotes it
-    (`composites.quote`) beside the sum as Rime prices XLA's work, each priced alone; a launch the program
+    (`rime_common.quote`) beside the sum as Rime prices XLA's work, each priced alone; a launch the program
     drops quoted nowhere, its price the work it keeps; and where the GPU's facts leave the planner declining
     the launch (4 KiB of shared memory a block), no price, the planner's reason stated, never the work
     around it alone."""
-    from dew._rime import composites, rows_dispatch
+    from dew._rime import rows_dispatch
+    from dew._rime.composites import common as rime_common, gemm as rime_gemm
     from dew.nn.kernels import generation, launches
     from dew.nn.kernels.targets import GpuTarget
 
     traced = []
 
     def product(a, b) -> jax.Array:
-        made = composites.gemm(a, b)
+        made = rime_gemm.gemm(a, b)
         assert isinstance(made, jax.Array), made
         return made
 
@@ -1373,7 +1374,7 @@ def test_a_mixed_price_quotes_the_launches_its_program_keeps_beside_the_work_aro
     with generation.assumed("sm100"):
         sm = rows_dispatch.target_sm()
         assert sm is not None
-        quoted = composites.quote(sm, ("product",), product, a, b)
+        quoted = rime_common.quote(sm, ("product",), product, a, b)
         launched = launches.mixed_seconds(("product",), product, a, b)
         around = launches.mixed_seconds(("its rows summed",), summed_rows, jax.eval_shape(product, a, b))
         whole = launches.mixed_seconds(("product, summed",), summed, a, b)
@@ -1523,7 +1524,7 @@ def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks
     with rank-2 scalar `INDEX_FIRSTS` pools (both `Auto` and `Explicit` row meshes)."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
-    from dew._rime import composites
+    from dew._rime.composites import rows as rime_rows
     from dew.nn.qsa import QSAIndexer, decode_slots, piece_bits
     from dew.nn.sparse_selection import _laid_keys
 
@@ -1539,7 +1540,7 @@ def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks
     piece_sl, piece_ct = indexer.apply(
         vars_idx, q_arr, blocks_paged, firsts_paged, jnp.zeros_like(place), place,
         method=lambda m, *a: decode_slots(spec, *a, m))
-    slot_words = composites.packed_slot_bits(piece_sl, piece_ct, docs)
+    slot_words = rime_rows.packed_slot_bits(piece_sl, piece_ct, docs)
     np.testing.assert_array_equal(np.asarray(slot_words), np.asarray(ref_bits.words))
 
     # Multi-chunk float64 portable scores carry float64 through `lax.while_loop` without dtype mismatch.

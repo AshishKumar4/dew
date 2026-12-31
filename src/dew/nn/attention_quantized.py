@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 
 from dew._cache import unintercepted
-from dew._rime import composites
+from dew._rime.composites import attention as rime_attention, common as rime_common
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
@@ -81,7 +81,7 @@ def _operands(query: jax.Array, key: jax.Array, value: jax.Array) -> tuple:
 @dataclasses.dataclass(frozen=True)
 class Scored:
     """A quantized call's logits past the codes' product: its softcap, then its bias's `terms` in Rime's
-    `form` (`composites.Bias`, a band's beside its `origins`), none where `form` is None."""
+    `form` (`rime_attention.Bias`, a band's beside its `origins`), none where `form` is None."""
 
     terms: tuple[jax.Array, ...] = ()
     origins: jax.Array | None = None
@@ -91,8 +91,8 @@ class Scored:
     fill: float | None = dataclasses.field(default=None, metadata={"static": True})
 
     @property
-    def bias(self) -> composites.Bias | None:
-        return None if self.form is None else composites.Bias(self.form, self.terms, self.origins)
+    def bias(self) -> rime_attention.Bias | None:
+        return None if self.form is None else rime_attention.Bias(self.form, self.terms, self.origins)
 
 
 def _attending(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
@@ -101,12 +101,12 @@ def _attending(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpa
     row's maximum (`BOUND`), the output taken by the values' columns' scales, in the values' dtype."""
     query_codes, key_codes, value_codes, query_scale, key_scale, columns = _operands(query, key, value)
     mask, window, held = rime_spans(spans)
-    with (composites.meaning() if scored.meaning else contextlib.nullcontext()):
-        out = composites.attention_surface(query_codes, key_codes, value_codes, scale=1.0, mask=mask,
-                                           spans=held, window_size=window, fill=scored.fill,
-                                           bias=scored.bias, softcap=scored.softcap,
-                                           query_scales=query_scale, key_scales=key_scale, rounds=BOUND,
-                                           reads=spans.reads, reached=spans.reached)[0]
+    with (rime_common.meaning() if scored.meaning else contextlib.nullcontext()):
+        out = rime_attention.attention_surface(query_codes, key_codes, value_codes, scale=1.0, mask=mask,
+                                               spans=held, window_size=window, fill=scored.fill,
+                                               bias=scored.bias, softcap=scored.softcap,
+                                               query_scales=query_scale, key_scales=key_scale, rounds=BOUND,
+                                               reads=spans.reads, reached=spans.reached)[0]
     return (out * columns).astype(value.dtype)
 
 
@@ -175,10 +175,10 @@ wherever JAX traces it, `dew.nn.derivatives._InContext`)."""
 
 
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, *,
-           bias: composites.Bias | None = None, softcap: float | None = None,
+           bias: rime_attention.Bias | None = None, softcap: float | None = None,
            fill: float | None = None) -> jax.Array:
     """Quantized attention: Rime's quantized forward, Qwix's straight-through derivatives (`_attend`)."""
-    scored = Scored(softcap=softcap, meaning=composites.in_meaning(), fill=fill)
+    scored = Scored(softcap=softcap, meaning=rime_common.in_meaning(), fill=fill)
     if bias is not None:
         scored = dataclasses.replace(scored, terms=bias.terms, origins=bias.origins, form=bias.form)
     return unintercepted(_attend)(query, key, value, spans, scored)

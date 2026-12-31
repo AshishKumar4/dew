@@ -16,7 +16,7 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
 
-from dew._rime import composites
+from dew._rime.composites import common as rime_common
 from dew.nn import attention_rime
 from dew.nn.attention_masks import KeySpans, dense, spans
 from dew.nn.derivatives import Realization, Statement, bind
@@ -88,7 +88,7 @@ def deltaformer(query, key, value, beta=None, starts=None, *, chunk: int = CHUNK
 
 def _attend(query, key, value, seen: KeySpans, **options) -> tuple[jax.Array, jax.Array]:
     """`attention_rime.attend` of DeltaFormer's attention: on Rime's launches where Rime's planner takes them
-    at these operands, forward and reverse, else their meaning walked in XLA both ways (`composites.meaning`,
+    at these operands, forward and reverse, else their meaning walked in XLA both ways (`rime_common.meaning`,
     the attention's `blockwise` route), the route it takes reported either way (`generation.route`): an fp32
     prefill's reverse, every DeltaFormer call's, Rime's attention declines on every GPU."""
     launch = functools.partial(attention_rime.attend, **options)
@@ -99,12 +99,12 @@ def _attend(query, key, value, seen: KeySpans, **options) -> tuple[jax.Array, ja
 
     # Asked of the launches traced on no mesh, as a device runs them, on the call's GPU (`attention_rime`'s
     # planner's question).
-    reason = generation.unplaced(lambda: composites.declined_here(step, query, key, value, seen))
+    reason = generation.unplaced(lambda: rime_common.declined_here(step, query, key, value, seen))
     generation.route(generation.Choice.ATTENTION, kernel='rime' if reason is None else 'blockwise',
                      preferred='rime', refusal=None if reason is None else Refusal('plan', reason))
     if reason is None:
         return launch(query, key, value, seen)
-    with composites.meaning():
+    with rime_common.meaning():
         return launch(query, key, value, seen)
 
 

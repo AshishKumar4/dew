@@ -31,7 +31,7 @@ from .derivative_kinds import FieldHook
 from .precision import rounding_alone, widened
 
 if TYPE_CHECKING:
-    from dew._rime import composites
+    from dew._rime.composites import attention as rime_attention
     from dew.nn.kernels.hooks import Hook
 
     from .norms import RowNorm
@@ -484,14 +484,14 @@ class _RotatedRows(FieldHook):
 
 class RimePrologued(NamedTuple):
     """A call's operands and prologues as Rime's launch takes them (`rime_prologues`): its queries and keys,
-    each prologue step the launch computes none of applied before it; the queries' `composites.Prologue`
+    each prologue step the launch computes none of applied before it; the queries' `rime_attention.Prologue`
     (None where the launch computes no step of theirs), the keys' angles and their pairing and span (the
     launch rotates the keys at them), the factor the prologues' scales multiply the logits by, and whether
     the keys reach the launch as given, rotated alone (`keys_as_given`)."""
 
     query: jax.Array
     key: jax.Array
-    prologue: "composites.Prologue | None"
+    prologue: "rime_attention.Prologue | None"
     key_angles: tuple[jax.Array, jax.Array] | None
     key_rope: tuple[str, str]
     factor: float
@@ -501,14 +501,14 @@ class RimePrologued(NamedTuple):
 def rime_prologues(query_hook: "Hook", key_hook: "Hook", query: jax.Array, key: jax.Array) -> RimePrologued:
     """A call's query and key prologues as Rime's launch takes them (`attention_rime.attend`). A hook of
     `rotation_prologue`'s runs in the launch: the queries' norm (its weight, ones for a norm of none, Gemma's
-    offset added to it, its epsilon) and angles as their `composites.Prologue`, the keys normed as their
+    offset added to it, its epsilon) and angles as their `rime_attention.Prologue`, the keys normed as their
     model norms them before it and rotated at their angles as it is launched, the prologues' scales the
     logits'. A queries' norm the launch's arithmetic does not compute, one weighing rows its cast rounded
     (`RowNorm.scale_after_cast` in a narrower dtype than fp32), runs before it as the model's eager program
     runs it (`RowNorm.whole`), its rotation still the launch's; a site of no hook (`NO_HOOK`) is its operand
     as given. A hook that changes dtype for the rotation or uses another function runs in full
     before the launch (`hooks.prologued`)."""
-    from dew._rime import composites
+    from dew._rime.composites import attention as rime_attention
     from dew.nn.kernels.hooks import prologued
 
     from .norms import rms_gain
@@ -543,8 +543,8 @@ def rime_prologues(query_hook: "Hook", key_hook: "Hook", query: jax.Array, key: 
             gain = rms_gain(stated, row_norm.scale_offset)
             norm = jnp.ones((query.shape[-1],), jnp.float32) if gain is None else gain.astype(jnp.float32)
         if norm is not None or query_fn.count > 0:
-            prologue = composites.Prologue(norm, 1e-6 if row_norm is None else row_norm.epsilon,
-                                           angles(query_fn, query_hook), "half", query_fn.span)
+            prologue = rime_attention.Prologue(norm, 1e-6 if row_norm is None else row_norm.epsilon,
+                                               angles(query_fn, query_hook), "half", query_fn.span)
     key_angles, key_rope = None, ("half", "leading")
     if key_fn is not None:
         if key_fn.norm is not None:
@@ -559,7 +559,7 @@ def rime_prologues(query_hook: "Hook", key_hook: "Hook", query: jax.Array, key: 
 def _rounds_before_weight(norm: "RowNorm", weighted: bool, dtype) -> bool:
     """Whether `norm`, `weighted`, rounds rows of `dtype` it normed to a dtype narrower than fp32 before
     weighing them (`RowNorm.scale_after_cast`), a cast Rime's prologue, which weighs them in fp32 and rounds
-    once after its rotation (`composites.Prologue.applied`), does not take."""
+    once after its rotation (`rime_attention.Prologue.applied`), does not take."""
     return weighted and norm.scale_after_cast and norm.result_dtype(dtype).itemsize < 4
 
 

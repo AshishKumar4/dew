@@ -33,12 +33,12 @@ class WordPackedCase:
 
     @functools.cached_property
     def rime(self) -> str | None:
-        """Why Rime's GEMM does not read the matrix where it lies (`composites.declined_here`), None where it
-        does."""
-        from dew._rime import composites as rime
+        """Why Rime's GEMM does not read the matrix where it lies (`composites.common.declined_here`), None
+        where it does."""
+        from dew._rime.composites import common as rime_common
 
         launch = functools.partial(rime_read, read=self.read, dense=self.dense)
-        return rime.declined_here(launch, *self.operands)
+        return rime_common.declined_here(launch, *self.operands)
 
 
 def word_packed_op(reference: str, row: str) -> selection.Op[WordPackedCase]:

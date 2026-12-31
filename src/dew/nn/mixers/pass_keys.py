@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 from flax import linen as nn
 
-from dew._rime import composites
+from dew._rime.composites import attention as rime_attention
 from dew.layout import counted_back, counted_whole, prefix_sum
 from dew.mesh import whole_along
 from dew.nn.attention import AttentionImpl
@@ -508,9 +508,10 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     return laid._replace(carried=carried(masking.query, own, mine, softcap))
 
 
-def carried(query: jax.Array, own: OwnWindow, seen: jax.Array, softcap: float | None) -> composites.Carried:
+def carried(query: jax.Array, own: OwnWindow, seen: jax.Array,
+            softcap: float | None) -> rime_attention.Carried:
     """A step's own keys of its window (`own`, those `seen` `[B, H or 1, 1, M]`) as the softmax's state
-    before its first pass's store's first key (`composites.Carried`): their largest logit (scaled and
+    before its first pass's store's first key (`rime_attention.Carried`): their largest logit (scaled and
     capped as a decode scores them), their weights' sum and their weighed values, `[B, H, 1]` and `[B, 1,
     H, Dv]`, which Rime's decode starts from (`attention_rime.decode`'s `carried`)."""
     heads, width = query.shape[2:]
@@ -523,7 +524,8 @@ def carried(query: jax.Array, own: OwnWindow, seen: jax.Array, softcap: float | 
     peak = jnp.max(logits, axis=-1)
     weights = jnp.exp(logits - jnp.where(jnp.isfinite(peak), peak, 0.0)[..., None])
     values = jnp.repeat(own.values, groups, axis=2).astype(wide)
-    return composites.Carried(peak, jnp.sum(weights, axis=-1), jnp.einsum("bhqm,bmhd->bqhd", weights, values))
+    return rime_attention.Carried(peak, jnp.sum(weights, axis=-1),
+                                  jnp.einsum("bhqm,bmhd->bqhd", weights, values))
 
 
 class _Seen(NamedTuple):
