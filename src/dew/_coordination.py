@@ -516,9 +516,7 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
     with interrupts_held():
         while True:
             published = error is not None and publish_failure(error, f"phase {phase}")
-            words = _round(word, phase)
-            if published:
-                withdraw_failure()
+            words = _round(word, phase, published=published)
             if error is None or all(said.endswith(tag) for said in words):
                 break
         failed = {rank: said for rank, said in zip(participants(), words, strict=True)
@@ -560,19 +558,17 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
     `Exception`), every rank not cancelled itself raises `PeerCancelled`
     naming the first that was, its own failure the cause. The published
     failure (`publish_failure`) is withdrawn once every rank has met the
-    agreement.
+    agreement, before any goes on (`_round`).
     """
     cancelled = error is not None and not isinstance(error, Exception)
     word = f"= {word}" if error is None else (
         f"{CANCELLED if cancelled else '! '}{_shown(f'{type(error).__name__}: {error}')}")
     with interrupts_held():
         published = error is not None and publish_failure(error, f"phase {phase}")
-        words = _round(word, phase)
+        words = _round(word, phase, published=published)
         failed = [rank for rank, said in enumerate(words) if said.startswith("!")]
         if not failed:
             return [said[2:] for said in words]
-        if published:
-            withdraw_failure()
         stopped = [rank for rank in failed if words[rank].startswith(CANCELLED)]
         if stopped and not cancelled:
             raise PeerCancelled.told(words[stopped[0]].removeprefix(CANCELLED), phase=phase,
@@ -586,16 +582,21 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
         raise PeerFailure(context, phase=phase, rank=first)
 
 
-def _round(word: str, phase: str) -> list[str]:
+def _round(word: str, phase: str, *, published: bool = False) -> list[str]:
     """Every rank's `word` for one agreement at `phase`, in rank order.
 
     The ranks meet on the host, at the coordination service: each writes its
     word, meets the service's barrier, reads every rank's and meets a second
-    barrier once it has. Process 0 hosts the service, and a process 0 that
-    raised at once after reading, as a refusal does, would take the service
-    down under a peer still reading. A rank still busy on its host keeps the
-    others waiting there rather than inside an execution, which the pool's
-    bound (`dew.training.runtime.EXECUTION_TIMEOUT`) would end, and no device
+    barrier once it has. A rank that `published` its failure for the wait
+    (`publish_failure`) withdraws it between the two, once every rank has met
+    the agreement, so none goes on past it while the failure stands, where a
+    check of its own or a peer's next failure would read it (row 21382: a
+    rank past the round read its peer's failure still published). Process 0
+    hosts the service, and a process 0 that raised at once after reading, as a
+    refusal does, would take the service down under a peer still reading. A
+    rank still busy on its host keeps the others waiting there rather than
+    inside an execution, which the pool's bound
+    (`dew.training.runtime.EXECUTION_TIMEOUT`) would end, and no device
     computation runs, so a round costs a few round trips to process 0 at any
     pool size (`docs/performance.md`). A round is the next of the thread's
     stream (`agreeing_apart`), its number and its place in the service the
@@ -614,6 +615,8 @@ def _round(word: str, phase: str) -> list[str]:
     with _watched(directory, phase):
         client.wait_at_barrier(directory, patience, ranks)
     said = dict(client.key_value_dir_get(directory))
+    if published:
+        withdraw_failure()
     client.wait_at_barrier(f"{directory}/read", patience, ranks)
     _forgotten(directory)
     return [said[f"{directory}/{index}"] for index in ranks]
