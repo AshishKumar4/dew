@@ -54,13 +54,13 @@ from dew._code import code_digest
 from dew._devices import (
     backend_open,
     cuda_driver_version,
-    cuda_plugin,
     fraction_name,
     gpu_free_bytes,
     gpu_memory,
     gpu_name,
     gpu_place,
     nccl_version,
+    opens_xla_gpu,
     platform_env,
     pool_bound,
     write_share,
@@ -267,12 +267,10 @@ def measured(configured: Mapping, *, measure: Callable[[Mapping], Needs]) -> Nee
 
 def needs_of(gpus: int | None = None) -> Needs | None:
     """This host's measurement (`measured`), measured by a child process where the cache holds none; None on a
-    host of fewer than two GPUs, or in a process that asks JAX for no GPU, where no communicator is made: its
-    live platform selection (`platform_env`, JAX's `jax_platforms` past JAX_PLATFORMS; row 21716)."""
-    named = _pool.named_platforms(platform_env().get("JAX_PLATFORMS"))
-    asks_no_gpu = bool(named) and not named & _pool.XLA_GPU_PLATFORMS
+    host of fewer than two GPUs, or in a process that opens no XLA GPU (`opens_xla_gpu`, its live platform
+    selection's; rows 21716, 21766), where no communicator is made."""
     count = len(local_gpus() or ()) if gpus is None else gpus
-    if count < 2 or asks_no_gpu:
+    if count < 2 or not opens_xla_gpu():
         return None
     return measured(configuration(), measure=_child)
 
@@ -584,13 +582,14 @@ def sized_pool(*, measure: Callable[[], Needs | None] = needs_of,
                cuda: bool | None = None, opened: bool | None = None, processes: int = 1) -> Sizing | None:
     """Size XLA's pool on a host of several GPUs to leave room for its communicators (`pool_share`), before
     the backend opens, the run's share its upper bound, and return the sizing; the process holds it once
-    `hold` is given it. None where nothing is sized: a process off CUDA (`cuda`, JAX's CUDA plugin by
-    default) or whose backend has opened (`opened`), a pool of no fixed share (`dew._devices.pool_bound`), or
+    `hold` is given it. None where nothing is sized: a process off XLA's CUDA backend (`cuda`, by default
+    whether it opens one, `opens_xla_gpu`: a CPU or Rime run on a host with the plugin opens none, row
+    21766) or whose backend has opened (`opened`), a pool of no fixed share (`dew._devices.pool_bound`), or
     a host that makes no communicator (`needs_of`). Each process measures its assigned GPUs. The child
     measures no network transport between hosts. Once the backend has opened, the pool
     keeps the share it took, so a process prepared again (a sweep's next run, a profile after a run) gets the
     sizing it holds (`held`)."""
-    cuda = cuda_plugin() if cuda is None else cuda
+    cuda = opens_xla_gpu() if cuda is None else cuda
     if backend_open() if opened is None else opened:
         return _HELD
     if (bound := pool_bound(cuda=cuda)) is None:
@@ -634,18 +633,34 @@ def held() -> Sizing | None:
 
 
 def joined(barrier: Callable[[], None]) -> None:
-    """Measure the process group's first collective, excluding allocator growth. Its devices
-    are ordered by rank, one from each host at each local index (sync_global_devices)."""
+    """Meet the pool's other processes: a sized process (`held`) by the process group's first collective on
+    CUDA's devices (`_across_processes`), whose communicators it measures, allocator growth excluded, and
+    holds; another by `barrier`, which JAX's default backend runs."""
     sizing = _HELD
     if sizing is None:
         barrier()
         return
-    # CUDA's, the devices its NCCL communicators join, not the default backend's (a CPU selected first).
-    devices = jax.local_devices(backend="cuda")
-    before = _free(devices)
-    barrier()
-    hold(_RESIDENT.joined(sizing, _assignment(jax.devices("cuda")), jax.process_count(), before,
-                          _free(devices)))
+    # CUDA's devices, ordered by rank, the ones NCCL's groups join, whatever backend JAX opens first (a CPU
+    # selected first runs `barrier` there and makes no communicator of them; row 21767).
+    devices = jax.devices("cuda")
+    local = [device for device in devices if device.process_index == jax.process_index()]
+    before = _free(local)
+    _across_processes(devices)
+    hold(_RESIDENT.joined(sizing, _assignment(devices), jax.process_count(), before, _free(local)))
+
+
+def _across_processes(devices: Sequence) -> None:
+    """An all-reduce across the processes at each local index of `devices` (rank-ordered, a process's after
+    another's), run and waited for: the groups `Resident.joined` holds (`assignment[column::local]`), made."""
+    import numpy as np
+
+    mesh = Mesh(np.array(devices).reshape(jax.process_count(), -1), ("processes", "local"))
+    each = PartitionSpec("processes", "local")
+    ones = jax.make_array_from_callback(mesh.devices.shape, NamedSharding(mesh, each),
+                                        lambda _: np.ones((1, 1), np.int32))
+    summed = jax.shard_map(lambda part: jax.lax.psum(part, "processes"), mesh=mesh, in_specs=each,
+                           out_specs=each)
+    jax.block_until_ready(summed(ones))
 
 
 def collectives_kept(fingerprint: bytes, gpus: tuple[int, ...],
