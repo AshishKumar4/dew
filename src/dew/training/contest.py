@@ -559,6 +559,8 @@ def contested[L, E](trainer: Trainer[L, E], compiled: Compiled, run: FitRun | No
     holds them (`CodeBounded.let_go`). The trainer holds the plan's step, never the contest, which the run's
     steps own. The plan a contest takes is the one a checkpoint states (`StepCompiler.keep_plan`), and the
     trainer's where its step made the state the run holds, its record the contest's."""
+    from dew.distributed.batches import batch_signature
+
     planned = compiled.planned
     if planned is None or (planned.challenger is None and planned.deferral is None):
         return trainer._took(compiled)
@@ -578,11 +580,19 @@ def contested[L, E](trainer: Trainer[L, E], compiled: Compiled, run: FitRun | No
             let_go(challenger, planned)
         return trainer._took(plain)
     # Its plan's key and policy as its step was compiled, in its batch's phase: a save settling it may fall
-    # in another phase, whose program keys another plan (`StepCompiler.keep_plan`).
+    # in another phase, whose program keys another plan (`StepCompiler.keep_plan`); and the key its batches'
+    # placement reads by (`placing`), in that phase too.
     held, key = compiler.plan_of(batch), compiler.plan_key(batch)
     policy = () if held is None or held.policy is None else held.policy
+    signature = batch_signature(batch)
+    placed, reads = trainer.phase_passes.key(signature), run.reads
 
     def settle(taken: Contestant, gone: Contestant | None, settled: Settled, active: bool) -> None:
+        # The plan taken places its batches as it reads them from here, whether its settling compiled
+        # anything or not (row 21560: a deferred challenger's batches placed whole, a plan taken uncompiled
+        # left them so, its prefetch copying every leaf it never read). Its run's masks held alone, not the
+        # run, which holds the contest this settles.
+        reads[placed] = _batch_reads(taken.planned, signature)
         if gone is not None:
             let_go(gone.planned, taken.planned)
         if active:

@@ -42,7 +42,8 @@ from dew._coordination import (
     from_every_process,
     participants,
 )
-from dew._interrupts import HEARD, interrupts_held, interrupts_let
+from dew._interrupts import HEARD, interrupts_firm, interrupts_held, interrupts_let
+from dew._waits import Notice
 from dew.checkpoints._payloads import RESUME
 from dew.checkpoints._step_files import FROZEN_STORE
 from dew.checkpoints.submesh import unique_shards
@@ -181,14 +182,16 @@ def by_owner(phase: str, delete: Callable[[], None]) -> None:
 
 class Deletion:
     """Process 0's deletion of what a projection cut (`Checkpoints._project`), run behind the pool on a worker
-    of its own: what it failed on (`failures`), and its end (`ended`), an event the worker sets as it returns,
+    of its own: what it failed on (`failures`), and its end (`ended`), a notice the worker sets as it returns,
     whatever it raised, which every wait for it reads; never the worker's `join`, which CPython 3.12 marks
     ended while the worker runs on where an interrupt lands in it (row 21473: a settle's drain returned at
-    once, the deletion still deleting)."""
+    once, the deletion still deleting). A `Notice`, whose wait keeps its lock whole wherever an interrupt
+    lands, and drained held firm (`drained`): Python's own event took its lock as a block whose opening an
+    interrupt lands past on CPython 3.14, and the worker could set it no more (row 21555)."""
 
     def __init__(self, delete: Callable[[list[Exception]], None]) -> None:
         self.failures: list[Exception] = []
-        self.ended = threading.Event()
+        self.ended = Notice()
         threading.Thread(target=self._deleted, args=(delete,), name="checkpoint projection").start()
 
     def _deleted(self, delete: Callable[[list[Exception]], None]) -> None:
@@ -196,6 +199,12 @@ class Deletion:
             delete(self.failures)
         finally:
             self.ended.set()
+
+    def drained(self) -> None:
+        """Wait for the worker to end, no interrupt let in: a drain a failure or an interrupt began, which
+        ends whole."""
+        with interrupts_firm():
+            self.ended.wait()
 
 
 def deletion_settled(checkpoints: Checkpoints) -> None:
@@ -219,7 +228,7 @@ def deletion_settled(checkpoints: Checkpoints) -> None:
         try:
             interrupts_let(deletion.ended.wait)
         finally:
-            deletion.ended.wait()
+            deletion.drained()
         if deletion.failures:
             raise deletion.failures[0]
 

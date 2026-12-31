@@ -953,9 +953,27 @@ def _local_run(args):
                                 checkpoints=checkpoints, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
 
 
+def _held_digest(state) -> str:
+    """A digest of the shards of `state`'s weights this process holds."""
+    import hashlib
+
+    import jax
+    import numpy as np
+
+    digest = hashlib.sha256()
+    for leaf in jax.tree.leaves(state.variables):
+        for shard in leaf.addressable_shards:
+            digest.update(np.ascontiguousarray(np.asarray(shard.data)).tobytes())
+    return digest.hexdigest()[:16]
+
+
 def replace_local(args) -> dict:
-    """Two processes copying step 2 of a fit to their own disks (`_local_run`), then copying it again over the
-    first copy, both landing: reports the two saves' ids and this process's local directory."""
+    """Two processes copying step 2 of a fit to their own disks (`_local_run`), then copying a step 2 of other
+    weights over the first copy, both landing: reports the two saves' ids, a digest of the shards of each
+    one's weights this process holds, and this process's local directory."""
+    import dataclasses
+
+    import jax
     from affine_run import BATCH, Counting
 
     from dew.data.dataset import Loader
@@ -966,25 +984,30 @@ def replace_local(args) -> dict:
                         checkpoint_final=False)
     checkpoints.wait()
     first = checkpoints.local_save(2)
-    checkpoints.save_local(2, state, None)
+    other = dataclasses.replace(state, variables=jax.tree.map(lambda leaf: leaf + 1, state.variables))
+    checkpoints.save_local(2, other, None)
     checkpoints.wait()
-    return {"first": first, "second": checkpoints.local_save(2), "local": checkpoints.local_path}
+    return {"first": first, "second": checkpoints.local_save(2), "local": checkpoints.local_path,
+            "weights": [_held_digest(state), _held_digest(other)]}
 
 
 def reread_local(args) -> dict:
     """Two processes opening the local copies `replace_local` wrote, as a test left them: the step the pool
-    reads, its save's id, the save in step 2's place on this process's disk once it was read, and the
-    directory the run names as the one it reads, below the local directory."""
+    reads, its save's id, the save in step 2's place on this process's disk once it was read, the directory
+    the run names as the one it reads, below the local directory, and a digest of the shards of the weights
+    this process restores of step 2 (`_held_digest`)."""
     from etils import epath
 
     from dew.checkpoints._step_records import step_header
 
-    checkpoints, _ = _local_run(args)
+    checkpoints, trainer = _local_run(args)
     latest, save = checkpoints.latest, checkpoints.local_save(2)
     header = step_header(epath.Path(checkpoints.local_path) / "2")
     source = Path(checkpoints.source(2)).relative_to(checkpoints.local_directory or "")
+    restored, _ = checkpoints.restore(trainer.place()[0], 2)
     return {"latest": latest, "save": save, "source": source.as_posix(),
-            "placed": None if header is None else (header.custom_metadata or {}).get("save")}
+            "placed": None if header is None else (header.custom_metadata or {}).get("save"),
+            "weights": _held_digest(restored)}
 
 
 MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_full": one_process_full,

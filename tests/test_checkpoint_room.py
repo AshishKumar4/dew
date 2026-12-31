@@ -483,6 +483,66 @@ def test_a_kept_read_that_saves_and_waits_lets_its_writers_publication_take_the_
     writer.wait()
 
 
+def test_a_read_of_a_local_directory_standing_absent_lists_no_save_a_first_publication_made_after(
+        tmp_path, monkeypatch):
+    """A handle whose local directory does not stand as its read takes the directory's lock lists none of its
+    saves, though a first publication makes the directory and a save in it before the read lists; once it
+    stands, the next read lists that save (row 21556: the read listed it with no lock held, which a move could
+    take from under it before the read)."""
+    from dew.checkpoints import _local
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "written"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    reader = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "read"), local_every=1)
+    stood = _local._stood
+
+    def published(directory: str, moving: bool):
+        held = stood(directory, moving)
+        if held is None and not Path(directory).exists():
+            shutil.copytree(writer.local_path, directory)
+        return held
+
+    with monkeypatch.context() as patched:
+        patched.setattr(_local, "_stood", published)
+        assert reader.local_save(2) is None
+    assert reader.local_save(2) == writer.local_save(2) is not None
+
+
+def test_an_interrupt_anywhere_in_a_wait_for_a_projections_deletion_leaves_its_worker_free_to_end():
+    """A wait for process 0's deletion of what a projection cut (`_room.Deletion`), interrupts let in as a
+    settle lets them in, an interrupt landing at each point of the wait's own code and its condition's in
+    turn: each leaves the deletion's worker free to say it ended (row 21555: Python's own event took its lock
+    in a block an interrupt landed past the opening of, and the worker waited for it for ever)."""
+    import itertools
+    import time
+
+    from process_support import interrupted_at
+
+    from dew._interrupts import interrupts_held, interrupts_let
+    from dew.checkpoints._room import Deletion
+
+    def settled(deletion: Deletion) -> None:
+        with interrupts_held():  # As the settle waits, the interrupts it lets in.
+            interrupts_let(deletion.ended.wait)
+
+    for landing in itertools.count():
+        release = threading.Event()
+        deletion = Deletion(lambda failures, release=release: release.wait(30))
+        threading.Timer(0.2, release.set).start()
+        waits = (type(deletion.ended).wait, threading.Condition.__enter__, threading.Condition.wait)
+        interrupted = interrupted_at(landing, waits, settled, deletion)
+        release.set()
+        deadline = time.monotonic() + 30
+        while not deletion.ended.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert deletion.ended.is_set(), landing
+        if not interrupted:
+            break
+
+
 def test_a_local_save_inside_a_kept_read_lets_its_listing_go_so_the_read_after_it_lists_again(tmp_path):
     """A kept read of a run's local saves (`Checkpoints.standing`) names where step 2's save stands, then
     writes step 2 again, which sets that save aside: the read after it names the set-aside copy, the pool's
@@ -570,7 +630,10 @@ def test_a_pool_reads_the_one_save_of_a_rewritten_local_step_its_disks_hold_whol
     holds the new save in the step's place and the earlier one set aside. Where one process's earlier copy is
     gone (a kill as the next save made room), the pool reads the new save; where one process's new copy is
     gone (a kill before it landed there, or as it was cleared), the pool reads the earlier save, where each
-    process holds it, and leaves the other process's new copy as it stands."""
+    process holds it, and leaves the other process's new copy as it stands. The two saves hold other
+    weights, and each process restores its own shards of the one the pool reads, neither the other save's
+    nor a mix of the two (row 21569: both saves held the same weights and none was restored, so a stale or
+    mixed read passed)."""
     flags = {"script": ROOM_WORKER, "devices": 1}
     written = run_pool("replace_local", tmp_path / "written", 2, **flags)
     first, second = written[0]["first"], written[0]["second"]
@@ -592,6 +655,10 @@ def test_a_pool_reads_the_one_save_of_a_rewritten_local_step_its_disks_hold_whol
         (2, second, second)] * 2, newer
     assert [(report["latest"], report["save"], report["placed"]) for report in earlier] == [
         (2, first, None), (2, first, second)], earlier
+    weights = [report["weights"] for report in written]
+    assert all(earlier_weights != later for earlier_weights, later in weights), weights
+    assert [report["weights"] for report in newer] == [later for _, later in weights], (newer, weights)
+    assert [report["weights"] for report in earlier] == [own for own, _ in weights], (earlier, weights)
     # Each names the directory of the save it reads (row 21349: the step's own, where it read the earlier save
     # set aside).
     assert [report["source"] for report in (*newer, *earlier)] == [

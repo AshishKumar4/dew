@@ -27,7 +27,13 @@ from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
 from dew._coordination import agreed, agreed_values, by_rank
 from dew._files import locked, unlocked
-from dew._interrupts import interrupts_held, interrupts_landed, interrupts_let, interrupts_let_within
+from dew._interrupts import (
+    interrupts_held,
+    interrupts_held_but,
+    interrupts_landed,
+    interrupts_let,
+    interrupts_let_within,
+)
 from dew._records import JSON, integer, integers, json_value, listed, record, text
 from dew.checkpoints._handlers import _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
@@ -199,25 +205,26 @@ def _let_go(key: tuple[int, int], hold: _Hold) -> None:
     del _HOLDS.held[key]
 
 
-def standing(checkpoints: Checkpoints, *, moving: bool = False) -> contextlib.AbstractContextManager[None]:
+def standing(checkpoints: Checkpoints, *, moving: bool = False) -> contextlib.AbstractContextManager[bool]:
     """`_standing` of this process's local directory."""
     return _standing(checkpoints.local_path, moving=moving)
 
 
 @contextlib.contextmanager
-def _standing(directory: str, *, moving: bool = False) -> Iterator[None]:
+def _standing(directory: str, *, moving: bool = False) -> Iterator[bool]:
     """Within the block, this process's local saves stand as they are for `checkpoints`' reads: an `flock` of
     its local directory, shared by every read there, kept for a kept read's whole span (`kept`), whole for a
     move, a rename or a deletion of a save (`moving`: `_set_aside`, `made_room`), so no read lists a save,
     then opens it moved or gone (Code-12's review of the set-aside: a second handle listing a step's save
     opened the step's place after the writer set that save aside). Each is taken inside the agreement of
     the pool's work it is part of, on this process alone. A read where no directory stands takes no lock
-    and makes none. Entered and left within its owner's hold (`interrupts_let_within`; a rename's, held
+    and makes none, and is told so (the block is given whether the directory stood and is held), so it
+    reads nothing there. Entered and left within its owner's hold (`interrupts_let_within`; a rename's, held
     whole), the wait for another's move and the owner's work alone let in: an interrupt lands with no hold
     half counted (the review of the swept reads)."""
     stood = _stood(directory, moving)
     try:
-        yield
+        yield stood is not None
     finally:
         if stood is not None:
             _unstood(*stood, moving)
@@ -312,7 +319,12 @@ def held(checkpoints: Checkpoints) -> Held:
                     places[copy] = str(directory)
 
     def own() -> JSON:
-        interrupts_let_within(standing(checkpoints), found)
+        # Listed only where the directory stood as its read took the lock: one made after, by a first
+        # publication, the read lists as empty, never unlocked (row 21556: a save published there was listed
+        # with no lock held, and moved before its read).
+        with interrupts_held_but() as let, standing(checkpoints) as stands:
+            if stands:
+                let(found)
         saves = {name: [json_value([*copy], "a local save") for copy, place in places.items()
                         if name == "held" or place != str(root)] for name in ("held", "aside")}
         return {"root": str(root), **saves}

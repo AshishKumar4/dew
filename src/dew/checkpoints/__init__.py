@@ -1503,7 +1503,7 @@ class Checkpoints:
                                         lambda cuts: json_value(cuts, "a projection's cut"))
             except BaseException:
                 for deletion in deletions:
-                    deletion.ended.wait()
+                    deletion.drained()
                 raise
             cuts = record(told[0], "a projection's cut")
             if cuts:
