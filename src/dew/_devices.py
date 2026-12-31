@@ -389,11 +389,11 @@ def opens_tpu() -> bool:
 
 def compiles_cuda() -> bool:
     """Whether XLA's CUDA compiler may compile this process's programs: JAX's CUDA plugin is installed and the
-    process opens neither a TPU (`opens_tpu`) nor Rime's PJRT plugin (its live platforms naming one,
-    `platform_env`), whether it opens XLA's CUDA backend or the CPU alone, which compiles for compile-only
-    GPUs (a step compiled ahead on a CPU host for the GPU a run loads it on; row 21720)."""
-    named = named_platforms(platform_env().get("JAX_PLATFORMS"))
-    return cuda_plugin() and not opens_tpu() and named.isdisjoint(RIME_PLATFORMS)
+    process opens no TPU (`opens_tpu`, whose libtpu reads no flag of XLA's GPU compiler), whatever else it
+    opens: XLA's CUDA backend, the CPU alone, or Rime's PJRT plugin, each of which compiles for compile-only
+    CUDA GPUs (a step compiled ahead on a CPU host, `compile_programs`, for the GPU a run loads it on;
+    row 21720). A Rime build's keys state none of XLA's GPU flags (`dew.training.ahead.xla_cuda`)."""
+    return cuda_plugin() and not opens_tpu()
 
 
 def graph_loops() -> None:
@@ -403,8 +403,7 @@ def graph_loops() -> None:
     meanwhile (row 15421, row 21577). XLA reads its flags once a process, so a CPU process compiling a step
     ahead for a GPU compiles it as the GPU's run does, both holding the flag (row 21720); XLA's CPU compiler
     reads none of it. Records provenance in `APPLIED` so child processes distinguish Dew's default from an
-    explicit user pin and strip inherited Dew defaults when settling a TPU's or Rime's environment
-    (row 21659)."""
+    explicit user pin and strip inherited Dew defaults when settling a TPU's environment (row 21659)."""
     if backend_open():
         return
     if compiles_cuda():

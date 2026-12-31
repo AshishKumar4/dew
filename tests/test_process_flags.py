@@ -114,14 +114,14 @@ _CHECK_LOOP_POLICY_HOLD = (
 
 
 def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_applied: str, tmp_path) -> None:
-    """Verify a TPU's and Rime's children skip `+WHILE` and strip inherited Dew-tagged `+WHILE` from both
-    `XLA_FLAGS` and `_UNPARSED` (`flags_hold` after `import jax`), while a child opening the CPU alone or
+    """Verify a TPU's children skip `+WHILE` and strip inherited Dew-tagged `+WHILE` from both `XLA_FLAGS`
+    and `_UNPARSED` (`flags_hold` after `import jax`), while a child opening the CPU alone, Rime's plugin or
     seeing no GPU, which XLA's CUDA compiler may compile for (`compiles_cuda`), holds it and computes on the
     CPU under it (row 21720); and preserve unmarked pins, later caller overrides, and the flags of a child
     that replaced XLA_FLAGS under a parent's provenance (row 21664)."""
     for override, compiles in (
         ({"JAX_PLATFORMS": "cpu"}, True),
-        ({"JAX_PLATFORMS": "rime_cuda,cpu"}, False),
+        ({"JAX_PLATFORMS": "rime_cuda,cpu"}, True),
         ({"JAX_PLATFORMS": "tpu"}, False),
         ({"CUDA_VISIBLE_DEVICES": ""}, True),
         ({"CUDA_VISIBLE_DEVICES": "-1"}, True),
@@ -146,7 +146,7 @@ def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_app
     for override, compiles in (
         ({"JAX_PLATFORMS": "tpu"}, False),
         ({"JAX_PLATFORMS": "cpu"}, True),
-        ({"JAX_PLATFORMS": "rime_cuda,cpu"}, False),
+        ({"JAX_PLATFORMS": "rime_cuda,cpu"}, True),
         ({"CUDA_VISIBLE_DEVICES": ""}, True),
     ):
         assert _run_hold({
@@ -208,9 +208,9 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
     one before importing Dew, Dew's own value though it is, keeps it its own (the pin's confirm review: an
     identical flag a caller exported read as Dew's, and a program's options turned every YNNPACK fusion
     off). CUDA graph loop capture (`+WHILE`) applies wherever XLA's CUDA compiler may compile
-    (`compiles_cuda`: a CPU-only process too, which may compile for a GPU; row 21720), records its
+    (`compiles_cuda`: a CPU-only or a Rime process too, which may compile for a GPU; row 21720), records its
     provenance in `APPLIED` so child processes distinguish it from an explicit pin, and stays off under
-    `rime_cuda,cpu` or `tpu` (rows 21577, 21637, 21659)."""
+    `tpu` (rows 21577, 21637, 21659)."""
     from dew._devices import cuda_plugin
 
     py_paths = [str(ROOT / "src")]
@@ -257,7 +257,7 @@ def test_a_step_compiled_ahead_on_a_cpu_host_states_the_flags_its_gpu_run_holds(
     run loading it: Dew's CUDA loop default among both (`compiles_cuda`), where the CPU host's build left it
     out and the GPU's run refused the build (row 21720). A build Rime's PJRT plugin compiles, and a CPU's or a
     TPU's, states none of XLA's GPU compiler's flags, which decide nothing its programs compute
-    (`computation_flags`), so a Rime run, which strips Dew's default, loads one built where it was held."""
+    (`computation_flags`): it holds alike where a process holds Dew's default and where one does not."""
     from types import SimpleNamespace
 
     from dew._devices import cuda_plugin
