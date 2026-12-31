@@ -104,7 +104,10 @@ sys.path.insert(0, "tests")
 
 
 def run():
-    if sys.argv[1] == "prepare":
+    if sys.argv[1] == "cpu":
+        import jax
+        jax.config.update("jax_platforms", "cpu")
+    if sys.argv[1] in ("prepare", "cpu"):
         from dew.training import prepare_process
         prepare_process(multi_host=False)
     from affine_training import fit_one_step
@@ -126,7 +129,8 @@ finally:
 
 def readied(directory, entry: str, **environment: str) -> tuple[subprocess.CompletedProcess, str | None]:
     """A fresh process's run (`READIED`), set up by `prepare_process` and a step after it, or by a
-    `Trainer.fit` alone (`entry`), on `environment` over this one's, without its JAX_PLATFORMS and
+    `Trainer.fit` alone, or by `prepare_process` past JAX's live selection of the CPU (`entry`), on
+    `environment` over this one's, without its JAX_PLATFORMS and
     with a device no host has, which leaves the GPUs to JAX by name: its CUDA plugin opens none, on a
     host with GPUs too, and JAX falls back to the CPU. The process, and the refusal it stopped with."""
     env = {key: value for key, value in os.environ.items() if key != "JAX_PLATFORMS"}
@@ -186,3 +190,22 @@ def test_a_runs_setup_installs_the_cuda_build_the_user_mode_driver_runs(tmp_path
     replaced = {build for build, *_ in CUDA_BUILDS if f"jax-{build}-plugin" in refusal}
     expected = set() if set(runs) & set(installed) else set(runs[:1])
     assert (installs, replaced) == (expected, set(installed) if expected else set()), refusal
+
+
+def test_a_run_selecting_the_cpu_through_jaxs_configuration_is_not_refused(tmp_path):
+    """`prepare_process` in a process that selected the CPU through JAX's live configuration
+    (`jax.config.update("jax_platforms", "cpu")`, no JAX_PLATFORMS), on a machine whose GPUs nvidia-smi lists
+    and whose driver a CUDA build runs on: an intentional CPU run, which trains (row 21716), where the same
+    process selecting nothing is refused."""
+    printed, cuda, _, installed = MACHINES["a-580-driver-runs-cuda-13-itself"]
+    for part in ("driver", "plugins"):
+        (tmp_path / part).mkdir()
+    environment = {"PATH": stand_in(tmp_path, printed),
+                   "LD_LIBRARY_PATH": stand_in_driver(tmp_path / "driver", cuda),
+                   "PYTHONPATH": ahead(stand_in_builds(tmp_path / "plugins", installed),
+                                       os.path.join(ROOT, "src"))}
+    for entry, refused in (("prepare", True), ("cpu", False)):
+        (tmp_path / entry).mkdir()
+        done, refusal = readied(tmp_path / entry, entry, **environment)
+        assert (done.returncode, refusal is not None) == ((REFUSED, True) if refused else (0, False)), (
+            entry, refusal, done.stderr[-2000:])

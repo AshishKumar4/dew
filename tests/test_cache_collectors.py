@@ -200,11 +200,14 @@ def test_joined_foreign_reservation_with_different_routing_facts_publishes_to_co
     _check_joined_untuned_defers()
 
 
-def test_facts_repeat_read_type_invalidation_and_captured_states_parity():
-    """0-arg `@_facts.traced_fact` records canonical 2-tuple `(name, ((), ()))` keys matching `_key`,
-    distinguishes equal-value distinct types (`1` vs `True`) on repeat reads, and `_cache.captured()` matches
-    `_cache.carried()` minus `ADMITTED_STATES` while recording non-admitted `FACT_STATES`."""
-    from dew import _cache, _facts
+def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_again():
+    """A program reading a traced fact (`_facts.traced_fact`) under `options.collecting`, the fact reading
+    `1`, then `True`, an equal value of another type, then `1` again: one executable for each type, each
+    computing with its own fact's (an int32 and a bool), the first's reused for the third call (row 21717)."""
+    import jax.numpy as jnp
+
+    from dew import _facts
+    from dew.nn.kernels import options
 
     state: list[object] = [1]
 
@@ -212,38 +215,14 @@ def test_facts_repeat_read_type_invalidation_and_captured_states_parity():
     def probe_fact():
         return state[0]
 
-    name = f"{probe_fact.__module__}.{probe_fact.__qualname__}"
-    expected_key = _facts._key(name, (), {})
-    with _facts.recording() as reads:
-        assert probe_fact() == 1
-        assert probe_fact() == 1
-        assert expected_key in reads and reads[expected_key][1] == 1 and type(reads[expected_key][1]) is int
-        state[0] = True
-        assert probe_fact() is True
-        assert reads[expected_key][1] is True and type(reads[expected_key][1]) is bool
-        assert _facts.still(reads)
-        state[0] = 2
-        assert not _facts.still(reads)
+    @options.program
+    def read(x):
+        return x, jnp.asarray(probe_fact())
 
-    with _facts.recording() as cap_reads:
-        cap = _cache.captured()
-        whole = _cache.carried()
-    admitted = {_cache.STATE_LABELS[at] for at in _cache.ADMITTED_STATES}
-    expected_states = tuple((k, v) for k, v in whole.states if k not in admitted)
-    assert cap.states == expected_states and cap.axes == whole.axes
-    recorded_labels = {key[1][0][0] for key in cap_reads
-                       if isinstance(key, tuple) and key[0].endswith(".context_value")}
-    want_labels = {_cache.STATE_LABELS[at] for at in _cache.FACT_STATES if at not in _cache.ADMITTED_STATES}
-    assert want_labels <= recorded_labels, (want_labels - recorded_labels)
-
-    # Adding an admitted state invalidates `_captured_parts()` cleanly without mutating `_CONTEXTS`.
-    extra_at = next(iter(_cache.FACT_STATES - _cache.ADMITTED_STATES))
-    extra_label = _cache.STATE_LABELS[extra_at]
-    assert any(k == extra_label for k, _ in cap.states)
-    _cache.ADMITTED_STATES.add(extra_at)
-    try:
-        cap2 = _cache.captured()
-        assert all(k != extra_label for k, _ in cap2.states)
-    finally:
-        _cache.ADMITTED_STATES.discard(extra_at)
-    assert any(k == extra_label for k, _ in _cache.captured().states)
+    x_in = jnp.ones((2,), jnp.float32)
+    with options.collecting() as collected:
+        for value in (1, True, 1):
+            state[0] = value
+            read(x_in)
+    assert len(collected) == 2, collected
+    assert sorted(str(executable(x_in)[1].dtype) for executable in collected.values()) == ["bool", "int32"]

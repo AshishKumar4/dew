@@ -367,8 +367,10 @@ def backend_open() -> bool:
     return bridge is not None and bridge.backends_are_initialized()
 
 
-def _platform_env() -> Mapping[str, str]:
-    """Process environment with `JAX_PLATFORMS` overlaid by JAX's live `jax_platforms` when imported."""
+def platform_env() -> Mapping[str, str]:
+    """The process environment with `JAX_PLATFORMS` overlaid by JAX's live `jax_platforms` where JAX is
+    imported (`jax.config.update("jax_platforms", ...)` past the environment): the one platform selection a
+    process's setup (`opens_cuda`, `opens_tpu`) and its validation (`refuse_cpu_only_jax`) read."""
     jax = sys.modules.get("jax")
     if jax is None or jax.config.jax_platforms == os.environ.get("JAX_PLATFORMS"):
         return os.environ
@@ -376,12 +378,12 @@ def _platform_env() -> Mapping[str, str]:
 
 
 def opens_tpu() -> bool:
-    """Whether this process's JAX backend will be a TPU's: its platforms name `tpu` (`_platform_env`),
+    """Whether this process's JAX backend will be a TPU's: its platforms name `tpu` (`platform_env`),
     or name none on a Cloud TPU VM (`cloud_tpu_vm`), where JAX opens the TPU. A CPU process compiling for
     compile-only GPUs opens none."""
     from dew.clusters import cloud_tpu_vm
 
-    named = named_platforms(_platform_env().get("JAX_PLATFORMS"))
+    named = named_platforms(platform_env().get("JAX_PLATFORMS"))
     return "tpu" in named if named else cloud_tpu_vm(os.environ)
 
 
@@ -389,7 +391,7 @@ def opens_cuda() -> bool:
     """Whether this process's JAX backend will open XLA's CUDA plugin: the CUDA plugin is installed, the
     process is not opening a TPU (`opens_tpu`), and the live platform and visibility policy leaves XLA's CUDA
     backend open (`runs_on_gpu(..., XLA_GPU_PLATFORMS)`)."""
-    return cuda_plugin() and not opens_tpu() and runs_on_gpu(_platform_env(), XLA_GPU_PLATFORMS)
+    return cuda_plugin() and not opens_tpu() and runs_on_gpu(platform_env(), XLA_GPU_PLATFORMS)
 
 
 def graph_loops() -> None:
@@ -821,18 +823,20 @@ def refuse_cpu_only_jax() -> None:
     """Stop a process whose JAX opened with no GPU on a machine with an NVIDIA GPU, with the
     install that fixes it where one would (`cpu_only_refusal`). It reads the devices JAX opened,
     so it asks once the process's XLA flags are set: `prepare_process` asks it, and `Trainer.fit`
-    for a program that never called that (`dew._process.ready_process`). JAX_PLATFORMS
-    naming no GPU asks for the CPU, and is not refused."""
+    for a program that never called that (`dew._process.ready_process`). A platform selection naming no GPU
+    asks for the CPU, and is not refused: JAX_PLATFORMS's, or the live `jax_platforms` past it
+    (`platform_env`, as the process's setup reads it; row 21716)."""
     import jax
     from jax.extend.backend import backends
 
     # The default client can be the CPU even when a trainer has an explicit GPU mesh.
-    if not runs_on_gpu(os.environ) or not GPU_PLATFORMS.isdisjoint(backends()):
+    selected = platform_env()
+    if not runs_on_gpu(selected) or not GPU_PLATFORMS.isdisjoint(backends()):
         return
     gpus = nvidia_gpus()
     if gpus is None:
         return
-    refusal = cpu_only_refusal(os.environ, gpus, cuda_builds(), cuda_driver_version())
+    refusal = cpu_only_refusal(selected, gpus, cuda_builds(), cuda_driver_version())
     raise CPUOnlyJax(refusal or (
         f"This machine has an NVIDIA GPU (driver {gpus[0]}), and JAX opened with no GPU beside a CUDA "
         f"build that runs on it: {jax.devices()}. Read the CUDA plugin's warning above, or set "

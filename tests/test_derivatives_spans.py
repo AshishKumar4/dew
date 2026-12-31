@@ -2133,9 +2133,12 @@ def _check_partial_span_cache_and_order(activations):
         derivatives.seal_span(_wrapped, (activations._dispatched_gated,))
         return _wrapped
 
+    # Sealed closures sharing `__code__`, each marked at one input shape on a warm cache: each its own
+    # statement, so each computes with its own scale, the first's again after the second's (row 21713).
     s_one, s_two = _make_sealed(2.0), _make_sealed(5.0)
-    g_one = derivatives._pure_function_guard(functools.partial(s_one), library_function, allow_sealed=True)
-    g_two = derivatives._pure_function_guard(functools.partial(s_two), library_function, allow_sealed=True)
-    assert g_one is not None and g_two is not None and g_one != g_two
-    assert (derivatives._cached_span_statement(functools.partial(s_one), "Protected", g_one)
-            != derivatives._cached_span_statement(functools.partial(s_two), "Protected", g_two))
+    for sealed, scale in ((s_one, 2.0), (s_two, 5.0), (s_one, 2.0)):
+        def spanned(z, sealed=sealed):
+            return derivatives.marked(KernelGlue(), functools.partial(sealed))(z)
+
+        out = jax.jit(spanned)(jnp.ones((2,), jnp.float32))
+        assert float(out[0]) == scale, (scale, out)
