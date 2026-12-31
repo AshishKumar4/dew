@@ -5,6 +5,7 @@ older pallas flash kernel behind it for the masks splash cannot carry (`tpu_atte
 import dataclasses
 import functools
 import math
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -21,6 +22,8 @@ from .attention_masks import (
     visibility_rows,
 )
 from .attention_parallel import four_dimensional, on_attention_shards, visibility_axes
+from .derivative_kinds import KernelGlue
+from .derivatives import Realization, Reverse, Statement, bind
 from .documents import CrossDocuments, document_ids
 from .precision import at_precision
 from .precision_values import asks_default_precision
@@ -408,9 +411,8 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         # A padded key is no query's document (-1); a padded query's row is cut.
         segments = SegmentIds(jnp.pad(query_ids, ((0, 0), (0, padded_q - queries))),
                               jnp.pad(key_ids, ((0, 0), (0, padded_k - keys)), constant_values=-1))
-    run = functools.partial(flash_attention, causal=causal and not folded)
-    flashed = _interpreted_flash(run, q, k, v, combined, segments) if interpret else run(
-        q, k, v, ab=combined, segment_ids=segments)
+    run = functools.partial(flash_attention, segment_ids=segments, causal=causal and not folded)
+    flashed = _interpreted_flash(run, q, k, v, combined) if interpret else run(q, k, v, combined)
     out = jnp.moveaxis(flashed[:, :, :queries], -3, -2)
     if mask is None:
         return out
@@ -425,27 +427,26 @@ def _interpreted() -> jax_config.UserContext:
     return jax_config.UserContext(jax_config.pallas_tpu_interpret_mode_context_manager, new_value=True)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
-def _interpreted_flash(run, q, k, v, ab, segments):
-    """`run(q, k, v, ab=ab, segment_ids=segments)`, upstream's flash kernel, interpreted off a TPU forward
-    and backward (`_interpreted`): its backward's `pallas_call`s are formed where its pullback is traced,
-    past any scope around its forward, so its rule runs within one of its own."""
-    with _interpreted():
-        return run(q, k, v, ab=ab, segment_ids=segments)
+def _interpreted_flash(run: Callable, q, k, v, ab):
+    """`run(q, k, v, ab)`, upstream's flash kernel (its documents and causality bound), interpreted off a TPU
+    forward and backward (`_interpreted`): its backward's `pallas_call`s are formed where its pullback is
+    traced, past any scope around its forward, so a reverse law of its own (its forward's pullback the
+    residual) runs each part within one."""
+    def primal(*operands):
+        with _interpreted():
+            return run(*operands)
 
+    def forward(*operands):
+        with _interpreted():
+            return jax.vjp(run, *operands)
 
-def _interpreted_flash_forward(run, q, k, v, ab, segments):
-    with _interpreted():
-        return jax.vjp(lambda q, k, v, ab: run(q, k, v, ab=ab, segment_ids=segments), q, k, v, ab)
+    def backward(pull, cotangent):
+        with _interpreted():
+            return pull(cotangent)
 
-
-def _interpreted_flash_backward(run, pull, cotangent):
-    del run
-    with _interpreted():
-        return (*pull(cotangent), None)
-
-
-_interpreted_flash.defvjp(_interpreted_flash_forward, _interpreted_flash_backward)
+    flashed = bind(Statement("test_the_tpu_flash_fallback_holds_its_reverse_orders",
+                             law=Reverse(forward, backward)), Realization(primal, kind=KernelGlue()))
+    return flashed(q, k, v, *(() if ab is None else (ab,)))
 
 
 def _kernel_masked(segment_ids, causal: bool, queries: int, keys: int) -> jax.Array | None:
