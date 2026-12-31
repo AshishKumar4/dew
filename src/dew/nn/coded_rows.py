@@ -349,8 +349,9 @@ def _fp8_bank_tangent(out_dtype: jnp.dtype, primals: tuple, tangents: tuple, val
     codes, scales = planes
     held = Fp8Bank(jax.lax.stop_gradient(codes), jax.lax.stop_gradient(scales))
     matrices = held.decoded(at_least_fp32(x.dtype))
-    moved = tangents[0] if table is None else tangents[0][table]
-    return unintercepted(xla_ragged_dot)(moved.astype(matrices.dtype), matrices, group_sizes,
+    # Widened before they are read, so a token's routes add their cotangents wide and round once.
+    moved = tangents[0].astype(matrices.dtype)
+    return unintercepted(xla_ragged_dot)(moved if table is None else moved[table], matrices, group_sizes,
                                          preferred_element_type=matrices.dtype).astype(value.dtype)
 
 
