@@ -25,7 +25,7 @@ from reference_error import (
 from dew import _cache
 from dew.distributed.placement import MeshSpec
 from dew.nn import gpt_oss, moe
-from dew.nn.activations import gated_product, ungated_activation
+from dew.nn.activations import Situ, gated_product, ungated_activation
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, DenseGeneral, rolled
 from dew.nn.derivative_kinds import Surrogate
@@ -1337,7 +1337,7 @@ def test_a_delayed_nvfp4_expert_layer_quantizes_each_projection_at_its_own_scale
 
 
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
-@pytest.mark.parametrize("activation", ["gelu", "swiglu"])
+@pytest.mark.parametrize("activation", ["gelu", "swiglu", pytest.param(Situ(4.0, 25.0), id="situ")])
 def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_apart(activation, recipe):
     """The recipe owns one chain, also inside a decoder trained without checkpointing."""
     from jax._src.ad_checkpoint import saved_residuals
@@ -1347,7 +1347,7 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
     mlp = GatedMLP(hidden_features=256, out_features=128, activation=activation, dtype=jnp.bfloat16)
     x = jax.random.normal(jax.random.key(0), (2, 100, 128), jnp.bfloat16)
     variables = nn.unbox(mlp.init(jax.random.key(1), x))
-    gated = activation == "swiglu"
+    gated = activation != "gelu"
 
     def chained(variables, x):
         return mlp.apply(variables, x)
@@ -1390,7 +1390,7 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
             assert len(regions(jax.make_jaxpr(retained)(variables, x))) == 1
             with generation.chosen(gated_mlp="apart"), generation.routes() as routes:
                 assert len(regions(jax.make_jaxpr(retained)(variables, x))) > 1
-            assert any(route.choice == "swiglu" for route in routes)
+            assert any(route.choice == "swiglu" for route in routes) == (activation == "swiglu")
             with generation.chosen(gate_up="apart"):
                 assert len(regions(jax.make_jaxpr(retained)(variables, x))) == 3
                 separate = jax.jit(with_gradients(retained))(variables, x, cotangent)

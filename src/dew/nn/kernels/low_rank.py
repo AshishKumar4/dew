@@ -161,7 +161,7 @@ def _gradients(precision, interpret_on_cpu, operands, t, live, cotangent) -> tup
 
     if wants_kernel:
         d_kernel = gemm_t(lhs.astype(work), dy, group_sizes, out_dtype=formed_in(kernel), precision=at_work,
-                          interpret_on_cpu=interpret_on_cpu)
+                          interpret_on_cpu=interpret_on_cpu, derived=True)
         d_kernel = d_kernel[0] if group_sizes is None else d_kernel
     # The factors' gradients from `scaled` (the rank-wide product's cotangent) and from `t` as the forward
     # multiplied it, rounded to the rows' dtype: `b`'s under narrow rows a narrow product summed in fp32 (the
@@ -174,7 +174,7 @@ def _gradients(precision, interpret_on_cpu, operands, t, live, cotangent) -> tup
                            preferred_element_type=wide)
         return gemm_t(left.astype(dtype), right.astype(dtype), group_sizes,
                       out_dtype=formed_in(operand), precision=at,
-                      interpret_on_cpu=interpret_on_cpu)
+                      interpret_on_cpu=interpret_on_cpu, derived=True)
 
     if wants_a:
         # fp32 operands whatever the rows' width: `scaled` rounded to the rows'

@@ -322,6 +322,40 @@ def test_keywise_score_rounding_is_the_same_for_retained_and_remade_memory():
         np.testing.assert_array_equal(gradient, np.zeros_like(values))
 
 
+
+def test_a_key_decays_gradients_are_the_same_kept_or_remade_over_several_chunks():
+    """The delta rule along a key dimension's decay in bf16, over three chunks and part of a fourth
+    (`chunked.CHUNK`): every gradient a training step takes with its walk kept is exactly the one it takes
+    with the walk remade (`Residual.DELTA_MEMORY` recomputed), the replay handing the state adjoint the kept
+    walk's tapes, the WY launch's decayed keys and the readout's queries in bf16, where its own decayed in
+    fp32 moved them."""
+    from dew._rime.composites import chunked
+    from dew.nn.kernels import rime_delta
+    from dew.nn.residuals import Residual, recomputing
+
+    batch, length, heads, width = 1, 3 * chunked.CHUNK + 17, 2, 16
+    drawn = jax.random.split(jax.random.key(21541), 6)
+    shape = (batch, length, heads, width)
+    q, k = (jax.random.normal(each, shape, jnp.float32) for each in drawn[:2])
+    q, k = (x / jnp.linalg.norm(x, axis=-1, keepdims=True) for x in (q, k))
+    v = jax.random.normal(drawn[2], shape, jnp.float32)
+    g = -0.2 * jax.nn.softplus(jax.random.normal(drawn[3], shape))
+    beta = jax.nn.sigmoid(jax.random.normal(drawn[4], shape[:3]))
+    cotangent = jax.random.normal(drawn[5], shape, jnp.float32)
+    operands = (*(x.astype(jnp.bfloat16) for x in (q, k, v)), g, beta)
+
+    def loss(q, k, v, g, beta):
+        out, _ = rime_delta.local_rule(q, k, v, g, beta, None, scale=width ** -0.5)
+        return jnp.sum(out.astype(jnp.float32) * cotangent)
+
+    gradients = []
+    for names in ((), (Residual.DELTA_MEMORY,)):
+        with recomputing(names):
+            gradients.append(jax.grad(loss, argnums=tuple(range(len(operands))))(*operands))
+    for kept, remade in zip(*gradients, strict=True):
+        np.testing.assert_array_equal(np.asarray(kept, np.float32), np.asarray(remade, np.float32))
+
+
 def _fused_decode_operands(tokens: int | None) -> tuple:
     """A gated delta net's fused decode form (`linear.GatedDeltaNet._fused_hooks`': its conv and silu, the
     queries' and keys' l2 norm, the gates from their pre-activations, the delta rule and the silu-gated

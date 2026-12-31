@@ -20,9 +20,10 @@ from contract_support import normal_drawn
 from flax import linen as nn
 from interop_support import token_draw
 from model_support import attending, encoded_form, float64_twin
+from moe_support import exchange_read
 from reference_error import assert_as_exact, assert_rows_near, equations, with_gradients
 from safetensors.numpy import load_file, save_file
-from test_inkling2 import FIXTURES
+from test_inkling2 import FIXTURES, SHAPE, decoded
 
 from dew._cache import INPUT_ROWS
 from dew._rime import composites
@@ -32,6 +33,7 @@ from dew.interop.decoder_parts import ExportRefused
 from dew.interop.drawn import initialized
 from dew.interop.sources import load_shards
 from dew.mesh import DEFAULT_RULES, mesh_axes
+from dew.nn.activations import Situ, gated_hook
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.coded_experts import fp8_experts_product
 from dew.nn.coded_rows import (
@@ -46,8 +48,9 @@ from dew.nn.dense import Dense, DenseGeneral, RuleRefused, column_product
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered
 from dew.nn.kept_slices import Kept, KeptSite
-from dew.nn.kernels import bits, formats, generation, mx_quantize
+from dew.nn.kernels import bits, coded_launches, formats, generation, mx_quantize
 from dew.nn.kernels.generation import run_precision
+from dew.nn.kernels.lowered import read_operations
 from dew.nn.kernels.selection import KernelRefused
 from dew.nn.moe import (
     EXPERT_PRODUCTS,
@@ -67,12 +70,15 @@ E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], np.float32)
 LARGEST = np.finfo(np.float32).max
 
 
-def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """vLLM's `_quantize_block` of fp32 `rows`: the codes, the block scales and the rows' own scales."""
-    codes, blocks, scales = [], [], []
-    with np.errstate(divide="ignore", over="ignore", under="ignore"):
+def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """vLLM's `_quantize_block` of fp32 `rows`: the codes, the block scales and the rows' own scales, and the
+    rows holding a block both of whose codings err alike, to fp32's rounding: the order their errors are
+    added in chooses between those."""
+    codes, blocks, scales, tied = [], [], [], []
+    with np.errstate(divide="ignore", over="ignore", under="ignore", invalid="ignore"):
         for row in rows.astype(np.float32):
             peak = np.max(np.abs(row))
+            tied.append(False)
             encode = np.minimum(np.float32(1536) / peak, LARGEST)
             decode, outer = np.float32(1) / encode, peak * np.float32(1 / 1536)
             for block in row.reshape(-1, 16):
@@ -86,12 +92,23 @@ def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                     value = np.copysign(E2M1[code], taken)
                     tried.append((np.sum(np.abs(value * scale * outer - block)),
                                   code | (np.signbit(taken).astype(np.int64) << 3), scale))
+                tied[-1] |= bool(np.round(tried[1][0] / tried[0][0], 5) == 1)
                 kept = tried[1] if tried[1][0] < tried[0][0] else tried[0]
                 codes.append(kept[1])
                 blocks.append(kept[2])
             scales.append(outer)
     return (np.array(codes).reshape(rows.shape), np.array(blocks, np.float32).reshape(len(rows), -1),
-            np.array(scales, np.float32))
+            np.array(scales, np.float32), np.array(tied))
+
+
+def _rounded_values(rows, count: int) -> tuple[jax.Array, jax.Array]:
+    """The first `count` of `rows` holding no tied block (`rounded`), and their values, in fp32."""
+    codes, blocks, scales, tied = rounded(np.asarray(rows.astype(jnp.float32)))
+    values = np.where(codes >> 3 != 0, -1.0, 1.0) * E2M1[codes & 7].astype(np.float64)
+    values = values * np.repeat(blocks, 16, axis=1) * scales[:, None]
+    kept = np.flatnonzero(~tied)[:count]
+    assert len(kept) == count, "too few rows hold no tied block"
+    return rows[kept], jnp.asarray(values[kept], jnp.float32)
 
 
 def test_a_rows_nvfp4_codes_are_vllms():
@@ -147,6 +164,21 @@ def test_an_fp8_rows_codes_are_vllms(form, block, power):
             jnp.asarray(rows))
         # Rounded to the rows' dtype twice, over a row's own scale and back.
         assert_rows_near(np.asarray(moved), rows, f'{form} gradient from {dtype}', scaled=512 * apart)
+
+
+def test_an_mxfp8_blocks_raised_scale_is_vllms():
+    """Each 32 channels' E4M3 codes and E8M0 byte are vLLM's `_mxfp8_block`'s (`ops/mxfp8.py`), bit for bit:
+    blocks whose largest lies past 448 of the scale below it, at an exact power of two over 448, and of
+    zeros."""
+    rng = np.random.default_rng(0x3F8)
+    rows = (rng.standard_normal((64, 32)) * np.exp2(rng.integers(-9, 9, (64, 1)))).astype(np.float32)
+    rows[0], rows[1] = 0, 448 * np.sign(rows[1])
+    share = np.max(np.abs(rows), axis=1) * np.float32(1 / 448)
+    stored = ((share.view(np.uint32) + 0x007FFFFF) & 0x7F800000) >> 23
+    codes = np.clip(rows * np.exp2(127.0 - stored)[:, None], -448, 448).astype(ml_dtypes.float8_e4m3fn)
+    taken, scales = jax.jit(mx_quantize.raised_coded)(rows)
+    np.testing.assert_array_equal(np.asarray(scales)[:, 0], stored)
+    np.testing.assert_array_equal(np.asarray(taken).astype(np.float32), codes.astype(np.float32))
 
 
 def _fp8_product(x, kernel, form: str):
@@ -320,71 +352,163 @@ def _coded_values(rows, form: str):
     return jnp.take_along_axis(tried, nearest, axis=0)[0].reshape(given.shape)
 
 
-def _experts(form: str, x, weights, indices, gate, up, down):
+GATE_CAP, UP_CAP = 4.0, 25.0
+"""The caps of the SiTU gating Inkling 2's experts, the release that stores NVFP4 or MXFP8 banks."""
+
+
+def _experts(form: str, x, weights, indices, gate, up, down, coded=None):
     """vLLM's quantized experts: each token's row rounded once, its gate and up products in its dtype, the
-    gated activation rounded again, and the down rows summed in fp32. Inkling 2's take the routing weight in
-    fp32, round to the rows' dtype and are coded from that (activation.py's `_situ`, line 79: `(((gate *
-    sigmoid) * up) * gamma).to(tl.bfloat16)`); an FP8 release's weigh their outputs."""
+    gated activation rounded again, and the down rows summed in fp32. Inkling 2's, SiTU's, take the routing
+    weight in fp32, round to the rows' dtype and are coded from that (activation.py's `_situ`, line 79:
+    `(((gate * sigmoid) * up) * gamma).to(tl.bfloat16)`); an FP8 release's are SwiGLU's, weighed after. An
+    NVFP4 row's values follow its weight, their scale its own largest's, so the weight's derivative is their
+    product; MXFP8's do not, and it passes through their rounding. `coded` are the tokens' values where vLLM's
+    own fp32 arithmetic decides them (`rounded`): a bf16 row often lies midway between two NVFP4 codes, where
+    another order of the same divisions takes the other, six times the gradient's rounding."""
     wide = functools.partial(jnp.asarray, dtype=jnp.promote_types(x.dtype, jnp.float32))
 
-    def product(rows, kernels):
+    def product(rows, kernels, coded=None):
         if form.startswith('fp8'):
             return _fp8_product(rows[:, None], kernels, form)[:, 0].astype(x.dtype)
-        return jnp.einsum('...d,...dn->...n', _coded_values(rows, form), wide(kernels)).astype(x.dtype)
+        # A derivative passes the rounding straight through.
+        given, held = wide(rows), jax.lax.stop_gradient
+        taken = held(_coded_values(rows, form) if coded is None else coded) + (given - held(given))
+        return jnp.einsum('...d,...dn->...n', taken, wide(kernels)).astype(x.dtype)
 
-    rows = jnp.repeat(x, indices.shape[1], axis=0)
+    rows, coded = (None if each is None else jnp.repeat(wide(each), indices.shape[1], axis=0)
+                   for each in (x, coded))
     chosen, weight = indices.reshape(-1), wide(weights).reshape(-1, 1)
-    gates, ups = product(rows, gate[chosen]), product(rows, up[chosen])
-    hidden, landed = jax.nn.silu(wide(gates)) * wide(ups), jnp.ones_like(weight)
+    gates, ups = (wide(product(rows, bank[chosen], coded)) for bank in (gate, up))
     if form.startswith('fp8'):
-        landed = weight
+        hidden, landed = jax.nn.silu(gates) * ups, weight
     else:
-        hidden = hidden * weight
+        gated = GATE_CAP * jnp.tanh(gates / GATE_CAP) * jax.nn.sigmoid(gates)
+        hidden = gated * (UP_CAP * jnp.tanh(ups / UP_CAP))
+        if form == 'mxfp8':
+            hidden, landed = hidden * weight, jnp.ones_like(weight)
+        else:
+            taken = jax.lax.stop_gradient(weight)
+            hidden, landed = hidden * taken, weight / taken
     hidden = hidden.astype(x.dtype)
     out = (wide(product(hidden, down[chosen])) * landed).reshape(*indices.shape, -1)
     return jnp.sum(out, axis=1).astype(x.dtype)
 
 
 @pytest.mark.parametrize('form, held, routed_by', [
-    ('nvfp4', 'dense', 'global'), ('nvfp4', 'packed', 'global'), ('fp8_128', 'dense', 'global'),
-    ('mxfp8', 'dense', 'global'), ('mxfp8', 'dense', 'capacity'),
-    pytest.param('mxfp8', 'dense', 'exchange', marks=pytest.mark.mesh(devices=2))])
+    ('nvfp4', 'dense', 'global'), ('nvfp4', 'packed', 'global'), ('nvfp4', 'launched', 'global'),
+    ('fp8_128', 'dense', 'global'), ('mxfp8', 'dense', 'global'), ('mxfp8', 'dense', 'capacity'),
+    ('mxfp8', 'launched', 'global'), *(
+        pytest.param(form, held, 'exchange', marks=pytest.mark.mesh(devices=2))
+        for form, held in (('mxfp8', 'dense'), ('mxfp8', 'launched'), ('nvfp4', 'launched'))),
+    pytest.param('mxfp8', 'launched', 'tensor', marks=pytest.mark.mesh(devices=2))])
 def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
-    """A layer whose release declares its experts' inputs quantized, its banks dense or packed as NVFP4
-    words, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing weight,
-    which the combine takes; MXFP8's powers of two do not, so the hidden rows take it before their rounding,
-    whether the rows stay on their device, under a capacity or none, or are exchanged between two. An FP8 row
-    has two blocks of a scale each."""
-    experts, width, inner, tokens, chosen = 6, 256, 256, 48, 2
+    """A layer whose release declares its experts' inputs quantized, its banks dense or packed as the release
+    stores them, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing
+    weight, which the combine takes; MXFP8's powers of two do not, so the hidden rows take it before their
+    rounding: the rows on their device, under a capacity or none, exchanged between two, or the hidden
+    features split by a tensor axis into shares of whole blocks, whose down sums are added before they round.
+    An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over
+    its rows' codes (`coded_launches.CODED`), here as those launches' own meaning. A packed layer's input and
+    routing weights take their gradients either way, each token's routes summed wide and rounded once."""
+    # Six routes a token: added in bfloat16, their cotangents' roundings show past the check.
+    experts, width, inner, tokens, chosen = 8, 256, 256, 48, 6
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
+                      activation='swiglu' if form.startswith('fp8') else Situ(GATE_CAP, UP_CAP),
                       dtype=jnp.bfloat16, dispatch='exchange' if routed_by == 'exchange' else 'global',
                       capacity_factor=float(experts) if routed_by == 'capacity' else None)
     choice = np.random.default_rng(3)
     indices = jnp.asarray(np.stack([choice.permutation(experts)[:chosen] for _ in range(tokens)]), jnp.int32)
     routed = jnp.asarray(choice.dirichlet(np.ones(chosen), tokens), jnp.float32)
-    drawn = normal_drawn(0xC0DE, (tokens, width), (experts, width, inner), (experts, width, inner),
-                         (experts, inner, width), dtype=jnp.bfloat16)
+    # Eight tokens over, as a row in a hundred holds a tied block.
+    drawn = normal_drawn(0xC0DE, (tokens + 8, width), (experts, width, inner), (experts, width, inner),
+                         (experts, inner, width), (tokens, width), dtype=jnp.bfloat16)
 
     def draw(seed):
-        x, *kernels = drawn(seed)
-        banks = [formats.NvFp4.quantized(each) for each in kernels] if held == 'packed' else kernels
-        return x, banks, [packed_values(bank) for bank in banks] if held == 'packed' else kernels
+        x, *kernels, moved = drawn(seed)
+        pack = {'nvfp4': formats.NvFp4.quantized, 'mxfp8': formats.MxFp8Bank.of}.get(form)
+        banks = kernels if held == 'dense' else [pack(each) for each in kernels]
+        values = kernels if held == 'dense' else [packed_values(bank) for bank in banks]
+        x, coded = _rounded_values(x, tokens) if form == 'nvfp4' else (x[:tokens], None)
+        return x, routed, banks, [*values, coded], moved
 
-    def dew(x, banks, values):
+    def pulled(fn):
+        def run(x, routed, banks, values, moved):
+            if held == 'dense':
+                return fn(x, routed, banks, values)
+            out, pull = jax.vjp(lambda x, routed: fn(x, routed, banks, values), x, routed)
+            return out, *pull(moved)
+        return run
+
+    def dew(x, routed, banks, values):
         del values
         kernels = {name: {'kernel': bank} for name, bank in zip(
             ('gate_proj', 'up_proj', 'down_proj'), banks, strict=True)}
-        return layer.apply({QUANTIZATION if held == 'packed' else 'params': kernels}, x, routed, indices)
+        return layer.apply({'params' if held == 'dense' else QUANTIZATION: kernels}, x, routed, indices)
 
-    def stated(x, banks, values):
+    def stated(x, routed, banks, values):
         del banks
         return _experts(form, x, routed, indices, *values)
 
-    devices = 2 if routed_by == 'exchange' else 1
-    mesh = MeshSpec(expert=devices).build(jax.devices()[:devices])
-    with jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(), nn.logical_axis_rules(
-            DEFAULT_RULES):
-        assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'{form} experts, {held}, {routed_by}', seeds=16)
+    devices = 2 if routed_by in ('exchange', 'tensor') else 1
+    mesh = (MeshSpec(tensor=devices) if routed_by == 'tensor' else MeshSpec(expert=devices)).build(
+        jax.devices()[:devices])
+    with (jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(),
+          nn.logical_axis_rules(DEFAULT_RULES),
+          generation.assumed('sm103') if held == 'launched' else contextlib.nullcontext()):
+        assert _rows_coded(jax.make_jaxpr(dew)(*draw(0)[:-1])) == (2 if held == 'launched' else 0)
+        if held != 'dense' and routed_by == 'global':
+            # Read through each token's own rows, its routes' cotangents land by no scatter: read off the
+            # lowered program, which holds the bodies a trace's primitives keep to themselves.
+            read = read_operations(jax.jit(pulled(dew)).lower(*draw(0)), exchange_read)
+            shapes = {(name, tuple(shape)) for name, shape, *_ in (each for each in read if len(each) > 1)
+                      if name in ('float scatter', 'rows gathered')}
+            assert ('rows gathered', (tokens * chosen, width)) in shapes, shapes
+            assert ('float scatter', (tokens, width)) not in shapes, shapes
+        assert_as_exact(jax.jit(pulled(dew)), jax.jit(pulled(stated)), draw,
+                        f'{form} experts, {held}, {routed_by}', seeds=16)
+
+
+def test_a_quantize_launchs_kept_and_decoded_outputs_follow_its_scale_rule():
+    """What `rime.block_quantize` stores past its codes at the scales vLLM's experts take: the hidden rows
+    its prologue formed, beside NVFP4's codes at each row's own scale, and MXFP8's values decoded at the power
+    of two its codes were made at."""
+    gate, up = normal_drawn(0x4EE7, (8, 64), (8, 64), dtype=jnp.bfloat16)(0)
+    pair = jnp.concatenate([gate, up], axis=1)
+    formed = (jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)).astype(jnp.bfloat16)
+    program = coded_launches._hidden_program(gated_hook('swiglu'), None, (8, 64))
+    assert not isinstance(program, str), program
+    given = functools.partial(composites.block_quantize, pair, prologue=program.text, input_parts=2)
+    *coded, kept = given(format='nvfp4', per_row_46_mae=True, kept_dtype=jnp.bfloat16)
+    alone = given(format='nvfp4', per_row_46_mae=True)
+    np.testing.assert_array_equal(kept.astype(jnp.float32), formed.astype(jnp.float32))
+    for one, other in zip(coded, alone, strict=True):
+        np.testing.assert_array_equal(one, other)
+    codes, scales = given(format='mxfp8', ceil_pow2_scale=True)
+    decoded, = given(format='mxfp8', ceil_pow2_scale=True, decoded_dtype=jnp.float32)
+    by = jnp.repeat(2.0 ** (scales.astype(jnp.float32) - 127), 32, axis=1)
+    np.testing.assert_array_equal(decoded, codes.astype(jnp.float32) * by)
+
+
+def _rows_coded(graph) -> int:
+    """The launches of a traced program that code rows: an expert layer's tokens, and its hidden rows."""
+    return sum(each.primitive.name == 'composite' and each.params['name'] == 'rime.block_quantize'
+               for each in equations(graph))
+
+
+def test_every_expert_layer_of_a_served_release_launches_over_its_rows_codes():
+    """Inkling 2's release as a packed load holds it, its NVFP4 layers and its last MXFP8 ones, decoding as a
+    server traces it: on a Blackwell each layer of its prefill and of its step, in every pass of its loop,
+    codes its tokens and its hidden rows in a launch each. One its launches do not take computes the same over
+    its rows' values, which no comparison of numbers tells."""
+    loaded = Pretrained.load(FIXTURES / 'inkling2-tiny-nvfp4', dtype='bfloat16', packed_weights=True)
+    text = json.loads((FIXTURES / 'inkling2-tiny-nvfp4' / 'config.json').read_text())['text_config']
+    loop = text['loop_config']
+    runs = text['num_hidden_layers'] + (loop['num_passes'] - 1) * (loop['core_end'] - loop['core_start'])
+    with generation.assumed('sm103'), inference_exchanges():
+        graph = jax.make_jaxpr(lambda ids: decoded(loaded.model, loaded.variables, ids))(
+            jnp.zeros(SHAPE, jnp.int32))
+    # Two launches a layer's run, in two programs: the prefill and the step.
+    assert _rows_coded(graph) == 2 * 2 * runs
 
 
 def test_an_mxfp8_expert_codes_its_weighed_activation_as_its_release_does():
@@ -398,8 +522,8 @@ def test_an_mxfp8_expert_codes_its_weighed_activation_as_its_release_does():
                'up_proj': bank.at[0, 0, :2].set(jnp.asarray([1, 256], jnp.bfloat16))}
     x = jnp.zeros((2, 32), jnp.bfloat16).at[:, 0].set(1)
     weights = jnp.full((2, 1), 0.004633) / jax.nn.silu(1.0)
-    out = jnp.asarray(layer.apply({'params': {name: {'kernel': each} for name, each in kernels.items()}},
-                                  x, weights, jnp.zeros((2, 1), jnp.int32)))
+    variables = {'params': {name: {'kernel': each} for name, each in kernels.items()}}
+    out = jax.jit(layer.apply)(variables, x, weights, jnp.zeros((2, 1), jnp.int32))
     np.testing.assert_array_equal(np.asarray(out.astype(jnp.float32))[:, 0], 1.25 * 2.0**-8)
 
 

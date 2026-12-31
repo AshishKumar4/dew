@@ -503,7 +503,8 @@ def _prologue_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_
                                         out_dtype=out_dtype, hooks=hooks, interpret=interpret,
                                         promoted=product.promoted, dense=dense)
         case = grouped_matmul.grouped_case(*call, product=product,
-                                           whole=launched_whole(lhs, rhs, sizes, after, options['gather']))
+                                           whole=launched_whole(lhs, rhs, sizes, after, options['gather']),
+                                           derived=True)
         try:
             kernels.append(selection.selected(grouped_matmul.GROUPED, case).name)
         except selection.KernelRefused:
@@ -590,7 +591,8 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
     def apart(lhs, sizes, table, *cotangents):
         tables = None if table is None else (table, None)
         return tuple(_gemm_t(lhs, each, None if dense else sizes, None, (), (), out_dtype=out_dtype,
-                             precision=precision, interpret_on_cpu=interpret_on_cpu, gather=tables)
+                             precision=precision, interpret_on_cpu=interpret_on_cpu, gather=tables,
+                             derived=True)
                      for each in cotangents)
 
     if (part_counts(lhs.dtype, first.dtype, precision) is not None
@@ -610,7 +612,7 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
             hooks=NO_HOOKS, interpret=interpret, promoted=product.promoted, dense=dense,
             beside=tuple(each.astype(compute) for each in cotangents[1:]))
         case = grouped_matmul.grouped_case(*call, product=product,
-                                           whole=launched_whole(lhs, sizes, table, *cotangents))
+                                           whole=launched_whole(lhs, sizes, table, *cotangents), derived=True)
         route = rime_route(case)
         launched = route and grouped_matmul.case_launch(case, selected=route)
         if callable(launched):

@@ -1427,7 +1427,7 @@ def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), ord
     rows, dy = (MxFp8.dequantized(each, transpose=True, dtype=decoded) for each in (x, cotangent))
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     d_w = gemm_t(rows, dy, sizes, out_dtype=w.dtype, precision=jax.lax.Precision.DEFAULT,
-                 interpret_on_cpu=interpret)
+                 interpret_on_cpu=interpret, derived=True)
     return as_given(d_w, w)
 
 

@@ -138,6 +138,22 @@ def _walk(k, v, beta, exps, h0, reads, chunks, forks, turns, entries, held: int,
     return w, inverse, states, corrected, final, (keys[0] if taped else None)
 
 
+def _read(scaled, key, corrected, states, exps, keys, chunks, own, decay: str, readout: tuple[str, int],
+          wide: bool, whole: bool, *, taped: bool):
+    """The readout launch's output beside the tapes the state adjoint reads of it (`_backward`'s `taped`):
+    with `taped`, a decay per key dimension's masked scores (each value stripe reads the one keywise Gram the
+    readout formed), then, beside the walk's key tape `keys` where it tapes them, the queries as they read
+    the entering state, each chunk's last exponent alone of the decays; none otherwise. A kept walk's and a
+    replayed one's alike, one operand contract with one rounding and one layout (row 21541)."""
+    scored = taped and decay == "per_key_dim"
+    queried = scored and keys is not None
+    projection = _rime_composites.recurrence_chunk_o(
+        scaled, key, corrected, states, exps, chunks=chunks, own=own, decay=decay, readout=readout[0],
+        ranks=readout[1], wide=wide, score_tape=scored, query_tape=queried, whole=whole)
+    out, *tapes = projection if isinstance(projection, tuple) else (projection,)
+    return out, ((*tapes, keys) if queried else tuple(tapes))
+
+
 def _forward(query, key, value, g, beta, state, reads, chunks, forks, turns, entries, own, scale: float,
              decay: str, keep: bool, held: int, delta: bool, readout: tuple[str, int], wide: bool,
              whole: bool = False, leaves: bool = False, independent: bool = False):
@@ -161,19 +177,9 @@ def _forward(query, key, value, g, beta, state, reads, chunks, forks, turns, ent
     w, inverse, states, corrected, final, keys = _walk(
         key, value.astype(key.dtype), beta, exps, state, reads, chunks, forks, turns, entries, held, decay,
         delta, whole=whole, leaves=leaves, independent=independent)
-    # Each value stripe needs the same keywise Gram. The readout already
-    # computed it. A rematerialized walk retains no extra token rows.
-    save_scores = keep and decay == "per_key_dim"
-    # Beside the walk's key tape, the readout's queries as they read the entering state: the state adjoint
-    # reads the three tapes together, each chunk's last exponent alone of the decays (`_backward`).
-    tapes = save_scores and keys is not None
-    projection = _rime_composites.recurrence_chunk_o(
-        scaled, key, corrected, states, exps, chunks=chunks, own=own, decay=decay,
-        readout=readout[0], ranks=readout[1], wide=wide, score_tape=save_scores, query_tape=tapes,
-        whole=whole)
-    # Its tapes as the state adjoint reads them: the scores, then the queries' and keys' where taped.
-    out, *taped = projection if isinstance(projection, tuple) else (projection,)
-    taped = (*taped, keys) if tapes else tuple(taped)
+    # A rematerialized walk retains no extra token rows: its backward makes the tapes again (`_backward`).
+    out, taped = _read(scaled, key, corrected, states, exps, keys, chunks, own, decay, readout, wide, whole,
+                       taped=keep)
     memory = checkpoint_name((w, inverse, states, corrected, taped), Residual.DELTA_MEMORY) if keep else None
     residual = (query, key, value, beta, exps, begins, reset, state, reads, chunks, forks, turns, entries,
                 own, memory)
@@ -206,13 +212,16 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
     gated_query = decay == "per_head" and query.dtype == jnp.bfloat16 and not whole
     dout, dfinal = cotangent
     if memory is None:
-        # Rebuilt once the cotangents arrive, so no layer's memory waits at the forward's peak (row 15043).
-        (key, value, gates, exps, state, reads, entries), dout = jax.lax.optimization_barrier(
-            ((key, value, gates, exps, state, reads, entries), dout))
-        w, inverse, states, corrected, _, _ = _walk(key, value.astype(key.dtype), gates, exps, state, reads,
-                                                    chunks, forks, turns, entries, held, decay, delta,
-                                                    whole=whole)
-        taped = ()
+        # Rebuilt once the cotangents arrive, so no layer's memory waits at the forward's peak (row 15043),
+        # its tapes as a kept walk's (`_read`): a decay per key dimension's readout launched again for them
+        # alone, its output unread, so the state adjoint reads the operands a kept walk hands it.
+        (scaled, key, value, gates, exps, state, reads, entries, own), dout = jax.lax.optimization_barrier(
+            ((scaled, key, value, gates, exps, state, reads, entries, own), dout))
+        w, inverse, states, corrected, _, keys = _walk(key, value.astype(key.dtype), gates, exps, state,
+                                                       reads, chunks, forks, turns, entries, held, decay,
+                                                       delta, whole=whole)
+        taped = (_read(scaled, key, corrected, states, exps, keys, chunks, own, decay, readout, wide, whole,
+                       taped=True)[1] if decay == "per_key_dim" else ())
     else:
         w, inverse, states, corrected, taped = memory
     # Only the tensor products need a narrow cotangent: they read dO in the tokens' dtype, as the upstream's

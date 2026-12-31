@@ -52,7 +52,6 @@ from dew.nn.sharding import launched_whole
 
 from .activations import (
     GatedActivation,
-    Situ,
     gated_hook,
     gated_product,
     logistic,
@@ -971,8 +970,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
     if paired is not None and bank_shares(gate, EXPERT_AXES['gate_proj']) is not None:
         paired = None
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
-    hook = (None if isinstance(activation, Situ) or separate_activation(activation)
-            else gated_hook(activation, limit))
+    hook = None if separate_activation(activation) else gated_hook(activation, limit)
     gate_stack = gate.stack if isinstance(gate, Layered) else gate
     packed = isinstance(gate_stack, _PACKED_EXPERTS)
     with _named(implementation):
@@ -988,14 +986,14 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
             None if packed else (jax.ShapeDtypeStruct(gate_stack.shape, compute),
                                  None if isinstance(down_stack, _PACKED_EXPERTS) else
                                  jax.ShapeDtypeStruct(down_stack.shape, compute)),
-            precision, None if isinstance(activation, Situ) else (activation, limit),
+            precision, (activation, limit),
             paired=paired is not None and down_layer is paired[-1],
             down_prologue=not recipe_takes_experts(down_stack),
             whole=whole, group_sizes=group_sizes,
             gather=rows, scatter=permutation, layer=down_layer,
             prologue=prologue.get('prologue'), adapted=adapted is not None and adapted.adapts(0, 1))
-    # The selector fuses a pair alone, of a gated product with a hook and no adapter's update (its `paired`,
-    # `hook` and `unadapted` requirements).
+    # The selector fuses a pair alone, of no activation asked for apart and no adapter's update (its `paired`,
+    # `activation` and `unadapted` requirements).
     if paired is None or hook is None or not fused or isinstance(down_stack, formats.MxFp8Bank):
         if (hook is not None and scales is None and noted is None and adapted is None
                 and (chained := _recipe_chain(x, (gate, up, down), hook, group_sizes, compute)) is not None):
@@ -1048,11 +1046,12 @@ def _gated_on_shares(
         up: _ExpertKernel | Layered, down: _ExpertKernel | Layered, group_sizes: jax.Array,
         compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
         limit: float | None, scatter: jax.Array | Combined | None, *,
-        adapted: Adapters | None, partial: tuple[str, ...]) -> jax.Array:
-    """Run `gated_experts` over each device's `shares` of `gate`/`up`/`down`, carrying down-only LoRA factors:
-    the map's rows placed as it enters them (`on_shares`); its hidden rows, the down projection's, vary too
-    along the enclosing axes its gate, up and group sizes vary along (`entered_rows`), and along the hidden
-    axes its sums add over (`partial`, which its adapter's rows read as their placement, `adapted_rows`)."""
+        adapted: Adapters | None, partial: tuple[str, ...], run: Callable | None = None) -> jax.Array:
+    """Run `gated_experts`, or `run` of its arguments, over each device's `shares` of `gate`/`up`/`down`,
+    carrying down-only LoRA factors: the map's rows placed as it enters them (`on_shares`); its hidden rows,
+    the down projection's, vary too along the enclosing axes its gate, up and group sizes vary along
+    (`entered_rows`), and along the hidden axes its sums add over (`partial`, which its adapter's rows read
+    as their placement, `adapted_rows`)."""
     hidden_axes, width_axes = shares[-1].depth, shares[-1].width
     hidden_rows = entered_rows((gate, up, group_sizes), jax.sharding.get_abstract_mesh()).varying
     if adapted is not None:
@@ -1076,9 +1075,9 @@ def _gated_on_shares(
             local_ad = Adapters((None, None, LowRank(down_u.site, a_s, b_s, k_s)), ad_sizes,
                                 adapted.dtype, adapted.implementation, adapted.precision)
         with with_row_axes(hidden_rows):
-            return gated_experts(x, gates, ups, downs, sizes, compute, implementation, precision,
-                                 activation, limit, landed, adapted=local_ad,
-                                 partial=(*partial, *hidden_axes))
+            return (run or gated_experts)(x, gates, ups, downs, sizes, compute, implementation, precision,
+                                          activation, limit, landed, adapted=local_ad,
+                                          partial=(*partial, *hidden_axes))
 
     return on_shares(own, shares, _plain_rows(x, compute), (gate, up, down), group_sizes, scatter,
                      extra=extra)
@@ -1268,8 +1267,6 @@ def _named(implementation: str) -> contextlib.AbstractContextManager:
     if implementation != 'xla':
         return contextlib.nullcontext()
     return generation.chosen(**dict.fromkeys(EXPERT_PRODUCTS, 'xla'))
-
-
 
 
 class ExpertLinear(nn.Module):

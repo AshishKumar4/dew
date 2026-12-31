@@ -125,12 +125,18 @@ def test_no_collection_of_what_a_compile_left_is_timed_as_its_steps(monkeypatch)
 
     def compiled(*_):
         left.append(weakref.ref(Cycle()))
+        for _ in range(made.pop(0)):
+            left_over: list = []
+            left_over.append(left_over)
 
     monkeypatch.setattr(trainer, "compile", compiled)
     gc.disable()
     try:
-        with models.compiled_step(case, trainer):
-            assert left[0]() is None
+        # A compile leaves the heap grown by more than a quarter, a step held already does not.
+        made = [sys.getallocatedblocks() // 3, 0]
+        for collected in (True, False):
+            with models.compiled_step(case, trainer):
+                assert (left[-1]() is None) == collected
     finally:
         gc.enable()
 
