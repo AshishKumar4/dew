@@ -1455,6 +1455,21 @@ class SumsWide(Protocol):
         ...
 
 
+@runtime_checkable
+class SumsNarrow(SumsWide, Protocol):
+    """A `SumsWide` whose policy may multiply rows bf16 holds in bf16, and round their sums to it."""
+
+    def narrowed(self) -> tuple[Callable[..., jax.Array], Callable[[jax.Array], jax.Array]]:
+        """The product of such rows, returning its sums in at least fp32, and what the policy makes of them
+        once a caller has scaled them."""
+        ...
+
+
+def as_summed(sums: jax.Array) -> jax.Array:
+    """A product's `sums` as they are (`SumsNarrow.narrowed`, of a policy that rounds none)."""
+    return sums
+
+
 @dataclasses.dataclass(frozen=True)
 class _Fp32Result:
     """`fp32_result_dot_general`'s product at the precision `asked`."""
@@ -2134,16 +2149,19 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
         default=lambda x: rounded_to(x, jnp.bfloat16))
 
 
-def unrounded_head(dtype: Dtype | None, precision: jax.lax.PrecisionLike) -> jnp.dtype:
-    """The dtype a head computes in over states its source rounds to FP8: at least fp32, since they are no
-    bf16 numbers, and so neither they nor their logits round to it, in the head's own call (`_HeadDotGeneral`)
-    as in the output table every other reader of the logits contracts. The bf16 algorithm, stated for the
-    model or for the run (`asks_bf16`), asks for operands those states are not, and is refused."""
-    if asks_bf16(precision):
+def unrounded_head(dtype: Dtype | None, precision: jax.lax.PrecisionLike, *, narrow: bool) -> Dtype | None:
+    """The dtype a head computes in over states its source rounds to FP8, in its own call (`_HeadDotGeneral`)
+    as in the output table every other reader of the logits contracts: at least fp32, neither the states nor
+    their logits rounded to bf16. The bf16 algorithm, stated for the model or for the run (`asks_bf16`), asks
+    for bf16 operands: states rounded at powers of two are such (`narrow`, `fake_quant.fp8_rows_fit_bf16`), a
+    head of them computing in `dtype` as any head asked so, and ones at fp32 scales are not, and refused."""
+    if not asks_bf16(precision):
+        return at_least_fp32(dtype)
+    if not narrow:
         raise ValueError("the head's source rounds its states to FP8 at fp32 scales, which the "
                          "BF16_BF16_F32 precision stated for the model or its run would round again: state "
                          "another, or load the source with unrounded_inputs")
-    return at_least_fp32(dtype)
+    return dtype
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2165,7 +2183,15 @@ class _HeadDotGeneral:
 
     def unrounded(self) -> _HeadDotGeneral:
         """The head over states its source rounds (`unrounded_head`)."""
-        return dataclasses.replace(self, dtype=unrounded_head(self.dtype, self.asked))
+        return dataclasses.replace(self, dtype=unrounded_head(self.dtype, self.asked, narrow=False))
+
+    def narrowed(self) -> tuple[Callable[..., jax.Array], Callable[[jax.Array], jax.Array]]:
+        """The head over states its source rounds to bf16 numbers: bf16's where a stated algorithm, no
+        default, makes it so."""
+        if asks_bf16(self.asked) and rounds_to_bf16(self.dtype, self.asked):
+            return bf16_dot_general, bf16_logits
+        wide = unrounded_head(self.dtype, self.asked, narrow=True)
+        return dataclasses.replace(self, dtype=wide), as_summed
 
 
 def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None) -> _HeadDotGeneral:

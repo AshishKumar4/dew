@@ -16,7 +16,7 @@ from dew import _cache, _facts
 if TYPE_CHECKING:
     from qwix import QuantizationRule
 
-_RULED = ("dot_general", "einsum", "dot")
+_RULED = ("dot_general", "einsum", "dot", "ragged_dot")
 """Every op of JAX's a quantized site reads Qwix's rule of (`qwix_rule`, `_REACHED`)."""
 
 

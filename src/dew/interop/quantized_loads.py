@@ -186,26 +186,37 @@ def rounded_inputs(model: nn.Module, variables: Variables, layouts: tuple[Weight
 
 def _keeps_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
                     names: Collection[str]) -> bool:
-    """Whether `model` rounds the input rows its source declares, so its release states what the source's
-    config does; False where it rounds none of them. No config states another rounding: refused."""
+    """Whether `model` rounds the inputs its source declares, at scales formed as it runs and at stored ones
+    alike, so its release states what the source's does; False where it rounds none of them. No release states
+    another rounding: refused."""
     from dew.quantization import InputQuantization
     from dew.registry import wrapper_layers
 
     declared, decoder = declared_rounding(layouts, codec, names), decoder_of(model)
-    records = (layer._dew_wrapper() for layer in wrapper_layers(type(model))[1])
-    linears = {site: record.rows for record in records if isinstance(record, InputQuantization)
-               for site, kind in record.sites if kind == "fp8_rows"}
+    records = [record for layer in wrapper_layers(type(model))[1]
+               if isinstance(record := layer._dew_wrapper(), InputQuantization)]
+    linears = {site: record.rows for record in records for site, kind in record.sites if kind == "fp8_rows"}
+    scaled = {site: kind for record in records for site, kind in record.sites if kind != "fp8_rows"}
     experts = stated = None
     if isinstance(decoder, RoundsExperts):
         experts, stated = decoder.expert_inputs, decoder.with_expert_inputs(declared.experts).expert_inputs
-    if (experts, linears) == (stated, declared.linears):
+    if experts is None and not linears and not scaled:
+        return stated is None and not declared.linears and not _input_scales(codec, names)
+    held = {"/".join(site): kind for kind, sites in _input_bindings(layouts, codec, names).values()
+            for site in sites} if codec is not None and _input_scales(codec, names) else {}
+    if (experts, linears, scaled) == (stated, declared.linears, held):
         return True
-    if experts is None and not linears:
-        return False
     raise decoder_parts.ExportRefused(
-        f"this model rounds its experts' inputs to {experts} and those of {len(linears)} Linears, and a load "
-        f"of the release it writes rounds them to {stated} and those of {len(declared.linears)}, by its "
-        "quantization_config")
+        f"this model rounds its experts' inputs to {experts} and those of {len(linears) + len(scaled)} "
+        f"Linears, and a load of the release it writes rounds them to {stated} and those of "
+        f"{len(declared.linears) + len(held)}, by its quantization_config")
+
+
+def _input_scales(codec: SourceQuantization | None, names: Collection[str]) -> frozenset[str]:
+    """The input scales among a source's stored `names`; none of a codec that stores none."""
+    if codec is None or codec.input_scale_dtype is None:
+        return frozenset()
+    return frozenset(name for name in names if name.endswith(codec.input_suffix))
 
 
 def exported_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
@@ -222,9 +233,9 @@ def exported_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec
 def released_inputs(config: Mapping[str, object], model: nn.Module, layouts: tuple[WeightLayout, ...],
                     codec: SourceQuantization | None, names: Collection[str]) -> Mapping[str, object]:
     """The config a release of `model` publishes of its source's `config`: the source's, or, where that
-    declares input rows rounded and the model rounds none, the same weights over inputs left as they are,
-    so a load computes what the model does: ModelOpt's `W4A16_NVFP4`, compressed-tensors groups of no
-    `input_activations`, or an fp8 format of no `activation_scheme`."""
+    declares inputs rounded and the model rounds none, the same weights over inputs left as they are, so a
+    load computes what the model does: ModelOpt's `W4A16_NVFP4` (its FP8 states no such weights: refused),
+    compressed-tensors groups of no `input_activations`, or an fp8 format of no `activation_scheme`."""
     if _keeps_rounding(model, layouts, codec, names):
         return config
     held = config if config.get(QUANTIZATION_CONFIG) is not None else _records.record(
@@ -232,14 +243,41 @@ def released_inputs(config: Mapping[str, object], model: nn.Module, layouts: tup
     stated = dict(_records.record(held[QUANTIZATION_CONFIG], QUANTIZATION_CONFIG))
     if stated["quant_method"] == "fp8":
         del stated["activation_scheme"]
+    elif stated["quant_method"] == "modelopt" and stated["quant_algo"] == "MIXED_PRECISION":
+        layers = _records.record(stated["quantized_layers"], "quantized_layers")
+        stated["quantized_layers"] = {name: _weights_alone(_records.record(layer, name))
+                                      for name, layer in layers.items()}
     elif stated["quant_method"] == "modelopt":
-        stated["quant_algo"] = "W4A16_NVFP4"
+        stated = dict(_weights_alone(stated))
     else:
         groups = _records.record(stated["config_groups"], "config_groups")
         stated["config_groups"] = {name: {**_records.record(group, name), "input_activations": None}
                                    for name, group in groups.items()}
     held = {**held, QUANTIZATION_CONFIG: stated}
     return held if config.get(QUANTIZATION_CONFIG) is not None else {**config, "text_config": held}
+
+
+def _weights_alone(entry: Mapping[str, object]) -> Mapping[str, object]:
+    """A ModelOpt algorithm's `entry` (a config's, or one of its layers') over inputs left as they are."""
+    if entry["quant_algo"] not in ("NVFP4", "W4A16_NVFP4"):
+        raise decoder_parts.ExportRefused(
+            f"ModelOpt states no {entry['quant_algo']} weights over inputs left as they are, which this "
+            "model, loaded with unrounded_inputs, computes: save a load that rounds them")
+    return {**entry, "quant_algo": "W4A16_NVFP4"}
+
+
+def requantized(codec: SourceQuantization | None, tensors: Mapping[str, np.ndarray], values: Variables,
+                layouts: tuple[WeightLayout, ...], names: Collection[str],
+                specs: Mapping[str, jax.ShapeDtypeStruct]) -> Mapping[str, np.ndarray]:
+    """`tensors` with the weights the source stored quantized, by their `names` and its stored tensors'
+    `specs`, encoded in `codec`, the format the release's own config states (`released_inputs`), beside the
+    input scales `values` hold: a tensor of the source's that format has none of (the scale of an input the
+    release leaves as it is) is no part of it. Each weight is encoded as its stored tensors are read, a group
+    at a time, from the values held."""
+    assert codec is not None, "a quantized source's release states its format"
+    written = {part for name in names for part in (name, *codec.partners(name))}
+    stored = {part: spec for part, spec in specs.items() if part in written}
+    return codec.requantize(tensors, names, stored, inputs=exported_inputs(values, layouts, codec, stored))
 
 
 def exported_inputs(variables: Variables, layouts: tuple[WeightLayout, ...], codec: SourceQuantization,
@@ -269,7 +307,7 @@ def exported_inputs(variables: Variables, layouts: tuple[WeightLayout, ...], cod
 
 
 def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
-                     quantization: SourceQuantization, dtype: DTypeLike, *,
+                     quantization: SourceQuantization, dtype: DTypeLike, *, rounded: bool = True,
                      slots: Callable[[Mapping[str, unread.Stored]], hf_decoders.ExpertSlots | None]) -> None:
     """Refuse a load serving any of its `tensors()`' weights packed (`packed_banks`: those its format
     reads as packed banks, `SourceQuantization.as_packed`) that computes in another `dtype` than bfloat16:
@@ -283,15 +321,16 @@ def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
         return
     # Only a definite bank can refuse a full read before its values
     # arrive. One unresolved scale decides its entire routed projection.
-    _packing(held, quantization, slots(held), dtype, headers=True)
+    _packing(held, quantization, slots(held), dtype, headers=True, rounded=rounded)
 
 
 def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization,
              slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike | None, *,
-             headers: bool = False) -> dict[str, PackedWeight | str]:
+             headers: bool = False, rounded: bool = True) -> dict[str, PackedWeight | str]:
     """A routed projection packs all its members together. Include ordinary
     matrices and aliases beside the quantized names, since either can make
     a partial stack ineligible. A layer's other projections are independent.
+    A load that is not `rounded` leaves its products' inputs as they are.
     """
     names = codec.names(source)
     encoded = set(names)
@@ -305,7 +344,9 @@ def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization,
             continue
         packed = codec.as_packed(source, name)
         if isinstance(packed, PackedWeight):
-            if slot is None and packed.requires_stack:
+            if packed.rounded_rows and not rounded:
+                packed = "its product multiplies FP8 rows, and this load leaves its inputs as they are"
+            elif slot is None and packed.requires_stack:
                 packed = "its layer multiplies a decoded matrix outside a routed expert bank"
             elif headers and packed.unread_scales:
                 packed = "packing depends on the stored scales"
@@ -363,24 +404,26 @@ def resumed_banks(model: nn.Module, stored: Variables, layouts: tuple[WeightLayo
 
 
 def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization, *,
-                 slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike | None = jnp.bfloat16
+                 slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike | None = jnp.bfloat16,
+                 rounded: bool = True
                  ) -> tuple[dict[str, unread.Stored], dict[str, PackedBank], dict[str, unread.Compared]]:
     """`tensors` with each weight a load serves packed (`Pretrained.load`'s `packed_weights`) taken out of the
     source's decoding, and those weights by their source names as packed banks built on the host, exactly the
     values the source's codes state, each as its format reads it (`SourceQuantization.as_packed`): a 4-bit
     one's words (`dew.nn.kernels.formats.NvFp4`: an MXFP4 or NVFP4 source's expert banks, ModelOpt's
-    W4A16_NVFP4 Linears), of any depth (`NvFp4.of`), and an MXFP8 one's planes (`MxFp8Bank`), its stored
-    tensors as they are. In each one's place an unread leaf of its decoded shape and dtype, which the
-    decoder's translation binds as it binds a load without weights (`unread.Unread`), and `with_banks`
-    replaces. A weight its format packs none of (its reason: a 2-D MXFP4 weight, its experts' powers past one
-    tensor scale's reach, a ModelOpt FP8 product, an MXFP8 layer's own Linear) is decoded as the source states
-    it, its values exactly, and named in the load's log with why, once a load. `quantization` is the source's
-    (`source_quantization`), which `Pretrained.load` refuses a source of none for. Beside them, each packed
-    weight as an alias check compares it before the unread leaf takes its place
-    (`quantized_weights.source_aliases`): its stored tensors and decoded rows (`unread.Sliced`, never decoded
-    whole), or of a load reading no values its unread leaf."""
+    W4A16_NVFP4 Linears), of any depth (`NvFp4.of`), an MXFP8 one's planes (`MxFp8Bank`), its stored
+    tensors as they are, and an FP8 one's of 128-deep blocks (`Fp8Bank`), where the load is `rounded`: its
+    products read their input rows rounded as its config declares. In each one's place an unread leaf of its
+    decoded shape and dtype, which the decoder's translation binds as it binds a load without weights
+    (`unread.Unread`), and `with_banks` replaces. A weight its format packs none of (its reason: a 2-D MXFP4
+    weight, its experts' powers past one tensor scale's reach, a ModelOpt FP8 product, an MXFP8 layer's own
+    Linear) is decoded as the source states it, its values exactly, and named in the load's log with why,
+    once a load. `quantization` is the source's (`source_quantization`), which `Pretrained.load` refuses a
+    source of none for. Beside them, each packed weight as an alias check compares it before the unread leaf
+    takes its place (`quantized_weights.source_aliases`): its stored tensors and decoded rows
+    (`unread.Sliced`, never decoded whole), or of a load reading no values its unread leaf."""
     source, tensors, banks, compared = tensors, dict(tensors), {}, {}
-    for name, packed in _packing(source, quantization, slots, dtype).items():
+    for name, packed in _packing(source, quantization, slots, dtype, rounded=rounded).items():
         if isinstance(packed, str):
             _log.warning("packed_weights: %s stays dense: %s", name, packed)
             continue
@@ -469,6 +512,26 @@ def _bind_stacked_bank(bank: PackedBank, stack: decoder_parts.Stacked,
     return True
 
 
+def _bind_fused(bank: PackedBank, layout: WeightLayout, params: dict, held: dict) -> bool:
+    """Bind the packed matrix `[in, out]` of a weight its source stores fused along its outputs (Qwen3-Next's
+    `in_proj_qkvz`): each Linear's kernel its `layout` splits the weight into takes the bank's columns the
+    layout restores of it, so the dense load, this binding and the export read one mapping, no value
+    decoded and none of the weight's extent formed: every input's columns are one input's."""
+    paths = [path[1:] for path in layout.paths]
+    if (len(paths) < 2 or layout.expert_index is not None or layout.padded or len(layout.shape) != 2
+            or layout.transpose != (1, 0) or layout.concatenate not in (-1, 1)
+            or any((whole[0], whole[-1]) != ("params", "kernel") for whole in layout.paths)
+            or any(len(params[path].shape) != 2 for path in paths)):
+        return False
+    outputs = layout.shape[0]
+    places = dataclasses.replace(layout, shape=(outputs, 1)).restored(
+        np.arange(outputs)[:, None], [(1, params[path].shape[1]) for path in paths])
+    for path, place in zip(paths, places, strict=True):
+        del params[path]
+        held[path] = _selected_columns(bank, place[0])
+    return True
+
+
 def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: Mapping[str, PackedBank], *,
                 stacks: Mapping[str, decoder_parts.Stacked] | None = None) -> Variables:
     """`variables` with each packed bank (`packed_banks`) in `QUANTIZATION` under the path its source name's
@@ -476,7 +539,8 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
     layout reads as it stands (gpt-oss's experts, `[experts, in, out]`, which the expert layers read so,
     `dew.nn.dense.packed_matrix`) or a Linear's kernel its layout transposes from the source's
     `[out, in]` (a ModelOpt weight's, packed `[in, out]` already, which the layer reads so,
-    `dew.nn.dense.packed_matrix`); or, for a stack's members each its own matrix (a ModelOpt source's
+    `dew.nn.dense.packed_matrix`), or those of the Linears one weight holds fused, each its own columns
+    (`_bind_fused`); or, for a stack's members each its own matrix (a ModelOpt source's
     `experts.<k>.<projection>`, row 11674), the members stacked in their experts' order into the one bank
     `[experts, in, out]` their stacked leaf's layouts bind (`_stacked_members`), each member's tensor scale
     its own; any other binding is refused, naming the weight, which a load without `packed_weights`
@@ -518,6 +582,8 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
         dense = len(bank.shape) == 2
         if (layout is None and not dense and stack is not None
                 and _bind_stacked_bank(bank, stack, bound, params, held)):
+            continue
+        if layout is not None and dense and _bind_fused(bank, layout, params, held):
             continue
         if layout is None or len(layout.paths) != 1 or layout.paths[0][0] != "params" or (
                 layout.concatenate is not None or layout.expert_index is not None or layout.padded

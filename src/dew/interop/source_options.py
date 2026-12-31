@@ -38,7 +38,8 @@ class SourceOptions:
     """A quantized source's weights served as their codes, which their layers multiply as they are
     (`Pretrained.load`'s `packed_weights`): an MXFP4 or NVFP4 source's routed experts and a
     ModelOpt source's W4A16_NVFP4 Linears in about a quarter of bf16's memory, an MXFP8 source's
-    routed experts in about half."""
+    routed experts in about half, and an FP8 source's experts and Linears whose inputs it rounds in about
+    half."""
     unrounded_inputs: bool = False
     """A source quantized in its products' inputs too, at scales it stores or forms, run on its quantized
     weights alone (`Pretrained.load`'s `unrounded_inputs`)."""

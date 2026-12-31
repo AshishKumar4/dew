@@ -12,6 +12,7 @@ its one rounding (`summed_shares`), as a product on one device rounds once.
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
@@ -30,10 +31,7 @@ from .kernels.combined import Combined
 from .precision import rounded_to, widened
 from .sharding import _newly_manual_axes, automatic_axes, manual_map
 
-type Bank = jax.Array | formats.NvFp4 | formats.MxFp8Bank | WideCopy | Layered
-
-PACKED_BANKS = (formats.NvFp4, formats.MxFp8Bank)
-"""The packed banks a map hands each device its share of, each leaf as its matrix lies (`leaf_axes`)."""
+type Bank = jax.Array | formats.PackedBank | WideCopy | Layered
 
 
 class Shares(NamedTuple):
@@ -42,8 +40,11 @@ class Shares(NamedTuple):
 
     depth: tuple[str, ...]
     width: tuple[str, ...]
+    cut: bool = False
+    """Whether a device's share of the depth ends within one of the bank's blocks, whose scales each device
+    then reads whole along it (`block_shares`)."""
 
-    def placed(self, bank: Bank) -> P | Layered | formats.NvFp4 | formats.MxFp8Bank | WideCopy:
+    def placed(self, bank: Bank) -> P | Layered | formats.PackedBank | WideCopy:
         """`bank` as the map takes it, a stack's at its layer where it is one: a packed bank's each leaf split
         as its matrix's depth and width lie in it (`leaf_axes`: its codes' and block scales' `[..., width,
         depth / n]`, a tensor scale a column's width)."""
@@ -52,44 +53,66 @@ class Shares(NamedTuple):
             # A copy beside its master (`copies.WideCopy`): both split alike, as the copy's matrix lies.
             spec = P(*(None,) * (stack.ndim - 2), self.depth or None, self.width or None)
             placed = jax.tree.map(lambda _: spec, stack)
-        elif isinstance(stack, PACKED_BANKS):
+        elif isinstance(stack, formats.PACKED_BANKS):
             # Each leaf's axes are its matrix's leading ones (None) and its depth and width, by those names.
             mesh = {None: None, "depth": self.depth or None, "width": self.width or None}
+            whole = {**mesh, "depth": None} if self.cut else mesh
             leaves = stack.leaf_axes((*(None,) * (len(stack.shape) - 2), "depth", "width"))
-            specs = {name: P(*(mesh[axis] for axis in axes)) for name, axes in leaves.items()}
+            specs = {name: P(*((whole if name == "scales" else mesh)[axis] for axis in axes))
+                     for name, axes in leaves.items()}
             placed = dataclasses.replace(stack, **specs)
         else:
             placed = P(*(None,) * (stack.ndim - 2), self.depth or None, self.width or None)
         return bank.replace(stack=placed, layer=P()) if isinstance(bank, Layered) else placed
 
 
-def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
+def bank_shares(bank: Bank, axes: LogicalAxes, *, blocks: bool = False) -> Shares | None:
     """How the mesh axes left to the partitioner split `bank`, of logical `axes`, where a map over them can
     hand each device its share: as its type places it on an Explicit mesh, else as the rule table does
     (`_parameter_specs`); a packed bank's as each of its leaves lies (`leaf_axes`), its codes and block scales
     split alike, so each device's share is a packed bank of its own (a matrix padded past its own depth,
     `NvFp4.depth`, split along its codes' whole depth, `on_shares`). None where no axis is left, so a launch
     reads the bank whole already; where one splits its experts, which a launch reads together; where a packed
-    bank's codes and scales split apart; and for a bank a run's recipe takes, whose products map
-    themselves."""
+    bank's codes and scales split apart (but along the depth for a caller that reads its scales' `blocks`
+    themselves, `block_shares`); and for a bank a run's recipe takes, whose products map themselves."""
     automatic = set(automatic_axes())
     stack = bank.stack if isinstance(bank, Layered) else bank
     # A copy read beside its master (`copies.WideCopy`) lies as its copy, both of one shape and placement.
     stack = stack.copy if isinstance(stack, WideCopy) else stack
-    if not automatic or not isinstance(stack, (jax.Array, *PACKED_BANKS)) or recipe_takes_experts(stack):
+    if (not automatic or not isinstance(stack, (jax.Array, *formats.PACKED_BANKS))
+            or recipe_takes_experts(stack)):
         return None
     explicit = automatic <= set(jax.sharding.get_abstract_mesh().explicit_axes)
-    if isinstance(stack, PACKED_BANKS):
-        leaves = stack.leaf_axes(((None,) if isinstance(bank, Layered) else ()) + tuple(axes))
-        codes, scales = (_split(getattr(stack, name), leaves[name], automatic, explicit)
-                         for name in list(leaves)[:2])
-        experts, width, depth = codes
-        if codes != scales:
+    if isinstance(stack, formats.PACKED_BANKS):
+        above = (None,) if isinstance(bank, Layered) else ()
+        leaves, sides = (stack.leaf_axes((*above, *each)) for each in (axes, ("experts", "depth", "width")))
+
+        def split(name: str) -> dict:
+            # By the matrix's own dimensions, which a format's scales may hold the other way round.
+            return dict(zip(sides[name][-3:], _split(getattr(stack, name), leaves[name], automatic, explicit),
+                            strict=True))
+
+        codes, scales = map(split, list(leaves)[:2])
+        if codes != ({**scales, "depth": codes["depth"]} if blocks else scales):
             return None
+        experts, depth, width = (codes[each] for each in ("experts", "depth", "width"))
     else:
         experts, depth, width = _split(stack if not isinstance(bank, Layered) else bank, axes, automatic,
                                        explicit)
     return None if experts is None or experts else Shares(depth, width)
+
+
+def block_shares(bank: Bank, axes: LogicalAxes, block: int) -> Shares | None:
+    """`bank_shares` of a bank whose scales lie in `block`s of inputs, whether a split cuts one stated
+    (`Shares.cut`): no axis divides the scales of such a split evenly, so they lie, and are read, whole."""
+    shares, stack = bank_shares(bank, axes, blocks=True), bank.stack if isinstance(bank, Layered) else bank
+    return None if shares is None else shares._replace(cut=not whole_blocks(shares, stack.shape[-2], block))
+
+
+def whole_blocks(shares: Shares, depth: int, block: int) -> bool:
+    """Whether each device's share of a matrix `depth` deep, split as `shares` states, is whole `block`s."""
+    mesh = jax.sharding.get_abstract_mesh().shape
+    return not shares.depth or depth % (block * math.prod(mesh[axis] for axis in shares.depth)) == 0
 
 
 def _split(leaf, axes: LogicalAxes, automatic: set[str], explicit: bool) -> tuple:

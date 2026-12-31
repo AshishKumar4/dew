@@ -582,12 +582,12 @@ class Pretrained(decoders.ReleaseRecord):
         (`AttentionMixer.bidirectional_blocks`, a call's `block_groups`) on any decoder or wrapper this loads
         natively, and "causal" turns a release's back off. A saved model states it in its own config. `dex`
         attaches DEX (`with_dex`) from key 0. `packed_weights` serves a quantized source's weights as
-        their codes, frozen NVFP4 matrices and MXFP8 banks (`quantized_loads.packed_banks`, exactly its
-        values) in `QUANTIZATION` the layers use (`gemm.nvfp4_product`, `gemm.PackedCase.packed`) and an
-        export decodes: an MXFP4, NVFP4 or MXFP8 source's routed experts and a ModelOpt source's
-        W4A16_NVFP4 Linears; one its format packs none of stays dense, named in the log. A source
-        that declares its inputs rounded, at scales it stores or forms (`quantized_loads.input_quantization`),
-        computes so; `unrounded_inputs=True` quantizes its weights alone.
+        their codes (`quantized_loads.packed_banks`, exactly its values) in `QUANTIZATION`, which the layers
+        multiply and an export decodes: an MXFP4, NVFP4 or MXFP8 source's routed experts, a ModelOpt source's
+        W4A16_NVFP4 Linears, and an FP8 one's experts and Linears whose inputs it rounds; one its format
+        packs none of stays dense, named in the log. A source that declares its inputs rounded, at scales it
+        stores or forms (`quantized_loads.input_quantization`), computes so; `unrounded_inputs=True` quantizes
+        its weights alone.
         A saved Dew run loads as `dew export` writes it, at `step` with `ema` (`released_run`).
         """
         name_or_dir, trust_remote_code = released_source(
@@ -820,29 +820,29 @@ class Pretrained(decoders.ReleaseRecord):
         # Decode one row at a time under each layer's original name.
         held = deferred_packed(export_rows(self.model, unboxed(given)))
         values = model_tree(self.model, held, banks=True)
-        # A split tree is written whole: an adapter's factors merged, any other frozen weight (a partly frozen
-        # backbone's) beside the rest, read by its route under `params` (row 15718).
+        # A split tree is written whole: an adapter's factors merged, other frozen weights beside (row 15718).
         values = self.adapter.merge(values) if self.adapter is not None else thaw(values)
         if isinstance(self.model, Differential) and self.model.dex is not None:
             values = self.model.dex_exported(thaw(values))
         values, own = loops.loop_split(self.model, values, self.config)
         if self.export_adapter is None and not self.weight_layouts:
             raise ValueError("this source has no reversible weight layout")
-
-        sent, specs = cast_as_read(values, self.export_dtype), self.quantized_specs
-        model = quantized_loads.exported_rounding(model, self.weight_layouts, quantization, specs)
+        sent = cast_as_read(values, self.export_dtype)
+        rounding = model, self.weight_layouts, quantization, self.quantized_specs
+        released = quantized_loads.released_inputs(self.config, *rounding)
+        model = quantized_loads.exported_rounding(*rounding)
         tensors = (self.export_adapter(model, sent, config) if self.export_adapter is not None else
                    decoder_parts.bound_tensors(self.weight_layouts, sent, self.retained_tensors))
         if quantization is not None:
-            # Each weight encoded as its stored tensors are read, a group at a time, from the values held.
-            inputs = quantized_loads.exported_inputs(values, self.weight_layouts, quantization, specs)
-            tensors = quantization.requantize(tensors, self.quantized_tensors, specs, inputs=inputs)
+            tensors = quantized_loads.requantized(
+                self._quantization(released), tensors, values, self.weight_layouts, self.quantized_tensors,
+                self.quantized_specs)
         return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
 
-    def _quantization(self) -> SourceQuantization | None:
-        """The config's quantization format, refused when the loader
-        recorded no tensors to write back in it."""
-        quantization = source_quantization(self.config, scale_dtype=self.quantized_scale_dtype,
+    def _quantization(self, config: Mapping[str, object] | None = None) -> SourceQuantization | None:
+        """The quantization format the source's config declares, or a release's own `config` of it, refused
+        when the loader recorded no tensors to write back in it."""
+        quantization = source_quantization(config or self.config, scale_dtype=self.quantized_scale_dtype,
                                            grid=self.quantization_grid, loaded=self.quantized_dtypes)
         if quantization is not None and not self.quantized:
             raise ValueError(
@@ -1330,14 +1330,14 @@ class _Options:
         if self.packed_weights:
             codec = source_quantization(routed.config)
             if codec is None:
-                raise ValueError("packed_weights serves a quantized source's weights as their codes; "
-                                 "this source states no quantization")
+                raise ValueError("packed_weights serves a quantized source's codes; this one holds none")
             def slots(held):
                 binding = decoder_binding(routed.config, routed.route, held, codec, headers=True)
                 return decoders.expert_slots(binding)
 
             if not isinstance(self.packed_weights, PackedLayout):
-                quantized_loads.refuse_unrounded(headers, codec, self.dtype, slots=slots)
+                quantized_loads.refuse_unrounded(headers, codec, self.dtype, slots=slots,
+                                                 rounded=not self.unrounded_inputs)
 
 
 class RecordedBundle(NamedTuple):
@@ -2255,7 +2255,7 @@ def _translated(config: Mapping[str, object],
         from dew.interop.quantized_weights import source_aliases
 
         packing, banks, compared = quantized_loads.packed_banks(
-            tensors, codec, slots=decoders.expert_slots(binding),
+            tensors, codec, slots=decoders.expert_slots(binding), rounded=not options.unrounded_inputs,
             dtype=options.dtype if resume is None else None)
         aliases = source_aliases(tensors, config, codec, binding=binding, packed=compared)
         # On resume translate every decoded shape first. Only the bindings

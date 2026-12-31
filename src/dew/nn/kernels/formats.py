@@ -9,7 +9,7 @@ import functools
 import hashlib
 import math
 from collections.abc import Sequence
-from typing import ClassVar, Literal, NamedTuple, overload
+from typing import ClassVar, Literal, NamedTuple, Self, overload
 
 import jax
 import jax.numpy as jnp
@@ -221,6 +221,8 @@ class _Packed:
 
     FORM_OF: ClassVar[bytes]
     FACTORY: ClassVar[str]
+    # Each is a dataclass, whose fields `columns` replaces.
+    __dataclass_fields__: ClassVar[dict[str, dataclasses.Field]]
     form: bytes
 
     def checked(self):
@@ -238,6 +240,27 @@ class _Packed:
     def dtype(self) -> jnp.dtype:
         """The dtype its decode yields (`decoded`), which it is multiplied as: bfloat16."""
         return jnp.dtype(jnp.bfloat16)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """The matrix's `[..., depth, width]`."""
+        raise NotImplementedError
+
+    def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
+        """Each field's axes, the matrix's `axes` as the field lays them."""
+        raise NotImplementedError
+
+    def columns(self, spans: Sequence[tuple[int, int]]) -> Self:
+        """Its output columns in `spans` (`[start, end)` each, side by side) as a matrix of their own, a
+        bank's each of its matrices': each field's entries along the width where it holds one a column
+        (`leaf_axes`: codes, block scales, a window's meta, a tensor scale a column), else the field whole (a
+        tensor scale a matrix), its form its own. Each column's codes and scales are its own alone, so the
+        product of it is those columns of its own product, exactly (row 15047: a packed projection's members
+        read apart, `dew.nn.dense.column_product`)."""
+        laid = self.leaf_axes((*(None,) * (len(self.shape) - 1), "width"))
+        return dataclasses.replace(self, **{
+            name: columns_of(getattr(self, name), spans, axes.index("width") - len(axes))
+            for name, axes in laid.items() if "width" in axes})
 
     @property
     def placement_leaf(self) -> jax.Array | np.ndarray:
@@ -376,17 +399,6 @@ class NvFp4(_Packed):
         return {"words": (*leading, width, depth), "scales": (*leading, width, depth),
                 "scale": (*leading, width) if self.columned else tuple(leading)}
 
-    def columns(self, spans: Sequence[tuple[int, int]]) -> "NvFp4":
-        """Its output columns in `spans` (`[start, end)` each, side by side) as a matrix of their own, a
-        bank's each of its matrices': each column's codes and block scales (`words`, `scales`, their width's
-        axis), its tensor scale's columns where it is one a column (`columned`), else its own whole (one a
-        matrix, a bank's one a group), its form its own. Each column's codes and scales are its own alone, so
-        the product of it is those columns of its own product, exactly (row 15047: a packed projection's
-        members read apart, `dew.nn.dense.column_product`)."""
-        scale = columns_of(self.scale, spans, -1) if self.columned else self.scale
-        return dataclasses.replace(self, words=columns_of(self.words, spans, -2),
-                                   scales=columns_of(self.scales, spans, -2), scale=scale)
-
     def layer(self, index: jax.Array, groups: int | None = None) -> "NvFp4":
         """A stack of banks' bank at layer `index` (a traced index): its fields led by a layers axis before
         their group axis (a scanned load's stacked banks, row 4861), each field's slice at it; its first
@@ -399,8 +411,8 @@ class NvFp4(_Packed):
 def columns_of(leaf: jax.Array | np.ndarray, spans: Sequence[tuple[int, int]],
                axis: int) -> jax.Array | np.ndarray:
     """`leaf`'s entries in `spans` (`[start, end)` each, side by side, in their order) along `axis`: a packed
-    matrix's output columns, which its fields lay along their width's axis (`NvFp4.columns`,
-    `TernaryWeights.columns`, `Bf16Window.columns`). A host array's are a host array."""
+    matrix's output columns, which its fields lay along their width's axis (`_Packed.columns`,
+    `TernaryWeights.columns`). A host array's are a host array."""
     xp = np if isinstance(leaf, np.ndarray) else jnp
     index = [slice(None)] * np.ndim(leaf)
     parts = []
@@ -1443,14 +1455,6 @@ class Bf16Window(_Packed):
         planes = column_axes(axes)
         return {"words": planes, "meta": planes}
 
-    def columns(self, spans: Sequence[tuple[int, int]]) -> "Bf16Window":
-        """Its output columns in `spans` (`[start, end)` each, side by side) as a window of their own: each
-        column's words and meta (its width's axis), its form its own. Each column's groups, bases and escapes
-        are its own alone, so each weight decodes as it did, and the product of it is those columns of its own
-        product, exactly (row 15047)."""
-        return dataclasses.replace(self, words=columns_of(self.words, spans, -2),
-                                   meta=columns_of(self.meta, spans, -2))
-
 
     def decoded(self, dtype=jnp.bfloat16) -> jax.Array:
         """The matrix `[..., depth, width]` in `dtype`, each weight its stored bits again (a bit operation a
@@ -1556,13 +1560,74 @@ class MxFp8Bank(_Packed):
         )
 
 
-type PackedBank = NvFp4 | MxFp8Bank
-PACKED_BANKS = (NvFp4, MxFp8Bank)
+FP8_BANK_FORM = hashlib.sha256(b"dew:fp8-bank:v1:e4m3fn:fp32:k-major:128").digest()[:8]
+"""The 8-byte form digest of an `Fp8Bank`."""
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class Fp8Bank(_Packed):
+    """An FP8 release's weight as it stores it (DeepSeek V3's form: E4M3 codes in blocks 128 inputs deep, each
+    under an fp32 scale), `[..., depth, width]` held K-major: `codes` `[..., width, depth]` float8_e4m3fn, the
+    stored tensor, and `scales` `[..., ceil(depth / 128), width]` fp32, a block's at each of its columns, as
+    the blockwise FP8 product reads them (`gemm.blockwise_fp8_product`). Its products read rows rounded to
+    FP8 (`coded_rows.fp8_bank_product`), each 128-deep step's fp32 sum scaled apart; one of rows left as they
+    are decodes it."""
+
+    codes: jax.Array | np.ndarray
+    scales: jax.Array | np.ndarray
+    form: bytes = _form_field(FP8_BANK_FORM)
+    FORM_OF: ClassVar[bytes] = FP8_BANK_FORM
+    FACTORY: ClassVar[str] = "a source's FP8 blocks"
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        *leading, width, depth = self.codes.shape
+        return (*leading, depth, width)
+
+    def checked(self) -> "Fp8Bank":
+        super().checked()
+        *leading, width, depth = jnp.shape(self.codes)
+        steps = -(-depth // formats_of.SCALE_DEPTH)
+        if (jnp.dtype(self.codes.dtype), jnp.dtype(self.scales.dtype), tuple(jnp.shape(self.scales))) != (
+                jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float32), (*leading, steps, width)):
+            raise ValueError(f"an Fp8Bank holds float8_e4m3fn codes under float32 scales "
+                             f"{(*leading, steps, width)}, got {self.codes.dtype} and {self.scales.dtype} "
+                             f"{jnp.shape(self.scales)}")
+        return self
+
+    def decoded(self, dtype=jnp.float32) -> jax.Array:
+        """Its values `[..., depth, width]` in `dtype`: each code times its block's scale, rounded once."""
+        return jnp.swapaxes(self._values(dtype), -1, -2)
+
+    def stage_values(self) -> jax.Array:
+        """Its values in bfloat16 as its codes lie (`[..., width, depth]`, K-major), rounded, which a product
+        of rows no FP8 rounds reads transposed (`gemm.decoded_matrix`)."""
+        return self._values(jnp.bfloat16)
+
+    def _values(self, dtype) -> jax.Array:
+        wide = jnp.promote_types(dtype, jnp.float32)
+        steps = jnp.repeat(jnp.asarray(self.scales), formats_of.SCALE_DEPTH, axis=-2)
+        by = jnp.swapaxes(steps, -1, -2)[..., :self.codes.shape[-1]]
+        return (jnp.asarray(self.codes).astype(wide) * by.astype(wide)).astype(dtype)
+
+    def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
+        *leading, depth, width = axes
+        return {"codes": (*leading, width, depth), "scales": (*leading, depth, width)}
+
+    def layer(self, index: jax.Array, groups: int | None = None) -> "Fp8Bank":
+        codes, scales = (jax.lax.dynamic_index_in_dim(jnp.asarray(plane), index, keepdims=False)[:groups]
+                         for plane in (self.codes, self.scales))
+        return dataclasses.replace(self, codes=codes, scales=scales)
+
+
+type PackedBank = NvFp4 | MxFp8Bank | Fp8Bank
+PACKED_BANKS = (NvFp4, MxFp8Bank, Fp8Bank)
 """The packed matrices an expert bank is served as (`[experts, depth, width]`): a checkpoint's codes under
 their blocks' scales, each stating its planes' axes by its matrix's (`leaf_axes`)."""
 WORD_PACKED_FORMATS = (NvFp4, TernaryWeights, Bf16Window)
 """Word-packed matrix formats handled by `Dense._packed` and `gemm._packed_gemm`."""
-PACKED_FORMATS = (*WORD_PACKED_FORMATS, MxFp8Bank)
+PACKED_FORMATS = (*WORD_PACKED_FORMATS, MxFp8Bank, Fp8Bank)
 """The packed matrices a variables tree holds in its `QUANTIZATION` collection, a layer's served as its
 codes (`dense.packed_matrix`), each stating its encoder's `form`, which its products check (`checked`), and
 a checkpoint holding it as its record (`stored`), the digest beside its words that a restore checks
