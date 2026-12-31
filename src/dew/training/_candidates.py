@@ -1049,11 +1049,6 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
             advanced, loss, aux = custom(state, batch)
             if admitted is None:
                 return advanced, loss, aux, None
-            if state.deferred is None:
-                raise ValueError(
-                    "the state holds no tokens waiting for its custom step's update (TrainState.deferred): "
-                    "build it with Trainer.initial_state; a checkpoint an earlier Dew wrote keeps none, so "
-                    "resume it with the Dew that wrote it, or start a fresh run from its weights")
             kept = jax.tree.map(lambda new, old: jnp.where(admitted, new, old), advanced, state)
             # Where admitted, the updates it committed, as many as its state counts past the one it read
             # (`TrainState.updates`: it owns its clocks, an update of several calls committed at its last),
@@ -1065,7 +1060,13 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
             # run's token budget ended it at).
             commits = jnp.where(admitted, advanced.updates - state.updates, 0).astype(jnp.int32)
             none = jnp.zeros((2,), jnp.uint32)
-            window = Count.add(state.deferred, jnp.where(admitted, tokens, none))
+            given = jnp.where(admitted, tokens, none)
+            if state.deferred is None:
+                # A state holding no record of tokens waiting, a checkpoint's an earlier Dew wrote or one a
+                # program built, reads on by the accounting it was kept under: each admitted call's tokens
+                # charged as it runs, none held back to charge again (the review of row 21618).
+                return kept, loss, aux, Committed(None, commits, given, admitted=admitted, kept=admitted)
+            window = Count.add(state.deferred, given)
             committing = commits > 0
             kept = dataclasses.replace(kept, deferred=jnp.where(committing, none, window))
             return kept, loss, aux, Committed(None, commits, jnp.where(committing, window, none),

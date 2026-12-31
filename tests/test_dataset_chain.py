@@ -797,6 +797,35 @@ def test_an_endless_join_whose_shuffled_member_is_cut_to_none_is_refused_at_its_
         next(stream)
 
 
+def test_a_repeated_native_step_past_a_cut_to_none_reads_on_past_an_empty_pass_its_draw_fills():
+    """Shuffled indexed rows cut to none, then a Grain step of the program's own that makes a row of its own
+    whatever it reads (`Pipeline.grain`), a draw on it that differs each pass (`random_map`) and a filter of
+    the first pass's draw, repeated endlessly: the first pass is empty, and the next draws otherwise, which
+    the repeat reads on to (row 21617's review: the cut to none was read as leaving every pass past it empty,
+    the native step's row among them, and the repeat refused the read at its first empty pass)."""
+    import grain.python as pygrain
+
+    def defaulted(rows):
+        made = pygrain.MapDataset.source([{"i": np.int64(7)}])
+        return made if isinstance(rows, pygrain.MapDataset) else made.to_iter_dataset()
+
+    def drawn(row, rng):
+        return {**row, "draw": np.int64(rng.integers(0, 1 << 30))}
+
+    def read(dropped: int | None, count: int) -> list[int]:
+        chain = (Memory([{"i": np.int64(index)} for index in range(8)]).shuffle(seed=3).take(0)
+                 .grain(defaulted, identity="defaulted@1").random_map(drawn, identity="drawn@1"))
+        if dropped is not None:
+            chain = chain.filter(lambda row: int(row["draw"]) != dropped, reason="first",
+                                 identity=f"other-than-{dropped}@1")
+        data = compile(chain.repeat().batch(1), read="indexed", seed=0, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            return [int(np.asarray(batch["draw"])[0]) for batch in itertools.islice(stream, count)]
+
+    first, second = read(None, 2)
+    assert first != second and read(first, 1) == [second], (first, second)
+
+
 @pytest.mark.parametrize("repeat", ["written", "unwritten"])
 def test_an_endless_join_dropping_every_row_before_its_cut_is_refused_at_its_first_empty_pass(repeat):
     """A concatenation of shuffled indexed rows and an expansion, which streams, each filtered of every row,

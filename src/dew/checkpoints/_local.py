@@ -25,7 +25,7 @@ import orbax.checkpoint as ocp
 from etils import epath
 from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
-from dew._coordination import agreed, agreed_values, by_rank
+from dew._coordination import HEARD, agreed, agreed_outcome, agreed_values, by_rank, participants
 from dew._files import locked, unlocked
 from dew._interrupts import (
     interrupts_held,
@@ -134,6 +134,8 @@ class _Hold:
 
     def __init__(self, fd: int) -> None:
         self.fd, self.reads, self.moves = fd, 0, 0
+        self.paths: set[str] = set()
+        """The directories, as handles name them (`os.path.abspath`), it was taken by (`_stood`)."""
 
 
 class _Holds(threading.local):
@@ -146,7 +148,7 @@ class _Holds(threading.local):
     def __init__(self) -> None:
         self.held: dict[tuple[int, int], _Hold] = {}
         self.keeping = 0
-        self.listed: dict[int, tuple[str, Listed]] = {}
+        self.listed: dict[Checkpoints, tuple[str, Listed]] = {}
 
 
 _HOLDS = _Holds()
@@ -186,13 +188,10 @@ def _unkept(directory: str) -> None:
     (`made_room`). Another directory's hold and listings stand: a kept read there reads what it listed (row
     21616: a save of one run, landed inside another's kept read, let that read's lock go)."""
     _unlisted(directory)
-    try:
-        stat = os.stat(directory)
-    except FileNotFoundError:  # No directory stands, so none is held.
-        return
-    key = (stat.st_dev, stat.st_ino)
-    if (hold := _HOLDS.held.get(key)) is not None:
-        _unkept_hold(key, hold)
+    named = os.path.abspath(directory)
+    for key, hold in list(_HOLDS.held.items()):
+        if named in hold.paths:
+            _unkept_hold(key, hold)
 
 
 def _unkept_hold(key: tuple[int, int], hold: _Hold) -> None:
@@ -203,8 +202,8 @@ def _unkept_hold(key: tuple[int, int], hold: _Hold) -> None:
 
 def _unlisted(directory: str) -> None:
     """Every listing this thread's kept reads took of the saves in `directory` (`latest`) let go."""
-    real = os.path.realpath(directory)
-    for handle in [handle for handle, (at, _) in _HOLDS.listed.items() if at == real]:
+    named = os.path.abspath(directory)
+    for handle in [handle for handle, (at, _) in _HOLDS.listed.items() if at == named]:
         del _HOLDS.listed[handle]
 
 
@@ -268,6 +267,7 @@ def _stood(directory: str, moving: bool) -> tuple[tuple[int, int], _Hold] | None
     else:
         os.close(fd)
         unheld = False
+    hold.paths.add(os.path.abspath(directory))
     if moving or unheld:
         try:
             interrupts_let(lambda: locked(hold.fd, shared=not moving))
@@ -379,11 +379,13 @@ def latest(checkpoints: Checkpoints, pinned: tuple[int, object] | None = None) -
 
     if pinned is not None:
         return listed()
-    if _HOLDS.keeping and (kept := _HOLDS.listed.get(id(checkpoints))) is not None:
+    if _HOLDS.keeping and (kept := _HOLDS.listed.get(checkpoints)) is not None:
         return kept[1]
     found = listed()
     if _HOLDS.keeping:
-        _HOLDS.listed[id(checkpoints)] = (os.path.realpath(checkpoints.local_path), found)
+        # By the handle itself, held while the kept read stands, so no handle made after it at its address
+        # takes its listing (the review of row 21616's fix).
+        _HOLDS.listed[checkpoints] = (os.path.abspath(checkpoints.local_path), found)
     return found
 
 
@@ -555,26 +557,33 @@ def landed(checkpoints: Checkpoints) -> None:
         return unlanded.size
 
     with interrupts_held():
-        # The listings the thread's kept reads took of the saves' directory, and the lock it keeps there for
-        # them alone, let go on every process that lands the save, held, before any wait: the writer's
-        # publication, on Orbax's writer's thread, asks the directory whole, which a kept lock left waiting
-        # on the thread waiting on it (row 21535: a save and its wait, or a pinned-host save landing as it is
-        # written, inside `Checkpoints.standing`); and a process whose landing its round cancelled, or whose
-        # writer never opened, lists again after it as its peers do (the review of its fix).
-        _unkept(checkpoints.local_path)
+        error: BaseException | None = None
+        lacked = 0
         try:
-            _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
-        except Exception:
-            # A write that failed on some process past a submission every process made, withdrawn on every
-            # process before the failure is raised, as one whose submission failed is (row 21615: a copy one
-            # process finished stood beside another's failed write for a fresh handle to read). Withdrawn
-            # again by the next wait where the withdrawal fails. A cancellation, no `Exception` on any
-            # process (`PeerCancelled`), leaves the write in flight for the next wait to drain; a disk short
-            # of room raises nothing here (`landing`).
+            # The listings the thread's kept reads took of the saves' directory, and the lock it keeps there
+            # for them alone, let go on every process that lands the save, held, before any wait, inside the
+            # landing's agreement: the writer's publication, on Orbax's writer's thread, asks the directory
+            # whole, which a kept lock left waiting on the thread waiting on it (row 21535: a save and its
+            # wait, or a pinned-host save landing as it is written, inside `Checkpoints.standing`); and a
+            # process whose landing its round cancelled, or whose writer never opened, lists again after it as
+            # its peers do (the review of its fix). Another directory's stand (row 21616).
+            _unkept(checkpoints.local_path)
+            lacked = landing()
+        except BaseException as failed:  # The landing's outcome, every process's agreed next.
+            error = failed
+        # A write that failed on some process, agreed as that (`agreed_outcome`), withdrawn on every process
+        # before it is raised, as one whose submission failed is (row 21615: a copy one process finished
+        # stood beside another's failed write for a fresh handle to read), and withdrawn again by the next
+        # wait where the withdrawal fails. A cancellation is raised on every process, the write in flight for
+        # the next wait to drain; a round that breaks raises past it, no withdrawal agreed; a disk short of
+        # room is no failure (`landing`).
+        if (failure := agreed_outcome(error, phase="the local save in flight")) is not None:
+            vars(failure)[HEARD] = participants()
             unlanded = checkpoints._local_unlanded = unlanded._replace(withdrawn=True)
             agreed("a local save withdrawn", lambda: _withdrawn(checkpoints, unlanded))
             checkpoints._local_unlanded = checkpoints._local_written = None
-            raise
+            raise failure
+        _, told = agreed_values("the room each local save lacked", lambda: lacked, lambda needed: needed)
         needed = max(integers(told, "the bytes each local save lacked"))
         if unlanded.withdrawn:
             # A save whose submission any process refused, withdrawn on every process or on none, its write

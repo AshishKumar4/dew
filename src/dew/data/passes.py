@@ -78,15 +78,21 @@ def moved(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = fro
       ordered. The steps that drop rows of the same rows drop the same each pass, and a cut to its first
       rows, or a pack, of rows a pass holds keeps some, whatever their order (row 21596).
     The chains `stages` read in place of a store come before them (`joined`, `joined_moves`). A stage that
-    keeps no row (`barren`) leaves every pass empty, whatever came before it: the rows read past it are a
-    store's that holds none (row 21617: a member cut to none past its shuffle was read as other rows each
-    pass, and the repeat read on for ever past its empty passes)."""
+    keeps no row (`barren`) leaves every pass empty, whatever came before it, and so does every stage past
+    it that makes its rows of those it reads, till a native step (`Native`), which may make rows of none
+    (row 21617: a member cut to none past its shuffle was read as other rows each pass, and the repeat read
+    on for ever past its empty passes; its review: a native step past the cut may make a row each pass)."""
     varying: list[str] = list(joined.varying)
     ordering: list[str] = list(joined.ordering) if advancing else []
     empties = joined.empties
+    none = False  # Whether every pass holds no row here, whatever its order.
     for at, stage in enumerate(stages):
         if barren(stage):
-            return STORED
+            varying, ordering, empties, none = [], [], False, True
+            continue
+        if none and not isinstance(stage, Native):
+            continue
+        none = False
         if varies(stage):
             varying.append(_identity(stage).name)
         if _drops(stage) or isinstance(stage, Slice):
