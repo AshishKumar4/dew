@@ -41,6 +41,7 @@ from dew._coordination import (
     participants,
     pool_size,
 )
+from dew._heap import started
 from dew._interrupts import interrupts_kept, interrupts_landed, interrupts_let
 from dew._records import JSON, integers
 from dew.batch import (
@@ -553,10 +554,11 @@ def settled_heap(run: FitRun, *, compiled: bool = False) -> None:
     collects. A heap read below that collection's has freed what it held since, and its later growth is
     counted from the lowest heap read: CPython's own count of what it promoted since grows by what is made
     after a free too, so counting from the collection's heap would leave it to the collector among the
-    steps."""
+    steps. A command's process ends the hold of its start here (`dew._heap.starting`)."""
     if run.settled and not compiled:
         return
     run.settled = True
+    started()
     if _full not in gc.callbacks:
         gc.callbacks.append(_full)
     blocks = sys.getallocatedblocks()
