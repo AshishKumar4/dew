@@ -15,6 +15,18 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   the numerics' own where the model states none or several; it refused both before. A run's kernel tuning
   and its lowering for another GPU are its launcher's (`--diagnostics.tune-kernels`, `dew lower`), no longer
   `Trainer` arguments.
+- `gemm` of a stack of bf16 windows at a layer, which its window product does not take, decodes that layer's
+  matrices alone, as a stack of FP8 or MXFP8 banks does, and takes its paired stack's at that layer alike: it
+  decoded the whole stack, forward and again in its derivative. A call of an FP8 release's matrix beside a
+  paired one reads the pair as the call lays it: it read it turned, as the release's values lie.
+- A wide bf16 head (`CausalTransformer.wide_logits`) keeps its logits its products' fp32 sums wherever it is
+  read: a fused loss that stores its logits in bf16 no longer takes its whole head or a tiled distillation's,
+  and a `bf16-true` run's call returns them in fp32. It rounded them where those read them.
+- `Server.prepare` tells a prompt prefilled whole by its piece from its first token to its end, its replay's
+  too, where it read the widest width a prompt prefilled at as the one it began at.
+- An attention layer's relative bias states and sinks join its projections only where its query, key and value
+  share a launch already: beside a packed layer's one projection they made a join of their own, which a bf16
+  run on a B300 refused.
 - A layer or `gemm` over a packed matrix its own product does not take (an FP8 release, an MXFP8 bank, a
   bf16 window under fp32 rows) decodes it inside the product and again in its derivative, which holds the
   matrix packed: it held the decoded values, every layer's of a scanned run training adapters over a frozen
