@@ -1014,7 +1014,7 @@ def _check_prepare_code_pretrace_and_streaming(
     )
     from dew.training._fit import FitRun
     from dew.training.memory import CodeBounded, code_bytes
-    from dew.training.repricing import compiled_seconds, update_seconds
+    from dew.training.repricing import compiled_seconds, gated, scheduled, update_seconds
     from dew.training.startup import Startup
 
     with pytest.MonkeyPatch.context() as mp:
@@ -1038,13 +1038,17 @@ def _check_prepare_code_pretrace_and_streaming(
         assert adm_tr._compiler.ahead is None
 
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
-    # A logical step's prepare priced once beside each microbatch's program (`repricing.update_seconds`), each
-    # as its compiled module states its work.
+    # A loader batch's prepare priced once beside each microbatch's program (`repricing.scheduled`), each as
+    # its compiled module states its work.
     prepared = planned.prepare.executable
     step, prep = (compiled_seconds(executable, h100) for executable in (planned.executable, prepared))
     assert step is not None and prep is not None and prep > 0
-    assert update_seconds(planned.executable, [prepared], 2, h100) == 2 * step + prep
-    assert update_seconds(planned.executable, [], 2, h100) == 2 * step
+    assert update_seconds(scheduled(planned.executable, 2, 1, prepared), h100) == 2 * step + prep
+    assert update_seconds(scheduled(planned.executable, 2, 1), h100) == 2 * step
+    # A commit the host counts (no admission its step states, `repricing.gated`) priced once an update, an
+    # eighth of a batch at eight batches an update (row 21392: once a batch), a compiled program its stand-in.
+    assert not gated(planned.executable, None)
+    assert update_seconds(scheduled(planned.executable, 2, 8, commit=prepared), h100) == 2 * step + prep / 8
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(streaming_mod, "step_flops",
                    lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable

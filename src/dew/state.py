@@ -298,13 +298,15 @@ def _laid_alike(held, compiled) -> bool:
 
 def kept_window(held: Accumulation | None, pending: Accumulation, read: bool) -> bool:
     """Whether a state's window (`held`) is the one a step compiled for `pending`'s shapes reads.
-    One that replays other shapes, or sums its gradient laid out otherwise (`Accumulation.sums`), is replaced
-    by an empty one where its `fill`, read only then (`read`, not for a step's shapes alone), is 0 in every
-    group, and refused while it holds any. One the step
-    cannot continue is refused whatever it holds, by its shapes alone: one pooling a shared mean where the
-    step replays its batches, or the other way (`mass` held or not), or one replaying the step's batches
-    but pooling other statistics (`Accumulation.pools`): a resumed one pooled by an earlier Dew (an
-    objective whose statistics gained a term since: an indexer's KL beside its prediction, row 13705)."""
+    One that replays other shapes is replaced by an empty one where its `fill`, read only then (`read`, not
+    for a step's shapes alone), is 0 in every group, and refused while it holds any. One that replays the
+    step's batches but sums its gradient laid out otherwise (`Accumulation.sums`: a looped block's copies
+    stacked across the window or not) is no refusal: it is laid out as the step's, what it holds kept
+    (`relays`, `dew.training._windows.relaid`). One the step cannot continue is refused whatever it holds,
+    by its shapes alone: one pooling a shared mean where the step replays its batches, or the other way
+    (`mass` held or not), or one replaying the step's batches but pooling other statistics
+    (`Accumulation.pools`): a resumed one pooled by an earlier Dew (an objective whose statistics gained a
+    term since: an indexer's KL beside its prediction, row 13705)."""
     if held is None:
         return False
     replays = held.replays(pending)
@@ -312,14 +314,25 @@ def kept_window(held: Accumulation | None, pending: Accumulation, read: bool) ->
         raise ValueError("the state's accumulation window pools other statistics than the step's, which it "
                          "cannot continue: resume from a step that closed its window, or with the Dew that "
                          "wrote it")
-    if replays and held.sums(pending):
-        return True
+    if replays:
+        return held.sums(pending)
     if read and held.fill is not None and (count := occupied(held)):
-        raise ValueError(f"the state's part-filled accumulation window ({count} in) " + (
-            "holds batches of other shapes than the step's, which it cannot replay" if not replays else
-            "sums its gradient laid out otherwise than the step's (a looped block's copies held across "
-            "the window or not), which it cannot continue: resume from a step that closed its window"))
+        raise ValueError(f"the state's part-filled accumulation window ({count} in) holds batches of other "
+                         "shapes than the step's, which it cannot replay")
     return False
+
+
+def relays(held: Accumulation | None, pending: Accumulation) -> tuple[Accumulation, Variables] | None:
+    """A state's window (`held`) that replays the batches of a step compiled for `pending` but sums its
+    gradient laid out otherwise, and those sums, which the step reads once they are laid out as its own where
+    the window holds microbatches (`dew.training._windows.window_for`); None where the step keeps the window
+    as it is or lays its own out. A window replaying the step's batches pools as the step does
+    (`kept_window`), so it sums a gradient exactly where the step does, a shared mean's (row 21391: two
+    layouts at one split, one stacking its looped block's copies across the window and the other not, and a
+    part-filled window one opened was refused by the other's step)."""
+    if held is None or held.gradient is None or not held.replays(pending) or held.sums(pending):
+        return None
+    return held, held.gradient
 
 
 REPLICA: Mapping[str, bool] = MappingProxyType({"replica": True})

@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import functools
 import itertools
+import math
 import threading
 import time
 import types
@@ -1164,24 +1165,32 @@ def test_a_server_that_prepared_nothing_comes_to_run_lone_prompts_alone(unkept):
     lone, request = flow_task("biased"), ((1, 2, 3), 2)
     model = ToldForwards(**{field.name: getattr(lone.model, field.name) for field in dataclasses.fields(
         lone.model) if field.init and field.name not in ("parent", "name")})
-    # Half of each step's 200 s are the rows' own.
-    drawing = 100.0
+    # Half of each step's 200 s are the rows' own; a compile takes 250 s.
+    drawing, compile_s = 100.0, 250.0
     server = clocked(Server.from_task(dataclasses.replace(lone, model=model), slots=8, capacity=128,
                                       cache=DenseKV()), drawing, {64: 100, 128: 101, 256: 103})
-    tickets, ran = [], []
+    tickets, ran, saved = [], [], []
     model.traced.clear()
     for key in range(6):
         tickets += served(server, [request], first=key)
+        # What a lone step would have saved so far of the steps that ran in its place (`Padding.paid`): none
+        # before its first, and none once its savings come to a compile's seconds, paid for and compiled.
+        saved.append(sum(seconds for (size, _), seconds in server.programs.padding.spent.items()
+                         if size is not None and size.alone))
         server.programs.drained()
         if not key:
             # The first prompt's step forwards the rows beside it, each its last draw: `[8, 1]`.
             assert (8, 1) in model.traced, model.traced
             model.traced.clear()
-        server.programs.padding.compile_s = 250.0
+        server.programs.padding.compile_s = compile_s
         ran.append({size.alone for size in sizes_run(server)})
-    # The lone step comes once the rows' forwards it saves have come to a compile's seconds, never sooner.
-    first = next(at for at, sizes in enumerate(ran) if True in sizes)
-    assert first * drawing >= server.programs.padding.compile_s and ran[-1] == {False, True}, ran
+    paid = next((at for at in range(1, len(saved)) if saved[at - 1] and not saved[at]), None)
+    # Each prompt after the first saves the rows' own seconds by the clock, until the first whose savings come
+    # to a compile's: paid there, neither sooner nor later, its step compiled behind it and run at the next
+    # prompt and every one after, none padded in its place.
+    assert paid == math.ceil(compile_s / drawing), saved
+    assert saved[:paid] == [at * drawing for at in range(paid)], saved
+    assert [True in sizes for sizes in ran] == [at > paid for at in range(len(ran))], (saved, ran)
     # What compiled after the first step, the lone prompts' step that ran: its forwards the pieces' alone,
     # none feeding the rows.
     assert model.traced and (8, 1) not in model.traced, model.traced

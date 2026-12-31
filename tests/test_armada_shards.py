@@ -1488,6 +1488,22 @@ def test_a_cell_its_judge_stopped_past_its_sites_other_cells_draws_to_its_own_lo
     assert not list((tmp_path / ".verdict/stale").rglob("*.pkl"))
 
 
+def test_a_sites_first_wave_is_the_later_stop_of_the_two_classes_whose_judge_passed_last(ci, monkeypatch):
+    """A class no judge has run on since the morning says nothing of where the site passes now."""
+    def ran(at: float, look: int, red: int = 0) -> dict:
+        return {"at": at, "row": {"exitCode": red, ci.STOPPED: look, ci.CELL_STOPS: {"par": look}}}
+
+    held = {"morning": ran(1.0, 2560), "noon": ran(2.0, 512), "evening": ran(3.0, 256),
+            "red": ran(4.0, 5120, 1)}
+    site = ("tests/test_site.py", "test_site")
+    monkeypatch.setenv(ci.READ_TOKEN, "token")
+    monkeypatch.setenv("DEW_XLA_CACHE_URL", "file:///nowhere")
+    monkeypatch.setattr(ci, "pinned_classes", lambda: [*held, "none"])
+    records = {ci.record_key("3.12", ci.row("3.12", *site), name): record for name, record in held.items()}
+    monkeypatch.setattr(ci, "recorded", lambda key, token: records.get(key))
+    assert ci.planning.stopped_sites("3.12", [site]) == {site: ci.planning.Stop(512, {"par": 512})}
+
+
 def passed(cache_worker, word: str, stop: object) -> None:
     """The records of the red judge whose row says it stopped at `stop` (`word`), as had it passed there."""
     _, stored, _ = cache_worker

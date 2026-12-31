@@ -29,6 +29,7 @@ from dew._position import PER_SHARE, STAGES, PlanChanged, unplaced
 from dew._records import ADDED, JSON, MOVED_PATHS, earlier_described_fields, json_value, listed, record
 from dew._stated import Left, Unestablished, called_on, config_key, imported_code, stated
 from dew.data.compilation import checkout_now, once
+from dew.data.pipeline import WorkBalance
 
 _log = logging.getLogger(__name__)
 
@@ -1142,10 +1143,10 @@ naming another way is refused as any rule's is. A plan is identified without the
 run's finished phases were before Dew recorded them."""
 
 
-EARLIER: Mapping[str, tuple[str, ...]] = {"balance_fields": ("arriving-names",)}
+EARLIER: Mapping[str, tuple[str, ...]] = {"balance_fields": (WorkBalance.ARRIVING, WorkBalance.PROJECTED)}
 """Values a rule held under an earlier Dew whose reading this Dew still takes: a read restored to a position
 naming one reads on by it, as that Dew read, to its end, and names it in the positions it saves; this Dew's
-plan states its own value (`dew.data.pipeline.WorkBalance.ARRIVING` beside `CARRIED`)."""
+plan states its own value (`dew.data.pipeline.WorkBalance.ARRIVING` and `PROJECTED` beside `CARRIED`)."""
 
 
 def earlier(name: str, value: str) -> str:

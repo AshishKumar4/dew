@@ -1466,17 +1466,25 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
              if value is not None}
     inputs = _decode_operands(q, kv_lens, cache, spans, bias, None, None)
     count = len(inputs)
+    if gate is not None:
+        # The merge gates every row, query and head (`[B, T, H, Dv]` or a head's `[B, T, H, 1]`): a hook's
+        # axes its rows, queries or heads share (`attention._side_shards`) laid out to them.
+        gate = gate._replace(values=jnp.broadcast_to(gate.values, (*q.shape[:3], gate.values.shape[-1])))
+    # The span reads its operands alone, and of the sinks, carried state and gate only what is static:
+    # capturing a caller's tracer leaves the span no statement (`derivatives._span_key`), traced afresh at
+    # every call, and prevents planner replay.
+    sinking, carrying = sinks is not None, None if carried is None else type(carried)
+    gated = None if gate is None else (gate.activation, gate.scale)
 
     def launched(*operands: jax.Array) -> jax.Array:
-        # Read the query inside the span. Capturing its caller's tracer prevents planner replay.
         query = operands[0]
         rows, queries, heads, _ = query.shape
         partials, sums = _split_kv(operands[:count], splits, split_attrs)
         held = list(operands[count:])
-        sink = held.pop(0) if sinks is not None else None
-        gating = None if gate is None else gate._replace(values=held.pop())
+        sink = held.pop(0) if sinking else None
+        gating = None if gated is None else Gate(held.pop(), *gated)
         merged, _ = attention_decode_merge(partials, sums, out_dtype=query.dtype, sinks=sink,
-                                           carried=None if carried is None else type(carried)(*held),
+                                           carried=None if carrying is None else carrying(*held),
                                            gate=gating, accurate=accurate, uses_pdl=uses_pdl)
         return jnp.swapaxes(merged.reshape(rows, heads, queries, -1), 1, 2)
 

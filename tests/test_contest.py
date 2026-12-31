@@ -2,6 +2,7 @@
 a real update by one plan's step, handed on only at an update's boundary, the faster at its median taken
 and held as the signature's one step, a save settling the contest first and stating the plan taken."""
 
+import dataclasses
 import functools
 import gc
 import json
@@ -464,46 +465,6 @@ def test_a_contests_runs_steps_launch_each_plans_record_made_once_by_the_plan_th
     assert run.launched == {("signature", 0): "plan", ("signature", 1): "challenger"}, run.launched
 
 
-def test_a_reprice_on_attached_gpus_compiles_no_place_past_the_challenger_it_holds():
-    """On attached GPUs a reprice holds the first place that fits and hands the state on as the fit does
-    (`repricing.alike`) as the fit's challenger, the search back at the fit, its split the fit's: no place
-    past it is compiled (row 21278: every order was walked on, a compile each). A place that fits but hands
-    it on otherwise, its prepare's state placed apart from the fit's, is none a contest could time: its
-    order is told so (`Tried.UNLIKE`) and asks the next."""
-    told, compiled = [], []
-
-    def order():
-        for place in ("unlike", "alike", "past"):
-            fared = yield place, 4
-            told.append(fared)
-
-    def plan(split: int, prepare: object) -> SimpleNamespace:
-        return SimpleNamespace(split=split, prepare=prepare, commit=None, sampled=None)
-
-    def searched(contests: Contests) -> SimpleNamespace:
-        search = SimpleNamespace(timed=True, relaid=True, challenger=None, deferral=None, asked=[],
-                                 standing="fit", contests=contests, folded={})
-        search.at = lambda place: setattr(search, "standing", place)
-        search.rung_now = search.rung = lambda: search.standing
-        search.current = lambda: {"place": search.standing}
-        search.cheaper = lambda split, priced: True
-        search.fits_here = lambda split: compiled.append(search.standing) or True
-        search.found = lambda split: plan(split, object() if search.standing == "unlike" else None)
-        return search
-
-    search, named = searched(Contests(challenged=True)), []
-    assert attempted(search, order(), named, Priced(None, 2, 1.0, None)) == 2
-    assert compiled == named == ["unlike", "alike"] and told == [Tried.UNLIKE], (compiled, told)
-    assert search.standing == "fit" and search.challenger.split == 4 and search.challenger.prepare is None
-    # A run that holds its plan's updates alone first holds the order's first place uncompiled, with the
-    # floor of an update there, which only the plan's timed updates rule out (row 21331).
-    told.clear(), compiled.clear()
-    search = searched(Contests(challenged=True, deferred=True))
-    assert attempted(search, order(), [], Priced(None, 2, 1.0, Floor(1.0, 1.0, 0.0))) == 2
-    assert (compiled, told, search.challenger, search.standing) == ([], [], None, "fit")
-    assert search.deferral == Deferral(4, {"place": "unlike"}, 4.0), search.deferral
-
-
 @pytest.mark.mesh(devices=2)
 def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_state_on_alike():
     """A run whose stated steps are fewer than a contest's holds none; one that states none may. Two plans
@@ -529,9 +490,13 @@ def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_s
 
 
 def test_a_save_inside_a_contest_states_the_runs_plan_and_a_resume_replays_it_exactly(tmp_path, monkeypatch):
-    """A fit whose search holds a challenger beside its plan (as a reprice on attached GPUs does; here the
-    plan's place at four microbatches beside its two) runs the two in turn on its own updates, each at its
-    own split; a save inside the contest, after the challenger's update, settles it on the run's plan,
+    """A fit whose search reprices on its devices, which time its updates (`FitSearch.timed`), the plan's
+    place at four microbatches and then at eight beside its two (`repricing.attempted`): admitting a
+    deferred contest, it holds the first uncompiled with its floor; else it compiles the first, tells it
+    unlike where it hands the state on otherwise and asks the next, holds the first that fits and hands it on
+    alike as the plan's challenger and compiles nothing past it (row 21278: every order was walked on, a
+    compile each). It runs the two in turn on its own updates, each at its own split; a save inside the
+    contest, after the challenger's update, settles it on the run's plan,
     whose split the checkpoint states and every update after runs, the challenger's executables let go
     whole. A run paused at that save and resumed replays the plan at its split and runs the updates the
     run straight through runs after the save, loss for loss, to its weights."""
@@ -542,8 +507,37 @@ def test_a_save_inside_a_contest_states_the_runs_plan_and_a_resume_replays_it_ex
         # At the place the search took, its plan at two microbatches and its challenger at four, which hand
         # the state on alike: the same companions and placements, the window the one thing a split shapes.
         search.at(taken.at)
-        assert search.fits_here(4)
-        search.challenger = search.found(4)
+        assert search.timed and search.fits_here(2)
+        compiled, fits_here, told = [], search.fits_here, []
+        priced = Priced(None, 2, 0.0, Floor(1.0, 1.0, 0.0))
+        search.fits_here = lambda split: compiled.append(split) or fits_here(split)
+        # Where the fit admits a deferred contest, the order's first place, another than the fit's, is held
+        # uncompiled with its floor at its split (`Deferral`, four calls' reads of a second each) and its
+        # place's record, the plan's timed updates to tell whether it compiles at all, the search back at
+        # the fit.
+        deferred = dataclasses.replace(taken.at, xla_defaults=not taken.at.xla_defaults)
+        search.at(deferred)
+        record = search.current()
+        search.at(taken.at)
+        contested, search.contests = search.contests, search.contests._replace(deferred=True)
+        assert attempted(search, (place for place in [(deferred, 4), (taken.at, 8)]), [], priced) == 2
+        assert (compiled, search.deferral) == ([], Deferral(4, record, 4.0)), (compiled, search.deferral)
+        assert search.rung_now() == taken.at
+        search.contests, search.deferral = contested, None
+
+        def order():
+            # The place at four handing the state on otherwise, as where DiLoCo's groups bind their split
+            # (`FitSearch.relaid`): told so, and the next asked; then handing it on alike, held.
+            search.relaid = False
+            told.append((yield taken.at, 4))
+            search.relaid = True
+            told.append((yield taken.at, 4))
+            told.append((yield taken.at, 8))
+
+        assert attempted(search, order(), [], priced) == 2
+        del search.fits_here
+        assert (told, compiled) == ([Tried.UNLIKE], [4, 4]), (told, compiled)
+        assert search.challenger.split == 4 and search.rung_now() == taken.at
         assert search.fits_here(2)
         planned = search.found(2)
         assert alike(planned, planned.challenger)
