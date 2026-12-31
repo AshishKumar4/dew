@@ -26,7 +26,7 @@ import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
 from jax.sharding import NamedSharding, PartitionSpec as P
-from process_support import an_interrupt_at, interrupted_at, once_waiting, seen_waiting
+from process_support import SEEN_WITHIN, an_interrupt_at, interrupted_at, once_waiting, seen_waiting
 from recording import RecordingTracker
 
 from dew._cache import autotune_dir
@@ -694,9 +694,10 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
     def built() -> None:
         compiler.kept_after(build)
 
-    def ended_in_turn(older: Produced[None], newer: Produced[None], over: threading.Event) -> None:
-        once_waiting(lambda: older.set_exception(Uncounted()), over)
-        once_waiting(lambda: newer.set_result(None), over, older._end._changed)
+    def ended_in_turn(older: Produced[None], newer: Produced[None], over: threading.Event,
+                      waited: list[bool]) -> None:
+        waited.append(once_waiting(lambda: older.set_exception(Uncounted()), over))
+        waited.append(once_waiting(lambda: newer.set_result(None), over, older._end._changed))
 
     sweep = (built, StepCompiler.kept_after, interrupts_let, build, StepCompiler.steps_kept,
              inspect.unwrap(interrupts_held))
@@ -707,8 +708,8 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
         older.set_running_or_notify_cancel()
         newer.set_running_or_notify_cancel()
         work[:] = [older, newer]
-        over = threading.Event()
-        ending = threading.Thread(target=ended_in_turn, args=(older, newer, over), daemon=True)
+        over, waited = threading.Event(), list[bool]()
+        ending = threading.Thread(target=ended_in_turn, args=(older, newer, over, waited), daemon=True)
         ending.start()
         began.clear()
         raised: BaseException | None = None
@@ -723,6 +724,7 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
         drained = older.done() and newer.done()
         over.set()
         ending.join(60)
+        assert waited == [True, True], f"the drain at {landing} waited where no interrupt reaches it"
         interrupted = calls[0] > landing
         assert not compiler._keeps, f"an interrupt at the build's {landing} left its work to the next"
         if not began:
@@ -886,13 +888,16 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
 
     def let_go(slots: admission.CompileSlots, release: threading.Event, over: threading.Event,
                calls: list[int], landing: int, gated: list[int | None], overdue: threading.Event) -> None:
-        # The event the wait blocked on its gate at, None where the compile went on without blocking.
+        # The event the wait blocked on its gate at, None where the compile went on without blocking, or was
+        # never seen to block there.
+        ends = time.monotonic() + SEEN_WITHIN
         at = seen_waiting(
             lambda on: calls[0] if on is admission._CHANGED and slots._waiting > 0 else None, over)
         gated.append(at)
         # The slot let go at once where no interrupt landed before the wait blocked, which nothing else would
-        # end; where one did it ends the wait itself, or its wait is overdue before the slot is let go.
-        if at is not None and landing < at and not over.wait(60):
+        # end; where one did it ends the wait itself. A wait that ends by neither in time is overdue before
+        # the slot is let go.
+        if (at is None or landing < at) and not over.wait(max(0.0, ends - time.monotonic())):
             overdue.set()
         release.set()
 
@@ -921,12 +926,12 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
             over.set()
         letting.join(60)
         (at,) = gated
+        assert not overdue.is_set(), f"the wait at {landing} ended only as the other compile let its slot go"
         assert interrupted == (calls[0] > landing)
         # One raised before the wait blocked lands there, the other compile still holding its slot; the
         # uninterrupted compile blocked on its gate until the slot was let go.
         if at is not None and landing < at:
-            assert interrupted and held_through and not overdue.is_set(), (
-                f"an interrupt at {landing} waited for the other compile's slot")
+            assert interrupted and held_through, f"an interrupt at {landing} waited for the other's slot"
         if not interrupted:
             assert at is not None and not held_through, "the compile took the slot without waiting"
         other.join(60)

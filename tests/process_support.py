@@ -1291,24 +1291,32 @@ def refusal(error: BaseException) -> dict:
     return {"type": kind, "phase": getattr(error, "phase", None), "named": named and getattr(error, named)}
 
 
+SEEN_WITHIN = 60.0
+"""The seconds a sweep gives the main thread to block in a wait of Dew's, or to go on (`seen_waiting`)."""
+
+
 def seen_waiting[T](matched: Callable[[threading.Condition], T | None], over: threading.Event) -> T | None:
     """What `matched` first gives of the condition the main thread blocks on in a wait of Dew's
-    (`dew._waits`), watched from another thread however long it takes to block, and as it was seen; None
-    once `over` is set, where the main thread went on without such a wait."""
+    (`dew._waits`), watched from another thread, as it was seen; None once `over` is set, where the main
+    thread went on without such a wait, or past `SEEN_WITHIN`, where it did neither: it blocks where nothing
+    tells it of an interrupt."""
     from dew import _waits
 
-    while not over.wait(0.001):
+    ends = time.monotonic() + SEEN_WITHIN
+    while not over.wait(0.001) and time.monotonic() < ends:
         for wake in _waits._WAKES[-1:]:
             if (on := wake._on) is not None and (found := matched(on)) is not None:
                 return found
     return None
 
 
-def once_waiting(act: Callable[[], object], over: threading.Event, *past: threading.Condition) -> None:
+def once_waiting(act: Callable[[], object], over: threading.Event, *past: threading.Condition) -> bool:
     """`act()`, from another thread, once the main thread blocks on a condition other than `past`, or goes on
-    without (`seen_waiting`): what a wait is for happens as it blocks, and never where it is skipped."""
-    seen_waiting(lambda on: None if on in past else on, over)
+    without (`seen_waiting`): what a wait is for happens as it blocks, and never where it is skipped. Whether
+    it did either: where neither came in time, `act` ends a wait of another kind, which its test fails."""
+    waited = seen_waiting(lambda on: None if on in past else on, over) is not None or over.is_set()
     act()
+    return waited
 
 
 RESTED_AFTER = 1000
