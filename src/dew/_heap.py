@@ -1,40 +1,54 @@
 """How rarely Python's collector runs while a process starts and plans, whose imports and traces allocate
-millions of short-lived objects, and what of them is collected before its steps. It imports nothing of Dew's,
-so a command holds its start before it imports what it runs."""
+millions of short-lived objects, and what of them is collected before its steps. It imports nothing of Dew's
+but its interrupt holds (`dew._interrupts`, a leaf itself), so a command holds its start before it imports
+what it runs."""
 
 from __future__ import annotations
 
-import contextlib
 import gc
 import sys
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Mapping
+
+from dew._interrupts import interrupts_held, interrupts_held_but
 
 TRACING_COLLECTIONS = 50_000
 """The allocations between collections of Python's youngest generation while a plan search runs
 (`held_objects`), past CPython's 700: its traces allocate millions of short-lived objects."""
 
 _HELD = 0
-"""The blocks of `held_objects` open, across nesting and threads."""
+"""The holds of `held_objects`' threshold open, across nesting and threads, a start's among them."""
 
 _HELD_GUARD = threading.Lock()
 
 _RAISED: list[int] = []
-"""The youngest generation's threshold the first open block of `held_objects` raised; none where it raised
+"""The youngest generation's threshold the first open hold of `held_objects` raised; none where it raised
 none."""
 
 
-@contextlib.contextmanager
-def held_objects() -> Iterator[None]:
-    """Within the block, the youngest generation of Python's collector collects no oftener than every
+def held_objects[T](work: Callable[[], T]) -> T:
+    """`work()` with the youngest generation of Python's collector collecting no oftener than every
     `TRACING_COLLECTIONS` allocations: a plan search's traces, compiles and bookkeeping make millions of
     short-lived objects, and each full collection their collections led to walked the long-lived ones beside
     them (row 2440). That generation's threshold alone is raised, and only raised: one already higher, or 0,
     which turns the collector off, stands. The process's permanent generation is no part of it: a freeze is
     the process's own to make and undo (one made before Dew was imported reads as CPython 3.12's own immortal
-    objects do, which each collection returns to it), so the block never freezes nor unfreezes. Nested and
-    concurrent blocks share one threshold; the last to leave restores the one it raised, unless the program
-    set another within the block, which stands."""
+    objects do, which each collection returns to it), so it never freezes nor unfreezes. Nested and
+    concurrent holds share one threshold; the last to end restores the one it raised, unless the program set
+    another within it, which stands. Entered and left within a hold, `work` alone let in
+    (`interrupts_held_but`): from Python 3.14 an interrupt landing as the guard's `with` took it, or as a
+    block's exit began, left the guard taken, or the count raised and the threshold never restored (row
+    21557)."""
+    with interrupts_held_but() as let:
+        _held_more()
+        try:
+            return let(work)
+        finally:
+            _held_less()
+
+
+def _held_more() -> None:
+    """One more hold of the threshold (`held_objects`), the first raising it; its callers hold interrupts."""
     global _HELD
     with _HELD_GUARD:
         if not _HELD:
@@ -43,41 +57,60 @@ def held_objects() -> Iterator[None]:
                 _RAISED[:] = [youngest]
                 gc.set_threshold(TRACING_COLLECTIONS)
         _HELD += 1
-    try:
-        yield
-    finally:
-        with _HELD_GUARD:
-            _HELD -= 1
-            if not _HELD and _RAISED:
-                raised = _RAISED.pop()
-                if gc.get_threshold()[0] == TRACING_COLLECTIONS:
-                    gc.set_threshold(raised)
 
 
-_STARTS: list[contextlib.ExitStack] = []
-"""The holds of the starts open in this process (`starting`), each its own block's."""
+def _held_less() -> None:
+    """One hold fewer of the threshold (`held_objects`), the last restoring the one it raised; its callers
+    hold interrupts."""
+    global _HELD
+    with _HELD_GUARD:
+        _HELD -= 1
+        if not _HELD and _RAISED:
+            raised = _RAISED.pop()
+            if gc.get_threshold()[0] == TRACING_COLLECTIONS:
+                gc.set_threshold(raised)
 
 
-@contextlib.contextmanager
-def starting() -> Iterator[None]:
-    """A process's start held (`held_objects`), its imports among it, until the first fit within the block
-    has compiled its step (`started`), so its steps run under the thresholds the process came with, or else
-    until the block ends. A process's own to open, as a `dew` command that trains opens it: a caller of Dew's
-    API keeps the collector as it set it. The collector took 15 to 19 percent of a one-step `dew train`'s
-    CPU."""
-    with contextlib.ExitStack() as hold:
-        hold.enter_context(held_objects())
-        _STARTS.append(hold)
+class _Start:
+    """A start's hold of the threshold (`starting`), given back once: as its first fit's steps begin
+    (`started`), or as its work ends."""
+
+    def __init__(self) -> None:
+        _held_more()
+        self.holding = True
+
+    def close(self) -> None:
+        if self.holding:
+            self.holding = False
+            _held_less()
+
+
+_STARTS: list[_Start] = []
+"""The holds of the starts open in this process (`starting`)."""
+
+
+def starting[T](work: Callable[[], T]) -> T:
+    """`work()`, a process's start, held (`held_objects`'s threshold), its imports among it, until the first
+    fit within it has compiled its step (`started`), so its steps run under the thresholds the process came
+    with, or else until `work` ends. A process's own to open, as a `dew` command that trains opens it: a
+    caller of Dew's API keeps the collector as it set it. The collector took 15 to 19 percent of a one-step
+    `dew train`'s CPU. Its hold made, listed, given back and let go of within one hold, `work` alone let in
+    (row 21557)."""
+    with interrupts_held_but() as let:
+        start = _Start()
+        _STARTS.append(start)
         try:
-            yield
+            return let(work)
         finally:
-            _STARTS.remove(hold)
+            _STARTS.remove(start)
+            start.close()
 
 
 def started() -> None:
-    """End every open start's hold (`starting`), each once: a fit's steps begin."""
-    for hold in _STARTS:
-        hold.close()
+    """End every open start's hold (`starting`), each once, held: a fit's steps begin."""
+    with interrupts_held():
+        for start in _STARTS:
+            start.close()
 
 
 _FULL: list[int] = []

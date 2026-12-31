@@ -9,7 +9,6 @@ dew tpu creates, sets up and reaches Cloud TPUs; `dew tpu --help` lists its comm
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import json
 import os
@@ -347,8 +346,9 @@ def main(argv: Sequence[str] | None = None, *, own: bool = False) -> int:
         return command.run_command()
     command = tyro.extras.subcommand_cli_from_dict(
         COMMANDS, args=args, prog="dew", description=__doc__, config=CONFIG)
-    with starting() if own and isinstance(command, Train | Profile) else contextlib.nullcontext():
-        return command.run_command()
+    if own and isinstance(command, Train | Profile):
+        return starting(command.run_command)
+    return command.run_command()
 
 
 def command() -> int:

@@ -1561,15 +1561,21 @@ class StepCompiler[L, E](Ladder[L, E]):
         links = self.links(mesh)
         shaped = self.at_base_rung(batch)
         resumed, self._resumed_rung = self._resumed_rung if shaped is None else shaped, None
-        try:
-            recording = contextlib.nullcontext() if name is None else self.recording_pretrace()
-            with (stepping.traced_on(mesh, links) as schedule, held_objects(), modules_held(), recording,
+        recording = contextlib.nullcontext() if name is None else self.recording_pretrace()
+
+        def searched():
+            # The search's own objects held collected rarely (`held_objects`).
+            with (stepping.traced_on(mesh, links) as schedule, modules_held(), recording,
                   _facts.recording() as reads):
-                planned, flops, plan, validation, keep = self._planned(
-                    stepping, state, batch, mesh, schedule, resumed, trials, frontier, unplaced,
-                    provisional or unplaced is not None, placed)
-                split, candidate = planned.split, planned.candidate
-                memory = memory_record(planned.executable, local_devices(mesh), candidate.held, fits=True)
+                found = self._planned(stepping, state, batch, mesh, schedule, resumed, trials, frontier,
+                                      unplaced, provisional or unplaced is not None, placed)
+                memory = memory_record(found[0].executable, local_devices(mesh), found[0].candidate.held,
+                                       fits=True)
+            return found, memory, reads
+
+        try:
+            (planned, flops, plan, validation, keep), memory, reads = held_objects(searched)
+            split = planned.split
         finally:
             # Neither loss shapes nor option-only replays outlive a search.
             self._loss_shapes.clear()
