@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import pytest
 import tokamax
 from lane_environment import DETERMINISTIC_OPS
-from process_support import READ_ONLY, an_interrupt_at, fresh, keeping_picks
+from process_support import READ_ONLY, an_interrupt_at, fresh, interrupted_at, keeping_picks
 
 from dew.nn.kernels import (
     assembled,
@@ -1515,14 +1515,7 @@ def _sweep_slot_interrupts(one_slot, watched: tuple[Callable[..., object], ...],
 
     landing = 0
     while True:
-        with an_interrupt_at(landing, *watched) as calls:
-            try:
-                action(landing)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, watched, action, landing)
         _coordination.work_finished()
         assert one_slot._active() == 0 and one_slot._reserved == 0
         if not interrupted:
