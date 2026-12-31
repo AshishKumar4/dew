@@ -380,8 +380,8 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         # A key the mask hides takes the dtype's least in place of the bias, never added to it.
         combined = jnp.where(jnp.broadcast_to(mask, rectangle),
                              jnp.zeros((), q.dtype) if combined is None else combined, least)
-    masked = None if combined is None or folded else _kernel_masked(segment_ids, causal, queries, keys)
-    if masked is not None:
+    masked = None if folded else _kernel_masked(segment_ids, causal, queries, keys)
+    if combined is not None and masked is not None:
         # Where the kernel masks a logit itself, adding its mask value, the logit's own term held no lower
         # than the hidden logit stays finite; a key it sees keeps its bias as it is.
         combined = jnp.where(masked, jnp.maximum(combined, hidden), combined)
@@ -418,7 +418,7 @@ def _kernel_masked(segment_ids, causal: bool, queries: int, keys: int) -> jax.Ar
     `causal`, and one of another document (`segment_ids`); None where it masks none."""
     masked = None
     if causal:
-        masked = ~structural_mask(jnp.arange(queries), keys, True, None)
+        masked = (jnp.arange(keys)[None, :] > jnp.arange(queries)[:, None])[None, None]
     if segment_ids is not None:
         query_ids, key_ids = document_ids(segment_ids)
         apart = query_ids[:, None, :, None] != key_ids[:, None, None, :]
