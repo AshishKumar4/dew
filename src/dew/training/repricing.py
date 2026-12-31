@@ -30,7 +30,7 @@ from dew.telemetry.instrumentation import (
 from dew.training.memory import pipelines
 
 if TYPE_CHECKING:
-    from jax.sharding import Mesh
+    from jax.sharding import Mesh, Sharding
 
     from dew._records import JSON
     from dew.nn.kernels.targets import GpuTarget
@@ -519,16 +519,35 @@ def alike(plan: Planned, challenger: Planned, *, relaid: bool = True) -> bool:
 
 def _bounds(plan: Planned, sampled: bool, windowed: bool) -> list:
     """How an update of `plan` (a `sampled` one, `Planned.dispatch`) takes and hands back the run's state:
-    its first step's state, frozen trees and batch placed (a prepare's step taking the batch as its own,
-    `Planned.dispatch`), and the last program's state, the commit's or the step's, each without its window
-    but where `windowed`."""
+    the state, frozen trees and batch its programs take, each leaf placed as every program of the update
+    that reads it takes it (`_taken`): its step's, a prepare's beside it (the batch and the state's count of
+    updates, `Planned.dispatch`) and a commit's (the frozen trees); and the last program's state, the
+    commit's or the step's, each without its window but where `windowed`."""
     step = plan.judged if sampled else plan.executable
-    last = plan.commit.executable if plan.commit is not None and step is plan.executable else step
+    commit = plan.commit.executable if plan.commit is not None and step is plan.executable else None
     (state, frozen, batch, *_), _ = step.input_shardings
-    handed = last.output_shardings[0]
+    states, frozens, batches = [state], [frozen], [batch]
+    if commit is not None:
+        (_, held, *_), _ = commit.input_shardings
+        frozens.append(held)
+    if plan.prepare is not None:
+        (prepared, updates), _ = plan.prepare.executable.input_shardings
+        batches.append(prepared)
+        states.append(dataclasses.replace(jax.tree.map(lambda _: None, state), updates=updates))
+    handed = (step if commit is None else commit).output_shardings[0]
     if not windowed:
-        state, handed = state.with_window(None), handed.with_window(None)
-    return jax.tree.leaves((state, frozen, batch, handed))
+        states, handed = [each.with_window(None) for each in states], handed.with_window(None)
+    return [*_taken(states), *_taken(frozens), *_taken(batches), *jax.tree.leaves(handed)]
+
+
+def _taken(trees: Sequence[object]) -> list[tuple[Sharding, ...]]:
+    """Each leaf of an input the programs of an update take (`trees`, one per program, laid out alike), as
+    they take it: the distinct placements of the programs that read it, none of one JAX pruned it from
+    (`Compiled.input_shardings` None there; row 21507: a batch field a prepare alone read was no part of its
+    plan's, which was told apart from a plan of one part taking the same batch)."""
+    leaves = [jax.tree.leaves(tree, is_leaf=lambda leaf: leaf is None) for tree in trees]
+    return [tuple(dict.fromkeys(each for each in column if each is not None))
+            for column in zip(*leaves, strict=True)]
 
 
 def outpaced(search: FitSearch, coarse: int, split: int, named: list[str]) -> int | None:
