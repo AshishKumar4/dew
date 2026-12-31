@@ -334,11 +334,11 @@ def test_a_bf16_relative_bias_layer_decodes_through_its_band_as_its_prefixes_com
 
 
 def test_a_windowed_relative_bias_layer_decodes_through_a_band_as_wide_as_its_window():
-    """Row 21543: a layer whose window (16 keys) reaches less far than its bias (96 places) over a cache of
-    2048 slots, decoded step by step as one work list (`KVCache(documents=False)`) on Rime's routes
-    interpreted off a GPU, scores its band over its window's columns alone, as its paged steps' launches
-    read it, never its extent's or its slots', and computes each step as the reference computes each
-    whole windowed prefix, against their float64 truth."""
+    """Row 21543: a bf16 layer whose window (16 keys) reaches less far than its bias (96 places) over a cache
+    of 2048 slots, decoded step by step as one work list (`KVCache(documents=False)`, a 16-bit query's) on
+    Rime's routes interpreted off a GPU, scores its band over its window's columns alone, as its paged
+    steps' launches read it, never its extent's or its slots', and computes each step as the reference
+    computes each whole windowed prefix, against their float64 truth."""
     from generation_support import rime_routes
 
     from dew.nn.kv_cache import KVCache
@@ -347,10 +347,10 @@ def test_a_windowed_relative_bias_layer_decodes_through_a_band_as_wide_as_its_wi
     prefill, length, capacity, window = 37, 42, 2048, 16
     layer = CausalSelfAttention(MixerContext(
         emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=capacity,
-        qk_norm=False, dtype=jnp.float32, sliding_window=window, kv_cache=KVCache(documents=False)),
+        qk_norm=False, dtype=jnp.bfloat16, sliding_window=window, kv_cache=KVCache(documents=False)),
         nope=True, relative_bias=spec)
-    prompt = jax.ShapeDtypeStruct((ROWS, prefill, FEATURES), jnp.float32)
-    token = jax.ShapeDtypeStruct((ROWS, 1, FEATURES), jnp.float32)
+    prompt = jax.ShapeDtypeStruct((ROWS, prefill, FEATURES), jnp.bfloat16)
+    token = jax.ShapeDtypeStruct((ROWS, 1, FEATURES), jnp.bfloat16)
     params = _weights(layer, prompt)
 
     def step(variables, x):
