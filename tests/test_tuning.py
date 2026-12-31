@@ -1640,9 +1640,9 @@ def _two_rank_stream_vote(
     on_round: Callable[[int, int, bool], None] | None = None, *, size: int = 2,
     on_pair: Callable[[int, int, bool, bool], None] | None = None,
 ):
-    """Build a real `size`-rank 3-bit voting pair `(make_vote, rounds)` with an optional hook."""
+    """Build a real `size`-rank 4-bit voting pair `(make_vote, rounds)` with an optional hook."""
     vote_lock = threading.Lock()
-    round_votes: dict[int, list[tuple[bool, bool, bool]]] = {}
+    round_votes: dict[int, list[tuple[bool, bool, bool, bool]]] = {}
     round_ready: dict[int, threading.Event] = {}
     rank_round: dict[int, int] = {}
 
@@ -1650,7 +1650,7 @@ def _two_rank_stream_vote(
         rank_round[rank] = 0
 
         def vote(_phase: str, *, acquired: bool, fits_committed: bool,
-                 cancelled: bool = False) -> tuple[bool, bool, bool]:
+                 cancelled: bool = False, waited: bool = False) -> tuple[bool, bool, bool, bool]:
             step = rank_round[rank]
             rank_round[rank] += 1
             if on_round is not None:
@@ -1660,14 +1660,12 @@ def _two_rank_stream_vote(
             with vote_lock:
                 votes = round_votes.setdefault(step, [])
                 event = round_ready.setdefault(step, threading.Event())
-                votes.append((acquired, fits_committed, cancelled))
+                votes.append((acquired, fits_committed, cancelled, waited))
                 if len(votes) == size:
                     event.set()
             assert event.wait(5), f"{size}-rank vote {step} timed out"
-            triples = round_votes[step]
-            return (all(triple[0] for triple in triples),
-                    all(triple[1] for triple in triples),
-                    any(triple[2] for triple in triples))
+            every_acquired, every_fits, every_cancelled, every_waited = zip(*round_votes[step], strict=True)
+            return all(every_acquired), all(every_fits), any(every_cancelled), any(every_waited)
 
         return vote
 
@@ -1970,11 +1968,11 @@ def _wait_all_ineligible(gates) -> None:
     """Wait until every gate has parked its pending collective entry as globally ineligible."""
     until = time.monotonic() + 5
     while (any(not gate._pending_collective for gate in gates)
-           or any(entry[2] for gate in gates for entry in gate._pending_collective.values())) and (
+           or any(entry.eligible for gate in gates for entry in gate._pending_collective.values())) and (
                time.monotonic() < until):
         time.sleep(0.002)
     assert all(gate._pending_collective for gate in gates)
-    assert all(not entry[2] for gate in gates for entry in gate._pending_collective.values())
+    assert all(not entry.eligible for gate in gates for entry in gate._pending_collective.values())
 
 
 def test_asymmetric_head_of_line_admission_and_limit_independent_rendezvous_stream():
@@ -2164,6 +2162,15 @@ def test_deviceless_multihost_single_basis_ram_and_signal_wake():
     assert one_slot._active() == 0
 
 
+def _run_pair(fn: Callable[[int], None]) -> None:
+    """`fn` of each of two ranks, each on a thread of its own."""
+    workers = [threading.Thread(target=fn, args=(rank,)) for rank in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(10)
+
+
 def test_collective_prefetch_overlaps_and_cancels_pre_xla_across_ranks():
     """`Prefetch.submit` admits collective speculative compiles through `acquire_collective` when budget
     fits and aborts queued collective prefetches across ranks via agreed pre-XLA cancellation on `quiesce()`
@@ -2176,13 +2183,6 @@ def test_collective_prefetch_overlaps_and_cancels_pre_xla_across_ranks():
     fit_vote, _ = _two_rank_stream_vote()
     fit_bar = threading.Barrier(2, timeout=5)
     fit_out: list[compiling.Attempt | None] = [None, None]
-
-    def _run_pair(fn: Callable[[int], None]) -> None:
-        workers = [threading.Thread(target=fn, args=(rank,)) for rank in range(2)]
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join(10)
 
     def run_fit(rank: int) -> None:
         with (admission.using_slots(rank_slots[rank]),
@@ -2220,6 +2220,77 @@ def test_collective_prefetch_overlaps_and_cancels_pre_xla_across_ranks():
         h0.join(5)
         h1.join(5)
     assert not compiled_cancelled and all(g._active() == 0 and g._reserved == 0 for g in rank_slots)
+
+
+def test_a_collective_compile_a_step_waits_on_is_the_steps_on_every_rank():
+    """A collective compile behind the steps compiles, and counts, as a step's own on every rank once their
+    steps wait on it, whichever rank's does first, while other work behind the steps holds each rank's one
+    slot throughout (row 21524)."""
+    from dew.nn.kernels import admission, compiling
+
+    low_cpu = jax.jit(lambda a: a + 1.0).lower(jax.ShapeDtypeStruct((4,), jnp.float32))
+    one_each = [admission.CompileSlots(lambda: 1) for _ in range(2)]
+    others = [_hold_slot(slots, behind_bg=True) for slots in one_each]
+    assert all(entered.wait(5) for _, entered, _ in others)
+    refused, retrying = [threading.Event(), threading.Event()], threading.Event()
+
+    def voting(rank: int, step: int, acquired: bool, fits_committed: bool) -> None:
+        if step == 0:
+            assert not acquired and not fits_committed
+            refused[rank].set()
+        elif rank == 0:
+            retrying.set()
+
+    take_vote, _ = _two_rank_stream_vote(on_pair=voting)
+    counted: list[tuple[int, int]] = []
+    taken: list[compiling.Attempt | None] = [None, None]
+
+    def run_taken(rank: int) -> None:
+        def compile_one(_lowered, _options) -> compiling.Attempt:
+            counted.append((one_each[rank]._waited, one_each[rank]._behind))
+            return compiling.Attempt(None)
+
+        with (admission.using_slots(one_each[rank]),
+              compiling.Prefetch[str](2, compile_one=compile_one, agree_all=take_vote(rank)) as pf):
+            assert pf.submit("queued", low_cpu, None)
+            # Both ranks have voted it out of room before the first's step comes to take it, and the first is
+            # back at their vote, heard by none, before the second's does.
+            assert all(vote.wait(5) for vote in refused)
+            if rank == 1:
+                assert retrying.wait(5)
+            assert not counted, "work no step waits on must wait for the slot"
+            taken[rank] = pf.take("queued", low_cpu, None)
+
+    # One whose step waits as they first vote, its peer's yet to: both count it a step's, so the next step's
+    # compile waits for it and no number of them runs at once.
+    early_vote, _ = _two_rank_stream_vote()
+    leaves = [admission.Behind[None](), admission.Behind[None]()]
+    leaves[0].awaited = True
+
+    def run_early(rank: int) -> None:
+        with (admission.behind(leaves[rank]),
+              one_each[rank].held_collective(reserved=0, order_key=(1, "", "early"),
+                                             agree_all=early_vote(rank))):
+            counted.append((one_each[rank]._waited, one_each[rank]._behind))
+            t_next, next_in, next_rel = _hold_slot(one_each[rank])
+            time.sleep(0.05)
+            assert not next_in.is_set()
+            next_rel.set()
+        t_next.join(5)
+
+    try:
+        for run in (run_taken, run_early):
+            counted.clear()
+            _run_pair(run)
+            assert counted == [(1, 1)] * 2, "a step waited out the work behind it, or took none of its slots"
+        assert all(out is not None for out in taken), taken
+        assert [slots._behind for slots in one_each] == [1, 1]
+    finally:
+        for _, _, release in others:
+            release.set()
+        for thread, _, _ in others:
+            thread.join(5)
+    assert all(slots._active() == 0 for slots in one_each)
 
 
 def test_beside_start_asymmetric_completion_and_cache_vote():
