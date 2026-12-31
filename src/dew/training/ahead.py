@@ -2155,7 +2155,7 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
 
         if (
             on_tpus
-            or tuning_run.tuning_mode(tune_kernels=True, physical=False, target=stated) != "oracle"
+            or tuning_run.tuning_mode(physical=False, target=stated) != "oracle"
         ):
             raise ValueError(
                 f"{what} cannot run kernel tuning on absent GPUs without a compatible nvgpu-lean oracle"

@@ -50,7 +50,7 @@ from dew.nn.flops import conv_flops, projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, sequence_blocks
 from dew.nn.joined import projected_output
 from dew.nn.kernels import (
-    chunked_launch,
+    forked_documents,
     generation,
     recurrence_algebra,
     recurrence_forked,
@@ -132,7 +132,7 @@ def _readout(channels: int, states: jax.Array, C: jax.Array, *, precision: jax.l
 
 
 def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int = CHUNK_SIZE, *,
-                   forked: chunked_launch.Forked | None = None):
+                   forked: forked_documents.Forked | None = None):
     """`mamba_selective_scan` (modeling_mamba.py:175-282) after the softplus.
 
     `x` and `dt` `[B, S, D]`, `A` `[D, N]`, `B` and `C` `[B, S, N]`, `D` `[D]`;
@@ -191,7 +191,7 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
         loads, stores, _ = forked.tokens(length)
         loads, stores = rowed(loads, -1), rowed(stores)
         walk = functools.partial(_forked_row, scanned, documents=forked.loads.shape[1], held=forked.held,
-                                 segments=chunked_launch.Forked.most_segments(loads), length=length)
+                                 segments=forked_documents.Forked.most_segments(loads), length=length)
         out, last = jax.vmap(walk)(rowed(x), rowed(dt), rowed(B), rowed(C), loads, stores,
                                    jnp.asarray(state, work))
         out = out.reshape(batch, length + pad, channels)[:, :length] + skip
@@ -215,7 +215,7 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
 def _forked_row(scanned, x, dt, B, C, loads, stores, given, *, documents: int, held: int, segments,
                 length: int):
     """A forked row's selective scan (`selective_scan`'s), its documents walked in place: its segments in
-    token order (`chunked_launch.Forked.segment_origins`), a segment a document's tokens within one chunk,
+    token order (`forked_documents.Forked.segment_origins`), a segment a document's tokens within one chunk,
     each from the state entering it, the chunk's own where its document continued from the chunk before,
     else its document's, taken up from the table at its first token (the stored slots as the segments
     before left them, so a document stores and a later one of the same chunk loads); each segment its
@@ -223,7 +223,7 @@ def _forked_row(scanned, x, dt, B, C, loads, stores, given, *, documents: int, h
     read), its state stored in its document's slot where it ends a storing document and carried on, the
     state a segment opening the next chunk continues.
     Its operands a row's chunks `[NC, C, ...]`, each token's load and store `[NC, C]`
-    (`chunked_launch.Forked.tokens`), its table's given states `[S', D, N]`; `(outputs [NC, C, D], the
+    (`forked_documents.Forked.tokens`), its table's given states `[S', D, N]`; `(outputs [NC, C, D], the
     row's last state)`. The segments are at most the chunks and the documents, each a chunk's work; the
     walk's steps past `segments`, every row's most (`Forked.most_segments`), are skipped, and a row's own
     sentinels past its last change nothing. Each segment's scan is checkpointed (`segment`: its residuals the
@@ -233,7 +233,7 @@ def _forked_row(scanned, x, dt, B, C, loads, stores, given, *, documents: int, h
     state a trip, not a chunk's operands or reads a trip."""
     chunks, count = loads.shape
     place = jnp.arange(count)
-    origins = chunked_launch.Forked.segment_origins(loads, documents)
+    origins = forked_documents.Forked.segment_origins(loads, documents)
     zero = jnp.zeros_like(given[0])
 
     @jax.checkpoint
@@ -258,7 +258,7 @@ def _forked_row(scanned, x, dt, B, C, loads, stores, given, *, documents: int, h
         state, table, outputs = carried
         first = origins[at]
         real = first < chunks * count
-        chunk, origin, through = chunked_launch.Forked.segment_span(first, origins[at + 1], chunks, count)
+        chunk, origin, through = forked_documents.Forked.segment_span(first, origins[at + 1], chunks, count)
         # A segment taking no table load opens its chunk and continues the one before: the last segment's
         # state, its chunk's end.
         load = loads[chunk, origin]

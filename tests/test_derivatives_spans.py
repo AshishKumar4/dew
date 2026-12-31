@@ -1467,14 +1467,14 @@ def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
     from dew._rime.composites import common as composite_common
     from dew.nn import derivatives, residuals
     from dew.nn.derivative_kinds import Protected
-    from dew.nn.kernels import generation, options, tuning
+    from dew.nn.kernels import generation, options
 
     _check_loop_reads_keying()
 
     # 2. `options.trace_context` masks recording/fact contexts cleanly.
     base_apart = options.trace_context(facts_apart=True)
     base_full = options.trace_context(facts_apart=False)
-    with tuning.seen(), generation.routes(alone=True), residuals.recomputing(("q_proj",)):
+    with generation.seen(), generation.routes(alone=True), residuals.recomputing(("q_proj",)):
         assert options.trace_context(facts_apart=True) == base_apart
         assert options.trace_context(facts_apart=False) != base_full
 

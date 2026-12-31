@@ -1895,7 +1895,7 @@ def ahead_arm(fn: Callable, label: str, *, host: bool = False, launched: bool = 
     again (`CompiledTruths.arm_again`), and one at another program is refused, as a second site of one label
     is (`compile_site`). Its inputs are host arrays, NumPy's: a prepare's default device computes nothing,
     not even their placement (testing.md, GPU landing). With
-    `launched`, a call returns its outputs and the kernel launches the program it ran took (`tuning.Seen`,
+    `launched`, a call returns its outputs and the kernel launches the program it ran took (`generation.Seen`,
     held): in a prepare its trace's, in its run its record's (`CompiledTruths.ran` notes them), outside a part
     those of its one lowering, traced and run once a call, so a witness judges the launches of the program
     it ran and no trace of its own (row 9550)."""
@@ -1919,9 +1919,9 @@ def ahead_arm(fn: Callable, label: str, *, host: bool = False, launched: bool = 
         return called
 
     def with_launches(*inputs):
-        from dew.nn.kernels import tuning
+        from dew.nn.kernels import generation
 
-        with tuning.seen() as found:
+        with generation.seen() as found:
             outputs = called(*inputs)
         return outputs, found
 

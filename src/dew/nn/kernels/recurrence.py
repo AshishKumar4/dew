@@ -57,6 +57,16 @@ CHUNK_SIZE = 64
 recurrent form agree at any size; the size only trades memory for
 parallelism, and 64 is what the reference's kernels assume."""
 
+PORT_WIDEST = 128
+"""The widest values each call of fla's port (`fla_gdn`) takes: its tiles are proven at the 0.8B's and 9B's
+128-wide heads; wider values split into more heads."""
+
+PORT_WIDEST_KEYS = 256
+"""The widest 16-bit keys the port takes, fla's own bound (chunk_delta_h.py's four 64-wide blocks of
+the memory); keys cannot split. Its picks run there (`fla_gdn.ChunkBwdDhu.WIDE_KEYS_PICK` the one narrower
+than the 128-wide pick). fp32 keys take at most PORT_WIDEST: at 256 an fp32 forward h overflows an A100's
+block at its narrowest tile."""
+
 
 @dataclasses.dataclass(frozen=True)
 class Conv:

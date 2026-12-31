@@ -18,7 +18,7 @@ from dew._rime import composites as _rime_composites
 from dew._rime.composites import chunked
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import recurrence_algebra
-from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, zero_padded
+from dew.nn.kernels.forked_documents import AlignedDocuments, Forked, zero_padded
 from dew.nn.residuals import Residual, recomputed_memory
 from dew.nn.sharding import varying_like
 

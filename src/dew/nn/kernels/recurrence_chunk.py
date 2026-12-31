@@ -53,16 +53,8 @@ from dew.nn.sharding import (
     varying_like,
 )
 
-from . import (
-    fla_gdn,
-    fla_kda,
-    generation,
-    recurrence,
-    recurrence_algebra as algebra,
-    recurrence_turned as turned,
-    rime_delta,
-)
-from .chunked_launch import Forked, entry_write, zero_padded
+from . import generation, recurrence, recurrence_algebra as algebra, recurrence_turned as turned, rime_delta
+from .forked_documents import Forked, entry_write, zero_padded
 from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_mainloop import Tiles, Transition, chunk_operands, grouped, walk_once, xla_mainloop
 from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, select, select_held, selected
@@ -688,7 +680,7 @@ class PortCase:
     @property
     def widest(self) -> int:
         """The widest keys the port takes in the call's dtype."""
-        return fla_gdn.WIDEST_KEYS if self.dtype.itemsize == 2 else fla_gdn.WIDEST
+        return recurrence.PORT_WIDEST_KEYS if self.dtype.itemsize == 2 else recurrence.PORT_WIDEST
 
 
 class Varied(Protocol):
@@ -1419,7 +1411,7 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: flo
 def _entry_writes(entry: tuple, heads: int) -> jax.Array:
     """A forked call's documents' entry writes `[B, D, Hv, Dk, Dv]` fp32 (`Forked.entry`'s `(key [B, D, R,
     Hk, Dk], value [B, D, R, Hv, Dv], weight [B, D, Hv])`, each value head's keys its key head's): `weight
-    sum_r key_r value_r^T` (`chunked_launch.entry_write`), each added to the memory its document enters."""
+    sum_r key_r value_r^T` (`forked_documents.entry_write`), each added to the memory its document enters."""
     key, value, weight = entry
     key = jnp.repeat(key, heads // key.shape[3], axis=3)
     return entry_write(jnp.moveaxis(key, 2, 3), jnp.moveaxis(value, 2, 3), weight[..., None, None])
@@ -1505,10 +1497,12 @@ def _blocked_rule(query, key, value, g, beta, state, starts, firsts=None, *, seg
     the port: per head fla's gated delta rule, per key dimension its Kimi
     delta attention. It keeps its memory for the backward
     but where the block's remat rung recomputes it (`RECOMPUTED`)."""
+    from . import fla_gdn, fla_kda
+
     B, S, _, Dk = key.shape
     Hv, Dv = value.shape[2:]
     scale = Dk ** -0.5 if scale is None else scale
-    split = -(-Dv // fla_gdn.WIDEST)
+    split = -(-Dv // recurrence.PORT_WIDEST)
     width = -(-Dv // split)
     if split > 1:
         value = zero_padded(value, 3, split * width).reshape(B, S, Hv * split, width)

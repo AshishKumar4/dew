@@ -30,6 +30,7 @@ from dew.nn.kernels import (
     refusals,
     tuning,
     tuning_run,
+    value_json,
     verdict_store,
 )
 from dew.telemetry.benchmark import CuptiHeld
@@ -66,8 +67,8 @@ def _shapes(rows: int, heads: int = 2, width: int = 64):
 
 def traced(rows: int) -> list[tuning.Observed]:
     """The launches the step at `rows` tokens makes as it traces, each as the tuner records it
-    (`tuning.seen`)."""
-    with tuning.seen() as found:
+    (`generation.seen`)."""
+    with generation.seen() as found:
         jax.make_jaxpr(step())(*_shapes(rows))
     return list(found)
 
@@ -100,13 +101,13 @@ def stored_here(text: str) -> str:
 READ = """
 import json, sys
 from test_tuning import taken, _shapes, step, stored_here
-from dew.nn.kernels import tuning, tuning_run
+from dew.nn.kernels import generation, tuning, tuning_run
 # The picks argv[1] holds stored first, where given, and the path they are stored at.
 path = stored_here(sys.argv[1]) if len(sys.argv) > 1 else None
 with tuning.reading():
     found = taken(64)
     # Whether every launch of the step has a stored pick, every process taking process 0's (`_settle`).
-    with tuning.seen() as traced:
+    with generation.seen() as traced:
         step().lower(*_shapes(64))
     reach = tuning_run.Reach(tuple(traced), ())
     settled = bool(traced) and not tuning_run._settle(reach, measurer=None)
@@ -122,7 +123,7 @@ class _Other:
 
 
 def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
-    """A gated delta rule step's launches are recorded as it traces (`tuning.seen`), each keyed at its
+    """A gated delta rule step's launches are recorded as it traces (`generation.seen`), each keyed at its
     operands' shapes. Each takes its heuristic; refused there, the next config its relief steps to, and
     refused at each, its last, kept; a pinned config of its type (another type raises, naming why); and in a
     fresh process reading picks (`tuning.reading`) its device's stored pick, beside another checkout's
@@ -175,11 +176,11 @@ import json, sys
 import jax
 from test_tuning import stored_here
 from test_tuning_store import TILE, _HookedKernel
-from dew.nn.kernels import tuning
+from dew.nn.kernels import generation, tuning
 # The picks argv[1] holds stored first, where given.
 if len(sys.argv) > 1:
     stored_here(sys.argv[1])
-with tuning.reading(), tuning.seen() as found:
+with tuning.reading(), generation.seen() as found:
     jax.make_jaxpr(lambda x: _HookedKernel()(x, None))(TILE)
 print(json.dumps([each.config for each in found]))
 """
@@ -223,7 +224,7 @@ def test_a_step_settles_each_distinct_launch_once():
         return loss(*args) + loss(2 * args[0], *args[1:])
 
     def observed(function):
-        with generation.assumed("sm80"), tuning.seen() as calls:
+        with generation.assumed("sm80"), generation.seen() as calls:
             jax.make_jaxpr(jax.grad(function, argnums=(0, 1, 2, 3, 4, 5)))(*_shapes(64))
         return calls
 
@@ -354,11 +355,11 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
 
 
 def test_a_launch_record_holds_no_tracer_of_the_trace_it_records():
-    """A launch recorded as it traces within an inner trace of the record's block (`tuning.seen`, as a marked
-    span's jit traces within its caller's record) holds its operands' shapes:
+    """A launch recorded as it traces within an inner trace of the record's block (`generation.seen`, as a
+    marked span's jit traces within its caller's record) holds its operands' shapes:
     the record held the inner trace's tracers past that trace's end, which `jax.checking_leaks` reports, so
     no kernel-cache leak witness ran within a session's record."""
-    with generation.assumed("sm90"), tuning.seen() as launches, jax.checking_leaks():
+    with generation.assumed("sm90"), generation.seen() as launches, jax.checking_leaks():
         jax.eval_shape(jax.jit(scan), *_shapes(64))
     assert launches, "no launch recorded: the premise fails"
 
@@ -467,7 +468,7 @@ def test_a_verdict_read_accepted_is_read_refused_once_another_writer_refuses_it(
         directory = verdict_store._records_dir("sm90")
         # Another process's refusal, written as its store writes one.
         verdict_store._write_record(directory, verdict_store.REFUSED, "launch key", "certified", "verdict",
-                             tuning.encoded(_certified(64)))
+                             value_json.encoded(_certified(64)))
         assert verdict_store.stored_verdict("sm90", "launch key") == _certified(64)
 
 
@@ -476,7 +477,7 @@ def test_a_stale_verdict_cannot_accept_a_spilling_launch(tmp_path):
     with verdict_store.verdicts_kept_in(str(tmp_path)):
         directory = verdict_store._records_dir("sm90")
         verdict_store._write_record(directory, verdict_store.REFUSED, "key", "certified", "verdict",
-                                    tuning.encoded(_certified(0)))
+                                    value_json.encoded(_certified(0)))
         assert verdict_store.stored_verdict("sm90", "key") is None
         assert verdict_store.store_verdict("sm90", "key", _certified(64)) == _certified(64)
 
@@ -1136,18 +1137,18 @@ def test_the_oracles_switch_is_read_and_its_processes_are_stopped(nvgpu_home, mo
         for off_val in ("0", "off", "false"):
             mp.setenv("DEW_NVGPU_ORACLE", off_val)
             assert not silicon_cal.oracle_enabled_for(target)
-            assert tuning_run.tuning_mode(tune_kernels=True, physical=False, target=target) == "off"
+            assert tuning_run.tuning_mode(physical=False, target=target) == "off"
         mp.setenv("DEW_NVGPU_ORACLE", "bogus")
         with pytest.raises(ValueError):
             silicon_cal.oracle_enabled_for(target)
         mp.delenv("DEW_NVGPU_ORACLE", raising=False)
         assert silicon_cal.oracle_enabled_for(target)
-        assert tuning_run.tuning_mode(tune_kernels=True, physical=False, target=target) == "oracle"
+        assert tuning_run.tuning_mode(physical=False, target=target) == "oracle"
 
         custom_sm90 = generation.built_target("sm90", 114)
         assert silicon_cal.oracle_target_mismatch(custom_sm90) is not None
         assert not silicon_cal.oracle_enabled_for(custom_sm90)
-        assert tuning_run.tuning_mode(tune_kernels=True, physical=False, target=custom_sm90) == "off"
+        assert tuning_run.tuning_mode(physical=False, target=custom_sm90) == "off"
 
         specs = [jax.ShapeDtypeStruct((4,), jnp.float32)]
         timed_by_cfg = {"a": lambda x: x + 1.0, "b": lambda x: x + 2.0}
@@ -1192,7 +1193,7 @@ def test_a_thread_reads_the_picks_its_own_stream_settled():
     and none another stream did, which its peers may not have reached."""
     from dew._coordination import agreeing_apart
 
-    with generation.assumed("sm80"), tuning.reading(), tuning.seen() as found:
+    with generation.assumed("sm80"), tuning.reading(), generation.seen() as found:
         jax.make_jaxpr(step())(*_shapes(64))
         observed, pick = next((observed, held) for observed in found
                               for config in observed.keyed.autotuning_configs

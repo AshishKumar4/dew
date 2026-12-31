@@ -9,8 +9,8 @@ import numpy as np
 
 from dew.nn.sharding import varying_like
 
-from .chunked_launch import TURN_LOAD_SCALE, Forked, entry_write
 from .decays import rotated
+from .forked_documents import TURN_LOAD_SCALE, Forked, entry_write
 
 
 def table_read(given, table, slot):

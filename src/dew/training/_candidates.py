@@ -794,18 +794,17 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     lower = Routed(functools.partial(
         lambda *arguments: noted(lambda: kept_trace(*arguments).lower(lowering_platforms=platforms)),
         *step_args))
-    from dew.nn.kernels import tuning_run
+    mode = "off"
+    if settings.tune_kernels:
+        from dew.nn.kernels.tuning_run import tuning_mode
 
-    live_mesh = (
-        mesh is None
-        and platforms is None
-        and isinstance(replicated.mesh, Mesh)
-        and not deviceless(replicated.mesh.devices.flat[0])
-    )
-    mode = tuning_run.tuning_mode(tune_kernels=settings.tune_kernels, physical=live_mesh)
+        mode = tuning_mode(physical=mesh is None and platforms is None and isinstance(replicated.mesh, Mesh)
+                           and not deviceless(replicated.mesh.devices.flat[0]))
     traced = None
     if mode != "off":
-        lowered, kernels = tuning_run.tune(lower, measure=mode == "physical"), lower.report()
+        from dew.nn.kernels.tuning_run import tune
+
+        lowered, kernels = tune(lower, measure=mode == "physical"), lower.report()
     else:
         # The tuner is off: each launch takes its derived config, nothing settled or read.
         made, found = routed(lambda: noted(lambda: kept_trace(*step_args)))

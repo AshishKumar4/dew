@@ -29,7 +29,7 @@ from dew.nn.sharding import (
 )
 
 from . import recurrence_coupled, recurrence_forms, setting
-from .chunked_launch import Forked
+from .forked_documents import Forked
 from .recurrence import Reads
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
 from .recurrence_forms import FORMS_HELD, RESET, Transition

@@ -576,7 +576,7 @@ def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
         return carried(dispatched.prepared(*placed(shapes)))
 
     with compiling_for("sm80", mesh):
-        with tuning.seen() as found:
+        with generation.seen() as found:
             own = compiled()
         launch, pick = next((each, pick) for each in found for pick in usable_picks(each))
         with tuning.pinned({type(launch.op): next(iter(pick))}):

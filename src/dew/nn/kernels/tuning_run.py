@@ -1,5 +1,5 @@
-"""An opt-in tuning run (`tune`): every distinct launch a lowering traces (`tuning.seen`), process 0 deciding
-each one's config and the others taking it exactly, so every process compiles the same program. With
+"""An opt-in tuning run (`tune`): every distinct launch a lowering traces (`generation.seen`), process 0
+deciding each one's config and the others taking it exactly, so every process compiles the same program. With
 `measure`, on a GPU the process has to itself (`dew._cache.measures_picks`), every variant of a launch without
 a pick compiles on a thread pool and runs alone, its device time read by CUPTI behind an eviction
 (`dew.telemetry.benchmark.behind`); the fastest is kept, and a win over the derived config is a gap in the
@@ -39,20 +39,16 @@ from dew.nn.kernels.tuning import (
     KernelOp,
     Observed,
     Placement,
-    Seen,
     Timings,
-    Unreadable,
     _identity,
-    _key,
     _launch_key,
     _live_bucket,
     _pick,
     _Picks,
-    decoded,
     reading,
-    seen,
     shapes,
 )
+from dew.nn.kernels.value_json import Unreadable, decoded, hashable
 
 if TYPE_CHECKING:
 
@@ -123,7 +119,7 @@ def _gaps(stored: _Store) -> list[Gap]:
         if not timings or "derived" not in entry:
             continue
         try:
-            derived = _key(decoded(entry["derived"]))
+            derived = hashable(decoded(entry["derived"]))
         except Unreadable:
             # A previous checkout's derivation may have retired while its measurements are still usable.
             continue
@@ -1406,17 +1402,11 @@ def oracle_enabled(target: targets.GpuTarget | None = None, *, collective: bool 
     return bool(votes[0])
 
 
-def tuning_mode(
-    *,
-    tune_kernels: bool,
-    physical: bool,
-    target: targets.GpuTarget | None = None,
-) -> Literal["off", "physical", "oracle"]:
-    """Single shared policy resolving kernel tuning (`'physical'`, `'oracle'`, or `'off'`) once the
-    target is established, shared by `_candidates`, `lower_for`, `compile_ahead`, and
+def tuning_mode(*, physical: bool, target: targets.GpuTarget | None = None,
+                ) -> Literal["off", "physical", "oracle"]:
+    """How a run that asks for kernel tuning (`Trainer.tune_kernels`) tunes (`'physical'`, `'oracle'`, or
+    `'off'`) once the target is established, shared by `_candidates`, `lower_for`, `compile_ahead`, and
     `dew lower ... target:ahead` (row 19166)."""
-    if not tune_kernels:
-        return "off"
     if physical:
         return "physical"
     return "oracle" if oracle_enabled(target) else "off"
@@ -1453,7 +1443,7 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
     use_settled = collective and _coordination.pool_size() > 1
     with reading(), tuning_evidence.measuring(evidence_target):
         while True:
-            with lowering(collective=collective), seen() as found:
+            with lowering(collective=collective), generation.seen() as found:
                 lowered = lower()
             reached = reach(found, lowered)
             # Every process the same reach before any returns or raises: terminate on `_settle_step`'s
@@ -1492,7 +1482,7 @@ class Reach(NamedTuple):
         return list(distinct.values())
 
 
-def reach(found: Seen, lowered: jax.stages.Lowered) -> Reach:
+def reach(found: generation.Seen, lowered: jax.stages.Lowered) -> Reach:
     """The launches of `found` and the foreign kernels a run of `lowered` may make, read in one walk of its
     reached calls (`lowered.reached_calls`): a call carrying a launch's digest is Dew's, one carrying none
     foreign. A declared caller names its launch directly. A Triton or TPU kernel's name

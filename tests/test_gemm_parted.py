@@ -10,7 +10,7 @@ import pytest
 from generation_support import INTERPRETS
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import gemm, generation, tuning
+from dew.nn.kernels import gemm, generation
 from dew.nn.kernels._gemm.hooks import Parted
 from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.programs import held_bytes
@@ -96,7 +96,7 @@ def _held_with_gradients(parts: int, sizes, kernel: str | None, *, weighted: boo
 
     draw = _draw(parts, weighted, matrix)
     with generation.assumed("sm90"):
-        with tuning.seen() as launched:
+        with generation.seen() as launched:
             jax.eval_shape(dew, *draw(0))
         assert_as_exact(dew, jax.jit(plain), draw, f"{parts} ranges on {kernel}", seeds=SEEDS,
                         truth_fn=functools.partial(plain, wide=jnp.float64))
@@ -104,7 +104,7 @@ def _held_with_gradients(parts: int, sizes, kernel: str | None, *, weighted: boo
 
 
 def _ranged(launched, *, gathered: bool = False) -> set:
-    """Each launch with a prologue among `launched` (`tuning.seen`'s), of rows a table gathers where
+    """Each launch with a prologue among `launched` (`generation.seen`'s), of rows a table gathers where
     `gathered`: its kind and its rows' ranges."""
     return {(type(each.op), each.arguments.arguments["hooks"].ranges) for each in launched
             if each.arguments.arguments["hooks"].prologue is not None
