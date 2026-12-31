@@ -5,7 +5,9 @@ shuffled whole and filtered, a read cut per share whose share that main repeated
 `text`, whose rows' work that main read along `text` (`dew.data.balance.arriving_work`); two joined whose
 layouts were renamed apart, and a pack of two fields whose first's layout was renamed, each read along `text`
 by its size; layouts renamed over others', read by the names a main carried them under, as it took a pack's
-columns to be (`inventoried`) and as it read a field's layout by its name (`masked_apart`)."""
+columns to be (`inventoried`) and as it read a field's layout by its name (`masked_apart`); and a run's
+packed stream repeated before its batch, each pass of which a main read in its first's order
+(`run_packed`)."""
 
 import hashlib
 
@@ -13,9 +15,9 @@ import jax
 import numpy as np
 
 from dew.data import Memory, concat
-from dew.data.compile import compile
+from dew.data.compile import compile, fitted
 from dew.data.dataset import Loader, Loading
-from dew.data.pipeline import Pipeline, WorkBalance
+from dew.data.pipeline import ObjectiveData, Pipeline, WorkBalance
 
 READ = Loading(workers=0, threads=1, read_buffer=8, worker_buffer=1)
 
@@ -155,6 +157,20 @@ def masked_apart() -> Pipeline:
     return moved.batch(4, balance=WorkBalance(steps=2))
 
 
+def even(row) -> bool:
+    """Documents whose first token is even."""
+    return int(np.asarray(row["text"]).ravel()[0]) % 2 == 0
+
+
+def run_packed() -> Loader:
+    """Sixteen documents shuffled whole, those of an even first token kept, packed into windows of 8 tokens,
+    read as a run reads it (`fitted`): the pack ends each pass with what it holds, so the run's read repeats
+    its packed rows before the batch, each pass of which main 32634ba0f read in the first pass's order."""
+    rows = Pipeline(Memory([{"text": np.full(2 + index % 3, 10 + index, np.int32)} for index in range(16)]))
+    chain = rows.shuffle(seed=7).filter(even, reason="odd", identity="saved-even@1").pack(8).batch(1)
+    return fitted(chain.read("indexed").loading(READ), None, objective=ObjectiveData())[0]
+
+
 LENGTHS = (3, 8, 1, 5, 2, 7, 4, 6, 8, 1, 6, 3, 5, 2, 7, 4, 1, 8, 2, 6, 3, 7, 5, 4, 6, 1, 8, 3, 2, 5, 7, 4)
 """The lengths of `renamed_alone`'s documents, in order."""
 
@@ -213,6 +229,7 @@ SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2),
              lambda: compile(overwritten_validity(), read="indexed", seed=0, loading=READ), 2),
          "inventoried": (lambda: compile(inventoried(), seed=0, loading=READ), 2),
          "masked_apart": (lambda: compile(masked_apart(), read="indexed", seed=0, loading=READ), 2),
+         "run_packed": (run_packed, 5),
          "renamed_alone": (lambda: compile(renamed_alone(), read="indexed", seed=0, loading=READ), 2),
          "labels_left": (lambda: compile(labels_left(), seed=0, loading=READ), 2)}
 """Each read whose position a main saved, and the steps it read before."""
@@ -255,6 +272,8 @@ NEXT = {
         {"index": [8, 9, 13, 10]},
         {"index": [11, 15, 12, 14]},
         {"index": [0, 1, 5, 2]}],
+    "run_packed": [{"text": [[16, 20, 10]]}, {"text": [[18, 24]]}, {"text": [[22]]}, {"text": [[14, 12]]},
+                   {"text": [[16, 20, 10]]}, {"text": [[18, 24]]}],
     "renamed_alone": [
         {"index": [9, 13, 11, 15]},
         {"index": [12, 10, 14, 8]},
@@ -266,7 +285,7 @@ with replacement under its shuffle's endless repeat, and windows it dealt by the
 6d8bbaa51 the two fields' and the overwritten layouts' windows and rows, dealt by the names it carried, and
 the inventoried layout's by the segment ids it took to be `ids`'; main 117412657 the rows whose masks were
 renamed apart, dealt by the columns named after `x`, and the rows whose `text` alone was renamed, dealt by
-`text`'s segment ids."""
+`text`'s segment ids; main 32634ba0f a run's packed windows, each pass in the first pass's order."""
 
 WHOLE = {
     "apart_join": ["c7cd345f29567c57", "356c8c88fe45270c", "c7cd345f29567c57"],
@@ -277,6 +296,8 @@ WHOLE = {
     "overwritten_validity": ["a7d327ff5939dbf0", "4b81f71cf07b0acc", "95c09bd33c7fd6fe"],
     "inventoried": ["80ab780965578257", "14d3b752eb56734d", "80ab780965578257"],
     "masked_apart": ["8ae450218af01c6e", "414183fd35860480", "af5ae95353564c80"],
+    "run_packed": ["f14c678ebacf4fcf", "61b69582a8a2e6b9", "bcc30df3486d11d8", "120f5700c9ef78a9",
+                   "f14c678ebacf4fcf", "61b69582a8a2e6b9"],
     "renamed_alone": ["0fd70e5450303cee", "4844a45ff79f1873", "42bec15da7965725"],
     "labels_left": ["c474dc2227b83a4c"] * 3}
 """The digests (`whole`) of every leaf of the batches those mains read next, where recorded."""
