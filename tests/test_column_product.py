@@ -17,8 +17,8 @@ from low_precision_support import nvfp4
 from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, column_product
 from dew.nn.kernels.formats import Bf16Window, TernaryWeights
 from dew.nn.kernels.generation import run_precision
-from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
-from dew.quantization import QUANTIZATION, Quantization, quantize_for_serving
+from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused, projection_role
+from dew.quantization import QUANTIZATION, InputQuantization, Quantization, quantize_for_serving
 from dew.telemetry.instrumentation import hlo_flops
 
 SPANS = ((5, 70), (130, 161))
@@ -171,10 +171,12 @@ class _Reads(nn.Module):
     group's member reads them (`joined.members_apart`)."""
 
     spans: tuple[tuple[int, int], ...] | None = None
+    features: int = 96
+    dtype: jnp.dtype | None = None
 
     @nn.compact
     def __call__(self, rows):
-        layer = Dense(96, name="proj")
+        layer = Dense(self.features, dtype=self.dtype, name="proj")
         if self.spans is None:
             return layer(rows)
         return column_product(layer, rows, self.spans)
@@ -204,3 +206,29 @@ def test_a_served_quantized_layers_columns_read_apart_are_its_calls_columns(weig
     assert spec.apply(_Reads(SERVED_SPANS)).apply(variables, rows) is None
 
 
+@pytest.mark.parametrize("packed", [False, True], ids=["dense", "window decoded"])
+def test_a_layer_its_rounded_model_leaves_alone_reads_its_columns_as_its_call_answers(packed):
+    """In a model whose source rounds another Linear's inputs (`InputQuantization`), a layer it leaves alone
+    reads its columns apart as its whole call answers, whatever the read's own widths are to the run's
+    recipe: 256 columns, which the recipe takes, are refused though 8 of them hold no whole block; 200, which
+    it leaves, multiply as the call's though 128 of them are whole blocks, bit for bit (a unit row each,
+    every sum one product)."""
+    recipe = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4"))
+    record = InputQuantization(sites=(("another", "fp8_rows"),), rows="fp8_128")
+    rows = jnp.eye(256, dtype=jnp.float32)
+
+    def call(features, spans=None):
+        weights = np.random.default_rng(features).integers(-8, 9, size=(256, features)).astype(np.float32)
+        held = {"bias": jnp.arange(features, dtype=jnp.float32)}
+        kernel = ({"params": {"proj": held}, QUANTIZATION: {"proj": {
+            "kernel": Bf16Window.of(np.asarray(weights, jnp.bfloat16))}}} if packed else
+                  {"params": {"proj": {**held, "kernel": jnp.asarray(weights)}}})
+        with run_precision(recipe), projection_role("mixer"):
+            return record.apply(_Reads(spans, features, jnp.float32)).apply(kernel, rows)
+
+    for spans in (None, ((0, 8),)):
+        with pytest.raises(RecipeRefused):
+            call(256, spans)
+    apart = call(200, ((0, 128),))
+    assert apart is not None
+    np.testing.assert_array_equal(np.asarray(apart), np.asarray(call(200))[:, :128])
