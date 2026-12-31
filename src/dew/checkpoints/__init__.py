@@ -164,6 +164,7 @@ from dew.checkpoints._state_trees import (
     _profile_location,
     _profile_metadata,
     _profiles_at,
+    _refuse_narrowed,
     _refuse_reshaped,
     _snapshot_weights,
     _variable_trees,
@@ -2235,6 +2236,7 @@ class Checkpoints:
         if (recorded := HeldRows.read().source) is not None and recorded.entries:
             logical = typed_tree(logical, snapshot.custom_metadata or {}, records=True)
         _refuse_reshaped(state_tree, logical, where)
+        _refuse_narrowed(state_tree, logical, where)
         state_tree, targets, p_plan = _plane_templates(
             state_tree, deltas, p_path, p_deltas, p_node)
         positioned = 'position' in stored and not mapping and share is not None

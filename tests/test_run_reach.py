@@ -337,6 +337,21 @@ def test_a_decision_run_scales_its_loss_at_its_backbones_compute_and_records_its
     assert stored.trained_numerics(objective) == precision
 
 
+def test_a_runs_trainer_takes_the_links_its_launcher_states_over_its_diagnostics(tmp_path):
+    """The links a run's launcher hands its trainer (`RunConfig.built`'s `links`) state its axes in place of
+    its diagnostics' (`--diagnostics.links`), as the run's own state them where it hands none."""
+    from dew.nn.sharding import Link
+    from dew.training import MeshSpec
+
+    run = decision(tmp_path, drawn=False)
+    own = {"tensor": Link(bytes_per_second=1e11, flops_per_second=1e14)}
+    run = dataclasses.replace(run, diagnostics=dataclasses.replace(run.diagnostics, links=own))
+    objective = run.prepare().objective
+    handed = {"tensor": Link(bytes_per_second=4.5e11, flops_per_second=9.9e14)}
+    assert run.built(objective, MeshSpec(), None, links=handed)._compiler.stated_links == handed
+    assert run.built(objective, MeshSpec(), None)._compiler.stated_links == own
+
+
 def test_a_decision_run_that_ends_on_its_best_loads_at_its_calibrated_step(tmp_path):
     """A decision run that ends on its best step (`--trainer.restore-best`) calibrates that step, and its
     saved task loads there by default, through `Decide.from_run` and `dew.pipeline` alike, where the

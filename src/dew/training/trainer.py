@@ -354,7 +354,7 @@ class Trainer(Generic[Loss, Effects]):
         self.numerics = numerics
         # The objective as handed, which a fit runs but where it resumes a step that binds a copy for it
         # (`PhasePasses.bound`, `Objective.resumed`).
-        self.objective = self.stated_objective = objective
+        self.objective = self._stated_objective = objective
         self._admitted_training: str | None = None
         self._resumed_objectives: dict[str, Objective[Loss, Effects]] = {}
         self._optimizing(objective, optimizer, lr, schedule, clip)
@@ -382,8 +382,8 @@ class Trainer(Generic[Loss, Effects]):
         self._lower_for, self._tune_kernels = _lower_for, _tune_kernels
         self.inspection, self.diloco = inspection, diloco
         self.phase_passes = PhasePasses.of(objective, phase_passes, sampled_passes)
-        # The key each state a placement or a compiled step made draws its pass counts under (`passes_words`):
-        # each placement binds its own lineage, never the last one's (row 17806).
+        # The key each state a placement or a compiled step made draws its pass counts under
+        # (`_passes_words`): each placement binds its own lineage, never the last one's (row 17806).
         self._pass_draws = DrawBindings()
         # The later data phases' steps of the fit in progress, planned off its loop (`LaterPlans`).
         self._later: LaterPlans | None = None
@@ -443,7 +443,7 @@ class Trainer(Generic[Loss, Effects]):
         return StepSettings(self.objective if objective is None else objective, self._optimizer, self.layout,
                             self.device_mesh, self.accumulation, self.step, self.dynamic_scale, self.diloco,
                             self._tune_kernels, self.inspection, self.microbatches, self._record,
-                            self._lower_for, self.state_mesh, self.skip_nonfinite, self._compiler.ns_group,
+                            self._lower_for, self._state_mesh, self.skip_nonfinite, self._compiler.ns_group,
                             self._config if self._config is not None else self._given,
                             gathered=self._compiler.gathered, loop_gathered=self._compiler.loop_gathered)
 
@@ -598,15 +598,20 @@ class Trainer(Generic[Loss, Effects]):
         whole = read_whole(self.split, self.step, self.layout, self.rollout)
         self._given_split = 1 if whole is not None else self.split
         self._shape = self._afresh_shape()
-        for derived in ("state_mesh", "_staging"):
+        for derived in ("_state_mesh", "_staging"):
             vars(self).pop(derived, None)
 
     @property
     def host_master(self) -> bool:
+        """Whether the host holds the run's variables themselves, its layout's `host` naming them (a CPU-owned
+        run, `Layout`): its optimizer updates on a CPU companion of the device mesh, the devices' copies
+        read-only snapshots for running the step."""
         return "variables" in self.layout.host
 
     @functools.cached_property
-    def state_mesh(self) -> Mesh:
+    def _state_mesh(self) -> Mesh:
+        """Where the run's state lives: the device mesh's CPU companion where the host holds its variables
+        (`host_master`), else the device mesh."""
         return companion_mesh(self.device_mesh) if self.host_master else self.device_mesh
 
     def _step_key(self, objective: Objective[Loss, Effects], compiler: StepCompiler) -> Hashable | None:
@@ -702,7 +707,7 @@ class Trainer(Generic[Loss, Effects]):
         return self._staging.held(self.objective.boxes())
 
     def _shardings(self, state: TrainState) -> Placement[TrainState]:
-        mesh = self.state_mesh
+        mesh = self._state_mesh
         if state.inner is not None:  # DiLoCo's groups' copies, each on its own devices (`grouped`)
             return grouped(self._shardings, state)
         from dew.inference.banks import shape_rows, spread
@@ -829,12 +834,12 @@ class Trainer(Generic[Loss, Effects]):
             checkpoints, resume = self.checkpoints, start.resume
             training = None if checkpoints is None or resume is None else checkpoints.training(resume)
             # The state returned draws its pass counts as its checkpoint's run drew them (row 17806).
-            return self.placed_passes(state, training), shardings, position
+            return self._placed_passes(state, training), shardings, position
         return selecting(self.checkpoints, placed)
 
     @in_trainer_scope
-    def placed_passes(self, state: TrainState, training: JSON) -> TrainState:
-        """`state`, a placement's, bound to the key its run's pass counts draw under (`passes_words`): the
+    def _placed_passes(self, state: TrainState, training: JSON) -> TrainState:
+        """`state`, a placement's, bound to the key its run's pass counts draw under (`_passes_words`): the
         one its checkpoint's training record states (`training`, `recorded_words`), else this trainer's own
         key's at its placement (a fresh state's, a handed one's, an earlier Dew's checkpoint's)."""
         if self.phase_passes.sampled is not None:
@@ -849,7 +854,7 @@ class Trainer(Generic[Loss, Effects]):
         return recorded_words(training) or key_words(self.key)
 
     @in_trainer_scope
-    def passes_words(self, state: TrainState) -> tuple[int, ...]:
+    def _passes_words(self, state: TrainState) -> tuple[int, ...]:
         """The words of the key `state`'s run draws its pass counts under (`PhasePasses.draw`): those its
         placement bound it to, carried to each state a compiled step made of it (`DrawBindings`), so a later
         placement binds its own lineage and never this one (row 17806); this trainer's own key's for a state
@@ -896,16 +901,16 @@ class Trainer(Generic[Loss, Effects]):
         key = self.key
         self._handed_ahead()
         if self.host_master:
-            key = transfer(key, NamedSharding(self.state_mesh, P()))
+            key = transfer(key, NamedSharding(self._state_mesh, P()))
         # Its kernels certified on the GPU the run targets, outside the mesh its step traces under (row 6824);
         # a host step's start traced on the CPU companion it is built on (`placed_host`, row 10569).
-        with refusals.targeting(self.device_mesh), (jax.default_device(self.state_mesh.local_devices[0])
+        with refusals.targeting(self.device_mesh), (jax.default_device(self._state_mesh.local_devices[0])
                                                   if self.host_master else contextlib.nullcontext()):
             stated = self._step_key(self.objective, self._compiler)
             # The kept trace's owner: the class, or the instance where it overrides `initial_state`, which may
             # read its own fields (row 8956: two instances of one subclass shared the first's).
             owner = Held(self) if type(self).initial_state is not Trainer.initial_state else type(self)
-            draw = traced_draw(self._staged_start, banks_traced(initializer, self.state_mesh), key,
+            draw = traced_draw(self._staged_start, banks_traced(initializer, self._state_mesh), key,
                                HELD_APART, stated and (stated, owner), owner=self._draws)
         abstract, checkpoints = draw.abstract, self.checkpoints
         # Each process lists the checkpoints itself, one listing may lag another's: all resume or none.
@@ -948,7 +953,7 @@ class Trainer(Generic[Loss, Effects]):
     def _placing(self, start: Start, *, positioned: bool
                  ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
         if self.host_master:
-            admit_companion(self.state_mesh)
+            admit_companion(self._state_mesh)
         key, abstract, shardings, resume = start.key, start.abstract, start.shardings, start.resume
         checkpoints = self.checkpoints
         if checkpoints is None or resume is None:
@@ -958,7 +963,7 @@ class Trainer(Generic[Loss, Effects]):
                 initializer, _ = held_initializer(self.objective, self.objective.initializer,
                                                   lambda: start.staging, shardings.variables, shared=True)
                 fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
-                                    self.state_mesh, shardings)
+                                    self._state_mesh, shardings)
             else:
                 fresh = start.draw(self.objective, self.device_mesh)()
             return fresh, shardings, None
@@ -1091,11 +1096,11 @@ class Trainer(Generic[Loss, Effects]):
         prioritized keys nor a concurrent transfer limit. The loader's batch is not donated. The plan takes
         the fewest microbatches at least recomputation, a compile-only GPU holding the memory stated for it,
         at its batch's phase's pass count (`PhasePasses.scoped`), drained, agreed (`StepCompiler.drained`)."""
-        return self._compiler.drained(self._compiled_step, state, batch, trials, self.passes_words(state))
+        return self._compiler.drained(self._compiled_step, state, batch, trials, self._passes_words(state))
 
     def _compiled_step(self, state: TrainState, batch: Batch, trials: Trials | None, words: tuple[int, ...],
                        run: FitRun | None = None) -> CompiledStep:
-        """`compile`'s step, its pass counts drawn under `words` (`passes_words`, a fit's own), each state it
+        """`compile`'s step, its pass counts drawn under `words` (`_passes_words`, a fit's own), each state it
         returns bound to them (`DrawBindings`), its plan the trainer's, a fit's contested (`contested`)."""
         self._update_known()
         self._handed_ahead()
@@ -1632,7 +1637,7 @@ class Trainer(Generic[Loss, Effects]):
         resumed = run.resumed  # As the stream that read its first batch admitted it.
         if initial is not None:
             if self.host_master:
-                admit_companion(self.state_mesh)
+                admit_companion(self._state_mesh)
             # Its split read from its window as a resume's (`restoring.resume_shape`), before it steps.
             self._shape = resumed_stepping(
                 self._stepping(), int(initial.window_size), held=initial.window is not None,
@@ -2342,7 +2347,7 @@ class Trainer(Generic[Loss, Effects]):
 
     def _evaluator(self) -> Evaluator:
         """The run's evaluations (`Evaluator`), over what this trainer states of them."""
-        return Evaluator(self.objective, self.layout, self.device_mesh, self.state_mesh, self.microbatches,
+        return Evaluator(self.objective, self.layout, self.device_mesh, self._state_mesh, self.microbatches,
                          self.accumulation, self._display, self.tracker, self.checkpoints is not None,
                          self._shape.microbatch)
 
