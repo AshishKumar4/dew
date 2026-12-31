@@ -17,6 +17,7 @@ from generation_support import COMPILES_ON_CPU
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
 from low_precision_support import grouped_truth, nvfp4, routed
+from model_support import saved_past_arguments
 
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
@@ -290,6 +291,38 @@ def test_a_product_declaring_half_products_multiplies_an_nvfp4_matrixs_values_no
         moved = pull(picked)[0]
     for found in (halves, held, moved[:, :1]):
         np.testing.assert_array_equal(np.asarray(found), np.float32(np.float16(0.1)))
+
+
+DECLARED_MATRICES = {
+    "nvfp4": lambda depth, width: nvfp4(21626, depth, width, scale=0.25)[0],
+    "ternary": lambda depth, width: formats.TernaryWeights.of(np.ones((depth, width), np.float32),
+                                                              scale=1.0),
+    "window": lambda depth, width: formats.Bf16Window.of(np.ones((depth, width), jnp.bfloat16)),
+    "fp8": lambda depth, width: formats.Fp8Bank(np.ones((width, depth), ml_dtypes.float8_e4m3fn),
+                                                np.full((depth // 128, width), 0.5, np.float32)),
+    "mxfp8": lambda depth, width: formats.MxFp8Bank.of(np.ones((depth, width), np.float32)),
+}
+"""Packed matrices `[depth, width]` of each format a product declaring an arithmetic multiplies by value."""
+
+
+@pytest.mark.parametrize("fmt", DECLARED_MATRICES)
+def test_a_declared_packed_product_holds_its_matrix_packed_across_its_derivative(fmt):
+    """`gemm.gemm` of a packed matrix declaring an arithmetic its own product does not compute (F32_F32_F32)
+    multiplies the matrix's values made inside the product and again inside its derivative: the derivative
+    saves no array of its values, which a scanned run training adapters over a frozen packed layer stacked for
+    every layer (rows 14220, 21626); its planes, a byte or less a value, are all it holds. An FP8 or MXFP8
+    bank's call does so in every form, several outputs too, which no packed product takes."""
+    depth, width = 256, 128
+    matrix, rows = DECLARED_MATRICES[fmt](depth, width), _ints(21626, 8, depth, dtype=jnp.bfloat16)
+    forms = [{}, {"out_dtypes": (jnp.float32,)}] if fmt in ("fp8", "mxfp8") else [{}]
+    for form in forms:
+        def product(rows, form=form):
+            return gemm.gemm(rows, matrix, None, out_dtype=jnp.float32,
+                             precision=jax.lax.DotAlgorithmPreset.F32_F32_F32, **form)
+
+        held = [aval for aval in saved_past_arguments(product, rows)
+                if aval.size >= depth * width and jnp.dtype(aval.dtype).itemsize > 1]
+        assert not held, (form, held)
 
 
 @pytest.mark.parametrize("columned", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
