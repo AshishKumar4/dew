@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import hashlib
 import itertools
 import threading
@@ -101,14 +102,33 @@ class Behind[T](Produced[T]):
 
     def __init__(self, within: Behind | None = None) -> None:
         super().__init__()
-        self.awaited, self.within = False, (lambda: None) if within is None else weakref.ref(within)
+        self._awaited = False
+        self.within = (lambda: None) if within is None else weakref.ref(within)
+        self._tickets: set[SlotTicket] = set()
+
+    @property
+    def awaited(self) -> bool:
+        return self._awaited
+
+    @awaited.setter
+    def awaited(self, value: bool) -> None:
+        with interrupts_held(), _CHANGED:
+            self._awaited = value
+            if value:
+                self._promote_tickets_locked()
+                _woken()
+
+    def _promote_tickets_locked(self) -> None:
+        while self._tickets:
+            self._tickets.pop()._promote_locked()
 
     def _waited_on(self) -> None:
         # The waiting thread's, the main one among them: `_CHANGED` taken with interrupts held.
         with interrupts_held():
             if not self.done():
                 with _CHANGED:
-                    self.awaited = True
+                    self._awaited = True
+                    self._promote_tickets_locked()
                     _woken()
                 if (within := self.within()) is not None:
                     within._waited_on()
@@ -176,15 +196,31 @@ def cancel_tokens(tokens: Collection[CancelToken]) -> None:
 class SlotTicket:
     """An already-admitted CPU slot and host-RAM reservation transferable across threads (`acquire`)."""
 
-    def __init__(self, slots: CompileSlots, reserved: int, *, behind: bool, promoted: bool = False) -> None:
+    def __init__(
+        self, slots: CompileSlots, reserved: int, *, behind: bool, promoted: bool = False,
+        leaves: Behind | None = None,
+    ) -> None:
         self._slots, self._reserved, self._behind, self._promoted = slots, reserved, behind, promoted
         self._released = False
+        self._leaves: Behind | None = leaves if (behind and not promoted) else None
+        if self._leaves is not None:
+            self._leaves._tickets.add(self)
+
+    def _promote_locked(self) -> None:
+        """Retain logical foreground occupancy when a `Behind` becomes awaited after commit
+        (`_CHANGED` held; caller drains `Behind._tickets`)."""
+        self._promoted = True
+        self._slots._promoted_behind += 1
+        self._leaves = None
 
     def _release_locked(self) -> bool:
         """Release this ticket's counters while the caller holds `_CHANGED`; return whether it changed."""
         if self._released:
             return False
         self._released = True
+        if self._leaves is not None:
+            self._leaves._tickets.discard(self)
+            self._leaves = None
         if self._behind:
             self._slots._behind -= 1
             if self._promoted:
@@ -248,25 +284,15 @@ def _ordered_behind(order_key: OrderKey) -> bool:
     return order_key[0] > 0
 
 
+type _Vote = tuple[bool, bool, bool, bool]
+type _AgreedRound = Callable[[str, Callable[[], _Vote]], _Vote]
+
+
 class AgreeAll(Protocol):
-    """Cross-rank 4-bit vote returning `(all_acquired, all_fits_committed, any_cancelled, any_waited)`."""
+    """Cross-rank round transport exchanging one encoded agreement `word` per rank
+    (`dew._coordination.round_through`), sitting below `_coordination.agreed_values`'s outcome handling."""
 
-    def __call__(self, phase: str, *, acquired: bool, fits_committed: bool,
-                 cancelled: bool = False, waited: bool = False) -> tuple[bool, bool, bool, bool]: ...
-
-
-def _agree_all(phase: str, *, acquired: bool, fits_committed: bool,
-               cancelled: bool = False, waited: bool = False) -> tuple[bool, bool, bool, bool]:
-    from dew._coordination import agreed_values, participants
-
-    if len(participants()) <= 1:
-        return acquired, fits_committed, cancelled, waited
-    _, votes = agreed_values(phase, lambda: (acquired, fits_committed, cancelled, waited),
-                             lambda vote: [*vote])
-    return (all(isinstance(vote, list) and bool(vote[0]) for vote in votes),
-            all(isinstance(vote, list) and bool(vote[1]) for vote in votes),
-            any(isinstance(vote, list) and bool(vote[2]) for vote in votes),
-            any(isinstance(vote, list) and bool(vote[3]) for vote in votes))
+    def __call__(self, phase: str, word: str) -> list[str]: ...
 
 
 def _collective_admit_stream(order_key: OrderKey) -> str:
@@ -278,21 +304,28 @@ def _collective_admit_stream(order_key: OrderKey) -> str:
 
 def _collective_vote(
     order_key: OrderKey, *, peers: tuple[int, ...] | None, agree_all: AgreeAll | None = None,
-) -> AgreeAll:
-    """Build a rank-scoped, stream-isolated 4-bit vote for `CompileSlots.acquire_collective`."""
-    voter = _agree_all if agree_all is None else agree_all
+) -> _AgreedRound:
+    """Build a rank-scoped, stream-isolated ranked-outcome voter for `CompileSlots.acquire_collective`.
+    Both the pool's coordination service and any injected round transport (`agree_all`) share the same
+    `within(peers)` participant scope and run the fallible local operation inside
+    `dew._coordination.agreed_values` so readiness or reservation failures unwind every peer identically."""
     admit_stream = "" if agree_all is not None else _collective_admit_stream(order_key)
 
-    def vote(phase: str, *, acquired: bool, fits_committed: bool,
-             cancelled: bool = False, waited: bool = False) -> tuple[bool, bool, bool, bool]:
-        if peers is not None and len(peers) <= 1:
-            return acquired, fits_committed, cancelled, waited
-        from dew._coordination import agreeing_apart, within
+    def vote(phase: str, operation: Callable[[], _Vote]) -> _Vote:
+        if agree_all is None and peers is not None and len(peers) <= 1:
+            return operation()
+        from dew._coordination import agreed_values, agreeing_apart, participants, round_through, within
 
         with (contextlib.nullcontext() if peers is None else within(peers),
-              agreeing_apart(admit_stream) if admit_stream else contextlib.nullcontext()):
-            return voter(phase, acquired=acquired, fits_committed=fits_committed, cancelled=cancelled,
-                         waited=waited)
+              agreeing_apart(admit_stream) if admit_stream else contextlib.nullcontext(),
+              contextlib.nullcontext() if agree_all is None else round_through(agree_all)):
+            if agree_all is None and len(participants()) <= 1:
+                return operation()
+            _, votes = agreed_values(phase, operation, lambda bits: [*bits])
+        return (all(isinstance(vote, list) and bool(vote[0]) for vote in votes),
+                all(isinstance(vote, list) and bool(vote[1]) for vote in votes),
+                any(isinstance(vote, list) and bool(vote[2]) for vote in votes),
+                any(isinstance(vote, list) and bool(vote[3]) for vote in votes))
 
     return vote
 
@@ -507,11 +540,15 @@ class CompileSlots:
         return self._active() == 0 or (
             self._slots_taken(behind=behind) < self._slots and self._fits_memory(need))
 
+    def _has_cpu_slot(self, *, behind: bool) -> bool:
+        """Whether a compile of this kind has a free CPU slot (committed + tentative of its kind)."""
+        return self._slots_taken(behind=behind) + self._tentative_taken(behind=behind) < self._slots
+
     def _fits_with_tentative(self, need: int, *, behind: bool) -> bool:
         self._ensure_slots_locked()
         if self._total_active() == 0:
             return True
-        if self._slots_taken(behind=behind) + self._tentative_taken(behind=behind) >= self._slots:
+        if not self._has_cpu_slot(behind=behind):
             return False
         return self._fits_budget_locked(self._total_reserved(), need)
 
@@ -526,7 +563,8 @@ class CompileSlots:
             for other in self._pending_collective.values()
         )
 
-    def _reserve_tentative_locked(self, need: int, *, behind: bool) -> None:
+    def _reserve_tentative_locked(self, need: int, *, behind: bool) -> bool:
+        """Anchor wave memory and record a tentative slot; returns `behind` only after incrementing."""
         self._anchor_wave_locked()
         if behind:
             self._tentative_behind += 1
@@ -534,6 +572,7 @@ class CompileSlots:
             self._tentative_waited += 1
         self._tentative_reserved += need
         _woken()
+        return behind
 
     def _drop_tentative_locked(self, need: int, *, behind: bool) -> None:
         if behind:
@@ -545,13 +584,14 @@ class CompileSlots:
 
     def _commit_tentative_locked(
         self, need: int, token: int, *, from_behind: bool, behind: bool, promoted: bool = False,
+        leaves: Behind | None = None,
     ) -> SlotTicket:
         """Promote a unanimously admitted tentative collective reservation to committed (`_CHANGED` held).
         Phase 2 commits without blocking so overlapping peer subsets with opposite delivery orders never
         AB-BA deadlock. When a promoted background reservation finds the foreground lane already full
-        (`_slots_taken(behind=False) + _tentative_waited >= _slots`), the ticket stays in its physical
-        background lane (`behind=True`) while retaining logical promoted occupancy (`_promoted_behind`)
-        until released, keeping physical caps, foreground blocking after release, and shared RAM intact."""
+        (`not _has_cpu_slot(behind=False)`), the ticket stays in its physical background lane (`behind=True`)
+        while retaining logical promoted occupancy (`_promoted_behind`) until released, keeping physical caps,
+        foreground blocking after release, and shared RAM intact."""
         if from_behind:
             self._tentative_behind -= 1
         else:
@@ -565,12 +605,30 @@ class CompileSlots:
             self._waited += 1
         self._reserved += need
         self._pending_collective.pop(token, None)
-        ticket = SlotTicket(self, need, behind=behind, promoted=promoted)
+        ticket = SlotTicket(self, need, behind=behind, promoted=promoted, leaves=leaves)
         _woken()
         return ticket
 
+    def _wait_retry_round(
+        self, pending: _Pending, need: int, *, all_fits_committed: bool, acquired_here: bool,
+        cancelled: Callable[[], bool] | None,
+    ) -> _Vote:
+        if not all_fits_committed:
+            with interrupts_held(), _CHANGED:
+                if not (self._fits_committed(need, behind=not pending.waited())
+                        or (cancelled is not None and cancelled())):
+                    _waited_for(lambda: self._fits_committed(need, behind=not pending.waited())
+                                or (cancelled is not None and cancelled()))
+        elif not acquired_here:
+            with interrupts_held(), _CHANGED:
+                _waited_for(
+                    lambda: self._ordered_ready(pending)
+                    or not self._fits_committed(need, behind=not pending.waited())
+                    or (cancelled is not None and cancelled()))
+        return True, True, cancelled is not None and cancelled(), pending.waited()
+
     def acquire_collective(
-        self, *, reserved: int, order_key: OrderKey, vote: AgreeAll,
+        self, *, reserved: int, order_key: OrderKey, vote: _AgreedRound,
         on_commit: Callable[[SlotTicket], None] | None = None,
         replace: SlotTicket | None = None,
         cancelled: Callable[[], bool] | None = None,
@@ -583,7 +641,6 @@ class CompileSlots:
         need = max(0, reserved)
         pending = _Pending(order_key, need, _BEHIND.get(), stepped=not _ordered_behind(order_key))
         with interrupts_held(), _CHANGED:
-            self._ensure_slots_locked()
             token = next(self._pending_id)
             self._pending_collective[token] = pending
             if replace is not None:
@@ -591,17 +648,20 @@ class CompileSlots:
             _woken()
         committed_ticket: SlotTicket | None = None
         tentative_behind: bool | None = None
+
+        def try_admit() -> _Vote:
+            nonlocal tentative_behind
+            with interrupts_held(), _CHANGED:
+                stopped, awaited = cancelled is not None and cancelled(), pending.waited()
+                fits_committed = self._fits_committed(need, behind=not awaited)
+                if not stopped and self._ordered_ready(pending):
+                    tentative_behind = self._reserve_tentative_locked(need, behind=not awaited)
+                return tentative_behind is not None, fits_committed, stopped, awaited
+
         try:
             while True:
-                with interrupts_held(), _CHANGED:
-                    stopped, awaited = cancelled is not None and cancelled(), pending.waited()
-                    fits_committed = self._fits_committed(need, behind=not awaited)
-                    if not stopped and self._ordered_ready(pending):
-                        tentative_behind = not awaited
-                        self._reserve_tentative_locked(need, behind=tentative_behind)
                 all_acquired, all_fits_committed, any_cancelled, any_waited = vote(
-                    "collective compile admission", acquired=tentative_behind is not None,
-                    fits_committed=fits_committed, cancelled=stopped, waited=awaited)
+                    "collective compile admission", try_admit)
                 pending.stepped |= any_waited
                 if any_cancelled:
                     raise Skipped
@@ -609,13 +669,14 @@ class CompileSlots:
                     assert tentative_behind is not None
                     with interrupts_held():
                         with _CHANGED:
+                            pending.stepped |= pending.waited()
                             from_behind, tentative_behind = tentative_behind, None
                             commit_behind = (not pending.stepped) or (
-                                from_behind
-                                and self._slots_taken(behind=False) + self._tentative_waited >= self._slots)
+                                from_behind and not self._has_cpu_slot(behind=False))
                             committed_ticket = self._commit_tentative_locked(
                                 need, token, from_behind=from_behind, behind=commit_behind,
-                                promoted=commit_behind and pending.stepped)
+                                promoted=commit_behind and pending.stepped,
+                                leaves=pending.leaves if commit_behind and not pending.stepped else None)
                         if on_commit is not None:
                             on_commit(committed_ticket)
                     break
@@ -627,21 +688,11 @@ class CompileSlots:
                     if not all_fits_committed:
                         pending.eligible = False
                     _woken()
-                if not all_fits_committed:
-                    with interrupts_held(), _CHANGED:
-                        if not (self._fits_committed(need, behind=not pending.waited())
-                                or (cancelled is not None and cancelled())):
-                            _waited_for(lambda: self._fits_committed(need, behind=not pending.waited())
-                                        or (cancelled is not None and cancelled()))
-                elif not acquired_here:
-                    with interrupts_held(), _CHANGED:
-                        _waited_for(
-                            lambda: self._ordered_ready(pending)
-                            or not self._fits_committed(need, behind=not pending.waited())
-                            or (cancelled is not None and cancelled()))
                 _, _, retry_cancelled, any_waited = vote(
-                    "collective compile retry", acquired=True, fits_committed=True,
-                    cancelled=cancelled is not None and cancelled(), waited=pending.waited())
+                    "collective compile retry",
+                    functools.partial(
+                        self._wait_retry_round, pending, need, all_fits_committed=all_fits_committed,
+                        acquired_here=acquired_here, cancelled=cancelled))
                 pending.stepped |= any_waited
                 if retry_cancelled:
                     raise Skipped
@@ -733,7 +784,8 @@ class CompileSlots:
                     # Each change, a slot taken or a wait's place given up as an interrupt ends it:
                     # every wait looks again, one behind the steps that waited for no step's compile.
                     _woken()
-                ticket = SlotTicket(self, need, behind=behind_flag)
+                ticket = SlotTicket(self, need, behind=behind_flag,
+                                    leaves=leaves if behind_flag else None)
         except BaseException:
             if ticket is not None:
                 ticket.release()
