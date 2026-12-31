@@ -340,9 +340,11 @@ class Contest:
         # the state it hands on laid out for the plan taken where the one let go ran it.
         opened = update_open(stepped[0], "a contest's update boundary")
         self.within = opened.at if opened else None
-        if (owner := self.owner()) is not None:
-            # An update it began and left open, which another step's call may end (`FitRun.ended_by`).
-            owner[0].awaiting = self if opened and not joined else None
+        if (owner := self.owner()) is not None and opened and not joined:
+            # Its update, open, which another step's call may end (`FitRun.ended_by`).
+            owner[0].awaiting = self
+        elif owner is not None and owner[0].awaiting is self:
+            owner[0].awaiting = None
         if not opened:
             if joined:
                 self.joining = None
