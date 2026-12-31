@@ -89,6 +89,9 @@ def _seen() -> None:
     given = os.environ.get('XLA_FLAGS', '')
     flags = _xla_flags.inline(given)
     if _xla_flags.names_file(given):
+        # A file of flags is a caller's, whatever it holds: Dew writes its flags themselves, so the
+        # provenance a parent's Dew passed of the flags it wrote holds none of these (`_applied`, row 21664).
+        _record_applied(set())
         os.environ['XLA_FLAGS'] = flags
     if unparsed:
         _UNPARSED = flags
@@ -262,7 +265,12 @@ def _applied() -> set[str]:
     flags of its own, or a file of flags, under the variables it inherited), whose settings are its own,
     Dew's values though they carry (row 21664)."""
     written = _environment.read(POLICY_FLAGS)
-    if written is None or not os.environ.get("XLA_FLAGS", "").startswith(written):
+    flags = os.environ.get("XLA_FLAGS", "")
+    if written is None or _xla_flags.names_file(flags):
+        return set()
+    # Flag by flag, as XLA splits them: a caller's flag running on past one Dew wrote is no flag of Dew's.
+    wrote = _xla_flags.spans(written)
+    if _xla_flags.spans(flags)[:len(wrote)] != wrote:
         return set()
     return set((_environment.read(APPLIED) or "").split())
 

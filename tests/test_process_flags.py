@@ -163,15 +163,17 @@ def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_app
         "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE --xla_gpu_enable_command_buffer=-CUBLAS",
         **_inherited("--xla_gpu_enable_command_buffer=+WHILE"),
     }) == [applied, "-CUBLAS", "-CUBLAS", False, False]
-    # A child that replaced XLA_FLAGS, with flags of its own or a file of them, under the provenance its
-    # parent's Dew wrote of other flags: its `+WHILE` is its own, never stripped (row 21664).
+    # A child that replaced XLA_FLAGS, with flags of its own or a file of them (its parent's very flags among
+    # them), under the provenance its parent's Dew wrote: its `+WHILE` is its own, never stripped (row 21664).
     flags_file = tmp_path / "flags"
     flags_file.write_text("--xla_gpu_enable_command_buffer=+WHILE")
-    for replaced in ("--xla_gpu_enable_command_buffer=+WHILE", str(flags_file)):
-        assert _run_hold({
-            "JAX_PLATFORMS": "tpu", "XLA_FLAGS": replaced,
-            **_inherited("--xla_allow_excess_precision=false --xla_gpu_enable_command_buffer=+WHILE"),
-        }) == [applied, "+WHILE", "+WHILE", True, False], replaced
+    for written, replaced in (
+            ("--xla_allow_excess_precision=false --xla_gpu_enable_command_buffer=+WHILE",
+             "--xla_gpu_enable_command_buffer=+WHILE"),
+            ("--xla_allow_excess_precision=false --xla_gpu_enable_command_buffer=+WHILE", str(flags_file)),
+            ("--xla_gpu_enable_command_buffer=+WHILE", str(flags_file))):
+        assert _run_hold({"JAX_PLATFORMS": "tpu", "XLA_FLAGS": replaced, **_inherited(written)}) == [
+            applied, "+WHILE", "+WHILE", True, False], (written, replaced)
 
 
 def _inherited(written: str) -> dict[str, str]:
