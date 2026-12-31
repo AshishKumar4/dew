@@ -86,6 +86,7 @@ from .precision import (
     float32_dot_general,
     float32_einsum,
     float32_matmul,
+    quantized,
     rms_of_total,
     widened,
 )
@@ -351,7 +352,13 @@ def stream_mixes(streams, fn, norm_eps: float):
     subtracted as it stores it, rounded once to the streams' dtype (`kernels.gemm.gemm`'s hooks, Rime's
     launch on a GPU), and `fn`'s gradient from the scaled cotangent against the rows: no fp32
     `[rows, hc * width]` value either way, on each device's whole rows (`norm_swiglu._per_shard`). Its
-    forward mode and every order past the first are `_mixes_as_written`'s."""
+    forward mode and every order past the first are `_mixes_as_written`'s. A product a quantization rule owns
+    at the site (`precision.quantized`: Qwix's, its operands' codes multiplied) is `_mixes_as_written`
+    itself, its derivative the provider's, whose reverse reads the operands as the provider's forward read
+    them."""
+    if quantized(jnp.matmul):
+        return _mixes_as_written(streams, fn, norm_eps)
+
     def forward(streams, fn):
         mixed, total = _written_with_total(streams, fn, norm_eps)
         return mixed, (total, mixed)

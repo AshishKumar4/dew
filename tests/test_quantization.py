@@ -1376,3 +1376,52 @@ def test_a_declared_reverse_reads_its_calls_rules_until_a_provider_enters_within
     within.append(True)
     qwix.quantize_model(Taking(), fp8).apply({}, x)
     assert seen == [("reverse", jnp.int8), (None, None), ("reverse", jnp.int8), ("leaf", jnp.int8)]
+
+
+def test_a_hyper_connection_sites_mixes_an_int8_rule_owns_take_the_providers_derivative():
+    """A hyper-connection site's mixes (`hyper_connections.stream_mixes`) where an int8 Qwix rule selects the
+    site (`quantize_with`): the provider owns the product, so the streams' and `fn`'s gradients are its own
+    derivative of the formula as written (the product through its rule at the site), exactly, never a stated
+    reverse's product of the float `fn` its forward never read; and the rule's derivative is not the float
+    formula's, so the gradients tell the two apart."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn.hyper_connections import stream_mixes
+    from dew.nn.precision import rms_of_total
+
+    hc, width, eps = 4, 8, 1e-5
+    mixes = (2 + hc) * hc
+
+    class Mixes(nn.Module):
+        written: bool
+
+        @nn.compact
+        def __call__(self, streams):
+            fn = self.param("fn", nn.initializers.normal(0.02), (mixes, hc * width), jnp.float32)
+            if not self.written:
+                return stream_mixes(streams, fn, eps)
+            flat = streams.reshape(*streams.shape[:-2], -1).astype(jnp.float32)
+            total = jnp.sum(jnp.square(flat), axis=-1, keepdims=True)
+            return jnp.matmul(flat, fn.T) * rms_of_total(total, flat.shape[-1], eps)[1]
+
+    class Site(nn.Module):
+        written: bool
+
+        @nn.compact
+        def __call__(self, streams):
+            return Mixes(self.written, name="attn_hc")(streams)
+
+    streams = jax.random.normal(jax.random.key(0), (2, 3, hc, width), jnp.bfloat16)
+    cotangent = jax.random.normal(jax.random.key(1), (2, 3, mixes), jnp.float32)
+    variables = Site(written=True).init(jax.random.key(2), streams)
+    rule = qwix.QtRule(module_path=".*attn_hc", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+
+    def gradients(model):
+        return jax.grad(lambda variables, streams: jnp.sum(model.apply(variables, streams) * cotangent),
+                        argnums=(0, 1))(variables, streams)
+
+    site, formula = (gradients(quantize_with(Site(written=written), qwix.QtProvider([rule])))
+                     for written in (False, True))
+    for got, want in zip(jax.tree.leaves(site), jax.tree.leaves(formula), strict=True):
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+    unquantized = gradients(Site(written=True))
+    assert not np.array_equal(np.asarray(site[1], np.float32), np.asarray(unquantized[1], np.float32))
