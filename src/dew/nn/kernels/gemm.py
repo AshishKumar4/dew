@@ -171,7 +171,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | PackedBank | TernaryWeights
             'compute': compute, 'paired': paired, 'interpret_on_cpu': interpret_on_cpu, 'beside': beside,
             'gather': gather, 'scatter': scatter, 'applied': applied, 'applied_name': applied_name,
             'named': named, 'selected': selected, 'summed_as': summed_as, 'gathered': gathered,
-            'stages': stages})
+            'stages': stages, 'layer': layer})
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
     before, after = prologue.fn, epilogue.fn
@@ -529,23 +529,22 @@ def _packed_served(lhs, rhs, group_sizes, refused: tuple, *, transpose_rhs: bool
     """`gemm`'s call over a packed matrix as it serves it: `(rhs, layer, transpose_rhs, group_sizes, compute,
     served)`, the call's, `served` its output where the matrix's own product serves it (a word-packed one's,
     `_packed_gemm`, a window's where it takes the call's parts, none of `refused` given, and the product it
-    asks, `window.window_takes`, rows 13686, 21625; an MXFP8 bank's launch, `_mxfp8_served`); `(bank,
-    widened)` where it declares an arithmetic an FP8 or MXFP8 bank's codes' product does not compute
-    (`product.packed_declared`, rows 21623, 21626), whichever its parts: the call again over the bank's
-    values (`declared.held_gemm`), an FP8 release's in fp32 (`declared.decoded_values`), its rows and formed
-    operand `widened` to them where the call names no `compute`, an MXFP8 bank's whole in the call's dtype,
-    every operand else as the call gives it; else None over the matrix given or its values for this product
-    alone (a window's, an FP8 release's bf16 as its codes lie, an MXFP8 bank's in `compute`). The call's
-    transposition reads the matrix's logical `[depth, width]` layout, an FP8 release's values lying
+    asks, `window.window_takes`, rows 13686, 21625; an MXFP8 bank's launch, `_mxfp8_served`); else, a
+    window, an FP8 or an MXFP8 bank, `(matrix, values, widened)`: the call again over the matrix's values
+    made inside it (`declared.held_gemm`), so its derivative holds the matrix as it is packed, never its
+    values (row 21651); a window's weights as they lie, an MXFP8 bank's in `compute`, an FP8 release's bf16
+    as its codes lie or, where the call declares an arithmetic its codes' product does not compute
+    (`product.packed_declared`, rows 21623, 21626), whichever its parts, its fp32 values
+    (`declared.decoded_values`), its rows and formed operand `widened` to them where the call names no
+    `compute`; every operand else as the call gives it. None over any other matrix. The call's
+    transposition reads the matrix's logical `[depth, width]` layout, an FP8 release's bf16 values lying
     K-major."""
-    from dew.nn.kernels import launches
-
     from ._gemm.window import window_takes
 
     computed = jnp.dtype(lhs.dtype if compute is None else compute)
     if isinstance(rhs, Bf16Window) and not (_packed_takes((*refused, gather, layer))
                                             and window_takes(computed, precision, outputs[0])):
-        rhs = decoded_matrix(rhs.admitted(), lhs)
+        return None, layer, transpose_rhs, group_sizes, compute, (rhs.admitted(), _depth_major, None)
     if isinstance(rhs, WORD_PACKED_FORMATS):
         return rhs, layer, transpose_rhs, group_sizes, compute, _packed_gemm(
             lhs, rhs, group_sizes, refused, precision, epilogue=epilogue, out_dtype=out_dtype, layer=layer,
@@ -560,12 +559,16 @@ def _packed_served(lhs, rhs, group_sizes, refused: tuple, *, transpose_rhs: bool
     if not isinstance(rhs, (Fp8Bank, MxFp8Bank)):
         return rhs, layer, transpose_rhs, group_sizes, compute, None
     bank, fp8 = rhs if layer is None else rhs.layer(layer), isinstance(rhs, Fp8Bank)
-    if packed_declared(precision, outputs[0]) is not None:
-        values = decoded_values if fp8 else functools.partial(MxFp8Bank.decoded, dtype=computed)
-        widened = jnp.promote_types(lhs.dtype, jnp.float32) if fp8 and compute is None else None
-        return None, None, transpose_rhs, group_sizes, compute, (bank, values, widened)
-    values = _decoded_for(bank, lhs) if fp8 else launches.tied(bank, lhs).decoded(computed)
-    return values, None, transpose_rhs != fp8, group_sizes, compute, None
+    said = fp8 and packed_declared(precision, outputs[0]) is not None
+    values = ((decoded_values if said else Fp8Bank.stage_values) if fp8
+              else functools.partial(MxFp8Bank.decoded, dtype=computed))
+    widened = jnp.promote_types(lhs.dtype, jnp.float32) if said and compute is None else None
+    return None, None, transpose_rhs != (fp8 and not said), group_sizes, compute, (bank, values, widened)
+
+
+def _depth_major(matrix) -> jax.Array:
+    """A packed matrix's staged values `[..., depth, width]`, which `stage_values` lays K-major."""
+    return jnp.swapaxes(matrix.stage_values(), -1, -2)
 
 
 def _packed_call(rhs, lhs, prologue: Hook, formed: tuple, group_sizes, given: tuple) -> tuple:

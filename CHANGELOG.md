@@ -15,6 +15,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   the numerics' own where the model states none or several; it refused both before. A run's kernel tuning
   and its lowering for another GPU are its launcher's (`--diagnostics.tune-kernels`, `dew lower`), no longer
   `Trainer` arguments.
+- A layer or `gemm` over a packed matrix its own product does not take (an FP8 release, an MXFP8 bank, a
+  bf16 window under fp32 rows) decodes it inside the product and again in its derivative, which holds the
+  matrix packed: it held the decoded values, every layer's of a scanned run training adapters over a frozen
+  release.
 - A mixture a Qwix rule trains under a checked `shard_map` of your own that splits its rows learns as on one
   device: each statistic spans an expert's rows on every device. A rule tiling each expert's rows
   (`bwd_weight_grad_tile_size`) under a map that hands a device several runs of the positions (a sequence

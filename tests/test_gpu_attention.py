@@ -99,7 +99,7 @@ def test_gated_attention_keeps_wide_head_gradients_on_par():
 
 KERNEL_CELLS = (
     kernels.flash_through_dews_attention_refuses_rows_it_would_misread,
-    kernels.a_fused_kernel_takes_forward_mode_through_the_reference,
+    kernels.a_fused_kernel_takes_forward_mode_through_rimes_walk,
     kernels.cudnn_trains_odd_lengths_and_agrees_with_xla,
     kernels.cudnn_runs_a_calls_packed_documents_on_par,
     kernels.triton_trains_and_agrees_with_xla,

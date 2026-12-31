@@ -902,9 +902,9 @@ def test_the_tpu_flash_fallback_holds_its_reverse_orders():
                           without=REVERSE_ONLY)
 
 
-def test_a_quantized_attention_holds_its_reverse_orders():
-    """Reverse-only `attention_quantized.attend` (Rime's quantized forward, Qwix's straight-through
-    backward) holds contract reverse orders."""
+def test_a_quantized_attention_holds_every_order():
+    """`attention_quantized.attend` (Rime's quantized forward, Qwix's straight-through rule's derivatives, its
+    first-order reverse that rule's pullback) holds every order, forward mode among them."""
     shape = (1, 16, 2, 16)
     causal_spans = attention_masks.spans(16, 16, 1, causal=True)
 
@@ -918,7 +918,7 @@ def test_a_quantized_attention_holds_its_reverse_orders():
         return attention_quantized.attend(query, key, value, causal_spans)
 
     assert_drawn_contract(quantized, attention_inputs(4858, shape), 1.0, "quantized attention",
-                          truth_fn=plain_causal, plain_fn=plain_causal, without=REVERSE_ONLY)
+                          truth_fn=plain_causal, plain_fn=plain_causal)
 
 
 def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
@@ -1621,6 +1621,24 @@ def test_one_head_width_at_the_querys_scale_is_the_unpadded_attention(widths):
     assert_as_exact(jax.jit(with_gradients(padded)), jax.jit(with_gradients(reference)), draw,
                     f"one head width of {query_width}-wide queries and {value_width}-wide values",
                     seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.parametrize("implementation", ["auto", "xla", "reference"])
+@pytest.mark.parametrize("key_width", [32, 1, 96])
+def test_keys_of_another_width_than_their_queries_are_refused_before_routing(implementation, key_width):
+    """Keys of another width than their 64-wide queries, a call no attention computes, are refused before
+    it routes (`attention._value_of`), whatever its kernel: one head width padded a narrower key out to the
+    queries' width and read its zero columns as theirs, and a 1-wide key broadcast through the reference's
+    product (row 21627)."""
+    query = jax.ShapeDtypeStruct((2, 32, 4, 64), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((2, 32, 2, key_width), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((2, 32, 2, 32), jnp.bfloat16)
+
+    def attended(q, k, v):
+        return attention.scaled_dot_product_attention(q, k, v, causal=True, implementation=implementation)
+
+    with pytest.raises(ValueError):
+        jax.eval_shape(attended, query, key, value)
 
 
 @pytest.mark.gpu
