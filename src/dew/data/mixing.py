@@ -1317,8 +1317,11 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
         else:
             parent = record(state["parent"], "mixed corpus")
             if not set(parent) <= {COUNTER}:
-                self._open().set_state(parent)
-                self._cached = None
+                # An opened member's position is whole, none of a reopened part's to place (`opened`).
+                if self._opened is None:
+                    self._opened = iter(self._source)
+                self._opened.set_state(parent)
+                self._cached = self._counted = None
                 return
             held = parent if parent.get(COUNTER) is not None else None
         self.close()
