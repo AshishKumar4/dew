@@ -9,6 +9,8 @@ products of the rest, each rounded once. Unweighed, a row's error is its amplifi
 across draws, and the check stays undecided over its seeds; weighed, every element's error is in units of
 its own rounding."""
 
+import collections
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -145,40 +147,52 @@ def test_the_librarys_judge_weighs_its_arms_as_the_suite_does():
 
 
 
-def test_a_sharded_weighed_site_judges_its_weighed_check_from_its_own_map_tasks(monkeypatch, tmp_path):
+@pytest.mark.parametrize("own", [False, True], ids=["program", "site's own scale"])
+def test_a_sharded_weighed_site_judges_its_weighed_check_from_its_own_map_tasks(own, monkeypatch, tmp_path):
     """A weighed site run as CI's map and judge: map tasks over the plan's units (tools/armada/ci.py
     `draws_of`), its unweighted units first, then its weighed check's past them, each task drawing and
     recording only its own check's units, so each check's tasks cost its own draws; its judge, drawing
     nothing, defers to the weighed check where the unweighted stays undecided and decides it from the
     weighed tasks' records, as a run that drew every unit itself does: the biased product fails on its light
-    class, the reformulation passes."""
+    class, the reformulation passes. Weighed by a scale of the site's own (`conditioning_scale`), a weighed
+    task walks each draw's scale once, one it both classes and judges held from the one to the other, an
+    unweighted task and the judge none."""
     from map_judge import DRAWS, POOL, RECORDS
 
     plain, weighed = 5 * WEIGHED_SEEDS, 5 * CONDITIONED_SEEDS
+    walked: collections.Counter[int] = collections.Counter()
 
-    for name, dew in (("biased", biased), ("reformulated", reformulated)):
+    def counted(inputs, seed):
+        walked[seed] += 1
+        return rounding_scale(reference, *inputs, seed=seed)[1]
+
+    scaled = {"conditioning": CONDITIONED_SEEDS, **({"conditioning_scale": counted} if own else {})}
+    for name, dew in (("biased", biased), ("reformulated", reformulated))[own:]:
         label = f"a sharded weighed site, {name}"
         for start in [*range(0, plain, 16), *range(plain, plain + weighed, 320)]:
             stop = min(start + (16 if start < plain else 320), plain if start < plain else plain + weighed)
             monkeypatch.setenv(DRAWS, f"{start}:{stop}")
             task = tmp_path / name / f"task {start}"
             monkeypatch.setenv(RECORDS, str(task))
-            assert_as_exact(jax.jit(dew), jax.jit(reference), draw, label, seeds=WEIGHED_SEEDS,
-                            conditioning=CONDITIONED_SEEDS)
+            walked.clear()
+            assert_as_exact(jax.jit(dew), jax.jit(reference), draw, label, seeds=WEIGHED_SEEDS, **scaled)
             # A task draws its own check's units alone: one record, the other check's none.
             assert len(list(task.glob("*.pkl"))) == 1
+            assert (own and start >= plain) == bool(walked) and set(walked.values()) <= {1}, (start, walked)
         monkeypatch.delenv(DRAWS)
         monkeypatch.delenv(RECORDS)
         monkeypatch.setenv(POOL, str(tmp_path / name))
         judged = jax.jit(dew), jax.jit(reference), draw, label
+        walked.clear()
         if name == "biased":
             with pytest.raises(GateFailure) as raised:
-                assert_as_exact(*judged, seeds=WEIGHED_SEEDS, conditioning=CONDITIONED_SEEDS)
+                assert_as_exact(*judged, seeds=WEIGHED_SEEDS, **scaled)
             assert not isinstance(raised.value, Inconclusive)
             assert any("['light']" in finding.leaf and finding.leaf.startswith(f"{label}, conditioned")
                        for finding in raised.value.findings)
         else:
-            assert_as_exact(*judged, seeds=WEIGHED_SEEDS, conditioning=CONDITIONED_SEEDS)
+            assert_as_exact(*judged, seeds=WEIGHED_SEEDS, **scaled)
+        assert not walked, walked
         monkeypatch.delenv(POOL)
 
 
