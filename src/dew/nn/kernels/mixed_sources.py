@@ -41,7 +41,7 @@ from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.norm_swiglu import DTYPES
 from dew.nn.kernels.row_maps import mesh_anchor, whole_rows, whole_rows_plan
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.precision import EXACT_FLOAT32, rms_statistics, widened
+from dew.nn.precision import EXACT_FLOAT32, exact_float32, precision_names, rms_statistics, widened
 from dew.nn.sharding import (
     Replicas,
     explicit_placement,
@@ -55,6 +55,32 @@ from dew.nn.sharding import (
     whole_first,
     whole_tables,
 )
+
+
+def knot_precision() -> jax.lax.Precision | str | None:
+    """Matmul precision for FP32 knot-table, query, and bias adjoint contractions (`exact_float32(None)`):
+    uses TF32 (`Precision.HIGH`) in default fast GPU mode instead of forcing SIMT FP32 (`EXACT_FLOAT32`),
+    honors `accurate=True` or explicit `'highest'`, and upgrades any configured dot algorithm whose
+    `programs.dot_arithmetic` falls below the active floor (`TF32_TF32_F32` in fast mode, `F32_F32_F32` in
+    accurate mode) — including `BF16_BF16_F32`, `F16_F16_F32`, `F16_F16_F16`, and custom `DotAlgorithm`s —
+    so learned FP32 knot tables never narrow operands or accumulators (rows 21544, 21598)."""
+    from dew.nn.kernels.generation import numerics
+
+    resolved = exact_float32(None)
+    accurate = numerics().accurate
+    if (algo := programs.dot_arithmetic(resolved, jnp.float32, jnp.float32)) is not None:
+        floor_preset = (jax.lax.DotAlgorithmPreset.F32_F32_F32 if accurate
+                        else jax.lax.DotAlgorithmPreset.TF32_TF32_F32)
+        floor = programs.dot_arithmetic(floor_preset, jnp.float32, jnp.float32)
+        assert floor is not None
+        reach = min(*floor.largest, float(jnp.finfo(jnp.float32).max))
+        meets = (algo.digits >= floor.digits and algo.accumulation_bits >= floor.accumulation_bits
+                 and (floor.imprecise or not algo.imprecise) and min(algo.largest) >= reach)
+        if not meets:
+            return EXACT_FLOAT32 if accurate else jax.lax.Precision.HIGH
+    elif accurate and precision_names(resolved) <= {"DEFAULT", "HIGH"}:
+        return EXACT_FLOAT32
+    return resolved
 
 KINDS = ("anchored", "mixture")
 """The reads a call takes (`mixed_sources`' `kind`)."""
@@ -419,19 +445,20 @@ def contract_query_cotangents(
     need_q: bool, need_w: bool, grouped: bool = False,
 ) -> tuple[jax.Array | None, jax.Array | None]:
     """Contract accumulated scoring cotangent `q_acc` (`[tile, width]`) into `(q_bar, w_bar)` for grouped
-    (`sum(q_acc, axis=0)`) or per-token (`w_c.T @ q_acc` and `q_acc @ queries.T` at `EXACT_FLOAT32`) modes;
+    (`sum(q_acc, axis=0)`) or per-token (`w_c.T @ q_acc` and `q_acc @ queries.T` at `knot_precision()`) modes;
     shared by `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
     width = queries.shape[-1]
     if grouped:
         q_bar = (None if not need_q else
                  jnp.zeros((width,), wide) if q_acc is None else jnp.sum(q_acc, axis=0))
         return q_bar, None
+    prec = knot_precision()
     q_bar = (None if not need_q else
              jnp.zeros_like(queries) if q_acc is None
-             else jnp.matmul(w_c.T, q_acc, precision=EXACT_FLOAT32, preferred_element_type=wide))
+             else jnp.matmul(w_c.T, q_acc, precision=prec, preferred_element_type=wide))
     w_bar = (None if not need_w else
              jnp.zeros_like(w_c) if q_acc is None
-             else jnp.matmul(q_acc, queries.T, precision=EXACT_FLOAT32, preferred_element_type=wide))
+             else jnp.matmul(q_acc, queries.T, precision=prec, preferred_element_type=wide))
     return q_bar, w_bar
 
 
@@ -474,8 +501,9 @@ def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
     pre = 0 if fixed_scores is None else fixed_scores.shape[-1]
     d_fixed = None if fixed_scores is None else d_scores[:, :pre].astype(fixed_scores.dtype)
     d_scores_grouped = d_scores.reshape(rows_a, read.per, read.n).sum(axis=1)
+    prec = knot_precision()
     known_bar = (None if known is None else jnp.matmul(
-        weights.T, d_scores_grouped, precision=EXACT_FLOAT32, preferred_element_type=wide))
+        weights.T, d_scores_grouped, precision=prec, preferred_element_type=wide))
     tail_n = read.n - pre
     if tail_n > 0:
         d_tail = d_scores[:, pre:]
@@ -534,12 +562,12 @@ def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
             source_bars, q_acc, starts_bar = _adapted_tile_body(
                 sources, q_mix, starts, coeff_dot, coeff_rms, d_normed, stream_rms_inv, wide=wide, pre=pre)
             d_q_mix = jnp.zeros((rows_a, width), wide) if q_acc is None else q_acc
-        queries_bar = jnp.matmul(weights.T, d_q_mix, precision=EXACT_FLOAT32, preferred_element_type=wide)
-        w_bar_core = (jnp.matmul(d_q_mix, queries.T, precision=EXACT_FLOAT32, preferred_element_type=wide)
+        queries_bar = jnp.matmul(weights.T, d_q_mix, precision=prec, preferred_element_type=wide)
+        w_bar_core = (jnp.matmul(d_q_mix, queries.T, precision=prec, preferred_element_type=wide)
                       if weighed else None)
     weights_bar = (
         w_bar_core + (0 if known is None else jnp.matmul(
-            d_scores_grouped, known.T, precision=EXACT_FLOAT32, preferred_element_type=wide))
+            d_scores_grouped, known.T, precision=prec, preferred_element_type=wide))
         if w_bar_core is not None else jnp.zeros_like(weights))
     starts_out = starts_bar.reshape(1, read.n)
     found = (
@@ -817,9 +845,9 @@ def _flat_mixer(weights: jax.Array, per: int, wide, device_rows: int) -> Callabl
 
 def _knots_mixed(weights: jax.Array, table: jax.Array, device_rows: int) -> jax.Array:
     """`[R_a, r]` weights' mixes `[R_a, k]` of a `[r, k]` table's rows, for a read of `device_rows` rows a
-    device (`_source_rows`): its product at `EXACT_FLOAT32` (knot-table interpolation never narrows under a
-    bf16 matmul preset), or a decode step's few rows' own arithmetic, as `xla_products.small_product`
-    decides."""
+    device (`_source_rows`): its product at `EXACT_FLOAT32` (matching recomputed `knot_mix` in the XLA
+    pullback bit-for-bit and never narrowing under a 16-bit matmul preset), or a decode step's few rows' own
+    arithmetic, as `xla_products.small_product` decides."""
     from dew.nn.kernels.xla_products import small_product
 
     return small_product("...r,rk->...k", weights, table, precision=EXACT_FLOAT32, tokens=device_rows)
@@ -1147,7 +1175,7 @@ def _rime_reverse(read: _Read, operands: _Operands, cotangent, *, weighed: bool)
     weights_rows = _expanded(read, weights.astype(jnp.float32))
     # Each row's known scores' cotangent, summed into each knot's by the weights that mixed it.
     d_known = (None if known is None else jnp.matmul(
-        weights_rows.T, next(found), precision=EXACT_FLOAT32,
+        weights_rows.T, next(found), precision=knot_precision(),
         preferred_element_type=jnp.float32).astype(known.dtype))
     d_partial = () if partial is None else (Partial(next(found), next(found)),)
     d_weights = (jnp.sum(next(found).reshape(weights.shape[0], read.per, read.r), axis=1) if weighed
