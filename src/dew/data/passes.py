@@ -376,11 +376,11 @@ def _swapped(value, copies: Mapping[int, pygrain.IterDataset]):
     if id(value) in copies:
         return copies[id(value)]
     if type(value) in (list, tuple):
-        items = [_swapped(item, copies) for item in value]
-        return value if all(map(operator.is_, items, value)) else type(value)(items)
+        swapped = [_swapped(held, copies) for held in value]
+        return value if all(map(operator.is_, swapped, value)) else type(value)(swapped)
     if type(value) is dict:
-        entries = {key: _swapped(item, copies) for key, item in value.items()}
-        return value if all(map(operator.is_, entries.values(), value.values())) else entries
+        keyed = {key: _swapped(held, copies) for key, held in value.items()}
+        return value if all(map(operator.is_, keyed.values(), value.values())) else keyed
     return value
 
 
