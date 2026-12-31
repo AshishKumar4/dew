@@ -47,33 +47,16 @@ def once_a_call[R](held, key: tuple, build: Callable[[], R], *, recorded: bool =
     again; outside a call `build()` each time. `key`, hashable, holds everything `build` reads besides
     `held` and the context: a key missing one replays a build made for another. A build that records nothing
     into a trace's collections (`recorded` False: a launch's identity) is held alike under each of them
-    (`_unrecorded`), which a weighing makes anew for every call it weighs."""
+    (`_cache.unrecorded_trace_context`), which a weighing makes anew for every call it weighs."""
     call = _CALL_SCOPED.get()
     if call is None:
         return build()
-    context = jax_config.trace_context()
-    place = (id(held), key, context if recorded else _unrecorded(context))
+    context = jax_config.trace_context() if recorded else _cache.unrecorded_trace_context()
+    place = (id(held), key, context)
     found = call.get(place)
     if found is None or found[0]() is not held:
         found = call[place] = (_referenced(held), build())
     return found[1]
-
-
-@functools.cache
-def _recording_places() -> frozenset[int]:
-    """Where JAX's trace context holds the collections a trace records into (`_cache.RECORDING`)."""
-    places = set()
-    for context in _cache.RECORDING:
-        marker = object()
-        with context(marker):
-            places.add(next(at for at, value in enumerate(jax_config.trace_context()) if value is marker))
-    return frozenset(places)
-
-
-def _unrecorded(context: tuple) -> tuple:
-    """`context` without the collections a trace records into, under any of which a program is the same."""
-    places = _recording_places()
-    return tuple(None if at in places else value for at, value in enumerate(context))
 
 
 def _referenced[T](held: T) -> Callable[[], T | None]:

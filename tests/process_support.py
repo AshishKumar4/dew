@@ -1290,15 +1290,23 @@ def refusal(error: BaseException) -> dict:
     return {"type": kind, "phase": getattr(error, "phase", None), "named": named and getattr(error, named)}
 
 
-def once_waiting(act: Callable[[], object], over: threading.Event, *past: threading.Condition) -> None:
-    """`act()`, from another thread, once the main thread blocks in a wait of Dew's (`dew._waits`) on a
-    condition other than `past`, or once `over` is set, where it went on without one: what a wait is for
-    happens as it blocks, however long it took to, and never where the wait is skipped."""
+def seen_waiting[T](matched: Callable[[threading.Condition], T | None], over: threading.Event) -> T | None:
+    """What `matched` first gives of the condition the main thread blocks on in a wait of Dew's
+    (`dew._waits`), watched from another thread however long it takes to block, and as it was seen; None
+    once `over` is set, where the main thread went on without such a wait."""
     from dew import _waits
 
-    while not any(wake._on is not None and wake._on not in past for wake in _waits._WAKES[-1:]):
-        if over.wait(0.001):
-            break
+    while not over.wait(0.001):
+        for wake in _waits._WAKES[-1:]:
+            if (on := wake._on) is not None and (found := matched(on)) is not None:
+                return found
+    return None
+
+
+def once_waiting(act: Callable[[], object], over: threading.Event, *past: threading.Condition) -> None:
+    """`act()`, from another thread, once the main thread blocks on a condition other than `past`, or goes on
+    without (`seen_waiting`): what a wait is for happens as it blocks, and never where it is skipped."""
+    seen_waiting(lambda on: None if on in past else on, over)
     act()
 
 

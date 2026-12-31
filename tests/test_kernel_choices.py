@@ -85,6 +85,27 @@ def test_a_routes_decision_builds_what_its_kernels_build_once_a_call_once():
     assert taken.kernel == "first" and built == {"call": 1}, (taken, built)
 
 
+def test_a_build_that_records_nothing_is_made_once_a_call_under_every_recording_of_it():
+    """What a kernel call's making builds that records nothing (a launch's identity) is built once under each
+    collection of launches and routes the call opens (`_cache.unrecorded_trace_context`), as each weighing of
+    a config opens its own; one that may record is built under each, whose records it is."""
+    from dew.nn.kernels import call_scope
+
+    held, built = set(), []
+
+    @call_scope.one_call
+    def making(recorded: bool) -> None:
+        for _ in range(2):
+            with generation.seen(), generation.routes(alone=True):
+                call_scope.once_a_call(held, ("described",), lambda: built.append(recorded),
+                                       recorded=recorded)
+
+    making(recorded=False)
+    assert built == [False]
+    making(recorded=True)
+    assert built == [False, True, True]
+
+
 def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call():
     """A measured winner can avoid planning every other arm. A rejected one is asked once. A draw asks JAX's
     own program first, which plans nothing, past a generic kernel declared before it (Rime's GEMMs, whose

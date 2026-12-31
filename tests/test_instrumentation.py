@@ -26,7 +26,7 @@ import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
 from jax.sharding import NamedSharding, PartitionSpec as P
-from process_support import an_interrupt_at, interrupted_at, once_waiting
+from process_support import an_interrupt_at, interrupted_at, once_waiting, seen_waiting
 from recording import RecordingTracker
 
 from dew._cache import autotune_dir
@@ -874,42 +874,42 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
     other still holds the slot, where it landed before the wait blocked, and leaves the slots as they were
     once the other lets its slot go: a compile on a thread of its own takes it, nothing counted waiting or
     held (row 20854's review: a wait let in as it handed off the slots' lock, from Python 3.14, left the
-    lock let go, and its block's end raised for a lock it no longer held, its count of waits off)."""
-    from dew import _waits
+    lock let go, and its block's end raised for a lock it no longer held, its count of waits off). The other
+    compile holds its slot until `let_go` frees it, so a wait that outlasts an interrupt is said before
+    anything else ends it (row 21490)."""
     from dew.nn.kernels import admission
 
     def took(slots: admission.CompileSlots, taken: threading.Event, release: threading.Event) -> None:
         with slots.held():
             taken.set()
-            release.wait(60)
-
-    def waiting(slots: admission.CompileSlots) -> bool:
-        wake = _waits.installed()
-        return wake is not None and wake._on is admission._CHANGED and slots._waiting > 0
+            release.wait()
 
     def let_go(slots: admission.CompileSlots, release: threading.Event, over: threading.Event,
-               calls: list[int], gated: list[int | None], landing: int) -> None:
-        # Once the wait blocks on its SignalWake, the event it got there at; the slot let go at once where no
-        # interrupt landed before it, which nothing else would end, and otherwise only where that one has not.
-        while not waiting(slots) and not over.is_set():
-            time.sleep(0.001)
-        gated.append(calls[0] if waiting(slots) else None)
-        if not over.wait(60 if gated[0] is not None and landing < gated[0] else 0):
-            release.set()
+               calls: list[int], landing: int, gated: list[int | None], overdue: threading.Event) -> None:
+        # The event the wait blocked on its gate at, None where the compile went on without blocking.
+        at = seen_waiting(
+            lambda on: calls[0] if on is admission._CHANGED and slots._waiting > 0 else None, over)
+        gated.append(at)
+        # The slot let go at once where no interrupt landed before the wait blocked, which nothing else would
+        # end; where one did it ends the wait itself, or its wait is overdue before the slot is let go.
+        if at is not None and landing < at and not over.wait(60):
+            overdue.set()
+        release.set()
 
     landing = 0
     while True:
         slots = admission.CompileSlots(lambda: 1)
-        taken, release, over, gated = threading.Event(), threading.Event(), threading.Event(), []
+        taken, release, over, overdue = (threading.Event() for _ in range(4))
+        gated: list[int | None] = []
         other = threading.Thread(target=took, args=(slots, taken, release), daemon=True)
         other.start()
         assert taken.wait(60)
         waits = (inspect.unwrap(admission.CompileSlots.held), admission.CompileSlots.acquire,
                  admission._waited_for)
         with an_interrupt_at(landing, *waits) as calls:
-            threading.Thread(
-                target=let_go, args=(slots, release, over, calls, gated, landing), daemon=True
-            ).start()
+            letting = threading.Thread(
+                target=let_go, args=(slots, release, over, calls, landing, gated, overdue), daemon=True)
+            letting.start()
             try:
                 with slots.held():
                     pass
@@ -919,14 +919,16 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
                 interrupted = False
             held_through = not release.is_set()
             over.set()
-        release.set()
+        letting.join(60)
+        (at,) = gated
         assert interrupted == (calls[0] > landing)
         # One raised before the wait blocked lands there, the other compile still holding its slot; the
         # uninterrupted compile blocked on its gate until the slot was let go.
-        if interrupted and gated and gated[0] is not None and landing < gated[0]:
-            assert held_through, f"an interrupt at {landing} waited for the other compile's slot"
+        if at is not None and landing < at:
+            assert interrupted and held_through and not overdue.is_set(), (
+                f"an interrupt at {landing} waited for the other compile's slot")
         if not interrupted:
-            assert gated[0] is not None and not held_through, "the compile took the slot without waiting"
+            assert at is not None and not held_through, "the compile took the slot without waiting"
         other.join(60)
         later = threading.Thread(target=took, args=(slots, threading.Event(), release), daemon=True)
         later.start()

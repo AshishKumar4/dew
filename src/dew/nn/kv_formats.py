@@ -13,7 +13,6 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 import numpy as np
-import scipy.linalg
 
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels.generation import backend
@@ -149,6 +148,8 @@ def dequantize(stored: jax.Array, scale: jax.Array, dtype: jnp.dtype,
 def hadamard(size: int) -> jax.Array:
     """Sylvester's Hadamard matrix of order `size`, scaled to be orthonormal and symmetric: a float32
     constant formed on the host, each entry ±1 over float32's sqrt(size), as XLA's float32 quotient is."""
+    import scipy.linalg
+
     validate_hadamard(size)
     return jnp.asarray(scipy.linalg.hadamard(size).astype(np.float32) / np.float32(math.sqrt(size)))
 

@@ -66,9 +66,10 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import arm_arithmetic
@@ -157,6 +158,7 @@ from dew.parity import (
     Inconclusive,
     Paired,
     RecordedLeaf,
+    _classed,
     _drawn_from,
     _Draws,
     _enough_seeds,
@@ -835,7 +837,8 @@ def _over_orders(first: list[Paired], later: list[Paired]) -> list[Paired]:
     return [over(one, other) for one, other in zip(first, later, strict=True)]
 
 
-def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioning:
+def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None, again: Collection[int] = ()
+                  ) -> Conditioning:
     """Check 1's conditioning of `reference_fn` (dew.parity's `Conditioning`): its rounding scale at a draw as
     its arm runs (`summed_as_run`, a window loop's by window), or `scale(inputs, seed)` where its program is
     not one here (`assert_as_exact`'s `conditioning_scale`), and its heavy elements over `seeds`, classed by
@@ -843,24 +846,27 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioni
     the same in every process on every host, as the judge of a site whose map tasks ran on several host
     classes needs (`Conditioning.digest`). A recording that keeps no outputs gives its conditioning whole
     (`recorded_weighing`: the scale, the heavy elements and the reference's weighed evidence, each read when
-    it was made), and nothing here is run."""
-    from rounding_bound import batch_of, rounding_scale, rounding_scales
+    it was made), and nothing here is run.
+
+    A seed of `again` is judged after it is classed, so its scale is held from the one to the other: a site's
+    own scale is walked once at it, and a program walked in batches builds no second walk of a draw alone (a
+    looped decoder's took 22 s of a map task's 57 before its first unit). Of a program's, as many are held as
+    `rounding_bound.BATCH_BYTES` takes."""
+    from rounding_bound import BATCH_BYTES, batch_of, rounding_scales
     if isinstance(scale, Conditioning):
         return scale
     scaled = reference_fn.fn if isinstance(reference_fn, _Windowed) else reference_fn
+    held: dict[int, object] = {}
+    room = BATCH_BYTES if scale is None else math.inf
+
+    def hold(seed, scaled_at) -> None:
+        nonlocal room
+        size = sum(np.size(leaf) * np.asarray(leaf).itemsize for leaf in jax.tree.leaves(scaled_at))
+        if seed in again and size <= room:
+            held[seed], room = scaled_at, room - size
 
     def scale_of(inputs, seed):
-        # A site's own scale too, in the arithmetic its arms run in (a Gemma 3n site's, stated without it,
-        # weighed float64 CPU sums its arms never run: row 9780's debugger).
-        with summed_as_run():
-            if scale is not None:
-                return scale(inputs, seed)
-            if not isinstance(reference_fn, _Windowed):
-                return rounding_scale(scaled, *inputs, seed=seed)[1]
-            each = [rounding_scale(scaled, *jax.tree.map(lambda leaf, at=at: leaf[at], inputs), seed=seed)[1]
-                    for at in range(_window_count(inputs))]
-            return jax.tree.map(lambda *scale: None if scale[0] is None else np.stack(scale), *each,
-                                is_leaf=lambda leaf: leaf is None)
+        return held.pop(seed) if seed in held else scales_of([inputs], [seed])[0]
 
     def windows_of(inputs) -> list:
         # A window loop's draw by its windows, each weighed at the draw's seed as the loop runs it.
@@ -869,7 +875,9 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioni
 
     def scales_of(drawn: list, block: list) -> list:
         # The scale at each draw of `block`, its windows' stacked, the draws' walks batched where their
-        # program allows (`rounding_bound.rounding_scales`).
+        # program allows (`rounding_bound.rounding_scales`). A site's own scale too, in the arithmetic its
+        # arms run in (a Gemma 3n site's, stated without it, weighed float64 CPU sums its arms never run: row
+        # 9780's debugger).
         with summed_as_run():
             if scale is not None:
                 return [scale(inputs, seed) for inputs, seed in zip(drawn, block, strict=True)]
@@ -888,45 +896,32 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioni
             return jax.device_get((truth_fn or unrewritten(reference_fn))(*widened(inputs)))
 
     def modelled():
-        # Its float64 truth beside the scale there, by the truth's leaves: the first seed's alone, so a truth
-        # with no leaf to class stops at it (`parity.modelled_heavy_masks`), then a block of seeds at a time,
-        # as many as one batched walk takes (`rounding_bound.batch_of`), the block's draws alone held at once.
+        # Its float64 truth beside the scale there, by the truth's leaves, a block of seeds at a time, as many
+        # as one batched walk takes (`rounding_bound.batch_of`), the block's draws alone held at once. A truth
+        # with no leaf to class stops at the first seed's, no scale of it walked
+        # (`parity.modelled_heavy_masks`).
         ordered = list(seeds)
         if not ordered:
             return
         first = draw(ordered[0])
-        truth = truth_of(first)
-        yield truth, jax.tree.structure(truth).flatten_up_to(scale_of(first, ordered[0]))
+        opening = truth_of(first)
+        if not any(map(_classed, jax.tree.leaves(opening))):
+            yield opening, [None] * len(jax.tree.leaves(opening))
+            return
         block = 1
         if scale is None:
             windows = windows_of(first)
             with summed_as_run():
                 block = max(1, batch_of(scaled, windows[0]) // len(windows))
-        rest = ordered[1:]
-        for start in range(0, len(rest), block):
-            taken = rest[start:start + block]
-            drawn = [draw(seed) for seed in taken]
-            for inputs, scaled_at in zip(drawn, scales_of(drawn, taken), strict=True):
-                truth = truth_of(inputs)
+        for start in range(0, len(ordered), block):
+            taken = ordered[start:start + block]
+            drawn = [draw(seed) if start or at else first for at, seed in enumerate(taken)]
+            for at, scaled_at in enumerate(scales_of(drawn, taken)):
+                hold(taken[at], scaled_at)
+                truth = truth_of(drawn[at]) if start or at else opening
                 yield truth, jax.tree.structure(truth).flatten_up_to(scaled_at)
 
     return Conditioning(scale_of, modelled_heavy_masks(modelled()))
-
-
-def _read_again(scale, seeds: Iterable[int]):
-    """A site's own `scale(inputs, seed)`, a walk at each read, walked once at each of `seeds`, which its
-    weighing reads twice, to class its draw and to judge it: held from the first read to the second alone."""
-    again, held = set(seeds), {}
-
-    def read(inputs, seed):
-        if seed in held:
-            return held.pop(seed)
-        found = scale(inputs, seed)
-        if seed in again:
-            again.remove(seed)
-            held[seed] = found
-        return found
-    return read
 
 
 def _classing(conditioning: int, base: int = 0) -> range:
@@ -1412,10 +1407,9 @@ def _measure(measure, draw, label, seeds, terms, conditioning, scale):
     # Map tasks for the weighed check start after all possible ordinary draws. Every task
     # classifies the same heavy elements, independent of the range assigned to it.
     classing, offset = _classing(conditioning), staged_units(seeds)
-    if callable(scale):
-        # A map task judges its own range's draws, any other run every one it classes.
-        scale = _read_again(scale, set(classing).intersection(own_units(offset) if drawing() else classing))
-    weighing = functools.partial(_conditioning, draw=draw, seeds=classing, scale=scale)
+    # A map task judges its own range's draws, any other run every one it classes.
+    again = set(classing).intersection(own_units(offset) if drawing() else classing)
+    weighing = functools.partial(_conditioning, draw=draw, seeds=classing, scale=scale, again=again)
     try:
         measure(deferred, seeds=conditioning, terms=False, weighing=weighing, offset=offset,
                 asked=functools.partial(still_undecided, undecided.findings, label))
