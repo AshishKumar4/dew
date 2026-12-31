@@ -852,7 +852,7 @@ def test_a_repeated_join_reads_on_past_an_empty_pass_its_shuffled_member_fills(f
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
                                   "two_fields_carried", "overwritten", "overwritten_validity",
                                   "renamed_overwritten", "inventoried", "masked_apart", "run_packed",
-                                  "renamed_alone", "labels_left", "dropped_text"])
+                                  "renamed_alone", "labels_left", "dropped_text", "unmasked"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
@@ -872,7 +872,10 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     (`dew.data.plan.STREAM_PASSES`, row 21235); and a pack whose `text` a step of the program's own drops,
     filtering the fields its facts map, which main 117412657 read by `x` and named so
     (`WorkBalance.PROJECTED`; row 21559's review: the restored reading gave the step its fields apart from
-    that mapping, and read the dropped `text`). Each reads on the batches that main read next, whole where it
+    that mapping, and read the dropped `text`); and rows whose mask a step of the program's own leaves of no
+    fixed shape, which main 517d5a7d0 read as gone, dealing the rows by the size of `tokens`, and named so
+    (`WorkBalance.LAYOUTS`; row 21559's review: the facts-aware reading kept the mask under that name). Each
+    reads on the batches that main read next, whole where it
     recorded them (`WHOLE`), and a position it saves past the first reads on the rest alike, naming the rule
     it was read by."""
     import saved_share_reads

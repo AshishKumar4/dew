@@ -96,6 +96,11 @@ class RowWork:
     layout: Layout | None = None
 
 
+_BY_LAYOUT = frozenset({WorkBalance.CARRIED, WorkBalance.LAYOUTS})
+"""The readings of a balance's carried field that read the columns of its own layout that reach the batch
+(`RowWork.layout`), and carry the fields its join's chains own (`_Arrived.owned`)."""
+
+
 def row_work_of(balance: WorkBalance, pipeline: Pipeline, unnamed: frozenset[str] = frozenset()) -> RowWork:
     """What a balanced batch reads its rows' work of (`RowWork`): the field it names (`WorkBalance.field`),
     else what its rows arrive at the batch holding it in (`arriving_work`). Read on from a position that names
@@ -165,7 +170,7 @@ def arriving_work(pipeline: Pipeline, *, reading: str = WorkBalance.CARRIED) -> 
         raise ValueError("a balanced batch reads one work of every row it stacks, and the chains it combines "
                          f"arrive holding none in common: {held}")
     field = arrived.fields[0]
-    return RowWork(field, layout=dict(arrived.layouts).get(field) if reading == WorkBalance.CARRIED else None)
+    return RowWork(field, layout=dict(arrived.layouts).get(field) if reading in _BY_LAYOUT else None)
 
 
 WORK = (COORDINATES_FIELD, SEGMENTS_FIELD, VALIDITY_FIELD)
@@ -327,7 +332,7 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
             held = [field for field in offered[0] if all(field in names for names in offered)]
         columns = sorted(frozenset.intersection(*(each.held for each in arrived)))
         held = sorted(held, key=lambda field: field != TOKEN_FIELDS[0])
-        if reading != WorkBalance.CARRIED:
+        if reading not in _BY_LAYOUT:
             return carried(held, columns, stages)
         # After the names their chains read work under, the fields' own columns they all hold, carried
         # through the join's own stages with them: read where none of those names survives them, no column
@@ -342,7 +347,7 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
     # Columns no one states are not guessed at: the default field, by its own name, its layout unknown, past
     # the column steps that project it; an earlier reading took it by that name as it was made.
     if (columns := _source_columns(pipeline.source)) is None:
-        if reading != WorkBalance.CARRIED:
+        if reading not in _BY_LAYOUT:
             return carried(TOKEN_FIELDS, TOKEN_FIELDS, ())
         return carried(TOKEN_FIELDS, TOKEN_FIELDS, stages, dict.fromkeys(TOKEN_FIELDS))
     return carried(TOKEN_FIELDS, columns, stages)

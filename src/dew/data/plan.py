@@ -1152,10 +1152,12 @@ saved it did, and saves positions that name none; one naming another way is refu
 is identified without them (`Plan.parts`), as a saved run's finished phases were before Dew recorded them."""
 
 
-EARLIER: Mapping[str, tuple[str, ...]] = {"balance_fields": (WorkBalance.ARRIVING, WorkBalance.PROJECTED)}
+EARLIER: Mapping[str, tuple[str, ...]] = {
+    "balance_fields": (WorkBalance.ARRIVING, WorkBalance.PROJECTED, WorkBalance.LAYOUTS)}
 """Values a rule held under an earlier Dew whose reading this Dew still takes: a read restored to a position
 naming one reads on by it, as that Dew read, to its end, and names it in the positions it saves; this Dew's
-plan states its own value (`dew.data.pipeline.WorkBalance.ARRIVING` and `PROJECTED` beside `CARRIED`)."""
+plan states its own value (`dew.data.pipeline.WorkBalance.ARRIVING`, `PROJECTED` and `LAYOUTS` beside
+`CARRIED`)."""
 
 
 def earlier(name: str, value: str) -> str:

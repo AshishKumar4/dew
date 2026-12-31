@@ -225,6 +225,35 @@ def dropped_text() -> Pipeline:
     return packed.map(DropText(), identity="saved-drop-text@1").batch(4, balance=WorkBalance(steps=2))
 
 
+class Unmasked:
+    """Keeps each record, and says its `v_attention_mask` holds values of no fixed shape
+    (`dew.data.facts.unshaped`), as a program's own step that asserts no shape of a mask might."""
+
+    def __call__(self, record):
+        return record
+
+    def declared(self, facts):
+        from dew.data.facts import unshaped
+
+        return unshaped(facts, "v_attention_mask")
+
+
+def unmasked() -> Pipeline:
+    """Rows of one document each, eight tokens wide, its validity marking how many hold one (`text` and
+    `text_attention_mask`), renamed to `tokens` and `v_attention_mask`, then a step of the program's own that
+    leaves the mask of no fixed shape (`Unmasked`), in batches of four balanced by their work: main 517d5a7d0
+    read the mask as gone, dealt the rows by the size of `tokens`, and named that reading
+    (`WorkBalance.LAYOUTS`)."""
+    def row(index: int) -> dict:
+        valid = 1 + (index * 3) % 8
+        return {"index": np.asarray(index), "text": np.full(8, 100 + index, np.int32),
+                "text_attention_mask": np.asarray([True] * valid + [False] * (8 - valid))}
+
+    rows = Pipeline(Memory([row(index) for index in range(16)]))
+    renamed = rows.rename_columns({"text": "tokens", "text_attention_mask": "v_attention_mask"})
+    return renamed.map(Unmasked(), identity="saved-unmasked@1").batch(4, balance=WorkBalance(steps=2))
+
+
 def whole(batch) -> str:
     """A digest of every leaf of a batch, each by its path, its type, its shape and its bytes."""
     digest = hashlib.sha256()
@@ -258,7 +287,8 @@ SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2),
          "run_packed": (run_packed, 5),
          "renamed_alone": (lambda: compile(renamed_alone(), read="indexed", seed=0, loading=READ), 2),
          "labels_left": (lambda: compile(labels_left(), seed=0, loading=READ), 2),
-         "dropped_text": (lambda: compile(dropped_text(), seed=0, loading=READ), 2)}
+         "dropped_text": (lambda: compile(dropped_text(), seed=0, loading=READ), 2),
+         "unmasked": (lambda: compile(unmasked(), read="indexed", seed=0, loading=READ), 2)}
 """Each read whose position a main saved, and the steps it read before."""
 
 NEXT = {
@@ -306,7 +336,8 @@ NEXT = {
         {"index": [12, 10, 14, 8]},
         {"index": [16, 18, 20, 23]}],
     "labels_left": [{"labels": [[600, 601, 602, 603, 606], [604, 605, 607], [608, 609, 610], [611]]}] * 3,
-    "dropped_text": [{"x": [[300, 301, 302, 303, 306], [304, 305, 307], [308, 309, 310], [311]]}] * 3}
+    "dropped_text": [{"x": [[300, 301, 302, 303, 306], [304, 305, 307], [308, 309, 310], [311]]}] * 3,
+    "unmasked": [{"index": [8, 9, 10, 11]}, {"index": [12, 13, 14, 15]}, {"index": [0, 1, 2, 3]}]}
 """The batches a main read next of each read past its position (`seen`): main 07214f13f70 a share it drew
 with replacement under its shuffle's endless repeat, and windows it dealt by their work along `text`; main
 6b3f5b9af the windows of the joined layouts renamed apart and of the two fields, dealt by `text`'s size; main
@@ -314,7 +345,8 @@ with replacement under its shuffle's endless repeat, and windows it dealt by the
 the inventoried layout's by the segment ids it took to be `ids`'; main 117412657 the rows whose masks were
 renamed apart, dealt by the columns named after `x`, and the rows whose `text` alone was renamed, dealt by
 `text`'s segment ids, and the windows whose `text` a step of the program's own dropped, dealt by `x`'s; main
-32634ba0f a run's packed windows, each pass in the first pass's order."""
+32634ba0f a run's packed windows, each pass in the first pass's order; main 517d5a7d0 the rows whose mask a
+step of the program's own left of no fixed shape, dealt by the size of `tokens`."""
 
 WHOLE = {
     "apart_join": ["c7cd345f29567c57", "356c8c88fe45270c", "c7cd345f29567c57"],
@@ -328,5 +360,6 @@ WHOLE = {
     "run_packed": ["f14c678ebacf4fcf", "61b69582a8a2e6b9", "bcc30df3486d11d8", "120f5700c9ef78a9",
                    "f14c678ebacf4fcf", "61b69582a8a2e6b9"],
     "renamed_alone": ["0fd70e5450303cee", "4844a45ff79f1873", "42bec15da7965725"],
-    "labels_left": ["c474dc2227b83a4c"] * 3}
+    "labels_left": ["c474dc2227b83a4c"] * 3,
+    "unmasked": ["f4e8a7393ef846e4", "aa8a5114808a8a70", "a2dcd40fe5796216"]}
 """The digests (`whole`) of every leaf of the batches those mains read next, where recorded."""
