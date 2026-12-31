@@ -593,13 +593,15 @@ def test_a_cross_calls_document_keys_count_in_index_order_past_other_keys_betwee
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("read", ["the dense mask", "an xla call", "an xla call from its key starts"])
+@pytest.mark.parametrize("read", ["the dense mask", "the dense mask from its key starts", "an xla call",
+                                  "an xla call from its key starts"])
 def test_a_causal_cross_calls_dense_mask_takes_its_documents_rows_split_unlike(read):
     """Row 21506: a causal cross call of no runs (its mask dense, `documents.cross_document_mask`, as an xla
     call builds it) on an Explicit mesh of data and sequence, its query documents' rows split over data and
     its key documents' over sequence, or (row 21520) its tokens' and both documents' rows over data and its
     key starts' over sequence: the mask is the spans' own, the two sides and the starts laid at one
-    placement, and it and the call compute what they do off any mesh."""
+    placement (the dense route's mask and starts composed apart met on two splits), and it and the call
+    compute what they do off any mesh."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.documents import CrossDocuments, cross_document_mask
@@ -615,9 +617,9 @@ def test_a_causal_cross_calls_dense_mask_takes_its_documents_rows_split_unlike(r
     started = read.endswith("starts")
 
     def computed(query, key, value, query_documents, key_documents, starts):
-        if read == "the dense mask":
+        if read.startswith("the dense mask"):
             return cross_document_mask(CrossDocuments(query_documents, key_documents), causal=True,
-                                       sliding_window=None)
+                                       sliding_window=None, starts=starts if started else None)
         return attention.scaled_dot_product_attention(
             query, key, value, segment_ids=query_documents, key_segment_ids=key_documents, causal=True,
             key_value_seq_starts=starts if started else None, implementation="xla")
