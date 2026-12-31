@@ -23,7 +23,7 @@ from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol, runtime_checkable
 
-from dew._typing_adapters import ADAPTERS
+from dew._typing_adapters import MADE
 
 
 def source_file(held: Callable | type) -> Path | None:
@@ -269,6 +269,13 @@ _ANNOTATION_SLOTS = ("__annotate__", "__annotate_func__")
 made of the class body's annotations, or any callable a user set in its place (`type.__annotate__`'s
 setter, a `functools.partial` among them)."""
 
+_ADAPTERS = frozenset(provider.__code__ for made in MADE for slot in _ANNOTATION_SLOTS
+                      if isinstance(provider := vars(made).get(slot), types.FunctionType))
+"""The code of each provider `typing` makes (`dew._typing_adapters.MADE`), Python's machinery as Python
+3.12's `__annotations__` dict is (`_compiled_annotations`): no other provider, whoever made it, is (the
+review of row 21653's fix: any provider no file of the user's wrote read as Python's). None before Python
+3.14, whose classes hold no provider."""
+
 
 def _compiled_annotations(member, own: Callable[[str | None], bool], seen: set[int] | None = None) -> bool:
     """Whether `member`, in a class's annotation slot (`_ANNOTATION_SLOTS`), is the scope Python 3.14's
@@ -278,7 +285,7 @@ def _compiled_annotations(member, own: Callable[[str | None], bool], seen: set[i
     `wrap_method_once` wraps each callable a module's class holds, its annotations' provider among them, so a
     3.14 Flax module's annotations read as the user's provider, its class's namespace walked, and no step of
     it kept a rung record), or `typing`'s own provider made around such a scope or the annotations handed it
-    (a named tuple's or a typed dict's, known by its code, `dew._typing_adapters.ADAPTERS`), every function
+    (a named tuple's or a typed dict's, known by its code, `_ADAPTERS`), every function
     it closed over such a provider in turn (row 21653: a named tuple's provider read as the user's, the
     scope's namespace was walked and its cell refused, so a step reading the class resumed on Python 3.12
     alone; its review: any provider no file of the user's wrote read as Python's). The scope is known by its
@@ -300,7 +307,7 @@ def _compiled_annotations(member, own: Callable[[str | None], bool], seen: set[i
            for each in dis.get_instructions(member)):
         return True
     seen.add(id(member))
-    return member.__code__ in ADAPTERS and all(
+    return member.__code__ in _ADAPTERS and all(
         id(held) in seen or _compiled_annotations(held, own, seen) for held in closed_over(member).values()
         if callable(held) and not isinstance(held, type))
 

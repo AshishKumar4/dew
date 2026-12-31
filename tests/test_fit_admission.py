@@ -128,9 +128,10 @@ class _CountedAdmitted(_CountedRegression):
 def test_a_custom_steps_token_budget_ends_its_fit_at_the_update_reaching_it_and_its_resume_counts_on(
         tmp_path, objective):
     """A custom step whose update is two calls (`_update_of_two_calls`), each row three real tokens, fit to a
-    budget of two updates' tokens, then resumed to three: each fit ends at the call whose update reaches its
-    budget, its tokens committed as each update commits, whether or not a device verdict judges its calls
-    (row 21656: unjudged, its calls stated no commit, their tokens went uncounted, and the budget ran on)."""
+    budget a token past one update's, then resumed to a token past two: each fit ends at the call whose
+    update reaches its budget, its tokens committed as each update commits, never mid-update, whether or not a
+    device verdict judges its calls (row 21656: unjudged, its calls stated no commit, each charged its tokens
+    as it ran, and the budget ended the fit at an update's first call)."""
     from dew.checkpoints import Checkpoints
 
     def fitted(tokens: int):
@@ -141,9 +142,9 @@ def test_a_custom_steps_token_budget_ends_its_fit_at_the_update_reaching_it_and_
                            max_tokens=tokens)
 
     update = 2 * 3 * BATCH
-    state = fitted(2 * update)
+    state = fitted(update + 1)
     assert (int(state.step), int(state.updates)) == (4, 2), state.step
-    state = fitted(3 * update)
+    state = fitted(2 * update + 1)
     assert (int(state.step), int(state.updates)) == (6, 3), state.step
 
 

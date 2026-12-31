@@ -1049,8 +1049,8 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
             advanced, loss, aux = custom(state, batch)
             # A call no device verdict judges (`Objective.admit_device`) is admitted, and counted as an
             # admitted call is, its verdict stated as none (row 21656: it stated no commit, so a call before
-            # its update's last charged its tokens as it ran, and a token budget never counted them).
-            accepted = jnp.asarray(True) if admitted is None else admitted
+            # its update's last charged its tokens as it ran, and a token budget ended a fit mid-update).
+            accepted = jnp.asarray(a=True) if admitted is None else admitted
             kept = advanced if admitted is None else jax.tree.map(
                 lambda new, old: jnp.where(admitted, new, old), advanced, state)
             # Where admitted, the updates it committed, as many as its state counts past the one it read
