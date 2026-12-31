@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any
+from unittest import mock
 
 from process_support import serve_mode, worker_parser
 
@@ -221,7 +221,7 @@ def mode_pooled_server(args) -> dict:
 
 
 class SlowService:
-    """The pool's coordination client, a process's word that it is ready to go on held until `free` is set, at
+    """Dew's coordination client (`dew._coordination._client`), a process's word that it is ready to go on held until `free` is set, at
     most a minute, or refused once, and never deleted; `waiting` while this process waits for any one's."""
 
     def __init__(self, client) -> None:
@@ -262,9 +262,9 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     (`meanwhile`); and whether the service's refusal is the run's failure, and through it the next request's,
     taken as well (`refused`), and heard by the last process, its read held still (`heard`)."""
     import jax
-    from jax._src import distributed
     from jax.experimental.multihost_utils import sync_global_devices
 
+    from dew import _coordination
     from dew._coordination import PeerFailure
 
     rank, last = jax.process_index(), jax.process_count() - 1
@@ -284,8 +284,7 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
         except PeerFailure:
             return {"heard": True}
         return {"heard": False}
-    state: Any = distributed.global_state
-    service, writers = SlowService(state.client), list[int]()
+    service, writers = SlowService(_coordination._client()), list[int]()
     found: dict[str, bool] = {}
     tickets: list[Future] = []
 
@@ -331,14 +330,15 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     late = threading.Timer(180, end)
     late.daemon = True
     late.start()
-    state.client = service
     submitting.start()
-    try:
-        server.run()
-    except RuntimeError as failure:
-        failed = failure
-    finally:
-        state.client = service.client
+    # Dew's agreements take the slow service; JAX's client stays the session's, which its cache votes number
+    # their rounds by (`jax._src.compiler._Occurrences`): swapped on this process alone, its next vote on a
+    # program would count from one here and on from the last at its peers, each waiting for the other's.
+    with mock.patch.object(_coordination, "_client", lambda: service):
+        try:
+            server.run()
+        except RuntimeError as failure:
+            failed = failure
     submitting.join()
     late.cancel()
     end()
