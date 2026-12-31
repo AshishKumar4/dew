@@ -13,7 +13,7 @@ import numpy as np
 from dew._records import integer, record
 from dew.batch import Batch
 from dew.data.chat import ROLES_KEY, Role
-from dew.data.facts import shaped, unshaped
+from dew.data.facts import removed, shaped, unshaped
 from dew.data.pipeline import Rejected, cut
 from dew.data.prompts import (
     FIELDS as PROMPT_FIELDS,
@@ -63,7 +63,7 @@ class ResponseCanvases:
         """A row for each assistant turn: its context and completion canvases as `text`, the
         canvases filled as `canvas_mask` and the context's own ids as `prompt_mask`."""
         width = self.prompt_length + self.count * self.canvas_size
-        rows = shaped(shaped(unshaped(facts, ROLES_KEY), "text", [width]), "canvas_mask",
+        rows = shaped(shaped(removed(facts, ROLES_KEY), "text", [width]), "canvas_mask",
                       [self.count * self.canvas_size])
         return shaped(rows, "prompt_mask", [self.prompt_length])
 
@@ -96,7 +96,7 @@ def prompt_facts(facts: Mapping[str, object], tokenizer: str, max_prompt_len: in
                  reward_bytes: int | None) -> Mapping[str, object]:
     """The facts of rendered prompts: `max_prompt_len` ids and their length, and the reward fields
     `reward_bytes` wide where known, in place of the prompt's columns."""
-    rows = shaped(shaped(unshaped(facts, *PROMPT_FIELDS), PROMPT_KEY, [max_prompt_len]), LENGTH_KEY, [])
+    rows = shaped(shaped(removed(facts, *PROMPT_FIELDS), PROMPT_KEY, [max_prompt_len]), LENGTH_KEY, [])
     for name in (SOURCE_KEY, TRUTH_KEY, INFO_KEY):
         rows = unshaped(rows, name) if reward_bytes is None else shaped(rows, name, [reward_bytes])
     return {**rows, "tokenizer": tokenizer}

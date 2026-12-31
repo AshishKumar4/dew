@@ -127,11 +127,12 @@ def phased(transform: optax.GradientTransformation) -> optax.GradientTransformat
     return optax.GradientTransformationExtraArgs(init_fn, update_fn)
 
 
-def waiting(opt_state: optax.OptState) -> jax.Array | None:
+def waiting(opt_state: optax.OptState, *, owned: bool = False) -> jax.Array | None:
     """The tokens a fresh run's state holds waiting for an update the optimizer whose state is
-    `opt_state` holds back (`TrainState.deferred`): none yet, two uint32 words; None for an optimizer that
-    applies every update."""
-    return jnp.zeros((2,), jnp.uint32) if holds_back(opt_state) else None
+    `opt_state` holds back, or a step of the run's own (`owned`, `TrainerAdvanced.step`) commits at a later
+    call (`TrainState.deferred`): none yet, two uint32 words; None for an optimizer that applies every
+    update under Dew's step."""
+    return jnp.zeros((2,), jnp.uint32) if owned or holds_back(opt_state) else None
 
 
 _WHOLE = ("hold the whole update back: optax.MultiSteps(optimizer, k), or optax.chain(optimizer, "

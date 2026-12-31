@@ -16,7 +16,7 @@ from numpy.typing import ArrayLike
 
 from dew._records import ADDED, record
 from dew.batch import Batch
-from dew.data.facts import IMAGE_FIELDS, conventional, resized, shaped, unshaped
+from dew.data.facts import IMAGE_FIELDS, conventional, fields_held, removed, resized, shaped, unshaped
 from dew.data.image_augmentation import AUGMENTATION_KEYS, JITTER
 from dew.data.image_codec import as_rgb, decode_image
 from dew.data.pipeline import DeviceStep, Rejected
@@ -95,8 +95,7 @@ class DecodeImage(grain.MapTransform):
 
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
         """RGB pixels under `to`, each image its own height and width, in place of the bytes in `field`."""
-        fields = record(facts.get("fields", {}), "fields")
-        pixels = unshaped(facts, conventional(fields, self.field, IMAGE_FIELDS))
+        pixels = removed(facts, conventional(fields_held(facts), self.field, IMAGE_FIELDS))
         return shaped(pixels, self.to, [None, None, 3])
 
     def __post_init__(self) -> None:
@@ -673,7 +672,7 @@ class DeviceAugment(DeviceStep):
 
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
         """Each image cropped to a `size` square, its key spent."""
-        return unshaped(resized(facts, "image", self.size, self.size), "image_augmentation_key")
+        return removed(resized(facts, "image", self.size, self.size), "image_augmentation_key")
 
     def __call__(self, batch: Mapping[str, jax.Array]) -> dict[str, jax.Array]:
         from dew.data.image_augmentation import augment_batch

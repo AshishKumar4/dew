@@ -52,6 +52,7 @@ from dew.checkpoints._room import MARGIN, need
 from dew.checkpoints._step_records import selecting, step_header
 from dew.config import RunConfig, TrainerConfig
 from dew.data.dataset import Loader
+from dew.state import TrainState
 from dew.telemetry.records import CheckpointSkipped
 from dew.training import Layout, Trainer, TrainerAdvanced
 
@@ -481,6 +482,183 @@ def test_a_kept_read_that_saves_and_waits_lets_its_writers_publication_take_the_
     thread.join(120)
     assert not thread.is_alive() and found == [True, True], found
     writer.wait()
+
+
+def test_a_kept_read_of_one_run_keeps_its_lock_through_another_runs_save_and_wait(tmp_path):
+    """A kept read of one run's local saves (`Checkpoints.standing`) lists its step 2, which another handle
+    wrote, locking its directory shared, then saves another run's step to that run's own local directory and
+    waits for it: the read's directory stays locked past the other's landing, so no move takes it whole
+    while the read stands, and is let go as the read ends (row 21616: the other run's landing let go every
+    directory's lock the thread's kept reads held, the read's among them)."""
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    writer = Checkpoints(str(tmp_path / "a"), local_directory=str(tmp_path / "a-local"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    read = Checkpoints(str(tmp_path / "a"), local_directory=str(tmp_path / "a-local"), local_every=1)
+    other = Checkpoints(str(tmp_path / "b"), local_directory=str(tmp_path / "b-local"), local_every=1)
+    seen = []
+
+    def exclusive_refused() -> bool:
+        # Another descriptor's whole lock of the read's directory, refused while a shared one stands.
+        held = os.open(read.local_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(held)
+        return False
+
+    def around_another_runs_save() -> None:
+        seen.extend([read.latest, exclusive_refused()])
+        other.save_local(2, state, None)
+        other.wait()
+        seen.append(exclusive_refused())
+
+    read.standing(around_another_runs_save)
+    assert seen == [2, True, True] and not exclusive_refused(), seen
+    for checkpoints in (other, read, writer):
+        checkpoints.close()
+
+
+def _aliased(tmp_path) -> tuple[TrainState, Checkpoints, Checkpoints]:
+    """A trained state, and two handles of one run whose local directories for this process are one
+    directory by two names, the second a symlink to the first, which holds the state's step 2 another handle
+    wrote."""
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    own = f"process{jax.process_index()}"
+    (tmp_path / "a" / own).mkdir(parents=True)
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / own).symlink_to(tmp_path / "a" / own, target_is_directory=True)
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "a"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    writer.close()
+    return (state, Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "a"), local_every=1),
+            Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "b"), local_every=1))
+
+
+def test_a_kept_read_lets_its_lock_go_to_a_save_landed_through_another_name_of_its_directory(tmp_path):
+    """A kept read of a run's local saves (`Checkpoints.standing`) through one name of this process's local
+    directory lists step 2, which another handle wrote, then another handle of the run, whose local directory
+    for this process is a symlink to the read's, saves step 3 and waits for it: the landing lets the read's
+    lock and listing go, the directory one by its device and inode whatever it is named, so the save is
+    published and the read lists the saves again and finds it (row 21616's review: a landing let go the
+    holds and listings of its own name alone, and a save through another name of the read's directory waited
+    on the read's lock)."""
+    state, read, alias = _aliased(tmp_path)
+    assert read.local_path != alias.local_path
+    assert os.stat(read.local_path).st_ino == os.stat(alias.local_path).st_ino
+    found = []
+
+    def around_a_save_through_the_alias() -> None:
+        found.append(read.latest)
+        alias.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+        alias.wait()
+        found.append(read.latest)
+
+    thread = threading.Thread(target=lambda: read.standing(around_a_save_through_the_alias), daemon=True)
+    thread.start()
+    thread.join(120)
+    assert not thread.is_alive() and found == [2, 3], found
+
+
+def test_a_kept_read_lets_its_lock_go_to_a_save_another_thread_submitted_through_another_name_of_it(tmp_path):
+    """A kept read of a run's local saves (`Checkpoints.standing`) lists step 2 on its own thread through one
+    name of this process's local directory; another thread saves step 3 through a handle whose directory for
+    this process is a symlink to the read's, its writer waiting on the read's lock to publish it, and the
+    read's thread waits for the save: its landing lets the read's lock and listing go by the directory the
+    submission identified, a name the waiting thread never took it by, so the save is published and the read
+    lists it (the review of row 21616's fix: a landing let go the holds the waiting thread had taken by the
+    save's own name alone, here none, and waited on its writer for ever)."""
+    state, read, alias = _aliased(tmp_path)
+    listed, submitted, found = threading.Event(), threading.Event(), []
+
+    def around_a_save_submitted_elsewhere() -> None:
+        found.append(read.latest)
+        listed.set()
+        submitted.wait(120)
+        alias.wait()
+        found.append(read.latest)
+
+    thread = threading.Thread(target=lambda: read.standing(around_a_save_submitted_elsewhere), daemon=True)
+    thread.start()
+    assert listed.wait(120)
+    alias.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+    submitted.set()
+    thread.join(120)
+    assert not thread.is_alive() and found == [2, 3], found
+
+
+def test_a_local_save_whose_directory_its_submission_cannot_identify_is_refused_before_its_write(
+        tmp_path, monkeypatch):
+    """Inside a kept read of a run's local saves, another handle's save whose submission cannot read its
+    directory's identity (`_identified` failing with an I/O error) is refused before its writer is handed
+    the save: it raises, its wait settles at once, the read's lock no writer waits on, and the read finds the
+    step before it (the review of row 21616's fix: the directory read after the writer was handed the save,
+    whose landing then let go of nothing and waited on the read's lock)."""
+    from dew.checkpoints import _local
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "local"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    read = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "local"), local_every=1)
+    outcome = []
+
+    def unidentified(directory: str):
+        raise OSError(errno.EIO, f"Input/output error reading {directory}")
+
+    def around_a_refused_save() -> None:
+        outcome.append(read.latest)
+        with monkeypatch.context() as patched:
+            patched.setattr(_local, "_identified", unidentified)
+            with pytest.raises(OSError):
+                writer.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+        writer.wait()
+        outcome.append(read.latest)
+
+    thread = threading.Thread(target=lambda: read.standing(around_a_refused_save), daemon=True)
+    thread.start()
+    thread.join(120)
+    assert not thread.is_alive() and outcome == [2, 2], outcome
+
+
+def test_a_local_save_its_disk_had_no_room_for_is_skipped_though_clearing_its_write_failed_once(
+        tmp_path, monkeypatch):
+    """A local save whose writer finds its disk short of room (ENOSPC as it publishes), the first clearing
+    of its partial write failing with an I/O error: that wait raises the clearing's failure, and the next
+    skips the step, the want of room kept from the first (the review of row 21615's fix: the writer states
+    its failure once, and the clearing before it was kept left the next wait to read the write landed)."""
+    from dew.checkpoints import _local
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "local"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    clearing, failed = _local.cleared, []
+
+    async def full(path) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def clearing_once(directory: str) -> None:
+        if not failed:
+            failed.append(directory)
+            raise OSError(errno.EIO, f"Input/output error clearing {directory}")
+        clearing(directory)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(atomicity.AtomicRenameTemporaryPath, "finalize", full)
+        patched.setattr(_local, "cleared", clearing_once)
+        writer.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+        with pytest.raises(OSError):
+            writer.wait()
+        writer.wait()
+    assert [skip.step for skip in writer.skips] == [3] and writer.latest == 2, writer.skips
 
 
 def test_a_read_of_a_local_directory_standing_absent_lists_no_save_a_first_publication_made_after(
@@ -916,6 +1094,31 @@ def test_a_local_save_one_process_refuses_past_its_admission_is_withdrawn_from_e
               else ["RuntimeError", "PeerFailure"])
     assert reports == [{"raised": raised[0], "before": True, "first": True, "left": []},
                        {"raised": raised[1], "before": True, "first": True, "left": []}], reports
+
+
+@pytest.mark.distributed
+def test_a_local_save_whose_write_fails_on_one_process_past_its_submission_is_withdrawn_from_every_one(
+        tmp_path):
+    """Two processes saving a local step, both submissions passing, process 0's writer failing with an I/O
+    error as it publishes its copy while process 1 publishes its whole copy: the wait raises on both, process
+    1's copy withdrawn by its id first, so a second handle on the run reads the step before it, no withdrawn
+    copy's directory stands, and the pool reads that step past a second wait (row 21615: the wait raised
+    before the withdrawal, and process 1's finished copy stood for a fresh handle to read)."""
+    reports = run_pool("failed_write", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": ["OSError"], "before": True, "left": [], "first": True},
+                       {"raised": ["PeerFailure"], "before": True, "left": [], "first": True}], reports
+
+
+@pytest.mark.distributed
+def test_a_local_save_whose_write_fails_as_its_landing_is_cancelled_is_withdrawn_by_the_next_wait(tmp_path):
+    """As the write fails on process 0, process 1's first landing is cancelled: that wait raises the
+    cancellation on both, and the next withdraws the save from both before raising process 0's failure, so a
+    second handle reads the step before it (the review of row 21615's fix: the writer raised its failure
+    once, lost to the cancelled round, and the next wait found the write landed and kept process 1's copy)."""
+    reports = run_pool("cancelled_failed_write", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": ["PeerCancelled", "OSError"], "before": True, "left": [], "first": True},
+                       {"raised": ["KeyboardInterrupt", "PeerFailure"], "before": True, "left": [],
+                        "first": True}], reports
 
 
 @pytest.mark.distributed

@@ -782,6 +782,49 @@ def test_a_repeated_batched_expansion_past_a_shuffle_reads_on_past_a_pass_whose_
     assert read(frozenset(first), 1)[0] in later - first, held
 
 
+def test_an_endless_join_whose_shuffled_member_is_cut_to_none_is_refused_at_its_first_empty_pass():
+    """A concatenation of shuffled indexed rows cut to none and an expansion filtered of every row, filtered
+    past the join and repeated endlessly: no pass holds a row, whatever order the shuffle reads the rows in,
+    so every pass is as empty as the first, and the repeat refuses it there (row 21617: the shuffle's order,
+    read past the cut to none as other rows each pass, left the repeat uncertain, and the read went on for
+    ever)."""
+    shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3).take(0)
+    halved = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(
+        _halves, identity="halves@1").filter(lambda row: False, reason="none", identity="none@1")
+    joined = concat([shuffled, halved]).filter(lambda row: True, reason="valid", identity="valid@1")
+    data = compile(joined.repeat().batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream, pytest.raises(ValueError):
+        next(stream)
+
+
+def test_a_repeated_native_step_past_a_cut_to_none_reads_on_past_an_empty_pass_its_shuffle_fills():
+    """Shuffled indexed rows cut to none, then a Grain step of the program's own that makes rows of its own
+    whatever it reads, shuffling them itself (`Pipeline.grain`), cut to their first and filtered of the first
+    pass's row, repeated endlessly: the first pass is empty, and a later one, reading the native step's rows
+    on their next pass, keeps another, which the repeat reads on to (row 21617's review: the cut to none was
+    read as leaving every pass past it empty, the native step's rows among them, and the repeat refused the
+    read at its first empty pass)."""
+    import grain.python as pygrain
+
+    def made(rows):
+        own = pygrain.MapDataset.source([{"i": np.int64(100 + index)} for index in range(8)]).shuffle(seed=5)
+        return own if isinstance(rows, pygrain.MapDataset) else own.to_iter_dataset()
+
+    def read(dropped: int | None, count: int) -> list[int]:
+        chain = (Memory([{"i": np.int64(index)} for index in range(8)]).shuffle(seed=3).take(0)
+                 .grain(made, identity="made@1").take(1))
+        if dropped is not None:
+            chain = chain.filter(lambda row: int(row["i"]) != dropped, reason="first",
+                                 identity=f"other-than-{dropped}@1")
+        data = compile(chain.repeat().batch(1), read="indexed", seed=0, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            return [_held(batch)[0] for batch in itertools.islice(stream, count)]
+
+    passes = read(None, 8)
+    later = [row for row in passes[1:] if row != passes[0]]
+    assert later and read(passes[0], 1) == later[:1], passes
+
+
 @pytest.mark.parametrize("repeat", ["written", "unwritten"])
 def test_an_endless_join_dropping_every_row_before_its_cut_is_refused_at_its_first_empty_pass(repeat):
     """A concatenation of shuffled indexed rows and an expansion, which streams, each filtered of every row,
@@ -852,7 +895,7 @@ def test_a_repeated_join_reads_on_past_an_empty_pass_its_shuffled_member_fills(f
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
                                   "two_fields_carried", "overwritten", "overwritten_validity",
                                   "renamed_overwritten", "inventoried", "masked_apart", "run_packed",
-                                  "renamed_alone", "labels_left"])
+                                  "renamed_alone", "labels_left", "dropped_text", "unmasked"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
@@ -869,7 +912,13 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     field alone left of three, which it read in the columns its packs made, naming no rule (row 21470: read
     as an earlier Dew took a pack's columns to be, its second field's segment ids); a run's packed stream
     repeated before its batch, each pass of which main 32634ba0f read in its first's order
-    (`dew.data.plan.STREAM_PASSES`, row 21235). Each reads on the batches that main read next, whole where it
+    (`dew.data.plan.STREAM_PASSES`, row 21235); and a pack whose `text` a step of the program's own drops,
+    filtering the fields its facts map, which main 117412657 read by `x` and named so
+    (`WorkBalance.PROJECTED`; row 21559's review: the restored reading gave the step its fields apart from
+    that mapping, and read the dropped `text`); and rows whose mask a step of the program's own leaves of no
+    fixed shape, which main 517d5a7d0 read as gone, dealing the rows by the size of `tokens`, and named so
+    (`WorkBalance.LAYOUTS`; row 21559's review: the facts-aware reading kept the mask under that name). Each
+    reads on the batches that main read next, whole where it
     recorded them (`WHOLE`), and a position it saves past the first reads on the rest alike, naming the rule
     it was read by."""
     import saved_share_reads

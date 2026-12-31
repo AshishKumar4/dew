@@ -82,6 +82,17 @@ def _own_update(objective, optimizer):
     return step
 
 
+def _counted_batch(trainer: Trainer, rows: int, position: int) -> dict:
+    """A batch of `rows` rows read at `position`, each row counting 3 real tokens (`dew.batch.TOKENS`), placed
+    on `trainer`'s mesh."""
+    from dew.batch import TOKENS
+
+    x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
+    held = np.stack([np.full(rows, 3, np.uint32), np.zeros(rows, np.uint32)], axis=1)
+    given = {"x": x, "y": 2 * x[:, :2], "index": np.full((rows,), position), TOKENS: held}
+    return shard_batch(trainer.device_mesh, given)
+
+
 def _update_of_two_calls(objective, optimizer):
     """A custom step (`TrainerAdvanced.step`) that owns its clocks: an update of two calls, committed at the
     second, which alone advances its state's `updates`."""
@@ -99,13 +110,14 @@ def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_k
         monkeypatch):
     """A custom step whose update is two calls, committed at the second (`_update_of_two_calls`), every
     batch admitted, contested by two plans that each run it: each call states the commits its state counts
-    past the state it read, none at the first of an update and one at its second, each batch's real tokens
-    once, and its attempt kept (`Committed.kept`), so the contest drops none of its calls and times every
-    one (row 21597: every admitted call stated a commit, two for each update and its tokens twice; its
-    review: a call that committed none was read as a window dropped)."""
+    past the state it read, none at the first of an update and one at its second, the update's real tokens,
+    both its batches', committed at its second call alone, the first's held waiting in the state till then
+    (`TrainState.deferred`), and its attempt kept (`Committed.kept`), so the contest drops none of its calls
+    and times every one (row 21597: every admitted call stated a commit, two for each update and its tokens
+    twice; its review: a call that committed none was read as a window dropped; row 21618: a call stated its
+    tokens committed before its update was, which a token budget ended a run at)."""
     from test_contest import _Compiled, _held, _noted
 
-    from dew.batch import TOKENS
     from dew.training import contest as contests
     from dew.training.contest import Contest, Contestant
 
@@ -116,10 +128,7 @@ def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_k
     rows = BATCH * jax.device_count()
 
     def batch(position: int) -> dict:
-        x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
-        held = np.stack([np.full(rows, 3, np.uint32), np.zeros(rows, np.uint32)], axis=1)
-        given = {"x": x, "y": 2 * x[:, :2], "index": np.full((rows,), position), TOKENS: held}
-        return shard_batch(trainer.device_mesh, given)
+        return _counted_batch(trainer, rows, position)
 
     state = trainer.place()[0]
     step, read = trainer.compile(state, batch(0)), []
@@ -128,7 +137,7 @@ def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_k
         def stepping(state, batch, /, sampled: bool = False):
             clock.now += seconds
             stepped = step(state, batch, sampled=sampled)
-            read.append(stepped[-1])
+            read.append((stepped[-1], np.asarray(stepped[0].deferred).tolist()))
             return stepped
         return stepping
 
@@ -141,9 +150,49 @@ def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_k
         for position in range(4):
             state, *_ = contest(state, batch(position))
             at.append(contest.at)
-    assert [int(each.count) for each in read] == [0, 1, 0, 1] and int(state.updates) == 2, read
-    assert [np.asarray(each.tokens).tolist() for each in read] == [[3 * rows, 0]] * 4, read
-    assert not any(dropped(kept_of(each)) for each in read) and at == [1, 2, 3, 4], at
+    assert [int(each.count) for each, _ in read] == [0, 1, 0, 1] and int(state.updates) == 2, read
+    update = [[0, 0], [2 * 3 * rows, 0]] * 2
+    assert [np.asarray(each.tokens).tolist() for each, _ in read] == update, read
+    assert [waiting for _, waiting in read] == [[3 * rows, 0], [0, 0]] * 2, read
+    assert not any(dropped(kept_of(each)) for each, _ in read) and at == [1, 2, 3, 4], at
+
+
+@pytest.mark.parametrize("kept", ["earlier", "current"])
+def test_a_restored_custom_steps_calls_charge_their_tokens_as_the_checkpoint_kept_them(tmp_path, kept):
+    """A custom step whose update is two calls (`_update_of_two_calls`), every batch admitted, resumed from a
+    checkpoint of its state: one an earlier Dew wrote, which kept no tokens waiting (`TrainState.deferred`),
+    reads on charging each call's tokens as it runs, as it was kept (`earlier`); one this Dew wrote charges
+    an update's tokens, both its batches', at the call that commits it (`current`). Neither is refused, and
+    neither charges a batch twice (row 21618's review: a restored state without the record was refused)."""
+    from dew.checkpoints import Checkpoints
+
+    def trainer() -> Trainer:
+        return Trainer(_Admitted(), optax.sgd(0.1), key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(tmp_path / "run")),
+                       advanced=TrainerAdvanced(step=_update_of_two_calls))
+
+    rows = BATCH * jax.device_count()
+    first = trainer()
+    state = first.place()[0]
+    saved = dataclasses.replace(state, step=state.step + 1)
+    saved = dataclasses.replace(saved, deferred=None) if kept == "earlier" else saved
+    first.checkpoints.save(1, saved)
+    first.checkpoints.wait()
+    resumed = trainer()
+    state = resumed.place()[0]
+    assert (state.deferred is None) == (kept == "earlier"), state.deferred
+
+    def batch(position: int) -> dict:
+        return _counted_batch(resumed, rows, position)
+
+    step, charged = resumed.compile(state, batch(0)), []
+    with host_admitted():
+        for position in range(2):
+            state, *_, committed = step(state, batch(position))
+            charged.append((int(committed.count), np.asarray(committed.tokens).tolist()))
+    each = [3 * rows, 0]
+    expected = [(0, each), (1, each)] if kept == "earlier" else [(0, [0, 0]), (1, [6 * rows, 0])]
+    assert charged == expected, charged
 
 
 def test_a_custom_steps_admitted_call_commits_its_own_update_and_states_no_gradient_norm():

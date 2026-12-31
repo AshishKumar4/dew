@@ -45,7 +45,7 @@ import numpy as np
 from jinja2 import TemplateError
 
 from dew._records import JSON
-from dew.data.facts import unshaped
+from dew.data.facts import removed, unshaped
 from dew.data.text import HFTokenizer, SavedTokenizer, tokenizer_name
 from dew.data.tokens import common_prefix
 
@@ -833,7 +833,7 @@ class RenderChat(grain.MapTransform):
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
         """Token ids under "text" and their speakers under "text_roles", each conversation's
         length, from `tokenizer`'s template, in place of its turns."""
-        rendered = unshaped(facts, self.column, "prompt", "tools", THINKING, "text", ROLES_KEY)
+        rendered = unshaped(removed(facts, self.column, "prompt", "tools", THINKING), "text", ROLES_KEY)
         return {**rendered, "tokenizer": self.tokenizer}
 
     def map(self, element: Batch) -> Batch:

@@ -465,13 +465,17 @@ def _retired_rate(tree) -> bool:
     return isinstance(tree, list | tuple) and any(_retired_rate(value) for value in tree)
 
 
-def _state_tree(template, stored) -> dict:
-    """The fields of `template` (a state, or a mapping read whole) a step holding `stored` restores: every
-    checkpointed one but an optional one it holds none of (`OPTIONAL`)."""
+def _state_tree(template, stored: Mapping[str, object]) -> dict:
+    """The fields of `template` (a state, or a mapping read whole) a step holding `stored` (its fields'
+    metadata, by name) restores: every checkpointed one but an optional one it holds none of (`OPTIONAL`),
+    absent or written as none, as an earlier Dew wrote a state that held none (row 21618's review: a custom
+    step's tokens waiting, which this Dew's state holds and an earlier one's held none of, were restored
+    onto from none)."""
     from dew.state import CHECKPOINTED, OPTIONAL
     if isinstance(template, Mapping):
         return dict(template)
-    return {name: getattr(template, name) for name in CHECKPOINTED if name in stored or name not in OPTIONAL}
+    return {name: getattr(template, name) for name in CHECKPOINTED
+            if stored.get(name) is not None or name not in OPTIONAL}
 
 
 def _check_template(template, metadata, stored, *, mapping: bool) -> None:
@@ -2204,7 +2208,7 @@ class Checkpoints:
                              frozen_top, where: str, share: DataPartition | None,
                              admitted: Admitted, *, from_local: bool, mapping: bool
                              ) -> tuple[dict, dict[str, dict], Migration]:
-        state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
+        state_tree, deltas = _state_tree(template, checked_meta), _ema_deltas(snapshot)
         p_path, p_node, p_deltas = _profile_deltas(snapshot)
         encoding = _delta_encoding(snapshot)
         logical = _logical_averages(checked_meta, deltas, p_path, p_deltas, p_node)
