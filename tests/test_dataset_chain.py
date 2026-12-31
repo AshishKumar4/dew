@@ -799,20 +799,20 @@ def test_an_endless_join_whose_shuffled_member_is_cut_to_none_is_refused_at_its_
 
 def test_a_repeated_native_step_past_a_cut_to_none_reads_on_past_an_empty_pass_its_shuffle_fills():
     """Shuffled indexed rows cut to none, then a Grain step of the program's own that makes rows of its own
-    whatever it reads (`Pipeline.grain`), shuffled, cut to their first and filtered of the first pass's
-    row, repeated endlessly: the first pass is empty, and a later one, reading its own pass of the shuffled
-    rows, keeps another, which the repeat reads on to (row 21617's review: the cut to none was read as
-    leaving every pass past it empty, the native step's rows among them, and the repeat refused the read at
-    its first empty pass)."""
+    whatever it reads, shuffling them itself (`Pipeline.grain`), cut to their first and filtered of the first
+    pass's row, repeated endlessly: the first pass is empty, and a later one, reading the native step's rows
+    on their next pass, keeps another, which the repeat reads on to (row 21617's review: the cut to none was
+    read as leaving every pass past it empty, the native step's rows among them, and the repeat refused the
+    read at its first empty pass)."""
     import grain.python as pygrain
 
     def made(rows):
-        own = pygrain.MapDataset.source([{"i": np.int64(100 + index)} for index in range(8)])
+        own = pygrain.MapDataset.source([{"i": np.int64(100 + index)} for index in range(8)]).shuffle(seed=5)
         return own if isinstance(rows, pygrain.MapDataset) else own.to_iter_dataset()
 
     def read(dropped: int | None, count: int) -> list[int]:
         chain = (Memory([{"i": np.int64(index)} for index in range(8)]).shuffle(seed=3).take(0)
-                 .grain(made, identity="made@1").shuffle(seed=5).take(1))
+                 .grain(made, identity="made@1").take(1))
         if dropped is not None:
             chain = chain.filter(lambda row: int(row["i"]) != dropped, reason="first",
                                  identity=f"other-than-{dropped}@1")
