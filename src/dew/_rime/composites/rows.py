@@ -917,19 +917,23 @@ def _gather_row_decomp(*operands: jax.Array, kind: str, routes: int, has_weights
     f32."""
     del uses_pdl
     rows, table = operands[0], operands[1]
-    gathered = rows[table].astype(jnp.float32)  # [T, K, D]
+    in_bounds = (table >= 0) & (table < rows.shape[0])
+    safe_table = jnp.where(in_bounds, table, 0)
+    gathered = jnp.where(in_bounds[..., None], rows[safe_table].astype(jnp.float32), 0.0)  # [T, K, D]
     if kind == "gather_dot":
-        against = operands[2].astype(jnp.float32)  # [T, D]
-        dots = jnp.sum(gathered * against[:, None, :], axis=-1)
+        against = jnp.where(in_bounds[..., None], operands[2].astype(jnp.float32)[:, None, :], 0.0)
+        dots = jnp.sum(gathered * against, axis=-1)
         return dots if _out_dtype is None else dots.astype(_out_dtype)
     (weights_opt, init_opt), _ = _take_optional(operands, 2, has_weights, has_initial)
-    acc = (init_opt.astype(jnp.float32) if init_opt is not None
-           else jnp.zeros((table.shape[0], rows.shape[1]), dtype=jnp.float32))
+    acc = jnp.zeros((table.shape[0], rows.shape[1]), dtype=jnp.float32)
     for route in range(routes):
         term = gathered[:, route, :]
         if weights_opt is not None:
-            term = term * weights_opt[:, route].astype(jnp.float32)[:, None]
+            w_r = jnp.where(in_bounds[:, route], weights_opt[:, route].astype(jnp.float32), 0.0)
+            term = term * w_r[:, None]
         acc = acc + term
+    if init_opt is not None:
+        acc = acc + init_opt.astype(jnp.float32)
     return acc.astype(rows.dtype if _out_dtype is None else _out_dtype)
 
 

@@ -1276,11 +1276,12 @@ def test_an_expert_routes_combine_holds_every_order(kernel, started):
                         taking=BOUND_ORDERS)
 
 
-def test_an_exchanges_slot_sums_hold_every_order():
+@pytest.mark.parametrize("kernel", ROUTED_KERNELS)
+def test_an_exchanges_slot_sums_hold_every_order(kernel):
     """`expert_routes._slot_sums`, a combined exchange's pairs' sums (each landed row's slots weighed and
     summed, `moe._exchange_combined`), bound with its reverse: each slot's cotangent and its weight's read at
     its row, no scatter; a row of fewer slots than the table's width padded with the place past the slots,
-    and a slot of no row (the round's padding) taking none."""
+    and a slot of no row (the round's padding) taking none: on each of its kernels (`ROUTED_KERNELS`)."""
     from dew.nn import expert_routes
 
     # Five slots over three rows of at most two: row 0 slots 3 and 0, row 1 slot 4, row 2 slot 1; slot 2 none.
@@ -1296,8 +1297,43 @@ def test_an_exchanges_slot_sums_hold_every_order():
         held = jnp.concatenate([projected, jnp.zeros((1, 4), projected.dtype)])
         return jnp.einsum("rkd,rk->rd", held[table], jnp.append(weights, 0.0)[table])
 
-    assert_contract(summed, operands, directions, cotangent, "an exchange's slot sums", plain_fn=plain,
-                    taking=BOUND_ORDERS)
+    with generation.assumed("sm90", interpreted=kernel != "rime"), generation.chosen(routed_sum=kernel):
+        assert_contract(summed, operands, directions, cotangent, "an exchange's slot sums", plain_fn=plain,
+                        taking=BOUND_ORDERS)
+    if kernel == "rime":
+        from dew.nn.kernels import combined, routed
+
+        # Decomp matches native post-sum `initial` (`[-32, 2^-21]` + `initial=32` -> 0.0, same as
+        # `weighted_slots`) and masks OOB route contributions even with nonfinite weight / `against`.
+        init_rows = jnp.asarray([[-32.0], [2.0**-21]], jnp.bfloat16)
+        init_tbl = jnp.asarray([[0, 1]], jnp.int32)
+        init_w = jnp.asarray([[1.0, 1.0]], jnp.float32)
+        init_v = jnp.asarray([[32.0]], jnp.float32)
+        got_init = routed.gather_sum(init_rows, init_tbl, init_w, initial=init_v, dtype=jnp.float32)
+        ref_init = combined.weighted(init_rows, init_tbl, init_w, init_v, out_dtype=jnp.float32)
+        np.testing.assert_array_equal(np.asarray(got_init), np.asarray(ref_init))
+
+        oob_rows = jnp.asarray([[1.5, -2.0], [3.0, 4.0]], jnp.bfloat16)
+        oob_tbl = jnp.asarray([[-1, 0, 2]], jnp.int32)
+        oob_w = jnp.asarray([[jnp.nan, 0.5, jnp.inf]], jnp.float32)
+        got_oob = routed.gather_sum(oob_rows, oob_tbl, oob_w, dtype=jnp.float32)
+        np.testing.assert_array_equal(np.asarray(got_oob), np.asarray([[0.75, -1.0]], np.float32))
+        dr_sum, dw_sum = jax.grad(
+            lambda r_in, w_in: jnp.sum(routed.gather_sum(r_in, oob_tbl, w_in, dtype=jnp.float32)),
+            argnums=(0, 1))(oob_rows, oob_w)
+        np.testing.assert_array_equal(np.asarray(dr_sum, np.float32),
+                                      np.asarray([[0.5, 0.5], [0.0, 0.0]], np.float32))
+        np.testing.assert_array_equal(np.asarray(dw_sum, np.float32),
+                                      np.asarray([[0.0, -0.5, 0.0]], np.float32))
+        oob_ag = jnp.asarray([[jnp.nan, 1.0]], jnp.bfloat16)
+        oob_dtbl = jnp.asarray([[-1, 2]], jnp.int32)
+        got_dot = routed.gather_dot(oob_rows, oob_dtbl, oob_ag, dtype=jnp.float32)
+        np.testing.assert_array_equal(np.asarray(got_dot), np.asarray([[0.0, 0.0]], np.float32))
+        dr_dot, da_dot = jax.grad(
+            lambda r_in, a_in: jnp.sum(routed.gather_dot(r_in, oob_dtbl, a_in, dtype=jnp.float32)),
+            argnums=(0, 1))(oob_rows, oob_ag)
+        np.testing.assert_array_equal(np.asarray(dr_dot, np.float32), np.zeros((2, 2), np.float32))
+        np.testing.assert_array_equal(np.asarray(da_dot, np.float32), np.zeros((1, 2), np.float32))
 
 
 COMBINED_FORMS = ("rows", "gathered", "named", "initial")
