@@ -26,12 +26,13 @@ from dew.checkpoints import Checkpoints
 from dew.data import Memory, Phase as DataPhase, Steps, phases
 from dew.data.compile import compile
 from dew.data.dataset import Loader
+from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_signature, shard_batch
 from dew.state import Open, TrainState, update_open
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced, contest as contests
 from dew.training._fit import FitRun, signature_digest
 from dew.training.budget import Pause
-from dew.training.compiler import StepCompiler
+from dew.training.compiler import CompiledStep, StepCompiler
 from dew.training.contest import (
     ALONE,
     ORDER,
@@ -50,6 +51,7 @@ from dew.training.inspection import Inspection
 from dew.training.memory import CodeBounded
 from dew.training.planning import FitSearch, PlanRefused
 from dew.training.repricing import Contests, Deferral, Floor, Priced, Tried, alike, attempted
+from dew.training.transaction import Committed
 
 
 @pytest.fixture
@@ -81,7 +83,8 @@ class _Compiled:
 def _contestant(faked: SimpleNamespace, seconds: float, name: str, ran: list[str], code: int, window: int,
                 calls: int = 1) -> Contestant:
     """A plan whose update takes `calls` calls of `seconds` each, all but the last leaving it open (an
-    attempt rejected, its window empty), noting its `name` in `ran` at each; what it launches its name."""
+    attempt rejected, its window empty), noting its `name` in `ran` at each, stating no commit (a custom
+    step's own update, `contest.dropped`); what it launches its name."""
 
     def step(state, batch, sampled=False):
         del batch, sampled
@@ -91,7 +94,7 @@ def _contestant(faked: SimpleNamespace, seconds: float, name: str, ran: list[str
         # An update named by the updates committed before it, one more where this call commits.
         update = state.update + (within == 0)
         stepped = SimpleNamespace(open=within > 0, within=within, window_size=object(), update=update)
-        return stepped, jnp.zeros(())
+        return stepped, None
 
     return Contestant(_Compiled(name), step, code, window, name)
 
@@ -124,6 +127,8 @@ class _Run:
     def __init__(self):
         self.compiled, self.launched, self.programs, self.splits = CodeBounded(), {}, set(), {}
         self.challenged, self.keyed_last, self.reads = 0, "signature", {}
+        self.awaiting: Contest | None = None
+        self.current = 0
         self.signatures: dict = {}
         self.signature: str | None = None
 
@@ -332,21 +337,27 @@ def test_an_update_another_layout_ends_and_opens_again_at_its_window_moves_the_c
     assert not state.open and contest.at == 1 and ran == ["plan", "plan"], ran
 
 
-def test_an_update_a_rejection_dropped_and_the_next_opened_at_its_count_are_two_updates(faked):
+@pytest.mark.parametrize("count", [0, 1])
+def test_an_update_another_step_ends_moves_the_contest_on_only_where_it_committed(faked, count):
     """At two batches an update, layouts A, B, B, A: the contest, A's step, begins an update; B's step closes
-    it, the loss scale rejecting its batch, which commits nothing, and B's next opens another at the same
-    count of updates; A, met inside that one, reads it as another step's by the step its window began at
-    (`Open.at`): its own update moves it on untimed, and it joins B's at the plan of its window (row 21449:
-    read by the count alone, B's update was A's own)."""
+    it, and B's next opens another at the same count of updates; A, met inside that one, reads it as another
+    step's by the step its window began at (`Open.at`) and joins it at the plan of its window. Where B's
+    closing call committed (`count` 1), A's own update moves the contest on untimed; where the loss scale
+    rejected B's batch, the window dropped uncommitted (0), it counts for neither plan, the plan's turn next
+    (`FitRun.ended_by`; row 21449: read by the count alone, B's update was A's own; row 21509's review: the
+    dropped window moved the contest on as a shared update)."""
     ran, settled = [], []
     plans = (_contestant(faked, 2.0, "plan", ran, 1, 2, calls=2),
              _contestant(faked, 1.0, "challenger", ran, 1, 4, calls=2))
     contest = Contest(plans, _noted(settled), faked.lay)
-    _held(contest, 2)
+    run = _held(contest, 2)
     state, _ = _run(contest, 1)
-    assert state.open and state.update == 0 and contest.begun and contest.at == 0
-    assert contest.met(2, Open(1, update=0, began=2))
-    assert (contest.at, contest.begun, contest.joining, contest.seconds) == (1, False, 0, ([], []))
+    assert state.open and state.update == 0 and contest.begun and contest.at == 0 and run.awaiting is contest
+    # B's call, the window's second, ends it: its commit outcome held for the contest, unread.
+    run.keyed_last, run.current = "another", 1
+    FitRun.ended_by(run, Committed.counted(jnp.asarray(count == 1), jnp.zeros(()), None, None), 2)
+    assert run.awaiting is None and contest.met(2, Open(1, update=count, began=2))
+    assert (contest.at, contest.begun, contest.joining, contest.seconds) == (count, False, 0, ([], []))
 
 
 def test_a_rejected_closing_attempts_update_and_the_next_one_are_told_apart_at_one_count():
@@ -356,13 +367,7 @@ def test_a_rejected_closing_attempts_update_and_the_next_one_are_told_apart_at_o
     `Open.at`) tells from the one dropped by the step each window began at (row 21449)."""
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=1, accumulation=2,
                       checkpoints=None, advanced=TrainerAdvanced(dynamic_scale=True))
-    state = trainer.place()[0]
-
-    def batch(position: int) -> dict:
-        x = np.random.default_rng(position).normal(size=(8 * jax.device_count(), FEATURES)).astype(np.float32)
-        x = x * np.float32(1e20) if position == 1 else x
-        return shard_batch(trainer.device_mesh, {"x": x, "y": 2 * x[:, :2]})
-
+    state, batch = trainer.place()[0], functools.partial(_scaled_batch, trainer, overflowing=1)
     step, opened = trainer.compile(state, batch(0)), []
     for position in range(3):
         state, *_ = step(state, batch(position))
@@ -370,6 +375,83 @@ def test_a_rejected_closing_attempts_update_and_the_next_one_are_told_apart_at_o
     first, dropped, then = opened
     assert first and not dropped and then and int(state.updates) == 0, opened
     assert first.update == then.update and first.at != then.at, opened
+
+
+def test_a_sampled_contests_update_a_rejection_dropped_counts_for_neither_plan(monkeypatch):
+    """Two batches an update under a dynamic loss scale, every update sampled (`Inspection(every=1)`), two
+    plans contested over the run's step, the plan's second update's closing batch out of float32's range:
+    that attempt rejected, its window dropped uncommitted, the update counts for neither plan, the plan's
+    turn next, and the one after it, which commits, is the update the plan is timed over (row 21509: the
+    dropped window was timed as the plan's update)."""
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(contests, "time", SimpleNamespace(perf_counter=lambda: clock.now))
+    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=1, accumulation=2,
+                      checkpoints=None, advanced=TrainerAdvanced(dynamic_scale=True,
+                                                                 inspection=Inspection(every=1)))
+    state, batch = trainer.place()[0], functools.partial(_scaled_batch, trainer, overflowing=5)
+    step = trainer.compile(state, batch(0))
+
+    def timed(seconds: float) -> CompiledStep:
+        def stepping(state: TrainState, batch, /, sampled: bool = False):
+            clock.now += seconds
+            return step(state, batch, sampled=sampled)
+
+        return stepping
+
+    plans = tuple(Contestant(_Compiled(name), timed(seconds), 1, 2, name)
+                  for name, seconds in (("plan", 2.0), ("challenger", 1.0)))
+    contest = Contest(plans, _noted([]), lambda state, window: (state, None), apart=False)
+    _held(contest, 2)
+    held = []
+    for position in range(8):
+        state, *_ = contest(state, batch(position), sampled=True)
+        held.append((contest.at, [list(each) for each in contest.seconds]))
+    # Four windows, the third dropped.
+    assert int(state.updates) == 3, int(state.updates)
+    assert held[5] == (2, [[], []]) and held[7] == (3, [[4.0], []]), held
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_prepared_plan_takes_a_batch_as_one_of_one_part_where_its_prepare_alone_reads_a_field():
+    """Two plans of one data step on the device, which reads the batch's `raw` rows as the model's
+    features: one of two parts, its step taking each part as a companion program made it (`prepare`),
+    which alone reads `raw`, JAX pruning it from the step's arguments, and one of one part. Each takes the
+    batch with every field placed as a program of it reads it, alike, and hands the state on alike (row
+    21507: a field its step was pruned of was read as no part of the prepared plan's, which was told
+    apart)."""
+    mesh = MeshSpec(fsdp=2)
+
+    def planned(split: int):
+        trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=split, mesh=mesh,
+                          checkpoints=None, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+        trainer.device_mesh = mesh.build(jax.devices()[:2])
+        trainer.phase_passes.read(((_Featured(),),))
+        x = np.ones((8, FEATURES), np.float32)
+        trainer.compile(trainer.place()[0], shard_batch(trainer.device_mesh, {"raw": x, "y": 2 * x[:, :2]}))
+        return trainer._compiled.planned
+
+    one, two = planned(1), planned(2)
+    (_, _, batch, *_), _ = two.executable.input_shardings
+    assert one.prepare is None and two.prepare is not None and batch["raw"] is None, batch
+    assert alike(one, two) and alike(two, one)
+
+
+class _Featured(DeviceStep):
+    """A data step on the device reading the batch's `raw` rows as the model's features (`x`), a module's
+    own so a plan's step stays keyable (`Stepping.step_key`)."""
+
+    def __call__(self, batch):
+        moved = dict(batch)
+        moved["x"] = moved.pop("raw")
+        return moved
+
+
+def _scaled_batch(trainer: Trainer, position: int, overflowing: int) -> dict:
+    """The run's batch at `position`, its rows out of float32's range at `overflowing`, where a dynamic loss
+    scale rejects its attempt."""
+    x = np.random.default_rng(position).normal(size=(8 * jax.device_count(), FEATURES)).astype(np.float32)
+    x = x * np.float32(1e20) if position == overflowing else x
+    return shard_batch(trainer.device_mesh, {"x": x, "y": 2 * x[:, :2]})
 
 
 def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower_than_its_floor(faked):
@@ -443,7 +525,7 @@ def test_a_deferred_challengers_compile_is_the_fits_own_and_recorded_as_a_compil
     assert compiled.signature == signature_digest(("signature", 1)) and run.challenged == 1, compiled
     assert run.compiled.made == made and settled[0][2].by == "its challenger's compile", settled
     assert contests.challenger_compiled(trainer, run, "signature", state, None) is None
-    assert not contests.unproven(run)
+    assert contests.unproven(run) is None
 
 
 def test_a_fits_compile_boundary_decides_a_due_challenger_as_one_of_its_compiles(faked):
@@ -493,7 +575,8 @@ def test_a_challengers_first_run_is_awaited_at_its_own_first_call(faked):
     for _ in ORDER:
         awaited.append(contests.unproven(run))
         state, _ = _run(contest, 1, state)
-    assert awaited == [False, True, *[False] * (len(ORDER) - 2)], awaited
+    # The challenger's own compile, whose fit its first run reports (row 21508: the plan's was).
+    assert awaited == [None, plans[1].compiled, *[None] * (len(ORDER) - 2)], awaited
 
 
 def test_a_deferred_challenger_its_search_refuses_leaves_the_run_on_its_plan(faked):

@@ -425,8 +425,8 @@ class Trainer(Generic[Loss, Effects]):
         self._compiler = StepCompiler(objective, links, None, self.phase_passes, fit.remat,
                                       run=None if checkpoints is None else checkpoints.directory)
         self._compiled: Compiled | None = None
-        # Whether a step has run since the last compile proved its plan fits (`memory`).
-        self._unproven = False
+        # The compile whose fit the next first run proves (`first_run`), a challenger's run first (row 21508).
+        self._unproven: Compiled | None = None
         # The last validation of the state between steps (`validate`): as placed, then as each step holds it.
         self.validation: Validation | None = None
         self._display, self._draws = TrainingDisplay(), OwnedDraws()
@@ -1166,9 +1166,9 @@ class Trainer(Generic[Loss, Effects]):
             with _compiler.host_admitted():
                 return train_step(state, device, sampled=sampled)
         except jax.errors.JaxRuntimeError as error:
-            if not self._unproven:
+            if self._unproven is None:
                 raise
-            raise first_run_failed(error, step, self.memory, self.device_mesh) from error
+            raise first_run_failed(error, step, self._unproven.memory, self.device_mesh) from error
 
     @property
     def step_flops(self) -> StepFlops | None:
@@ -1498,7 +1498,7 @@ class Trainer(Generic[Loss, Effects]):
                     # A shape met later compiles inside the interval, which reports that time apart from
                     # its steps', its first draw's admissions (`DrawingStep.drawn`) among it.
                     interval.compiling = before + time.perf_counter() - began
-                self._unproven = self._unproven or unproven(run)
+                self._unproven = unproven(run) or self._unproven
                 with (region("train.step"),
                       run.startup.phase("dispatch", "dispatching the first step", when=not seen)):
                     state, loss, aux, finite, accepted, committed = self._run_step(
@@ -1513,15 +1513,15 @@ class Trainer(Generic[Loss, Effects]):
                 # Written off the loop, which never waits on it (row 2313), its clock the step it sees done.
                 interval.seen()
                 read_taken(self, run, wait=False)
-                waited = self._unproven
-                if waited:
+                if (awaited := self._unproven) is not None:
                     # A step's failure on the devices surfaces at the next program that reads its
                     # outputs, the loss counters, so a newly compiled step's first run is awaited here,
                     # where its failure can be named.
-                    self._unproven = False
+                    self._unproven = None
                     with run.startup.phase("wait", "waiting on the dispatched step", when=not seen):
-                        first_run(loss, run.current, self.memory, self.device_mesh)
+                        first_run(loss, run.current, awaited.memory, self.device_mesh)
                 run.loss = loss
+                run.ended_by(committed, self.accumulation)
                 assert run.train is not None
                 position = run.train.place if ahead is None else ahead
                 run.current, seen = run.current + 1, seen + 1
@@ -1533,7 +1533,7 @@ class Trainer(Generic[Loss, Effects]):
                 # The step's batch is no cooldown branch's to hold beside its own (`_cooled`).
                 batch = device = None
                 if run.first_step is None:
-                    if not waited:
+                    if awaited is None:
                         loss.block_until_ready()
                     run.first_step = run.startup.first_step(run.started)
             self._warmed(plan, run, state, shardings, interval)
@@ -2468,7 +2468,7 @@ class Trainer(Generic[Loss, Effects]):
             self._report(StepCompiled(seconds, recompute_record(self.objective), AxisLink.of(self.links),
                                       self.memory, self.plan, run.signatures[key]),
                          int(trials.state.step) if reported is None else reported)
-            self._unproven = True
+            self._unproven = self._compiled
         elif (decided := challenger_compiled(self, run, key, state, batch)) is not None:
             interval.compiling += decided.seconds  # A compile's, none of the step's.
             self._report(decided, int(trials.state.step) if reported is None else reported)

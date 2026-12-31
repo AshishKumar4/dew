@@ -21,7 +21,7 @@ import jax
 
 from dew._coordination import from_every_process
 from dew._records import record
-from dew.state import Open, update_open
+from dew.state import Open, local_count, update_open
 from dew.telemetry.instrumentation import CountedFlops, counting
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, StepCompiled
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from dew.training.planning import Planned
     from dew.training.repricing import Deferral
     from dew.training.trainer import Trainer
+    from dew.training.transaction import Committed
 
 TIMED = 3
 """The updates each plan is timed over, after one that warms it: the fewest whose median an update that
@@ -198,6 +199,11 @@ class Contest:
         self.joining: int | None = None
         """The plan its calls run inside an update another step opened (`met`), the one of that update's
         window, till the update ends."""
+        self.opened_at = 0
+        """The run's step at which the update it began last opened (`FitRun.current`)."""
+        self.closed_by: jax.Array | None = None
+        """The commits another step's call that ended the update it began states (`FitRun.ended_by`,
+        `commits_of`), which it moves on by as it next meets the run's state (`met`, `dropped`)."""
         self.within: tuple[int, int] | None = None
         """Which update it began or joined (`Open.at`: the updates its state had committed then and the step
         its window began at), which a state another step laid out last stands in still or not, whatever its
@@ -296,8 +302,8 @@ class Contest:
         if not within:
             self.within = None
         if self.taken is None and self.begun and not within:
-            self.begun = False
-            self._ended(timed=False, active=True)
+            self.begun, closed_by, self.closed_by = False, self.closed_by, None
+            self._ended(timed=False, active=True, dropped=dropped(closed_by))
         if self.taken is not None:
             return not opened or size == self.taken[1].window
         if self.joining is not None and not within:  # The update it joined ended at another step's call.
@@ -325,6 +331,8 @@ class Contest:
         joined, running = self.joining is not None, self.turn
         if not joined and not self.begun:
             self.begun, self.whole, self.update, self.inspected = True, True, 0.0, False
+            if (owner := self.owner()) is not None:
+                self.opened_at = owner[0].current
         self.inspected = self.inspected or (sampled and not joined)
         self.ran_by(running)
         began = time.perf_counter()
@@ -336,23 +344,30 @@ class Contest:
         # the state it hands on laid out for the plan taken where the one let go ran it.
         opened = update_open(stepped[0], "a contest's update boundary")
         self.within = opened.at if opened else None
+        if (owner := self.owner()) is not None and opened and not joined:
+            # Its update, open, which another step's call may end (`FitRun.ended_by`).
+            owner[0].awaiting = self
+        elif owner is not None and owner[0].awaiting is self:
+            owner[0].awaiting = None
         if not opened:
             if joined:
                 self.joining = None
                 self._entered(sum(each.code for each in self.contestants))
             else:
                 self.begun = False
-                self._ended(timed=self.whole, active=True)
+                self._ended(timed=self.whole, active=True, dropped=dropped(commits_of(stepped[-1])))
             if self.taken is not None and self.taken[0] != running:
                 stepped = (self.laid_for_taken(stepped[0]), *stepped[1:])
         return stepped
 
-    def _ended(self, *, timed: bool, active: bool) -> None:
+    def _ended(self, *, timed: bool, active: bool, dropped: bool = False) -> None:
         """At the end of the update it began: that update timed for its plan where `timed` (every call its
         own) and past its first warm, the contest on to the next, and once every update has run, the faster
         taken where each plan ran `TIMED` timed, else the run's plan; `active` where the state the run holds
-        is its own step's."""
-        if self.inspected and self.apart:  # An update of another dispatch: none of the order's.
+        is its own step's. An update of another dispatch (`inspected`), or one whose window was `dropped`
+        uncommitted, counts for neither plan, the same plan's turn next (row 21509: a window a rejected
+        closing attempt dropped was timed as its plan's update)."""
+        if dropped or (self.inspected and self.apart):  # None of the order's.
             self.inspected, self.update = False, 0.0
             return
         self.inspected = False
@@ -642,13 +657,27 @@ def challenger_compiled[L, E](trainer: Trainer[L, E], run: FitRun, key: Hashable
                         found.plan, signature_digest((key, 1)))
 
 
-def unproven(run: FitRun) -> bool:
-    """Whether the run's next call, of the step it keyed last (`FitRun.keyed_last`), runs a contest's
-    challenger first (`Contest.unproven`): compiled beside the plan or decided at its boundary, its first run
-    awaited as a newly compiled step's (`dew.training.trainer.first_run`), not the plan's update before it
-    (row 21452's review)."""
+def unproven(run: FitRun) -> Compiled | None:
+    """The compile of the contest's challenger the run's next call, of the step it keyed last
+    (`FitRun.keyed_last`), runs first (`Contest.unproven`), compiled beside the plan or decided at its
+    boundary: its first run awaited as a newly compiled step's (`dew.training.trainer.first_run`), not the
+    plan's update before it (row 21452's review), and its own fit reported there, not the plan's (row
+    21508); None where the call runs no such challenger."""
     held = run.compiled[run.keyed_last][0]
-    return isinstance(held, Contest) and held.unproven
+    return held.contestants[1].compiled if isinstance(held, Contest) and held.unproven else None
+
+
+def commits_of(committed: Committed | None) -> jax.Array | None:
+    """The commits a step's call states (`Committed.count`), None where it states none (a custom step's own
+    update)."""
+    return None if committed is None else committed.count
+
+
+def dropped(count: jax.Array | None) -> bool:
+    """Whether the update a step's call ended committed nothing, by the commits it states (`commits_of`, a
+    value every device holds alike): its window dropped, a rejected closing attempt's. A step stating none
+    committed its own."""
+    return count is not None and not local_count(count)
 
 
 def placing[L, E](trainer: Trainer[L, E], run: FitRun, signature: Signature) -> None:
