@@ -18,7 +18,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-from flax.typing import Dtype
+from flax.typing import Dtype, PrecisionLike
 from jax.sharding import PartitionSpec as P
 
 from dew.mesh import LogicalAxes, mesh_axes, spec_partitions
@@ -28,7 +28,7 @@ from .expert_parameters import EXPERT_AXES, Layered, _parameter_specs, recipe_ta
 from .expert_routes import Gathered, entered_rows, input_operands, with_row_axes
 from .kernels import formats
 from .kernels.combined import Combined
-from .precision import rounded_operand, rounded_to, widened
+from .precision import rounded_operand, rounded_to, sums_apart, widened
 from .sharding import _newly_manual_axes, automatic_axes, manual_map
 
 type Bank = jax.Array | formats.PackedBank | WideCopy | Layered
@@ -66,7 +66,8 @@ class Shares(NamedTuple):
         return bank.replace(stack=placed, layer=P()) if isinstance(bank, Layered) else placed
 
 
-def bank_shares(bank: Bank, axes: LogicalAxes, *, blocks: bool = False) -> Shares | None:
+def bank_shares(bank: Bank, axes: LogicalAxes, *, blocks: bool = False,
+                precision: PrecisionLike = None) -> Shares | None:
     """How the mesh axes left to the partitioner split `bank`, of logical `axes`, where a map over them can
     hand each device its share: as its type places it on an Explicit mesh, else as the rule table does
     (`_parameter_specs`); a packed bank's as each of its leaves lies (`leaf_axes`), its codes and block scales
@@ -74,7 +75,9 @@ def bank_shares(bank: Bank, axes: LogicalAxes, *, blocks: bool = False) -> Share
     `NvFp4.depth`, split along its codes' whole depth, `on_shares`). None where no axis is left, so a launch
     reads the bank whole already; where one splits its experts, which a launch reads together; where a packed
     bank's codes and scales split apart (but along the depth for a caller that reads its scales' `blocks`
-    themselves, `block_shares`); and for a bank a run's recipe takes, whose products map themselves."""
+    themselves, `block_shares`); and for a bank a run's recipe takes, whose products map themselves. A
+    product declared at a `precision` whose sums no parts of a split depth add up to (`sums_apart`) takes the
+    depth whole on every device, one accumulation over the whole contraction (row 21624)."""
     automatic = set(automatic_axes())
     stack = bank.stack if isinstance(bank, Layered) else bank
     # A copy read beside its master (`copies.WideCopy`) lies as its copy, both of one shape and placement.
@@ -99,13 +102,15 @@ def bank_shares(bank: Bank, axes: LogicalAxes, *, blocks: bool = False) -> Share
     else:
         experts, depth, width = _split(stack if not isinstance(bank, Layered) else bank, axes, automatic,
                                        explicit)
-    return None if experts is None or experts else Shares(depth, width)
+    return None if experts is None or experts else Shares(depth if sums_apart(precision) else (), width)
 
 
-def block_shares(bank: Bank, axes: LogicalAxes, block: int) -> Shares | None:
+def block_shares(bank: Bank, axes: LogicalAxes, block: int, *, precision: PrecisionLike = None
+                 ) -> Shares | None:
     """`bank_shares` of a bank whose scales lie in `block`s of inputs, whether a split cuts one stated
     (`Shares.cut`): no axis divides the scales of such a split evenly, so they lie, and are read, whole."""
-    shares, stack = bank_shares(bank, axes, blocks=True), bank.stack if isinstance(bank, Layered) else bank
+    shares = bank_shares(bank, axes, blocks=True, precision=precision)
+    stack = bank.stack if isinstance(bank, Layered) else bank
     return None if shares is None else shares._replace(cut=not whole_blocks(shares, stack.shape[-2], block))
 
 
@@ -126,14 +131,17 @@ def _split(leaf, axes: LogicalAxes, automatic: set[str], explicit: bool) -> tupl
     return tuple(mesh_axes(part) for part in spec_partitions(spec, len(axes))[-3:])
 
 
-def gated_shares(gate: Bank, up: Bank, down: Bank) -> tuple[Shares, ...] | None:
+def gated_shares(gate: Bank, up: Bank, down: Bank, *, precision: PrecisionLike = None
+                 ) -> tuple[Shares, ...] | None:
     """`bank_shares` of a gated expert MLP's three banks where one map runs the whole of it: its rows whole,
     each device computing its own share of the hidden features, which the down projection contracts there.
     None where a bank has none, where an axis splits the rows' width, whose sums the activation reads whole,
-    or where the banks are stacks read at layers of their own."""
+    where the banks are stacks read at layers of their own, or where its products' declared `precision` sums
+    no parts of the hidden features apart (`sums_apart`)."""
     banks = gate, up, down
     layers = {id(bank.layer) if isinstance(bank, Layered) else None for bank in banks}
-    found = [bank_shares(bank, axes) for bank, axes in zip(banks, EXPERT_AXES.values(), strict=True)]
+    found = [bank_shares(bank, axes, precision=precision)
+             for bank, axes in zip(banks, EXPERT_AXES.values(), strict=True)]
     shares = tuple(each for each in found if each is not None)
     if len(shares) < len(banks) or len(layers) > 1:
         return None

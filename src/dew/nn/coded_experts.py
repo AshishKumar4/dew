@@ -125,8 +125,9 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
     matrix on. Where mesh axes split the bank, each device codes and multiplies its share of the rows
     (`coded_rows.fp8_share`), and the shares' fp32 sums are added before their one rounding, as their parts of
     the rows' gradient are; a bank split another way (its experts) leaves the product to its selector over the
-    whole (`fp8_bank_product`), each product the one the layer's `precision` declares. A quantization's rule
-    or a recipe over the layer is refused (`expert_rules.ruled`)."""
+    whole (`fp8_bank_product`), each product the one the layer's `precision` declares, a declaration whose
+    sums no parts of a split depth add up to taking the depth whole on every device (row 21624). A
+    quantization's rule or a recipe over the layer is refused (`expert_rules.ruled`)."""
     ruled((kernel,))
     compute = rounded.compute
 
@@ -136,7 +137,7 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
         return dataclasses.replace(bank, codes=bank.codes.reshape(-1, *bank.codes.shape[-2:]),
                                    scales=bank.scales.reshape(-1, *bank.scales.shape[-2:])), first
 
-    shares = block_shares(kernel, axes, SCALE_DEPTH)
+    shares = block_shares(kernel, axes, SCALE_DEPTH, precision=precision)
     if shares is None:
         bank, first = matrices(kernel, group_sizes.shape[0])
         return fp8_bank_product(rounded.x, rounded.codes, bank, group_sizes, first=first, out_dtype=compute,
@@ -179,7 +180,7 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     splits MXFP8 banks into shares of whole blocks of the hidden features, each device runs the layer over its
     own (`_block_shares`), `partial` there the axes the down product's sums are added over."""
     plain = _plain_rows(x, compute)
-    if adapted is None and forms == "mxfp8" and (shares := _block_shares(kernels)) is not None:
+    if adapted is None and forms == "mxfp8" and (shares := _block_shares(kernels, precision)) is not None:
         def own(x, gate, up, down, sizes, compute, implementation, precision, activation, limit, landed, *,
                 adapted, partial) -> jax.Array:
             return coded_experts(x, (gate, up, down), sizes, compute, implementation, precision, activation,
@@ -226,15 +227,15 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         return valued(source, table, by, kernels, group_sizes, scatter=scatter, adapted=adapted, given=x)
 
 
-def _block_shares(kernels: tuple) -> tuple | None:
+def _block_shares(kernels: tuple, precision: PrecisionLike) -> tuple | None:
     """How a mesh splits a gated layer's MXFP8 banks where each device's share of the hidden features is whole
     blocks of the format, each coded under a scale of its own whatever the others hold
-    (`expert_shares.gated_shares`); None elsewhere. An NVFP4 row's codes follow the largest of its whole
-    hidden row, which no share holds."""
+    (`expert_shares.gated_shares`, its products declared at `precision`); None elsewhere. An NVFP4 row's codes
+    follow the largest of its whole hidden row, which no share holds."""
     stacks = [kernel.stack if isinstance(kernel, Layered) else kernel for kernel in kernels]
     if len(kernels) != 3 or not all(isinstance(stack, formats.MxFp8Bank) for stack in stacks):
         return None
-    shares = gated_shares(*kernels)
+    shares = gated_shares(*kernels, precision=precision)
     if shares is None or not shares[-1].depth:
         return None
     return shares if whole_blocks(shares[-1], stacks[-1].shape[-2], MXFP8.depth) else None

@@ -116,6 +116,7 @@ from .expert_routes import (
     gathered,
     input_operands,
     row_order,
+    rows_placed as rows_placed,
     slot_tokens,
     weighed_by,
     weighs_hidden,
@@ -781,7 +782,7 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
             return _scattered(ruled_product(_whole_rows(x, compute), matrices[0], group_sizes, compute,
                                             precision, bias=bias, row_scales=row_scales, wide=wide), scatter)
     if (group_sizes is not None and weight_axes is not None
-            and (shares := bank_shares(kernel, weight_axes)) is not None):
+            and (shares := bank_shares(kernel, weight_axes, precision=precision)) is not None):
         def projected(x, kernels, sizes, landed, bias):
             (share,) = kernels
             return expert_projection(x, share, sizes, compute, implementation, precision, bias=bias,
@@ -947,11 +948,11 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
         compute, paired = _paired(x, gate, up, dtype)
         owned = ruled((gate, up, down))
     if (scales is None and noted is None and not owned
-            and (shares := gated_shares(gate, up, down)) is not None):
+            and (shares := gated_shares(gate, up, down, precision=precision)) is not None):
         return _gated_on_shares(
             shares, x, gate, up, down, group_sizes, compute, implementation, precision,
             activation, limit, scatter, adapted=adapted, partial=partial)
-    if paired is not None and bank_shares(gate, EXPERT_AXES['gate_proj']) is not None:
+    if paired is not None and bank_shares(gate, EXPERT_AXES['gate_proj'], precision=precision) is not None:
         paired = None
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
     hook = None if separate_activation(activation) else gated_hook(activation, limit)
@@ -1588,27 +1589,22 @@ def expert_bank(axes: LogicalAxes | None) -> bool:
     return axes is not None and len(axes) == 3 and axes[0] == 'exp'
 
 
-def _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes, *,
+def _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes, ordinals, *,
                     groups: int, gathered_project, combined: bool, dropped: bool, mesh,
                     outer_rows: RowPlacement) -> Projected:
-    with with_row_axes(outer_rows.varying, replicated=outer_rows.replicated):
-        placed = None if mesh.empty or not mesh.explicit_axes else explicit_placement(jax.typeof(x))
-        if placed is not None:
-            lead = (*placed.spec.partitions, *(None,) * x.ndim)[:x.ndim - 1]
-            out_spec = P(*lead, None) if combined else P(*lead, None, None)
-
-            def init_local(rows_in, routed_indices, params_in, weights_in, initial_in, sizes_in):
-                return _sorted_locally(
-                    project, rows_in, routed_indices, params_in, weights_in, num_experts=groups,
-                    gathered_project=gathered_project, sizes=sizes_in, combined=combined,
-                    dropped=dropped, initial=initial_in)
-
-            return jax.sharding.auto_axes(
-                axes=mesh.explicit_axes, out_sharding=(out_spec, P()),
-            )(init_local)(x, indices, parameters, input_weights, initial, sizes)
+    def local(x, indices, parameters, input_weights, initial, sizes, ordinals):
         return _sorted_locally(project, x, indices, parameters, input_weights, num_experts=groups,
                                gathered_project=gathered_project, sizes=sizes, combined=combined,
-                               dropped=dropped, initial=initial)
+                               dropped=dropped, initial=initial, ordinals=ordinals)
+
+    operands = (x, indices, parameters, input_weights, initial, sizes, ordinals)
+    with with_row_axes(outer_rows.varying, replicated=outer_rows.replicated):
+        placed = None if mesh.empty or not mesh.explicit_axes else explicit_placement(jax.typeof(x))
+        if placed is None:
+            return local(*operands)
+        lead = (*placed.spec.partitions, *(None,) * x.ndim)[:x.ndim - 1]
+        out_spec = P(*lead, None) if combined else P(*lead, None, None)
+        return jax.sharding.auto_axes(axes=mesh.explicit_axes, out_sharding=(out_spec, P()))(local)(*operands)
 
 
 def _dispatch_inner[Parameters](
@@ -1656,8 +1652,11 @@ def _dispatched[Parameters](
     shards = math.prod(mesh.shape[axis] for axis in axes)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
     all_manual = set(mesh.axis_names) <= set(mesh.manual_axes)
+    depths = [jnp.shape(leaf.stack if isinstance(leaf, Layered) else leaf)[-2] for leaf, each in zip(
+        jax.tree.leaves(parameters, is_leaf=_layered), parameter_axes, strict=True) if expert_bank(each)]
     if not exchanging and (initializing or mesh.empty or all_manual):
-        return _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes,
+        ranked = held_places(None, x.shape[:-1], (), None, x.dtype, depths, outer_rows)
+        return _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes, ranked,
                                groups=groups, gathered_project=gathered_project, combined=combined,
                                dropped=capacity is not None, mesh=mesh, outer_rows=outer_rows)
     positions = ('activation_batch', 'activation_length')[:x.ndim - 1]
@@ -1667,15 +1666,14 @@ def _dispatched[Parameters](
     (x, indices, input_weights, initial), (tokens, routing) = held_rows.operands, held_rows.mapped
     split = spec_axes(tokens)
     order = row_order(tokens, x.shape[:-1], mesh)
-    depths = [jnp.shape(leaf.stack if isinstance(leaf, Layered) else leaf)[-2] for leaf, each in zip(
-        jax.tree.leaves(parameters, is_leaf=_layered), parameter_axes, strict=True) if expert_bank(each)]
-    ordinals = held_places(held_rows, routed_positions, order, axes if exchanging else None, x.dtype, depths)
+    ordinals = held_places(held_rows, routed_positions, order, axes if exchanging else None, x.dtype, depths,
+                           outer_rows)
     # A pipeline's vmapped stage dimension must be manual. With one stage
     # there is no pipeline or corresponding cotangent reduction.
     if pipeline_stages() > 1 and STAGE_AXIS not in mesh.manual_axes:
         split.add(STAGE_AXIS)
     if not split and mesh.size > 1:
-        return _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes,
+        return _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes, ordinals,
                                groups=groups, gathered_project=gathered_project, combined=combined,
                                dropped=capacity is not None, mesh=mesh, outer_rows=outer_rows)
     manual = held_manual(split)  # The one set the parameters' specs, operands' placement and map read.
