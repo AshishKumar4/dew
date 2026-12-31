@@ -809,16 +809,22 @@ def test_an_interrupt_at_each_point_of_a_main_threads_wait_on_a_prefetch_leaves_
             self.release = release
 
         def __next__(self):
-            self.release.wait(60)
+            self.release.wait()
             return super().__next__()
+
+    def released(release: threading.Event, over: threading.Event, waited: list[bool]) -> None:
+        waited.append(once_waiting(release.set, over))
 
     landing = 0
     while True:
-        release, over = threading.Event(), threading.Event()
+        release, over, waited = threading.Event(), threading.Event(), list[bool]()
         stream = DevicePrefetchIterator(Late(release), mesh)
-        threading.Thread(target=once_waiting, args=(release.set, over), daemon=True).start()
+        releasing = threading.Thread(target=released, args=(release, over, waited), daemon=True)
+        releasing.start()
         interrupted = interrupted_at(landing, waiting, next, stream)
         over.set()
+        releasing.join(60)
+        assert waited == [True], f"the wait at {landing} blocked where no interrupt reaches it"
         assert _waits.installed() is None, f"an interrupt at {landing} left a wake installed"
         next(stream)
         stream.close(timeout=30)
