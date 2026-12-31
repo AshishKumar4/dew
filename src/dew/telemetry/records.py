@@ -177,7 +177,7 @@ class StepCompiled:
     memory: JSON = None
     plan: JSON = None
     signature: str | None = None
-    """The digest of the batch signature it was compiled for (`dew.training.trainer.signature_digest`), by
+    """The digest of the batch signature it was compiled for (`dew.training._fit.signature_digest`), by
     which a profile window that ran it names it (`ProfileTraced.signature`)."""
 
 

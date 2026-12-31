@@ -10,6 +10,7 @@ import dataclasses
 import datetime
 import functools
 import gc
+import hashlib
 import json
 import logging
 import math
@@ -195,6 +196,13 @@ class Scoring(NamedTuple):
     """Whether each of the run's `best` policies ranks the step's evaluation."""
     stops: bool
     """Whether the run's `stop` counts it."""
+
+
+def signature_digest(signature: Hashable) -> str:
+    """The digest of a step's batch signature (`batch_signature`, keyed by its phase's passes), which names
+    the step compiled for it in a run's records (`StepCompiled.signature`, `ProfileTraced.signature`),
+    computed once a compile."""
+    return hashlib.sha256(repr(signature).encode()).hexdigest()[:16]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -728,7 +736,7 @@ class FitRun:
     start_compiling: tuple[Start, Compiling | None] | None = None
     """The in-flight initializer, transferred to placement or dropped if the run changes layout."""
     signatures: dict[Hashable, str] = dataclasses.field(default_factory=dict)
-    """Each batch signature's digest the run compiled a step for (`dew.training.trainer.signature_digest`),
+    """Each batch signature's digest the run compiled a step for (`signature_digest`),
     computed as it compiled."""
     launched: dict[Hashable, LaunchedStep] = dataclasses.field(default_factory=dict)
     """What each step the run compiled launches, by its batch signature (`launched_step`), read beside its

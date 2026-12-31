@@ -425,12 +425,14 @@ def test_a_local_save_a_second_handle_chose_stands_whole_until_its_read_ends(tmp
             asked.set()
         return flock(fd, operation)
 
+    def chose_and_restored(_) -> None:
+        chosen.set()
+        outcome.append(asked.wait(30))
+        restored, _ = reader.restore(state, 2)
+        outcome.append(int(restored.step))
+
     def reading() -> None:
-        with selecting(reader):
-            chosen.set()
-            outcome.append(asked.wait(30))
-            restored, _ = reader.restore(state, 2)
-            outcome.append(int(restored.step))
+        selecting(reader, chose_and_restored)
 
     monkeypatch.setattr(fcntl, "flock", flocking)
     thread = threading.Thread(target=reading)
@@ -763,10 +765,10 @@ def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_t
     # its word: its close raises it, the deletion let go on both, and both close again together.
     late = run_pool("late_interrupt", tmp_path / "late", 2, script=ROOM_WORKER, devices=1, timeout=300)
     assert late == [{"raised": "KeyboardInterrupt"}, {"raised": None}], late
-    # An interrupt arriving on process 0 as the pool agrees a cut: it lands once its handle, as its peer's,
-    # reads each step the cut kept by the items kept, from what it holds.
+    # An interrupt arriving on process 0 as the pool agrees a wait's cut: it lands once its handle, as its
+    # peer's, reads each step the cut kept by the items kept, from what it holds.
     commit = run_pool("cut_commit", tmp_path / "commit", 2, script=ROOM_WORKER, devices=1, timeout=300)
-    assert commit[0]["raised"] == "KeyboardInterrupt", commit
+    assert [report["raised"] for report in commit] == ["KeyboardInterrupt", None], commit
     for report in commit:
         kept = {step: [items, True] for step, items in report["cut"].items()}
         assert report["cut"] and report["read"] == kept, commit

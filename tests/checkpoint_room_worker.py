@@ -501,19 +501,32 @@ def late_interrupt(args) -> dict:
 
 
 def cut_commit(args) -> dict:
-    """Two processes saving every step of a fit, keeping their older steps' weights alone, an interrupt
-    arriving on process 0 as the pool agrees its projection's first cut, held to the cut's hold's end:
-    reports the failure each process's run raised, the cut, and the items its handle then reads each step the
-    cut kept by, and whether it reads them from what it holds (the review of row 21477's fix: the interrupt
-    landed as the hold ended, the handle still reading each step by the items its deletion takes)."""
+    """Two processes saving two steps, keeping their older steps' weights alone, each step's items held as the
+    handle reads them (`kept`), then waiting for the saves, whose projection cuts the older step: an
+    interrupt arrives on process 0 as the pool agrees that cut, held to the cut's hold's end. Reports what
+    each process's wait raised, the cut, and the items its handle then reads each step the cut kept by, and
+    whether it reads them from what it holds (the review of row 21477's fix: the interrupt landed as the hold
+    ended, the handle still reading each step by the items its deletion takes)."""
+    import dataclasses
     import signal
 
     import jax
-    from affine_run import Regression
+    import optax
+    from affine_run import BATCH, Counting, Regression
 
     import dew.checkpoints as checkpointing
     from dew.checkpoints import Checkpoints, Keep
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
 
+    # Each process's share of a batch of `BATCH` rows.
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints = Checkpoints(str(args.out.parent / "run"), keep=Keep(latest=1, every=1, weights_only=True))
+    first = int(state.step)
+    checkpoints.save(first, state)
+    checkpoints.save(first + 1, dataclasses.replace(state, step=state.step + 1))
+    checkpoints.kept()
     agreed, cut = checkpointing.agreed_values, {}
 
     def agreeing(phase, operation, said):
@@ -525,15 +538,14 @@ def cut_commit(args) -> dict:
         return values
 
     checkpointing.agreed_values = agreeing
-    checkpoints = Checkpoints(str(args.out.parent / "run"), keep=Keep(latest=1, every=1, weights_only=True))
     raised = None
     try:
-        fitted(checkpoints, Regression(), steps=4)
+        checkpoints.wait()
     except BaseException as failure:  # the interrupt's outcome is the report
         raised = type(failure).__name__
     finally:
         checkpointing.agreed_values = agreed
-    read = {step: [list(checkpoints._payloads(int(step))), int(step) in checkpoints._committed]
+    read = {step: [list(checkpoints._payloads(int(step))), checkpoints._known(int(step)) is not None]
             for step in cut}
     checkpoints.close()
     return {"raised": raised, "cut": cut, "read": read}

@@ -27,6 +27,7 @@ from dew._coordination import (
     seen_by_every_process,
 )
 from dew._files import is_uri
+from dew._interrupts import interrupts_held_but
 from dew._records import JSON, json_value, record
 from dew.checkpoints._state_trees import _item_metadata
 from dew.mesh import LogicalAxes
@@ -131,9 +132,9 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
     through placing its arrays, and the choice: its local saves stand as they were chosen
     (`Checkpoints.standing`) until the scope closes, as a fit closes it once placed (`Trainer._started_fit`).
     Nested readers borrow that scope and its choice. Entered and left within its owner's hold, the owner's
-    work alone let in (`interrupts_held_but`: `Trainer._fit`, `Trainer.place`, `TrainerConfig._read`; a fit
-    closes it as it starts within one, `Trainer._started_fit`), so the scope is taken, published with what
-    lets it go, and let go whole however its owner ends (the review of the swept reads' fix)."""
+    work alone let in (`selecting`: `Trainer._fit`, `Trainer.place`; `TrainerConfig._read`; a fit closes it
+    as it starts within one, `closed`), so the scope is taken, published with what lets it go, and let go
+    whole however its owner ends (the review of the swept reads' fix)."""
     if (reading := checkpoints._reading_resume) is not None:
         yield reading[1], reading[0]
         return
@@ -149,15 +150,21 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
         yield scope, selected
 
 
-@contextlib.contextmanager
-def selecting(checkpoints: Checkpoints | None) -> Iterator[contextlib.ExitStack]:
-    """`chose`'s scope, where a run reads `checkpoints`; a scope of its own where it reads none."""
+def selecting[T](checkpoints: Checkpoints | None, work: Callable[[contextlib.ExitStack], T]) -> T:
+    """`work` given `chose`'s scope, where a run reads `checkpoints`, or a scope of its own where it reads
+    none, entered and left within a hold, `work` alone let in (`interrupts_held_but`), so the choice and its
+    saves' scope stand whole however `work` ends (the review of the swept reads' fix)."""
     if checkpoints is None:
-        with contextlib.ExitStack() as scope:
-            yield scope
-        return
-    with chose(checkpoints) as (scope, _):
-        yield scope
+        with interrupts_held_but() as let, contextlib.ExitStack() as scope:
+            return let(lambda: work(scope))
+    with interrupts_held_but() as let, chose(checkpoints) as (scope, _):
+        return let(lambda: work(scope))
+
+
+def closed[T](scope: contextlib.ExitStack, work: Callable[[], T]) -> T:
+    """`work` let in, then `scope` closed held, as a fit closes its resume's choice at its start (`chose`)."""
+    with interrupts_held_but() as let, scope:
+        return let(work)
 
 
 def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:
