@@ -569,6 +569,46 @@ def test_experts_an_expert_axis_splits_compute_over_rows_every_device_holds_as_o
 
 
 @OWN_EXPERTS
+def test_experts_scaling_their_inputs_over_rows_every_device_holds_sum_a_tokens_routes_wide(axes):
+    """A global dispatch scaling its inputs by their routing weights (`scale_inputs`), four routes a token,
+    run on each device's own experts (`own_experts.OwnExperts`): a token's routes' cotangents are summed
+    into it wide (`expert_routes._routes`), as one device's product sums them, never scattered into it in
+    bfloat16, which loses its three routes through experts a 2**-9 of its first's (row 21733), alone, beside
+    a tensor axis or beside fsdp."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.training import MeshSpec
+
+    experts, width, hidden, tokens = 8, 64, 128, _own_rows(axes, 31)
+    rng = np.random.default_rng(0x733)
+    layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global", scale_inputs=True)
+    x = jnp.asarray(rng.normal(size=(tokens, width)), jnp.bfloat16)
+    # Each token's first route on the first device, its other three on the second.
+    ids = jnp.asarray(np.tile([0, 4, 5, 6], (tokens, 1)), jnp.int32)
+    weights = jnp.ones((tokens, 4), jnp.float32)
+    params = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))["params"]
+    # Experts 4 to 6 expert 0's, their outputs a 2**-9 of its.
+    params = {name: {"kernel": bank["kernel"].at[4:7].set(
+        bank["kernel"][0] * (2.0**-9 if name == "down_proj" else 1.0))} for name, bank in params.items()}
+
+    def pulled(params, x):
+        out, pull = jax.vjp(lambda x: layer.apply({"params": params}, x, weights, ids), x)
+        return pull(out * 2.0**6)[0]
+
+    whole = jax.jit(pulled)(params, x)
+    mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split = jax.jit(pulled)(params, x)
+    # A tensor axis's shares add their sums in another order, a bfloat16 step of an entry their cancellation
+    # leaves small, far within the step of a row's largest that a token's lost routes take.
+    assert_rows_near(np.asarray(split, np.float32), np.asarray(whole, np.float32), "the input's gradient",
+                     scaled=2.0**-12)
+
+
+@OWN_EXPERTS
 @pytest.mark.parametrize("top_k", [1, 4])
 def test_experts_over_rows_every_device_holds_add_the_fewest_bytes_across_their_owners(top_k, axes):
     """A global dispatch's own experts (`own_experts.OwnExperts`) under a combined dispatch: the devices add

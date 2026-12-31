@@ -25,7 +25,7 @@ from dew.mesh import STAGE_AXIS, logical_spec, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
-from .kernels.combined import Combined, summed_routes, weighted
+from .kernels.combined import Combined, combined_dtype, summed_routes, weighted
 from .kernels.grouped_rows import Gather, gather_rows, rows_taken_oob
 from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
 from .precision import at_least_fp32, rounded_operand, widened
@@ -289,8 +289,7 @@ def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array
     del order
     place, initial = (rest[1], rest[2:]) if padded else (None, rest)
     table = _combined_table(projected, inverse, weights.shape, place)
-    out_dtype = (at_least_fp32(projected.dtype, weights.dtype, *(each.dtype for each in initial)) if wide
-                 else None)
+    out_dtype = combined_dtype(projected, weights, next(iter(initial), None)) if wide else None
     return weighted(projected, table, weights, *initial, out_dtype=out_dtype, oob_fill=padded)
 
 
