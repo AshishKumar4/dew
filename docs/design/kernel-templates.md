@@ -574,7 +574,6 @@ Attention runs on Rime's launches: `rime.attention` (forward, backward and its `
 |---|---|---|
 | `rime` | the GPU default where no reference measured ahead of it takes the call, and on every generation measured against none | — |
 | `flash` (FA2/FA3 wheel), `flash_inference` (its forward beside Rime's backward) | reference; sm8x's and sm9x's default where it takes the call (`REFERENCES`); declared receipt cells | `flash_attention`, `FLASH_SUPPORTS`, `flash_architectures`/`flash_built_for`, `FLASH_PACKED_SEGMENTS`, the dew_flash_attn wheel and its build. |
-| `triton` (tokamax Triton, reverse only) | reference | `triton_attention`, `TRITON_SUPPORTS`. |
 | `cudnn`, `cudnn_inference` (its forward beside Rime's backward) | reference; sm10x's default where it takes the call and the program is one host's own (`REFERENCES`, `_held_to_one_gpu`); declared receipt cells | `cudnn_attention`, `CUDNN_SUPPORTS`, `mask_kernel`, `kernel_for_materialized_mask`, `one_head_width`, `cudnn_max_head_dim`. |
 | `tpu` (Splash, Pallas flash) | a TPU's kernel; Rime claims no TPU | — |
 | `xla` (jax.nn) | the CPU's, fp32's declared GPU cells, and a call Rime's requirements refuse, its refusal on its route | — |

@@ -45,8 +45,8 @@ and Dew logs a warning.
 
 `import dew` also makes the JAX user contexts the kernel autotuner and kernel
 choices key traces on (`dew._cache.KERNEL_TUNES`, `KERNEL_PINS`,
-`KERNEL_CHOICES`), and tokamax's, by importing it: JAX makes one only beside no
-other JAX call, so before any thread starts or any trace imports tokamax.
+`KERNEL_CHOICES`): JAX makes one only beside no other JAX call, so before any
+thread starts.
 
 `import dew` leaves the process's loggers alone and asks nothing of its
 hardware. Dew's log handler, and the refusal of a machine with an NVIDIA GPU

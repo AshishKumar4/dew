@@ -161,10 +161,8 @@ def _operand(value):
     from jax._src.state import types as state
 
     from dew.nn import derivative_kinds as marks
-    from dew.nn.kernels import options
 
-    if value is UNSPECIFIED or options.unconfigured(value):
-        # An equation traced under tokamax's unset configuration (its `user_context`) as under none.
+    if value is UNSPECIFIED:
         return ()
     if value is jax_config.config_ext.unset:
         # A config an equation's context holds unset (`_keys.context_key`), as a price states it.

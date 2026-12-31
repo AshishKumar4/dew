@@ -33,7 +33,6 @@ from dew.telemetry import derivations
 from dew.telemetry.instrumentation import LAUNCH
 
 if TYPE_CHECKING:
-    import tokamax
     from jax.extend import core as jax_core
 
     from dew.nn.kernels import targets
@@ -42,6 +41,7 @@ if TYPE_CHECKING:
     from dew.nn.kernels.lowered import KernelCall
     from dew.nn.kernels.options import KernelContext, PriceContext
     from dew.nn.kernels.report import _AsideLaunch
+    from dew.nn.kernels.tuning import BoundArguments
 
 _log = logging.getLogger("dew.kernels")
 
@@ -205,7 +205,7 @@ class Miss:
         return f"uses {self.spilled} bytes of stack per thread"
 
 
-def _identity(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget | None, *,
+def _identity(op, arguments: BoundArguments, target: targets.GpuTarget | None, *,
               context: KernelContext | None = None) -> str:
     """A launch's identity apart from its config, portable where its caller is: its op as its picks name it
     (`tuning._identity`) and its arguments exactly, its arrays by shape, dtype and a host one's values (no key
@@ -281,7 +281,7 @@ def refusals_of(identity: str) -> frozenset[tuple[Hashable, frozenset[Refused]]]
         return found
 
 
-def refusals_at(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget | None
+def refusals_at(op, arguments: BoundArguments, target: targets.GpuTarget | None
                 ) -> frozenset[tuple[Hashable, frozenset[Refused]]]:
     """Each config a compile of this process refused `op`'s launch of `arguments` on `target` at, with the
     kernels refused there and their roles (`refusals_of` of its identity, its cached snapshot as is): the one
@@ -296,7 +296,7 @@ def _refused_kernels(found: frozenset[tuple[Hashable, frozenset[Refused]]], conf
     return next((kernels for refused_config, kernels in found if refused_config == config), frozenset())
 
 
-def refused(op, arguments: tokamax.BoundArguments, config: Hashable,
+def refused(op, arguments: BoundArguments, config: Hashable,
             target: targets.GpuTarget | None) -> bool:
     """Whether a compile of this process refused `op`'s launch of `arguments` at `config` on `target`: a
     kernel of it spilled or serialized its warpgroup MMAs (`refused_at`). A template's legality reads it, so
@@ -304,7 +304,7 @@ def refused(op, arguments: tokamax.BoundArguments, config: Hashable,
     return bool(refused_at(op, arguments, config, target))
 
 
-def refused_at(op, arguments: tokamax.BoundArguments, config: Hashable,
+def refused_at(op, arguments: BoundArguments, config: Hashable,
                target: targets.GpuTarget | None) -> frozenset[str]:
     """The names of `op`'s kernels a compile of this process refused at `config` for `arguments` on `target`
     (`Binary.refused`: spilling, or their warpgroup MMAs serialized): a launch of several kernels steps
@@ -317,7 +317,7 @@ def names(kernels: Iterable[Refused]) -> frozenset[str]:
     return frozenset(kernel for kernel, _ in kernels)
 
 
-def spilled_in(op, arguments: tokamax.BoundArguments, config: Hashable,
+def spilled_in(op, arguments: BoundArguments, config: Hashable,
                target: targets.GpuTarget | None) -> dict[str, tuple[str, ...]]:
     """The roles each of `op`'s kernels a compile refused at `config` for `arguments` spilled in, by kernel
     name, as its refusal (`Refused`) states them: what a launch's ladder steps it by (row 6744). A kernel
@@ -337,7 +337,7 @@ def spilled(binaries: Iterable[Binary]) -> dict[str, tuple[str, ...] | None]:
     return dict(_joined((binary.kernel, binary.spilled_in) for binary in binaries))
 
 
-def refuse_launch(op, arguments: tokamax.BoundArguments, config: Hashable, kernels: Spilled) -> None:
+def refuse_launch(op, arguments: BoundArguments, config: Hashable, kernels: Spilled) -> None:
     """`op`'s launch of `arguments` at `config` refused in this context, as a compile finding `kernels`
     spilling refuses it (`settled`), so its derivation takes the next config: a compile gate's refusal,
     which compiles a launch apart from `compiled`."""
@@ -357,7 +357,7 @@ def _refusal(kernels: Spilled) -> frozenset[Refused]:
     return frozenset((kernel, roles.get(kernel)) for kernel in kernels)
 
 
-def keep_refusal(op, arguments: tokamax.BoundArguments, config: Hashable) -> None:
+def keep_refusal(op, arguments: BoundArguments, config: Hashable) -> None:
     """`op`'s launch of `arguments` refused at `config` kept, in this context's registry: its derivation
     offers that config again past its refusal (`tuning.KernelOp.keeps`), so no program is traced or lowered
     afresh for it, its compile keeping its spill as a miss not stepped (`settled`). Keyed as `refuse_launch`
