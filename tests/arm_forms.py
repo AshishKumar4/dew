@@ -20,6 +20,8 @@ from arm_arithmetic import Unrewritten, Written, as_written, once, shared, unrew
 from check1_judge import SWITCHED
 from check1_wire import CENSUS, DRAWS
 
+from dew import _cache
+
 
 def _stack_draws(trees):
     """A draw's leaves of each window stacked on a new leading axis. A JAX array or Python scalar stacks
@@ -238,9 +240,12 @@ def as_recorded[Arm: Callable](fn: Arm, pilots: range | None = None) -> Arm:
 
 
 
-HELD: contextvars.ContextVar[Callable | None] = contextvars.ContextVar("held", default=None)
+HELD: contextvars.ContextVar[Callable | None] = _cache.untraced(
+    contextvars.ContextVar("held", default=None))
 """The site's `held` (`reference_error.assert_as_exact`), called on every result of Dew's arm a draw of it
-makes (`_drawn`), wherever check 1 draws it: a stage, a sizing, a map task, a prepared run."""
+makes (`_drawn`), wherever check 1 draws it: a stage, a sizing, a map task, a prepared run. No trace reads
+it, as it is stated (`_cache.untraced`): Dew's kernels priced and lowered under a variable it knows nothing
+of are every process's own, their names in the program among them, which no compile cache then serves."""
 
 
 @contextlib.contextmanager

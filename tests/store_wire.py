@@ -7,12 +7,15 @@ import contextlib
 import contextvars
 from collections.abc import Iterator
 
+from dew import _cache
+
 COMPILED: contextvars.ContextVar = contextvars.ContextVar("truths_ahead_store", default=None)
 """The store open (`truths_ahead.compiled_truths`, a `truths_ahead.CompiledTruths`), None outside one."""
 
-SITE_IN_PROGRESS: contextvars.ContextVar[str | None] = contextvars.ContextVar("truths_ahead_site",
-                                                                              default=None)
-"""The label of the check-1 site whose truths are computed (`judged`), None outside one."""
+SITE_IN_PROGRESS: contextvars.ContextVar[str | None] = _cache.untraced(
+    contextvars.ContextVar("truths_ahead_site", default=None))
+"""The label of the check-1 site whose truths are computed (`judged`), None outside one. No trace reads it
+(`_cache.untraced`), so what one site traces serves the next."""
 
 AT_RUN_CELL: contextvars.ContextVar[str | None] = contextvars.ContextVar("truths_ahead_at_run_cell",
                                                                          default=None)
