@@ -386,10 +386,11 @@ def reapplied(name: str) -> bool:
     """Whether a forked worker's environment may hold variable `name` apart from its server's (`REAPPLIED`):
     one of those, or one of Dew's own, which Dew reads where it uses it (`dew._environment.read`: a test's own
     rung records, data cache and Hub answers, `lane_environment.per_test_settings`; a pool's place), but the
-    policy flags `import dew` marks as its own as it imports (`dew._devices.APPLIED`) and what a server CI's
-    test cache follows reads as it starts (tools/armada/followed.py's `DEW_EXECUTED_CHILDREN`): unfollowed, it
-    leaves the file whose workers it forks no key, and the file runs in every train."""
-    return name in REAPPLIED or (name.startswith("DEW_") and name != "DEW_XLA_POLICY_APPLIED"
+    policy flags `import dew` marks as its own as it imports (`dew._devices.APPLIED`, `POLICY_FLAGS`) and
+    what a server CI's test cache follows reads as it starts (tools/armada/followed.py's
+    `DEW_EXECUTED_CHILDREN`): unfollowed, it leaves the file whose workers it forks no key, and the file runs
+    in every train."""
+    return name in REAPPLIED or (name.startswith("DEW_") and not name.startswith("DEW_XLA_POLICY_")
                                  and not name.startswith("DEW_EXECUTED_"))
 SERVERS = 6
 """The fork servers kept at most: each holds what it imported, which every worker it forks shares."""
