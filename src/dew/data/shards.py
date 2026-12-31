@@ -19,7 +19,7 @@ from dew import _position
 from dew._records import boolean, integer, integers, listed, record
 
 from .dataset import LONG_RUN, DataPartition, Loading, logged_run, restore_parent
-from .mixing import ADVANCING, READ, Parts, frontier, opened, reached
+from .mixing import ADVANCING, READ, STOOD, Parts, frontier, opened, reached, stood
 from .sources.base import IndexedShards, Shard, ShardManifest, ShardOpener, ShardRows
 
 if TYPE_CHECKING:
@@ -317,6 +317,9 @@ class _SequentialIterator(grain.DatasetIterator):
         # (`ADVANCING`), as a repeat's rewind marks it (`dew.data.mixing.opened`).
         self._last: dict[str, Parts] = {}
         self._advancing = False
+        # The whole position of each place that opens again where it stood (`STOOD`), as it ended or a
+        # repeat's rewind closed it, by its place.
+        self._stood: dict[str, Parts] = {}
         # Each place's records by index, read as a window asks for them (`window`), by its place: none holds
         # its file open between reads (`ShardRows`).
         self._indexed: dict[Hashable, ShardRows | None] = {}
@@ -383,20 +386,25 @@ class _SequentialIterator(grain.DatasetIterator):
         # Each place read to its end, then the next opened, until the last ends.
         while self.place < len(self.places):
             if self.rows is None:
-                last = self._last.get(str(self.place))
-                self.rows = opened(iter(self.reader(self.places[self.place])), last, self._advancing)
+                last, place = self._last.get(str(self.place)), str(self.place)
+                self.rows = opened(iter(self.reader(self.places[self.place])), last, self._advancing,
+                                   self._stood.pop(place, None))
             row = next(self.rows, _ENDED)
             if row is not _ENDED:
                 return row
-            if (passes := reached(self.rows.get_state())) is not None:
+            ended = self.rows.get_state()
+            if (passes := reached(ended)) is not None:
                 self._last[str(self.place)] = passes
+                if stood(passes):
+                    self._stood[str(self.place)] = ended
             self.rows.close()
             self.rows, self.place = None, self.place + 1
         raise StopIteration
 
     def get_state(self) -> Mapping[str, object]:
         rows = None if self.rows is None else self.rows.get_state()
-        return {"place": self.place, "rows": rows, READ: self._read(rows), ADVANCING: self._advancing}
+        return {"place": self.place, "rows": rows, READ: self._read(rows), ADVANCING: self._advancing,
+                **({STOOD: dict(self._stood)} if self._stood else {})}
 
     def _read(self, rows: Mapping[str, object] | None = None) -> Mapping[str, Parts]:
         """What each place reached when last read (`READ`), the open place's as `rows`, its position, or as it
@@ -413,6 +421,8 @@ class _SequentialIterator(grain.DatasetIterator):
         read = record(position.get(READ) or {}, "a sequential read's places read")
         self._last = {place: record(passes, "a place's passes read") for place, passes in read.items()}
         self._advancing = bool(position.get(ADVANCING, False))
+        held = record(position.get(STOOD) or {}, "a sequential read's parts stood")
+        self._stood = {place: record(part, "a place's position stood") for place, part in held.items()}
         rows = position["rows"]
         if rows is not None:
             self.rows = iter(self.reader(self.places[self.place]))

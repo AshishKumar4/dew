@@ -8,12 +8,13 @@ import logging
 import sys
 from collections.abc import Sequence, Set
 
+import grain.experimental as gx
 import grain.python as pygrain
 
 from dew._records import integer
 from dew.data.analysis import _identity, _volatile
 from dew.data.handoff import _Barren
-from dew.data.mixing import PASS, Streak, passed, rewound, sliced
+from dew.data.mixing import CUT, PASS, Streak, passed, rewound, sliced
 from dew.data.ordering import PassRows
 from dew.data.pipeline import (
     Artifact,
@@ -133,6 +134,32 @@ class IndexedStreamIterator(pygrain.DatasetIterator):
     def set_state(self, state) -> None:
         self._view.number = integer(state.get(PASS, 0), "a pass of indexed rows")
         self._rows.set_state(state)
+
+
+class Cut(gx.LimitIterDataset):
+    """A stream cut to its first `count` rows (`Limit`), as Grain's limit cuts it, its position saying so
+    beside Grain's (`CUT`): where what it cuts never ends, a repeat reading each pass as its own restarts its
+    count and reads what it cuts on (`dew.data.mixing.rewound`, `dew.data.mixing.opened`)."""
+
+    def __iter__(self) -> pygrain.DatasetIterator:
+        return CutIterator(super().__iter__())
+
+
+class CutIterator(pygrain.DatasetIterator):
+    """Grain's limit's read (`Cut`) and its position, which names it a cut."""
+
+    def __init__(self, limited: pygrain.DatasetIterator):
+        super().__init__(limited)
+        self._limited = limited
+
+    def __next__(self):
+        return next(self._limited)
+
+    def get_state(self):
+        return {**self._limited.get_state(), CUT: True}
+
+    def set_state(self, state) -> None:
+        self._limited.set_state(state)
 
 
 class Passes(pygrain.IterDataset):

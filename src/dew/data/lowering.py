@@ -117,7 +117,7 @@ from dew.data.mixing import (
     mixed_indexed,
 )
 from dew.data.ordering import PassWindows, Places, Skipping, WindowShuffle
-from dew.data.passes import IndexedStream, Passes, barren_bound, moving
+from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, moving
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
@@ -1991,7 +1991,7 @@ class _Build:
             if not isinstance(rows, pygrain.MapDataset):
                 raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} needs an indexed pipeline")
         elif isinstance(stage, Limit):
-            rows = gx.LimitIterDataset(_as_iter(rows, self.loading), stage.count)
+            rows = Cut(_as_iter(rows, self.loading), stage.count)
         elif isinstance(stage, Prefetch):
             rows = gx.ThreadPrefetchIterDataset(
                 _as_iter(rows, self.loading), prefetch_buffer_size=stage.buffer
