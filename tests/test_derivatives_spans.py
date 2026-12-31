@@ -500,13 +500,14 @@ def test_a_linear_map_a_suspended_backward_makes_transposes_past_its_call_with_q
 
 
 _HALF_IMPORTED = """
-import importlib, importlib.abc, importlib.machinery, json, sys, threading
+import builtins, importlib, importlib.abc, importlib.machinery, json, sys, threading
 import jax.numpy as jnp
 import dew
+from dew.nn.qwix_rules import interception_token
 
 assert "qwix" not in sys.modules
 entered, reached, ended = threading.Event(), threading.Event(), []
-asked = importlib.import_module
+asked, imports = importlib.import_module, builtins.__import__
 
 
 def handed(name, package=None):
@@ -514,6 +515,13 @@ def handed(name, package=None):
     if name.partition(".")[0] == "qwix":
         reached.set()
     return asked(name, package)
+
+
+def importing(name, *arguments, **keywords):
+    # This thread at the door by any other path (a kernel library's own `import qwix` within a trace).
+    if name.partition(".")[0] == "qwix" and threading.current_thread() is threading.main_thread():
+        reached.set()
+    return imports(name, *arguments, **keywords)
 
 
 class Paused(importlib.abc.MetaPathFinder):
@@ -542,13 +550,15 @@ def imported():
         ended.append(None)
 
 
-importlib.import_module = handed
+importlib.import_module, builtins.__import__ = handed, importing
 sys.meta_path.insert(0, Paused())
 importer = threading.Thread(target=imported)
 importer.start()
 entered.wait()
 half = not hasattr(sys.modules["qwix"], "active_interception_token")
 try:
+    # Qwix's token as a trace's entry fact reads it, then a plain program traced.
+    interception_token()
     out, error = [float(each) for each in dew.jit(lambda x: x * 2.0)(jnp.ones((3,), jnp.float32))], None
 except Exception as raised:
     out, error = None, repr(raised)
@@ -560,11 +570,13 @@ print(json.dumps({"half": half, "error": error, "out": out, "imported": ended}))
 
 
 def test_a_plain_program_traces_beside_another_threads_first_import_of_qwix():
-    """A plain `dew.jit` program traced, in a fresh interpreter, while another thread's first `import qwix`
-    stands paused before its package's names are bound, until the program's trace reaches the import system
-    for Qwix: its entry fact asks Qwix's providers once Qwix's package is whole (`dew._cache.qwix_module`, the
-    package imported first, which waits for the import in flight), so the program computes and the import
-    ends whole, never a half-made module's missing name raised (row 21482)."""
+    """Qwix's token read as a trace's entry fact reads it (`dew.nn.qwix_rules.interception_token`), then a
+    plain `dew.jit` program traced, in a fresh interpreter, while another thread's first `import qwix` stands
+    paused before its package's names are bound, until this thread reaches the import system for Qwix by any
+    path (the reader, or a kernel library's own `import qwix` within the trace): the token is asked of Qwix's
+    providers once its package is whole (`dew._cache.qwix_module`, the package imported first, which waits
+    for the import in flight), so the program computes and the import ends whole, never a half-made
+    module's missing name raised (row 21482)."""
     pytest.importorskip("qwix")
     from process_support import fresh
 
