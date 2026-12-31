@@ -457,15 +457,13 @@ def release() -> None:
 def interpreters_collector():
     """The collector as the interpreter starts it, nothing frozen, for a file's tests of when a run's
     collections fall, which under the suite's own (`rare_collection`) would fall in none of its steps
-    whatever Dew does. The suite's holds again for the files after it: what this one compiled is released,
-    and the rest frozen."""
+    whatever Dew does. The suite's holds again for the files after it, before what this one left is released
+    and the rest frozen (`release_compilations`, which every file's other fixtures end before)."""
     suites = gc.get_threshold()
     gc.unfreeze()
     gc.set_threshold(*rare_collection.INTERPRETERS)
     yield
     gc.set_threshold(*suites)
-    release()
-    gc.freeze()
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -478,9 +476,13 @@ def release_compilations():
     by default, and the next compile failed with "Failed to materialize
     symbols". Ubuntu 24.04 allows 1,048,576, so GitHub's runners never saw
     it; Debian and most kernels do.
+
+    What that leaves is held for the rest of the run, and frozen: pytest
+    collects twice more as the run ends, right after, and walked it all again.
     """
     yield
     release()
+    gc.freeze()
 
 
 @pytest.fixture(autouse=True)
