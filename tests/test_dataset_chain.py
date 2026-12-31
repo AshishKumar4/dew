@@ -1049,13 +1049,16 @@ class _LazyIterator(pygrain.DatasetIterator):
 
 def test_a_programs_lazy_iterator_over_a_grain_steps_draws_is_handed_its_own_position_at_each_pass():
     """A program's own iterator opening its rows at its first row, its position naming them `stream`, None
-    before (`_LazyRows`), over a stream its Grain step gives a draw a row, repeated as written: each pass's
-    rewind and a restore hand it its position as it stated it, and the read restored to a position it saved in
-    its first pass reads on as though it never stopped (the review of row 21676's fix: the carry of an elastic
-    order's draws to its stream's start was read into a program's position naming its rows `stream`)."""
+    before (`_LazyRows`), a Grain step of its own over the stream another Grain step gives a draw a row,
+    whose count that step's mark carries within the lazy iterator's `stream`, repeated as written: each
+    pass's rewind and a restore hand it its position as it stated it, and the read restored to a position it
+    saved in its first pass reads on as though it never stopped (the review of row 21676's fix: the carry of
+    an elastic order's draws to its stream's start was read into a program's position naming its rows
+    `stream`)."""
     rows = Memory([{"i": np.int64(index)} for index in range(2)])
-    chain = rows.grain(lambda read: _LazyRows(read.random_map(_drawn).map(dict)), identity="drawn-lazy@1")
-    data = compile(chain.repeat().batch(1), read="streamed", seed=0, loading=READ)
+    drawn = rows.grain(lambda read: read.random_map(_drawn).map(dict), identity="drawn-native@1")
+    data = compile(drawn.grain(_LazyRows, identity="drawn-lazy@1").repeat().batch(1), read="streamed", seed=0,
+                   loading=READ)
     with positioned(data.train) as stream:
         read = _drawn_rows(itertools.islice(stream, 6))
     with positioned(data.train) as stream:
