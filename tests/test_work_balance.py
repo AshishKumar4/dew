@@ -24,7 +24,7 @@ from resumed_support import positioned, resumed_pass
 from dew import _position
 from dew.batch import EXAMPLES_CONSUMED, SEGMENTS_FIELD, VALID_ROWS
 from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, concat, ordering, phases, text
-from dew.data.balance import _WholeBatches, balanced_order
+from dew.data.balance import _WholeBatches, _stated, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
 from dew.data.pipeline import LAID_DOCUMENTS, Mixture, Phases, Pipeline, Rejected
@@ -1406,3 +1406,14 @@ def test_a_tokenized_reads_work_is_balanced_alike_whether_its_first_slot_holds_a
 
     whole = read(documents)
     assert read([None, *documents]) == whole and len(whole) == 4, whole
+
+
+def test_a_balanced_joins_rows_hold_its_members_counts_added_as_its_own_facts_fold_them():
+    """A join of two memory reads of eight rows each: the facts the balance gives the steps past it state its
+    sixteen rows, its members' counts added, as the chain's own facts fold a join's (`dew.data.facts.folded`;
+    row 21657: the balance merged a join's facts as a mixture's, its counts not added)."""
+    from dew.data.facts import folded
+
+    rows = [{"i": np.int64(index)} for index in range(8)]
+    joined = concat([Memory(rows), Memory(rows)])
+    assert _stated(joined, ())["rows"] == folded(joined)["rows"] == 16
