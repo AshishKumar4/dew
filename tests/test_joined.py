@@ -38,6 +38,26 @@ def recipe_products(recipe: str, function, *args) -> int:
     return sum(route.choice == choice and route.kernel != "unquantized" for route in found)
 
 
+def side_by_side_products(monkeypatch, function, *args) -> set[tuple[frozenset[str], int]]:
+    """Each one product `function`'s trace over `args` (abstract) takes of several projections' kernels
+    side by side (`joined._one_product`, a recipe's or a GEMM's): the projections it holds, by name, and its
+    output's width; none where it hands them back each to its own call."""
+    from dew.nn import joined
+
+    taken, product = set(), joined._one_product
+
+    def recorded(x, projections, arranged):
+        out = product(x, projections, arranged)
+        if out is not None:
+            taken.add((frozenset(projection.name for projection in projections), out.shape[-1]))
+        return out
+
+    with monkeypatch.context() as patched:
+        patched.setattr(joined, "_one_product", recorded)
+        jax.eval_shape(function, *args)
+    return taken
+
+
 def dots(function, *args) -> int:
     """The dot products an accelerator's run of `function` executes, its sub-jaxprs' included: of each
     platform choice, the model's own products, where a CPU sums them in float64 and spreads a bias
@@ -724,9 +744,10 @@ def test_extended_side_by_side_guards_qsa_dce_unaligned_width_and_mla_overrides(
 
 
 @pytest.mark.mesh(devices=2)
-def test_extended_side_by_side_tp_kernel_and_bias_placement_guards():
+def test_extended_side_by_side_tp_kernel_and_bias_placement_guards(monkeypatch):
     """Public `CausalSelfAttention.apply` under Explicit TP (mixed mesh with `placing(layout)` active) and
-    Auto TP, its QKV+gate TP-sharded beside a replicated `index_qk_proj`, matches the single-device output
+    Auto TP takes its TP-sharded query, key, value and gate projections in one recipe product as wide as the
+    four, its replicated `index_qk_proj` in none of theirs (row 21587), matches the single-device output
     and gradients across forward/backward, and hands off cleanly when `k_eq_v=True, attention_bias=True`
     pairs equal Explicit kernels with mismatched Explicit biases."""
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -771,7 +792,15 @@ def test_extended_side_by_side_tp_kernel_and_bias_placement_guards():
     tp_params = jax.tree_util.tree_map_with_path(place_tp, plain_params)
     x_tp = jax.device_put(x_host, rep_sh)
     layout = Layout(min_shard=1)
+    together = ("q_proj", "k_proj", "v_proj", "gate_proj")
+    product = frozenset(together), sum(plain_params["params"][name]["kernel"].shape[-1] for name in together)
+
+    def joined_apart(products):
+        return product in products and not any("index_qk_proj" in names for names, _ in products)
+
     with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)), placing(layout):
+        products = side_by_side_products(monkeypatch, under_fp8(tp_layer.apply), tp_params, x_tp)
+        assert joined_apart(products), products
         (val_tp, out_tp), grads_tp = jax.jit(jax.value_and_grad(
             functools.partial(sq_loss, tp_layer), argnums=0, has_aux=True))(tp_params, x_tp)
         assert np.isfinite(np.asarray(jax.device_get(val_tp)))
@@ -791,6 +820,8 @@ def test_extended_side_by_side_tp_kernel_and_bias_placement_guards():
     auto_params = jax.device_put(plain_params, layout.shardings(auto_mesh, drawn))
     with (jax.set_mesh(auto_mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
           placing(layout)):
+        products = side_by_side_products(monkeypatch, under_fp8(tp_layer.apply), auto_params, x_host)
+        assert joined_apart(products), products
         (val_auto, out_auto), grads_auto = jax.jit(jax.value_and_grad(
             functools.partial(sq_loss, tp_layer), argnums=0, has_aux=True))(auto_params, x_host)
         assert np.isfinite(np.asarray(jax.device_get(val_auto)))
