@@ -165,7 +165,8 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     three or a `relu2` one's two. Where banks packed in the rows' own format and a GPU's launches take the
     codes themselves (`coded_launches`), they multiply those, their meaning the products of the rows' values
     (`_valued_experts`), whose every product runs apart: a run naming the grouped products apart is answered
-    there, each product then its own selector's (`generation.consumed`). Where a mesh splits MXFP8 banks into
+    there, no launch planned, each product then its own selector's (`generation.consumed`), as the layer's
+    own `implementation` names them first (`moe._named`). Where a mesh splits MXFP8 banks into
     shares of whole blocks of the hidden features, each device runs the layer over its own
     (`_block_shares`), `partial` there the axes the down product's sums are added over."""
     plain = _plain_rows(x, compute)
@@ -192,7 +193,12 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         read = None if routes is None else Gathered(tokens, routes.rows, None, by_token=routes.by_token)
         return valued(tokens, read, weights, held, sizes)
 
-    if adapted is None and len(kernels) == 3 and not separate_activation(activation):
+    with _named(implementation):
+        # A run naming the grouped products apart names the layer's composition, which its value route is
+        # (its gate, up and down each a product of its own): answered here, no launch of the layer planned,
+        # each product then its own selector's (`generation.consumed`).
+        apart = generation.kernel_named(generation.Choice.GROUPED_MATMUL) == grouped_matmul.APART.name
+    if adapted is None and len(kernels) == 3 and not separate_activation(activation) and not apart:
         down = kernels[-1]
         layered = isinstance(down, Layered)
         with projection_role("experts"), _named(implementation):
@@ -205,7 +211,6 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
                 summed=functools.partial(summed_shares, axes=partial, dtype=compute) if partial else None)
         if served is not None:
             return checkpoint_name(_scattered(_computed(served(), compute), scatter), Residual.DOWN_PROJ)
-    apart = generation.kernel_named(generation.Choice.GROUPED_MATMUL) == grouped_matmul.APART.name
     with generation.consumed(generation.Choice.GROUPED_MATMUL) if apart else contextlib.nullcontext():
         return valued(source, table, by, kernels, group_sizes, scatter=scatter, adapted=adapted, given=x)
 

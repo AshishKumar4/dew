@@ -50,7 +50,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "gemm": {
         "generation": ("sm90", "sm80"),
-        "kernel": ("rime", "apart"),
+        "kernel": ("rime",),
         "form": ("dense", "grouped"),
         "matrix": ("n-major", "k-major", "window", "ternary"),
         "hook": ("plain", "bias", "row-scale", "paired"),
