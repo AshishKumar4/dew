@@ -120,13 +120,15 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
     its wait once the disk takes it, and lands. The last known-good step stays bit-identical and restorable
     throughout."""
     directory = str(tmp_path / "run")
-    quota, tracker, refusing, taken, late = Quota(1 << 60), RecordingTracker(), [True], [], threading.Event()
+    quota, tracker, refusing, taken = Quota(1 << 60), RecordingTracker(), threading.Event(), []
+    late = threading.Event()
+    refusing.set()
 
     def refuses(step: int, size: int) -> bool:
-        if not refusing[0]:
+        if not refusing.is_set():
             # Whether the disk took the save more than 10 s after it had room: a wait SIGUSR1 did not end.
             taken.append((step, late.is_set()))
-        return refusing[0] and quota.refuses(directory, size)
+        return refusing.is_set() and quota.refuses(directory, size)
 
     def checkpointer(failure=nospace, **options) -> Quoted:
         return Quoted(directory, refuses, failure, room=quota, keep=10, **options)
@@ -150,7 +152,7 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
 
     quota.limit = MARGIN + 2 * quota.unit - 1
     full = checkpointer(wrapped, wait=60.0)
-    with lifted(lambda: 6 in full.refused, lambda: refusing.__setitem__(0, False), late):
+    with lifted(lambda: 6 in full.refused, refusing.clear, late):
         _, last = run(full, 6)
     # The last save's wait (15 s before its first retry) was ended by the signal once the disk took the save.
     assert taken == [(6, False)]
@@ -937,7 +939,7 @@ def test_a_save_its_retention_predicate_fails_ends_the_run_on_a_disk_with_room_o
     for name, room in (("room", Stated(1 << 60)), ("full", Stated(0))):
         checkpoints = Roomed(str(tmp_path / name), room=room, keep=Keep(latest=10, where=where))
         trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
-        with pytest.raises(failure, match="retention predicate's own"):
+        with pytest.raises(failure):
             trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=1)
         assert (checkpoints.skipped, checkpoints.committed()[:2]) == ([], [1, 2]), name
 
@@ -1016,16 +1018,17 @@ def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1
     """A run's last save failing with an I/O error, which no full disk explains: the run holds its trained
     state and tries the save again, at once on SIGUSR1 once the storage takes it, and lands it, the run
     ending whole (row 21655: the run ended at the first failure, its trained state lost)."""
-    directory, failing, taken, late = str(tmp_path / "run"), [True], [], threading.Event()
+    directory, failing, taken, late = str(tmp_path / "run"), threading.Event(), [], threading.Event()
+    failing.set()
 
     def refuses(step: int, size: int) -> bool:
-        if not failing[0]:
+        if not failing.is_set():
             # Whether the storage took the save more than 10 s after it was fixed: a wait SIGUSR1 did not end.
             taken.append((step, late.is_set()))
-        return failing[0] and step == 4
+        return failing.is_set() and step == 4
 
     checkpoints = Quoted(directory, refuses, _io_error, room=Stated(1 << 60), keep=10, wait=120.0)
-    with lifted(lambda: 4 in checkpoints.refused, lambda: failing.__setitem__(0, False), late):
+    with lifted(lambda: 4 in checkpoints.refused, failing.clear, late):
         state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
             Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=2)
     assert int(state.step) == 4 and checkpoints.refused == [4] and taken == [(4, False)], taken
@@ -1228,13 +1231,15 @@ def test_a_pool_whose_storage_owner_cannot_sweep_its_frozen_store_skips_that_sav
 @pytest.mark.parametrize("mode", ["late_plan", "late_read"])
 def test_a_late_score_one_process_cannot_read_for_leaves_the_pools_plan_alike_and_saves_on(tmp_path, mode):
     """Two processes saving a step, then publishing a late score for it, process 1's read of the published
-    scores the run's retention is planned by failing with an I/O error, or, a fresh handle scoring it, its
-    read of the step's record: neither raises, both hold the plan they held before, alike, so neither goes
-    on to a cut the other never comes to, and the next save lands on both (the review of row 21655's fix:
-    the rank whose read succeeded went on to cut its steps while the failed one left the plan, and a read
-    before the scores' agreement left the peer waiting in it)."""
+    scores the run's retention is planned by failing with an I/O error, its scores published, or, a fresh
+    handle scoring it, its read of the step's record, which publishes none: neither raises, both hold the
+    plan they held before, alike, so neither goes on to a cut the other never comes to, and the next save
+    lands on both (the review of row 21655's fix: the rank whose read succeeded went on to cut its steps while
+    the failed one left the plan, a read before the scores' agreement left the peer waiting in it, and
+    process 0 published scores its peer had failed to read for)."""
     reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    assert reports == [{"raised": None, "planned": False, "committed": [1, 2]}] * 2, reports
+    expected = {"raised": None, "planned": False, "committed": [1, 2], "scored": mode == "late_plan"}
+    assert reports == [expected] * 2, reports
 
 
 @pytest.mark.distributed

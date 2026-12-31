@@ -317,51 +317,62 @@ def late_plan(args) -> dict:
     import jax
     import optax
     from affine_run import BATCH, Counting, Regression
+    from etils import epath
 
-    import dew.checkpoints as checkpointing
     from dew.checkpoints import Checkpoints
+    from dew.checkpoints._published import SCORES
     from dew.data.dataset import Loader
     from dew.training import Trainer
 
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
         Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
-    checkpoints = Checkpoints(str(args.out.parent / "run"), keep=10)
+    run = str(args.out.parent / "run")
+    paths = type(epath.Path(run))
+    glob = paths.glob
+
+    class Reading(Checkpoints):
+        """Checkpoints whose read of a step's record fails on process 1 once `failing`."""
+
+        failing = False
+
+        def _cache_step(self, *given):
+            if self.failing and jax.process_index() == 1:
+                raise OSError(errno.EIO, "Input/output error reading a step's record")
+            return super()._cache_step(*given)
+
+    def globbing(path, *given):
+        # Process 1's read of the published scores, as the run's retention is planned with them.
+        if args.mode != "late_read" and jax.process_index() == 1 and path.name == SCORES:
+            if args.mode == "late_interrupt":
+                raise KeyboardInterrupt
+            raise OSError(errno.EIO, "Input/output error reading the published scores")
+        return glob(path, *given)
+
+    # A fresh handle on the run, opened before the step it scores landed, so its score reads the step's
+    # record itself (`late_read`).
+    reading = Reading(run, keep=10)
+    reading.kept()
+    checkpoints = Checkpoints(run, keep=10)
     checkpoints.save(1, state)
     checkpoints.wait()
-    published, cached = checkpointing.published_records, Checkpoints._cache_step
-
-    def failure() -> BaseException:
-        if args.mode == "late_interrupt":
-            return KeyboardInterrupt()
-        return OSError(errno.EIO, "Input/output error reading the published scores")
-
-    def failing(owner, steps):
-        if jax.process_index() == 1:
-            raise failure()
-        return published(owner, steps)
-
-    def caching(owner, *given):
-        if jax.process_index() == 1:
-            raise failure()
-        return cached(owner, *given)
-
-    scoring = Checkpoints(checkpoints.directory, keep=10) if args.mode == "late_read" else checkpoints
+    scoring = reading if args.mode == "late_read" else checkpoints
+    reading.failing = True
     raised = None
-    with mock.patch.object(checkpointing, "published_records", failing), \
-            mock.patch.object(Checkpoints, "_cache_step", caching if args.mode == "late_read" else cached):
+    with mock.patch.object(paths, "glob", globbing):
         try:
             scoring.scored(1, {"val/loss": 1.0})
         except BaseException as ended:  # the late score's outcome is the report
             raised = type(ended).__name__
     planned = scoring._plan is not None
+    reading.failing = False
+    reading.close()
     if raised is not None:
         checkpoints.close()
         return {"raised": raised, "planned": planned, "closed": True}
-    if scoring is not checkpoints:
-        scoring.close()
     checkpoints.save(2, dataclasses.replace(state, step=state.step + 1))
     checkpoints.wait()
-    report = {"raised": raised, "planned": planned, "committed": checkpoints.committed()}
+    scored = {kept.step: "val/loss" in kept.metrics for kept in checkpoints.kept()}
+    report = {"raised": raised, "planned": planned, "committed": checkpoints.committed(), "scored": scored[1]}
     checkpoints.close()
     return report
 
@@ -1027,9 +1038,9 @@ def blind_rank(args) -> dict:
     """Two processes sharing a checkpoint directory, rank 1 reading the mark process 0 writes there as absent
     (`os.path.exists`, as an NFS client caching its lookup reads it) until the fit's third save: a four-step
     fit saving every step, from the trainer's initial state handed it, which checks the directory as it starts
-    (`_room.preflight`). Reports whether the fit's display said the directory was unshared, the steps
-    committed, the steps this process's tracker heard skipped, what each skip failed on and the step the run
-    ended at."""
+    (`_room.preflight`). Reports whether that check warned this process, the steps committed, the steps this
+    process's tracker heard skipped, what each skip failed on and the step the run ended at."""
+    import logging
     import os
     from unittest import mock
 
@@ -1037,7 +1048,6 @@ def blind_rank(args) -> dict:
     from affine_run import Regression
 
     from dew.checkpoints import Checkpoints
-    from dew.training.display import TrainingDisplay
 
     exists, seeing = os.path.exists, [False]
 
@@ -1051,11 +1061,21 @@ def blind_rank(args) -> dict:
             seeing[0] = seeing[0] or step >= 3
             super().save(step, *options, **named)
 
-    checkpoints, said = Seeing(str(args.out.parent / "run"), keep=10), []
-    with mock.patch.object(os.path, "exists", looked), \
-            mock.patch.object(TrainingDisplay, "note", lambda display, text, **style: said.append(text)):
+    class Heard(logging.Handler):
+        """The functions whose warnings the checkpoints' room logged."""
+
+        def __init__(self) -> None:
+            super().__init__(logging.WARNING)
+            self.heard: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.heard.append(record.funcName)
+
+    checkpoints, heard = Seeing(str(args.out.parent / "run"), keep=10), Heard()
+    logging.getLogger("dew.checkpoints._room").addHandler(heard)
+    with mock.patch.object(os.path, "exists", looked):
         steps, reported = fitted(checkpoints, Regression(), steps=4, handed=True)
-    return {"warned": any("UnsharedDirectory" in note for note in said), "committed": checkpoints.committed(),
+    return {"warned": "preflight" in heard.heard, "committed": checkpoints.committed(),
             "reported": reported, "causes": [skip.cause.split(":")[0] for skip in checkpoints.skips],
             "steps": steps}
 

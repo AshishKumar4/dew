@@ -34,7 +34,7 @@ from dew._interrupts import (
     interrupts_let,
     interrupts_let_within,
 )
-from dew._records import JSON, integer, integers, json_value, listed, record, text
+from dew._records import JSON, integer, json_value, listed, record, text
 from dew.checkpoints._handlers import _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
 from dew.checkpoints._room import agreed_fault, cleared, faulted, maintained, need_here, probed, remedy, short
@@ -94,6 +94,28 @@ class Listed(NamedTuple):
     step: int | None
     recovery: Recovery | None = None
     place: tuple[int, str] | None = None
+
+
+class Outcome(NamedTuple):
+    """What a process's local save came to, as its peers hear it (`landed`): landed (its copy whole, or its
+    writer never opened, none in flight there), short of `size` bytes of room, or broken (`broke`), with
+    its `cause`, what fixes it (`remedy`) and whether the run goes on past it (`goes_on`)."""
+
+    kind: str
+    size: int = 0
+    cause: str = ""
+    remedy: str = ""
+    goes_on: bool = False
+
+    def said(self) -> JSON:
+        return [self.kind, self.size, self.cause, self.remedy, self.goes_on]
+
+    @classmethod
+    def told(cls, said: JSON) -> Outcome:
+        match said:
+            case [str() as kind, int() as size, str() as cause, str() as fix, bool() as goes_on]:
+                return cls(kind, size, cause, fix, goes_on)
+        raise ValueError(f"{said!r}: this is no local save's outcome")
 
 
 class Unlanded(NamedTuple):
@@ -434,11 +456,11 @@ def held(checkpoints: Checkpoints) -> Held:
     # A save any holder's mark publishes is every holder's, its agreement the pool's (the review of row
     # 21655's fix: a holder whose mark failed lost its copy, which the pool needed where another's replica was
     # gone).
-    listed = saves("held")
+    holding = saves("held")
     published = frozenset().union(*saves("agreed").values())
-    whole = frozenset.intersection(*listed.values())
+    whole = frozenset.intersection(*holding.values())
     copies = {rank: frozenset(copy for copy in own if copy in published or copy in whole)
-              for rank, own in listed.items()}
+              for rank, own in holding.items()}
     unpublished = [copy for copy in places if copy not in copies[jax.process_index()]]
     strays.extend(str(epath.Path(places.pop(copy)) / str(copy.step)) for copy in unpublished)
     aside = {rank: own & copies[rank] for rank, own in saves("aside").items()}
@@ -641,10 +663,9 @@ def landed(checkpoints: Checkpoints) -> None:
     if unlanded is None:
         return
 
-    def landing() -> list:
-        """What this process's save came to, as its peers hear it: landed (its copy whole, or its writer never
-        opened, none in flight there), the bytes its disk had no room for, or the failure its writer or its
-        submission met otherwise, what fixes it and whether the run goes on past it (`Unlanded.broke`)."""
+    def landing() -> Outcome:
+        """What this process's save came to (`Outcome`): the failure its writer or its submission met where
+        one did (`Unlanded.broke`)."""
         # The listings the thread's kept reads took of the saves' directory, by any name of it, and the lock
         # it keeps there for them alone, let go on every process that lands the save, held, before any
         # wait, inside the landing's agreement: the writer's publication, on Orbax's writer's thread, asks
@@ -658,25 +679,24 @@ def landed(checkpoints: Checkpoints) -> None:
         if (broke := drained.broke) is not None:
             room = probed(lambda: checkpoints._room.held(checkpoints.local_path), checkpoints.local_path)
             goes_on = faulted(broke, drained.seam, room, drained.size) is not None
-            return ["broke", f"{type(broke).__name__}: {broke}"[:2000], remedy(broke), goes_on]
-        return ["landed"] if drained.lacking is None else ["room", drained.size]
+            return Outcome("broke", 0, f"{type(broke).__name__}: {broke}"[:2000], remedy(broke), goes_on)
+        return Outcome("landed") if drained.lacking is None else Outcome("room", drained.size)
 
     with interrupts_held():
-        _, told = agreed_values("the local save in flight", landing, lambda said: said)
+        _, told = agreed_values("the local save in flight", landing, Outcome.said)
         # A write some process's writer or submission failed on, its writer drained, withdrawn on every
         # process before it is skipped or its failure raised, as one whose submission failed is (row 21615: a
         # copy one process finished stood beside another's failed write for a fresh handle to read), and
         # withdrawn again by the next wait where the withdrawal fails. A round that breaks, or a failure no
         # writer's, raises from the round, the write in flight for the next wait, its drain's outcome kept for
         # it, as a cancellation leaves it.
-        said = dict(zip(participants(), told, strict=True))
-        failed: dict[int, list] = {rank: outcome for rank, outcome in said.items() if outcome[0] == "broke"}
+        said = {rank: Outcome.told(outcome) for rank, outcome in zip(participants(), told, strict=True)}
+        failed = {rank: outcome for rank, outcome in said.items() if outcome.kind == "broke"}
         record = checkpoints._local_unlanded
         assert record is not None, "a save in flight stands till its landing's round passes"
         if failed:
             record = checkpoints._local_unlanded = record._replace(withdrawn=True)
-        needed = max(integers([outcome[1] for outcome in said.values() if outcome[0] == "room"] or [0],
-                              "the bytes each local save lacked"))
+        needed = max([outcome.size for outcome in said.values() if outcome.kind == "room"] or [0])
         if record.withdrawn:
             _withdrawn_together(checkpoints, record, failed)
         else:
@@ -699,21 +719,20 @@ def landed(checkpoints: Checkpoints) -> None:
             except Exception as clearing:
                 _log.warning("the local checkpoint of step %d left a partial write in %s, not cleared: %s",
                              record.step, checkpoints.local_path, repr(clearing))
-        ended = [rank for rank, outcome in failed.items() if not outcome[3]]
+        ended = [rank for rank, outcome in failed.items() if not outcome.goes_on]
         if ended:  # Every process told in the round: its own failure, else its first peer's.
             if record.broke is not None and jax.process_index() in ended:
                 vars(record.broke)[HEARD] = participants()
                 raise record.broke
             raise PeerFailure(f"the local save of step {record.step} failed on rank {ended[0]}: "
-                              f"{failed[ended[0]][1]}", phase="the local save in flight", rank=ended[0])
+                              f"{failed[ended[0]].cause}", phase="the local save in flight", rank=ended[0])
         assert checkpoints.local_directory is not None
         if needed and not failed:  # Read from its peers' copies where they hold every shard (`readable`).
-            short = tuple(sorted(rank for rank, outcome in said.items() if outcome[0] == "room"))
+            short = tuple(sorted(rank for rank, outcome in said.items() if outcome.kind == "room"))
             checkpoints.skips.append(CheckpointSkipped(checkpoints.local_directory, record.step, needed,
                                                        ranks=short))
         if failed:  # One record of the save, its storage's failure, a want of room beside it or not.
-            rank = min(failed)
-            _, cause, fix, _ = failed[rank]
+            cause, fix = failed[min(failed)].cause, failed[min(failed)].remedy
             checkpoints.skips.append(CheckpointSkipped(checkpoints.local_directory, record.step, record.size,
                                                        cause, tuple(sorted(failed)), fix))
             _log.warning("the local checkpoint of step %d could not be written on process(es) %s, %s: %s; "
@@ -721,7 +740,7 @@ def landed(checkpoints: Checkpoints) -> None:
                          cause, fix)
 
 
-def _withdrawn_together(checkpoints: Checkpoints, record: Unlanded, failed: Mapping[int, list]) -> None:
+def _withdrawn_together(checkpoints: Checkpoints, record: Unlanded, failed: Mapping[int, Outcome]) -> None:
     """`record`'s save withdrawn from every process (`_withdrawn`), agreed. A withdrawal its storage fails,
     where every failing process's save failed on its storage, is said (`maintained`), the run training on,
     the copies it left read by no handle all the same, no evidence publishing them (`AGREED`), and deleted as
@@ -730,7 +749,7 @@ def _withdrawn_together(checkpoints: Checkpoints, record: Unlanded, failed: Mapp
     try:
         agreed("a local save withdrawn", lambda: _withdrawn(checkpoints, record))
     except Exception as withdrawing:
-        if not all(outcome[3] for outcome in failed.values()):
+        if not all(outcome.goes_on for outcome in failed.values()):
             raise
         maintained(checkpoints, "a local save's withdrawal", withdrawing)
 

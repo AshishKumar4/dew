@@ -285,7 +285,7 @@ def preflighted[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]") -> None:
     run's end (row 21655: an unshared directory was found at the first save, two hours in, and ended the
     run). A fit's alone: a resume's choice of step, which a compile ahead makes too, writes nothing."""
     if trainer.checkpoints is not None:
-        preflight(trainer.checkpoints, trainer._display.note)
+        preflight(trainer.checkpoints)
 
 
 def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "Resume") -> int | None:

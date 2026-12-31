@@ -149,6 +149,13 @@ class Look(NamedTuple):
     cached: str | None
     unread: str | None = None
 
+    @classmethod
+    def told(cls, said: JSON) -> Look:
+        match said:
+            case [bool() as seen, None | str() as cached, None | str() as unread]:
+                return cls(seen, cached, unread)
+        raise ValueError(f"{said!r}: this is no process's look at a shared directory")
+
 
 def seen_by_every_process(directory: str) -> list[bool]:
     """Whether each process of the pool, in rank order, finds a file process 0 writes in the local
@@ -161,7 +168,7 @@ def looked_by_every_process(directory: str) -> list[Look]:
     """What each process of the pool, in rank order, finds of a file process 0 writes in the local
     `directory` (made if absent): whether it sees it, and the mount it reads it through that caches
     lookups."""
-    return [Look(*look) for look in together("the shared directory's look", lambda: _seen(directory))]
+    return together("the shared directory's look", lambda: _seen(directory))
 
 
 def cached_lookups(directory: str, mounts: str = "/proc/mounts") -> str | None:
@@ -183,7 +190,7 @@ def cached_lookups(directory: str, mounts: str = "/proc/mounts") -> str | None:
     return point if kind.startswith("nfs") and "lookupcache=none" not in options else None
 
 
-def _seen(directory: str) -> list[list]:
+def _seen(directory: str) -> list[Look]:
     mark = os.path.join(directory, f".dew-shared-{broadcast_from_process_zero(os.urandom(8).hex())}")
 
     def written() -> None:
@@ -196,19 +203,19 @@ def _seen(directory: str) -> list[list]:
     # process rather than leaving them waiting for a mark that never lands (row 12176); its removal alike.
     agreed("the shared directory's mark", written)
 
-    def looked() -> list:
+    def looked() -> Look:
         # Its mounts read apart from the mark: a table it cannot read says why, and the look stands.
         try:
             cached, unread = cached_lookups(directory), None
         except OSError as unreadable:
             cached, unread = None, f"{type(unreadable).__name__}: {unreadable}"
-        return [_sees(mark, directory), cached, unread]
+        return Look(_sees(mark, directory), cached, unread)
 
     # Agreed, so a process whose look fails otherwise fails it on every one, none gathering alone.
-    _, seen = agreed_values("the shared directory's look", looked, lambda look: look)
+    _, seen = agreed_values("the shared directory's look", looked, lambda look: [*look])
     agreed("the shared directory's mark removed",
            lambda: os.remove(mark) if jax.process_index() == participants()[0] else None)
-    return seen
+    return [Look.told(look) for look in seen]
 
 
 def _sees(mark: str, directory: str) -> bool:

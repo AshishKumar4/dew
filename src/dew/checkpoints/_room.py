@@ -684,12 +684,13 @@ def waking(checkpoints: Checkpoints) -> Iterator[Callable[[float, bool], str | N
             signal.signal(signal.SIGUSR1, signal.SIG_DFL if previous is None else previous)
 
 
-def preflight(checkpoints: Checkpoints, say: Callable[[str], None]) -> None:
+def preflight(checkpoints: Checkpoints) -> None:
     """The checkpoints' directory checked as a fit starts, before its first step (`Checkpoints.preflight`):
     where some process does not see it as process 0 writes it (`_check_shared`), or its storage fails the
-    check otherwise, said loudly with what fixes it, and the run trains on, each save skipped until the
-    directory is fixed; each process reading it through an NFS mount
-    that caches lookups said as a warning (row 21655: found at the first save, two hours in)."""
+    check otherwise, warned on every process with what fixes it, as every fault of the checkpoints' upkeep
+    is (`maintained`), and the run trains on, each save skipped until the directory is fixed; each process
+    reading it through an NFS mount that caches lookups warned of (row 21655: found at the first save, two
+    hours in)."""
     failed, warnings = None, []
     try:
         warnings = _check_shared(checkpoints.directory)
@@ -697,10 +698,10 @@ def preflight(checkpoints: Checkpoints, say: Callable[[str], None]) -> None:
         failed = failure
     fault = agreed_fault(checkpoints, failed, 0, seam=False)
     if fault is not None:
-        say(f"WARNING: the checkpoint directory {checkpoints.directory} fails its check {fault.said()}. The "
-            "run trains on, and each checkpoint it cannot write is skipped until that is fixed")
+        _log.warning("the checkpoint directory %s fails its check %s; the run trains on, and each checkpoint "
+                     "it cannot write is skipped until that is fixed", checkpoints.directory, fault.said())
     for warning in warnings:
-        say(f"WARNING: {warning}")
+        _log.warning("%s", warning)
 
 
 def holds(checkpoints: Checkpoints, size: int) -> bool:

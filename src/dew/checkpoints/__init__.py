@@ -1426,17 +1426,20 @@ class Checkpoints:
         reads those updates without changing the progress counters of the saved training state."""
         published_scores(self, step, metrics, tuple(ranking), control)
 
-    def _ranked(self, rankings: Sequence[Ranking], scores: dict[str, float]) -> dict[str, dict]:
+    def _ranked(self, rankings: Sequence[Ranking], scores: dict[str, float], *,
+                held: bool = True) -> dict[str, dict]:
         """Each of a save's `rankings` that scored it, as its step records it, its score added to the
-        step's `scores`; every ranking's direction and limit held for the run's retention, a direction
-        another of the run's steps ranked otherwise refused."""
-        rules = {}
+        step's `scores`; a direction another of the run's steps ranked otherwise refused, and, `held`, every
+        ranking's direction and limit held for the run's retention (a late score's, once it is published on
+        every process, `dew.checkpoints._published`)."""
+        rules, modes = {}, dict(self._rank_modes)
         for rank in rankings:
-            previous = self._rank_modes.get(rank.metric)
-            if previous is not None and previous != rank.mode:
+            previous = modes.setdefault(rank.metric, rank.mode)
+            if previous != rank.mode:
                 raise ValueError(f"ranking direction for {rank.metric!r} differs from this run's checkpoints")
-            self._rank_modes[rank.metric] = rank.mode
-            self._rank_limits[rank.metric] = rank.top
+            if held:
+                self._rank_modes[rank.metric] = rank.mode
+                self._rank_limits[rank.metric] = rank.top
             if rank.score is not None:
                 scores[f'checkpoint/rank/{rank.metric}'] = rank.score
                 rules[rank.metric] = dataclasses.asdict(rank)

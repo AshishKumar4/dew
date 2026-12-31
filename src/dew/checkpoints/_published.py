@@ -104,29 +104,36 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
     landed(checkpoints)
     skipped = step in checkpoints._lacking
     if metrics and not skipped:
-        def write() -> None:
-            # Each process's read of the step's record, and process 0's write of the scores naming its save,
-            # inside the one agreement, so a read one process fails ends none apart from its peers.
+        def prepared() -> dict:
+            # Each process's read of the step's record and its check of the scores, changing nothing.
             persistent = checkpoints._open()
             if step not in checkpoints._committed:
                 checkpoints._cache_step(step, persistent)
             scores = dict(metrics)
-            rules = checkpoints._ranked(rankings, scores)
-            late = {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
+            rules = checkpoints._ranked(rankings, scores, held=False)
+            return {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
                     "save": checkpoints._committed[step].custom.get("save"),
                     **({} if control is None else {"control": dict(control)})}
+
+        def written(late: dict) -> None:
             if jax.process_index() == 0:
                 path = _path(checkpoints.directory, step)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 write_atomically(path, json.dumps(late, sort_keys=True))
 
-        # Written before any process goes on, so each reads the step's record with them from here on; one
-        # its storage fails anywhere is said, the step's scores unpublished and the run going on, a refusal
-        # of the scores themselves (a ranking turned) raised on every process.
+        # Prepared on every process in one agreement, published by process 0 in a second once all have, and
+        # its rankings held for the run's retention once that has passed on every one, so a read one process
+        # fails publishes nothing and changes no process's state (the review of row 21655's fix: process 0
+        # published scores its peer failed to read for). One its storage fails anywhere is said, the step's
+        # scores unpublished and the run going on; a refusal of the scores (a ranking turned) is raised on
+        # every process.
         try:
-            agreed("published scores", write)
+            late = agreed("a late score prepared", prepared)
+            agreed("published scores", lambda: written(late))
         except Exception as failed:
             maintained(checkpoints, "a late score's publication", failed, seam=False)
+        else:
+            checkpoints._ranked(rankings, dict(metrics))
     if provisional:
         checkpoints._provisional = None
     if skipped:
