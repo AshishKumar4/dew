@@ -13,7 +13,7 @@ read, and `sparse_latent_attention` attends it without that mask.
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
@@ -22,7 +22,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew._rime import composites, rows_dispatch
 from dew._rime.composites.common import _take_optional
-from dew.mesh import logical_spec, named_partitions, spec_axes, whole_along
+from dew.mesh import logical_spec, whole_along
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.attention_masks import spans as key_spans
 from dew.nn.derivative_kinds import KernelGlue
@@ -35,12 +35,9 @@ from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
     HEADS,
-    RESIDUAL,
     automatic_axes,
     explicit_placement,
     manual_map,
-    on_shards,
-    placed_on_mesh,
     row_shards,
     rows_like,
     rows_on_mesh,
@@ -457,7 +454,7 @@ def top_k_chosen(scores, keep, top_k: int) -> jax.Array:
     and a NaN above every number, a forbidden entry below them all) hold the k-th largest a row, and the
     ties at it the row takes are those lowest in index while its count lasts. On a GPU Rime's launch finds
     both (`_top_k_rime`), whatever k is; elsewhere XLA's `top_k` of the keys finds the k-th and a prefix count
-    the ties (`_top_k_xla`); each row by its own (`_rows_held`). No gradient."""
+    the ties (`_top_k_xla`); each row by its own (`sharding.row_shards`). No gradient."""
     entries = scores.shape[-1]
     keep = jnp.broadcast_to(keep, scores.shape)
     count = min(top_k, entries)
@@ -470,10 +467,12 @@ def top_k_chosen(scores, keep, top_k: int) -> jax.Array:
                                jax.ShapeDtypeStruct(flat, keep.dtype), top_k=count)
     found = _top_k_xla if select(TOP_K, TopKCase(wide, count, launch)).kernel == 'xla' else _top_k_rime
     held = functools.partial(_top_k_held, found=found, top_k=count)
-    # Each leading entry a row of its own (every leading dimension, a query head's too); the entries each
-    # chooses among whole wherever an axis splits them (`mesh.whole_along`), never taken as rows.
+    # Each leading entry a row of its own (every leading dimension named, the rows and queries first, a query
+    # head's too); the entries each chooses among whole wherever an axis splits them (`mesh.whole_along`).
     scores, keep = (whole_along(x, scores.ndim - 1) for x in (scores, keep))
-    return _rows_held(held, (scores, keep), scores.ndim - 1)
+    lead = scores.ndim - 1
+    leading = ("rows", "queries", *(f"dimension {axis}" for axis in range(2, lead)))[:lead]
+    return row_shards(held, scores, keep, sides=(leading, leading), out=leading)
 
 
 def _top_k_held(scores, keep, *, found: Callable, top_k: int) -> jax.Array:
@@ -659,32 +658,9 @@ def _laid_keys(values, rows: int, fill: int) -> jax.Array:
 
 def rows_mapped[R](local: Callable[..., R], *operands) -> R:
     """`local(*operands)`, a map of a call's rows each to a row of its own (every operand's leading axis and
-    its results' its rows), on each shard of the rows (`_rows_held`), so each device's call holds its own
-    rows alone."""
-    return _rows_held(local, operands, 1)
-
-
-def _rows_held[R](local: Callable[..., R], operands: Sequence[jax.Array], lead: int) -> R:
-    """`local(*operands)` on each shard of the `lead` leading dimensions every operand holds alike (a top-k's
-    every leading one, a selection's rows), one placement inside an active mesh and outside one (rows
-    21505, 21519): the operands laid alike on the Explicit axes their types split those dimensions on, each
-    split as the first operand splitting it splits it (`mesh.named_partitions`' `first`), every other
-    dimension whole; then mapped over those and the Auto axes the residual stream's layout lays a call's
-    rows and queries on (`sharding.placed_on_mesh`), every other active axis holding each shard's rows
-    whole; no map where neither splits them."""
-    # One row every row shares broadcast to the rows the others hold, so every operand splits alike.
-    shape = tuple(max(x.shape[axis] for x in operands) for axis in range(lead))
-    operands = [jnp.broadcast_to(x, (*shape, *x.shape[lead:])) for x in operands]
-    names = tuple(f"dimension {axis}" for axis in range(lead))
-    found = named_partitions([(x, (*names, *(None,) * (x.ndim - lead))) for x in operands], names, first=True)
-    if found is not None and any(found[1]):
-        laid = jax.sharding.NamedSharding(found[0], P(*found[1]))
-        operands = [jax.sharding.reshard(x, laid) for x in operands]
-    spec = placed_on_mesh(operands[0], (*RESIDUAL[:2], *(None,) * lead)[:lead])
-    if not spec_axes(spec):
-        return local(*operands)
-    with typed_mesh(operands[0]):
-        return on_shards(local, spec, operands)
+    its results' its rows), on each shard of the rows (`sharding.row_shards`), so each device's call holds its
+    own rows alone."""
+    return row_shards(local, *operands)
 
 
 def _packed_on_shards(pack: Callable, chosen, groups, own, documents):
