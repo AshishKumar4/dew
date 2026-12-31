@@ -2131,7 +2131,8 @@ class _Build:
             # worker reads whole, keeping its groups (`_StreamOrder`), and the reading process alone
             # keeps every group: one position, whatever the count of workers it is read in.
             ordered = _StreamOrder(_as_iter(rows, self.loading), size, read, _Grouped,
-                                   _Ungrouped(size).flat_map, alone=not pool.count)
+                                   _Ungrouped(size).flat_map, alone=not pool.count,
+                                   carries=self.counts_draws("native_draws"))
             return self.accepted(ordered, _name(pipeline), _label(pipeline), streak=streak,
                             rows=_counts_rows(pipeline, at))
         if self.in_order and isinstance(rows, pygrain.MapDataset):

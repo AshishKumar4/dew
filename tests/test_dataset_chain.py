@@ -989,8 +989,8 @@ def test_a_written_repeat_of_a_programs_grain_step_draws_each_pass_anew_and_resu
     each pass draws anew, and the read restored to a position it saved in its first pass reads on through the
     next as though it never stopped, a program's own iterator handed exactly the position it stated, at each
     pass's rewind and at the restore (row 21676: the step's draws were counted nowhere past a pass, and each
-    pass replayed the first's; its review: so they were where the step made its stream of indexed rows, and
-    a program's iterator was handed the draws' mark)."""
+    pass replayed the first's; its review: so they were where the step made its stream of indexed rows, which
+    an elastic order opened afresh each pass, and a program's iterator was handed the draws' mark)."""
     rows = Memory([{"i": np.int64(index)} for index in range(2)])
     chain = rows.grain(step, identity=f"drawn-grain-{step.__name__}@1").repeat().batch(1)
     data = compile(chain, read=mode, seed=0, loading=READ)

@@ -1118,9 +1118,11 @@ wherever a random step draws over a stream."""
 NATIVE_DRAWS = "pass-counted"
 """How a random step a program's own Grain step makes (`Pipeline.grain`) draws over a stream a repeat reads
 each pass of as its own: from the rows it drew for in every pass before (`dew.data.passes.Drawn`), wherever
-among that step's datasets it draws, as `STREAM_DRAWS` has Dew's own random steps draw. A Dew before it drew
-each pass's rows as its first pass drew them, and a read restored to a position that Dew saved, which names
-none, reads on so (`SINCE`; row 21676). Taken wherever a program's Grain step makes a stream."""
+among that step's datasets it draws, as `STREAM_DRAWS` has Dew's own random steps draw, and every random
+step's draws carried on where an elastic order opens its stream afresh each pass
+(`dew.data.elastic_order._StreamOrder`). A Dew before it drew each pass's rows as its first pass drew them,
+and a read restored to a position that Dew saved, which names none, reads on so (`SINCE`; row 21676). Taken
+wherever a program's Grain step makes a stream, and wherever an elastic order reads one."""
 
 DRAW_RULES: Mapping[str, str] = {"stream_draws": STREAM_DRAWS, "native_draws": NATIVE_DRAWS}
 """Each rule of how a random step draws over a stream past a repeat's pass, by its name."""

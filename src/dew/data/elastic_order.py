@@ -16,7 +16,7 @@ import grain.python as pygrain
 from dew._records import integer, record
 from dew.batch import Batch
 from dew.data.dataset import IndexedRows
-from dew.data.mixing import PASS, passed
+from dew.data.mixing import DRAWN_START, PASS, STREAM_AT, drawn_start, passed
 from dew.data.ordering import PassRows
 from dew.data.storage import MIRRORS, carried_mirrors
 
@@ -141,14 +141,16 @@ class _StreamOrder(pygrain.IterDataset):
     they hold the rows before it, as a worker's groups' counters do in any read in workers
     (`_Build.handed`). Without workers (`alone`) each row is a group, so they count each row as it is
     handed on, but for the group a resume stopped inside, read whole as workers group it, so the rows it
-    had taken mean the same on every count (row 1896)."""
+    had taken mean the same on every count (row 1896). A repeat's rewind to the stream's start carries on the
+    counts its draws marks hold (`dew.data.mixing.DRAWN_START`), where its read `carries` them
+    (`dew.data.plan.NATIVE_DRAWS`), and the stream opens afresh otherwise, as a Dew before it read."""
 
     def __init__(self, rows: pygrain.IterDataset, size: int,
                  read: Callable[[pygrain.IterDataset], pygrain.IterDataset], grouping: Grouping,
-                 ungrouped: Callable[[Packet], Sequence], *, alone: bool = False):
+                 ungrouped: Callable[[Packet], Sequence], *, alone: bool = False, carries: bool = False):
         super().__init__([])
         self.rows, self.size, self.read, self.grouping, self.ungrouped = rows, size, read, grouping, ungrouped
-        self.alone = alone
+        self.alone, self.carries = alone, carries
 
     def __iter__(self) -> pygrain.DatasetIterator:
         return _StreamOrderIterator(self)
@@ -204,12 +206,15 @@ class _StreamOrderIterator(pygrain.DatasetIterator):
         return element
 
     def get_state(self) -> Mapping[str, object]:
-        return {"stream": self._position, "taken": self._taken, MIRRORS: _workers_mirrors(self._reads)}
+        return {STREAM_AT: self._position, "taken": self._taken, MIRRORS: _workers_mirrors(self._reads)}
 
     def set_state(self, state: Mapping[str, object]) -> None:
         self.close()
-        position = state["stream"]
-        self._position = None if position is None else record(position, "elastic stream's position")
+        position = state[STREAM_AT]
+        held = None if position is None else record(position, "elastic stream's position")
+        # Its draws' counts carried to its start where its read carries them, and it opens afresh otherwise.
+        dropped = held is not None and DRAWN_START in held and not self._ordered.carries
+        self._position = None if dropped else held
         self._taken = self._skip = integer(state["taken"], "elastic stream's taken rows")
         self._pending.clear()
 
@@ -246,7 +251,7 @@ class _KeptIterator(pygrain.DatasetIterator):
         self._kept, self._number, self._grouped = kept, 0, kept.grouping()
         self._rows = kept.rows.__iter__()
         if kept.position is not None:
-            self._rows.set_state(kept.position)
+            self._rows.set_state(drawn_start(kept.position, self._rows.get_state))
 
     def __next__(self) -> Positioned:
         kept = self._kept
