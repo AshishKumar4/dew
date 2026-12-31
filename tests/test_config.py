@@ -260,12 +260,14 @@ def test_a_runs_loop_leaving_its_passes_to_its_search_parses_reads_back_and_resu
         run(remat=remat).check_resume(parsed.record())
 
 
-@pytest.mark.parametrize("faults", ["continue", "raise"])
-def test_a_run_saved_with_retired_checkpoint_faults_loads_and_resumes_as_one_now(tmp_path, faults):
-    """A run's record an earlier Dew saved with the trainer's `checkpoint_faults`, which every record held,
-    its default among them, until a save its storage fails never ended a run: the run loads
-    (`RunConfig.load`) and its named resume reads its record (`check_resume`) as one saved now, while a live
-    record naming the field is refused (row 21719: the saved run's load and resume refused it)."""
+@pytest.mark.parametrize(("field", "value"), [
+    ("checkpoint_faults", "continue"), ("checkpoint_faults", "raise"), ("checkpoint_codec", "planes")])
+def test_a_run_saved_with_a_retired_trainer_setting_loads_and_resumes_as_one_now(tmp_path, field, value):
+    """A run's record an earlier Dew saved with a trainer setting it retired since: `checkpoint_faults`, which
+    every record held, its default among them, until a save its storage fails never ended a run, or the
+    `checkpoint_codec` alias "planes" of the default "plane": the run loads (`RunConfig.load`) and its named
+    resume reads its record (`check_resume`) as one saved now, while a live record naming it is refused (row
+    21719: the saved run's load and resume refused it)."""
     import json
 
     from dew.config import TrainerConfig
@@ -275,7 +277,7 @@ def test_a_run_saved_with_retired_checkpoint_faults_loads_and_resumes_as_one_now
     record = json.loads((tmp_path / "now" / "run.json").read_text())
     trainer = record["fields"]["trainer"]
     inner = trainer.get("fields", trainer)
-    inner["checkpoint_faults"] = faults
+    inner[field] = value
     (tmp_path / "earlier").mkdir()
     (tmp_path / "earlier" / "run.json").write_text(json.dumps(record))
     assert RunConfig.load(str(tmp_path / "earlier")) == RunConfig.load(str(tmp_path / "now"))

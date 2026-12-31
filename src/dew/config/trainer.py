@@ -264,10 +264,10 @@ class TrainerConfig:
     """The seconds the run's last checkpoint, which its storage failed, is tried again, its trained state
     held (`Checkpoints`; checkpoints.md, when a save fails); 0 raises at once, its local copy written
     first."""
-    checkpoint_codec: Literal["plane", "planes", "blosc", "zstd"] = "plane"
-    """Lossless storage codec for checkpoint arrays (`Checkpoints.codec`): `"plane"` (default; alias
-    `"planes"`) writes ZipNN-style bit-plane Zarr arrays readable by Dew and `dew export`, while `"blosc"`
-    and `"zstd"` write stock-Orbax Zarr arrays readable directly by plain Orbax without Dew."""
+    checkpoint_codec: Literal["plane", "blosc", "zstd"] = "plane"
+    """Lossless storage codec for checkpoint arrays (`Checkpoints.codec`): `"plane"` (default) writes
+    ZipNN-style bit-plane Zarr arrays readable by Dew and `dew export`, while `"blosc"` and `"zstd"` write
+    stock-Orbax Zarr arrays readable directly by plain Orbax without Dew."""
     resume: Resume = "auto"
     """Whether the run continues its directory's latest checkpoint: where there is one, "require" for a
     job that must not start afresh, or "never" for one that must not continue another (`Trainer.fit`)."""
