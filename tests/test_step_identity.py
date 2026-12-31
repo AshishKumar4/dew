@@ -1601,7 +1601,7 @@ PROVIDERS = {
                   "        return dict(__classdict__)\n\n    return provide\n"),
     "partial": ("import functools\n\n\ndef provide(schema, format):\n    return dict(schema)\n\n\n"
                 "def provided(schema):\n    return functools.partial(provide, schema)\n"),
-    "generated": ("def provided(schema):\n    scope = {'schema': schema}\n"
+    "generated": ("def provided(schema):\n    scope = {'schema': schema, '__name__': __name__}\n"
                   "    exec('def provide(format):\\n    return dict(schema)\\n', scope)\n"
                   "    return scope['provide']\n"),
 }

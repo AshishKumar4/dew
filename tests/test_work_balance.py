@@ -1408,12 +1408,19 @@ def test_a_tokenized_reads_work_is_balanced_alike_whether_its_first_slot_holds_a
     assert read([None, *documents]) == whole and len(whole) == 4, whole
 
 
+class _Counted(Memory):
+    """Rows held in memory whose count the read states (`dew.data.pipeline.Stated`), as a store does."""
+
+    def stated(self):
+        return {"rows": len(self.values)}
+
+
 def test_a_balanced_joins_rows_hold_its_members_counts_added_as_its_own_facts_fold_them():
-    """A join of two memory reads of eight rows each: the facts the balance gives the steps past it state its
+    """A join of two reads stating eight rows each: the facts the balance gives the steps past it state its
     sixteen rows, its members' counts added, as the chain's own facts fold a join's (`dew.data.facts.folded`;
     row 21657: the balance merged a join's facts as a mixture's, its counts not added)."""
     from dew.data.facts import folded
 
     rows = [{"i": np.int64(index)} for index in range(8)]
-    joined = concat([Memory(rows), Memory(rows)])
+    joined = concat([_Counted(rows), _Counted(rows)])
     assert _stated(joined, ())["rows"] == folded(joined)["rows"] == 16
