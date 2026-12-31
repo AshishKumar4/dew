@@ -291,11 +291,30 @@ def is_recording() -> bool:
     return bool(_RECORDINGS.get())
 
 
+def typed(answer: Hashable) -> Hashable:
+    """`answer` (a stated one, `stated`) with each member's type beside it, its tuples' and sets' members'
+    too: an equal value of another type (`1` and `True`, `(1,)` and `(True,)`, `0` and `0.0`), which a
+    program reading it computes otherwise with, is another answer. The identity a fact's answer is compared
+    (`alike`) and keyed (`still_or_answered`, `answered`, `recorded`) by (row 21717)."""
+    kind = type(answer)
+    if kind is tuple:
+        return tuple, tuple(map(typed, answer))
+    if kind is frozenset:
+        return frozenset, frozenset(map(typed, answer))
+    return kind, answer
+
+
 def alike(now: Hashable, held: Hashable) -> bool:
-    """Whether a fact answering `now` answers as it did when it answered `held`: the same answer, or an equal
-    one of its type, never an equal value of another (`1` and `True`, `0` and `0.0`), which a program reading
-    it computes otherwise with (row 21717)."""
-    return now is held or (type(now) is type(held) and now == held)
+    """Whether a fact answering `now` answers as it did when it answered `held`: their `typed` identities
+    equal, the same answer at once and a tuple member by member, building none on the common path."""
+    if now is held:
+        return True
+    kind = type(now)
+    if kind is not type(held):
+        return False
+    if kind is tuple:
+        return len(now) == len(held) and all(map(alike, now, held))
+    return typed(now) == typed(held) if kind is frozenset else now == held
 
 
 def _matches(entry: tuple[Callable[[], Hashable], Hashable]) -> bool:
@@ -309,8 +328,9 @@ def still(reads: Facts) -> bool:
 
 
 def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | None:
-    """Return None when every fact of `reads` still matches its recorded answer (without allocating sets),
-    else the frozenset of current `(question, current_answer)` pairs (`answered`)."""
+    """Return None when every fact of `reads` still matches its recorded answer (`alike`, without allocating
+    sets), else the frozenset of current `(question, current_answer)` pairs, each answer `typed`
+    (`answered`)."""
     frozen = copied(reads)
     if not frozen:
         return None
@@ -318,10 +338,10 @@ def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | No
     for index, (question, (asked, answer)) in enumerate(entries):
         current = asked()
         if not alike(current, answer):
-            out: list[tuple[Hashable, Hashable]] = [(q, a) for q, (_, a) in entries[:index]]
-            out.append((question, current))
+            out: list[tuple[Hashable, Hashable]] = [(q, typed(a)) for q, (_, a) in entries[:index]]
+            out.append((question, typed(current)))
             for q, (fn, _) in entries[index + 1:]:
-                out.append((q, fn()))
+                out.append((q, typed(fn())))
             return frozenset(out)
     return None
 
@@ -329,13 +349,13 @@ def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | No
 def answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]]:
     """Each fact of `reads` (a `recording`'s) by its question with what it answers now: where a value made
     under other answers is held apart (`dew._cache.holding`), and held still where these are `recorded`'s."""
-    return frozenset((question, asked()) for question, (asked, _) in copied(reads).items())
+    return frozenset((question, typed(asked())) for question, (asked, _) in copied(reads).items())
 
 
 def recorded(reads: Facts) -> frozenset[tuple[Hashable, Hashable]]:
     """Each fact of `reads` (a `recording`'s) by its question with the answer it was read with: `answered`'s
     where every one answers alike (`still`)."""
-    return frozenset((question, answer) for question, (_, answer) in copied(reads).items())
+    return frozenset((question, typed(answer)) for question, (_, answer) in copied(reads).items())
 
 
 def of(fact: Callable, reads: Facts) -> Facts:
