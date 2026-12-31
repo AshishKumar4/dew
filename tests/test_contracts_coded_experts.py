@@ -1256,11 +1256,13 @@ def test_a_coded_layer_declaring_a_dot_algorithm_computes_it(form):
     assert len(stated) >= 3, [each.params.get('precision') for each in dots]
 
 
-def test_a_declared_product_of_coded_rows_multiplies_their_values_whole_forward_and_back():
-    """A trainable bank's product of rows rounded to FP8 in blocks of 128, the layer in bfloat16 declaring
-    F32_F32_F32 (which no launch computes): the rows' values whole, both parts of each in them
-    (`CodedRows.rest`), times the bank, rounded once to bfloat16; the bank's gradient the product of those
-    values with the cotangent, the rows' passed straight through (row 21602)."""
+@pytest.mark.parametrize('form', ['fp8_128', 'nvfp4'])
+def test_a_declared_product_of_coded_rows_multiplies_their_values_whole_forward_and_back(form):
+    """A trainable bank's product of rows rounded to `form` (FP8 in blocks of 128, its values' rest beside
+    them; NVFP4, a scale a row), the layer in bfloat16 declaring F32_F32_F32 (which no launch computes): the
+    rows' values whole times the bank, rounded once to bfloat16; the bank's gradient the product of those
+    values with the cotangent, and the rows' the cotangent's with the bank, their rounding passed straight
+    through whole, in fp32 (row 21602)."""
     from dew.nn.coded_experts import _coded_projection
     from dew.nn.coded_rows import RoundedRows, coded_rows
 
@@ -1271,15 +1273,16 @@ def test_a_declared_product_of_coded_rows_multiplies_their_values_whole_forward_
     cotangent = jnp.asarray(rng.standard_normal((rows, width)), jnp.bfloat16)
 
     def product(x, kernel):
-        return _coded_projection(RoundedRows(x, 'fp8_128', jnp.bfloat16), None, kernel, 'up_proj',
+        return _coded_projection(RoundedRows(x, form, jnp.bfloat16), None, kernel, 'up_proj',
                                  group_sizes=jnp.asarray(sizes, jnp.int32), compute=jnp.bfloat16,
                                  implementation='auto', precision=jax.lax.DotAlgorithmPreset.F32_F32_F32)
 
     out, pull = jax.vjp(product, x, kernel)
     dx, dk = pull(cotangent)
-    coded = coded_rows(x, 'fp8_128', jnp.bfloat16)
-    assert coded.rest is not None and coded.scales is None
-    whole = np.asarray(coded.values, np.float64) + np.asarray(coded.rest, np.float64)
+    coded = coded_rows(x, form, jnp.bfloat16)
+    whole = np.asarray(coded.values, np.float64)
+    whole = whole if coded.rest is None else whole + np.asarray(coded.rest, np.float64)
+    whole = whole if coded.scales is None else whole * np.asarray(coded.scales, np.float64)[:, None]
     of = np.repeat(np.arange(len(sizes)), sizes)
     matrices, moved = np.asarray(kernel, np.float64)[of], np.asarray(cotangent, np.float64)
     assert_rows_near(np.asarray(out, np.float32), np.einsum('rd,rdw->rw', whole, matrices), 'declared rows',

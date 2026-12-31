@@ -71,11 +71,12 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
                        partial=partial)
 
     if packed_declared(precision, compute) is not None:
-        # A declared arithmetic its codes' products are not multiplies the rows' values whole (`_realized`:
-        # their rounding passed straight through, as `coded_rows` passes it), kept wide into the product as a
-        # packed bank's are (`gemm.nvfp4_product`), its sums rounded once after: a live bank's gradient reads
-        # the values the product multiplied.
-        values = _realized(coded)
+        # A declared arithmetic its codes' products are not multiplies the rows' values whole (`_realized`),
+        # kept wide into the product as a packed bank's are (`gemm.nvfp4_product`), its sums rounded once
+        # after: a live bank's gradient reads the values the product multiplied, and the rows' passes their
+        # rounding straight through whole, the coded values holding none.
+        wide = rounded.x.astype(jnp.float32)
+        values = (wide - jax.lax.stop_gradient(wide)) + jax.lax.stop_gradient(_realized(coded))
         out = expert_projection(values if table is None else table._replace(tokens=values), kernel,
                                 group_sizes, dtype=at_least_fp32(compute), precision=precision,
                                 implementation=implementation, weight_axes=EXPERT_AXES[name], wide=True,
