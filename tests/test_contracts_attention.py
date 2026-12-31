@@ -817,6 +817,21 @@ def test_a_fused_attention_call_in_forward_mode_holds_every_order():
                           truth_fn=plain_attention, plain_fn=plain_attention, seeds=FEWEST_SEEDS)
 
 
+def test_the_tpu_flash_fallback_holds_its_reverse_orders():
+    """Reverse-only `attention_tpu.pallas_flash_attention` (upstream's flash kernel and its backward, which a
+    bias sends a TPU call to, here a zero one), interpreted off a TPU forward and backward, holds contract
+    reverse orders."""
+    shape = (1, 128, 2, 64)
+    bias = jnp.zeros((1, 2, 128, 128), jnp.float32)
+
+    def flashed(query, key, value):
+        return attention.scaled_dot_product_attention(query, key, value, implementation="tpu", bias=bias)
+
+    assert_drawn_contract(flashed, attention_inputs(20942, shape), 1.0, "the tpu flash fallback",
+                          truth_fn=plain_attention, plain_fn=plain_attention, seeds=FEWEST_SEEDS,
+                          without=REVERSE_ONLY)
+
+
 def test_a_quantized_attention_holds_its_reverse_orders():
     """Reverse-only `attention_quantized.attend` (Rime's quantized forward, Qwix's straight-through
     backward) holds contract reverse orders."""
