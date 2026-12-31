@@ -25,7 +25,7 @@ import orbax.checkpoint as ocp
 from etils import epath
 from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
-from dew._coordination import HEARD, agreed, agreed_values, by_rank, participants
+from dew._coordination import HEARD, PeerFailure, agreed, agreed_values, by_rank, participants
 from dew._files import locked, unlocked
 from dew._interrupts import (
     interrupts_held,
@@ -149,8 +149,7 @@ class _Holds(threading.local):
         self.listed: dict[Checkpoints, tuple[tuple[int, int] | str, Listed]] = {}
         self.named: dict[str, tuple[int, int]] = {}
         """Each directory's device and inode, the key of its hold, by the name a handle gave it
-        (`os.path.abspath`), as this thread took its hold (`_stood`) or let it go (`_unkept`): a name and its
-        aliases one directory."""
+        (`os.path.abspath`), as this thread took its hold (`_stood`): a name and its aliases one directory."""
 
 
 _HOLDS = _Holds()
@@ -189,14 +188,11 @@ def _unkept(directory: str) -> None:
     read after it lists them again and takes the lock again, as one after the thread's own move does
     (`made_room`). Another directory's hold and listings stand: a kept read there reads what it listed (row
     21616: a save of one run, landed inside another's kept read, let that read's lock go)."""
-    try:
-        stat = os.stat(directory)
-    except FileNotFoundError:  # No directory stands, so none is held.
-        _unlisted(directory)
-        return
-    key = _HOLDS.named[os.path.abspath(directory)] = (stat.st_dev, stat.st_ino)
+    # By the directory's identity this thread took its hold under (`_HOLDS.named`), read off the disk then,
+    # none here, so nothing fails before the writer it lets in has drained (the review of row 21616's fix).
     _unlisted(directory)
-    if (hold := _HOLDS.held.get(key)) is not None:
+    if (key := _HOLDS.named.get(os.path.abspath(directory))) is not None and (
+            hold := _HOLDS.held.get(key)) is not None:
         _unkept_hold(key, hold)
 
 
@@ -556,10 +552,12 @@ def landed(checkpoints: Checkpoints) -> None:
     unlanded = checkpoints._local_unlanded
     if unlanded is None:
         return
+    broke: list[Exception] = []  # This process's writer's failure, told to every process in the round.
 
-    def landing() -> int:
+    def landing() -> int | None:
         """The bytes this process's disk had no room for, none where its copy landed, or where its writer
-        never opened (`_set_aside`: its submission refused first), none in flight there."""
+        never opened (`_set_aside`: its submission refused first), none in flight there; None where its
+        writer failed otherwise, drained (`broke`)."""
         # The listings the thread's kept reads took of the saves' directory, by any name of it, and the lock
         # it keeps there for them alone, let go on every process that lands the save, held, before any
         # wait, inside the landing's agreement: the writer's publication, on Orbax's writer's thread, asks
@@ -570,8 +568,12 @@ def landed(checkpoints: Checkpoints) -> None:
         _unkept(checkpoints.local_path)
         interrupts_landed()  # What a held save or wait kept lands in its agreement.
         local = checkpoints._local_manager
-        failed = unlanded.lacking or (None if local is None else _lacking(
-            checkpoints, lambda: interrupts_let(local.wait_until_finished), unlanded.size))
+        try:
+            failed = unlanded.lacking or (None if local is None else _lacking(
+                checkpoints, lambda: interrupts_let(local.wait_until_finished), unlanded.size))
+        except Exception as failure:  # Its writer's own, every process told of it by the round's result.
+            broke.append(failure)
+            return None
         if failed is None:
             return 0
         cleared(checkpoints.local_path)
@@ -580,23 +582,17 @@ def landed(checkpoints: Checkpoints) -> None:
         return unlanded.size
 
     with interrupts_held():
-        try:
-            _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
-        except Exception as failure:
-            # A write that failed on some process, every process told so in the round (`HEARD`; a pool of one
-            # its own), withdrawn on every process before it is raised, as one whose submission failed is (row
-            # 21615: a copy one process finished stood beside another's failed write for a fresh handle to
-            # read), and withdrawn again by the next wait where the withdrawal fails. A round that broke, told
-            # to no process, raises past it, no withdrawal agreed; a cancellation, no `Exception` on any
-            # process, leaves the write in flight for the next wait to drain; a disk short of room is no
-            # failure (`landing`).
-            if len(participants()) > 1 and vars(failure).get(HEARD) != participants():
-                raise
+        _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
+        # A write some process's writer failed on, its writer drained, withdrawn on every process before the
+        # failure is raised, as one whose submission failed is (row 21615: a copy one process finished stood
+        # beside another's failed write for a fresh handle to read), and withdrawn again by the next wait
+        # where the withdrawal fails. A round that breaks, or a failure no writer's, raises from the round,
+        # the write in flight for the next wait, as a cancellation leaves it.
+        failed = [rank for rank, lacked in zip(participants(), told, strict=True) if lacked is None]
+        if failed:
             unlanded = checkpoints._local_unlanded = unlanded._replace(withdrawn=True)
-            agreed("a local save withdrawn", lambda: _withdrawn(checkpoints, unlanded))
-            checkpoints._local_unlanded = checkpoints._local_written = None
-            raise
-        needed = max(integers(told, "the bytes each local save lacked"))
+        needed = max(integers([lacked for lacked in told if lacked is not None] or [0],
+                              "the bytes each local save lacked"))
         if unlanded.withdrawn:
             # A save whose submission any process refused, withdrawn on every process or on none, its write
             # in flight, refused, until a wait withdraws it (`_withdrawn`). A save skipped for want of room
@@ -609,6 +605,12 @@ def landed(checkpoints: Checkpoints) -> None:
         if needed:
             assert checkpoints.local_directory is not None
             checkpoints.skips.append(CheckpointSkipped(checkpoints.local_directory, unlanded.step, needed))
+        if failed:  # Every process told in the round: its own writer's failure, else its first peer's.
+            if broke:
+                vars(broke[0])[HEARD] = participants()
+                raise broke[0]
+            raise PeerFailure(f"the local save of step {unlanded.step} failed on rank {failed[0]}",
+                              phase="the local save in flight", rank=failed[0])
 
 
 def _withdrawn(checkpoints: Checkpoints, unlanded: Unlanded) -> None:
