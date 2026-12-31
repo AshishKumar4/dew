@@ -319,3 +319,23 @@ def test_a_profiled_runs_cleanup_removes_its_raw_traces_whole_and_chunked(tmp_pa
     record: dict = {}
     attach_xplane_profile(record, tmp_path, steps=1)
     assert "error" in record["profile"] and not trace_files(tmp_path)
+
+
+def test_a_captures_reports_export_into_a_reports_directory_that_stands_already(tmp_path):
+    """A capture whose reports directory stands already, as an export of it again or an NFS client's stale
+    lookup of it leaves it, exports its reports into it: making it raises no `FileExistsError` (row 21655:
+    a run's profile raised one at its tenth step)."""
+    session = tmp_path / "plugins" / "profile" / "2026_12_31_00_00_00"
+    session.mkdir(parents=True)
+    (session / "host.xplane.pb").write_bytes(b"")
+    (tmp_path / "reports").mkdir()
+
+    class Converter:
+        def xspace_to_tool_names(self, hosts):
+            return ["overview_page"]
+
+        def xspace_to_tool_data(self, hosts, tool, options):
+            return '{"exported": true}', "application/json"
+
+    profile._reports(tmp_path, Converter(), {})
+    assert json.loads((tmp_path / "reports" / "overview_page.json").read_text()) == {"exported": True}

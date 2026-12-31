@@ -23,7 +23,7 @@ from orbax.checkpoint.checkpoint_managers import preservation_policy as preserva
 from dew._coordination import agreed
 from dew._files import write_atomically
 from dew._records import record
-from dew.checkpoints._room import landed
+from dew.checkpoints._room import landed, maintained
 from dew.checkpoints._step_records import PROGRESS_FIELDS
 
 if TYPE_CHECKING:
@@ -101,39 +101,71 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
     provisional = checkpoints._provisional == step
     if not metrics and not provisional:
         return
-    persistent = checkpoints._open()
     landed(checkpoints)
     skipped = step in checkpoints._lacking
     if metrics and not skipped:
-        if step not in checkpoints._committed:
-            checkpoints._cache_step(step, persistent)
-        scores = dict(metrics)
-        rules = checkpoints._ranked(rankings, scores)
-        late = {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
-                "save": checkpoints._committed[step].custom.get("save"),
-                **({} if control is None else {"control": dict(control)})}
+        def prepared() -> dict:
+            # Each process's read of the step's record and its check of the scores, changing nothing.
+            persistent = checkpoints._open()
+            if step not in checkpoints._committed:
+                checkpoints._cache_step(step, persistent)
+            scores = dict(metrics)
+            rules = checkpoints._ranked(rankings, scores, held=False)
+            return {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
+                    "save": checkpoints._committed[step].custom.get("save"),
+                    **({} if control is None else {"control": dict(control)})}
 
-        def write() -> None:
+        def written(late: dict) -> None:
             if jax.process_index() == 0:
                 path = _path(checkpoints.directory, step)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 write_atomically(path, json.dumps(late, sort_keys=True))
 
-        # Written before any process goes on, so each reads the step's record with them from here on.
-        agreed("published scores", write)
+        # Prepared on every process in one agreement, published by process 0 in a second once all have, and
+        # its rankings held for the run's retention once that has passed on every one, so a read one process
+        # fails publishes nothing and changes no process's state (the review of row 21655's fix: process 0
+        # published scores its peer failed to read for). One its storage fails anywhere is said, the step's
+        # scores unpublished and the run going on; a refusal of the scores (a ranking turned) is raised on
+        # every process.
+        try:
+            late = agreed("a late score prepared", prepared)
+            agreed("published scores", lambda: written(late))
+        except Exception as failed:
+            maintained(checkpoints, "a late score's publication", failed, seam=False)
+        else:
+            checkpoints._ranked(rankings, dict(metrics))
     if provisional:
         checkpoints._provisional = None
     if skipped:
         return
-    # Orbax's callback included candidates it has since evicted. After a
-    # reopen, take the commit times from the same step metadata Orbax reads.
-    active = set(persistent.all_steps())
-    if checkpoints._planned is None:
-        stored = ocp.step.standard_name_format().find_all(checkpoints.directory)
-        checkpoints._planned = ([Retained(save.step, None, save.commit_timestamp) for save in stored
-                                 if save.step in active], preservation.PreservationContext())
-    candidates, context = checkpoints._planned
-    _RankedSteps(checkpoints).plan([save for save in candidates if save.step in active], context)
+
+    def planned() -> tuple:
+        checkpoints._program = False  # Set while the run's own retention predicate runs (`Keep.where`).
+        # Orbax's callback included candidates it has since evicted. After a
+        # reopen, take the commit times from the same step metadata Orbax reads.
+        active = set(checkpoints._open().all_steps())
+        inventory = checkpoints._planned
+        if inventory is None:
+            stored = ocp.step.standard_name_format().find_all(checkpoints.directory)
+            inventory = ([Retained(save.step, None, save.commit_timestamp) for save in stored
+                          if save.step in active], preservation.PreservationContext())
+        candidates, context = inventory
+        kept = [save for save in candidates if save.step in active]
+        newest = max((save.step for save in kept), default=None)
+        return inventory, None if newest is None else (newest, _RankedSteps(checkpoints).plan(kept, context))
+
+    # Inventoried and planned on every process in one agreement, installed only once it has passed on every
+    # one: whatever ends it anywhere, a failure or an interrupt, leaves every process the plan it held, so
+    # none goes on to its wait, or to the cut a plan asks (`Checkpoints._project`), apart from its peers. A
+    # failure its storage made is said, the retention decided again at the next save; the program's own
+    # predicate's, whatever it raised, ends the run on every process (the review of row 21655's fix: a
+    # predicate, a read or an interrupt on one rank left its peers at the wait, or at a cut the failed rank
+    # never came to).
+    try:
+        checkpoints._planned, checkpoints._plan = agreed("the run's retention planned anew", planned)
+    except Exception as failed:
+        maintained(checkpoints, "the run's retention planned with its late scores", failed, seam=False,
+                   program=checkpoints._program)
     checkpoints._metadata = None
     checkpoints.wait()
 

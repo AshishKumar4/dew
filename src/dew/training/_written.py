@@ -85,13 +85,27 @@ def saved_checkpoint[L, E](
                              tokenizer=trainer.objective.run_tokenizer(), provisional=provisional,
                              _save=paired, **durable)
 
+        def saved_local() -> None:
+            event = CheckpointRequested(str(checkpoints.local_directory), local=True)
+            trainer._report(event, step,
+                            functools.partial(checkpoints.save_local, step, _save=paired, **envelope))
+            run.last_local_saved = step
+
         if persistent:
             saved: list[bool] = []
-            # A directory short of room for the save recovers as the checkpointer's faults say
-            # (`Checkpoints.written`): a run's last save, its stream closed (`Trainer._wind_down`), waits for
-            # room where a step mid-run is skipped, as a save in flight before it that landed short is.
+            # A save its storage fails recovers (`Checkpoints.written`): a run's last save, its stream closed
+            # (`Trainer._wind_down`), is tried again, its trained state held, where a step mid-run is skipped,
+            # as a save in flight before it that failed is. One its wait ended unsaved writes the run's
+            # local copy first, where it keeps one, so the weights it trained stand on each host's disk
+            # as the storage's failure is raised (row 21655).
+            def copied() -> None:
+                saved_local()
+                checkpoints.wait()
+
+            rescue = copied if checkpoints.local_directory is not None else None
             trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
-                checkpoints.written(step, write, final=run.train is None, say=trainer._display.note)))
+                checkpoints.written(step, write, final=run.train is None, say=trainer._display.note,
+                                    local=rescue)))
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
             if saved == [True] and linked is not None and scores:
@@ -99,23 +113,20 @@ def saved_checkpoint[L, E](
                 # read of the local copy written before it merges (`Checkpoints.control`; row 17772's review).
                 checkpoints.scored(step, metadata, ranking, run.stop_control)
         if local:
-            event = CheckpointRequested(str(checkpoints.local_directory), local=True)
-            trainer._report(event, step,
-                            functools.partial(checkpoints.save_local, step, _save=paired, **envelope))
-            run.last_local_saved = step
+            saved_local()
         skips_reported(trainer, checkpoints, step)
     trainer._display.status("")
     return time.perf_counter() - began
 
 
 def skips_reported[L, E](trainer: Trainer[L, E], checkpoints: Checkpoints, step: int) -> None:
-    """Each save skipped for room that no report has told yet (`Checkpoints.unsaid`), reported at `step`."""
+    """Each save skipped that no report has told yet (`Checkpoints.unsaid`), reported at `step`."""
     for skipped in checkpoints.unsaid():
         trainer._report(skipped, step)
 
 
 def saves_landed[L, E](trainer: Trainer[L, E], checkpoints: Checkpoints, step: int) -> None:
-    """Every save in flight landed (`Checkpoints.wait`), one short of room, known as it lands, reported."""
+    """Every save in flight landed (`Checkpoints.wait`), one skipped, known as it lands, reported."""
     checkpoints.wait()
     skips_reported(trainer, checkpoints, step)
 

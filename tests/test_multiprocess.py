@@ -1532,19 +1532,13 @@ def test_a_pools_local_step_an_earlier_dew_wrote_restores_its_clocks_reached_row
 
 
 @pytest.mark.distributed
-def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
-    """A process whose local checkpoint fails in orbax's background thread
-    (its tmp directory not made, as FileExistsError left one on a CI shard on
-    2026-10-05; here a file stands where its local directory was) raises at
-    its next save, and the pool ends with it, rather than the two processes
-    waiting for ever in barriers the other will not reach: that shard's pool
-    hung until its 600 s timeout. Its peer ends on the failure at the next
-    agreement it reaches, with no failure watch's grace to end it here. The
-    pool is waited on as every pool is (`pool_outputs`), each rank by its own
-    milestones: a fixed bound on the whole run counted its start against the
-    ending it judges, and a runner five times slower than the suite's nodes
-    ran out of it with one rank still importing and the other waiting for it
-    to join (row 19281)."""
+def test_a_local_save_its_directory_fails_on_one_process_is_skipped_by_the_pool_which_trains_on(tmp_path):
+    """A process whose local checkpoint directory a file has replaced (as FileExistsError left one on a CI
+    shard on 2026-10-05, whose pool hung until its 600 s timeout): each of its local saves from then on fails
+    on its storage, every process hears it at the save's agreement and skips the save alike, says why, and
+    the pool trains on to its end, neither process waiting for the other in a barrier it never reaches (row
+    21655: the failure ended the pool). The pool is waited on as every pool is (`pool_outputs`), each rank by
+    its own milestones (row 19281)."""
     directory = tmp_path
     coordinator = f"127.0.0.1:{coordinator_port()}"
     (directory / "out").mkdir()
@@ -1553,9 +1547,8 @@ def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
                   **local_flags(directory), fail_local_save=LOCAL_EVERY * 2, failure_grace=3600)
             for index, out in enumerate(outs)]
     outputs = pool_outputs(pool, outs)
-    assert pool[1].returncode != 0 and "NotADirectoryError" in outputs[1], outputs[1][-4000:]
-    # Its peer ends on the failure it heard at an agreement (`dew._coordination.PeerFailure`).
-    assert pool[0].returncode != 0 and "PeerFailure" in outputs[0], outputs[0][-4000:]
+    for process, printed in zip(pool, outputs, strict=True):
+        assert process.returncode == 0 and "NotADirectoryError" in printed, printed[-4000:]
 
 
 @pytest.mark.distributed

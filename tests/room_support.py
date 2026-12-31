@@ -83,7 +83,17 @@ def wrapped(step: int) -> BaseException:
     return ValueError(f"tensorstore: Error writing local file for step {step}: write failed")
 
 
-class Landing(Checkpoints):
+class Roomed(Checkpoints):
+    """Checkpoints reading their directories' room from `room`, a double of a filesystem's, where one is given
+    (`Checkpoints._room`)."""
+
+    def __init__(self, directory: str, *, room: Room | None = None, **options):
+        super().__init__(directory, **options)
+        if room is not None:
+            self._room = room
+
+
+class Landing(Roomed):
     """Checkpoints whose persistent saves of the steps in `failing` write nothing and fail for room as they
     land, once each: the failure Orbax raises from the wait that meets an asynchronous write short of room."""
 
@@ -113,7 +123,7 @@ class Landing(Checkpoints):
         return manager
 
 
-class LocalFull(Checkpoints):
+class LocalFull(Roomed):
     """Checkpoints whose local copy of step `full` fails as it lands, once: the write its manager began ends
     with no step committed and its wait raises `failure(step)`, no space by default. `held_beside` holds, for
     each local step, the committed steps on the disk as it was written."""
@@ -145,7 +155,7 @@ class LocalFull(Checkpoints):
         return manager
 
 
-class Quoted(Checkpoints):
+class Quoted(Roomed):
     """Checkpoints whose saves a full filesystem refuses (`refuses(step, size)`, `size` the bytes the save
     still writes, `Checkpoints._writing`) where it would refuse a write, at the save's storage boundary
     (`Checkpoints._storage`): the step's arrays as they are handed to Orbax (`at="payload"`, `_submit`), past

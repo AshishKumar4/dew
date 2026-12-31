@@ -595,9 +595,9 @@ def test_a_training_stream_that_runs_out_closes_and_ends_the_run_at_its_last_bat
 
 
 @pytest.mark.parametrize("steps", [0, 2])
-def test_metric_failure_closes_owned_iterators_before_it_escapes(steps):
-    """A metric's failure a run lets escape (`evaluation_faults="raise"`) closes the iterators it owns first:
-    its training stream where it opened one, and its validation's on the thread that opened it."""
+def test_a_metric_failure_a_run_trains_past_leaves_it_closing_the_iterators_it_owns(steps):
+    """A metric's failure, which a run trains past (row 21655), leaves the run closing the iterators it owns
+    as it ends: its training stream where it opened one, and its validation's on the thread that opened it."""
     train, validation = Source(), Source(end=2)
 
     class Evaluated(Regression):
@@ -621,9 +621,8 @@ def test_metric_failure_closes_owned_iterators_before_it_escapes(steps):
             raise AssertionError("zero-step fit opened training")
         return train
 
-    run = trainer(objective=Evaluated, advanced=TrainerAdvanced(evaluation_faults="raise"))
-    with pytest.raises(np.linalg.LinAlgError):
-        run.fit(loader(training, validation), steps=steps, eval_every=1, metrics=(InvalidMetric(),))
+    run = trainer(objective=Evaluated)
+    run.fit(loader(training, validation), steps=steps, eval_every=1, metrics=(InvalidMetric(),))
     assert train.closed.is_set() == (steps > 0)
     assert validation.closed.is_set()
     assert validation.owners[-1] == threading.get_ident()

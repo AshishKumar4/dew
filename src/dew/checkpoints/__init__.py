@@ -70,7 +70,7 @@ from orbax.checkpoint.checkpoint_managers import preservation_policy as preserva
 
 from dew import _coordination, _records
 from dew._cleanup import attempted
-from dew._coordination import Admitted, agreed, agreed_values, broadcast_from_process_zero, from_every_process
+from dew._coordination import Admitted, agreed, agreed_values, from_every_process
 from dew._files import is_uri, write_atomically
 from dew._interrupts import interrupts_held, interrupts_let, interrupts_let_within
 from dew._records import JSON, duration, json_value, record, share, strings
@@ -108,7 +108,6 @@ from dew.checkpoints._payloads import (
     ROLES,
     _facts,
     _from_payloads,
-    _frozen_held,
     _held_payloads,
     _in_payloads,
     _payload,
@@ -140,7 +139,7 @@ from dew.checkpoints._replicas import (
     _written,
     _zeros,
 )
-from dew.checkpoints._room import Deletion, Room, cleared, deletion_settled, landed, need, need_here, written
+from dew.checkpoints._room import Deletion, Room, cleared, deletion_settled, landed, maintained, need, written
 from dew.checkpoints._state_trees import (
     DELTA_ENCODING,
     TreePath,
@@ -177,13 +176,14 @@ from dew.checkpoints._state_trees import (
 from dew.checkpoints._step_files import (
     FROZEN_STORE,
     frozen_entries as frozen_entries,
+    frozen_swept,
     step_artifact as step_artifact,
     stored_memory_timing,
 )
 from dew.checkpoints._step_records import (
     EARLIER_WINDOW,
     Selected,
-    check_shared,
+    _check_shared,
     counted_processes,
     gather_positions,
     position_table,
@@ -637,6 +637,7 @@ class _RankedSteps(preservation.PreservationPolicy):
     def should_preserve(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo], *,
                         context: preservation.PreservationContext) -> Sequence[bool]:
         held = self.plan(checkpoints, context)
+        self.checkpoints._plan = (max(checkpoint.step for checkpoint in checkpoints), held) if held else None
         deleting = self.checkpoints._deleting
         # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
         # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
@@ -650,7 +651,8 @@ class _RankedSteps(preservation.PreservationPolicy):
 
     def plan(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
              context: preservation.PreservationContext) -> dict[int, frozenset[str]]:
-        """Plan each step's items using the same scores for rankings and predicates."""
+        """Plan each step's items using the same scores for rankings and predicates, setting nothing: the
+        caller installs it (`_plan`) once every process has it (`dew.checkpoints._published`)."""
         owner, keep = self.checkpoints, self.checkpoints.keep
         records = published_records(owner, [checkpoint.step for checkpoint in checkpoints])
 
@@ -702,21 +704,22 @@ class _RankedSteps(preservation.PreservationPolicy):
                 roles[checkpoint.step].add(kept_whole)
                 previous = checkpoint.time
             if keep.where:
+                # The program's own predicate: whatever it raises is its, never storage's (`_room.attempted`).
+                owner._program = True
                 try:
                     selected = keep.where(_kept(checkpoint.step, checkpoint.metrics or {},
                                                 custom(checkpoint.step), owner._payloads(checkpoint.step)))
                 except KeyError:
                     selected = False
+                owner._program = False
                 if selected:
                     roles[checkpoint.step].add(kept_whole)
             if checkpoint.step in owner._profile_snapshots:
                 roles[checkpoint.step].add(PROFILES)
             if checkpoint.step == owner._provisional:
                 roles[checkpoint.step].add(RESUME)
-        needed = {step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
-                  for step, held in roles.items()}
-        owner._plan = (ordered[-1].step, needed) if ordered else None
-        return needed
+        return {step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
+                for step, held in roles.items()}
 
 
 def _rmtrees(paths: Sequence[epath.Path], failures: list[Exception]) -> None:
@@ -760,12 +763,13 @@ class Checkpoints:
     because no process holds another process's shards (`_check_placement`);
     one process's, and the persistent checkpoint, restore onto any mesh.
 
-    A save the directory has no room for (`dew.checkpoints._room`), with `faults="continue"`, clears its
-    partial write and deletes the steps older than the last known-good one until what it writes fits, then
-    tries once more; still short, a step mid-run is skipped (`skipped`, the run training on) and a run's last
-    waits up to `wait` seconds for room, process 0 keeping the pool's clock, tried again as room grows, on
-    SIGUSR1 to process 0 or on Enter. A local step whose failure names no space or quota is skipped alike,
-    the one before it kept. `faults="raise"` ends the run at the first such failure.
+    A save its storage fails (`dew.checkpoints._room`: no room, an unshared or stale directory, a permission,
+    a deadline) never ends a run. One short of room clears its partial write and deletes the steps older than
+    the last known-good one until what it writes fits; a step mid-run still failing is skipped (`skips`, its
+    cause and remedy said), the run training on, its local copy written; a run's last is tried again, its
+    trained state held, up to `wait` seconds, on SIGUSR1 to process 0, on Enter, or in a directory typed
+    there (`dew.checkpoints._room.RESCUE`), its local copy written before its failure is raised. A failure
+    of the code, or an interrupt, ends the run at once.
     """
 
     codec: CompressionSpec | PlaneCodec = CODEC
@@ -773,14 +777,11 @@ class Checkpoints:
 
     def __init__(self, directory: str, *, keep: int | Keep = Keep.latest,
                  local_directory: str | None = None, local_every: int | str | None = None,
-                 faults: Literal["continue", "raise"] = "continue", wait: float = 3600.0,
-                 room: Room | None = None, codec: CompressionSpec | PlaneCodec | None = None):
+                 wait: float = 3600.0, codec: CompressionSpec | PlaneCodec | None = None):
         if (local_directory is None) != (local_every is None):
             raise ValueError(
                 "local checkpoints take both local_directory and local_every: where "
                 "every host writes its copy, and every how many steps")
-        if faults not in ("continue", "raise"):
-            raise ValueError(f'faults is "continue" or "raise", got {faults!r}')
         if isinstance(local_every, str):
             share(local_every)
         elif local_every is not None and local_every < 1:
@@ -788,20 +789,20 @@ class Checkpoints:
         self.directory = str(location(directory))
         self.keep = Keep(latest=keep) if isinstance(keep, int) else keep
         self.codec: CompressionSpec | PlaneCodec = type(self).codec if codec is None else codec
-        # A save its directory has no room for (`dew.checkpoints._room`): "continue" recovers it, a step
-        # mid-run skipped and a run's last waited for up to `wait` seconds; "raise" ends the run. `room`
-        # reads a directory's room; `skips` holds the saves skipped, in order, on either tier.
-        self.faults, self.wait_seconds, self.room = faults, wait, room or Room()
+        # A save its storage fails (`dew.checkpoints._room`): a step mid-run skipped and a run's last tried
+        # again for up to `wait` seconds. `_room` reads a directory's room (`Room`; a test sets a double);
+        # `skips` holds the saves skipped, in order, on either tier.
+        self.wait_seconds, self._room = wait, Room()
         self.skips: list[CheckpointSkipped] = []
         self._said = 0
-        # The steps whose saves last settled skipped for room: the one outcome every wait, recovery and
-        # published score reads (`_room.landed`, `lost`), a step leaving it as a save of it is made again,
-        # where `skips` is the history a run reports.
-        self._lacking: set[int] = set()
+        # The steps whose saves last settled skipped, each whether for want of room: the one outcome every
+        # wait, recovery and published score reads (`_room.landed`, `lost`), a step leaving it as a save of
+        # it is made again, where `skips` is the history a run reports.
+        self._lacking: dict[int, bool] = {}
         # The persistent save in flight, its step and bytes, until a wait settles it (`_room.settled`), and
         # the bytes the save being made still writes: its payloads' and the frozen collections it stores anew.
         self._unlanded: tuple[int, int] | None = None
-        self._writing, self._storing = 0, False
+        self._writing, self._storing, self._seam, self._program = 0, False, False, False
         # The step an owner's attempt saves (`_room.attempted`), which meets each failure of the save's and
         # recovers from it itself: a save of none, a direct one, settles its own as every wait does (`save`).
         self._attempting: int | None = None
@@ -1098,7 +1099,7 @@ class Checkpoints:
         return _coordination.together(phase, read)
 
     def _opened(self) -> ocp.CheckpointManager:
-        check_shared(self.directory)
+        _check_shared(self.directory)
         options = ocp.CheckpointManagerOptions(
             preservation_policy=_RankedSteps(self), best_fn=_recorded_rank, best_mode='min',
             create=True, enable_async_checkpointing=True, async_options=_commits.untimed(),
@@ -1322,7 +1323,7 @@ class Checkpoints:
         """
         # The bytes it writes, counted before its first write (`_frozen`; `_room.written` sizes room by them),
         # and whether a failure came from a write to storage (`_storage`).
-        self._writing, self._storing = 0, False
+        self._writing, self._storing, self._seam, self._program = 0, False, False, False
         if isinstance(state, Mapping):
             if (saved is not None or share is not None or weights_only or _laid != NOT_LAID
                     or artifact is not None or rollout is not None or tokenizer is not None):
@@ -1383,7 +1384,7 @@ class Checkpoints:
             raise
         self._committed.pop(step, None)
         self._pending, self._unlanded = step, (step, self._writing)
-        self._lacking.discard(step)
+        self._lacking.pop(step, None)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         if _in_place(state_tree):
             self._landed_in_place(step, persistent)
@@ -1392,11 +1393,11 @@ class Checkpoints:
         """Step `step`'s save of pinned-host state written before `save` returns (`_in_place` says why): an
         owner's attempt meets the write's failure, as a storage write's, and recovers from it
         (`_room.attempted`); a direct save settles it as every wait on the writer does (`_room.landed`),
-        short of room skipped where `faults` says so, never a failure Orbax consumed left for a later wait to
-        read as landed."""
+        one its storage failed skipped, never a failure Orbax consumed left for a later wait to read as
+        landed."""
         with region("checkpoint.write_in_place"):
             if self._attempting == step:
-                with self._storage():
+                with self._storage(seam=True):
                     interrupts_let(persistent.wait_until_finished)
             else:
                 landed(self)
@@ -1410,13 +1411,14 @@ class Checkpoints:
             for name, tree in payloads.items()}), metrics=scores, force=True, custom_metadata=dict(custom))
 
     @contextlib.contextmanager
-    def _storage(self) -> Iterator[None]:
+    def _storage(self, seam: bool = False) -> Iterator[None]:
         """The span of a save's writes to storage, past every check of its own: a failure raised in it is a
         storage write's (`_storing`, which `_room.attempted` reads), one raised before it, a save's own
-        refusal (a ranking's direction, a leaf it cannot hold), never reads as a full disk."""
-        self._storing = True
+        refusal (a ranking's direction, a leaf it cannot hold), never reads as a full disk; and one a writer's
+        wait raised (`seam`, `_room.faulted`), no code of the program's run in it, a storage fault."""
+        self._storing, self._seam, self._program = True, seam, False
         yield
-        self._storing = False
+        self._storing = self._seam = False
 
     def scored(self, step: int, metrics: Mapping[str, float], ranking: Sequence[Ranking] = (),
                control: Mapping[str, object] | None = None) -> None:
@@ -1424,17 +1426,20 @@ class Checkpoints:
         reads those updates without changing the progress counters of the saved training state."""
         published_scores(self, step, metrics, tuple(ranking), control)
 
-    def _ranked(self, rankings: Sequence[Ranking], scores: dict[str, float]) -> dict[str, dict]:
+    def _ranked(self, rankings: Sequence[Ranking], scores: dict[str, float], *,
+                held: bool = True) -> dict[str, dict]:
         """Each of a save's `rankings` that scored it, as its step records it, its score added to the
-        step's `scores`; every ranking's direction and limit held for the run's retention, a direction
-        another of the run's steps ranked otherwise refused."""
-        rules = {}
+        step's `scores`; a direction another of the run's steps ranked otherwise refused, and, `held`, every
+        ranking's direction and limit held for the run's retention (a late score's, once it is published on
+        every process, `dew.checkpoints._published`)."""
+        rules, modes = {}, dict(self._rank_modes)
         for rank in rankings:
-            previous = self._rank_modes.get(rank.metric)
-            if previous is not None and previous != rank.mode:
+            previous = modes.setdefault(rank.metric, rank.mode)
+            if previous != rank.mode:
                 raise ValueError(f"ranking direction for {rank.metric!r} differs from this run's checkpoints")
-            self._rank_modes[rank.metric] = rank.mode
-            self._rank_limits[rank.metric] = rank.top
+            if held:
+                self._rank_modes[rank.metric] = rank.mode
+                self._rank_limits[rank.metric] = rank.top
             if rank.score is not None:
                 scores[f'checkpoint/rank/{rank.metric}'] = rank.score
                 rules[rank.metric] = dataclasses.asdict(rank)
@@ -1505,10 +1510,14 @@ class Checkpoints:
             try:
                 _, told = agreed_values("a projection's cut of the steps", cut,
                                         lambda cuts: json_value(cuts, "a projection's cut"))
-            except BaseException:
+            except BaseException as failed:
                 for deletion in deletions:
                     deletion.drained()
-                raise
+                if not isinstance(failed, Exception):
+                    raise
+                # One its storage fails is said and cut at a later save's projection (row 21655).
+                maintained(self, "a projection's cut", failed)
+                return
             cuts = record(told[0], "a projection's cut")
             if cuts:
                 # Every process holds the cut's deletion, process 0 its worker, which every one settles at
@@ -1542,24 +1551,13 @@ class Checkpoints:
                 digests[tree][name] = key
                 paths[key] = digest_paths(value)
         root = epath.Path(self.directory) / FROZEN_STORE
-        recorded = {digest for values in digests.values() for digest in values.values()}
-        if jax.process_index() == 0 and root.exists():
-            referenced = {*recorded, *self._frozen_pending}
-            for kept in self.kept():
-                frozen = _frozen_held(self._custom(kept.step).get('frozen') or {}, self._payloads(kept.step))
-                referenced.update(v for values in frozen.values() for v in values.values())
-            for path in root.iterdir():
-                # A collection whose write a killed process left unfinished is stored anew, no step's to read.
-                if path.name not in referenced or not ocp.utils.is_checkpoint_finalized(path):
-                    path.rmtree()
-        listed = root.exists() and jax.process_index() == 0
-        stored = set(broadcast_from_process_zero([path.name for path in root.iterdir()] if listed else []))
+        stored = frozen_swept(self, {digest for values in digests.values() for digest in values.values()})
         anew = {digests[tree][name]: value for tree, values in held.items() for name, value in values.items()
                 if digests[tree][name] not in stored}
         apart = sum(need(value) for values in held.values() for value in values.values())
         self._writing = need(state_tree) - apart + sum(need(value) for value in anew.values())
         for digest, value in anew.items():
-            with self._storage():
+            with self._storage(seam=True):
                 self._store(root / digest, value, held_apart)
             self._writing -= need(value)
         kept_tree: Mapping[str, object] = state_tree
@@ -1798,7 +1796,8 @@ class Checkpoints:
                 state_tree['position'] = jax.tree.map(
                     lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
             identity = _save or generation()
-            order = _local.made_room(self, step)
+            if (order := _local.made_room(self, step)) is None:
+                return  # Skipped, its storage failing its room (`_local.made_room`).
             self._local_written = step, identity
             self._metadata = None
             profiles = _profiles_at(snapshot.tree)
@@ -1808,11 +1807,11 @@ class Checkpoints:
                                     profile_deltas=profile_deltas, delta_encoding=enc,
                                     full_tree=snapshot.tree, tables=rows),
                       "order": order, "profiles": profile_metadata, "processes": jax.process_count(),
-                      "placement": written,
+                      "placement": written, "agreed": True,
                       "grids": None if grids is None else [to_record(grid, Grid) for grid in grids]}
             with region("checkpoint.submit_local"):
                 # Its writer opened, its directory made on a first save, inside the submission's agreement.
-                _local.submitted(self, step, need_here(state_tree), lambda: self._open_local().save(
+                _local.submitted(self, step, state_tree, lambda: self._open_local().save(
                     step, args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
                     force=True, custom_metadata=custom), identity)
             if _in_place(state_tree):
@@ -2464,16 +2463,16 @@ class Checkpoints:
             self._pending = None
             self._project()
 
-    def written(self, step: int, write: Callable[[], None], *, final: bool,
-                say: Callable[[str], None]) -> bool:
-        """`write`, the save of step `step`, whether it saved, recovered where its directory has no room for
-        what it writes as `faults` says (`dew.checkpoints._room.written`): a step mid-run skipped, a run's
-        last (`final`) waited for, the save in flight before it settled first."""
-        return written(self, step, write, final=final, say=say)
+    def written(self, step: int, write: Callable[[], None], *, final: bool, say: Callable[[str], None],
+                local: Callable[[], None] | None = None) -> bool:
+        """`write`, the save of step `step`, whether it saved, recovered where its storage fails it
+        (`dew.checkpoints._room.written`): a step mid-run skipped, a run's last (`final`) tried again, its
+        trained state held, its `local` copy written where it never lands, the save in flight before it."""
+        return written(self, step, write, final=final, say=say, local=local)
 
     @property
     def skipped(self) -> list[int]:
-        """The steps whose persistent saves were skipped for room, in order (`skips`)."""
+        """The steps whose persistent saves were skipped, in order (`skips`)."""
         return [skip.step for skip in self.skips if skip.directory == self.directory]
 
     def unsaid(self) -> list[CheckpointSkipped]:
@@ -2483,7 +2482,7 @@ class Checkpoints:
         return unsaid
 
     def lost(self, step: int) -> bool:
-        """Whether step `step`'s save, as it last settled, was skipped for room (`_lacking`), a save of it in
+        """Whether step `step`'s save, as it last settled, was skipped (`_lacking`), a save of it in
         flight landed first, every process alike: a run's last step, saved before the run knew it was its
         last, saved again."""
         if self._unlanded is not None and self._unlanded[0] == step:
