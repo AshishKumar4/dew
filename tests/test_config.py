@@ -266,8 +266,9 @@ def test_a_run_saved_with_a_retired_trainer_setting_loads_and_resumes_as_one_now
     """A run's record an earlier Dew saved with a trainer setting it retired since: `checkpoint_faults`, which
     every record held, its default among them, until a save its storage fails never ended a run, or the
     `checkpoint_codec` alias "planes" of the default "plane": the run loads (`RunConfig.load`) and its named
-    resume reads its record (`check_resume`) as one saved now, while a live record naming it is refused (row
-    21719: the saved run's load and resume refused it)."""
+    resume reads its record (`check_resume`) as one saved now, while a live record naming it is refused, as
+    it is read or as its checkpoints are built of it (row 21719: the saved run's load and resume refused
+    it)."""
     import json
 
     from dew.config import TrainerConfig
@@ -283,7 +284,7 @@ def test_a_run_saved_with_a_retired_trainer_setting_loads_and_resumes_as_one_now
     assert RunConfig.load(str(tmp_path / "earlier")) == RunConfig.load(str(tmp_path / "now"))
     run.check_resume(record)
     with pytest.raises(ValueError):
-        RunConfig.read(record)
+        RunConfig.read(record).trainer.checkpoints("now")
 
 
 def test_a_saved_steps_and_a_releases_retired_indexer_pin_read_as_no_pin():
