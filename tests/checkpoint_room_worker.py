@@ -1068,17 +1068,23 @@ def blind_rank(args) -> dict:
     (`os.path.exists`, as an NFS client caching its lookup reads it) until the fit's third save: a four-step
     fit saving every step, from the trainer's initial state handed it, which checks the directory as it starts
     (`_room.preflight`). Reports whether that check warned this process, the steps committed, the steps this
-    process's tracker heard skipped, what each skip failed on and the step the run ended at."""
+    process's tracker heard skipped, what each skip failed on and the step the run ended at. As
+    `blind_record`, the run holds a configured run's record (`Checkpoints.hold_run`), and the directory is
+    remounted empty at its path as rank 1 comes to see it, which process 0's record there goes with; reports
+    too whether the directory holds the record at the run's end."""
+    import json
     import logging
     import os
     from unittest import mock
 
     import jax
     from affine_run import Regression
+    from etils import epath
 
-    from dew.checkpoints import Checkpoints
+    from dew.checkpoints import RUN_FILE, Checkpoints
 
-    exists, seeing = os.path.exists, [False]
+    exists, seeing, run = os.path.exists, [False], str(args.out.parent / "run")
+    record = {"class": "configured", "fields": {"steps": 4}}
 
     def looked(path) -> bool:
         if not seeing[0] and jax.process_index() == 1 and ".dew-shared-" in os.fspath(path):
@@ -1087,6 +1093,8 @@ def blind_rank(args) -> dict:
 
     class Seeing(Checkpoints):
         def save(self, step, *options, **named):
+            if step >= 3 and not seeing[0] and args.mode == "blind_record" and jax.process_index() == 0:
+                (epath.Path(run) / RUN_FILE).unlink(missing_ok=True)
             seeing[0] = seeing[0] or step >= 3
             super().save(step, *options, **named)
 
@@ -1100,13 +1108,16 @@ def blind_rank(args) -> dict:
         def emit(self, record: logging.LogRecord) -> None:
             self.heard.append(record.funcName)
 
-    checkpoints, heard = Seeing(str(args.out.parent / "run"), keep=10), Heard()
+    checkpoints, heard = Seeing(run, keep=10), Heard()
+    if args.mode == "blind_record":
+        checkpoints.hold_run(record)
     logging.getLogger("dew.checkpoints._room").addHandler(heard)
     with mock.patch.object(os.path, "exists", looked):
         steps, reported = fitted(checkpoints, Regression(), steps=4, handed=True)
+    path = epath.Path(run) / RUN_FILE
     return {"warned": "preflight" in heard.heard, "committed": checkpoints.committed(),
             "reported": reported, "causes": [skip.cause.split(":")[0] for skip in checkpoints.skips],
-            "steps": steps}
+            "steps": steps, "recorded": path.exists() and json.loads(path.read_text()) == record}
 
 
 def replica_local(args) -> dict:
@@ -1351,7 +1362,8 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "refused_withdrawal": refused_write, "failed_write": failed_write,
          "cancelled_failed_write": failed_write,
          "skewed_commit": skewed_commit,
-         "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank}
+         "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank,
+         "blind_record": blind_rank}
 
 
 def main(argv=None) -> None:

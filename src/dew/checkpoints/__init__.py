@@ -57,6 +57,7 @@ import datetime
 import functools
 import json
 import math
+import secrets
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
@@ -808,10 +809,12 @@ class Checkpoints:
         self.local_directory = None if local_directory is None else str(location(local_directory))
         self.local_every = local_every
         # Why the run these checkpoints keep has no record that rebuilds it (`python_run`); a configured run's
-        # own record, held, and the directory process 0 last wrote it in (`hold_run`).
+        # own record, held, and the directory process 0 last wrote it in since the store opened (`hold_run`);
+        # the claim process 0 makes of a directory its last save is rescued to (`_room.rescued`).
         self._reasons: tuple[str, ...] = ()
         self._run_record: dict[str, JSON] | None = None
         self._recorded: str | None = None
+        self._claim = secrets.token_hex(16)
         self._manager = None
         self._local_manager = None
         self._profile_snapshots: set[int] = set()
@@ -834,21 +837,25 @@ class Checkpoints:
         """Single ranking eligibility rule for retention, candidates, and `best` (row 19146)."""
         return self.keep.ranked or (bool(rule) and rule.get("implicit") is False)
 
+    def _eligible(self, rankings: Sequence[Ranking]) -> list[Ranking]:
+        """The `rankings` with a score that rank (`_rank_active`)."""
+        return [rank for rank in rankings
+                if rank.score is not None and self._rank_active(dataclasses.asdict(rank))]
+
     def _candidates(self, rankings: Sequence[Ranking]) -> tuple[Ranking, ...]:
         """The `rankings` whose scores enter their best-K sets against the retained steps and the save in
-        flight their ranking ranks alike (`_rank_active`, retention's and `best`'s rule too; row 19331)."""
-        eligible = [rank for rank in rankings
-                    if rank.score is not None and self._rank_active(dataclasses.asdict(rank))]
+        flight their ranking ranks alike (`_rank_active`, retention's and `best`'s rule too; row 19331), as
+        this process reads them; a run's evaluation agrees them (`_room.ranked`)."""
+        eligible = self._eligible(rankings)
         if not eligible:
             return ()
-        try:
-            retained = agreed("the steps a ranking ranks against read", self._ranked_against)
-        except Exception as unread:
-            # Its storage failing, each score a candidate, ranked by the save's own retention once the store
-            # reads again (row 21681: a store a skip had let go was opened here, past every recovery, and a
-            # storage still down ended the run).
-            maintained(self, "a ranking's read of the steps kept", unread)
-            return tuple(eligible)
+        store = self._open()
+        if self._pending is not None and not store.is_saving_in_progress():
+            self._pending = None
+        retained = {checkpoint.step: checkpoint for checkpoint in self.kept()}
+        if self._pending is not None and (entry := self._known(self._pending)) is not None:
+            retained.setdefault(self._pending,
+                                _kept(self._pending, entry.metrics, entry.custom, entry.payloads))
         candidates = []
         for rank in eligible:
             assert rank.score is not None
@@ -859,17 +866,6 @@ class Checkpoints:
             if len(held) < rank.top or rank.score < held[rank.top - 1]:
                 candidates.append(rank)
         return tuple(candidates)
-
-    def _ranked_against(self) -> dict[int, Kept]:
-        """The retained steps a score ranks against (`_candidates`), the save in flight among them."""
-        store = self._open()
-        if self._pending is not None and not store.is_saving_in_progress():
-            self._pending = None
-        retained = {checkpoint.step: checkpoint for checkpoint in self.kept()}
-        if self._pending is not None and (entry := self._known(self._pending)) is not None:
-            retained.setdefault(self._pending,
-                                _kept(self._pending, entry.metrics, entry.custom, entry.payloads))
-        return retained
 
     def would_keep(self, ranking: Ranking | Sequence[Ranking]) -> bool:
         """Return whether an evaluation would enter the best-K set of any of its trackers."""
@@ -1261,11 +1257,19 @@ class Checkpoints:
         return _local.root(self, step)
 
     def _hold(self, artifact: JSON, tokenizer: Tokenizer | None) -> None:
-        """The run holding `tokenizer`, where given, as `artifact`, a step's inference declaration, states
-        it, and each other source it records the files of (`dew.inference.tasks.hold_sources`)."""
+        """The run's record (`_run_record.identified`) and the run holding `tokenizer`, where given, as
+        `artifact`, a step's inference declaration, states it, and each other source it records the files of
+        (`dew.inference.tasks.hold_sources`): process 0's writes beside a step, agreed before the frozen
+        store's sweep, so one its storage fails meets every process at one agreement, a fault of the save
+        (row 21679: process 0 failed them alone, met its peers' sweep with its fault, and the rounds
+        crossed)."""
         from dew.inference.tasks import hold_sources
 
-        hold_sources(artifact, self.directory, tokenizer)
+        def held() -> None:
+            identified(self)
+            hold_sources(artifact, self.directory, tokenizer)
+
+        agreed("the run's record and held sources written", held)
 
     def save(
         self,
@@ -1335,10 +1339,8 @@ class Checkpoints:
             snapshot = self._stage_item(step, state, saved, share, rollout, _laid, weights_only=weights_only)
             # The form the state is held in, its own (`TrainState.form`), however its save was reached.
             rows, apart = laid_out(state)
-        # The save in flight before it settled first (`_room.landed`), as Orbax's own save would raise its
-        # failure where it waits for it, and the store opened past it: a settle that skips it lets the store's
-        # manager go (`_room.reopened`), which this save opens anew (row 21682: the manager opened first was
-        # closed under the save, which then wrote to it).
+        # The save in flight settled first (`_room.landed`), as Orbax's own save raises its failure where it
+        # waits for it, the store opened past it (row 21682: a settle let go the manager the save wrote to).
         landed(self)
         persistent = self._open()
         self._project()
@@ -1346,15 +1348,8 @@ class Checkpoints:
             profiles, state_tree, frozen, paths, deltas, profile_deltas = None, snapshot.tree, {}, {}, {}, {}
             payloads = {ONE_ITEM: state_tree}
         else:
-            def beside() -> None:
-                identified(self)
-                # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
-                self._hold(artifact, tokenizer)
-
-            # Process 0's writes beside the step, agreed before the frozen store's sweep, so one its storage
-            # fails meets every process at one agreement, a fault of the save (row 21679: process 0 failed
-            # them alone, met its peers' sweep with its fault, and the pool's rounds crossed).
-            agreed("the run's record and held sources written", beside)
+            # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
+            self._hold(artifact, tokenizer)
             profiles = None if weights_only else _profiles_at(snapshot.tree)
             held, frozen, paths = self._frozen(snapshot.tree, apart, frozen_ema=_laid.frozen_ema, rows=rows)
             state_tree, deltas, profile_deltas = (

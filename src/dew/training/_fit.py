@@ -506,8 +506,8 @@ class FitPlan:
         those whose own evaluations rank no step before the end (rows 15980, 18907, 19330): one reading a
         training scalar, which the step's evaluation carries (row 15993), and one reading a suite that runs
         on no cadence (row 19145). A policy whose suites all run on cadences ranks the steps their
-        evaluations score, a winner among them saved there (`Checkpoints._candidates`), and a periodic save
-        between them stays a recovery save, scored by none and evaluating nothing, whatever another
+        evaluations score, a winner among them saved there (`dew.checkpoints._room.ranked`), and a periodic
+        save between them stays a recovery save, scored by none and evaluating nothing, whatever another
         policy's needs are."""
         reads = [self._read(selection) for selection in self._policies]
         if paused:

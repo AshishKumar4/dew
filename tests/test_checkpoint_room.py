@@ -35,10 +35,10 @@ from room_support import (
     Quoted,
     Roomed,
     Stated,
+    Unreachable,
     local_commits,
     nospace,
     quota,
-    Unreachable,
     scheduled,
     uncommitted,
     wrapped,
@@ -1060,20 +1060,24 @@ def test_a_ranked_evaluation_whose_store_will_not_open_past_a_skipped_save_ranks
     assert (checkpoints.skipped, checkpoints.committed()) == ([2], [4, 5])
 
 
-@pytest.mark.parametrize("rescue", ["empty", "foreign"])
+@pytest.mark.parametrize("rescue", ["empty", "foreign", "claimed"])
 def test_a_configured_runs_rescued_last_save_carries_its_record_and_never_enters_another_runs(
         tmp_path, monkeypatch, rescue):
     """A configured run whose directory's storage fails every save, its last save rescued into the directory
-    `DEW_CHECKPOINT_RESCUE_DIR` names: an empty one takes the save under the run's own record, which rebuilds
-    the run; one another run's record stands in is refused and left as it was, and the run's last save,
-    never taken, raises its storage's failure past the run's wait (row 21683: the rescue wrote a record of a
-    run defined in Python, which no load rebuilds, or wrote the step into the other run)."""
+    `DEW_CHECKPOINT_RESCUE_DIR` names: an empty one, which the run claims, takes the save under the run's own
+    record, which rebuilds the run; one another run's record stands in, or another run's rescue claimed, is
+    refused and left as it was, and the run's last save, never taken, raises its storage's failure past the
+    run's wait (row 21683: the rescue wrote a record of a run defined in Python, which no load rebuilds, or
+    wrote the step into the other run; its review: two runs both read one empty directory as theirs)."""
     runs, moved = tmp_path / "runs", tmp_path / rescue
     config = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=2, checkpoint_every=2,
                                              log_every=1, eval_every=None, checkpoint_wait=1.0))
     other = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=7))
     if rescue == "foreign":
         other.save(str(moved))
+    elif rescue == "claimed":
+        moved.mkdir()
+        (moved / ".dew-rescue").write_text("another run")
     saving = ocp.CheckpointManager.save
 
     def failing(manager, step, *given, **asked):
@@ -1083,10 +1087,11 @@ def test_a_configured_runs_rescued_last_save_carries_its_record_and_never_enters
 
     monkeypatch.setattr(ocp.CheckpointManager, "save", failing)
     monkeypatch.setenv("DEW_CHECKPOINT_RESCUE_DIR", str(moved))
-    if rescue == "foreign":
+    held = {path.name: path.read_text() for path in moved.iterdir()} if moved.exists() else {}
+    if rescue != "empty":
         with pytest.raises(OSError):
             config.train(Regression(), Loader(lambda partition: Counting(), None, None, BATCH), name="run")
-        assert RunConfig.load(str(moved)).trainer.steps == 7 and sorted(os.listdir(moved)) == ["run.json"]
+        assert {path.name: path.read_text() for path in moved.iterdir()} == held
         return
     state = config.train(Regression(), Loader(lambda partition: Counting(), None, None, BATCH), name="run")
     assert int(state.step) == 2 and committed_steps(moved) == [2]
@@ -1173,6 +1178,17 @@ def test_a_pool_whose_rank_misses_its_shared_directory_says_so_at_its_start_and_
         assert report["warned"] and report["steps"] == 4, reports
         assert (report["committed"], report["causes"]) == ([3, 4], ["UnsharedDirectory"] * 2), reports
     assert [report["reported"] for report in reports] == [[1, 2], []], reports
+
+
+@pytest.mark.distributed
+def test_a_configured_pools_record_lands_with_its_first_save_once_its_directory_is_shared(tmp_path):
+    """Two processes of a configured run (`Checkpoints.hold_run`) sharing a checkpoint directory, rank 1
+    missing it until the fit's third save, the directory remounted empty at its path as rank 1 comes to see
+    it: the record is never written at the check that found the directory unshared, but with the first save
+    that lands there, so the directory holds it at the run's end (the review of row 21680's fix: the failed
+    check wrote it where the remount replaced it, and no save wrote it again)."""
+    reports = run_pool("blind_record", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert [(report["committed"], report["recorded"]) for report in reports] == [([3, 4], True)] * 2, reports
 
 
 @pytest.mark.distributed
