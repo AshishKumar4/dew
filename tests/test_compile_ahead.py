@@ -765,7 +765,8 @@ def test_a_split_step_takes_its_prepared_parts_where_their_companion_leaves_them
     and the step takes its part there (row 21056: neither said, so each compiler laid them for itself), by the
     one lowering that then compiles (rows 21092, 21157: it was traced and lowered again, over a mesh, then on
     one device); compiled here, the two run one after the other."""
-    from dew.training._candidates import lowered_for
+    from dew.telemetry.instrumentation import exchanged
+    from dew.training._candidates import lowered_for, step_weights
 
     events: list[str] = []
 
@@ -797,6 +798,12 @@ def test_a_split_step_takes_its_prepared_parts_where_their_companion_leaves_them
         assert reads == {name: part[name] for name in reads}, (reads, part)
     stepped, *_ = trainer.compile(state, batch)(state, batch)
     assert int(stepped.step) == 1
+    # Its gathers read off its six arguments, its prepared part and admission beside the state's: each a
+    # weight's or another value's, none of unknown origin (row 21453: a prepared step's arguments read as
+    # unknown, its every gather a weight's to a floor).
+    executable = trainer._compiled.planned.executable
+    read = exchanged(executable, step_weights(executable))
+    assert read is not None and not read.unweighed and (read.gathers or devices == 1), read
 
 
 def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:

@@ -182,7 +182,7 @@ def _exchanged(executable: jax.stages.Compiled, mesh: Mesh) -> Exchanged | None:
     from dew.training._candidates import step_weights
 
     if mesh.size == 1:
-        return Exchanged([], [])
+        return Exchanged([], [], [])
     return exchanged(executable, step_weights(executable))
 
 
@@ -283,14 +283,25 @@ class Staged(NamedTuple):
 def staged(programs: Sequence[tuple[jax.stages.Compiled, float]], target: GpuTarget, mesh: Mesh
            ) -> Staged | None:
     """The update of a step over `mesh` whose loader batch calls `programs` so (`update_seconds`), the
-    first its microbatch's, as their compiles state it (`Staged`), what it exchanges its microbatch's
-    compile's (`_exchanged`); None where a program's count or what it exchanges is unread, or its device
-    states no memory rate."""
+    first its microbatch's, as their compiles state it (`Staged`), what each program exchanges
+    (`_exchanged`) at the calls a batch makes of it, read as a microbatch's share (the microbatch's own
+    calls a batch, its split, the unit its update is priced in, `Updated`): a prepare's once a batch, a
+    commit's once an update (row 21446: a commit's folds of its handed copies' partial sums, a reduce-scatter
+    and an all-reduce, were priced as none); None where a program's count or what it exchanges is unread,
+    or its device states no memory rate."""
     seconds = update_seconds(programs, target)
-    read = _exchanged(programs[0][0], mesh)
-    if seconds is None or read is None or not target.memory_rate:
+    reads = [(_exchanged(program, mesh), calls) for program, calls in programs]
+    if seconds is None or not target.memory_rate:
         return None
-    return Staged(seconds, crossings([*read.gathers, *read.others], mesh), target.memory_rate)
+    split = programs[0][1]
+    crossed: list[Crossing] = []
+    for read, calls in reads:
+        if read is None:
+            return None
+        share = calls / split
+        crossed.extend((each._replace(runs=(each.runs[0] * share, each.runs[1] * share)), axes)
+                       for each, axes in crossings([*read.gathers, *read.unweighed, *read.others], mesh))
+    return Staged(seconds, crossed, target.memory_rate)
 
 
 def reprices(mesh: Mesh, candidates: Sequence[int], pipelined: bool) -> bool:
@@ -493,23 +504,31 @@ def lightened(search: FitSearch, finer: Sequence[int], lighter: Sequence[Rung]) 
 def alike(plan: Planned, challenger: Planned, *, relaid: bool = True) -> bool:
     """Whether two plans of a step hand the run's state on alike, so an update of one follows an update of
     the other with the state as it is, its window laid out for the next one's split
-    (`dew.training._windows.laid_out`): the same companions, the state each prepare takes and each commit
-    makes placed alike, and the step's arguments placed alike too at one split, the window's microbatches
-    the one thing a split shapes; at one split alone where the state's window is never laid out again
-    (`relaid` False: DiLoCo's groups, whose split their first step binds, `_windows.resumed_stepping`)."""
-    pairs = ((plan.prepare, challenger.prepare), (plan.commit, challenger.commit),
-             (plan.sampled, challenger.sampled))
-    if any((ours is None) != (theirs is None) for ours, theirs in pairs):
+    (`dew.training._windows.laid_out`): each update, a sampled one too, takes the state, the frozen trees
+    and the batch placed alike and hands the state back placed alike (`_bounds`), whatever programs each runs
+    between (row 21450: a finer split's own commit and a coarse one's commit inside its step were never
+    timed against each other); its window too at one split, the window's microbatches the one thing a split
+    shapes; at one split alone where the state's window is never laid out again (`relaid` False: DiLoCo's
+    groups, whose split their first step binds, `_windows.resumed_stepping`)."""
+    if plan.split != challenger.split and not relaid:
         return False
+    windowed = plan.split == challenger.split
+    return all(_bounds(plan, sampled, windowed) == _bounds(challenger, sampled, windowed)
+               for sampled in (False, True))
 
-    def placed(executable: jax.stages.Compiled) -> tuple[list, list]:
-        return jax.tree.leaves(executable.input_shardings), jax.tree.leaves(executable.output_shardings)
 
-    held = all(placed(ours.executable) == placed(theirs.executable)
-               for ours, theirs in pairs if ours is not None and theirs is not None)
-    if plan.split != challenger.split:
-        return held and relaid
-    return held and placed(plan.executable) == placed(challenger.executable)
+def _bounds(plan: Planned, sampled: bool, windowed: bool) -> list:
+    """How an update of `plan` (a `sampled` one, `Planned.dispatch`) takes and hands back the run's state:
+    its first step's state, frozen trees and batch placed (a prepare's step taking the batch as its own,
+    `Planned.dispatch`), and the last program's state, the commit's or the step's, each without its window
+    but where `windowed`."""
+    step = plan.judged if sampled else plan.executable
+    last = plan.commit.executable if plan.commit is not None and step is plan.executable else step
+    (state, frozen, batch, *_), _ = step.input_shardings
+    handed = last.output_shardings[0]
+    if not windowed:
+        state, handed = state.with_window(None), handed.with_window(None)
+    return jax.tree.leaves((state, frozen, batch, handed))
 
 
 def outpaced(search: FitSearch, coarse: int, split: int, named: list[str]) -> int | None:

@@ -222,15 +222,25 @@ class Open:
     input it took (`dew.held_updates.input_held`), which its own state holds, so a save holds it whole. A
     DiLoCo group's held input is its own saved state and moves no weight the run's work reads, which the
     groups' meetings alone move: none counts. `update`: the updates the state has committed
-    (`TrainState.updates`), which name the update it stands in, read in the same round: two updates in turn
-    whose windows hold alike told apart (row 21329, `dew.training.contest.Contest.met`)."""
+    (`TrainState.updates`), and `began`: the attempted step its window began at (`Accumulation.started`,
+    `WindowStart.step`), the groups' latest, read in the same round, which together name the update it
+    stands in (`at`)."""
 
     attempts: int = 0
     held: bool = False
     update: int = 0
+    began: int = 0
 
     def __bool__(self) -> bool:
         return self.attempts > 0 or self.held
+
+    @property
+    def at(self) -> tuple[int, int]:
+        """The update it stands in: two updates in turn whose windows hold alike told apart by the updates
+        committed (row 21329, `dew.training.contest.Contest.met`), and a window a rejected closing attempt
+        dropped, which commits nothing, from the next by the step each began at (row 21449: an update
+        another step opened after a rejection was read as the one dropped)."""
+        return self.update, self.began
 
 
 def update_open(state, phase: str = "update open") -> Open:
@@ -244,10 +254,11 @@ def update_open(state, phase: str = "update open") -> Open:
         return Open()
     from dew.collective import collective_host
 
-    spanned, clocks, updates = collective_host(
-        (None if window is None else window.spanned, clocks, state.updates), phase=phase)
+    began = None if window is None or window.started is None else window.started.step
+    spanned, clocks, updates, began = collective_host(
+        (None if window is None else window.spanned, clocks, state.updates, began), phase=phase)
     return Open(0 if spanned is None else int(np.max(spanned)), any(int(np.max(clock)) for clock in clocks),
-                int(np.max(updates)))
+                int(np.max(updates)), 0 if began is None else int(np.max(began)))
 
 
 def local_count(value: jax.Array) -> int:
