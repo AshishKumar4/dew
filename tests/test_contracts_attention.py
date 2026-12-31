@@ -446,8 +446,8 @@ def test_a_cross_calls_keys_on_overlapping_axes_are_read_on_each_devices_own_row
     key_documents = jnp.asarray(np.sort(rng.integers(1, 4, (rows, keys)), axis=1), jnp.int32)
 
     def read(query_documents, key_documents):
-        spans = attention_masks.key_spans(queries, keys, True, None,
-                                          CrossDocuments(query_documents, key_documents))
+        spans = attention_masks.key_spans(queries, keys, causal=True, sliding_window=None,
+                                          segment_ids=CrossDocuments(query_documents, key_documents))
         return attention_masks.dense(spans), attention_masks.reads(spans)
 
     alone = read(query_documents, key_documents)

@@ -465,9 +465,8 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         end = jnp.where(padding, 0, jnp.minimum(end, last))
         floor, bound = start, end
         if isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None) and keys > 0:
-            # A cross call's query sits at its rank among its document's keys, counted from the
-            # document's first key (`documents.aligned_places`): its document's keys those of its run in
-            # document order, read off the laid ids as every bound here is.
+            # A cross call's query sits at its rank among its document's keys from the document's first
+            # (`documents.aligned_places`), its keys its run's in document order, as every bound here reads.
             place = first + run_hi - run_lo + query_ranks(laid_ids[0]).astype(jnp.int32)
     if slots is not None:
         place = _laid(plan, jnp.broadcast_to(jnp.asarray(slots, jnp.int32), (batch, queries)))
