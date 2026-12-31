@@ -56,34 +56,23 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
     def local(query, key, value, bias=None, mask=None, sinks=None, padded=None, padding=None, **ids):
         segment_ids = (CrossDocuments(ids["segment_ids"], ids["key_ids"])
                        if "key_ids" in ids else ids.get("segment_ids"))
-        if padded is None:
-            return kernel(query, key, value, bias, mask, sinks, segment_ids)
-        # Document 0 is padding on either kernel, read by nothing and reading nothing (rows 21531, 21580): its
-        # payloads are zeros to the kernel, so whatever they hold (a NaN among them) reaches no other token
-        # through a weight of zero (Splash's masked weights times its values, a padding row's backward), and
-        # its queries read zeros, as `document_mask`'s do.
-        padded, padding = padded[..., None, None], padding[..., None, None]
-        key, value = (jnp.where(padding, jnp.zeros((), x.dtype), x) for x in (key, value))
-        query = jnp.where(padded, jnp.zeros((), query.dtype), query)
-        out = kernel(query, key, value, bias, mask, sinks, segment_ids)
-        return jnp.where(padded, jnp.zeros((), out.dtype), out)
 
-    def kernel(query, key, value, bias, mask, sinks, segment_ids):
-        if descriptor is None:
-            return pallas_flash_attention(query, key, value, bias, mask, causal,
-                                          sliding_window, segment_ids, sinks, interpret=interpret)
-        return splash_attention(query, key, value, descriptor if mask is None else mask,
-                                softcap=softcap, sinks=sinks, segment_ids=segment_ids, interpret=interpret)
+        def kernel(query, key, value):
+            if descriptor is None:
+                return pallas_flash_attention(query, key, value, bias, mask, causal,
+                                              sliding_window, segment_ids, sinks, interpret=interpret)
+            return splash_attention(query, key, value, descriptor if mask is None else mask, softcap=softcap,
+                                    sinks=sinks, segment_ids=segment_ids, interpret=interpret)
+
+        return apart_from_padding(kernel, query, key, value, None if padded is None else (padded, padding))
 
     # The call's mask and documents are operands of the precision's reverse law, as a fused call's are in
     # `attention._attention_kernel`: a rule staged past the trace that made them (a gradient taken outside a
     # jit) closes over none of them.
     def attend(query, key, value, bias, sinks, mask, segment_ids, documents):
         held = descriptor if isinstance(descriptor, jax.Array) else None
-        # Document 0 of the call's own documents, `[B, Q]` and `[B, K]`, apart from the ids its kernel reads.
-        padded = padding = None
-        if documents is not None:
-            padded, padding = (each == 0 for each in document_ids(documents))
+        # Document 0 of the call's own documents, apart from the ids its kernel reads.
+        padded, padding = document_padding(documents) or (None, None)
         if descriptor is None and mask is not None:
             held = four_dimensional(mask)
         separate = isinstance(segment_ids, CrossDocuments)
@@ -109,6 +98,28 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
         if configured is not None and not asks_default_precision(configured):
             return at_precision(configured, parameters=(3, 4))(attend)(*operands)
     return attend(*operands)
+
+
+def document_padding(documents) -> tuple[jax.Array, jax.Array] | None:
+    """Document 0's queries `[B, Q]` and keys `[B, K]` of a call's own `documents` (padding), None without
+    any (`apart_from_padding`)."""
+    return None if documents is None else tuple(ids == 0 for ids in document_ids(documents))
+
+
+def apart_from_padding(attend: Callable[..., jax.Array], query, key, value,
+                       padding: tuple[jax.Array, jax.Array] | None) -> jax.Array:
+    """`attend(query, key, value)` (`[B, S, H, D]`) with document 0 reading nothing and lending nothing
+    (rows 21531, 21580; `padding`, its queries and keys, `document_padding`): its payloads are zeros to
+    `attend`, so whatever they hold (a NaN among them) reaches no other token through a weight of zero
+    (Splash's masked weights times its values, a padding row's backward, a tangent's), and its queries read
+    zeros, as `document_mask`'s do. Each TPU kernel's dispatch (`tpu_attention`) and their portable meaning
+    (`attention._attention_kernel`'s reference) take it alike."""
+    if padding is None:
+        return attend(query, key, value)
+    queries, keys = (side[..., None, None] for side in padding)
+    key, value = (jnp.where(keys, jnp.zeros((), x.dtype), x) for x in (key, value))
+    out = attend(jnp.where(queries, jnp.zeros((), query.dtype), query), key, value)
+    return jnp.where(queries, jnp.zeros((), out.dtype), out)
 
 
 def splash_attention(query, key, value, descriptor, *, softcap, sinks, segment_ids,

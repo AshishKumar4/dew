@@ -181,8 +181,9 @@ def test_the_flash_fallback_reads_the_one_key_its_mask_leaves_under_a_constant_b
     np.testing.assert_array_equal(np.asarray(out, np.float32), np.asarray(value, np.float32))
 
 
-@pytest.mark.parametrize("call", ["flash beside a bias", "flash over aligned cross documents", "splash",
-                                  "splash under a pair mask", "splash over head-valid keys"])
+@pytest.mark.parametrize("call", ["flash beside a bias", "flash beside a bias in forward mode",
+                                  "flash over aligned cross documents", "splash", "splash under a pair mask",
+                                  "splash over head-valid keys"])
 def test_a_tpu_call_reads_nothing_of_document_zero_and_lends_it_nothing(call):
     """Rows 21531 and 21580: document 0 is padding, read by nothing and reading nothing, on either of the
     TPU's kernels (`attention_tpu.tpu_attention`, interpreted off a TPU), whatever ids the kernel reads:
@@ -191,7 +192,8 @@ def test_a_tpu_call_reads_nothing_of_document_zero_and_lends_it_nothing(call):
     a pair mask that folds them into its own (`splash_inputs`), or beside key validity each head holds its
     own of (its key ids `[B, H, K]`). A public call whose padding tokens hold NaN in their queries, keys and
     values gives a padding query zeros and every other token the value and gradients it gives finite
-    padding, all finite."""
+    padding, all finite; and in forward mode (`forward_mode_attention`, flash's portable tangent) the value
+    and tangent, every token's queries, keys and values moving."""
     from dew.nn.documents import CrossDocuments
     from dew.nn.programs import equations
 
@@ -223,6 +225,9 @@ def test_a_tpu_call_reads_nothing_of_document_zero_and_lends_it_nothing(call):
     assert any(name.startswith("splash_mha_fwd") for name in launched) == splash, launched
 
     def pulled(*given):
+        if call.endswith("in forward mode"):
+            with forward_mode_attention():
+                return list(jax.jvp(run, given, tuple(jnp.roll(x, 1, axis=-1) for x in operands)))
         out, pull = jax.vjp(run, *given)
         return [out, *pull(cotangent)]
 
