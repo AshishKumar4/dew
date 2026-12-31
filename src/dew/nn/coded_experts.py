@@ -16,8 +16,8 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.mesh import LogicalAxes
 from dew.nn.activations import GatedActivation, gated_hook, gated_product, relu2, swiglu_clamped
-from dew.nn.coded_rows import RoundedRows, formed_in, fp8_bank_product, fp8_share
-from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.coded_rows import CodedRows, RoundedRows, formed_in, fp8_bank_product, fp8_share
+from dew.nn.derivatives import Realization, Statement, bind, straight_through
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
 from dew.nn.expert_rules import parted_rows, ruled
@@ -25,7 +25,7 @@ from dew.nn.expert_shares import block_shares, gated_shares, on_shares, summed_s
 from dew.nn.gated_mlp import named_gated_product, separate_activation
 from dew.nn.kernels import coded_launches, formats, generation, grouped_matmul
 from dew.nn.kernels.combined import Combined
-from dew.nn.kernels.product import MXFP8, SCALE_DEPTH
+from dew.nn.kernels.product import MXFP8, SCALE_DEPTH, packed_declared
 from dew.nn.moe import (
     Adapters,
     _computed,
@@ -48,7 +48,9 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
     """`expert_projection` `name`'s of the `rounded` rows, those `table` reads where given: each row's sums
     times its own scale, or the sums of its values' two parts added (`CodedRows.rest`), which its expert
     reads as two rows of its own, before their one rounding; or, of an FP8 release's own codes, the product
-    of the codes (`fp8_bank_product`), each device's over its share where a mesh splits the bank."""
+    of the codes (`fp8_bank_product`), each device's over its share where a mesh splits the bank. Under a
+    declared arithmetic the codes' products are not (`product.packed_declared`), the rows' values whole
+    (`_realized`)."""
     stack = kernel.stack if isinstance(kernel, Layered) else kernel
     if isinstance(stack, formats.Fp8Bank):
         with _named(implementation):
@@ -69,6 +71,17 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
         return project(x if table is None else table._replace(tokens=x), kernel, sizes, scatter=landed,
                        partial=partial)
 
+    if packed_declared(precision, compute) is not None:
+        # A declared arithmetic its codes' products are not multiplies the rows' values whole (`_realized`),
+        # kept wide into the product as a packed bank's are (`gemm.nvfp4_product`), its sums rounded once
+        # after: a live bank's gradient reads the values the product multiplied, and the rows' passes their
+        # rounding straight through whole, the coded values holding none.
+        values = straight_through(rounded.x.astype(jnp.float32), _realized(coded))
+        out = expert_projection(values if table is None else table._replace(tokens=values), kernel,
+                                group_sizes, dtype=at_least_fp32(compute), precision=precision,
+                                implementation=implementation, weight_axes=EXPERT_AXES[name], wide=True,
+                                partial=partial)
+        return _scattered(out.astype(compute), scatter)
     if coded.rest is None:
         if coded.scales is None or not isinstance(stack, formats.PACKED_BANKS):
             return scaled(rounded.x, coded, table, kernel, group_sizes, scatter)
@@ -87,6 +100,14 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
             both, (2 * table.rows[:, None] + jnp.arange(2, dtype=table.rows.dtype)).reshape(-1), None),
             kernel, 2 * group_sizes, wide=True)
     return _scattered((parts[0::2] + parts[1::2]).astype(compute), scatter)
+
+
+def _realized(coded: CodedRows) -> jax.Array:
+    """Coded rows' values whole, in fp32: each entry's codes' value and the rest beside it, times its row's
+    scale (`CodedRows`)."""
+    values = coded.values.astype(jnp.float32)
+    values = values if coded.rest is None else values + coded.rest.astype(jnp.float32)
+    return values if coded.scales is None else values * coded.scales[..., None]
 
 
 def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKernel | Layered,

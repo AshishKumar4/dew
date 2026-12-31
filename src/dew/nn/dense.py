@@ -843,11 +843,11 @@ class Dense(_LinearEnvelope, nn.Dense):
         # The rows counted, not inferred: a packed matrix of no depth takes inputs of no width.
         rows = jnp.reshape(inputs, (math.prod(jnp.shape(inputs)[:-1]), width))
         if isinstance(matrix, Bf16Window):
-            summed = window_product(rows, matrix, out_dtype=jnp.float32)
+            summed = window_product(rows, matrix, out_dtype=jnp.float32, precision=self.precision)
         elif isinstance(matrix, TernaryWeights):
             # Frozen, its scale too: the product differentiates in its scale (`ternary_weight_product`).
             frozen = dataclasses.replace(matrix, scale=jax.lax.stop_gradient(matrix.scale))
-            summed = ternary_weight_product(rows, frozen, out_dtype=jnp.float32)
+            summed = ternary_weight_product(rows, frozen, out_dtype=jnp.float32, precision=self.precision)
         elif isinstance(matrix, NvFp4):
             summed = nvfp4_product(rows, matrix, out_dtype=jnp.float32, precision=self.precision)
         else:

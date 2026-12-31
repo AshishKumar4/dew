@@ -1256,6 +1256,68 @@ def test_a_coded_layer_declaring_a_dot_algorithm_computes_it(form):
     assert len(stated) >= 3, [each.params.get('precision') for each in dots]
 
 
+@pytest.mark.parametrize('form', ['fp8_128', 'nvfp4'])
+def test_a_declared_product_of_coded_rows_multiplies_their_values_whole_forward_and_back(form):
+    """A trainable bank's product of rows rounded to `form` (FP8 in blocks of 128, its values' rest beside
+    them; NVFP4, a scale a row), the layer in bfloat16 declaring F32_F32_F32 (which no launch computes): the
+    rows' values whole times the bank, rounded once to bfloat16; the bank's gradient the product of those
+    values with the cotangent, and the rows' the cotangent's with the bank, their rounding passed straight
+    through whole, in fp32 (row 21602)."""
+    from dew.nn.coded_experts import _coded_projection
+    from dew.nn.coded_rows import RoundedRows, coded_rows
+
+    rows, depth, width, sizes = 12, 256, 16, (5, 7)
+    rng = np.random.default_rng(21602)
+    x = jnp.asarray(rng.standard_normal((rows, depth)) * np.exp2(rng.integers(-4, 5, (rows, 1))), jnp.float32)
+    kernel = jnp.asarray(rng.standard_normal((len(sizes), depth, width)), jnp.float32)
+    cotangent = jnp.asarray(rng.standard_normal((rows, width)), jnp.bfloat16)
+
+    def product(x, kernel):
+        return _coded_projection(RoundedRows(x, form, jnp.bfloat16), None, kernel, 'up_proj',
+                                 group_sizes=jnp.asarray(sizes, jnp.int32), compute=jnp.bfloat16,
+                                 implementation='auto', precision=jax.lax.DotAlgorithmPreset.F32_F32_F32)
+
+    out, pull = jax.vjp(product, x, kernel)
+    dx, dk = pull(cotangent)
+    coded = coded_rows(x, form, jnp.bfloat16)
+    whole = np.asarray(coded.values, np.float64)
+    whole = whole if coded.rest is None else whole + np.asarray(coded.rest, np.float64)
+    whole = whole if coded.scales is None else whole * np.asarray(coded.scales, np.float64)[:, None]
+    of = np.repeat(np.arange(len(sizes)), sizes)
+    matrices, moved = np.asarray(kernel, np.float64)[of], np.asarray(cotangent, np.float64)
+    assert_rows_near(np.asarray(out, np.float32), np.einsum('rd,rdw->rw', whole, matrices), 'declared rows',
+                     scaled=2.0**-7)
+    learned = np.stack([whole[of == at].T @ moved[of == at] for at in range(len(sizes))])
+    assert_rows_near(np.asarray(dk, np.float32).reshape(-1, width), learned.reshape(-1, width),
+                     'bank gradient', scaled=2.0**-16)
+    assert_rows_near(np.asarray(dx, np.float32), np.einsum('rw,rdw->rd', moved, matrices), 'rows gradient',
+                     scaled=2.0**-16)
+
+
+def test_a_coded_layer_declaring_a_dot_algorithm_multiplies_its_rows_values_whole():
+    """A layer rounding its inputs to NVFP4 over packed banks, declaring a dot algorithm (F32_F32_F32, which
+    no launch computes), multiplies its rows' values whole, each row's scale in them (`_realized`), as it
+    does its banks' (row 21602): what its codes' products, each row's scale after its sums, compute, to
+    bfloat16's rounding of its rows."""
+    experts, width, inner, tokens = 4, 256, 256, 24
+    x, *kernels = normal_drawn(0xDEC1, (tokens, width), (experts, width, inner), (experts, width, inner),
+                               (experts, inner, width), dtype=jnp.bfloat16)(0)
+    choice = np.random.default_rng(5)
+    indices = jnp.asarray(np.stack([choice.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+    routed = jnp.asarray(choice.dirichlet(np.ones(2), tokens), jnp.float32)
+    banks = {name: {'kernel': formats.NvFp4.quantized(kernel)}
+             for name, kernel in zip(('gate_proj', 'up_proj', 'down_proj'), kernels, strict=True)}
+
+    def out(precision):
+        layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width,
+                          input_format='nvfp4', activation=Situ(GATE_CAP, UP_CAP), dtype=jnp.bfloat16,
+                          precision=precision)
+        with nn.logical_axis_rules(DEFAULT_RULES):
+            return np.asarray(layer.apply({QUANTIZATION: banks}, x, routed, indices), np.float32)
+
+    assert_rows_near(out(jax.lax.DotAlgorithmPreset.F32_F32_F32), out(None), 'declared rows', scaled=2.0**-6)
+
+
 @pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])
 def test_an_expert_layer_that_names_xla_runs_no_launch_over_its_packed_banks(form, target):
     """`implementation='xla'` names every product of an expert layer, whichever choice decides its banks'

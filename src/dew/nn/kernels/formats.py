@@ -17,7 +17,7 @@ import numpy as np
 import rime as _rime
 from jax.typing import DTypeLike
 
-from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fields
+from dew.nn.float_bits import exact_power2, largest_magnitude, owed_product, quiet_nan, raw_fields
 from dew.nn.kernels import bits, generation, product as formats_of
 from dew.nn.precision import at_least_fp32, rounded_operand
 from dew.nn.sharding import placed_alike, whole_first
@@ -385,6 +385,16 @@ class NvFp4(_Packed):
         """Its values (`stage_values`) depth-major, `[..., depth, width]`, for a caller that holds a matrix
         so."""
         return jnp.swapaxes(self.stage_values(), -1, -2)
+
+    def values(self) -> jax.Array:
+        """Its values in float32 (`[..., depth, width]`): each code times its block's scale and its tensor
+        scale (one a matrix, or one a column, `columned`), the exact product rounded once, a subnormal among
+        them and an overflow an infinity (`float_bits.owed_product` of `decoded`'s, which owe
+        `bits.NVFP4_OWED`)."""
+        held = self.admitted()
+        scale = jnp.asarray(held.scale, jnp.float32)
+        scale = scale[..., None, :] if held.columned else scale[..., None, None]
+        return owed_product(held.decoded(), scale, round(math.log2(bits.NVFP4_OWED)))
 
     @property
     def shape(self) -> tuple[int, ...]:
