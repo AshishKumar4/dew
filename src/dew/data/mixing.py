@@ -607,7 +607,7 @@ def _at(state: Parts, path: tuple[str | int, ...]) -> Parts | None:
     """The part of `state` at `path`."""
     held: object = state
     for key in path:
-        held = (held.get(key) if isinstance(held, Mapping) else held[key]
+        held = (held.get(key) if isinstance(held, Mapping) and isinstance(key, str) else held[key]
                 if isinstance(held, list | tuple) and isinstance(key, int) else None)
     return held if isinstance(held, Mapping | list | tuple) else None
 

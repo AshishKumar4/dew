@@ -357,7 +357,7 @@ def owned(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDat
 
 
 def _rebuilt(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset,
-             own: pygrain.MapDataset | pygrain.IterDataset, held: dict[int, object], name: str
+             own: pygrain.MapDataset | pygrain.IterDataset, held: Mapping[int, pygrain.IterDataset], name: str
              ) -> pygrain.IterDataset:
     """`made`'s datasets above `given` copied (`copy.deepcopy`), `own` in place of `given` and each of `held`
     in place of the one its key names, indexed rows shared as they are; `made` itself, said once, where a
@@ -379,7 +379,7 @@ _REFUSED: dict[str, bool] = {}
 """The Grain steps said to hold datasets no copy takes (`_rebuilt`), each said once."""
 
 
-def _graph(made: pygrain.MapDataset | pygrain.IterDataset, given: object
+def _graph(made: pygrain.MapDataset | pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset
            ) -> Iterator[pygrain.MapDataset | pygrain.IterDataset]:
     """Every dataset of `made`'s graph above `given`, through each one's parents."""
     seen: set[int] = set()
