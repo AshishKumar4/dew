@@ -1031,8 +1031,8 @@ def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: 
     kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, at, until)
     if kept_green and key is not None:
         # Its key alone: the green itself is read where every green is (`green_key`), validated there.
-        written(records.last_green_key(python, row_["name"], held, common), token,
-                json.dumps({"key": key}).encode(), until=until)
+        newest(records.last_green_key(python, row_["name"], held, common), token,
+               json.dumps({"key": key, "at": at}).encode(), at, until)
     return body, kept_green
 
 

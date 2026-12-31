@@ -362,9 +362,11 @@ except KeyboardInterrupt:
     assert ran.returncode == REFUSED, ran.stderr
 
 
-def test_a_plans_process_interrupted_as_it_begins_ends_there_and_never_as_the_plan():
-    """An interrupt of the whole process group finds a new process before it runs its own code: raised in it,
-    it came out in the plan's, which killed the others and took their answers' directory away."""
+@pytest.mark.parametrize("ends", ["os.fork = interrupted", "looked = unheard"])
+def test_a_plans_process_ends_where_it_stands_and_never_as_the_plan(ends):
+    """An interrupt of the whole process group finds a new process before it runs its own code, and a lookup's
+    error finds the log's reader gone: raised in the process, either came out in the plan's code, which killed
+    the others and took their answers' directory away."""
     script = f"""import os, signal, sys
 sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
 import ci
@@ -375,9 +377,16 @@ def interrupted():
     if child == 0 and len(made) == 1:
         os.kill(os.getpid(), signal.SIGINT)
     return child
-os.fork = interrupted
+def looked(some):
+    return (len(some),)
+def unheard(some):
+    gone, told = os.pipe()
+    os.close(gone)
+    sys.stderr = open(told, "w")
+    raise OSError("a lookup's")
+{ends}
 try:
-    ci.planning._over_processes(lambda some: (len(some),), [(str(row), "") for row in range(16)])
+    ci.planning._over_processes(looked, [(str(row), "") for row in range(16)])
 except BaseException as error:
     print(type(error).__name__, os.getpid() == plan, flush=True)
 """

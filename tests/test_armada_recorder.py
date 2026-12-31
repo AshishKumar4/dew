@@ -524,8 +524,9 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     second, first, third = (left["at"] + (planned_at - left["at"]) * part for part in (0.5, 0.25, 0.75))
     for ended, last in ((second, second), (first, second), (third, third)):
         assert keep({**left, "at": ended}, time.time())[1] == {"kept": 1}
-        for inputs in (None, left["common"]):
-            place = ci.record_key("3.12", left["row"]["name"], left["class"], inputs)
+        row = "3.12", left["row"]["name"], left["class"]
+        for place in (ci.record_key(*row), ci.record_key(*row, left["common"]),
+                      ci.last_green_key(*row, left["common"])):
             assert ci.recorded(place, "token")["at"] == last
     assert reusable_now(ci, tests) == [True, False]
     # A red of it ends its green's epoch, whatever class either ran on; and no green planned before that red
@@ -544,10 +545,13 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     monkeypatch.delenv(ci.run_keys.RAN)
     monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "b" * 40)
     (tmp_path / "src/m.py").write_text(module.replace("return 1", "return two() - 1"))
+    # A run ended when its pytest did, not once what it wrote was looked for.
+    changed, looked = ci.watched.changed, []
+    monkeypatch.setattr(ci.watched, "changed", lambda *stamps: looked.append(time.time()) or changed(*stamps))
     began = time.time()
     ci.task("3.12", tests[:1], "", tmp_path / "verdict.json", 600.0)
     record = ci.recorded(ci.record_key("3.12", left["row"]["name"], left["class"]), "token")
-    assert began < record["at"] < time.time()
+    assert began < record["at"] < looked[0]
     (tmp_path / "src/m.py").write_text(module)
     for mainline, reused in (("b" * 40, False), ("a" * 40, True)):
         monkeypatch.setenv("DEW_MAINLINE", mainline)
