@@ -1416,11 +1416,12 @@ class _Counted(Memory):
 
 
 def test_a_balanced_joins_rows_hold_its_members_counts_added_as_its_own_facts_fold_them():
-    """A join of two reads stating eight rows each: the facts the balance gives the steps past it state its
-    sixteen rows, its members' counts added, as the chain's own facts fold a join's (`dew.data.facts.folded`;
-    row 21657: the balance merged a join's facts as a mixture's, its counts not added)."""
+    """A join of two chains, each a read stating eight rows (a join of chains, not of stores, which one store
+    joins): the facts the balance gives the steps past it state its sixteen rows, its members' counts added,
+    as the chain's own facts fold a join's (`dew.data.facts.folded`; row 21657: the balance merged a join's
+    facts as a mixture's, its counts not added)."""
     from dew.data.facts import folded
 
     rows = [{"i": np.int64(index)} for index in range(8)]
-    joined = concat([_Counted(rows), _Counted(rows)])
+    joined = concat([Pipeline(_Counted(rows)), Pipeline(_Counted(rows))])
     assert _stated(joined, ())["rows"] == folded(joined)["rows"] == 16
