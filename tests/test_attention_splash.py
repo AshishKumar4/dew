@@ -116,7 +116,16 @@ def _hidden_by_bias(dtype, length, empty, *, by_row: bool):
     return SeparableBias(hide, zeros) if by_row else SeparableBias(zeros, hide)
 
 
+def _packed_beside_a_bias(dtype, length):
+    """Packed documents beside a separable bias, the queries padded past the call's to the kernel's blocks:
+    a padded query's first key block hidden whole, by the kernel's documents and the wrapper's padding."""
+    draw = jax.random.split(jax.random.key(5), 2)
+    bias = SeparableBias(*(0.5 * jax.random.normal(each, (1, 4, length), jnp.float32) for each in draw))
+    return {"causal": True, "segment_ids": packed_ids((100, 150), length=length)}, bias, 0
+
+
 HIDDEN_CALLS = {
+    "packed documents beside a bias": _packed_beside_a_bias,
     "a left padding hidden twice": _hidden_twice,
     "keys padded on the left by an additive mask": lambda dtype, length: (
         {}, _hidden_by_bias(dtype, length, 160, by_row=False), 0),
@@ -131,8 +140,9 @@ HIDDEN_CALLS = {
 @pytest.mark.parametrize("call", HIDDEN_CALLS)
 def test_the_flash_fallback_hides_what_its_mask_or_bias_hides_and_stays_finite(call, dtype):
     """Rows 20942/20943: the flash fallback, interpreted off a TPU, where a whole first key block is hidden
-    (by a mask and a bias at the dtype's least together, or by a bias at -inf alone) is finite through every
-    gradient; a query left no key reads zeros, and its cotangent reaches no key's gradient."""
+    (by the kernel's documents and the wrapper's padding, by a mask and a bias at the dtype's least together,
+    or by a bias at -inf alone) is finite through every gradient; a query left no key reads zeros, and its
+    cotangent reaches no key's gradient."""
     length = 300
     structure, bias, empty = HIDDEN_CALLS[call](dtype, length)
     operands = qkv((1, length, 4, 128), dtype, seed=3)

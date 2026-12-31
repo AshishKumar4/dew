@@ -409,9 +409,10 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         # A padded key is no query's document (-1); a padded query's row is cut.
         segments = SegmentIds(jnp.pad(query_ids, ((0, 0), (0, padded_q - queries))),
                               jnp.pad(key_ids, ((0, 0), (0, padded_k - keys)), constant_values=-1))
-    with _interpreted(interpret):
-        out = jnp.moveaxis(flash_attention(q, k, v, ab=combined, segment_ids=segments,
-                                           causal=causal and not folded)[:, :, :queries], -3, -2)
+    run = functools.partial(flash_attention, causal=causal and not folded)
+    flashed = _interpreted_flash(run, q, k, v, combined, segments) if interpret else run(
+        q, k, v, ab=combined, segment_ids=segments)
+    out = jnp.moveaxis(flashed[:, :, :queries], -3, -2)
     if mask is None:
         return out
     # A query sees a key both the mask and the kernel's own leave it: [B, H, Q].
@@ -420,18 +421,38 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
 
 
 @contextlib.contextmanager
-def _interpreted(interpret: bool):
-    """Pallas's interpreter for the TPU kernels traced inside where `interpret`: upstream's `flash_attention`
-    takes no `interpret` of its own, so it is the TPU interpret mode its `pallas_call`s read."""
-    if not interpret:
-        yield
-        return
+def _interpreted():
+    """Pallas's interpreter for the TPU kernels traced inside: upstream's `flash_attention` takes no
+    `interpret` of its own, so it is the TPU interpret mode its `pallas_call`s read."""
     mode = jax_config.pallas_tpu_interpret_mode_context_manager
     previous = mode.swap_local(True)
     try:
         yield
     finally:
         mode.set_local(previous)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
+def _interpreted_flash(run, q, k, v, ab, segments):
+    """`run(q, k, v, ab=ab, segment_ids=segments)`, upstream's flash kernel, interpreted off a TPU forward
+    and backward (`_interpreted`): its backward's `pallas_call`s are formed where its pullback is traced,
+    past any scope around its forward, so its rule runs within one of its own."""
+    with _interpreted():
+        return run(q, k, v, ab=ab, segment_ids=segments)
+
+
+def _interpreted_flash_forward(run, q, k, v, ab, segments):
+    with _interpreted():
+        return jax.vjp(lambda q, k, v, ab: run(q, k, v, ab=ab, segment_ids=segments), q, k, v, ab)
+
+
+def _interpreted_flash_backward(run, pull, cotangent):
+    del run
+    with _interpreted():
+        return (*pull(cotangent), None)
+
+
+_interpreted_flash.defvjp(_interpreted_flash_forward, _interpreted_flash_backward)
 
 
 def _kernel_masked(segment_ids, causal: bool, queries: int, keys: int) -> jax.Array | None:
