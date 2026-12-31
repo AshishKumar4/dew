@@ -117,7 +117,7 @@ from dew.data.mixing import (
     mixed_indexed,
 )
 from dew.data.ordering import PassWindows, Places, Skipping, WindowShuffle
-from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, joined_moves, moving
+from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, counted, joined_moves, moving
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
@@ -1656,13 +1656,14 @@ class _Build:
         own (`share_repeat`): a stream's passes replay its first (`PassesIterator`) but for their own pass of
         the indexed rows under it where they advance, so only a step that varies, or then a cut past a
         shuffle of those rows, may make another row on a later pass (`moving`), the chains it reads in place
-        of a store among them (`joined_moves`), and a pass that yields none is certain to repeat where none
-        varies, or none drops or makes rows (row 21532's review: a join's own repeat, which no step writes,
-        was certain whatever its members did)."""
-        before = pipeline.stages[:at]
+        of a store among them (`joined_moves`), and a pass that yields none is certain to repeat where every
+        pass holds as many rows (`counted`: row 21532's review, a join's own repeat, which no step writes, was
+        certain whatever its members did; row 21596, a join's members filtered before its cut were read as
+        a pass a later one might fill)."""
+        before, places = pipeline.stages[:at], self.reordered_at(pipeline)
         joined = joined_moves(pipeline, self.reordered_at, advancing=self.advancing)
-        named = moving(before, advancing=self.advancing, reordered=self.reordered_at(pipeline), joined=joined)
-        certain = not (joined.drops or any(_drops(written) for written in before)) or not named
+        named = moving(before, advancing=self.advancing, reordered=places, joined=joined)
+        certain = not counted(before, advancing=self.advancing, reordered=places, joined=joined)
         return self.repeated(rows, epochs, name, certain=certain, varying=() if certain else named)
 
     def reordered_at(self, pipeline: Pipeline) -> frozenset[int]:

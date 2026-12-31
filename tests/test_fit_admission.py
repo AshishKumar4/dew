@@ -81,6 +81,44 @@ def _own_update(objective, optimizer):
     return step
 
 
+def _update_of_two_calls(objective, optimizer):
+    """A custom step (`TrainerAdvanced.step`) that owns its clocks: an update of two calls, committed at the
+    second, which alone advances its state's `updates`."""
+    del objective, optimizer
+
+    def step(state, batch):
+        microstep = state.microstep + 1
+        closes = (microstep % 2 == 0).astype(state.updates.dtype)
+        stepped = state.replace(microstep=microstep, updates=state.updates + closes)
+        return stepped, jnp.mean(batch["x"]), Aux({})
+    return step
+
+
+def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_each_batchs_tokens_once():
+    """A custom step whose update is two calls, committed at the second (`_update_of_two_calls`), every
+    batch admitted: each call states the commits its state counts past the state it read, none at the
+    first of an update and one at its second, and each batch's tokens once (row 21597: every admitted call
+    stated a commit, two for each update and its tokens twice)."""
+    trainer = Trainer(_Admitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None,
+                      advanced=TrainerAdvanced(step=_update_of_two_calls))
+    rows = BATCH * jax.device_count()
+
+    def batch(position: int) -> dict:
+        x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
+        return shard_batch(trainer.device_mesh,
+                           {"x": x, "y": 2 * x[:, :2], "index": np.full((rows,), position)})
+
+    state = trainer.place()[0]
+    step, counts, tokens = trainer.compile(state, batch(0)), [], []
+    with host_admitted():
+        for position in range(4):
+            state, *_, committed = step(state, batch(position))
+            counts.append(int(committed.count))
+            tokens.append(np.asarray(committed.tokens).tolist())
+    assert counts == [0, 1, 0, 1] and int(state.updates) == 2, counts
+    assert all(each == tokens[0] for each in tokens), tokens
+
+
 def test_a_custom_steps_admitted_call_commits_its_own_update_and_states_no_gradient_norm():
     """A custom step (`TrainerAdvanced(step=)`) whose objective admits only its even batches: an admitted call
     commits its own update and states no gradient norm, which a contest reads as no window dropped; a refused

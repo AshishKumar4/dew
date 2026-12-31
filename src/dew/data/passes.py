@@ -47,12 +47,12 @@ class Moves(NamedTuple):
     """What the rows a chain reads in place of a store (the chains it mixes, reads in phases or joins) do on
     a later pass of a stream's repeat over them (`joined_moves`): the steps that make
     other rows each pass (`varying`), the shuffles that order indexed rows by their pass (`ordering`), which a
-    cut past them turns into other rows, and whether a step of theirs drops or makes rows (`drops`,
-    `dew.data.analysis._drops`), so a pass of them may be empty where another is not."""
+    cut past them turns into other rows, and whether a pass of them may hold another number of rows than
+    another (`counts`, `counted`), so one may be empty where another is not."""
 
     varying: tuple[str, ...] = ()
     ordering: tuple[str, ...] = ()
-    drops: bool = False
+    counts: bool = False
 
 
 STORED = Moves()
@@ -81,25 +81,52 @@ def moving(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = fr
     return tuple(dict.fromkeys(named))
 
 
+def counted(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = frozenset(),
+            joined: Moves = STORED) -> bool:
+    """Whether a pass of `stages`, those a stream's repeat reads each pass through, may hold another number
+    of rows than another, so a pass that holds none need not repeat: where a step that drops or makes rows
+    (`dew.data.analysis._drops`) reads rows that may differ from pass to pass, those a step that varies
+    makes, or those a cut keeps past a shuffle that orders the indexed rows by their pass (as `moving` reads
+    them), the chains `stages` read in place of a store among them (`joined`). A cut keeps as many rows each
+    pass whatever their order, so one no later step drops or makes rows past leaves the count as it was:
+    the steps that drop rows before it drop the same rows each pass (row 21596: a join's members filtered
+    before its cut, a shuffle among them, read as a pass that a later one might fill, and the repeat read on
+    for ever past its empty passes)."""
+    if joined.counts:
+        return True
+    differ = bool(joined.varying)
+    ordered = advancing and bool(joined.ordering)
+    for at, stage in enumerate(stages):
+        differ = differ or varies(stage)
+        if differ and _drops(stage):
+            return True
+        if advancing and isinstance(stage, Shuffle) and at in reordered:
+            ordered = True
+        elif isinstance(stage, (Slice, Limit)) and ordered:
+            differ = True
+    return False
+
+
 def joined_moves(pipeline: Pipeline, reordered: Callable[[Pipeline], Set[int]], *, advancing: bool) -> Moves:
     """What the chains `pipeline` mixes, reads in phases or joins make on a later pass of a stream's repeat
     over it (`Moves`): each member's steps that make other rows each pass (`moving`, over its own steps and
     the chains it reads in turn), the shuffles that order a member's indexed rows by their pass, which a cut
     past the join turns into other rows, each at its place in its member's steps the build lowered over
-    indexed rows (`reordered`, `dew.data.lowering._Build.reordering`), and whether a member's step drops or
-    makes rows, so a pass of the join may be empty where another is not. Row 21532: a shuffle inside a
-    joined member, read past a cut the join's chain wrote, was no step of the chain's, and the repeat refused
-    the read at its empty first pass, which a later one fills; its review: a member's filter, no step of the
-    chain, left the repeat certain every pass would be as empty as the first."""
+    indexed rows (`reordered`, `dew.data.lowering._Build.reordering`), and whether a member's pass may hold
+    another number of rows than another (`counted`), so a pass of the join may be empty where another is
+    not. Row 21532: a shuffle inside a joined member, read past a cut the join's chain wrote, was no step of
+    the chain's, and the repeat refused the read at its empty first pass, which a later one fills; its
+    review: a member's filter, no step of the chain, left the repeat certain every pass would be as empty as
+    the first."""
     varying: list[str] = []
     ordering: list[str] = []
-    drops = False
+    counts = False
     for child in children(pipeline):
         inner, places = joined_moves(child, reordered, advancing=advancing), reordered(child)
         varying += moving(child.stages, advancing=advancing, reordered=places, joined=inner)
         ordering += [*inner.ordering, *(_identity(child.stages[at]).name for at in sorted(places))]
-        drops = drops or inner.drops or any(_drops(stage) for stage in child.stages)
-    return Moves(tuple(dict.fromkeys(varying)), tuple(dict.fromkeys(ordering)), drops)
+        counts = counts or counted(child.stages, advancing=advancing, reordered=places, joined=inner)
+    return Moves(tuple(dict.fromkeys(varying)), tuple(dict.fromkeys(ordering)), counts)
 
 
 def barren_bound(stages: Sequence[Stage], passes: tuple[int, int] | None, ran: int,

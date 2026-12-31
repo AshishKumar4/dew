@@ -718,6 +718,26 @@ def test_a_repeated_concatenation_reads_its_shuffled_member_on_where_a_cut_or_a_
     assert len(member) == 3 * size and len(set(passes)) == 3, read
 
 
+@pytest.mark.parametrize("repeat", ["written", "unwritten"])
+def test_an_endless_join_dropping_every_row_before_its_cut_is_refused_at_its_first_empty_pass(repeat):
+    """A concatenation of shuffled indexed rows and an expansion, which streams, each filtered of every row,
+    cut to its first row and repeated endlessly, its repeat written or the training read's own: every pass
+    drops the same rows before the cut, whatever order the shuffle reads them in, so every pass is as empty
+    as the first, and the repeat refuses it there (row 21596: the member's shuffle and filter, read with the
+    cut past the join, left the repeat uncertain, and the read went on for ever past its empty passes)."""
+    def none(chain: Pipeline) -> Pipeline:
+        return chain.filter(lambda row: False, reason="none", identity="none@1")
+
+    shuffled = none(Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3))
+    halved = none(Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(
+        _halves, identity="halves@1"))
+    joined = concat([shuffled, halved]).take(1)
+    chain = joined.repeat() if repeat == "written" else joined
+    data = compile(chain.batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream, pytest.raises(ValueError):
+        next(stream)
+
+
 def test_an_endless_stream_whose_window_shuffle_a_cut_follows_is_refused_at_its_first_empty_pass():
     """A stream (an expansion) shuffled in a window, cut to its first row and filtered of every row, repeated
     endlessly: its window draws each pass as it drew the first, and no step under it reads the indexed rows'
