@@ -60,14 +60,14 @@ def _preferred(case: RoutedCase) -> str:
     """The B200's unweighted pull matched the fused XLA reduction. Compare the
     scheduled waves including repeated table reads against a single pass: Rime's
     launch takes one CTA a token on sm80+ at any width. On XLA, the weighted
-    combine's reverse has a separate dot and conversion and stays on XLA; on
-    Rime's own compiler (`not xla_lowers()`), prefer `rime.gather_row` so
-    routed gathers never materialize `[tokens, top_k, width]` intermediates."""
-    if not case.placed or not case.whole:
+    combine's reverse (`against` set) has a separate dot and conversion and stays
+    on XLA; forward combines (`gather_sum`, weighted or unweighted, with or
+    without `initial`) prefer `rime.gather_row` on sm80+ once wave efficiency
+    meets parity (and unconditionally on Rime's own compiler)."""
+    if not case.placed or not case.whole or not case.matching_dtypes:
         return 'xla'
     if not generation.xla_lowers():
-        return ('rime' if case.matching_dtypes
-                and _rime_rows.rime_planned(case, _rime_rows.launch_declined) else 'xla')
+        return 'rime' if _rime_rows.rime_planned(case, _rime_rows.launch_declined) else 'xla'
     if case.pull is None:
         return 'xla'
     target = generation.gpu_target()
@@ -95,15 +95,15 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
     """Resolve `ROUTED` (`'rime'` or `'xla'`) for a routed sum or weight-gradient dot."""
     cuda = generation.capability(generation.device_generation())
     extras = tuple(op for op in (weights, initial, against) if op is not None)
-    pull = None
-    if output is not None and weights is None and initial is None and against is None:
-        pull = (jax.ShapeDtypeStruct(rows.shape, rows.dtype), jax.ShapeDtypeStruct(table.shape, table.dtype),
-                jnp.dtype(output))
     rows_dt = jnp.dtype(rows.dtype)
     dtypes = {rows_dt, *(jnp.dtype(op.dtype) for op in extras if jnp.issubdtype(op.dtype, jnp.floating))}
     if output is not None:
         dtypes.add(jnp.dtype(output))
     out_dt = rows_dt if output is None else jnp.dtype(output)
+    pull = None
+    if against is None:
+        pull = (jax.ShapeDtypeStruct(rows.shape, rows.dtype), jax.ShapeDtypeStruct(table.shape, table.dtype),
+                out_dt)
     # Rime's launches read a dot's `against` as its rows and a sum's initial as its output.
     if against is not None:
         matching = jnp.dtype(against.dtype) == rows_dt
