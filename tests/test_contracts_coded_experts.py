@@ -1180,9 +1180,12 @@ def test_a_coded_layer_named_apart_runs_its_products_apart(form):
     assert [route.kernel for route in layer(routes)] == ['apart'], routes
     products = [route for route in routes if route not in layer(routes)]
     assert len(products) >= 3 and all(route.kernel != 'apart' for route in products), routes
-    # Unnamed where no launch takes the layer (a Hopper's), XLA's program, the launches' refusal said.
-    _, routes = _coded_layer_traced(form, target='sm90')
-    assert [(route.kernel, route.refusal is not None) for route in layer(routes)] == [('xla', True)], routes
+    # Unnamed where no launch takes the layer (a Hopper's), XLA's program, the launches' refusal said; named
+    # Rime's there, its refusal hands the layer on to XLA's; named apart there, its products apart.
+    for named, route in ((None, 'xla'), ('rime', 'xla'), ('apart', 'apart')):
+        _, routes = _coded_layer_traced(form, target='sm90', named=named and {'grouped_matmul': named})
+        said = [(each.kernel, each.refusal is not None) for each in layer(routes)]
+        assert said == [(route, named != 'apart')], (named, routes)
 
 
 @pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])
