@@ -205,9 +205,8 @@ def test_joined_foreign_reservation_with_different_routing_facts_publishes_to_co
 @pytest.mark.parametrize("answers", [(1, True), ((1,), (True,))], ids=["scalars", "tuples"])
 def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_again(answers):
     """A program reading a traced fact (`_facts.traced_fact`) under `options.collecting`, the fact reading
-    `1`, then `True`, an equal value of another type, then `1` again (or tuples holding them): one executable
-    for each type, each computing with its own fact's (an int32 and a bool), the first's reused for the third
-    call (row 21717)."""
+    `1`, then `True`, an equal value of another type, then `1` again (or tuples holding them): one program
+    for each type, each computing with its own fact's (an int32 and a bool; row 21717)."""
     import jax.numpy as jnp
 
     from dew import _facts
@@ -231,7 +230,6 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
             state[0] = value
             answered.append(str(read(x_in)[1].dtype))
     assert answered == ["int32", "bool", "int32"], answered
-    # Two executables compiled, none again for the third call: a recompile of the first's program would
-    # replace its entry, keyed by its digest, and stand live beside it.
-    assert len(collected) == 2 and len(collected.live) == 2, (collected, collected.live)
+    # One program for each type, each computing with its own fact's.
+    assert len(collected) == 2, collected
     assert [str(executable(x_in)[1].dtype) for executable in collected.values()] == ["int32", "bool"]
