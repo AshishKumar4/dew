@@ -902,9 +902,9 @@ def test_the_tpu_flash_fallback_holds_its_reverse_orders():
                           without=REVERSE_ONLY)
 
 
-def test_a_quantized_attention_holds_its_reverse_orders():
-    """Reverse-only `attention_quantized.attend` (Rime's quantized forward, Qwix's straight-through
-    backward) holds contract reverse orders."""
+def test_a_quantized_attention_holds_every_order():
+    """`attention_quantized.attend` (Rime's quantized forward, Qwix's straight-through rule's derivatives, its
+    first-order reverse that rule's pullback) holds every order, forward mode among them."""
     shape = (1, 16, 2, 16)
     causal_spans = attention_masks.spans(16, 16, 1, causal=True)
 
@@ -918,7 +918,7 @@ def test_a_quantized_attention_holds_its_reverse_orders():
         return attention_quantized.attend(query, key, value, causal_spans)
 
     assert_drawn_contract(quantized, attention_inputs(4858, shape), 1.0, "quantized attention",
-                          truth_fn=plain_causal, plain_fn=plain_causal, without=REVERSE_ONLY)
+                          truth_fn=plain_causal, plain_fn=plain_causal)
 
 
 def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
