@@ -8564,6 +8564,12 @@ null,
 1472634880,
 "task"
 ],
+"tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.checkpoint_faults-0]": [
+0.075,
+null,
+1472634880,
+"task"
+],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.checkpoint_final-0]": [
 0.125,
 null,
