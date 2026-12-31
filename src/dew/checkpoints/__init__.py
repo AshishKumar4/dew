@@ -70,7 +70,7 @@ from orbax.checkpoint.checkpoint_managers import preservation_policy as preserva
 
 from dew import _coordination, _records
 from dew._cleanup import attempted
-from dew._coordination import Admitted, agreed, agreed_values, broadcast_from_process_zero, from_every_process
+from dew._coordination import Admitted, agreed, agreed_values, from_every_process
 from dew._files import is_uri, write_atomically
 from dew._interrupts import interrupts_held, interrupts_let, interrupts_let_within
 from dew._records import JSON, duration, json_value, record, share, strings
@@ -108,7 +108,6 @@ from dew.checkpoints._payloads import (
     ROLES,
     _facts,
     _from_payloads,
-    _frozen_held,
     _held_payloads,
     _in_payloads,
     _payload,
@@ -177,6 +176,7 @@ from dew.checkpoints._state_trees import (
 from dew.checkpoints._step_files import (
     FROZEN_STORE,
     frozen_entries as frozen_entries,
+    frozen_swept,
     step_artifact as step_artifact,
     stored_memory_timing,
 )
@@ -1547,18 +1547,7 @@ class Checkpoints:
                 digests[tree][name] = key
                 paths[key] = digest_paths(value)
         root = epath.Path(self.directory) / FROZEN_STORE
-        recorded = {digest for values in digests.values() for digest in values.values()}
-        if jax.process_index() == 0 and root.exists():
-            referenced = {*recorded, *self._frozen_pending}
-            for kept in self.kept():
-                frozen = _frozen_held(self._custom(kept.step).get('frozen') or {}, self._payloads(kept.step))
-                referenced.update(v for values in frozen.values() for v in values.values())
-            for path in root.iterdir():
-                # A collection whose write a killed process left unfinished is stored anew, no step's to read.
-                if path.name not in referenced or not ocp.utils.is_checkpoint_finalized(path):
-                    path.rmtree()
-        listed = root.exists() and jax.process_index() == 0
-        stored = set(broadcast_from_process_zero([path.name for path in root.iterdir()] if listed else []))
+        stored = frozen_swept(self, {digest for values in digests.values() for digest in values.values()})
         anew = {digests[tree][name]: value for tree, values in held.items() for name, value in values.items()
                 if digests[tree][name] not in stored}
         apart = sum(need(value) for values in held.values() for value in values.values())

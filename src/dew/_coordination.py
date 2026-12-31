@@ -329,6 +329,18 @@ def agreed_count[T](phase: str, operation: Callable[[], T], counted: Callable[[T
     return held[0], count
 
 
+def agreed_from_process_zero(phase: str, read: Callable[[], JSON]) -> JSON:
+    """`read`, process 0's alone (the pool's first participant), every rank told what it read in one
+    agreement (`agreed_values`), as `broadcast_from_process_zero` tells a value, but with its failure:
+    process 0 raises its own, every other rank a `PeerFailure`, none left waiting at a later meeting process 0
+    never comes to (the review of row 21655's fix: a listing process 0 failed before its broadcast stranded
+    its peers)."""
+    owner = participants()[0]
+    _, told = agreed_values(phase, lambda: read() if jax.process_index() == owner else None,
+                            lambda value: value)
+    return told[0]
+
+
 def agreed_same[T](phase: str, find: Callable[[], T], said: Callable[[T], JSON] | None = None) -> T:
     """What each rank finds for itself, refused when the ranks differ.
 

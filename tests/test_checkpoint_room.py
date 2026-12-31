@@ -1210,6 +1210,21 @@ def test_a_pool_whose_storage_owner_cannot_clear_a_saves_leftovers_trains_on_on_
 
 
 @pytest.mark.distributed
+@pytest.mark.parametrize("mode", ["unswept_store", "undeleted_orphan"])
+def test_a_pool_whose_storage_owner_cannot_sweep_its_frozen_store_skips_that_save_and_saves_on(tmp_path,
+                                                                                              mode):
+    """Two processes beside a frozen base, where process 0's listing of the frozen store fails with an I/O
+    error as step 3's save sweeps it, or its deletion there of a collection no step references: both skip
+    that save alike, its cause said, keep the steps before it, land the next and train to the run's end,
+    neither left waiting for a listing the other never sends (the review of row 21655's fix: process 0's
+    failing sweep left its peers waiting on its listing)."""
+    reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    for report in reports:
+        assert (report["skipped"], report["committed"], report["steps"]) == ([3], [1, 2, 4], 4), reports
+        assert report["causes"] == ["OSError"], reports
+
+
+@pytest.mark.distributed
 def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_the_run_once_it_has_ended(
         tmp_path):
     """Two processes saving every step, keeping their older steps' weights alone, process 0's projection's

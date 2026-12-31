@@ -51,7 +51,7 @@ from etils import epath
 from dew._coordination import (
     PeerFailure,
     agreed,
-    agreed_values,
+    agreed_from_process_zero,
     broadcast_from_process_zero,
     by_rank,
     from_every_process,
@@ -347,13 +347,14 @@ def deletion_settled(checkpoints: Checkpoints) -> None:
         checkpoints._deleting = None
 
 
-def maintained(checkpoints: Checkpoints, phase: str, failed: Exception) -> None:
+def maintained(checkpoints: Checkpoints, phase: str, failed: Exception, program: bool = False) -> None:
     """A failure of the checkpoints' upkeep of their directory (`phase`: a failed save's clearing, a step
-    deleted for room, a projection's cut or its deletion), which every process met alike past the upkeep's
-    agreement: one of its storage (`agreed_fault`) said, the run going on, the upkeep tried again at a later
-    save; any other raised on every process (row 21655: a clearing or a deletion that failed on a filesystem
-    as broken as the save found it ended the run)."""
-    fault = agreed_fault(checkpoints, failed, 0)
+    deleted for room, a projection's cut or its deletion, the run's retention planned anew), which every
+    process met alike past the upkeep's agreement: one of its storage (`agreed_fault`) said, the run going on,
+    the upkeep tried again at a later save; any other raised on every process, the program's own code's
+    (`program`) whatever it raised (row 21655: a clearing or a deletion that failed on a filesystem as broken
+    as the save found it ended the run)."""
+    fault = agreed_fault(checkpoints, failed, 0, program=program)
     assert fault is not None, "an upkeep's failure is a fault every process heard"
     _log.warning("%s in %s failed %s, and the run goes on", phase, checkpoints.directory, fault.said())
 
@@ -573,30 +574,21 @@ class Steps(NamedTuple):
 
 
 def steps_standing(checkpoints: Checkpoints) -> Steps:
-    """`Steps`, listed by process 0 alone and told to every process in one agreement (`owned`)."""
+    """`Steps`, listed by process 0 alone and told to every process in one agreement
+    (`agreed_from_process_zero`), as each deletion there is made (`by_owner`): no process lists the directory
+    alone (the review of row 21655's fix: a stale directory's listing failing on one rank stranded its
+    peers)."""
     def listing() -> JSON:
         good = checkpoints._newest(RESUME, None)
         return [checkpoints._newest(None, None), good,
                 [held for held in checkpoints.committed() if good is not None and held < good]]
 
-    match owned("the steps standing", listing):
+    match agreed_from_process_zero("the steps standing", listing):
         case [None | int() as newest, None | int() as good, list() as older]:
             return Steps(newest, good, listed(older, "the steps older than the last known-good one",
                                               read=integer, what="a list of steps"))
     raise ValueError("process 0's listing of the steps standing holds no newest step, known-good step and "
                      "older steps")
-
-
-def owned(phase: str, read: Callable[[], JSON]) -> JSON:
-    """`read`, a read of the checkpoints' shared directory, process 0's, every process told what it read in
-    one agreement (`phase`), as each deletion there is (`by_owner`): no process lists the directory alone, so
-    no listing's failure on one process leaves another at a later meeting (the review of row 21655's fix: a
-    stale directory's listing failing on one rank stranded its peers); process 0 raises its own failure, the
-    others a `PeerFailure`."""
-    owner = participants()[0]
-    _, told = agreed_values(phase, lambda: read() if jax.process_index() == owner else None,
-                            lambda value: value)
-    return told[0]
 
 
 RESCUE = "DEW_CHECKPOINT_RESCUE_DIR"

@@ -23,7 +23,7 @@ from orbax.checkpoint.checkpoint_managers import preservation_policy as preserva
 from dew._coordination import agreed
 from dew._files import write_atomically
 from dew._records import record
-from dew.checkpoints._room import landed
+from dew.checkpoints._room import landed, maintained
 from dew.checkpoints._step_records import PROGRESS_FIELDS
 
 if TYPE_CHECKING:
@@ -133,7 +133,20 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         checkpoints._planned = ([Retained(save.step, None, save.commit_timestamp) for save in stored
                                  if save.step in active], preservation.PreservationContext())
     candidates, context = checkpoints._planned
-    _RankedSteps(checkpoints).plan([save for save in candidates if save.step in active], context)
+
+    def planned() -> None:
+        checkpoints._program = False  # Set while the run's own retention predicate runs (`Keep.where`).
+        _RankedSteps(checkpoints).plan([save for save in candidates if save.step in active], context)
+
+    # Planned on every process in one agreement, so none goes on to its wait while a peer's plan failed; a
+    # plan its storage fails said, the retention decided again at the next save, and the program's own
+    # predicate's failure, whatever it raised, ending the run on every process (the review of row 21655's
+    # fix: a predicate failing on one rank left its peers at the wait).
+    try:
+        agreed("the run's retention planned anew", planned)
+    except Exception as failed:
+        maintained(checkpoints, "the run's retention planned with its late scores", failed,
+                   program=checkpoints._program)
     checkpoints._metadata = None
     checkpoints.wait()
 

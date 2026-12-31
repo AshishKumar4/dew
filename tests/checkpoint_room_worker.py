@@ -303,6 +303,48 @@ def skewed_commit(args) -> dict:
     return {"committed": checkpoints.committed(), "steps": steps}
 
 
+def unswept(args) -> dict:
+    """Two processes' run beside a frozen base (`Based`), saving every step into one shared directory, where
+    process 0's listing of the frozen store fails with an I/O error as step 3's save sweeps it
+    (`unswept_store`), or, a collection no step references left there, its deletion of it fails so
+    (`undeleted_orphan`). Reports the steps each process skipped and what each failed on, those the
+    directory holds and the step the run ended at."""
+    import errno
+    from unittest import mock
+
+    import jax
+    from etils import epath
+    from test_checkpoint_room import Based
+
+    from dew.checkpoints import FROZEN_STORE, Checkpoints
+
+    saving, run = [0], str(args.out.parent / "run")
+    paths = type(epath.Path(run))
+    iterdir, rmtree = paths.iterdir, paths.rmtree
+
+    class Saving(Checkpoints):
+        def save(self, step, *options, **named):
+            saving[0] = step
+            if args.mode == "undeleted_orphan" and step == 3 and jax.process_index() == 0:
+                (epath.Path(run) / FROZEN_STORE / "orphan").mkdir()
+            super().save(step, *options, **named)
+
+    def failing(path, held, name: str):
+        if jax.process_index() == 0 and saving[0] == 3 and path.name == name:
+            raise OSError(errno.EIO, f"Input/output error on {path}")
+        return held(path)
+
+    unlisted = args.mode == "unswept_store"
+    with mock.patch.object(paths, "iterdir", lambda path: failing(path, iterdir, FROZEN_STORE if unlisted
+                                                                  else "")), \
+            mock.patch.object(paths, "rmtree", lambda path, *given, **asked: failing(
+                path, lambda at: rmtree(at, *given, **asked), "" if unlisted else "orphan")):
+        checkpoints = Saving(run, keep=10)
+        steps, _ = fitted(checkpoints, Based(), steps=4)
+    return {"skipped": checkpoints.skipped, "committed": checkpoints.committed(), "steps": steps,
+            "causes": [skip.cause.split(":")[0] for skip in checkpoints.skips]}
+
+
 def unclearable(args) -> dict:
     """Two processes saving every step of a fit into one shared directory where process 0 cannot delete
     what a save left: as its first projection clears what a killed save left (`unclearable_projection`), as
@@ -1179,6 +1221,7 @@ def reread_local(args) -> dict:
 
 
 MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_full": one_process_full,
+         "unswept_store": unswept, "undeleted_orphan": unswept,
          "replace_local": replace_local, "reread_local": reread_local,
          "first_local_full": first_local_full, "only_local_full": first_local_full,
          "refused_local": refused_local,
