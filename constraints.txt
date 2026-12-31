@@ -10,12 +10,12 @@
 # Every CI and development install takes this one build.
 # Return to a release once one ships the fixes.
 # This release's staging index: /simple lists it once this pin is on main. The next pin removes both.
---extra-index-url https://pypi.dewml.dev/staging/qwix-0.1.8.post10/cbf35d6dab6f5624/simple/
+--extra-index-url https://pypi.dewml.dev/staging/rime-0.2.23rc18/cffa1b850b9bd08e/simple/
 # BEGIN package index (site/scripts/gen_install.py)
 --extra-index-url https://pypi.dewml.dev/simple
 # END package index
 jax==0.12.2.post57
-rime==0.2.23rc17
+rime==0.2.23rc18
 
 # The CA bundle requests, httpx and the Hub verify TLS with: 2026.10.19 dropped emSign ECC Root CA - G3,
 # whose intermediates' private keys were compromised in October 2026 (tests/test_trust_store.py).
