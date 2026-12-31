@@ -637,6 +637,7 @@ class _RankedSteps(preservation.PreservationPolicy):
     def should_preserve(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo], *,
                         context: preservation.PreservationContext) -> Sequence[bool]:
         held = self.plan(checkpoints, context)
+        self.checkpoints._plan = (max(checkpoint.step for checkpoint in checkpoints), held) if held else None
         deleting = self.checkpoints._deleting
         # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
         # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
@@ -650,7 +651,8 @@ class _RankedSteps(preservation.PreservationPolicy):
 
     def plan(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
              context: preservation.PreservationContext) -> dict[int, frozenset[str]]:
-        """Plan each step's items using the same scores for rankings and predicates."""
+        """Plan each step's items using the same scores for rankings and predicates, setting nothing: the
+        caller installs it (`_plan`) once every process has it (`dew.checkpoints._published`)."""
         owner, keep = self.checkpoints, self.checkpoints.keep
         records = published_records(owner, [checkpoint.step for checkpoint in checkpoints])
 
@@ -716,10 +718,8 @@ class _RankedSteps(preservation.PreservationPolicy):
                 roles[checkpoint.step].add(PROFILES)
             if checkpoint.step == owner._provisional:
                 roles[checkpoint.step].add(RESUME)
-        needed = {step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
-                  for step, held in roles.items()}
-        owner._plan = (ordered[-1].step, needed) if ordered else None
-        return needed
+        return {step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
+                for step, held in roles.items()}
 
 
 def _rmtrees(paths: Sequence[epath.Path], failures: list[Exception]) -> None:

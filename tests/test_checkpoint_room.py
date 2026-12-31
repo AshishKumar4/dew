@@ -1225,15 +1225,27 @@ def test_a_pool_whose_storage_owner_cannot_sweep_its_frozen_store_skips_that_sav
 
 
 @pytest.mark.distributed
-def test_a_late_score_whose_retention_one_process_cannot_read_leaves_the_pools_plan_alike_and_saves_on(
-        tmp_path):
+@pytest.mark.parametrize("mode", ["late_plan", "late_read"])
+def test_a_late_score_one_process_cannot_read_for_leaves_the_pools_plan_alike_and_saves_on(tmp_path, mode):
     """Two processes saving a step, then publishing a late score for it, process 1's read of the published
-    scores the run's retention is planned by failing with an I/O error: neither raises, both hold the plan
-    they held before, alike, so neither goes on to a cut the other never comes to, and the next save lands
-    on both (the review of row 21655's fix: the rank whose read succeeded went on to cut its steps while the
-    failed one left the plan)."""
-    reports = run_pool("late_plan", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    scores the run's retention is planned by failing with an I/O error, or, a fresh handle scoring it, its
+    read of the step's record: neither raises, both hold the plan they held before, alike, so neither goes
+    on to a cut the other never comes to, and the next save lands on both (the review of row 21655's fix:
+    the rank whose read succeeded went on to cut its steps while the failed one left the plan, and a read
+    before the scores' agreement left the peer waiting in it)."""
+    reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
     assert reports == [{"raised": None, "planned": False, "committed": [1, 2]}] * 2, reports
+
+
+@pytest.mark.distributed
+def test_a_late_score_an_interrupt_ends_on_one_process_leaves_neither_a_plan_and_both_close(tmp_path):
+    """Two processes saving a step, then publishing a late score for it, an interrupt landing on process 1
+    as the run's retention is planned: process 1 raises it and process 0 the cancellation, neither holds a
+    plan, and each closes its checkpoints, neither left at a cut the other never comes to (the review of row
+    21655's fix: the peer whose plan finished kept it, and its close cut alone)."""
+    reports = run_pool("late_interrupt", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": "PeerCancelled", "planned": False, "closed": True},
+                       {"raised": "KeyboardInterrupt", "planned": False, "closed": True}], reports
 
 
 @pytest.mark.distributed

@@ -306,8 +306,10 @@ def skewed_commit(args) -> dict:
 def late_plan(args) -> dict:
     """Two processes saving step 1 of a fit's state, then publishing a late score for it
     (`Checkpoints.scored`), process 1's read of the published scores the run's retention is planned by
-    failing with an I/O error: reports what the late score raised, whether the process then holds a plan to
-    cut its steps to, and the steps committed once step 2's save landed."""
+    failing with an I/O error (`late_plan`) or an interrupt landing there (`late_interrupt`), or, the score
+    published by a fresh handle on the run, process 1's read of the step's record failing with an I/O error
+    (`late_read`): reports what the late score raised, whether the process then holds a plan to cut its steps
+    to, and, the run going on, the steps committed once step 2's save landed, else whether it closed."""
     import dataclasses
     import errno
     from unittest import mock
@@ -326,20 +328,37 @@ def late_plan(args) -> dict:
     checkpoints = Checkpoints(str(args.out.parent / "run"), keep=10)
     checkpoints.save(1, state)
     checkpoints.wait()
-    published = checkpointing.published_records
+    published, cached = checkpointing.published_records, Checkpoints._cache_step
+
+    def failure() -> BaseException:
+        if args.mode == "late_interrupt":
+            return KeyboardInterrupt()
+        return OSError(errno.EIO, "Input/output error reading the published scores")
 
     def failing(owner, steps):
         if jax.process_index() == 1:
-            raise OSError(errno.EIO, "Input/output error reading the published scores")
+            raise failure()
         return published(owner, steps)
 
+    def caching(owner, *given):
+        if jax.process_index() == 1:
+            raise failure()
+        return cached(owner, *given)
+
+    scoring = Checkpoints(checkpoints.directory, keep=10) if args.mode == "late_read" else checkpoints
     raised = None
-    with mock.patch.object(checkpointing, "published_records", failing):
+    with mock.patch.object(checkpointing, "published_records", failing), \
+            mock.patch.object(Checkpoints, "_cache_step", caching if args.mode == "late_read" else cached):
         try:
-            checkpoints.scored(1, {"val/loss": 1.0})
-        except Exception as failure:  # the late score's outcome is the report
-            raised = type(failure).__name__
-    planned = checkpoints._plan is not None
+            scoring.scored(1, {"val/loss": 1.0})
+        except BaseException as ended:  # the late score's outcome is the report
+            raised = type(ended).__name__
+    planned = scoring._plan is not None
+    if raised is not None:
+        checkpoints.close()
+        return {"raised": raised, "planned": planned, "closed": True}
+    if scoring is not checkpoints:
+        scoring.close()
     checkpoints.save(2, dataclasses.replace(state, step=state.step + 1))
     checkpoints.wait()
     report = {"raised": raised, "planned": planned, "committed": checkpoints.committed()}
@@ -1266,6 +1285,7 @@ def reread_local(args) -> dict:
 
 MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_full": one_process_full,
          "unswept_store": unswept, "undeleted_orphan": unswept, "late_plan": late_plan,
+         "late_interrupt": late_plan, "late_read": late_plan,
          "replace_local": replace_local, "reread_local": reread_local,
          "first_local_full": first_local_full, "only_local_full": first_local_full,
          "refused_local": refused_local,
