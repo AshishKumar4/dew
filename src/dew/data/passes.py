@@ -93,6 +93,15 @@ def grouped(stage: Stage) -> bool:
     return isinstance(stage, (Pack, Windows, Batched, Native))
 
 
+def grouped_emptying(stage: Stage) -> bool:
+    """Whether `stage` groups the rows it reads in their order (`grouped`) and may make none of a group that
+    holds some: a batched step that makes its own rows of each group (`Batched.same_rows` false), a native
+    step. A pack or windows make rows of whatever they read, the documents a pack drops each one's own (row
+    21596's review: a batched expansion past a shuffle could make no row of a pass's groups and some of a
+    later one's)."""
+    return isinstance(stage, Native) or (isinstance(stage, Batched) and not stage.same_rows)
+
+
 def emptied(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = frozenset(),
             joined: Moves = STORED) -> bool:
     """Whether a pass of `stages`, those a stream's repeat reads each pass through, may be empty where
@@ -100,17 +109,18 @@ def emptied(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = f
     (`dew.data.analysis._drops`), or a slice, which keeps rows by their number, reads rows that may differ
     from pass to pass: those a step that varies makes, or those a cut keeps, or a grouping makes
     (`grouped`), past a shuffle that orders the indexed rows by their pass (as `moving` reads them), the
-    chains `stages` read in place of a store among them (`joined`). The steps that drop rows of the same
-    rows drop the same each pass, and a cut to its first rows, or a grouping, of rows a pass holds keeps
-    some, whatever their order (row 21596: a join's members filtered before its cut, a shuffle among them,
-    read as a pass that a later one might fill, and the repeat read on for ever past its empty passes)."""
+    chains `stages` read in place of a store among them (`joined`); and where a grouping that may make none
+    of a group (`grouped_emptying`) reads them so ordered. The steps that drop rows of the same rows drop the
+    same each pass, and a cut to its first rows, or a pack, of rows a pass holds keeps some, whatever their
+    order (row 21596: a join's members filtered before its cut, a shuffle among them, read as a pass that a
+    later one might fill, and the repeat read on for ever past its empty passes)."""
     empties = joined.empties
     differ = bool(joined.varying)
     ordered = advancing and bool(joined.ordering)
     for at, stage in enumerate(stages):
         differ = differ or varies(stage)
         if _drops(stage) or isinstance(stage, Slice):
-            empties = empties or differ
+            empties = empties or differ or (ordered and grouped_emptying(stage))
         if isinstance(stage, (Slice, Limit)) or grouped(stage):
             differ = differ or ordered
         elif advancing and isinstance(stage, Shuffle) and at in reordered:
