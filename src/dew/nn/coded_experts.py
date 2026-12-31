@@ -8,7 +8,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -71,31 +70,29 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
         return project(x if table is None else table._replace(tokens=x), kernel, sizes, scatter=landed,
                        partial=partial)
 
-    def realized(x, coded, table, kernel, sizes, landed) -> jax.Array:
-        del x
+    if packed_declared(precision, compute) is not None:
+        # A declared arithmetic its codes' products are not multiplies the rows' values whole (`_realized`:
+        # their rounding passed straight through, as `coded_rows` passes it), kept wide into the product as a
+        # packed bank's are (`gemm.nvfp4_product`), its sums rounded once after: a live bank's gradient reads
+        # the values the product multiplied.
         values = _realized(coded)
-        return project(values if table is None else table._replace(tokens=values), kernel, sizes,
-                       scatter=landed, partial=partial)
-
-    def straight(value: Callable[..., jax.Array]) -> jax.Array:
+        out = expert_projection(values if table is None else table._replace(tokens=values), kernel,
+                                group_sizes, dtype=at_least_fp32(compute), precision=precision,
+                                implementation=implementation, weight_axes=EXPERT_AXES[name], wide=True,
+                                partial=partial)
+        return _scattered(out.astype(compute), scatter)
+    if coded.rest is None:
+        if coded.scales is None or not isinstance(stack, formats.PACKED_BANKS):
+            return scaled(rounded.x, coded, table, kernel, group_sizes, scatter)
         # A frozen bank's product of rounded rows moves as the rows' own does: a rounding passed straight
         # through, the scale it divides by and the sums take again are one, and neither rounds a cotangent.
         # The combine stays past it, as such a product's does (`_sums_after`): its weights move by the rows
         # it weighs.
         combined = isinstance(scatter, Combined)
         out = bind(Statement("test_an_expert_layer_rounds_its_inputs_as_vllm_does", meaning=plain),
-                   Realization(value))(rounded.x, coded, table, kernel, group_sizes,
-                                       None if combined else scatter)
+                   Realization(scaled))(rounded.x, coded, table, kernel, group_sizes,
+                                        None if combined else scatter)
         return _scattered(out, scatter) if combined else out
-
-    if packed_declared(precision, compute) is not None:
-        # A declared arithmetic its codes' products are not multiplies the rows' values whole, as it does
-        # the bank's (`gemm.nvfp4_product`).
-        return straight(realized)
-    if coded.rest is None:
-        if coded.scales is None or not isinstance(stack, formats.PACKED_BANKS):
-            return scaled(rounded.x, coded, table, kernel, group_sizes, scatter)
-        return straight(scaled)
     both = jnp.stack([coded.values, coded.rest], axis=1).reshape(-1, coded.values.shape[-1])
     parts = project(both if table is None else Gathered(
         both, (2 * table.rows[:, None] + jnp.arange(2, dtype=table.rows.dtype)).reshape(-1), None),

@@ -1259,6 +1259,41 @@ def test_a_coded_layer_declaring_a_dot_algorithm_computes_it(form):
     assert len(stated) >= 3, [each.params.get('precision') for each in dots]
 
 
+def test_a_declared_product_of_coded_rows_multiplies_their_values_whole_forward_and_back():
+    """A trainable bank's product of rows rounded to FP8 in blocks of 128, the layer in bfloat16 declaring
+    F32_F32_F32 (which no launch computes): the rows' values whole, both parts of each in them
+    (`CodedRows.rest`), times the bank, rounded once to bfloat16; the bank's gradient the product of those
+    values with the cotangent, the rows' passed straight through (row 21602)."""
+    from dew.nn.coded_experts import _coded_projection
+    from dew.nn.coded_rows import RoundedRows, coded_rows
+
+    rows, depth, width, sizes = 12, 256, 16, (5, 7)
+    rng = np.random.default_rng(21602)
+    x = jnp.asarray(rng.standard_normal((rows, depth)) * np.exp2(rng.integers(-4, 5, (rows, 1))), jnp.float32)
+    kernel = jnp.asarray(rng.standard_normal((len(sizes), depth, width)), jnp.float32)
+    cotangent = jnp.asarray(rng.standard_normal((rows, width)), jnp.bfloat16)
+
+    def product(x, kernel):
+        return _coded_projection(RoundedRows(x, 'fp8_128', jnp.bfloat16), None, kernel, 'up_proj',
+                                 group_sizes=jnp.asarray(sizes, jnp.int32), compute=jnp.bfloat16,
+                                 implementation='auto', precision=jax.lax.DotAlgorithmPreset.F32_F32_F32)
+
+    out, pull = jax.vjp(product, x, kernel)
+    dx, dk = pull(cotangent)
+    coded = coded_rows(x, 'fp8_128', jnp.bfloat16)
+    assert coded.rest is not None and coded.scales is None
+    whole = np.asarray(coded.values, np.float64) + np.asarray(coded.rest, np.float64)
+    of = np.repeat(np.arange(len(sizes)), sizes)
+    matrices, moved = np.asarray(kernel, np.float64)[of], np.asarray(cotangent, np.float64)
+    assert_rows_near(np.asarray(out, np.float32), np.einsum('rd,rdw->rw', whole, matrices), 'declared rows',
+                     scaled=2.0**-7)
+    learned = np.stack([whole[of == at].T @ moved[of == at] for at in range(len(sizes))])
+    assert_rows_near(np.asarray(dk, np.float32).reshape(-1, width), learned.reshape(-1, width),
+                     'bank gradient', scaled=2.0**-16)
+    assert_rows_near(np.asarray(dx, np.float32), np.einsum('rw,rdw->rd', moved, matrices), 'rows gradient',
+                     scaled=2.0**-16)
+
+
 def test_a_coded_layer_declaring_a_dot_algorithm_multiplies_its_rows_values_whole():
     """A layer rounding its inputs to NVFP4 over packed banks, declaring a dot algorithm (F32_F32_F32, which
     no launch computes), multiplies its rows' values whole, each row's scale in them (`_realized`), as it
