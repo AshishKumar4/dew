@@ -17,7 +17,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 from jax.sharding import NamedSharding, PartitionSpec as P
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, assert_rows_near
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import chosen as kernel_choices
@@ -467,10 +467,128 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
         chained = jax.jit(step)(params, x)
         with recomputing((), retained=(kept,)):
             retaining = jax.jit(step)(params, x)
+        with recomputing((), retained=(Residual.MX_CODES,)):
+            mx_retained = jax.jit(step)(params, x)
+        with kernels.use(gated_mlp="apart"):
+            apart_val = jax.jit(step)(params, x)
+        x_fp32 = x.astype(jnp.float32)
+        chained_f32 = jax.jit(step)(params, x_fp32)
+        with kernels.use(gated_mlp="apart"):
+            apart_f32 = jax.jit(step)(params, x_fp32)
     paths = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_flatten_with_path(chained)[0]]
     same = [np.array_equal(one, two)
             for one, two in zip(jax.tree.leaves(chained), jax.tree.leaves(retaining), strict=True)]
     assert dict(zip(paths, same, strict=True)) == dict.fromkeys(paths, True)
+    same_mx = [np.array_equal(one, two)
+               for one, two in zip(jax.tree.leaves(chained), jax.tree.leaves(mx_retained), strict=True)]
+    assert dict(zip(paths, same_mx, strict=True)) == dict.fromkeys(paths, True)
+    for path, one, two in zip(paths, jax.tree.leaves(chained), jax.tree.leaves(apart_val), strict=True):
+        assert_rows_near(np.asarray(one, np.float32), np.asarray(two, np.float32),
+                         f"gathered MXFP8 chain vs apart at {path}", scaled=2e-2)
+    assert chained_f32[1][1].dtype == jnp.float32
+    assert_rows_near(np.asarray(chained_f32[1][1]), np.asarray(apart_f32[1][1]),
+                     "gathered MXFP8 chain FP32 dx vs apart", scaled=2e-2)
+    _check_paired_mxfp8_and_rime_composites(rng, numerics, indices)
+
+
+def _check_paired_mxfp8_and_rime_composites(rng, numerics, indices) -> None:
+    """Verify sm103 native b_parts=2 + gathered_rows (with/without Residual.MX_CODES) and Rime decomps."""
+    from dew._rime import composites as rime_comp
+    from dew.nn import expert_routes, programs
+    from dew.nn.expert_routes import _inverted, expert_order as ref_expert_order
+    from dew.nn.moe import ExpertMLP
+    from dew.nn.residuals import Residual, recomputing
+
+    wide_layer = ExpertMLP(num_experts=4, hidden_features=128, out_features=128, dtype=jnp.bfloat16,
+                           activation="swiglu")
+    wx = jax.ShapeDtypeStruct((16, 128), jnp.bfloat16)
+    wi = jax.ShapeDtypeStruct((16, 2), jnp.int32)
+    ww = jax.ShapeDtypeStruct((16, 2), jnp.float32)
+    wp = jax.eval_shape(wide_layer.init, jax.random.key(0), wx, ww, wi)["params"]
+    wide_step = jax.value_and_grad(
+        lambda p, h, w, idx: jnp.sum(jnp.asarray(wide_layer.apply({"params": p}, h, w, idx), jnp.float32)),
+        argnums=(0, 1))
+    with (generation.assumed("sm103"), kernel_choices(mx_quantize="rime"),
+          generation.run_precision(numerics)):
+        concats = {}
+        for retained_arm in ((), (Residual.MX_CODES,)):
+            with recomputing((), retained=retained_arm):
+                wide_jaxpr = jax.make_jaxpr(wide_step)(wp, wx, ww, wi)
+            eqns = list(programs.equations(wide_jaxpr.jaxpr))
+            gmm_attrs = [{key: leaves[0] for key, leaves, _ in eq.params["attributes"]} for eq in eqns
+                         if eq.primitive.name == "composite" and eq.params["name"] == "rime.grouped_gmm"]
+            assert any(a.get("b_parts") == 2 and a.get("gather_mode") == "gathered_rows"
+                       for a in gmm_attrs), (retained_arm, gmm_attrs)
+            if retained_arm:
+                assert any(eq.primitive.name == "name" and eq.params.get("name") == Residual.MX_CODES
+                           for eq in eqns)
+            concats[retained_arm] = sum(1 for eq in eqns if eq.primitive.name == "concatenate")
+        assert concats[(Residual.MX_CODES,)] == concats[()], concats
+    g_src = jnp.asarray(rng.normal(size=(8, 128)), jnp.bfloat16)
+    g_idx = jnp.asarray([0, 3, -1, 8, 7, 2, 1, 5] * 16, jnp.int32)
+    ref_in = g_src.at[g_idx].get(mode="fill", fill_value=0, wrap_negative_indices=False)
+    g3_src = jnp.asarray(rng.normal(size=(2, 128, 128)), jnp.bfloat16)
+    g3_idx = jnp.asarray([1, 0, 2], jnp.int32)
+    ref3_in = g3_src.at[g3_idx].get(mode="fill", fill_value=0, wrap_negative_indices=False)
+    e_ids = indices.ravel()
+    with rime_comp.meaning():
+        gc, gs = rime_comp.block_quantize(g_src, gather=g_idx, format="mxfp8", transpose=True,
+                                          tiled_scales=True)
+        rc, rs = rime_comp.block_quantize(ref_in, format="mxfp8", transpose=True, tiled_scales=True)
+        gc3, gs3 = rime_comp.block_quantize(g3_src, gather=g3_idx, format="mxfp8")
+        rc3, rs3 = rime_comp.block_quantize(ref3_in, format="mxfp8")
+        slots, s_ids, bounds, inv = rime_comp.expert_order(e_ids, experts=4)
+    np.testing.assert_array_equal(np.asarray(gc), np.asarray(rc))
+    np.testing.assert_array_equal(np.asarray(gs), np.asarray(rs))
+    np.testing.assert_array_equal(np.asarray(gc3), np.asarray(rc3))
+    np.testing.assert_array_equal(np.asarray(gs3), np.asarray(rs3))
+    ref_ord = ref_expert_order(e_ids, 4)
+    np.testing.assert_array_equal(np.asarray(slots), np.asarray(ref_ord.slots))
+    np.testing.assert_array_equal(np.asarray(s_ids), np.asarray(ref_ord.ids))
+    np.testing.assert_array_equal(np.asarray(bounds[1:] - bounds[:-1]), np.asarray(ref_ord.runs(4)[1]))
+    np.testing.assert_array_equal(np.asarray(inv), np.asarray(_inverted(ref_ord.slots)))
+    # Planner-gated public caller must succeed cleanly on both rc.18 (portable) and rc.19+ (native).
+    routed_ord, r_bounds, r_inv = expert_routes.routed_order(e_ids, 4)
+    np.testing.assert_array_equal(np.asarray(routed_ord.slots), np.asarray(ref_ord.slots))
+    np.testing.assert_array_equal(np.asarray(routed_ord.ids), np.asarray(ref_ord.ids))
+    if r_bounds is not None:
+        np.testing.assert_array_equal(np.asarray(r_bounds[1:] - r_bounds[:-1]),
+                                      np.asarray(ref_ord.runs(4)[1]))
+    if r_inv is not None:
+        np.testing.assert_array_equal(np.asarray(r_inv), np.asarray(_inverted(ref_ord.slots)))
+    _check_explicit_paired_mxfp8()
+
+
+def _check_explicit_paired_mxfp8() -> None:
+    """Equal Explicit N-sharded paired MXFP8 halves keep native b_parts=2 locally per shard on sm103."""
+    from dew.distributed.placement import MeshSpec
+    from dew.nn import programs
+    from dew.nn.kernels import projections
+    from dew.nn.residuals import Residual, recomputing
+
+    devices = generation.compile_only_gpus("sm103", 2)
+    mesh = MeshSpec(explicit=("data",)).build(devices)
+    p_whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    p_col = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None, "data"))
+    rows = jax.ShapeDtypeStruct((384, 256), jnp.bfloat16, sharding=p_whole)
+    gate = jax.ShapeDtypeStruct((2, 256, 512), jnp.bfloat16, sharding=p_col)
+    up = jax.ShapeDtypeStruct((2, 256, 512), jnp.bfloat16, sharding=p_col)
+    down = jax.ShapeDtypeStruct((2, 512, 128), jnp.bfloat16, sharding=p_whole)
+    saved = (Residual.GATE_PROJ, Residual.UP_PROJ, Residual.MX_CODES)
+
+    def chain(r, g, u, d):
+        return projections._chained(
+            "mxfp8", r, u, d, lambda a, b: jax.nn.silu(a) * b, out_dtype=jnp.bfloat16, gate=g,
+            live=r.shape[0], interpret=False, names=saved[:2], grouped=True,
+            group_blocks=jnp.asarray([2, 1], jnp.int32))
+
+    with (jax.default_device(devices[0]), generation.assumed("sm103"), recomputing((), retained=saved)):
+        traced = jax.jit(chain).trace(rows, gate, up, down)
+        traced.lower(lowering_platforms=("cuda",))
+    eqns = list(programs.equations(traced.jaxpr.jaxpr))
+    gmm_attrs = [{key: leaves[0] for key, leaves, _ in eq.params["attributes"]} for eq in eqns
+                 if eq.primitive.name == "composite" and eq.params["name"] == "rime.grouped_gmm"]
+    assert any(a.get("b_parts") == 2 for a in gmm_attrs), gmm_attrs
 
 
 def test_a_mixtures_shared_experts_join_its_routes_in_one_sum():

@@ -1409,3 +1409,39 @@ def test_scanned_read_dtypes_parity_and_cached_residual_dtype():
     model.apply(variables, method=probe_both)
     _check_one_pass_grouping(tokens, x)
     _check_warmed_to_intercepted_gathered_reads(model, tokens)
+    _check_write_control_read_dtypes(tokens, x)
+
+
+def _check_write_control_read_dtypes(tokens, x):
+    """`loop_gathering._one_pass` shares `looping.first_pass_prior_bank` so `write_control=True` passes
+    `WriteSpec` and agrees with plain `PassReads` (row 21670)."""
+    from dew.nn.backbones import loop_gathering
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels import generation
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    wc_model = CausalTransformer(
+        vocab_size=VOCAB, emb_features=32, num_layers=6, num_heads=2, mlp_features=64,
+        max_seq_len=SEQ_LEN + 1, dtype="bfloat16",
+        layer_types=("linear_attention", "full_attention") * 3,
+        loop=Loop(3, layers=(2, 6), step_norm=False,
+                  rule=ResidualReads(block_size=2, read_at=TimeReads(knots=3), write_control=True),
+                  gathered=True),
+    )
+    wc_vars = wc_model.init(jax.random.key(1), tokens)
+
+    def probe_wc(mod):
+        loop_gathering._READS.clear()
+        scanned_wc = loop_gathering.read_dtypes(
+            mod, x, {"per_layer_input": None, "attention_metadata": None},
+            span=(2, 6), train=True, store={})
+        with generation.chosen(layer_scan="plain"):
+            loop_gathering._READS.clear()
+            plain_wc = loop_gathering.read_dtypes(
+                mod, x, {"per_layer_input": None, "attention_metadata": None},
+                span=(2, 6), train=True, store={})
+        assert scanned_wc == plain_wc, (scanned_wc, plain_wc)
+        return x
+
+    wc_model.apply(wc_vars, method=probe_wc)

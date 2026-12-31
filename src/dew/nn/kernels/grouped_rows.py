@@ -53,6 +53,16 @@ def gather_rows(gather) -> jax.Array:
     return gather.rows if isinstance(gather, Gather) else gather
 
 
+def rows_taken_oob(rows: jax.Array, indices: jax.Array) -> jax.Array:
+    """Gather `rows` along axis 0 at `indices` (any rank) with explicit OOB zero-fill, preserving Explicit
+    sharding on leading index and trailing payload axes."""
+    ids = jnp.asarray(indices)
+    valid = (ids >= 0) & (ids < rows.shape[0])
+    safe = jnp.where(valid, ids, 0)
+    mask = valid.reshape((*ids.shape, *((1,) * (rows.ndim - 1))))
+    return jnp.where(mask, rows_taken(rows, safe), jnp.zeros((), rows.dtype))
+
+
 def rows_permuted(x: jax.Array, permutation: jax.Array, axis: int = 0) -> jax.Array:
     """`x`'s rows along `axis` at `permutation`'s order, placed as `x` is where an Explicit axis splits it
     (a permutation of its rows, whose placement its own is): JAX takes no gather of a split axis without its

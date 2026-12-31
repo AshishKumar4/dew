@@ -2098,6 +2098,32 @@ def _check_partial_span_cache_and_order(activations):
             KernelGlue(), functools.partial(ordered_fn, a=1.0, b=4.0))(z))(jnp.ones((3,), jnp.float32))
         assert float(val_ab2[0]) == 9.0
         assert derivatives._cached_span_statement.cache_info().hits > hits_before
+        # `PartitionSpec.unreduced_kind` distinguishes SUM vs MAX unreduced specs (row 21673).
+        spec_sum = jax.sharding.PartitionSpec(
+            unreduced=frozenset({"x"}), unreduced_kind=jax.sharding.UnreducedKind.sum)
+        spec_max = jax.sharding.PartitionSpec(
+            unreduced=frozenset({"x"}), unreduced_kind=jax.sharding.UnreducedKind.max)
+        g_sum = derivatives._pure_function_guard(
+            functools.partial(ordered_fn, spec=spec_sum), library_function)
+        g_max = derivatives._pure_function_guard(
+            functools.partial(ordered_fn, spec=spec_max), library_function)
+        assert g_sum is not None and g_max is not None and g_sum != g_max
+        # Rebinding the module entry invalidates the old function's pure guard (row 21674), and a same-name
+        # reload updates live marked forward and gradient values on a warm span cache (row 21731).
+        v1, g1 = jax.value_and_grad(lambda z: jnp.sum(derivatives.marked(
+            KernelGlue(), functools.partial(ordered_fn, a=1.0, b=4.0))(z)))(one_x)
+        assert float(v1) == 18.0 and float(g1[0]) == 9.0, (v1, g1)
+
+        def _ordered_kw_v2(z, **kw):
+            weight = sum(val * (pos + 1) for pos, val in enumerate(kw.values())) + 10.0
+            return z * weight
+
+        _, ordered_fn_v2 = _frozen_lib_function(order_mod, "ordered_kw", _ordered_kw_v2)
+        assert derivatives._pure_function_guard(
+            functools.partial(ordered_fn, a=1.0), library_function) is None
+        v2, g2 = jax.value_and_grad(lambda z: jnp.sum(derivatives.marked(
+            KernelGlue(), functools.partial(ordered_fn_v2, a=1.0, b=4.0))(z)))(one_x)
+        assert float(v2) == 38.0 and float(g2[0]) == 19.0, (v2, g2)
     finally:
         sys.modules.pop(order_mod, None)
 

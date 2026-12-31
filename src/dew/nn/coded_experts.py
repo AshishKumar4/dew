@@ -34,6 +34,7 @@ from dew.nn.expert_shares import block_shares, gated_shares, on_shares, summed_s
 from dew.nn.gated_mlp import named_gated_product, separate_activation
 from dew.nn.kernels import coded_launches, formats, generation, grouped_matmul
 from dew.nn.kernels.combined import Combined
+from dew.nn.kernels.grouped_rows import gather_rows
 from dew.nn.kernels.product import MXFP8, SCALE_DEPTH, packed_declared
 from dew.nn.moe import (
     Adapters,
@@ -71,7 +72,7 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
 
     def scaled(x, coded, table, kernel, sizes, landed) -> jax.Array:
         del x
-        by = coded.scales if coded.scales is None or table is None else coded.scales[table.rows]
+        by = coded.scales if coded.scales is None or table is None else coded.scales[gather_rows(table.rows)]
         return project(coded.values if table is None else dataclasses.replace(table, tokens=coded.values),
                        kernel, sizes,
                        scatter=landed, row_scales=by, partial=partial)
@@ -108,9 +109,13 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
         return _scattered(out, scatter) if combined else out
     both = jnp.stack([coded.values, coded.rest], axis=1).reshape(-1, coded.values.shape[-1])
     with parted_rows(2):
-        parts = project(both if table is None else Gathered(
-            both, (2 * table.rows[:, None] + jnp.arange(2, dtype=table.rows.dtype)).reshape(-1), None),
-            kernel, 2 * group_sizes, wide=True)
+        if table is None:
+            parts = project(both, kernel, 2 * group_sizes, wide=True)
+        else:
+            rows = gather_rows(table.rows)
+            parts = project(Gathered(
+                both, (2 * rows[:, None] + jnp.arange(2, dtype=rows.dtype)).reshape(-1), None),
+                kernel, 2 * group_sizes, wide=True)
     return _scattered((parts[0::2] + parts[1::2]).astype(compute), scatter)
 
 
@@ -145,12 +150,12 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
     if shares is None:
         bank, first = matrices(kernel, group_sizes.shape[0])
         return fp8_bank_product(rounded.x, rounded.codes, bank, group_sizes, first=first, out_dtype=compute,
-                                table=None if table is None else table.rows, precision=precision)
+                                table=None if table is None else gather_rows(table.rows), precision=precision)
     depth = shares.depth
 
     def shared(x, kernels, sizes, landed, bias) -> jax.Array:
         del landed, bias
-        tokens, rows = (x.tokens, x.rows) if isinstance(x, Gathered) else (x, None)
+        tokens, rows = (x.tokens, gather_rows(x.rows)) if isinstance(x, Gathered) else (x, None)
         (held,) = kernels
         if shares.cut and isinstance(held, Layered) and isinstance(held.stack, formats.Fp8Bank):
             # A share laid anew (`fp8_share`): its own layer's matrices alone.
@@ -231,8 +236,8 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         with projection_role("experts"), _named(implementation):
             served = coded_launches.launches(
                 forms, gated_hook(activation, limit), source,
-                None if table is None else coded_launches.Routes(table.rows, table.by_token), by, group_sizes,
-                down.layer if layered else None,
+                None if table is None else coded_launches.Routes(gather_rows(table.rows), table.by_token),
+                by, group_sizes, down.layer if layered else None,
                 tuple(kernel.stack for kernel in kernels) if layered else kernels, meaning,
                 precision=precision,
                 summed=functools.partial(summed_shares, axes=partial, dtype=compute) if partial else None)

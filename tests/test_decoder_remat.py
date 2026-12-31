@@ -524,16 +524,18 @@ def test_body_and_backend_derived_scan_unroll_and_active_span_ownership():
         layer_types=("linear_attention", "linear_attention", "linear_attention", "full_attention") * 3,
     )
 
-    def _train_unrolls(model, length: int, *, target: str = "sm103") -> list[int]:
+    def _train_jaxpr(model, *, target: str = "sm103"):
         variables = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), ids))
         others = {k: v for k, v in variables.items() if k != "params"}
         with stacked(scanned=True), generation.assumed(target), generation.chosen(attention="xla"):
-            traced = jax.make_jaxpr(jax.grad(
+            return jax.make_jaxpr(jax.grad(
                 lambda p, o, x_ids: jnp.mean(
                     jnp.asarray(model.apply({**o, "params": p}, x_ids, train=True), jnp.float32) ** 2),
                 argnums=0,
             ))(variables["params"], others, ids).jaxpr
-        return [eqn.params.get("unroll") for eqn in equations(traced)
+
+    def _train_unrolls(model, length: int, *, target: str = "sm103") -> list[int]:
+        return [eqn.params.get("unroll") for eqn in equations(_train_jaxpr(model, target=target))
                 if eqn.primitive.name == "scan" and eqn.params.get("length") == length]
 
     # Backend gate: light 3-layer dense unrolls on CUDA (`sm103`) and stays rolled on explicit CPU and TPU.
@@ -561,11 +563,20 @@ def test_body_and_backend_derived_scan_unroll_and_active_span_ownership():
         "sparse", num_nextn_predict_layers=0, remat="minimal", dropout_rate=0.0,
         loop=Loop(steps=2, step_norm=False, remat=True, rule=ResidualReads(2, TimeReads(3))),
     )
-    u_2x2, u_3x1, u_moe = (_train_unrolls(span_2x2, 2), _train_unrolls(span_3x1, 3),
-                           _train_unrolls(span_moe, 2))
+    j_2x2, j_moe = _train_jaxpr(span_2x2), _train_jaxpr(span_moe)
+    u_2x2 = [e.params.get("unroll") for e in equations(j_2x2)
+             if e.primitive.name == "scan" and e.params.get("length") == 2]
+    u_3x1 = _train_unrolls(span_3x1, 3)
+    u_moe = [e.params.get("unroll") for e in equations(j_moe)
+             if e.primitive.name == "scan" and e.params.get("length") == 2]
     assert len(u_2x2) >= 2 and all(u == 2 for u in u_2x2), u_2x2
     assert len(u_3x1) >= 2 and all(u == 3 for u in u_3x1), u_3x1
     assert len(u_moe) >= 2 and all(u == 1 for u in u_moe), u_moe
+    # Unrolled spanned runs skip `scanned_remat` (`prevent_cse=True`); rolled spans keep `prevent_cse=False`.
+    r_2x2 = [e for e in equations(j_2x2) if e.primitive.name == "remat2"]
+    r_moe = [e for e in equations(j_moe) if e.primitive.name == "remat2"]
+    assert r_2x2 and all(e.params.get("prevent_cse", True) for e in r_2x2), r_2x2
+    assert r_moe and any(not e.params.get("prevent_cse", True) for e in r_moe), r_moe
 
     # Active span ownership: non-looped `spanned_local=True` hybrid unrolls; active span stays rolled
     # both for its 2x3 spanned run and for any inner short scan traced inside `span_forward()`.

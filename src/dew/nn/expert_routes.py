@@ -26,9 +26,18 @@ from dew.mesh import STAGE_AXIS, logical_spec, mesh_axes, spec_axes
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
 from .kernels.combined import Combined, summed_routes, weighted
+from .kernels.grouped_rows import Gather, gather_rows, rows_taken_oob
 from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
 from .precision import at_least_fp32, rounded_operand, widened
-from .sharding import checked, explicit_placement, mapped_part, spec_partitions, varying, with_partitions
+from .sharding import (
+    checked,
+    explicit_placement,
+    launched_whole,
+    mapped_part,
+    spec_partitions,
+    varying,
+    with_partitions,
+)
 
 
 def _permutation(*, padded: bool):
@@ -92,6 +101,22 @@ def expert_order(ids: jax.Array, bound: int) -> ExpertOrder:
     keys = ids.astype(jnp.uint16 if bound <= jnp.iinfo(jnp.uint16).max else jnp.uint32)
     ordered, slots = jax.lax.sort((keys, jnp.arange(ids.size, dtype=jnp.int32)), num_keys=1)
     return ExpertOrder(slots, ordered.astype(ids.dtype))
+
+
+def routed_order(ids: jax.Array, bound: int) -> tuple[ExpertOrder, jax.Array | None, jax.Array | None]:
+    """Sort `ids` into expert order, returning `(order, bounds, inverse)` from one fused `rime.expert_order`
+    launch when supported by the installed Rime schema and admitted by Rime's target planner, else
+    `(expert_order(ids, bound), None, None)` so callers compute bounds and inverse lazily on XLA."""
+    from dew._rime import composites as _rime, rows_dispatch as _rows_dispatch
+    from dew.nn.kernels import generation
+
+    if (_rime.EXPERT_ORDER and ids.ndim == 1 and ids.size > 0 and bound > 0
+            and generation.rime_at_least(8, 0) and launched_whole(ids)):
+        launch = _rime.launch(_rime.expert_order, ids, experts=bound)
+        if _rows_dispatch.rime_planned(launch, lambda op, sm: op.declined(sm)):
+            slots, sorted_ids, bounds, inverse = _rime.expert_order(ids, experts=bound)
+            return ExpertOrder(slots, sorted_ids.astype(ids.dtype)), bounds, inverse
+    return expert_order(ids, bound), None, None
 
 
 def slot_tokens(order: jax.Array, top_k: int) -> jax.Array:
@@ -247,45 +272,65 @@ def _combined_with(projected: jax.Array, combine: Combined) -> jax.Array:
                             combine.initial, wide=combine.wide)
 
 
+def _combined_table(projected: jax.Array, inverse: jax.Array, shape: tuple[int, ...],
+                    place: jax.Array | None) -> jax.Array:
+    """Each token's route slots in `projected`: plain `inverse`, or mapped through padded `place`."""
+    table = inverse.reshape(shape)
+    if place is None:
+        return table
+    return place.at[table].get(mode="fill", fill_value=projected.shape[0], wrap_negative_indices=False)
+
+
 def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
-                      *initial: jax.Array, wide: bool = False) -> jax.Array:
+                      *rest: jax.Array, wide: bool = False, padded: bool = False) -> jax.Array:
     """`_combined_routes`' meaning: the routes' rows at their slots, weighed and summed wide after the
-    `initial` term where given."""
+    `initial` term where given (with OOB zero-fill when `padded` maps slots through block layout)."""
     del order
+    place, initial = (rest[1], rest[2:]) if padded else (None, rest)
+    table = _combined_table(projected, inverse, weights.shape, place)
     out_dtype = at_least_fp32(projected.dtype) if wide else None
-    return weighted(projected, inverse.reshape(weights.shape), weights, *initial, out_dtype=out_dtype)
+    return weighted(projected, table, weights, *initial, out_dtype=out_dtype, oob_fill=padded)
 
 
 def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
-                    *initial: jax.Array, wide: bool = False) -> jax.Array:
+                    *rest: jax.Array, wide: bool = False, padded: bool = False) -> jax.Array:
     """`_combined_routes`' value: delegates forward combine routing to `kernels.combined.summed_routes`."""
     del order
-    return summed_routes(projected, inverse.reshape(weights.shape), weights, next(iter(initial), None),
-                         wide=wide)
+    place, initial = (rest[1], rest[2:]) if padded else (None, rest)
+    table = _combined_table(projected, inverse, weights.shape, place)
+    return summed_routes(projected, table, weights, next(iter(initial), None), wide=wide, oob_fill=padded)
 
 
-def _combined_pulled(saved, operands, cotangent, live) -> tuple:
-    """`_combined_routes`' reverse: each sorted row's cotangent its token's times its weight, and each
-    weight's its token's cotangent against its route's row, both wide and rounded once."""
+def _combined_pulled(saved, operands, cotangent, live, *, padded: bool = False) -> tuple:
+    """`_combined_routes`' reverse: each sorted (or block-padded) row's cotangent its token's times its
+    weight, and each weight's its token's cotangent against its route's row, both wide and rounded once."""
     del saved
-    projected, weights, order, inverse, *_ = operands
+    projected, weights, order, inverse, *rest = operands
     rows, top_k = weights.shape
     wide = jnp.result_type(at_least_fp32(projected.dtype), weights.dtype)
     summed = cotangent.astype(wide)
+    init_index = 6 if padded else 4
 
     def cotangent_of(index: int):
         if index == 0:
+            if padded:
+                source = rest[0]
+                valid = source < order.shape[0]
+                slot = order[jnp.where(valid, source, 0)]
+                weighted_ct = summed[slot_tokens(slot, top_k)] * weights.astype(wide).ravel()[slot][:, None]
+                return jnp.where(valid[:, None], weighted_ct, jnp.zeros((), wide)).astype(projected.dtype)
             return (summed[slot_tokens(order, top_k)] * weights.astype(wide).ravel()[order][:, None]).astype(
                 projected.dtype)
         if index == 1:
-            table = inverse.reshape(rows, top_k)
+            table = _combined_table(projected, inverse, (rows, top_k), rest[1] if padded else None)
             if routed_kernel(projected, table, against=cotangent, output=weights.dtype) == 'rime':
                 return gather_dot(projected, table, cotangent, dtype=weights.dtype)
-            slots = projected[inverse].reshape(rows, top_k, projected.shape[-1]).astype(wide)
+            slots = (rows_taken_oob(projected, table.ravel()).reshape(rows, top_k, projected.shape[-1])
+                     if padded else projected[inverse].reshape(rows, top_k, projected.shape[-1])).astype(wide)
             return jnp.sum(slots * summed[:, None, :], axis=-1).astype(weights.dtype)
-        if index == 4:
+        if index == init_index:
             # The initial term's, the token's own.
-            return cotangent.astype(operands[4].dtype)
+            return cotangent.astype(operands[init_index].dtype)
         return zero_from_primal(operands[index])
 
     return tuple(cotangent_of(index) for index in live)
@@ -298,6 +343,26 @@ _combined_wide = bind(
               meaning=functools.partial(_combined_meaning, wide=True)),
     Realization(functools.partial(_combined_value, wide=True), pulled=_combined_pulled),
 )
+_combined_padded = bind(
+    Statement("test_an_expert_routes_combine_holds_every_order",
+              meaning=functools.partial(_combined_meaning, padded=True)),
+    Realization(functools.partial(_combined_value, padded=True),
+                pulled=functools.partial(_combined_pulled, padded=True)),
+)
+_combined_padded_wide = bind(
+    Statement("test_an_expert_routes_combine_holds_every_order",
+              meaning=functools.partial(_combined_meaning, wide=True, padded=True)),
+    Realization(functools.partial(_combined_value, wide=True, padded=True),
+                pulled=functools.partial(_combined_pulled, padded=True)),
+)
+
+
+def _combined_padded_with(projected: jax.Array, combine: Combined,
+                          source: jax.Array, place: jax.Array) -> jax.Array:
+    """Combine block-padded expert outputs directly into tokens without materializing `layout.restored`."""
+    fn = _combined_padded_wide if combine.wide else _combined_padded
+    return fn(projected, combine.weights, combine.order, combine.table.ravel(), source, place,
+              *(() if combine.initial is None else (combine.initial,)))
 
 
 def _slot_sums(projected: jax.Array, weights: jax.Array, rows: jax.Array, table: jax.Array) -> jax.Array:
@@ -377,7 +442,7 @@ class Gathered:
     after `expert_shares._widened` widens `tokens` for fp32 gradient reduction across shards."""
 
     tokens: jax.Array
-    rows: jax.Array
+    rows: jax.Array | Gather
     slots: jax.Array | Combined | None
     scales: jax.Array | None = None
     by_token: jax.Array | None = None
@@ -417,7 +482,8 @@ def gathered(x: jax.Array | Gathered) -> jax.Array:
         return x
     # Rows stating each token's routes (`Gathered.by_token`) gathered with their reverse (`_routes`): no
     # scatter of the rows' cotangent into the tokens.
-    rows = x.tokens[x.rows] if x.by_token is None else _routes(x.tokens, x.rows, x.by_token)
+    row_idx = gather_rows(x.rows)
+    rows = x.tokens[row_idx] if x.by_token is None else _routes(x.tokens, row_idx, x.by_token)
     if x.scales is None:
         return rows
     orig_dt = jnp.dtype(rows.dtype) if x.token_dtype is None else x.token_dtype
@@ -440,7 +506,8 @@ def _rows_at(x: jax.Array | Gathered | formats.MxFp8, order: jax.Array, slots: j
     placed = _inverted(order)
     if not isinstance(x, Gathered):
         return Gathered(x, order, slots, by_token=placed[:, None])
-    return Gathered(x.tokens, x.rows[order], slots, None if x.scales is None else x.scales[order],
+    return Gathered(x.tokens, gather_rows(x.rows)[order], slots,
+                    None if x.scales is None else x.scales[order],
                     None if x.by_token is None else placed[x.by_token],
                     None if x.weights is None else x.weights[order], token_dtype=x.token_dtype)
 

@@ -115,6 +115,7 @@ from .expert_routes import (
     expert_sizes,
     gathered,
     input_operands,
+    routed_order,
     row_order,
     rows_placed as rows_placed,
     slot_tokens,
@@ -129,6 +130,7 @@ from .gated_mlp import down_plan, fuses_grouped, named_gated_product, separate_a
 from .kept_slices import BankProjection, BankReads, Kept, bank_variants, beside_kept
 from .kernels import formats, gemm, generation, projections, xla_products
 from .kernels.combined import Combined
+from .kernels.grouped_rows import Gather
 from .kernels.router import ROUTER, WEIGHT_SUM_EPSILON, RouterCase, RouterForm, routed
 from .kernels.selection import select
 from .numerics import projection_role, recipe_role
@@ -661,7 +663,7 @@ class Router(nn.Module):
 
 
 def _streamed(x: jax.Array | Gathered, compute, *, hooked: bool = True
-              ) -> tuple[jax.Array, jax.Array | None, dict]:
+              ) -> tuple[jax.Array, jax.Array | Gather | None, dict]:
     """What a projection of `x` hands the GEMM template: its tokens, the rows it gathers of them (None for
     rows taken whole), and the prologue that scales the rows so read (`Gathered.scales`), formed in the
     compute dtype as `gathered` forms them in the tokens', the same arithmetic where the two are one. Rows
@@ -1004,9 +1006,11 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
 
     # The selector chooses `fused` for unadapted pairs or `adapted_fused` for adapted `prior=` epilogues.
     if paired is None or hook is None or not fused or isinstance(down_stack, formats.MxFp8Bank):
+        combined = scatter if isinstance(scatter, Combined) and not partial else None
         if (hook is not None and scales is None and noted is None and adapted is None
-                and (chained := _recipe_chain(x, (gate, up, down), hook, group_sizes, compute)) is not None):
-            return _scattered(chained, scatter)
+                and (chained := _recipe_chain(x, (gate, up, down), hook, group_sizes, compute,
+                                              scatter=combined)) is not None):
+            return chained if combined is not None else _scattered(chained, scatter)
         gate_scale, up_scale, down_scale = scales or (None, None, None)
         gate_rows, up_rows = (_apart(x, (gate, up), group_sizes, compute, implementation, precision,
                                      (gate_scale, up_scale),
@@ -1133,7 +1137,7 @@ def _recipe_joined(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, grou
 
 
 def _recipe_chain(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, hook: Callable,
-                  group_sizes: jax.Array, compute: Dtype) -> jax.Array | None:
+                  group_sizes: jax.Array, compute: Dtype, *, scatter=None) -> jax.Array | None:
     """A gated expert MLP's output of `x` through its gate, up and down `kernels` as one chain of the run's
     recipe (`projections.recipe_chain`: the gate and up one product of the rows laid in each group's
     blocks, the hidden activation `hook`'s, quantized in one launch reading both, then the down product),
@@ -1146,10 +1150,13 @@ def _recipe_chain(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, hook:
         return None
     gate, up, down = matrices
     with projection_role("experts"):
-        rows = x if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
+        rows = (x if (isinstance(x, formats.MxFp8)
+                      or (isinstance(x, Gathered) and x.scales is None and x.by_token is not None
+                          and (x.token_dtype is None or x.token_dtype == compute)))
+                else jnp.asarray(gathered(x), compute))
         chained = projections.recipe_chain(rows, up, down, hook, out_dtype=compute, gate=gate,
                                            group_sizes=group_sizes, names=chain_names(grouped=True),
-                                           rounded_to=compute)
+                                           rounded_to=compute, scatter=scatter)
     return None if chained is None else _computed(chained, compute)
 
 
@@ -1767,7 +1774,7 @@ def _sorted_locally[Parameters](
     top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
     experts = indices.ravel()
-    ordered = expert_order(experts, num_experts)
+    ordered, fused_bounds, fused_inverse = routed_order(experts, num_experts)
     order = ordered.slots
     with placed_rows(None if ordinals is None else slot_places(ordinals, top_k)[order]):
 
@@ -1775,14 +1782,16 @@ def _sorted_locally[Parameters](
         def inverse() -> jax.Array:
             # The slots back in their own order, gathered alike forward and back (`_permute`), found once
             # where a reordering reads it: a gathered projection's rows come back in slot order already.
-            return _inverted(order)
+            return _inverted(order) if fused_inverse is None else fused_inverse
 
         def kept(projected: jax.Array, ids: jax.Array) -> jax.Array:
             # A dropped slot's row, in no group, holds whatever the product left there: zeroed where any may
             # be.
             return jnp.where((ids < num_experts)[:, None], projected, 0) if dropped else projected
 
-        sizes = ordered.runs(num_experts)[1] if sizes is None else sizes
+        if sizes is None:
+            sizes = (ordered.runs(num_experts)[1] if fused_bounds is None
+                     else fused_bounds[1:] - fused_bounds[:-1])
         if combined:
             assert input_weights is not None  # the slots' output weights, which `combined` sums them by
             # The routes' rows read where they lie (`gathered_project`'s: no `[slots, width]` copy of the

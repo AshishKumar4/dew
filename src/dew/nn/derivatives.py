@@ -1218,10 +1218,11 @@ def _span_key_deps():
     global _SPAN_KEY_DEPS
     if _SPAN_KEY_DEPS is None:
         from dew import _sources
-        from dew._stated import Unestablished, library_function, stated
+        from dew._stated import Unestablished, library_function, live_function_module, stated
         from dew.nn.kernels import options, refusals
 
-        _SPAN_KEY_DEPS = (Unestablished, library_function, stated, options, refusals, _sources.own_source)
+        _SPAN_KEY_DEPS = (Unestablished, library_function, stated, options, refusals,
+                          _sources.own_source, live_function_module)
     return _SPAN_KEY_DEPS
 
 
@@ -1261,7 +1262,7 @@ def _immutable_guard(
         return True, (frozenset, tuple(fparts))
     if isinstance(value, jax.sharding.PartitionSpec):
         return True, (jax.sharding.PartitionSpec, value.partitions, tuple(value.unreduced),
-                      tuple(value.reduced))
+                      tuple(value.reduced), value.unreduced_kind)
     if isinstance(value, enum.Enum):
         if own_source is None or own_source(kind.__module__):
             return False, None
@@ -1328,6 +1329,9 @@ def _pure_function_guard(
     if "__wrapped__" in function.__dict__:
         return None
     if library_fn(function) and function.__closure__ is None:
+        source = _span_key_deps()[6](function)
+        if source is None:
+            return None
         ok_def, def_key = _immutable_guard(function.__defaults__, library_fn, own_source)
         if not ok_def:
             return None
@@ -1341,8 +1345,8 @@ def _pure_function_guard(
                     return None
                 kwdef_parts.append((name, default_key))
             kwdef_key = tuple(kwdef_parts)
-        return ("pure", function.__globals__.get("__name__"), function.__module__, function.__qualname__,
-                function.__code__, def_key, kwdef_key)
+        return ("pure", weakref.ref(function), weakref.ref(source), function.__module__,
+                function.__qualname__, function.__code__, def_key, kwdef_key)
     if (allow_sealed and (deps := _SEALED_SPANS.get(function)) is not None
             and function.__defaults__ is None and function.__kwdefaults__ is None):
         dep_guards = tuple(_pure_function_guard(dep, library_fn) for dep in deps)
@@ -1355,7 +1359,7 @@ def seal_span(function: types.FunctionType, dependencies: tuple[Callable, ...]) 
     """Register a private composite wrapper whose own closures are immutable and depend only on pure
     zero-closure library `dependencies` (or immutable partials over them), holding no strong reference to
     `function`."""
-    _, library_fn, _, _, _, _ = _span_key_deps()
+    _, library_fn, _, _, _, _, _ = _span_key_deps()
     if any(_pure_function_guard(dep, library_fn) is None for dep in dependencies):
         return
     _SEALED_SPANS[function] = tuple(dependencies)
@@ -1380,7 +1384,7 @@ class _SpanStatementCache:
                 self._hits += 1
                 self._entries.move_to_end(key)
                 return self._entries[key]
-        unestablished, _, stated, _, _, _ = _span_key_deps()
+        unestablished, _, stated, *_ = _span_key_deps()
         try:
             digest: str | None = stated(function, f"a marked span of {kind_name}", {})
         except unestablished as unstated:
@@ -1555,7 +1559,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     pullback of JAX's the call holds by its program's identity
     (`_pullbacks`). None for a function no statement holds (a value of the
     enclosing trace among its reads) or within a launch's trace, whose span is traced at every call."""
-    unestablished, library_fn, stated, options, refusals, _ = _span_key_deps()
+    unestablished, library_fn, stated, options, refusals, *_ = _span_key_deps()
     if refusals.launch_tracing() or any(variable.get() is not None for variable in _cache.UNHELD):
         # Within a launch's trace (a Mosaic kernel's body): the launch's own, which its held trace holds
         # (`tuning.lowered_once`); keyed here, its pending launch would miss at every launch and pin its
@@ -1569,6 +1573,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     pullbacks = (tuple(program for program in _pullbacks(function, structure) if program in _HELD_PULLBACKS)
                  if _HELD_PULLBACKS else ())
     statement: str | None = None
+    live_guard: Hashable | None = None
     if not pullbacks and type(function) in (types.FunctionType, functools.partial):
         guard: Hashable | None = _pure_function_guard(function, library_fn, allow_sealed=True)
         if guard is not None:
@@ -1576,6 +1581,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
             if statement is None:
                 derivations.record_span("unkeyed")
                 return None
+            live_guard = guard
     if statement is None:
         known = {id(program): ["a pullback's program", index] for index, program in enumerate(pullbacks)}
         try:
@@ -1584,12 +1590,15 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
             _log.debug("a marked span no statement holds is traced at each call: %s", str(unstated))
             derivations.record_span("unkeyed")
             return None
+        base = function.func if isinstance(function, functools.partial) else function
+        if isinstance(base, types.FunctionType) and (src := _span_key_deps()[6](base)) is not None:
+            live_guard = (weakref.ref(base), weakref.ref(src))
     # Whether a block around it collects what its trace selects or prices, never which collection: a held
     # trace collects again where taken (`_cache.collecting`), each weighing of a region a collection apart.
     context = options.trace_context(facts_apart=True, collecting_stated=True)
     err = np.geterr()
     np_err = (err["divide"], err["invalid"], err["over"], err["under"])
-    return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat), context,
+    return (kind, structure, statement, live_guard, tuple(jax.typeof(leaf) for leaf in flat), context,
             _cache.collectors_key(), np_err, pullbacks)
 
 
