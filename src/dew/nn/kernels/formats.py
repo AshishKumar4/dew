@@ -1578,6 +1578,19 @@ class MxFp8Bank(_Packed):
 FP8_BANK_FORM = hashlib.sha256(b"dew:fp8-bank:v1:e4m3fn:fp32:k-major:128").digest()[:8]
 """The 8-byte form digest of an `Fp8Bank`."""
 
+STEP = formats_of.SCALE_DEPTH
+"""The inputs an FP8 release's block scale covers along a column (`product.SCALE_DEPTH`): one 128-deep step
+of its product."""
+
+
+def fp8_share_steps(share: int) -> int:
+    """The 128-deep steps a device's `share` of an FP8 release's depth spans, laid where it lies in them: its
+    own where it is whole steps, else as many as the share starting farthest into a step spans, shares
+    starting a multiple of `gcd(share, 128)` into one (`Fp8Bank.laid`, `coded_rows.fp8_share`)."""
+    if not share % STEP:
+        return share // STEP
+    return -(-(share + STEP - math.gcd(share, STEP)) // STEP)
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
@@ -1587,29 +1600,92 @@ class Fp8Bank(_Packed):
     stored tensor, and `scales` `[..., ceil(depth / 128), width]` fp32, a block's at each of its columns, as
     the blockwise FP8 product reads them (`gemm.blockwise_fp8_product`). Its products read rows rounded to
     FP8 (`coded_rows.fp8_bank_product`), each 128-deep step's fp32 sum scaled apart; one of rows left as they
-    are decodes it."""
+    are decodes it. Placed for devices that split its depth inside its steps, it lies launch-ready for them
+    (`laid`), and reads as it lies whole wherever a reader takes it whole (`unlaid`)."""
 
     codes: jax.Array | np.ndarray
     scales: jax.Array | np.ndarray
     form: bytes = _form_field(FP8_BANK_FORM)
+    laid: tuple[int, int] | None = dataclasses.field(default=None,
+                                                     metadata={"static": True, "stored": False})
+    """`(shares, depth)` where its planes lie launch-ready for `shares` devices splitting its `depth` evenly
+    (`laid_over`): each device's slice of the codes its share laid where it lies in the 128-deep steps it
+    spans (`fp8_share_steps`), zeros beside it, and of the scales those steps', as each device's product reads
+    them (`coded_rows.fp8_share`, row 21502); None where they lie whole. A placement's, never stored: a
+    checkpoint holds the bank whole (`stored`)."""
     FORM_OF: ClassVar[bytes] = FP8_BANK_FORM
     FACTORY: ClassVar[str] = "a source's FP8 blocks"
 
     @property
     def shape(self) -> tuple[int, ...]:
         *leading, width, depth = self.codes.shape
-        return (*leading, depth, width)
+        return (*leading, depth if self.laid is None else self.laid[1], width)
 
     def checked(self) -> "Fp8Bank":
         super().checked()
-        *leading, width, depth = jnp.shape(self.codes)
-        steps = -(-depth // formats_of.SCALE_DEPTH)
-        if (jnp.dtype(self.codes.dtype), jnp.dtype(self.scales.dtype), tuple(jnp.shape(self.scales))) != (
-                jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float32), (*leading, steps, width)):
-            raise ValueError(f"an Fp8Bank holds float8_e4m3fn codes under float32 scales "
-                             f"{(*leading, steps, width)}, got {self.codes.dtype} and {self.scales.dtype} "
-                             f"{jnp.shape(self.scales)}")
+        *leading, width, held = jnp.shape(self.codes)
+        shares, depth = (1, held) if self.laid is None else self.laid
+        steps = -(-depth // STEP) if self.laid is None else fp8_share_steps(depth // shares)
+        lies = held == (depth if self.laid is None else shares * steps * STEP)
+        planes = (jnp.dtype(self.codes.dtype), jnp.dtype(self.scales.dtype), tuple(jnp.shape(self.scales)))
+        if not lies or planes != (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float32),
+                                  (*leading, shares * steps, width)):
+            raise ValueError(f"an Fp8Bank {depth} deep laid {self.laid} holds float8_e4m3fn codes under "
+                             f"float32 scales {(*leading, shares * steps, width)}, got {self.codes.dtype} "
+                             f"{jnp.shape(self.codes)} and {self.scales.dtype} {jnp.shape(self.scales)}")
         return self
+
+    def admitted(self) -> "Fp8Bank":
+        """Itself checked as it lies whole (`unlaid`): what a product reading the whole bank reads."""
+        return self.unlaid().checked()
+
+    def laid_over(self, shares: int) -> "Fp8Bank":
+        """Itself laid launch-ready for `shares` devices splitting its depth evenly (`laid`), where each one's
+        share is no whole number of 128-deep steps; else, or laid already, itself. Static slices and zeros,
+        on the host's arrays or the devices'."""
+        depth = self.shape[-2]
+        share = depth // shares
+        if self.laid is not None or shares == 1 or not share % STEP:
+            return self
+        if depth % shares:
+            raise ValueError(f"an Fp8Bank {depth} deep splits into no {shares} even shares")
+        steps, xp = fp8_share_steps(share), np if isinstance(self.codes, np.ndarray) else jnp
+        whole, codes, scales = self._depth_whole(), [], []
+        for start in range(0, depth, share):
+            first, offset = divmod(start, STEP)
+            plane = whole.codes[..., start:start + share]
+            past = steps * STEP - offset - share
+            codes.append(xp.pad(plane, [(0, 0)] * (plane.ndim - 1) + [(offset, past)]))
+            held = whole.scales[..., first:first + steps, :]
+            scales.append(xp.pad(held, [(0, 0)] * (held.ndim - 2) + [(0, steps - held.shape[-2]), (0, 0)]))
+        return dataclasses.replace(self, codes=xp.concatenate(codes, -1), scales=xp.concatenate(scales, -2),
+                                   laid=(shares, depth))
+
+    def _depth_whole(self) -> "Fp8Bank":
+        """Itself with its planes' depth whole on every device where an Explicit axis splits it
+        (`mesh.whole_along`), so a static slice or a gather along it reads its own values; as it lies else."""
+        from dew.mesh import whole_along
+
+        if isinstance(self.codes, np.ndarray) or isinstance(self.scales, np.ndarray):
+            return self
+        return dataclasses.replace(self, codes=whole_along(self.codes, -1),
+                                   scales=whole_along(self.scales, -2))
+
+    def unlaid(self) -> "Fp8Bank":
+        """Itself as it lies whole: a laid bank's (`laid`) codes of each share where its share lies, and each
+        step's scales of the share holding its first input; any other itself."""
+        if self.laid is None:
+            return self
+        shares, depth = self.laid
+        share = depth // shares
+        steps, xp = fp8_share_steps(share), np if isinstance(self.codes, np.ndarray) else jnp
+        whole = self._depth_whole()
+        codes = xp.concatenate([whole.codes[..., at * steps * STEP + at * share % STEP:][..., :share]
+                                for at in range(shares)], -1)
+        # Step `s`'s scale lies in the share `at` holding its first input, `s - first` steps into its own.
+        held = [(step * STEP // share, step) for step in range(-(-depth // STEP))]
+        index = np.asarray([at * steps + step - at * share // STEP for at, step in held], np.intp)
+        return dataclasses.replace(self, codes=codes, scales=whole.scales[..., index, :], laid=None)
 
     def decoded(self, dtype=jnp.float32) -> jax.Array:
         """Its values `[..., depth, width]` in `dtype`: each code times its block's scale, rounded once."""
@@ -1621,10 +1697,10 @@ class Fp8Bank(_Packed):
         return self._values(jnp.bfloat16)
 
     def _values(self, dtype) -> jax.Array:
-        wide = jnp.promote_types(dtype, jnp.float32)
-        steps = jnp.repeat(jnp.asarray(self.scales), formats_of.SCALE_DEPTH, axis=-2)
-        by = jnp.swapaxes(steps, -1, -2)[..., :self.codes.shape[-1]]
-        return (jnp.asarray(self.codes).astype(wide) * by.astype(wide)).astype(dtype)
+        bank, wide = self.unlaid(), jnp.promote_types(dtype, jnp.float32)
+        steps = jnp.repeat(jnp.asarray(bank.scales), STEP, axis=-2)
+        by = jnp.swapaxes(steps, -1, -2)[..., :bank.codes.shape[-1]]
+        return (jnp.asarray(bank.codes).astype(wide) * by.astype(wide)).astype(dtype)
 
     def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
         *leading, depth, width = axes
@@ -1666,8 +1742,9 @@ class _Record:
     def of(cls, matrix_type) -> "_Record":
         fields = dataclasses.fields(matrix_type)
         leaves = tuple(field.name for field in fields if not field.metadata.get("static"))
-        static = tuple(field.name for field in fields
-                       if field.metadata.get("static") and field.name != "form")
+        # A placement's own layout (`Fp8Bank.laid`) is no checkpoint's: a record holds the matrix whole.
+        static = tuple(field.name for field in fields if field.metadata.get("static")
+                       and field.name != "form" and field.metadata.get("stored", True))
         record = dataclasses.make_dataclass(
             f"Stored{matrix_type.__name__}",
             [*((name, object) for name in leaves), ("form", object),
@@ -1720,7 +1797,8 @@ def digest_placement(words) -> jax.sharding.Sharding | None:
 def stored(matrix):
     """The record a checkpoint holds of packed `matrix` (`record_of`): its form's bytes its digest leaf, a
     uint8 array placed beside its primary leaf (`digest_placement`; a checkpoint's local tier writes device
-    arrays alone)."""
+    arrays alone); a bank laid for a placement's devices whole (`Fp8Bank.unlaid`)."""
+    matrix = matrix.unlaid() if isinstance(matrix, Fp8Bank) else matrix
     digest = np.frombuffer(matrix.form, np.uint8).copy()
     placed = digest_placement(placement_leaf(matrix))
     if isinstance(placed, jax.sharding.NamedSharding):
