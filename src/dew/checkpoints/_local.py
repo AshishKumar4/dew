@@ -27,12 +27,7 @@ from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
 from dew._coordination import agreed, agreed_values, by_rank
 from dew._files import locked, unlocked
-from dew._interrupts import (
-    interrupts_held,
-    interrupts_landed,
-    interrupts_let,
-    interrupts_let_within,
-)
+from dew._interrupts import interrupts_held, interrupts_landed, interrupts_let, interrupts_let_within
 from dew._records import JSON, integer, integers, json_value, listed, record, text
 from dew.checkpoints._handlers import _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
@@ -500,10 +495,12 @@ def landed(checkpoints: Checkpoints) -> None:
         return
 
     def landing() -> int:
-        """The bytes this process's disk had no room for, none where its copy landed."""
+        """The bytes this process's disk had no room for, none where its copy landed, or where its writer
+        never opened (`_set_aside`: its submission refused first), none in flight there."""
         interrupts_landed()  # What a held save or wait kept lands in its agreement.
-        failed = unlanded.lacking or _lacking(checkpoints, checkpoints._open_local, 0) or _lacking(
-            checkpoints, lambda: interrupts_let(checkpoints._open_local().wait_until_finished), unlanded.size)
+        local = checkpoints._local_manager
+        failed = unlanded.lacking or (None if local is None else _lacking(
+            checkpoints, lambda: interrupts_let(local.wait_until_finished), unlanded.size))
         if failed is None:
             return 0
         cleared(checkpoints.local_path)
@@ -514,25 +511,25 @@ def landed(checkpoints: Checkpoints) -> None:
     with interrupts_held():
         _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
         needed = max(integers(told, "the bytes each local save lacked"))
-        if needed or unlanded.withdrawn:
-            # A save the pool did not take, skipped or refused, refused on every process as that is agreed,
-            # and withdrawn on every process or on none, its write in flight, refused, until a wait
-            # withdraws it (`_withdrawn`).
-            checkpoints._local_unlanded = unlanded = unlanded._replace(withdrawn=True)
+        if unlanded.withdrawn:
+            # A save whose submission any process refused, withdrawn on every process or on none, its write
+            # in flight, refused, until a wait withdraws it (`_withdrawn`). A save skipped for want of room
+            # raised nothing: each whole copy of it stands, the pool's to read where its copies hold every
+            # shard, a replica's among them (`readable`).
             agreed("a local save withdrawn", lambda: _withdrawn(checkpoints, unlanded))
-            checkpoints._local_written = None
         checkpoints._local_unlanded = None
+        if needed or unlanded.withdrawn:
+            checkpoints._local_written = None
         if needed:
             assert checkpoints.local_directory is not None
             checkpoints.skips.append(CheckpointSkipped(checkpoints.local_directory, unlanded.step, needed))
 
 
 def _withdrawn(checkpoints: Checkpoints, unlanded: Unlanded) -> None:
-    """This process's copy of a save the pool did not take, skipped for want of room on some process or its
-    submission refused on one (`Unlanded`), deleted where it stands in its step's place by its exact id, the
-    earlier copy of its step set aside for it left to stand (`ASIDE`): no process keeps a save the pool could
-    read from it (the review of the swept reads' fix: one whole replica of a refused save was read as the
-    latest)."""
+    """This process's copy of a save whose submission some process refused (`Unlanded.withdrawn`), deleted
+    where it stands in its step's place by its exact id, the earlier copy of its step set aside for it left
+    to stand (`ASIDE`): no process keeps a save that raised for the pool to read (the review of the swept
+    reads' fix: one whole replica of a refused save was read as the latest)."""
     root = epath.Path(checkpoints.local_path)
     if not root.exists():  # A process whose directory its writer never made holds no copy.
         return

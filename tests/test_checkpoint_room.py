@@ -574,17 +574,17 @@ def test_a_first_local_copy_one_host_has_no_room_to_make_its_directory_for_is_sk
     """Two processes whose first local copy finds rank 1's disk with no room to make its local directory as
     its writer opens: every process skips that copy alike, as one with no space is, and trains on, the
     copies after it landing on both disks. Where that copy is the run's one, every process settles it as the
-    run ends, and neither keeps a copy of it, rank 0's withdrawn by its id, a save the pool skipped no process
-    holds for it to read (the review of the swept reads' fix). Where rank 1 is refused its directory for
-    want of permission, every process raises it. After each, the pool's own save lands on every process, rank
-    0's count of Orbax's saves ahead by the copy it began (`operations_aligned`)."""
+    run ends, rank 0 keeping its own copy and rank 1 holding none. Where rank 1 is refused its directory for
+    want of permission, every process raises it, rank 1's writer never opened and nothing in flight there.
+    After each, the pool's own save lands on every process, rank 0's count of Orbax's saves ahead by the copy
+    it began (`operations_aligned`)."""
     flags = {"script": ROOM_WORKER, "devices": 1}
     first, only, refused = run_pools(("first_local_full", tmp_path / "first", 2, flags),
                                      ("only_local_full", tmp_path / "only", 2, flags),
                                      ("refused_local", tmp_path / "refused", 2, flags))
     assert [(report["step"], report["local"]) for report in first] == [(3, [2, 3])] * 2, first
     assert [report["reported"] for report in first] == [[1], []], first
-    assert [(report["step"], report["local"]) for report in only] == [(1, []), (1, [])], only
+    assert [(report["step"], report["local"]) for report in only] == [(1, [1]), (1, [])], only
     assert [(report["raised"], report["committed"]) for report in refused] == [
         ("PeerFailure", [1]), ("PermissionError", [1])], refused
 

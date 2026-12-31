@@ -714,6 +714,17 @@ def settled_interrupt(args) -> dict:
     return report
 
 
+def _own_local(args):
+    """A handle on the run's directory beside `args.out`, copying every step to a local directory of this
+    process's own."""
+    import jax
+
+    from dew.checkpoints import Checkpoints
+
+    return Checkpoints(str(args.out.parent / "run"), local_every=1,
+                       local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+
+
 def refused_write(args) -> dict:
     """Two processes, each with a local directory of its own, copying a step and waiting for it, then the
     next, process 0's writer refusing it past the save's admission as process 1 writes its whole copy, a
@@ -731,17 +742,12 @@ def refused_write(args) -> dict:
     import orbax.checkpoint as ocp
     from affine_run import BATCH, Counting, Regression
 
-    from dew.checkpoints import Checkpoints
     from dew.data.dataset import Loader
     from dew.training import Trainer
 
-    def opened() -> Checkpoints:
-        return Checkpoints(str(args.out.parent / "run"), local_every=1,
-                           local_directory=str(args.out.parent / f"local{jax.process_index()}"))
-
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
         Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
-    checkpoints, first = opened(), int(state.step)
+    checkpoints, first = _own_local(args), int(state.step)
     checkpoints.save_local(first, state, None)
     checkpoints.wait()
     save, reload, refusals = ocp.CheckpointManager.save, ocp.CheckpointManager.reload, []
@@ -766,7 +772,7 @@ def refused_write(args) -> dict:
             checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
     except Exception as failure:  # the refusal's outcome is the report
         raised = type(failure).__name__
-    with contextlib.closing(opened()) as other:
+    with contextlib.closing(_own_local(args)) as other:
         before = other.latest == first
     checkpoints.wait()
     report = {"raised": raised, "before": before, "first": checkpoints.latest == first}
@@ -786,22 +792,17 @@ def replica_local(args) -> dict:
     from affine_run import BATCH, Counting, Regression
     from jax.experimental import multihost_utils
 
-    from dew.checkpoints import Checkpoints
     from dew.data.dataset import Loader
     from dew.training import Trainer
 
-    def opened() -> Checkpoints:
-        return Checkpoints(str(args.out.parent / "run"), local_every=1,
-                           local_directory=str(args.out.parent / f"local{jax.process_index()}"))
-
     rows = Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH)
-    with opened() as checkpoints:
+    with _own_local(args) as checkpoints:
         Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
             rows, steps=2, checkpoint_final=False)
     if jax.process_index() == 1:
         shutil.rmtree(checkpoints.local_path)
     multihost_utils.sync_global_devices("rank 1's local copies lost")
-    with opened() as reopened:
+    with _own_local(args) as reopened:
         latest = reopened.latest
         return {"latest": latest, "source": None if latest is None else reopened.source(latest)}
 
