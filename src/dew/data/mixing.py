@@ -452,7 +452,7 @@ def reached(state: Parts) -> Parts | None:
     if isinstance(state, Mapping):
         kept = {key: part if key == PASS else reached(part) if isinstance(part, Mapping | list | tuple)
                 else None for key, part in state.items()}
-        if CUT in state and _endless(kept.get("parent")):
+        if CUT in state and isinstance(cut := kept.get("parent"), Mapping | list | tuple) and _endless(cut):
             return {CUT: True}
         held = {key: part for key, part in kept.items() if part is not None}
         return held or None
@@ -1425,13 +1425,14 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object], *,
     return kept
 
 
-def _stood_open(current: Mapping[str, object]) -> dict[str, object]:
+def _stood_open(current: Mapping[str, object]) -> Mapping[str, object]:
     """A sequential read's `STOOD`, as a repeat's rewind leaves it: the whole position of each part it holds
     one of, and of its open part where that part's frontier opens it where it stood."""
     held = record(current.get(STOOD) or {}, "a sequential read's parts stood")
     read, rows = record(current.get(READ) or {}, "a sequential read's places read"), current.get("rows")
     place = str(current.get("place"))
-    if isinstance(rows, Mapping) and stood(read.get(place)):
+    if isinstance(rows, Mapping) and isinstance(passes := read.get(place), Mapping | list | tuple) and stood(
+            passes):
         held = {**held, place: rows}
     return {STOOD: held}
 
