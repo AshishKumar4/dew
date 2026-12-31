@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import functools
 import gc
+import itertools
 import json
 import os
 import threading
@@ -306,9 +307,8 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
         for thread in threads:
             thread.join(10)
     assert order == (["behind"] * 4 if capacity == 2 else ["a step's"] * 4 + ["behind"] * 4)
-    # Queued promotion without overbooking: hold the slots cleanly, enqueue unawaited behind alongside
-    # awaited behind (`result`) and `compiling.reserved()`, then release so promoted work runs first and
-    # `whole` is not retained past completion.
+    # Every slot held behind the steps: a step's compile goes at once, and so does work behind them that one
+    # comes to wait on, whole or for one program it compiles. Work none waits on goes as a slot comes free.
     running, stepped = threading.Semaphore(0), threading.Event()
 
     def held() -> bool:
@@ -316,11 +316,13 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
             running.release()
             return stepped.wait(10)
 
-    order.clear()
     holders = [begun(held)[1] for _ in range(capacity)]
     assert all(running.acquire(timeout=10) for _ in holders)
-    bg_thread, _ = begun(functools.partial(compiles, "later behind"))
-    waited_thread, waited_future = begun(functools.partial(compiles, "waited on"))
+    order.clear()
+    later, _ = begun(functools.partial(compiles, "later behind"))
+    with gate.held():
+        order.append("a step's")
+    begun(functools.partial(compiles, "waited on"))[1].result(timeout=10)
     left: list[admission.Behind[None]] = []
 
     def part() -> None:
@@ -328,30 +330,21 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
         compiles("a part waited on")
         left[0].set_result(None)
 
-    part_thread, part_future = begun(part)
-    whole = weakref.ref(part_future)
+    whole = weakref.ref(begun(part)[1])
     while not left:
         time.sleep(1e-3)
-    with ThreadPoolExecutor(2) as waiters:
-        w1 = waiters.submit(waited_future.result, 10)
-        w2 = waiters.submit(left[0].result, 10)
-        while gate._waiting < 2:
-            time.sleep(1e-3)
-        stepped.set()
-        w1.result(timeout=10)
-        w2.result(timeout=10)
-    assert all(each.result(timeout=10) for each in holders)
-    for thread in (bg_thread, waited_thread, part_thread):
-        thread.join(10)
-    del part_future
-    assert set(order) == {"waited on", "a part waited on", "later behind"} and order[0] != "later behind"
-    if capacity == 1:
-        assert order[2] == "later behind", order
+    left[0].result(timeout=10)
+    assert order == ["a step's", "waited on", "a part waited on"]
+    # A program holds its compile for the process, and not with it what the work that began it left.
     until = time.monotonic() + 10
     while whole() is not None and time.monotonic() < until:
         gc.collect()
         time.sleep(1e-3)
     assert whole() is None
+    stepped.set()
+    assert all(each.result(timeout=10) for each in holders)
+    later.join(10)
+    assert order[-1] == "later behind"
 
 
 def test_a_launch_record_holds_no_tracer_of_the_trace_it_records():
@@ -1257,9 +1250,9 @@ def _check_collective_fit_and_wait(gate, *, fit_bytes: int, wait_bytes: int,
 
 def test_compile_slots_charge_host_memory_and_order_collective_attempts():
     """`CompileSlots` enforces host-RAM and CPU reservations across local, behind, and collective compiles
-    through one owner (draining conflicting work before collective admission and capping additional
-    foreground compiles against active background slots), and `_ordered_attempts` executes multi-process
-    collective compiles strictly in agreed order while overlapping local-only compiles."""
+    through one owner (draining conflicting work before collective admission; a step's compile waiting for one
+    behind the steps where host RAM holds not both, never for its slot), and `_ordered_attempts` executes
+    multi-process collective compiles strictly in agreed order while overlapping local-only compiles."""
     from dew.nn.kernels import admission, compiling
 
     mib = 1 << 20
@@ -1292,19 +1285,41 @@ def test_compile_slots_charge_host_memory_and_order_collective_attempts():
     for thread in (t_big, t_col2):
         thread.join(5)
 
-    # 3. Strict CPU cap: on a 1-slot owner with 1 behind active, a foreground compile waits (no overbooking);
-    # and on a 2-slot owner with 1 behind + 1 foreground active, a 2nd foreground waits.
-    one_cpu = admission.CompileSlots(lambda: 1)
-    tb1, b1_in, b1_rel = _hold_slot(one_cpu, behind_bg=True)
-    assert b1_in.wait(5)
-    tf0, fg0_in, fg0_rel = _hold_slot(one_cpu)
-    time.sleep(0.05)
-    assert not fg0_in.is_set(), "foreground compile must respect CPU cap while background holds the slot"
-    for done_event in (b1_rel, fg0_rel):
-        done_event.set()
-    assert fg0_in.wait(5)
-    for thread in (tb1, tf0):
-        thread.join(5)
+    # 3. One slot, held behind the steps: a step's compile goes at once, the next step's waits for it alone,
+    # and another behind the steps for both kinds, each of one process or several. A server of one slot waited
+    # out the compile behind it before its next step's (row 21524).
+    kinds = ({}, {"collective": True})
+    for behind, steps in itertools.product(({"behind_bg": True},
+                                            {"collective": True, "order_key": (1, "", "behind")}), kinds):
+        one_cpu = admission.CompileSlots(lambda: 1)
+        t_behind, behind_in, behind_rel = _hold_slot(one_cpu, **behind)
+        assert behind_in.wait(5)
+        t_step, step_in, step_rel = _hold_slot(one_cpu, **steps)
+        assert step_in.wait(5), f"a step's compile {steps} waited for one behind it {behind}"
+        t_next, next_in, next_rel = _hold_slot(one_cpu, **steps)
+        t_later, later_in, later_rel = _hold_slot(one_cpu, **behind)
+        time.sleep(0.05)
+        assert not next_in.is_set() and not later_in.is_set()
+        step_rel.set()
+        assert next_in.wait(5) and not later_in.is_set()
+        for done_event in (behind_rel, next_rel, later_rel):
+            done_event.set()
+        assert later_in.wait(5)
+        for thread in (t_behind, t_step, t_next, t_later):
+            thread.join(5)
+        assert (one_cpu._waited, one_cpu._behind) == (0, 0)
+    # Host RAM counts both kinds: a step's compile waits for one behind it that leaves it no room.
+    for steps in kinds:
+        t_behind, behind_in, behind_rel = _hold_slot(gate, reserved=200 * mib, behind_bg=True)
+        assert behind_in.wait(5)
+        t_step, step_in, step_rel = _hold_slot(gate, reserved=200 * mib, **steps)
+        time.sleep(0.05)
+        assert not step_in.is_set(), "a step's compile must wait for host RAM one behind it holds"
+        behind_rel.set()
+        step_rel.set()
+        assert step_in.wait(5)
+        for thread in (t_behind, t_step):
+            thread.join(5)
 
     # 4. Multi-process collective compiles run strictly in agreed order while local-only compiles overlap.
     col_active, col_peak, col_order = [0], [0], []
