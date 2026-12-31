@@ -185,7 +185,7 @@ Reporting has no background queue and never drops a report, so its I/O adds time
 | `FitStarted` | The fit began. |
 | `StepCompiled` | A training step compiled for a new batch shape, with the seconds it took, the remat it compiled under, and the per-axis link bandwidths and projection-spreading choices. |
 | `CheckpointRequested` | A checkpoint save was submitted asynchronously; it does not mean the checkpoint is durable. |
-| `CheckpointSkipped` | A save at the step it names was skipped because its directory had no room, even after older steps were deleted ([checkpoints](checkpoints.md#a-full-disk)). |
+| `CheckpointSkipped` | A save at the step it names was skipped because its storage failed it, even after older steps were deleted where the disk was full: its cause, the processes it failed on and the remedy ([checkpoints](checkpoints.md#when-a-save-fails)). |
 | `ProfileTraced` | The directory a `Trainer` profile window wrote and the number of steps it traced, reported at the run's end once its reports are written, whatever the run's outcome. It copies no per-step layer tensors. A standalone `dew.Profiler` capture reports no record. |
 | `FitEnded` | The fit ended, with its status. |
 | `TrialFinished` | One sweep trial. |

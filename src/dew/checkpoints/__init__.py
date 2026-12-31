@@ -140,7 +140,7 @@ from dew.checkpoints._replicas import (
     _written,
     _zeros,
 )
-from dew.checkpoints._room import Deletion, Room, cleared, deletion_settled, landed, need, need_here, written
+from dew.checkpoints._room import Deletion, Room, cleared, deletion_settled, landed, maintained, need, written
 from dew.checkpoints._state_trees import (
     DELTA_ENCODING,
     TreePath,
@@ -183,7 +183,7 @@ from dew.checkpoints._step_files import (
 from dew.checkpoints._step_records import (
     EARLIER_WINDOW,
     Selected,
-    check_shared,
+    _check_shared,
     counted_processes,
     gather_positions,
     position_table,
@@ -760,12 +760,13 @@ class Checkpoints:
     because no process holds another process's shards (`_check_placement`);
     one process's, and the persistent checkpoint, restore onto any mesh.
 
-    A save the directory has no room for (`dew.checkpoints._room`), with `faults="continue"`, clears its
-    partial write and deletes the steps older than the last known-good one until what it writes fits, then
-    tries once more; still short, a step mid-run is skipped (`skipped`, the run training on) and a run's last
-    waits up to `wait` seconds for room, process 0 keeping the pool's clock, tried again as room grows, on
-    SIGUSR1 to process 0 or on Enter. A local step whose failure names no space or quota is skipped alike,
-    the one before it kept. `faults="raise"` ends the run at the first such failure.
+    A save its storage fails (`dew.checkpoints._room`: no room, an unshared or stale directory, a permission,
+    a deadline) never ends a run. One short of room clears its partial write and deletes the steps older than
+    the last known-good one until what it writes fits; a step mid-run still failing is skipped (`skips`, its
+    cause and remedy said), the run training on, its local copy written; a run's last is tried again, its
+    trained state held, up to `wait` seconds, on SIGUSR1 to process 0, on Enter, or in a directory typed
+    there (`dew.checkpoints._room.RESCUE`), its local copy written before its failure is raised. A failure
+    of the code, or an interrupt, ends the run at once.
     """
 
     codec: CompressionSpec | PlaneCodec = CODEC
@@ -773,14 +774,11 @@ class Checkpoints:
 
     def __init__(self, directory: str, *, keep: int | Keep = Keep.latest,
                  local_directory: str | None = None, local_every: int | str | None = None,
-                 faults: Literal["continue", "raise"] = "continue", wait: float = 3600.0,
-                 room: Room | None = None, codec: CompressionSpec | PlaneCodec | None = None):
+                 wait: float = 3600.0, codec: CompressionSpec | PlaneCodec | None = None):
         if (local_directory is None) != (local_every is None):
             raise ValueError(
                 "local checkpoints take both local_directory and local_every: where "
                 "every host writes its copy, and every how many steps")
-        if faults not in ("continue", "raise"):
-            raise ValueError(f'faults is "continue" or "raise", got {faults!r}')
         if isinstance(local_every, str):
             share(local_every)
         elif local_every is not None and local_every < 1:
@@ -788,13 +786,13 @@ class Checkpoints:
         self.directory = str(location(directory))
         self.keep = Keep(latest=keep) if isinstance(keep, int) else keep
         self.codec: CompressionSpec | PlaneCodec = type(self).codec if codec is None else codec
-        # A save its directory has no room for (`dew.checkpoints._room`): "continue" recovers it, a step
-        # mid-run skipped and a run's last waited for up to `wait` seconds; "raise" ends the run. `room`
-        # reads a directory's room; `skips` holds the saves skipped, in order, on either tier.
-        self.faults, self.wait_seconds, self.room = faults, wait, room or Room()
+        # A save its storage fails (`dew.checkpoints._room`): a step mid-run skipped and a run's last tried
+        # again for up to `wait` seconds. `_room` reads a directory's room (`Room`; a test sets a double);
+        # `skips` holds the saves skipped, in order, on either tier.
+        self.wait_seconds, self._room = wait, Room()
         self.skips: list[CheckpointSkipped] = []
         self._said = 0
-        # The steps whose saves last settled skipped for room: the one outcome every wait, recovery and
+        # The steps whose saves last settled skipped: the one outcome every wait, recovery and
         # published score reads (`_room.landed`, `lost`), a step leaving it as a save of it is made again,
         # where `skips` is the history a run reports.
         self._lacking: set[int] = set()
@@ -1098,7 +1096,7 @@ class Checkpoints:
         return _coordination.together(phase, read)
 
     def _opened(self) -> ocp.CheckpointManager:
-        check_shared(self.directory)
+        _check_shared(self.directory)
         options = ocp.CheckpointManagerOptions(
             preservation_policy=_RankedSteps(self), best_fn=_recorded_rank, best_mode='min',
             create=True, enable_async_checkpointing=True, async_options=_commits.untimed(),
@@ -1392,8 +1390,8 @@ class Checkpoints:
         """Step `step`'s save of pinned-host state written before `save` returns (`_in_place` says why): an
         owner's attempt meets the write's failure, as a storage write's, and recovers from it
         (`_room.attempted`); a direct save settles it as every wait on the writer does (`_room.landed`),
-        short of room skipped where `faults` says so, never a failure Orbax consumed left for a later wait to
-        read as landed."""
+        one its storage failed skipped, never a failure Orbax consumed left for a later wait to read as
+        landed."""
         with region("checkpoint.write_in_place"):
             if self._attempting == step:
                 with self._storage():
@@ -1505,10 +1503,13 @@ class Checkpoints:
             try:
                 _, told = agreed_values("a projection's cut of the steps", cut,
                                         lambda cuts: json_value(cuts, "a projection's cut"))
-            except BaseException:
+            except BaseException as failed:
                 for deletion in deletions:
                     deletion.drained()
-                raise
+                if not isinstance(failed, Exception):
+                    raise
+                # One its storage fails is said and cut at a later save's projection (row 21655).
+                return maintained(self, "a projection's cut", failed)
             cuts = record(told[0], "a projection's cut")
             if cuts:
                 # Every process holds the cut's deletion, process 0 its worker, which every one settles at
@@ -1798,7 +1799,8 @@ class Checkpoints:
                 state_tree['position'] = jax.tree.map(
                     lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
             identity = _save or generation()
-            order = _local.made_room(self, step)
+            if (order := _local.made_room(self, step)) is None:
+                return  # Skipped, its storage failing its room (`_local.made_room`).
             self._local_written = step, identity
             self._metadata = None
             profiles = _profiles_at(snapshot.tree)
@@ -1812,7 +1814,7 @@ class Checkpoints:
                       "grids": None if grids is None else [to_record(grid, Grid) for grid in grids]}
             with region("checkpoint.submit_local"):
                 # Its writer opened, its directory made on a first save, inside the submission's agreement.
-                _local.submitted(self, step, need_here(state_tree), lambda: self._open_local().save(
+                _local.submitted(self, step, state_tree, lambda: self._open_local().save(
                     step, args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
                     force=True, custom_metadata=custom), identity)
             if _in_place(state_tree):
@@ -2466,14 +2468,14 @@ class Checkpoints:
 
     def written(self, step: int, write: Callable[[], None], *, final: bool,
                 say: Callable[[str], None]) -> bool:
-        """`write`, the save of step `step`, whether it saved, recovered where its directory has no room for
-        what it writes as `faults` says (`dew.checkpoints._room.written`): a step mid-run skipped, a run's
-        last (`final`) waited for, the save in flight before it settled first."""
+        """`write`, the save of step `step`, whether it saved, recovered where its storage fails it
+        (`dew.checkpoints._room.written`): a step mid-run skipped, a run's last (`final`) tried again, its
+        trained state held, the save in flight before it settled first."""
         return written(self, step, write, final=final, say=say)
 
     @property
     def skipped(self) -> list[int]:
-        """The steps whose persistent saves were skipped for room, in order (`skips`)."""
+        """The steps whose persistent saves were skipped, in order (`skips`)."""
         return [skip.step for skip in self.skips if skip.directory == self.directory]
 
     def unsaid(self) -> list[CheckpointSkipped]:
@@ -2483,7 +2485,7 @@ class Checkpoints:
         return unsaid
 
     def lost(self, step: int) -> bool:
-        """Whether step `step`'s save, as it last settled, was skipped for room (`_lacking`), a save of it in
+        """Whether step `step`'s save, as it last settled, was skipped (`_lacking`), a save of it in
         flight landed first, every process alike: a run's last step, saved before the run knew it was its
         last, saved again."""
         if self._unlanded is not None and self._unlanded[0] == step:

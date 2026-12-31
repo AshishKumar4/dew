@@ -216,12 +216,16 @@ class CheckpointRequested:
 
 @dataclasses.dataclass(frozen=True)
 class CheckpointSkipped:
-    """Step `step`'s save, which its directory had no room for past the room its recovery made, skipped
-    mid-run: the run trained on, its last known-good checkpoint as it was (`dew.checkpoints.Checkpoints`).
-    `needed` is the bytes the save still had to write when it failed."""
+    """Step `step`'s save, which its directory's storage failed past what its recovery made of it (room, a
+    store opened again), skipped mid-run: the run trained on, its last known-good checkpoint as it was
+    (`dew.checkpoints.Checkpoints`). `needed` is the bytes the save still had to write when it failed;
+    `cause` what it failed on, `ranks` the processes it failed on, and `remedy` what fixes it (row 21655)."""
     directory: str
     step: int
     needed: int
+    cause: str = ""
+    ranks: tuple[int, ...] = ()
+    remedy: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -257,9 +261,9 @@ class ProfileTraced:
 
 @dataclasses.dataclass(frozen=True)
 class EvaluationFailed:
-    """An evaluation a run went on past (`TrainerAdvanced(evaluation_faults="continue")`): its phase, the step
-    it was at, and its failure and traceback as a run's end holds its own (`FitEnded`), so a run whose score
-    or preview is missing says why."""
+    """An evaluation a run went on past, as every run does (`dew.training.evaluation.Evaluator.survived`): its
+    phase, the step it was at, and its failure and traceback as a run's end holds its own (`FitEnded`), so a
+    run whose score or preview is missing says why."""
     phase: str
     step: int
     error: str

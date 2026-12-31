@@ -372,9 +372,9 @@ class Ending(NamedTuple):
     train: Callable = Counting
 
 
-TUNED, RAISES = {"tune_kernels": True}, {"evaluation_faults": "raise"}
+TUNED = {"tune_kernels": True}
 """Kernels tuned, as a GPU's autotuned launches are, no warm compiles the validation programs beside training:
-the first evaluation compiles them on the live path. And a run that ends on an evaluation's failure."""
+the first evaluation compiles them on the live path."""
 MIDWAY = {"steps": 6, "log_every": 1, "eval_every": 2}
 FINAL = {"steps": 4, "log_every": 1, "eval_every": 100}
 LOCAL = {"steps": 3, "eval_every": 2, "stop": Plateau("loss", evals=10, split="val")}
@@ -386,21 +386,11 @@ ENDINGS = {
     "tuned": Ending(WARM_FIRST, {"warmed": [], "scored": [3, 4]}, advanced=TUNED),
     "tuned, saved first": Ending({**WARM_FIRST, "checkpoint_every": 1}, {"warmed": [], "scored": [3, 4]},
                                  advanced=TUNED, saves=saves),
-    "midway fails, raised": Ending(MIDWAY, {"at": REFUSED}, FailingOnce, RAISES),
     "cooldown fails": Ending({**FINAL, "cooldowns": Cooldowns(at=(2,), length=2)}, {
         "at": 4, "failed": [2], "failures": [1.0], "cooled": [], "scored": [4]}, FailingOnce, saves=saves),
     "final fails": Ending(FINAL, {"at": 4, "failed": [4], "failures": [1.0], "scored": []}, FailingOnce),
-    "final fails, raised": Ending(FINAL, {"at": REFUSED}, FailingOnce, RAISES),
     # Said where the run next waits for its evaluations, each of which then compiles its programs itself.
     "warm fails": Ending(MIDWAY, {"at": 6, "failures": [1.0], "scored": [2, 4, 6]}, FailingWarm),
-    # On its persistent cadence or its local one alone, at a last step with no final save (rows 17617, 17773).
-    "warm fails, raised": Ending({**MIDWAY, "checkpoint_every": 2}, {"at": REFUSED, "committed": [2]},
-                                 FailingWarm, RAISES, saves),
-    "warm fails, raised, local": Ending(MIDWAY, {"at": REFUSED, "committed": [], "local": [2]}, FailingWarm,
-                                        RAISES, copied),
-    "warm fails, raised, local, last step": Ending(
-        {**MIDWAY, "checkpoint_final": False}, {"at": REFUSED, "committed": [], "local": [2]}, FailingWarm,
-        RAISES, copied, val_batches(2)),
     # The step's local copy and its persistent save are one, so the late scores and stopping state published
     # for the one are what a resume from the other reads, a best step's weights kept alone too (row 17772).
     "tuned, local": Ending(LOCAL, {"published": (True, True)}, advanced=TUNED, saves=copied),
@@ -418,12 +408,12 @@ ENDINGS = {
         {"steps": 5, "eval_every": 2, "checkpoint_every": 2},
         {"refused": [2], "committed": [4, 5], "scored": [4, 5]}, advanced=TUNED,
         saves=lambda root: saves(root, Quoted, scheduled({2: 1}), nospace, keep=10)),
-    "final fails, raised, last save refused": Ending(
-        {"steps": 6, "checkpoint_every": 2, "eval_every": 4}, {"at": REFUSED, "committed": [2]}, FailingOnce,
-        RAISES, lambda root: saves(root, Quoted, scheduled({2: 1}), nospace, keep=10), val_batches(2)),
-    "final fails, raised, last save short": Ending(
-        {"steps": 6, "checkpoint_every": 2, "eval_every": 4}, {"at": REFUSED, "committed": [2]}, FailingOnce,
-        RAISES, lambda root: saves(root, Landing, {2}, keep=10), val_batches(2)),
+    "final fails, last save refused": Ending(
+        {"steps": 6, "checkpoint_every": 2, "eval_every": 4}, {"at": 2, "committed": [2]}, FailingOnce,
+        saves=lambda root: saves(root, Quoted, scheduled({2: 1}), nospace, keep=10), train=val_batches(2)),
+    "final fails, last save short": Ending(
+        {"steps": 6, "checkpoint_every": 2, "eval_every": 4}, {"at": 2, "committed": [2]}, FailingOnce,
+        saves=lambda root: saves(root, Landing, {2}, keep=10), train=val_batches(2)),
 }
 
 
@@ -442,11 +432,10 @@ def local_steps(root: Path) -> list[int]:
 
 
 @pytest.mark.parametrize("case", ENDINGS)
-def test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says(tmp_path, case):
+def test_a_run_trains_past_an_evaluation_or_the_save_before_it_failing(tmp_path, case):
     """A run trains past an evaluation that fails, or a warm of its programs beside training, counted to its
-    tracker (`Evaluator.survived`), or ends on it under `evaluation_faults="raise"`; either way it loses no
-    training: a checkpoint due there lands before the failure ends the run and before a live compile that
-    could, and a step whose save a full disk refused goes unscored."""
+    tracker (`Evaluator.survived`), as every run does (row 21655), losing no training: a checkpoint due there
+    lands before a live compile that could fail, and a step whose save a full disk refused goes unscored."""
     fit, left, objective, advanced, saved, train = ENDINGS[case]
     FailingOnce.failed = False
     tracker, held = RecordingTracker(), saved and saved(tmp_path)
@@ -476,16 +465,22 @@ def test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_s
 
 
 @pytest.mark.parametrize("local", [False, True], ids=["persistent", "local"])
-def test_a_cooldown_pending_at_a_checkpoint_a_failed_warm_landed_runs_first_on_resume(tmp_path, local):
-    """A run a failed warm ends (`evaluation_faults="raise"`) at a step whose checkpoint and cooldown branch
-    fall due: the checkpoint lands before the branch and the failure (row 17837), and a resume from it runs
-    the pending branch first, only clearing its persisted marker on completion (row 18747)."""
+def test_a_cooldown_pending_at_a_checkpoint_an_interrupt_landed_runs_first_on_resume(tmp_path, local):
+    """A run an interrupt ends as its cooldown branch begins, at a step whose checkpoint falls due: the
+    checkpoint lands before the branch (row 17837), and a resume from it runs the pending branch first, only
+    clearing its persisted marker on completion (row 18747)."""
     writes: list[object] = []
 
     class RecordingCheckpoints(Checkpoints):
         def cooling(self, pending):
             writes.append(pending)
             return super().cooling(pending)
+
+    class Interrupted(Checkpoints):
+        def cooling(self, pending):
+            super().cooling(pending)
+            if pending is not None:
+                raise KeyboardInterrupt
 
     def fitted(objective, kind=Checkpoints, tracker=None, **advanced):
         return Trainer(objective, rated(), key=jax.random.key(0), tracker=tracker,
@@ -494,8 +489,8 @@ def test_a_cooldown_pending_at_a_checkpoint_a_failed_warm_landed_runs_first_on_r
             dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=4,
             cooldowns=Cooldowns(at=(2,), length=2), checkpoint_every=None if local else 2)
 
-    with pytest.raises(RuntimeError):
-        fitted(FailingWarm(), **RAISES)
+    with pytest.raises(KeyboardInterrupt):
+        fitted(Regression(), Interrupted)
     landed = list(saves(tmp_path).committed()), local_steps(tmp_path) if local else []
     assert landed == (([], [2]) if local else ([2], [])), landed
     tracker = RecordingTracker()

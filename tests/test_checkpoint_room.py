@@ -3,7 +3,6 @@ recover as `Checkpoints.faults` says, its last known-good step untouched, on one
 and a pool's save that commits on every process or on none, whatever each process's clock says
 (`_commits`)."""
 
-import contextlib
 import dataclasses
 import errno
 import fcntl
@@ -12,6 +11,7 @@ import os
 import shutil
 import signal
 import threading
+import time
 from pathlib import Path
 
 import jax
@@ -29,6 +29,7 @@ from room_support import (
     LocalFull,
     Quota,
     Quoted,
+    Roomed,
     Stated,
     local_commits,
     nospace,
@@ -49,11 +50,11 @@ from test_multiprocess import (
 from dew.checkpoints import Checkpoints, Keep
 from dew.checkpoints._local import ASIDE
 from dew.checkpoints._room import MARGIN, need
-from dew.checkpoints._step_records import selecting, step_header
+from dew.checkpoints._step_records import UnsharedDirectory, selecting, step_header
 from dew.config import RunConfig, TrainerConfig
 from dew.data.dataset import Loader
 from dew.state import TrainState
-from dew.telemetry.records import CheckpointSkipped
+from dew.telemetry.records import CheckpointRequested, CheckpointSkipped
 from dew.training import Layout, Trainer, TrainerAdvanced
 
 ROOM_WORKER = Path(__file__).with_name("checkpoint_room_worker.py")
@@ -71,7 +72,7 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
     mid-run that fails as a store's wrapped error (no errno, the directory's room short of it) deletes what it
     may, is skipped and reported, and the run trains on; the run's last save waits for room, a SIGUSR1 ending
     its wait once the disk takes it, and lands. The last known-good step stays bit-identical and restorable
-    throughout. Under `faults="raise"` the first save short of room ends the run, deleting nothing."""
+    throughout."""
     directory = str(tmp_path / "run")
     quota, tracker, refusing, taken, late = Quota(1 << 60), RecordingTracker(), [True], [], threading.Event()
 
@@ -137,13 +138,6 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
         for mine, theirs in zip(jax.tree.leaves(read["variables"]), jax.tree.leaves(expected.variables),
                                 strict=True):
             np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
-
-    refusing[0] = True
-    raising = checkpointer(faults="raise")
-    with pytest.raises(OSError) as raised:
-        run(raising, 8)
-    assert raised.value.errno == errno.ENOSPC and raising.refused == [7]
-    assert raising.committed() == [4, 6]
 
 
 def test_a_full_disk_deletes_only_the_older_steps_its_stored_save_needs(tmp_path):
@@ -324,8 +318,9 @@ def test_a_local_step_its_hosts_disk_has_no_room_for_is_skipped_and_the_run_trai
     """A run copying every step to its host's own disk, which fills under one step's copy: that copy is
     skipped and reported once the run waits for it, at the next step's, at the run's end where it was the
     last, or as it is written where its state lies in the host's own memory; the one before it is kept until
-    the next lands. Under `faults="raise"` the run ends at it, the step before it still there to resume
-    from."""
+    the next lands. A copy whose wait passes its deadline is a fault of its storage too, and no want of room:
+    withdrawn and skipped, its cause said, and the run trains on (row 21655; row 21412: a `TimeoutError`, an
+    `OSError` stating no errno, was read as a full disk's)."""
     def fitted(name: str, full: int, host: tuple[str, ...] = (), failure=nospace, **options):
         tracker = RecordingTracker()
         checkpoints = LocalFull(str(tmp_path / name), full, failure, local_every=1,
@@ -345,18 +340,11 @@ def test_a_local_step_its_hosts_disk_has_no_room_for_is_skipped_and_the_run_trai
                  if isinstance(record, CheckpointSkipped)]
         assert skips == [(told, checkpoints.local_directory, full)] and checkpoints.skipped == [], name
         assert checkpoints.held_beside == beside, name
-    raising, _, fit = fitted("raising", 2, faults="raise")
-    with pytest.raises(OSError):
-        fit()
-    assert raising.latest == 1
-    # A copy whose wait passes its deadline on a disk stating no room: the deadline ends the run, no want of
-    # room (row 21412: a `TimeoutError`, an `OSError` stating no errno, was read as a full disk's, and the
-    # step skipped).
-    late, _, fit = fitted("late", 2, room=Stated(0),
-                          failure=lambda step: TimeoutError(f"local step {step} past its deadline"))
-    with pytest.raises(TimeoutError):
-        fit()
-    assert late.skipped == [] and late.latest == 1
+    late, tracker, fit = fitted("late", 2, room=Stated(0),
+                                failure=lambda step: TimeoutError(f"local step {step} past its deadline"))
+    assert int(fit().step) == 4 and late.skipped == []
+    (skip,) = [record for _, record in tracker.artifacts if isinstance(record, CheckpointSkipped)]
+    assert (skip.step, skip.ranks, skip.cause.startswith("TimeoutError")) == (2, (0,), True), skip
 
 
 @pytest.mark.distributed
@@ -368,9 +356,11 @@ def test_a_local_copy_tensorstores_own_write_finds_no_room_for_is_skipped_and_th
     assert report["raised"] == ["ValueError"], report
     assert (report["step"], report["skips"]) == (4, [[report["local"], 2]]), report
     # Its writer failing as the copy reaches it, no write begun, on that disk: no want of room whatever the
-    # disk states, so the run ends on it (row 21350: it was skipped as a full disk's).
+    # disk states (row 21350: it was skipped as a full disk's), and still its storage's fault, so the copy is
+    # skipped for it, the run training on (row 21655: it ended the run).
     [refused] = run_pool("local_open_refused", tmp_path / "refused", 1, script=ROOM_WORKER, devices=1)
-    assert refused == {"failed": "ValueError"}, refused
+    assert (refused["step"], refused["skips"], refused["causes"]) == (
+        4, [[refused["local"], 2]], ["ValueError"]), refused
 
 
 def test_a_local_step_written_again_is_read_where_each_of_its_saves_stands(tmp_path):
@@ -596,9 +586,10 @@ def test_a_local_save_whose_directory_its_submission_cannot_identify_is_refused_
         tmp_path, monkeypatch):
     """Inside a kept read of a run's local saves, another handle's save whose submission cannot read its
     directory's identity (`_identified` failing with an I/O error) is refused before its writer is handed
-    the save: it raises, its wait settles at once, the read's lock no writer waits on, and the read finds the
-    step before it (the review of row 21616's fix: the directory read after the writer was handed the save,
-    whose landing then let go of nothing and waited on the read's lock)."""
+    the save: skipped as a fault of its storage, its wait settled at once, the read's lock no writer waits
+    on, and the read finds the step before it (the review of row 21616's fix: the directory read after the
+    writer was handed the save, whose landing then let go of nothing and waited on the read's lock; row
+    21655: the refusal ended the run)."""
     from dew.checkpoints import _local
 
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
@@ -616,8 +607,7 @@ def test_a_local_save_whose_directory_its_submission_cannot_identify_is_refused_
         outcome.append(read.latest)
         with monkeypatch.context() as patched:
             patched.setattr(_local, "_identified", unidentified)
-            with pytest.raises(OSError):
-                writer.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+            writer.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
         writer.wait()
         outcome.append(read.latest)
 
@@ -625,14 +615,15 @@ def test_a_local_save_whose_directory_its_submission_cannot_identify_is_refused_
     thread.start()
     thread.join(120)
     assert not thread.is_alive() and outcome == [2, 2], outcome
+    assert [(skip.step, skip.cause.startswith("OSError")) for skip in writer.skips] == [(3, True)]
 
 
-def test_a_local_save_its_disk_had_no_room_for_is_skipped_though_clearing_its_write_failed_once(
+def test_a_local_save_its_disk_had_no_room_for_is_skipped_though_clearing_its_write_failed(
         tmp_path, monkeypatch):
-    """A local save whose writer finds its disk short of room (ENOSPC as it publishes), the first clearing
-    of its partial write failing with an I/O error: that wait raises the clearing's failure, and the next
-    skips the step, the want of room kept from the first (the review of row 21615's fix: the writer states
-    its failure once, and the clearing before it was kept left the next wait to read the write landed)."""
+    """A local save whose writer finds its disk short of room (ENOSPC as it publishes), the clearing of its
+    partial write failing with an I/O error: the wait skips the step all the same, the clearing past its
+    round best-effort and said (row 21658: a clearing's failure ended the landing's round; row 21655: a
+    clearing that fails never ends the run)."""
     from dew.checkpoints import _local
 
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
@@ -655,10 +646,8 @@ def test_a_local_save_its_disk_had_no_room_for_is_skipped_though_clearing_its_wr
         patched.setattr(atomicity.AtomicRenameTemporaryPath, "finalize", full)
         patched.setattr(_local, "cleared", clearing_once)
         writer.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
-        with pytest.raises(OSError):
-            writer.wait()
         writer.wait()
-    assert [skip.step for skip in writer.skips] == [3] and writer.latest == 2, writer.skips
+    assert failed and [skip.step for skip in writer.skips] == [3] and writer.latest == 2, writer.skips
 
 
 def test_a_read_of_a_local_directory_standing_absent_lists_no_save_a_first_publication_made_after(
@@ -777,15 +766,14 @@ def test_a_configured_resumes_after_hook_waits_on_a_second_handles_local_save_of
     assert (int(state.step), outcome) == (3, [True, False]), outcome
 
 
-@pytest.mark.parametrize("faults", ["continue", "raise"])
-def test_a_local_step_written_again_keeps_its_earlier_copy_until_the_new_one_lands(tmp_path, faults):
+def test_a_local_step_written_again_keeps_its_earlier_copy_until_the_new_one_lands(tmp_path):
     """A step whose copy a host's disk holds, written there again, the new write failing with no space as it
-    commits: the earlier copy stays the step's, the failed write skipped, or, where the failure ends the run,
-    read by the next run's checkpoints."""
+    commits: the earlier copy stays the step's, the failed write skipped, read by the next run's
+    checkpoints."""
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
         Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
     local = str(tmp_path / "local")
-    writer = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1, faults=faults)
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1)
     writer.save_local(2, state, None)
     writer.wait()
     first = writer.local_save(2)
@@ -795,8 +783,7 @@ def test_a_local_step_written_again_keeps_its_earlier_copy_until_the_new_one_lan
 
     with local_commits(writer.local_path, {2: full}):
         writer.save_local(2, state, None)
-        with pytest.raises(OSError) if faults == "raise" else contextlib.nullcontext():
-            writer.wait()
+        writer.wait()
     reader = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1)
     assert first is not None and (reader.latest, reader.local_save(2)) == (2, first)
 
@@ -850,9 +837,9 @@ def test_a_first_local_copy_one_host_has_no_room_to_make_its_directory_for_is_sk
     its writer opens: every process skips that copy alike, as one with no space is, and trains on, the
     copies after it landing on both disks. Where that copy is the run's one, every process settles it as the
     run ends, rank 0 keeping its own copy and rank 1 holding none. Where rank 1 is refused its directory for
-    want of permission, every process raises it, rank 1's writer never opened and nothing in flight there.
-    After each, the pool's own save lands on every process, rank 0's count of Orbax's saves ahead by the copy
-    it began (`operations_aligned`)."""
+    want of permission, every process skips the copy alike, rank 1's writer never opened and nothing in
+    flight there (row 21655: every process raised it). After each, the pool's own save lands on every
+    process, rank 0's count of Orbax's saves ahead by the copy it began (`operations_aligned`)."""
     flags = {"script": ROOM_WORKER, "devices": 1}
     first, only, refused = run_pools(("first_local_full", tmp_path / "first", 2, flags),
                                      ("only_local_full", tmp_path / "only", 2, flags),
@@ -860,8 +847,8 @@ def test_a_first_local_copy_one_host_has_no_room_to_make_its_directory_for_is_sk
     assert [(report["step"], report["local"]) for report in first] == [(3, [2, 3])] * 2, first
     assert [report["reported"] for report in first] == [[1], []], first
     assert [(report["step"], report["local"]) for report in only] == [(1, [1]), (1, [])], only
-    assert [(report["raised"], report["committed"]) for report in refused] == [
-        ("PeerFailure", [1]), ("PermissionError", [1])], refused
+    assert [(report["raised"], report["committed"], report["skipped"]) for report in refused] == [
+        (None, [1], [1])] * 2, refused
 
 
 def saved(step: Path) -> str | None:
@@ -873,17 +860,43 @@ def saved(step: Path) -> str | None:
 @pytest.mark.parametrize("failure", [
     lambda step: PermissionError(errno.EACCES, f"Permission denied writing step {step}"),
     lambda step: OSError(errno.EROFS, f"Read-only file system writing step {step}"),
-    lambda step: TypeError(f"step {step}'s state holds a leaf no handler serializes")])
-def test_a_save_failing_for_no_want_of_room_on_a_full_disk_ends_the_run_untouched(tmp_path, failure):
-    """A save that fails for a permission, a read-only filesystem or a leaf it cannot serialize, on a disk
-    stating no room at all, is no full disk (`_room.short`: an errno says what failed, and a failure no
-    storage write raises names no room): the run ends with its own error, no step deleted or skipped."""
+    lambda step: OSError(errno.EIO, f"Input/output error writing step {step}"),
+    lambda step: OSError(errno.ESTALE, f"Stale file handle writing step {step}"),
+    lambda step: UnsharedDirectory(f"process 1 does not see the directory at step {step}")])
+def test_a_save_its_storage_fails_mid_run_is_skipped_said_and_the_run_saves_on_past_it(tmp_path, failure):
+    """A save mid-run that fails for a permission, a read-only filesystem, an I/O error, a stale NFS handle
+    or a directory a process does not see, on a disk stating no room at all, is a fault of its storage and
+    no full disk (`_room.faulted`): skipped, its cause, its process and its remedy recorded, no step deleted,
+    its local copy written as ever, the store opened again for the next save, which lands, and the run trains
+    on (row 21655: every failure but a full disk ended a run two hours in)."""
+    directory, tracker = str(tmp_path / "run"), RecordingTracker()
+    checkpoints = Quoted(directory, scheduled({3: 1}), failure, room=Stated(0), keep=10,
+                         local_directory=str(tmp_path / "local"), local_every=1)
+    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
+                      tracker=tracker)
+    state = trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=1)
+    assert int(state.step) == 4 and checkpoints.refused == [3] and checkpoints.committed() == [1, 2, 4]
+    (skip,) = [record for _, record in tracker.artifacts if isinstance(record, CheckpointSkipped)]
+    assert (skip.directory, skip.step, skip.ranks, skip.cause.split(":")[0]) == (
+        checkpoints.directory, 3, (0,), type(failure(3)).__name__)
+    assert skip.remedy and checkpoints.skipped == [3]
+    copies = [at for at, record in tracker.artifacts
+              if isinstance(record, CheckpointRequested) and record.local]
+    assert copies == [1, 2, 3, 4], copies
+
+
+def test_a_save_its_code_fails_on_a_full_disk_ends_the_run_untouched(tmp_path):
+    """A save that fails on a leaf it cannot serialize (a `TypeError` within its storage writes), on a disk
+    stating no room at all, is no fault of its storage (`_room.BUGS`): the run ends with its own error, no
+    step deleted or skipped."""
     directory = str(tmp_path / "run")
+    def failure(step: int) -> BaseException:
+        return TypeError(f"step {step}'s state holds a leaf no handler serializes")
+
     checkpoints = Quoted(directory, scheduled({3: 1}), failure, room=Stated(0), keep=10)
     trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
-    with pytest.raises((OSError, TypeError)) as raised:
+    with pytest.raises(TypeError):
         trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=1)
-    assert type(raised.value) is type(failure(3))
     assert checkpoints.refused == [3] and checkpoints.skipped == [] and checkpoints.committed() == [1, 2]
 
 
@@ -894,7 +907,7 @@ def test_a_save_its_own_ranking_refuses_on_a_full_disk_raises_and_deletes_nothin
     deleted or skipped, as on any disk."""
     from dew.checkpoints import Ranking
 
-    checkpoints = Checkpoints(str(tmp_path / "run"), room=Stated(0), keep=10)
+    checkpoints = Roomed(str(tmp_path / "run"), room=Stated(0), keep=10)
     tree = {"x": np.arange(4.0, dtype=np.float32)}
 
     def saving(step: int, mode: str):
@@ -918,6 +931,124 @@ def test_a_quota_failure_its_filesystem_states_room_for_waits_out_its_backoff(tm
         trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=2, checkpoint_every=1)
     assert raised.value.errno == errno.EDQUOT
     assert checkpoints.refused == [2, 2] and checkpoints.committed() == [1]
+
+
+def _io_error(step: int) -> BaseException:
+    return OSError(errno.EIO, f"Input/output error writing step {step}")
+
+
+def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1_once_fixed(tmp_path):
+    """A run's last save failing with an I/O error, which no full disk explains: the run holds its trained
+    state and tries the save again, at once on SIGUSR1 once the storage takes it, and lands it, the run
+    ending whole (row 21655: the run ended at the first failure, its trained state lost)."""
+    directory, failing, taken, late = str(tmp_path / "run"), [True], [], threading.Event()
+
+    def refuses(step: int, size: int) -> bool:
+        if not failing[0]:
+            # Whether the storage took the save more than 10 s after it was fixed: a wait SIGUSR1 did not end.
+            taken.append((step, late.is_set()))
+        return failing[0] and step == 4
+
+    checkpoints = Quoted(directory, refuses, _io_error, room=Stated(1 << 60), keep=10, wait=120.0)
+    done, timer = threading.Event(), threading.Timer(10.0, late.set)
+
+    def lift() -> None:
+        while 4 not in checkpoints.refused and not done.is_set():
+            done.wait(0.05)
+        failing[0] = False
+        timer.start()
+        while not done.is_set():
+            os.kill(os.getpid(), signal.SIGUSR1)
+            done.wait(0.2)
+
+    previous = signal.signal(signal.SIGUSR1, lambda number, frame: None)
+    lifter = threading.Thread(target=lift, name="storage lifter")
+    lifter.start()
+    try:
+        state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
+            Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=2)
+    finally:
+        done.set()
+        lifter.join()
+        timer.cancel()
+        signal.signal(signal.SIGUSR1, previous)
+    assert int(state.step) == 4 and checkpoints.refused == [4] and taken == [(4, False)], taken
+    assert checkpoints.committed() == [2, 4] and checkpoints.skipped == []
+
+
+def test_a_runs_last_save_its_storage_never_takes_writes_its_local_copy_then_raises(tmp_path):
+    """A run's last save its storage fails past the run's wait (none, here): the run writes its local copy of
+    the last step, so the weights it trained stand on its host's disk, and then raises the failure (row
+    21655). An interrupt in that save ends the run at once, no wait held for it."""
+    directory, local = str(tmp_path / "run"), str(tmp_path / "local")
+    checkpoints = Quoted(directory, lambda step, size: step == 4, _io_error, room=Stated(1 << 60), keep=10,
+                         wait=0.0, local_directory=local, local_every=3)
+    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+    with pytest.raises(OSError) as raised:
+        trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=2)
+    assert raised.value.errno == errno.EIO and checkpoints.committed() == [2]
+    reader = Checkpoints(directory, local_directory=local, local_every=3)
+    assert reader.latest == 4 and reader.local_save(4) is not None
+
+    def interrupted(step: int) -> BaseException:
+        return KeyboardInterrupt()
+
+    again = Quoted(str(tmp_path / "again"), lambda step, size: step == 2, interrupted, room=Stated(1 << 60),
+                   keep=10, wait=120.0)
+    began = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=again).fit(
+            Loader(lambda partition: Counting(), None, None, BATCH), steps=2, checkpoint_every=2)
+    assert time.monotonic() - began < 60 and again.committed() == []
+
+
+def test_an_nfs_mount_caching_lookups_is_named_and_one_without_the_cache_is_not(tmp_path):
+    """Of the mounts a host lists, the one holding a directory by its longest mount point decides: an NFS
+    mount without `lookupcache=none` is named, as it may read a file another host wrote as absent (row
+    21655: a peer so mounted missed the mark of a shared directory, and the run's first save refused it two
+    hours in); one with it, or any other filesystem's, is not."""
+    from dew._coordination import cached_lookups
+
+    mounts = tmp_path / "mounts"
+    mounts.write_text("/dev/sda1 / ext4 rw,relatime 0 0\n"
+                      "server:/export /mnt/shared nfs4 rw,relatime,vers=4.2,hard 0 0\n"
+                      "server:/plain /mnt/shared/plain nfs4 rw,relatime,lookupcache=none 0 0\n"
+                      "/dev/sdb1 /mnt/shared/disk ext4 rw 0 0\n")
+    found = {path: cached_lookups(path, str(mounts)) for path in (
+        "/mnt/shared/run", "/mnt/shared/plain/run", "/mnt/shared/disk/run", "/home/run")}
+    assert found == {"/mnt/shared/run": "/mnt/shared", "/mnt/shared/plain/run": None,
+                     "/mnt/shared/disk/run": None, "/home/run": None}, found
+
+
+@pytest.mark.distributed
+def test_a_pool_whose_rank_misses_its_shared_directory_says_so_at_its_start_and_saves_once_it_does(
+        tmp_path):
+    """Two processes sharing a checkpoint directory, rank 1 reading the mark process 0 writes there as absent,
+    as an NFS client caching its lookup reads it, until the fit's third save: the directory's check as the fit
+    starts says so on both, each save until then is skipped on both, its cause the unshared directory, and
+    the saves from then on land, the run trained to its end (row 21655: the first save, two hours in, ended
+    the run)."""
+    reports = run_pool("blind_rank", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    for report in reports:
+        assert report["warned"] and report["steps"] == 4, reports
+        assert (report["committed"], report["causes"]) == ([3, 4], ["UnsharedDirectory"] * 2), reports
+    assert [report["reported"] for report in reports] == [[1, 2], []], reports
+
+
+@pytest.mark.distributed
+def test_a_local_save_three_processes_fail_unlike_is_withdrawn_from_every_one_and_skipped(tmp_path):
+    """Three processes saving a local step, rank 0's writer failing with an I/O error as it publishes its
+    copy, rank 1's finding no room as it publishes, its clearing of the partial write failing with an I/O
+    error, while rank 2 publishes its whole copy: every process hears each one's outcome before anything is
+    cleared, the save is withdrawn from every one, rank 2's copy by its id, and skipped, rank 1's clearing's
+    failure said past the round, the run going on, so a second handle reads the step before it (row 21658:
+    rank 1's clearing ended the landing's round before rank 2 heard rank 0's failure, and rank 2's whole copy
+    stood)."""
+    reports = run_pool("three_failures", tmp_path, 3, script=ROOM_WORKER, devices=1, timeout=300)
+    assert [report["clearing_failed"] for report in reports] == [False, True, False], reports
+    for report in reports:
+        assert (report["raised"], report["before"], report["left"], report["first"], report["skipped"]) == (
+            [], True, [], True, [2]), reports
 
 
 @pytest.mark.distributed
@@ -987,39 +1118,37 @@ def test_a_pools_last_save_stops_waiting_on_every_process_as_process_0_times_it(
 def test_a_pool_commits_a_save_each_process_wrote_in_time_by_its_own_clock(tmp_path):
     """Two processes whose writes of step 3 each end within their two seconds, rank 1's commit begun three
     seconds after rank 0's, which waits for them past its own: process 0 commits the step, every step
-    committed and the run trained to its end on both. Writes of rank 1's that run past theirs end the save
-    on both processes, each raising, neither left waiting for a commit."""
+    committed and the run trained to its end on both. Writes of rank 1's that run past theirs fail the save
+    on both processes, neither left waiting for a commit: a deadline is a fault of storage, so the step is
+    skipped on both and the run trains to its end, saving on (row 21655)."""
     flags = {"script": ROOM_WORKER, "devices": 1}
     skewed, late = run_pools(("skewed_commit", tmp_path / "skewed", 2, flags),
                              ("late_commit_write", tmp_path / "late", 2, flags), timeout=240)
     assert all((report["committed"], report["steps"]) == ([1, 2, 3, 4, 5, 6], 6) for report in skewed), skewed
-    assert [report["raised"] for report in late] == ["PeerFailure", "TimeoutError"], late
+    assert all((report["committed"], report["steps"]) == ([1, 2, 4, 5, 6], 6) for report in late), late
 
 
 @pytest.mark.distributed
-def test_a_pool_whose_storage_owner_cannot_clear_a_saves_leftovers_ends_on_every_process(tmp_path):
+def test_a_pool_whose_storage_owner_cannot_clear_a_saves_leftovers_trains_on_on_every_process(tmp_path):
     """Two processes on one shared directory where process 0 cannot delete what a save left, as its first
     projection clears what a killed save left, as it clears a save that failed for room, as its projection's
-    worker deletes the payloads a step kept for its weights alone no longer holds, as it starts that worker,
-    or as it deletes an older step for a save's room (row 21409: Orbax's own deletion left process 1 at its
-    barrier): every process ends at once, process 0 on its own failure and process 1 on a `PeerFailure`, none
-    left waiting for a process 0 that never came to their meeting. Where process 0 deleted it and process 1
-    cannot list the steps standing past it, process 1 ends on its own failure and process 0 on a
-    `PeerFailure`. As `unlockable_local`, process 0's lock
-    of its local directory, as its local save's room deletes a save there, is refused (`_local.standing`):
-    the agreement on that room ends both alike; as `unlockable_resume`, its shared lock, as a resume lists
-    the pool's local saves: the agreement on that listing ends both alike (Code-12's review: the lock was
-    taken before any agreement, and process 1 waited in the listing for a process 0 that had left)."""
+    worker deletes the payloads a step kept for its weights alone no longer holds, through a bucket's
+    transport too, as it starts that worker, or as it deletes an older step for a save's room (row 21409:
+    Orbax's own deletion left process 1 at its barrier), or where process 0 deleted it and process 1 cannot
+    list the steps standing past it: every process hears it at the upkeep's one meeting, says it and trains
+    on to its end, none left waiting for a process 0 that never came there (row 21655: each ended the run).
+    As `unlockable_local`, process 0's lock of its local directory, as its local save's room deletes a save
+    there, is refused (`_local.standing`): the local save is skipped on both alike, the run training on; as
+    `unlockable_resume`, its shared lock, as a resume lists the pool's local saves, a read the run cannot
+    begin without: the agreement on that listing ends both alike (Code-12's review: the lock was taken before
+    any agreement, and process 1 waited in the listing for a process 0 that had left)."""
     flags = {"script": ROOM_WORKER, "devices": 1}
     modes = ("unclearable_projection", "unclearable_save", "undeletable_projection", "unstartable_projection",
              "untransported_projection", "unlockable_local", "unlockable_resume", "unprunable_save",
              "unlistable_save")
-    owners = {"unstartable_projection": "RuntimeError", "untransported_projection": "TransportError",
-              "unlockable_local": "OSError"}
     pools = run_pools(*((mode, tmp_path / mode, 2, flags) for mode in modes), timeout=300)
     for mode, reports in zip(modes, pools, strict=True):
-        raised = (["PeerFailure", "PermissionError"] if mode == "unlistable_save"
-                  else [owners.get(mode, "PermissionError"), "PeerFailure"])
+        raised = ["PermissionError", "PeerFailure"] if mode == "unlockable_resume" else [None, None]
         assert [report["raised"] for report in reports] == raised, (mode, reports)
 
 
@@ -1081,44 +1210,43 @@ def test_an_interrupt_in_a_local_save_leaves_each_write_in_flight_for_the_next_w
 @pytest.mark.parametrize("mode", ["refused_write", "refused_withdrawal"])
 def test_a_local_save_one_process_refuses_past_its_admission_is_withdrawn_from_every_process(tmp_path, mode):
     """Two processes saving a local step, process 0's writer refusing it past the save's admission as process
-    1 writes its whole copy: both saves raise once the write is drained and process 1's copy withdrawn by its
-    id, so a second handle on the run reads the step before it, before any wait, as the pool does after one;
-    where process 1's deletion of its copy fails with an I/O error as the save ends (`refused_withdrawal`),
-    the save raises that on both, the second handle still reads the step before it, and the wait deletes
-    what is left; no withdrawn copy's directory stands past it on either process (the review of the swept
-    reads' fix: that copy stood and a handle read it as the latest, and a withdrawal failing on one process
-    left the write in flight there alone; row 21511: the failed deletion left the whole replica for a fresh
-    handle to read)."""
+    1 writes its whole copy: the save is withdrawn from both once the write is drained, process 1's copy by
+    its id, and skipped on both, the run going on (row 21655), so a second handle on the run reads the step
+    before it, before any wait, as the pool does after one; where process 1's deletion of its copy fails with
+    an I/O error as the save ends (`refused_withdrawal`), that is said and the wait withdraws what is left,
+    the second handle still reading the step before it; no withdrawn copy's directory stands past it on
+    either process (the review of the swept reads' fix: that copy stood and a handle read it as the latest,
+    and a withdrawal failing on one process left the write in flight there alone; row 21511: the failed
+    deletion left the whole replica for a fresh handle to read)."""
     reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    raised = (["PeerFailure", "OSError"] if mode == "refused_withdrawal"
-              else ["RuntimeError", "PeerFailure"])
-    assert reports == [{"raised": raised[0], "before": True, "first": True, "left": []},
-                       {"raised": raised[1], "before": True, "first": True, "left": []}], reports
+    skipped = {"raised": None, "before": True, "first": True, "left": [], "skipped": [2]}
+    assert reports == [skipped, skipped], reports
 
 
 @pytest.mark.distributed
 def test_a_local_save_whose_write_fails_on_one_process_past_its_submission_is_withdrawn_from_every_one(
         tmp_path):
     """Two processes saving a local step, both submissions passing, process 0's writer failing with an I/O
-    error as it publishes its copy while process 1 publishes its whole copy: the wait raises on both, process
-    1's copy withdrawn by its id first, so a second handle on the run reads the step before it, no withdrawn
-    copy's directory stands, and the pool reads that step past a second wait (row 21615: the wait raised
-    before the withdrawal, and process 1's finished copy stood for a fresh handle to read)."""
+    error as it publishes its copy while process 1 publishes its whole copy: the wait withdraws the save from
+    both, process 1's copy by its id, and skips it on both, the run going on (row 21655), so a second handle
+    on the run reads the step before it, no withdrawn copy's directory stands, and the pool reads that step
+    past a second wait (row 21615: the wait raised before the withdrawal, and process 1's finished copy stood
+    for a fresh handle to read)."""
     reports = run_pool("failed_write", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    assert reports == [{"raised": ["OSError"], "before": True, "left": [], "first": True},
-                       {"raised": ["PeerFailure"], "before": True, "left": [], "first": True}], reports
+    skipped = {"raised": [], "before": True, "left": [], "first": True, "skipped": [2]}
+    assert reports == [skipped, skipped], reports
 
 
 @pytest.mark.distributed
 def test_a_local_save_whose_write_fails_as_its_landing_is_cancelled_is_withdrawn_by_the_next_wait(tmp_path):
     """As the write fails on process 0, process 1's first landing is cancelled: that wait raises the
-    cancellation on both, and the next withdraws the save from both before raising process 0's failure, so a
+    cancellation on both, and the next withdraws the save from both and skips it, the run going on, so a
     second handle reads the step before it (the review of row 21615's fix: the writer raised its failure
     once, lost to the cancelled round, and the next wait found the write landed and kept process 1's copy)."""
     reports = run_pool("cancelled_failed_write", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    assert reports == [{"raised": ["PeerCancelled", "OSError"], "before": True, "left": [], "first": True},
-                       {"raised": ["KeyboardInterrupt", "PeerFailure"], "before": True, "left": [],
-                        "first": True}], reports
+    after = {"before": True, "left": [], "first": True, "skipped": [2]}
+    assert reports == [{"raised": ["PeerCancelled"], **after}, {"raised": ["KeyboardInterrupt"], **after}], (
+        reports)
 
 
 @pytest.mark.distributed

@@ -250,9 +250,6 @@ class TrainerAdvanced(Generic[Loss, Effects]):
     """How a resume treats its data: "relaxed" starts it again where its plan differs, "exact" refuses."""
     skip_nonfinite: bool = False
     """Skip a step that is not finite, which a run otherwise takes and stops at (training.md)."""
-    evaluation_faults: Literal["continue", "raise"] = "continue"
-    """An evaluation's failure (a midway, warm, cooldown or final one): "continue" goes on past it, said, the
-    step unscored; "raise" ends the run (`dew.training.evaluation.Evaluator.survived`)."""
     step: Callable[[Objective[Loss, Effects], optax.GradientTransformation], StepFn] | None = None
     """Replaces the built-in transaction. A custom step then owns the clocks, the scaler, the EMA and the
     mutable writes, and the compiled wrapper owns only the attempted-step counter; it passes a model that
@@ -395,7 +392,7 @@ class Trainer(Generic[Loss, Effects]):
         self.split = stated = fit.stated_split
         # How a resume treats its data (`DataResume`): relaxed starts it again where its plan differs.
         self.data_resume: DataResume = data_resume
-        self.skip_nonfinite, self.survives = advanced.skip_nonfinite, advanced.evaluation_faults == "continue"
+        self.skip_nonfinite = advanced.skip_nonfinite
         self._microbatches, self._loss_scale = fit.microbatches, loss_scale(dynamic_scale)
         self.dynamic_scale = self._loss_scale is not None
         # A loss scale stated by a flag alone is a value a step's trace can be kept by (`_step_key`).
@@ -2181,8 +2178,8 @@ class Trainer(Generic[Loss, Effects]):
     def _landed_first(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position, *,
                       due: bool, full: bool) -> None:
         """The saves due at a step, landed before either midway evaluation, a cooldown branch, or final
-        evaluation can join warmup or fail (`evaluation_faults="raise"`, rows 17617, 17773, 17837): a
-        persistent one where `due`, whole where `full`, and a local cadence's, kept local (`_saves`)."""
+        evaluation can join warmup or fail (rows 17617, 17773, 17837): a persistent one where `due`, whole
+        where `full`, and a local cadence's, kept local (`_saves`)."""
         if self.checkpoints is not None and (due or run.local_due):
             self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=full)
             saves_landed(self, self.checkpoints, run.current)
@@ -2351,7 +2348,7 @@ class Trainer(Generic[Loss, Effects]):
         """The run's evaluations (`Evaluator`), over what this trainer states of them."""
         return Evaluator(self.objective, self.layout, self.device_mesh, self.state_mesh, self.microbatches,
                          self.accumulation, self._display, self.tracker, self.checkpoints is not None,
-                         self._shape.microbatch, self.survives)
+                         self._shape.microbatch)
 
     def _consumed(self, *intervals: Interval) -> int | None:
         """The examples a run on the examples clock had consumed, as its host counted them over `intervals`

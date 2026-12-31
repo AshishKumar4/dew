@@ -15,6 +15,7 @@ import jax
 from dew._cache import carried
 from dew._coordination import Produced, agreed_same, produced
 from dew._records import JSON, json_value
+from dew.checkpoints._room import preflight
 from dew.data.compile import fitted
 from dew.data.dataset import Loader
 from dew.data.handed import Handed
@@ -282,10 +283,14 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
     """The step `trainer`'s run continues under `resume` (`Checkpoints.resumed`), as every process agrees it,
     or None where it starts afresh: refused, under "auto" too, where its directory holds steps none of which
     resumes and the newest trained another computation (`computation_differs`): another run's model alone,
-    beside which a fresh run would write (row 9019). The one check of it, every site's (row 9632)."""
+    beside which a fresh run would write (row 9019). The one check of it, every site's (row 9632). Its
+    directory is checked first, before the run's first step, every fault of it said, never the run's end
+    (`dew.checkpoints._room.preflight`; row 21655: an unshared directory was found at the first save, two
+    hours in, and ended the run)."""
     checkpoints = trainer.checkpoints
     if checkpoints is None:
         return None
+    preflight(checkpoints, trainer._display.note)
 
     def continued() -> int | None:
         step = checkpoints.resumed(resume)

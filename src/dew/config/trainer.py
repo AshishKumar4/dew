@@ -240,12 +240,10 @@ class TrainerConfig:
     keep: Keep = dataclasses.field(default_factory=Keep)
     """Which checkpoints the run keeps besides its best (`Keep`): its latest, `--trainer.keep.latest 2`, every
     so many steps, `--trainer.keep.every 1000`, or at a wall-time spacing, `--trainer.keep.interval 1h`."""
-    checkpoint_faults: Literal["continue", "raise"] = "continue"
-    """What a checkpoint save its directory has no room for does (`Checkpoints`; checkpoints.md, a full
-    disk): "continue" makes room from the steps older than the last known-good one, then skips a step mid-run
-    and waits for room for the run's last; "raise" ends the run."""
     checkpoint_wait: float = 3600.0
-    """The seconds the run's last checkpoint waits for room (`checkpoint_faults`); 0 raises at once."""
+    """The seconds the run's last checkpoint, which its storage failed, is tried again, its trained state
+    held (`Checkpoints`; checkpoints.md, when a save fails); 0 raises at once, its local copy written
+    first."""
     checkpoint_codec: Literal["plane", "planes", "blosc", "zstd"] = "plane"
     """Lossless storage codec for checkpoint arrays (`Checkpoints.codec`): `"plane"` (default; alias
     `"planes"`) writes ZipNN-style bit-plane Zarr arrays readable by Dew and `dew export`, while `"blosc"`
@@ -546,8 +544,7 @@ class TrainerConfig:
         return Checkpoints(self.directory(name) if directory is None else directory, keep=self.keep,
                            local_directory=None if self.local_directory is None else os.path.join(
                                self.local_directory, name), local_every=self.local_every,
-                           faults=self.checkpoint_faults, wait=self.checkpoint_wait,
-                           codec=codec_for(self.checkpoint_codec))
+                           wait=self.checkpoint_wait, codec=codec_for(self.checkpoint_codec))
 
     def source_layout(self, objective):
         """The selected step's recorded model tree, including frozen banks, as shapes alone."""

@@ -150,9 +150,9 @@ def local_backend_full(args) -> dict:
     """One process copying each of four steps to its host's own disk, step 2's copy written as TensorStore
     writes one, natively, onto a disk that refuses a file past 256 KiB (`RLIMIT_FSIZE`, as a full disk refuses
     a write) and states no room (`Stated`), its state a mebibyte of noise no codec shrinks below that. Reports
-    what the copy's writer raised, the step the run ended at and the local skips its tracker received. As
-    `local_open_refused`, step 2's copy finds its writer failing as it is reached, with a `ValueError`, no
-    write of the copy begun: reports what the run raised."""
+    what the copy's writer raised, the step the run ended at, the local skips its tracker received and what
+    each failed on. As `local_open_refused`, step 2's copy finds its writer failing as it is reached, with a
+    `ValueError`, no write of the copy begun."""
     import resource
     import signal
 
@@ -160,9 +160,8 @@ def local_backend_full(args) -> dict:
     import optax
     from affine_run import BATCH, Counting, Regression
     from recording import RecordingTracker
-    from room_support import Stated
+    from room_support import Roomed, Stated
 
-    from dew.checkpoints import Checkpoints
     from dew.data.dataset import Loader
     from dew.telemetry.records import CheckpointSkipped
     from dew.training import Trainer
@@ -176,7 +175,7 @@ def local_backend_full(args) -> dict:
 
     opening_refused = args.mode == "local_open_refused"
 
-    class Filling(Checkpoints):
+    class Filling(Roomed):
         _saving = 0
 
         def save_local(self, step, *options, **named):
@@ -222,16 +221,13 @@ def local_backend_full(args) -> dict:
     try:
         state = trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4,
                             checkpoint_final=False)
-    except Exception as failure:
-        if not opening_refused:
-            raise
-        return {"failed": type(failure).__name__}
     finally:
         signal.signal(signal.SIGXFSZ, ignored)
         resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    skips = [record for _, record in tracker.artifacts if isinstance(record, CheckpointSkipped)]
     return {"raised": raised, "step": int(state.step),
-            "skips": [[record.directory, record.step] for _, record in tracker.artifacts
-                      if isinstance(record, CheckpointSkipped)], "local": str(root)}
+            "skips": [[skip.directory, skip.step] for skip in skips],
+            "causes": [skip.cause.split(":")[0] for skip in skips], "local": str(root)}
 
 
 def skewed_commit(args) -> dict:
@@ -782,7 +778,8 @@ def refused_write(args) -> dict:
         before = other.latest == first
     checkpoints.wait()
     left = sorted(entry.name for entry in root.iterdir() if "withdrawn" in entry.name)
-    report = {"raised": raised, "before": before, "first": checkpoints.latest == first, "left": left}
+    report = {"raised": raised, "before": before, "first": checkpoints.latest == first, "left": left,
+              "skipped": [skip.step for skip in checkpoints.skips]}
     checkpoints.close()
     return report
 
@@ -845,9 +842,108 @@ def failed_write(args) -> dict:
         before = other.latest == first
     left = sorted(entry.name for entry in root.iterdir() if "withdrawn" in entry.name)
     checkpoints.wait()
-    report = {"raised": raised, "before": before, "left": left, "first": checkpoints.latest == first}
+    report = {"raised": raised, "before": before, "left": left, "first": checkpoints.latest == first,
+              "skipped": [skip.step for skip in checkpoints.skips]}
     checkpoints.close()
     return report
+
+
+def three_failures(args) -> dict:
+    """Three processes, each with a local directory of its own, copying a step and waiting for it, then the
+    next, rank 0's writer failing with an I/O error as it publishes its copy, rank 1's finding no room as it
+    publishes and its clearing of the partial write failing with an I/O error, while rank 2 publishes its
+    whole copy: reports what the waits raised, whether a second handle on the run's directories then reads
+    the first step as the latest, whether any withdrawn copy's directory is left, whether the pool reads the
+    first step, the steps skipped and whether this process's clearing failed (row 21658)."""
+    import contextlib
+    import dataclasses
+    from unittest import mock
+
+    import jax
+    import optax
+    import orbax.checkpoint as ocp
+    from affine_run import Counting, Regression
+    from etils import epath
+
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    # Two rows of each process's, a batch the three processes' devices split alike.
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(2), None, None, 6), steps=1)
+    checkpoints, first = _own_local(args), int(state.step)
+    checkpoints.save_local(first, state, None)
+    checkpoints.wait()
+    root = epath.Path(checkpoints.local_path)
+    renamed, paths = ocp.path.atomicity.AtomicRenameTemporaryPath, type(root)
+    finalize, rmtree, rank, clearing = renamed.finalize, paths.rmtree, jax.process_index(), []
+
+    async def publishing(path) -> None:
+        # The rename that publishes a copy, Orbax's, beneath the local tier's own (`Published`).
+        if rank == 0:
+            raise OSError(errno.EIO, "Input/output error publishing a local copy")
+        if rank == 1:
+            raise OSError(errno.ENOSPC, "No space left on device publishing a local copy")
+        await finalize(path)
+
+    def deleting(path, *given, **asked) -> None:
+        # Rank 1's clearing of what its write left, a temporary name of Orbax's.
+        if rank == 1 and ocp.path.atomicity_types.TMP_DIR_SUFFIX in path.name:
+            clearing.append(path.name)
+            raise OSError(errno.EIO, f"Input/output error clearing {path}")
+        rmtree(path, *given, **asked)
+
+    raised = []
+    with mock.patch.object(renamed, "finalize", publishing), mock.patch.object(paths, "rmtree", deleting):
+        checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
+        try:
+            checkpoints.wait()
+        except BaseException as failure:  # the wait's outcome is the report
+            raised.append(type(failure).__name__)
+    with contextlib.closing(_own_local(args)) as other:
+        before = other.latest == first
+    left = sorted(entry.name for entry in root.iterdir() if "withdrawn" in entry.name)
+    checkpoints.wait()
+    report = {"raised": raised, "before": before, "left": left, "first": checkpoints.latest == first,
+              "skipped": [skip.step for skip in checkpoints.skips], "clearing_failed": bool(clearing)}
+    checkpoints.close()
+    return report
+
+
+def blind_rank(args) -> dict:
+    """Two processes sharing a checkpoint directory, rank 1 reading the mark process 0 writes there as absent
+    (`os.path.exists`, as an NFS client caching its lookup reads it) until the fit's third save: the
+    directory's check as the fit starts (`_room.preflight`), then a four-step fit saving every step. Reports
+    whether the check said the directory was unshared, the steps committed, the steps this process's tracker
+    heard skipped, what each skip failed on and the step the run ended at."""
+    import os
+    from unittest import mock
+
+    import jax
+    from affine_run import Regression
+
+    from dew.checkpoints import Checkpoints
+    from dew.checkpoints._room import preflight
+
+    exists, seeing = os.path.exists, [False]
+
+    def looked(path) -> bool:
+        if not seeing[0] and jax.process_index() == 1 and ".dew-shared-" in os.fspath(path):
+            return False
+        return exists(path)
+
+    class Seeing(Checkpoints):
+        def save(self, step, *options, **named):
+            seeing[0] = seeing[0] or step >= 3
+            super().save(step, *options, **named)
+
+    checkpoints, said = Seeing(str(args.out.parent / "run"), keep=10), []
+    with mock.patch.object(os.path, "exists", looked):
+        preflight(checkpoints, said.append)
+        steps, reported = fitted(checkpoints, Regression(), steps=4)
+    return {"warned": any("UnsharedDirectory" in note for note in said), "committed": checkpoints.committed(),
+            "reported": reported, "causes": [skip.cause.split(":")[0] for skip in checkpoints.skips],
+            "steps": steps}
 
 
 def replica_local(args) -> dict:
@@ -963,9 +1059,9 @@ def first_local_full(args) -> dict:
 
 def refused_local(args) -> dict:
     """Two processes whose copy of a one-step fit to their hosts' own disks rank 1 is refused the writer of
-    (no permission to make its local directory), rank 0 having handed Orbax its own: every process raises
-    it, and the pool's own save of that step through the same handle after lands on every process. Reports
-    what each process raised and the steps the pool committed."""
+    (no permission to make its local directory), rank 0 having handed Orbax its own: every process skips it,
+    and the pool's own save of that step through the same handle after lands on every process. Reports what
+    each process raised, the steps the pool committed and the local steps it skipped."""
     import jax
     import optax
     from affine_run import BATCH, Counting, Regression
@@ -994,9 +1090,9 @@ def refused_local(args) -> dict:
         raised = type(failure).__name__
     checkpoints.save(1, state)
     checkpoints.wait()
-    committed = checkpoints.committed()
+    committed, skipped = checkpoints.committed(), [skip.step for skip in checkpoints.skips]
     checkpoints.close()
-    return {"raised": raised, "committed": committed}
+    return {"raised": raised, "committed": committed, "skipped": skipped}
 
 
 def _local_run(args):
@@ -1089,7 +1185,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "refused_withdrawal": refused_write, "failed_write": failed_write,
          "cancelled_failed_write": failed_write,
          "skewed_commit": skewed_commit,
-         "late_commit_write": skewed_commit}
+         "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank}
 
 
 def main(argv=None) -> None:

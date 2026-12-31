@@ -438,11 +438,12 @@ async def _open_plane_stores(
             global_shape=entry.shape, local_shape=entry.shard_shape,
             dtype=pdt, process_index=proc, arg=entry.arg)
         _set_plane_compressor(spec, bool(entry.compress_map[pname]), codec.level)
-        if entry.write_meta:
-            return await ts.open(spec, create=True, open=True, context=entry.param.ts_context,
-                                 transaction=transaction)
-        spec["assume_metadata"] = True
-        return await ts.open(spec, open=True, context=entry.param.ts_context, transaction=transaction)
+        # The metadata's writer creates it; every other process writes its chunks under the same spec, reading
+        # none, as Orbax's own write does: the writer may not have committed it yet, and an OCDBT process's
+        # store holds its own writes alone until the step's stores merge. Stated as `ts.open`'s arguments,
+        # which replace every open mode the spec itself states.
+        mode = {"create": True} if entry.write_meta else {"assume_metadata": True}
+        return await ts.open(spec, open=True, **mode, context=entry.param.ts_context, transaction=transaction)
 
     return dict(zip(pnames, await asyncio.gather(*(open_plane(p) for p in pnames)), strict=True))
 

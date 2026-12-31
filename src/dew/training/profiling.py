@@ -131,6 +131,8 @@ def owned_capture(window: ProfileWindow | None) -> "Profiler | None":
     if window is None:
         return None
 
+    import jax
+
     def own_window() -> "Profiler":
         if telemetry_profile.active_profile() is not None:
             raise ValueError(
@@ -141,6 +143,11 @@ def owned_capture(window: ProfileWindow | None) -> "Profiler | None":
             raise ValueError(PGLE_CAPTURE)
         if window.reports:
             telemetry_profile.require_profile_support()
+        # The window's shared directory made by process 0 inside the setup's agreement, before any process
+        # makes its own beneath it, so none races another making it over NFS, whose clients can read one
+        # another's fresh directory as absent and then as existing (row 21655).
+        if jax.process_index() == 0:
+            Path(window.directory).expanduser().resolve().mkdir(parents=True, exist_ok=True)
         # A window written without reports reads its trace alone: no live executable's HLO beside it.
         return telemetry_profile.Profiler(window.directory, options=window.capture.profile_options(
             hlo=window.reports), reports=window.reports)

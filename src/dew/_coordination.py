@@ -17,6 +17,7 @@ import collections
 import concurrent.futures.thread
 import contextlib
 import contextvars
+import errno
 import hashlib
 import itertools
 import json
@@ -138,14 +139,49 @@ def broadcast_from_process_zero(value):
     return from_every_process(value if jax.process_index() == participants()[0] else None)[0]
 
 
+class Look(NamedTuple):
+    """What one process found looking for the mark process 0 wrote in a shared directory
+    (`seen_by_every_process`): whether it saw it, and the NFS mount it reads the directory through where that
+    mount caches lookups (`cached_lookups`), which may hide a file another host wrote."""
+
+    seen: bool
+    cached: str | None
+
+
 def seen_by_every_process(directory: str) -> list[bool]:
     """Whether each process of the pool, in rank order, finds a file process 0 writes in the local
     `directory` (made if absent): whether they all read it as one directory, on a filesystem they
-    share, rather than each on a disk of its own."""
-    return together("the shared directory's look", lambda: _seen(directory))
+    share, rather than each on a disk of its own (`looked_by_every_process`)."""
+    return [look.seen for look in looked_by_every_process(directory)]
 
 
-def _seen(directory: str) -> list[bool]:
+def looked_by_every_process(directory: str) -> list[Look]:
+    """What each process of the pool, in rank order, finds of a file process 0 writes in the local
+    `directory` (made if absent): whether it sees it, and the mount it reads it through that caches
+    lookups."""
+    return [Look(*look) for look in together("the shared directory's look", lambda: _seen(directory))]
+
+
+def cached_lookups(directory: str, mounts: str = "/proc/mounts") -> str | None:
+    """The mount point of the NFS mount `directory` lies on (Linux's `mounts`, by the longest mount point
+    that holds its real path) where it caches lookups, as an NFS client does unless mounted
+    `lookupcache=none`: a name it looked up and found absent reads as absent until the cache ages, whatever
+    another host has written since (row 21655: a peer missed the mark process 0 wrote, and a run's first
+    save, two hours in, refused the directory as unshared); None for any other mount, or off Linux."""
+    if not sys.platform.startswith("linux"):
+        return None
+    real = os.path.realpath(directory)
+    with open(mounts) as table:
+        held = [line.split() for line in table]
+    # A mount point's spaces are written as octal escapes.
+    found = [(fields[1].replace("\\040", " "), fields[2], fields[3].split(",")) for fields in held]
+    holding = [mount for mount in found
+               if real == mount[0] or real.startswith(mount[0].rstrip("/") + "/")]
+    point, kind, options = max(holding, key=lambda mount: len(mount[0]))
+    return point if kind.startswith("nfs") and "lookupcache=none" not in options else None
+
+
+def _seen(directory: str) -> list[list]:
     mark = os.path.join(directory, f".dew-shared-{broadcast_from_process_zero(os.urandom(8).hex())}")
 
     def written() -> None:
@@ -157,27 +193,44 @@ def _seen(directory: str) -> list[bool]:
     # Process 0's write agreed, so a write it cannot make (a read-only or full disk) raises on every
     # process rather than leaving them waiting for a mark that never lands (row 12176); its removal alike.
     agreed("the shared directory's mark", written)
-    _revalidated(directory)
-    seen = from_every_process(os.path.exists(mark))
+    seen = from_every_process([_sees(mark, directory), cached_lookups(directory)])
     agreed("the shared directory's mark removed",
            lambda: os.remove(mark) if jax.process_index() == participants()[0] else None)
     return seen
 
 
+def _sees(mark: str, directory: str) -> bool:
+    """Whether this process finds `mark` in `directory`, looked for past a revalidation of the directory
+    (`_revalidated`), and again past a second where the first missed it: a client's lookup of a name it
+    cached absent can outlive one listing."""
+    _revalidated(directory)
+    if os.path.exists(mark):
+        return True
+    _revalidated(directory)
+    return os.path.exists(mark)
+
+
 def _revalidated(directory: str) -> None:
-    """`directory` and every directory above it opened, from the root down: an NFS client checks a directory's
-    attributes against its server's at its open (close-to-open consistency) and, where it changed, looks its
-    names up again, so a lookup it cached before the directory was moved aside and another made under its
-    path, or before a file was written in it, is not read in place of the server's (a run directory moved
-    and remade on the server: a peer read the old one until remounted with `lookupcache=none`). A
-    directory it may not open is passed: the lookup below reads it as it stands."""
+    """`directory` and every directory above it listed, from the root down: an NFS client reads a directory's
+    entries from its server at a listing (`READDIR`), which drops the names it cached absent there, where
+    opening it alone checks its attributes and keeps them (row 21655: a peer, mounted with the default
+    `lookupcache=all`, missed the mark process 0 wrote), so a lookup it cached before the directory was
+    moved aside and another made under its path, or before a file was written in it, is not read in place of
+    the server's. A listing that finds the directory gone or its handle stale (`ENOENT`, `ESTALE`) is made
+    once more, the lookup of it renewed by the first; a directory it may not list is passed, as one still
+    gone: the lookup below reads it as it stands."""
     path = os.path.abspath(directory)
     for depth in range(1, len(path.split(os.sep)) + 1):
         ancestor = os.sep.join(path.split(os.sep)[:depth]) or os.sep
-        try:
-            os.close(os.open(ancestor, os.O_RDONLY | os.O_DIRECTORY))
-        except OSError as unopened:
-            _log.debug("the shared directory's ancestor %s is not revalidated: %s", ancestor, str(unopened))
+        for again in (False, True):
+            try:
+                os.listdir(ancestor)
+            except OSError as unlisted:
+                if not again and unlisted.errno in (errno.ENOENT, errno.ESTALE):
+                    continue
+                _log.debug("the shared directory's ancestor %s is not revalidated: %s", ancestor,
+                           str(unlisted))
+            break
 
 
 def agreed[T](phase: str, operation: Callable[[], T]) -> T:
