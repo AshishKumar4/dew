@@ -210,7 +210,7 @@ def test_check_1_reads_a_discrete_leaf_in_its_own_representation():
     truth and the reference hold, which Dew's arm holds as 2^53 + 1 (float64 rounds both to 2^53), fails
     Dew's arm, where its own exact value passes; and the exact difference reaches the evidence, two leaves
     one apart holding a squared error of one."""
-    from dew.parity import _error_rows
+    from dew.parity_rows import _error_rows
 
     big = np.int64(2**53)
     [(log_mse, *_)] = _error_rows([np.asarray([big + 1])], [np.asarray([big])], xp=np)

@@ -147,7 +147,6 @@ from dew.parity import (
     NARROW_FACTORS as NARROW_FACTORS,
     PARITY,
     RECORDED_KINDS,
-    RESOLUTION,
     ROW_FACTOR as ROW_FACTOR,
     SIZING_FROM,
     UPPER_TAIL,
@@ -168,7 +167,6 @@ from dew.parity import (
     _example_worst_rows,
     _interval,
     _judged_leaves,
-    _LaidTruths,
     _leaf_paths,
     _pooled,
     _prepared,
@@ -182,6 +180,7 @@ from dew.parity import (
     recorded_kinds,
     still_undecided,
 )
+from dew.parity_rows import RESOLUTION, _LaidTruths
 from dew.parity_stages import REDRAW, looks, staged_units
 from dew.telemetry.compiles import Compiles
 

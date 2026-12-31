@@ -2004,8 +2004,8 @@ def owned_constructs(module: Module) -> Iterator[Finding]:
     for line, col, code, message in owned_rules.owned(module.relative, module.package, module.scoped):
         yield Finding(module.relative, line, col, code, message)
 
-GATE = frozenset({"tests/reference_error.py", "src/dew/parity.py", "tests/op_certificates.py",
-                  "tests/certified.py",
+GATE = frozenset({"tests/reference_error.py", "src/dew/parity.py", "src/dew/parity_rows.py",
+                  "tests/op_certificates.py", "tests/certified.py",
                   "tests/residual_orders.py",
                   "tests/selection_margins.py", "tests/test_selection_margins.py",
                   "tests/test_reference_error.py", "tests/test_op_certificates.py",

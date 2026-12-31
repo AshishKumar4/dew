@@ -42,12 +42,12 @@ from dew.parity import (
     example_worst,
     leaf_summaries,
     log_errors,
-    log_mean_square,
     modelled_heavy_masks,
     recorded_kinds,
     rows_summary,
     seeds_resolving,
 )
+from dew.parity_rows import log_mean_square
 from dew.parity_stages import staged_units
 
 __all__ = ["merge_shards", "provenance", "record_case", "record_distances", "record_logits",
