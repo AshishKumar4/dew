@@ -512,7 +512,8 @@ def test_a_calls_validity_by_query_head_keeps_its_heads_split_beside_its_laid_do
     valid = jnp.asarray(rng.random((rows, heads, length)) < 0.8)
 
     def read(documents, valid):
-        return attention_masks.visibility_mask(length, length, True, None, segment_ids=documents,
+        return attention_masks.visibility_mask(length, length, causal=True, sliding_window=None,
+                                               segment_ids=documents,
                                                key_value_seq_lengths=jnp.int32(12), key_valid=valid)
 
     alone = read(documents, valid)
