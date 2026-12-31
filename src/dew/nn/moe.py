@@ -1617,6 +1617,29 @@ def _dispatch_local(project, x, indices, parameters, input_weights, initial, siz
                                dropped=dropped, initial=initial)
 
 
+def _dispatch_inner[Parameters](
+        exchanging: bool, combined: bool, experts: Sequence, stored: Sequence,
+        project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected], *,
+        groups: int, axes: tuple[str, ...], output_dtype: Dtype, capacity: int | None,
+        gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None,
+        wire: str | None, wire_dtype: Dtype | None) -> Callable:
+    """Select the per-device dispatch body and validate exchange expert ownership."""
+    if not exchanging:
+        return functools.partial(_sorted_locally, project, num_experts=groups,
+                                 gathered_project=gathered_project, combined=combined,
+                                 dropped=capacity is not None)
+    if any(own_split(entry, axes) is None for entry in experts):
+        raise LayoutRefused(
+            f"exchange dispatch holds each device's own experts, so every expert parameter splits its expert "
+            f"dimension over the exchange's axes {axes}, or a leading part of them and sums over the rest; "
+            f"the rule table places them {stored}")
+    shared = {"num_experts": groups, "axes": axes, "output_dtype": output_dtype,
+              "capacity": capacity, "wire": wire, "wire_dtype": wire_dtype}
+    if combined:
+        return functools.partial(_exchange_combined, project, gathered_project=gathered_project, **shared)
+    return functools.partial(_exchange_shard, project, **shared)
+
+
 def _dispatched[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
         x: jax.Array, indices: jax.Array | tuple[jax.Array, jax.Array], parameters: Parameters,
@@ -1669,28 +1692,9 @@ def _dispatched[Parameters](
     # Each leaf's narrowest read, a bank's the dispatch's compute dtype (`expert_bank`).
     reads = [output_dtype if expert_bank(axes) else None for axes in parameter_axes]
     owned = [num_experts // shards if exchanging and over_experts(axes) else None for axes in parameter_axes]
-    if exchanging:
-        # A device projects its own experts: a bank split over the exchange's axes as it is, or over a leading
-        # part of them and held whole over the rest with its sum over them still to take (a gathered loop's
-        # copy), read at its own experts (`own_split`).
-        if any(own_split(entry, axes) is None for entry in experts):
-            raise LayoutRefused("exchange dispatch holds each device's own experts, so every expert "
-                                f"parameter splits its expert dimension over the exchange's axes {axes}, "
-                                "or a leading part of them and sums over the rest; the rule table places "
-                                f"them {stored}")
-        # A combined dispatch's tokens each sent once to each shard holding any of its experts, its slots
-        # summed there (`_exchange_combined`); any other's slots each sent (`_exchange_shard`).
-        inner = (functools.partial(_exchange_combined, project, num_experts=groups, axes=axes,
-                                   output_dtype=output_dtype, capacity=capacity,
-                                   gathered_project=gathered_project, wire=wire, wire_dtype=wire_dtype)
-                 if combined else
-                 functools.partial(_exchange_shard, project, num_experts=groups, axes=axes,
-                                   output_dtype=output_dtype, capacity=capacity,
-                                   wire=wire, wire_dtype=wire_dtype))
-    else:
-        inner = functools.partial(_sorted_locally, project, num_experts=groups,
-                                  gathered_project=gathered_project, combined=combined,
-                                  dropped=capacity is not None)
+    inner = _dispatch_inner(exchanging, combined, experts, stored, project, groups=groups, axes=axes,
+                            output_dtype=output_dtype, capacity=capacity, gathered_project=gathered_project,
+                            wire=wire, wire_dtype=wire_dtype)
     # Every device holds every row where no axis larger than one splits them: its slots are the routing's
     # whole, and the routing's counts its groups' sizes (`expert_dispatch`'s `sizes`).
     counted = sizes if not exchanging and _all_rows(routing) else None
@@ -1965,12 +1969,11 @@ def _combined_round_rows[Parameters](
         rows: jax.Array | formats.MxFp8, slot_index: jax.Array, within: jax.Array,
         groups: jax.Array, expert_ids: jax.Array, parameters: Parameters,
         by: jax.Array | None) -> Projected:
-    """Run one combined exchange round's expert projection via `MxFp8`, `WeighsHidden`, `Gathered`, or
-    plain `_routes` depending on what the projection accepts."""
+    """Run one combined exchange round's expert projection for `rows`."""
     if isinstance(rows, formats.MxFp8):
         assert isinstance(project, AcceptsMxFp8)
-        slotted = formats.MxFp8(rows.codes[slot_index], rows.scales[slot_index])
-        return project(slotted, groups, expert_ids, parameters)
+        return project(formats.MxFp8(rows.codes[slot_index], rows.scales[slot_index]),
+                       groups, expert_ids, parameters)
     if by is not None:
         assert isinstance(project, WeighsHidden)
         return project(Gathered(rows, slot_index, None, by_token=within, weights=by),
