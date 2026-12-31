@@ -555,6 +555,76 @@ def test_a_kept_read_lets_its_lock_go_to_a_save_landed_through_another_name_of_i
     assert not thread.is_alive() and found == [2, 3], found
 
 
+def test_a_local_save_whose_directory_its_submission_cannot_identify_is_refused_before_its_write(
+        tmp_path, monkeypatch):
+    """Inside a kept read of a run's local saves, another handle's save whose submission cannot read its
+    directory's identity (`_identified` failing with an I/O error) is refused before its writer is handed
+    the save: it raises, its wait settles at once, the read's lock no writer waits on, and the read finds the
+    step before it (the review of row 21616's fix: the directory read after the writer was handed the save,
+    whose landing then let go of nothing and waited on the read's lock)."""
+    from dew.checkpoints import _local
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "local"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    read = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "local"), local_every=1)
+    outcome = []
+
+    def unidentified(directory: str):
+        raise OSError(errno.EIO, f"Input/output error reading {directory}")
+
+    def around_a_refused_save() -> None:
+        outcome.append(read.latest)
+        with monkeypatch.context() as patched:
+            patched.setattr(_local, "_identified", unidentified)
+            with pytest.raises(OSError):
+                writer.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+        writer.wait()
+        outcome.append(read.latest)
+
+    thread = threading.Thread(target=lambda: read.standing(around_a_refused_save), daemon=True)
+    thread.start()
+    thread.join(120)
+    assert not thread.is_alive() and outcome == [2, 2], outcome
+
+
+def test_a_local_save_its_disk_had_no_room_for_is_skipped_though_clearing_its_write_failed_once(
+        tmp_path, monkeypatch):
+    """A local save whose writer finds its disk short of room (ENOSPC as it publishes), the first clearing
+    of its partial write failing with an I/O error: that wait raises the clearing's failure, and the next
+    skips the step, the want of room kept from the first (the review of row 21615's fix: the writer states
+    its failure once, and the clearing before it was kept left the next wait to read the write landed)."""
+    from dew.checkpoints import _local
+    from dew.checkpoints._local import Published
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "local"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    clearing, failed = _local.cleared, []
+
+    async def full(path) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def clearing_once(directory: str) -> None:
+        if not failed:
+            failed.append(directory)
+            raise OSError(errno.EIO, f"Input/output error clearing {directory}")
+        clearing(directory)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Published, "finalize", full)
+        patched.setattr(_local, "cleared", clearing_once)
+        writer.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+        with pytest.raises(OSError):
+            writer.wait()
+        writer.wait()
+    assert [skip.step for skip in writer.skips] == [3] and writer.latest == 2, writer.skips
+
+
 def test_a_read_of_a_local_directory_standing_absent_lists_no_save_a_first_publication_made_after(
         tmp_path, monkeypatch):
     """A handle whose local directory does not stand as its read takes the directory's lock lists none of its
