@@ -143,26 +143,25 @@ def ruled_product(rows: jax.Array, matrices: jax.Array, group_sizes: jax.Array, 
     # tiles of a group's rows taken in it.
     places = _PLACES.get()
 
-    # Qwix's provider, intercepting JAX's ragged dot, takes the rows' places beside JAX's options.
+    # Qwix's provider, intercepting JAX's ragged dot, takes the rows' places and the manual axes they are
+    # split over beside JAX's options.
     intercepted: Callable[..., jax.Array] = jax.lax.ragged_dot
+    # An expert's rows on every device the dispatch split them over but its exchange's, whose devices hold
+    # other experts: each statistic over them all, as a Dense's over its batch.
+    over = tuple(axis for axis in rows_split() if axis not in exchanged())
 
     def product(rows: jax.Array, matrices: jax.Array, group_sizes: jax.Array,
                 *places: jax.Array) -> jax.Array:
-        ordinals = {"row_ordinals": places[0]} if places else {}
+        stated = {**({"row_ordinals": places[0]} if places else {}),
+                  **({"rows_split_over": over} if over else {})}
         return intercepted(rows, matrices, group_sizes, precision=precision, preferred_element_type=work,
-                           **ordinals)
-
-    from qwix import rows_split_over
+                           **stated)
 
     operands = (jnp.where(held, jnp.asarray(rows, compute), 0), jnp.asarray(matrices, compute), group_sizes,
                 *(() if places is None else (places,)))
     placed = ragged_placement(((rows, 0), (matrices, -1)), group_sizes)
-    # An expert's rows on every device the dispatch split them over but its exchange's, whose devices hold
-    # other experts: each statistic over them all, as a Dense's over its batch.
-    over = tuple(axis for axis in rows_split() if axis not in exchanged())
     if placed is None:
-        with rows_split_over(over):
-            sums = product(*operands)
+        sums = product(*operands)
     else:
         # On a mesh with Explicit axes JAX infers no ragged dot's placement, and the rule's products (its
         # gradients' and its scales' among them) state none: they run with those axes automatic, each
@@ -170,8 +169,7 @@ def ruled_product(rows: jax.Array, matrices: jax.Array, group_sizes: jax.Array, 
         ambient = jax.sharding.get_abstract_mesh()
         mesh = ambient if not ambient.empty else (
             placed.mesh.abstract_mesh if isinstance(placed.mesh, jax.sharding.Mesh) else placed.mesh)
-        with (jax.sharding.use_abstract_mesh(mesh) if ambient.empty else contextlib.nullcontext(),
-              rows_split_over(over)):
+        with jax.sharding.use_abstract_mesh(mesh) if ambient.empty else contextlib.nullcontext():
             sums = jax.sharding.auto_axes(axes=mesh.explicit_axes,
                                           out_sharding=placed if ambient.empty else placed.spec)(product)(
                 *operands)
