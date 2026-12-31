@@ -225,7 +225,9 @@ def test_a_decision_loss_weighing_its_passes_is_each_pass_models_loss_at_its_wei
     step = Step(jnp.asarray(0), jax.random.key(0), None)
     draw = drawn(weighed.init)
     (variables,) = draw(0)
-    stats, _ = weighed.loss(variables, batch, step)
+    # Compiled as the step runs it: called eagerly, its every operation compiled apart (a thousand compiles,
+    # 80 s of the site's first run on a CPU).
+    stats, _ = jax.jit(lambda variables: weighed.loss(variables, batch, step))(variables)
     assert float(stats.terms[1].total) > 0.0, "the group's divergence has support"
 
     def loss_of(objective):
