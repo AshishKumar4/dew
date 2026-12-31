@@ -41,7 +41,7 @@ from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.norm_swiglu import DTYPES
 from dew.nn.kernels.row_maps import mesh_anchor, whole_rows, whole_rows_plan
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.precision import rms_statistics, widened
+from dew.nn.precision import EXACT_FLOAT32, rms_statistics, widened
 from dew.nn.sharding import (
     Replicas,
     explicit_placement,
@@ -419,8 +419,8 @@ def contract_query_cotangents(
     need_q: bool, need_w: bool, grouped: bool = False,
 ) -> tuple[jax.Array | None, jax.Array | None]:
     """Contract accumulated scoring cotangent `q_acc` (`[tile, width]`) into `(q_bar, w_bar)` for grouped
-    (`sum(q_acc, axis=0)`) or per-token (`w_c.T @ q_acc` and `q_acc @ queries.T`) modes; shared by
-    `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
+    (`sum(q_acc, axis=0)`) or per-token (`w_c.T @ q_acc` and `q_acc @ queries.T` at `EXACT_FLOAT32`) modes;
+    shared by `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
     width = queries.shape[-1]
     if grouped:
         q_bar = (None if not need_q else
@@ -428,10 +428,10 @@ def contract_query_cotangents(
         return q_bar, None
     q_bar = (None if not need_q else
              jnp.zeros_like(queries) if q_acc is None
-             else jnp.matmul(w_c.T, q_acc, preferred_element_type=wide))
+             else jnp.matmul(w_c.T, q_acc, precision=EXACT_FLOAT32, preferred_element_type=wide))
     w_bar = (None if not need_w else
              jnp.zeros_like(w_c) if q_acc is None
-             else jnp.matmul(q_acc, queries.T, preferred_element_type=wide))
+             else jnp.matmul(q_acc, queries.T, precision=EXACT_FLOAT32, preferred_element_type=wide))
     return q_bar, w_bar
 
 
@@ -474,7 +474,8 @@ def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
     pre = 0 if fixed_scores is None else fixed_scores.shape[-1]
     d_fixed = None if fixed_scores is None else d_scores[:, :pre].astype(fixed_scores.dtype)
     d_scores_grouped = d_scores.reshape(rows_a, read.per, read.n).sum(axis=1)
-    known_bar = None if known is None else weights.T @ d_scores_grouped
+    known_bar = (None if known is None else jnp.matmul(
+        weights.T, d_scores_grouped, precision=EXACT_FLOAT32, preferred_element_type=wide))
     tail_n = read.n - pre
     if tail_n > 0:
         d_tail = d_scores[:, pre:]
@@ -496,7 +497,7 @@ def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
         (queries_bar, starts_bar), (source_bars, w_bar_core) = over_row_tiles(
             pull_tok, (tuple(sources), weights, coeff_dot, coeff_rms, d_normed, stream_rms_inv))
     else:
-        q_mix = jnp.matmul(weights, queries, preferred_element_type=wide)
+        q_mix = knot_mix(weights, queries)
         if rows_a == 1:
             def pull_1d(rowed):
                 tile_sources, cd_c, cr_c, dn_c, sri_c = rowed
@@ -533,10 +534,13 @@ def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
             source_bars, q_acc, starts_bar = _adapted_tile_body(
                 sources, q_mix, starts, coeff_dot, coeff_rms, d_normed, stream_rms_inv, wide=wide, pre=pre)
             d_q_mix = jnp.zeros((rows_a, width), wide) if q_acc is None else q_acc
-        queries_bar = jnp.matmul(weights.T, d_q_mix, preferred_element_type=wide)
-        w_bar_core = jnp.matmul(d_q_mix, queries.T, preferred_element_type=wide) if weighed else None
-    weights_bar = (w_bar_core + (0 if known is None else d_scores_grouped @ known.T)
-                   if w_bar_core is not None else jnp.zeros_like(weights))
+        queries_bar = jnp.matmul(weights.T, d_q_mix, precision=EXACT_FLOAT32, preferred_element_type=wide)
+        w_bar_core = (jnp.matmul(d_q_mix, queries.T, precision=EXACT_FLOAT32, preferred_element_type=wide)
+                      if weighed else None)
+    weights_bar = (
+        w_bar_core + (0 if known is None else jnp.matmul(
+            d_scores_grouped, known.T, precision=EXACT_FLOAT32, preferred_element_type=wide))
+        if w_bar_core is not None else jnp.zeros_like(weights))
     starts_out = starts_bar.reshape(1, read.n)
     found = (
         tuple(source_bars), weights_bar.astype(weights.dtype), queries_bar.astype(queries.dtype),
@@ -813,11 +817,12 @@ def _flat_mixer(weights: jax.Array, per: int, wide, device_rows: int) -> Callabl
 
 def _knots_mixed(weights: jax.Array, table: jax.Array, device_rows: int) -> jax.Array:
     """`[R_a, r]` weights' mixes `[R_a, k]` of a `[r, k]` table's rows, for a read of `device_rows` rows a
-    device (`_source_rows`): its product, or a decode step's few rows' own arithmetic, as
-    `xla_products.small_product` decides."""
+    device (`_source_rows`): its product at `EXACT_FLOAT32` (knot-table interpolation never narrows under a
+    bf16 matmul preset), or a decode step's few rows' own arithmetic, as `xla_products.small_product`
+    decides."""
     from dew.nn.kernels.xla_products import small_product
 
-    return small_product("...r,rk->...k", weights, table, tokens=device_rows)
+    return small_product("...r,rk->...k", weights, table, precision=EXACT_FLOAT32, tokens=device_rows)
 
 
 def _source_rows(sources) -> int:
@@ -1141,7 +1146,9 @@ def _rime_reverse(read: _Read, operands: _Operands, cotangent, *, weighed: bool)
     d_bias = None if bias is None else jnp.sum(next(found), axis=0).reshape(bias.shape).astype(bias.dtype)
     weights_rows = _expanded(read, weights.astype(jnp.float32))
     # Each row's known scores' cotangent, summed into each knot's by the weights that mixed it.
-    d_known = None if known is None else (weights_rows.T @ next(found)).astype(known.dtype)
+    d_known = (None if known is None else jnp.matmul(
+        weights_rows.T, next(found), precision=EXACT_FLOAT32,
+        preferred_element_type=jnp.float32).astype(known.dtype))
     d_partial = () if partial is None else (Partial(next(found), next(found)),)
     d_weights = (jnp.sum(next(found).reshape(weights.shape[0], read.per, read.r), axis=1) if weighed
                  else jnp.zeros_like(weights))

@@ -1666,6 +1666,65 @@ def test_knot_mix_preserves_arbitrary_leading_and_trailing_explicit_axes():
                and ({collective(op.op), *map(collective, op.fused)} & {"all-gather"})]
     assert not gathers, gathers
 
+    # Row 21544: `adapted_read` & `mixed_sources` knot interpolation and table/query/weight adjoints stay
+    # FP32 (`knot_mix` + `EXACT_FLOAT32` contractions) under a narrowing matmul preset.
+    from dew.nn import attention_residuals
+    from dew.nn.numerics import Numerics
+
+    narrow = Numerics(matmul=jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
+    exact = Numerics(matmul="highest")
+    width, n_src, knots, rank = 32, 2, 3, 4
+    # Nonzero non-BF16-exact `queries`, `bias`, `at`, and cancelling batch cotangents `[+100.3, -100.0]`
+    # exercise forward knot interpolation (`knot_mix`) and table/query/weight adjoints (`d_queries`, `d_bias`,
+    # `d_at`): narrowing `100.3 -> 100.5` causes >60% cancellation error in forward and backward alike.
+    starts = jnp.array([0.3, 0.7], jnp.float32)
+    queries = jnp.broadcast_to(jnp.array([100.3, -100.0, 0.3], jnp.float32)[:, None], (knots, width))
+    bias = jnp.broadcast_to(
+        jnp.array([[100.3, -100.0], [-100.0, 100.3], [0.3, -0.3]], jnp.float32)[:, :, None],
+        (knots, n_src, width),
+    )
+    a_m = jnp.zeros((knots, width, rank), jnp.bfloat16)
+    b_m = jnp.zeros((knots, rank, width), jnp.bfloat16)
+    s0_row = jnp.linspace(0.5, 1.5, width, dtype=jnp.bfloat16)
+    s1_row = jnp.linspace(-1.2, 0.8, width, dtype=jnp.bfloat16)
+
+    for batch, at_vals, batch_w in (
+        (1, np.array([[[0.3, 0.3, 0.4]]], np.float32), np.array([1.3], np.float32)),
+        (2, np.array([[[0.3, 0.3, 0.4]], [[0.3, 0.3, 0.4]]], np.float32),
+         np.array([100.3, -100.0], np.float32)),
+        (2, np.broadcast_to(np.array([[[0.3, 0.3, 0.4]], [[0.3, 0.3, 0.4]]], np.float32), (2, 4, knots)),
+         np.array([100.3, -100.0], np.float32)),
+    ):
+        srcs = (jnp.broadcast_to(s0_row, (batch, 4, width)), jnp.broadcast_to(s1_row, (batch, 4, width)))
+        at_arr = jnp.asarray(at_vals, jnp.float32)
+        loss_w = (jnp.asarray(batch_w, jnp.float32)[:, None, None]
+                  * jnp.linspace(0.7, 1.3, 4, dtype=jnp.float32)[None, :, None]
+                  * jnp.linspace(0.8, 1.2, width, dtype=jnp.float32)[None, None, :])
+
+        def shifted_loss(s_in, a_in, q_in, b_in, *, _lw=loss_w):
+            tables = attention_residuals.ReadTables(
+                queries=q_in, bias=b_in, adapter_a=a_m, adapter_b=b_m)
+            out = attention_residuals._adapted_shift(
+                s_in, a_in, None, starts, tables, None, norm_eps=1e-6, scaled=True)
+            return jnp.sum(out.astype(jnp.float32) * _lw), out
+
+        with generation.assumed("sm103"), generation.run_precision(narrow):
+            (got_l, got_o), got_g = jax.jit(
+                jax.value_and_grad(shifted_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+                    srcs, at_arr, queries, bias)
+        with generation.assumed("sm103"), generation.run_precision(exact):
+            (ref_l, ref_o), ref_g = jax.jit(
+                jax.value_and_grad(shifted_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+                    srcs, at_arr, queries, bias)
+        assert bool(np.any(np.asarray(ref_g[2])))
+        assert bool(np.any(np.asarray(ref_g[3])))
+        assert_rows_near(np.asarray(got_o, np.float32).reshape(-1, width),
+                         np.asarray(ref_o, np.float32).reshape(-1, width),
+                         f"adapted_shift bf16_bf16_f32 B={batch} out", scaled=2e-2)
+        assert_rows_near(np.asarray([[got_l]], np.float32), np.asarray([[ref_l]], np.float32),
+                         f"adapted_shift bf16_bf16_f32 B={batch} loss", scaled=2e-2)
+        _assert_leaves_near(got_g, ref_g, f"adapted_shift bf16_bf16_f32 B={batch} grad", scaled=2e-2)
+
 
 def _assert_leaves_near(got, ref, label: str, *, scaled: float) -> None:
     for pos, (got_leaf, ref_leaf) in enumerate(
