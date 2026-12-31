@@ -15,7 +15,7 @@ from flax.typing import PrecisionLike
 
 from dew._rime.composites import packing
 from dew.nn import precision as arithmetic
-from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
+from dew.nn.derivatives import Realization, Statement, bind, contracted, straight_through, surrogate
 from dew.nn.kernels import gemm, gemm_words
 from dew.nn.kernels._gemm.factored import factored
 from dew.nn.kernels.formats import TERNARY_GROUP, TernaryWeights, scale_factor, ternary_code_value
@@ -139,8 +139,7 @@ def _declared_product(lhs: jax.Array, weights: TernaryWeights, group_sizes: jax.
     rows = lhs.astype(jnp.float32)
     if quantize_activations:
         codes, peak = _quantize_activations_peak(lhs)
-        held = codes.astype(jnp.float32) * arithmetic.correctly_rounded_divide(
-            peak, jnp.float32(127.0))[:, None]
-        rows = rows + jax.lax.stop_gradient(held - rows)
+        rows = straight_through(rows, codes.astype(jnp.float32) * arithmetic.correctly_rounded_divide(
+            peak, jnp.float32(127.0))[:, None])
     return gemm.gemm(rows, packed_values(weights), group_sizes, compute=jnp.float32, out_dtype=out_dtype,
                      precision=precision)
