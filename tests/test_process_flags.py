@@ -103,6 +103,67 @@ YNN_DEFAULT = "--xla_cpu_experimental_ynn_fusion_type=-individual_dot"
 """Dew's own setting of XLA:CPU's YNNPACK routes (`dew._devices._POLICY`'s)."""
 
 
+_CHECK_LOOP_POLICY_HOLD = (
+    "import json, os, dew, jax; "
+    "from dew._devices import APPLIED, flags_hold, run_flag, xla_flag; "
+    "print(json.dumps([os.environ.get(APPLIED), xla_flag('xla_gpu_enable_command_buffer'), "
+    "run_flag('xla_gpu_enable_command_buffer'), "
+    "flags_hold('--xla_gpu_enable_command_buffer=+WHILE'), "
+    "flags_hold('--xla_gpu_enable_command_buffer=-WHILE --xla_gpu_enable_command_buffer=+WHILE')]))"
+)
+
+
+def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_applied: str) -> None:
+    """Verify non-CUDA children skip `+WHILE`, strip inherited Dew-tagged `+WHILE` from both `XLA_FLAGS` and
+    `_UNPARSED` (`flags_hold` after `import jax`), and preserve unmarked pins and later caller overrides."""
+    for override in (
+        {"JAX_PLATFORMS": "cpu"},
+        {"JAX_PLATFORMS": "rime_cuda,cpu"},
+        {"JAX_PLATFORMS": "tpu"},
+        {"CUDA_VISIBLE_DEVICES": ""},
+        {"CUDA_VISIBLE_DEVICES": "-1"},
+    ):
+        child = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True,
+                               env={**env, **override}, cwd=ROOT, check=False)
+        assert child.returncode == 0, (override, child.stderr)
+        got = json.loads(child.stdout.strip().splitlines()[-1])
+        assert got[0] == applied and got[2] is None and got[3] is None, (override, got)
+
+    def _run_hold(extra: dict[str, str]) -> list:
+        child = subprocess.run([sys.executable, "-c", _CHECK_LOOP_POLICY_HOLD], capture_output=True,
+                               text=True, env={**env, **extra}, cwd=ROOT, check=False)
+        assert child.returncode == 0, (extra, child.stderr)
+        return json.loads(child.stdout.strip().splitlines()[-1])
+
+    for override in (
+        {"JAX_PLATFORMS": "tpu"},
+        {"JAX_PLATFORMS": "cpu"},
+        {"JAX_PLATFORMS": "rime_cuda,cpu"},
+        {"CUDA_VISIBLE_DEVICES": ""},
+    ):
+        assert _run_hold({
+            **override, "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE",
+            "DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer",
+        }) == [applied, None, None, False, False], override
+    assert _run_hold({
+        "JAX_PLATFORMS": "tpu", "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE",
+    }) == [applied, "+WHILE", "+WHILE", True, False]
+    repeated = ("--xla_gpu_enable_command_buffer=+WHILE --xla_gpu_enable_command_buffer=-WHILE "
+                "--xla_gpu_enable_command_buffer=+WHILE")
+    assert _run_hold({
+        "JAX_PLATFORMS": "tpu", "XLA_FLAGS": repeated,
+        "DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer",
+    }) == [applied, "+WHILE", "+WHILE", True, True]
+    assert _run_hold({
+        "XLA_FLAGS": repeated, "DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer",
+    }) == [want_applied, "+WHILE", "+WHILE", True, True]
+    assert _run_hold({
+        "JAX_PLATFORMS": "tpu",
+        "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE --xla_gpu_enable_command_buffer=-CUBLAS",
+        "DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer",
+    }) == [applied, "-CUBLAS", "-CUBLAS", False, False]
+
+
 @pytest.mark.parametrize(("given", "applied", "named"), [
     ("", "xla_allow_excess_precision xla_cpu_experimental_ynn_fusion_type xla_gpu_enable_libnvjitlink", None),
     (YNN_DEFAULT, "xla_allow_excess_precision", "-individual_dot")])
@@ -113,7 +174,7 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
     identical flag a caller exported read as Dew's, and a program's options turned every YNNPACK fusion
     off). CUDA graph loop capture (`+WHILE`) applies only when opening XLA CUDA (`opens_cuda`), records its
     provenance in `APPLIED` so child processes distinguish it from an explicit pin, and stays off under
-    `JAX_PLATFORMS=cpu`, `rime_cuda,cpu`, or `tpu` (rows 21577, 21637)."""
+    `JAX_PLATFORMS=cpu`, `rime_cuda,cpu`, or `tpu` (rows 21577, 21637, 21659)."""
     from dew._devices import cuda_plugin
 
     py_paths = [str(ROOT / "src")]
@@ -141,28 +202,7 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
     assert json.loads(done.stdout.strip().splitlines()[-1]) == [
         want_applied, named, loops, loops_run, *provider]
     if not given:
-        for override in (
-            {"JAX_PLATFORMS": "cpu"},
-            {"JAX_PLATFORMS": "rime_cuda,cpu"},
-            {"JAX_PLATFORMS": "tpu"},
-            {"CUDA_VISIBLE_DEVICES": ""},
-            {"CUDA_VISIBLE_DEVICES": "-1"},
-        ):
-            child = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True,
-                                   env={**env, **override}, cwd=ROOT, check=False)
-            assert child.returncode == 0, (override, child.stderr)
-            got = json.loads(child.stdout.strip().splitlines()[-1])
-            assert got[0] == applied and got[2] is None and got[3] is None, (override, got)
-        # Inheriting Dew's own `+WHILE` + `APPLIED` into a TPU child still reads `run_flag(...) is None`.
-        inherited = {
-            **env, "JAX_PLATFORMS": "tpu",
-            "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE",
-            "DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer",
-        }
-        child = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True,
-                               env=inherited, cwd=ROOT, check=False)
-        assert child.returncode == 0, child.stderr
-        assert json.loads(child.stdout.strip().splitlines()[-1])[3] is None
+        _check_cuda_loop_policy_children(env, applied, want_applied)
 
 
 DISPATCH = """
