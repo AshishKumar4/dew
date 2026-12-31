@@ -396,6 +396,13 @@ COUNTER = "dew.corpus_counts"
 PASS = "dew.pass"
 """The pass of indexed rows a stream reads in its position (`dew.data.passes.IndexedStream`): from 0, which a
 position before it was named holds."""
+ENDLESS = "dew.endless"
+"""In place of its pass (`PASS`), where a stream's indexed rows never end, as Grain's repeat states them
+(`sys.maxsize` rows): they have no later pass, a repeat of them being the read itself
+(`dew.data.lowering._repeated`), so a lazy reader holding open a part that reads them (a training mix's
+member, whose share its read repeats) reads it on, whole, where it reached, at a repeat reading each pass as
+its own (`rewound`). A later pass of them, `sys.maxsize` places on, read the first pass's draws again behind
+a row or two of another (row 21235's review: a cut mix repeated read its members' first passes again)."""
 READ = "dew.read"
 """In the position of a reader that opens its parts as it reads them, a lazy reader (a mix's member,
 `_MixRead`; a sequential read's places, `dew.data.shards._SequentialIterator`), the passes of indexed rows
@@ -412,13 +419,22 @@ lists and tuples (a named tuple's among them) its passes of indexed rows and its
 read out of; every other part is the iterator's own, kept as it is."""
 
 
+def passed(number: int, *, endless: bool) -> dict[str, int]:
+    """A stream of indexed rows reading their pass `number`, as its position names it: that pass (`PASS`), or,
+    rows that never end (`endless`), none (`ENDLESS`)."""
+    return {ENDLESS: True} if endless else {PASS: number}
+
+
 def reached(state: Parts) -> Parts | None:
     """The passes of indexed rows a position holds (`PASS`), every other part of it left out, the mappings and
-    sequences leading to them kept; a lazy reader's its parts' frontier (`READ`) as it holds it, its open
-    part's among it, forwarded, not copied (a stamped mix reads it at every draw); None where it holds none.
-    The one projection a lazy reader keeps of what each part read, open or ended."""
+    sequences leading to them kept, and a read of rows that never end as such (`ENDLESS`); a lazy reader's
+    its parts' frontier (`READ`) as it holds it, its open part's among it, forwarded, not copied (a stamped
+    mix reads it at every draw); None where it holds none. The one projection a lazy reader keeps of what
+    each part read, open or ended."""
     if isinstance(state, Mapping) and READ in state:
         return {READ: state[READ]} if state[READ] else None
+    if isinstance(state, Mapping) and ENDLESS in state:
+        return {ENDLESS: True}
     if isinstance(state, Mapping):
         kept = {key: part if key == PASS else reached(part) if isinstance(part, Mapping | list | tuple)
                 else None for key, part in state.items()}
@@ -457,6 +473,13 @@ def _placed(state: Parts, passes: Parts) -> Parts:
         return (parts if isinstance(state, list) else state._make(parts) if isinstance(state, _NamedTuple)
                 else tuple(parts))
     return state
+
+
+def _endless(passes: Parts | None) -> bool:
+    """Whether a frontier (`reached`) holds a read of rows that never end (`ENDLESS`)."""
+    parts = passes.values() if isinstance(passes, Mapping) else passes or ()
+    return (isinstance(passes, Mapping) and ENDLESS in passes) or any(
+        _endless(part) for part in parts if isinstance(part, Mapping | list | tuple))
 
 
 def opened[Opened: pygrain.DatasetIterator](reader: Opened, read: Parts | None, advancing: bool) -> Opened:
@@ -1315,10 +1338,15 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object], *,
     counting the corpus, where a restored position replaces its counts. Where the repeat reads each pass
     as its own (`advancing`), the indexed rows under it read the pass after the one `current` holds
     (`PASS`), and a lazy reader under it opens each of its parts afresh past the passes it last reached
-    (`READ`, `ADVANCING`), which it keeps itself, open or ended. Every other part of a position is the
-    iterator's own and is left as `start` has it. A mix's corpus the pass had not opened at its start
-    (`_MixRead`'s `_UNOPENED`) is rewound to that, carrying the position it holds now, open or not, whose
-    counters, every one its stages keep, it takes on as it opens again."""
+    (`READ`, `ADVANCING`), which it keeps itself, open or ended, or, holding open one whose rows never end
+    (`ENDLESS`), reads on where `current` holds it. Every other part of a position is the iterator's own and
+    is left as `start` has it. A mix's corpus the pass had not opened at its start (`_MixRead`'s `_UNOPENED`)
+    is rewound to that, carrying the position it holds now, open or not, whose counters, every one its stages
+    keep, it takes on as it opens again."""
+    read = current.get(READ)
+    if advancing and READ in start and isinstance(read, Mapping | list | tuple) and _endless(read):
+        # Its open part has no later pass: the repeat reads it on, whole, buffers and counts and all.
+        return current
     if advancing and READ in start:
         # A lazy reader: each part opens afresh past what it read, open or ended, as `current` holds it.
         frontier = {READ: current.get(READ), ADVANCING: True}

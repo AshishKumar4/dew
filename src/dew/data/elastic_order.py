@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import collections
 import itertools
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -15,7 +16,7 @@ import grain.python as pygrain
 from dew._records import integer, record
 from dew.batch import Batch
 from dew.data.dataset import IndexedRows
-from dew.data.mixing import PASS
+from dew.data.mixing import PASS, passed
 from dew.data.ordering import PassRows
 from dew.data.storage import MIRRORS, carried_mirrors
 
@@ -70,9 +71,9 @@ class _InputOrder(pygrain.IterDataset):
     worker k mod W, which Grain's interleave of the workers hands on in turn, so group after group
     in order. Its position is the input its next group begins at, so a resume opens its workers
     there (`rows[next:]`) on any count, and the pass of the inputs it reads (`PASS`, `PassRows`), which a
-    repeat reading each pass as its own moves on (`dew.data.mixing.rewound`); `size` is the chain's batch,
-    the same on every topology, so a flat map over it (`_Ungrouped`) finds the group it was inside where it
-    left it."""
+    repeat reading each pass as its own moves on (`dew.data.mixing.rewound`), or, inputs that never end, none
+    (`dew.data.mixing.ENDLESS`); `size` is the chain's batch, the same on every topology, so a flat map over
+    it (`_Ungrouped`) finds the group it was inside where it left it."""
 
     def __init__(self, rows: pygrain.MapDataset, size: int,
                  read: Callable[[pygrain.MapDataset], pygrain.IterDataset], grouping: Grouping):
@@ -106,7 +107,9 @@ class _InputOrderIterator(pygrain.DatasetIterator):
 
     def get_state(self) -> Mapping[str, object]:
         # Beside the next input, what its workers' mirrors did, which their positions carry (row 4339).
-        return {"next_input": self._next, PASS: self._pass, MIRRORS: _workers_mirrors(self._reads)}
+        endless = len(self._ordered.rows) == sys.maxsize
+        return {"next_input": self._next, **passed(self._pass, endless=endless),
+                MIRRORS: _workers_mirrors(self._reads)}
 
     def set_state(self, state: Mapping[str, object]) -> None:
         self.close()

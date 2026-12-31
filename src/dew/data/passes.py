@@ -5,6 +5,7 @@ no row refused where that is certain to repeat."""
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import Sequence, Set
 
 import grain.python as pygrain
@@ -12,7 +13,7 @@ import grain.python as pygrain
 from dew._records import integer
 from dew.data.analysis import _identity, _volatile
 from dew.data.handoff import _Barren
-from dew.data.mixing import PASS, Streak, rewound, sliced
+from dew.data.mixing import PASS, Streak, passed, rewound, sliced
 from dew.data.ordering import PassRows
 from dew.data.pipeline import (
     Artifact,
@@ -93,11 +94,13 @@ class IndexedStream(pygrain.IterDataset):
     (`dew.data.lowering._as_iter`): pass p reads the rows' places from p·len(rows) on, as Grain's repeat of
     indexed rows reads its later passes, each place past the rows' end a later epoch's (a shuffle's draw, a
     random step's), on `options`' threads. Its position is Grain's and the pass (`PASS`), which a repeat
-    reading each pass as its own moves on (`dew.data.mixing.rewound`)."""
+    reading each pass as its own moves on (`dew.data.mixing.rewound`), or, rows that never end, none
+    (`dew.data.mixing.ENDLESS`), whatever slice of them a loading worker reads."""
 
     def __init__(self, rows: pygrain.MapDataset, options: pygrain.ReadOptions):
         super().__init__(rows)
         self._rows, self._options = rows, options
+        self._endless = len(rows) == sys.maxsize
 
     def set_slice(self, selection: slice, sequential_slice: bool = False) -> None:
         """A loading worker's copy cut to its `selection`, as Grain cuts its own read of indexed rows
@@ -110,22 +113,22 @@ class IndexedStream(pygrain.IterDataset):
 
     def __iter__(self) -> pygrain.DatasetIterator:
         view = PassRows(self._rows)
-        return IndexedStreamIterator(view.to_iter_dataset(self._options).__iter__(), view)
+        return IndexedStreamIterator(view.to_iter_dataset(self._options).__iter__(), view, self._endless)
 
 
 class IndexedStreamIterator(pygrain.DatasetIterator):
     """Grain's read of a pass of indexed rows (`IndexedStream`) and its pass, which a restore sets before
     Grain's position, Grain dropping every row it read ahead as it restores."""
 
-    def __init__(self, parent: pygrain.DatasetIterator, view: PassRows):
+    def __init__(self, parent: pygrain.DatasetIterator, view: PassRows, endless: bool):
         super().__init__(parent)
-        self._rows, self._view = parent, view
+        self._rows, self._view, self._endless = parent, view, endless
 
     def __next__(self):
         return next(self._rows)
 
     def get_state(self):
-        return {**self._rows.get_state(), PASS: self._view.number}
+        return {**self._rows.get_state(), **passed(self._view.number, endless=self._endless)}
 
     def set_state(self, state) -> None:
         self._view.number = integer(state.get(PASS, 0), "a pass of indexed rows")

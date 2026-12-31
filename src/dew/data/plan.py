@@ -1101,8 +1101,9 @@ Taken only where such a shuffle stands."""
 
 STREAM_PASSES = "own-epoch"
 """How a repeat of a stream reads the indexed rows under it (`dew.data.passes.Passes`): each pass its own
-pass of them, as a repeat of those rows reads them, a shuffle's draws and a random step's anew, where every
-other step restarts each pass as it started the first (a pack ends each pass with what it holds). A Dew
+pass of them, as a repeat of those rows reads them, a shuffle's draws and a random step's anew, rows that
+never end read on where the last pass left them (`dew.data.mixing.ENDLESS`), where every other step restarts
+each pass as it started the first (a pack ends each pass with what it holds). A Dew
 before it replayed the first pass's draws in every pass, and a read restored to a position that Dew saved,
 which names none, reads on so (`SINCE`). Taken wherever a stream is repeated."""
 
