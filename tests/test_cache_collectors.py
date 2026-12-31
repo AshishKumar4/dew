@@ -204,10 +204,11 @@ def test_joined_foreign_reservation_with_different_routing_facts_publishes_to_co
 
 @pytest.mark.parametrize("answers", [(1, True), ((1,), (True,))], ids=["scalars", "tuples"])
 def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_again(answers):
-    """A program reading a traced fact (`_facts.traced_fact`) under `options.collecting`, the fact reading
-    `1`, then `True`, an equal value of another type, then each again (or tuples holding them): one executable
-    for each type, each computing with its own fact's (an int32 and a bool; row 21717), and a fact answering
-    as it did reusing the one it made, collected, called or under an eager transformation, tracing none."""
+    """A program reading a traced fact (`_facts.traced_fact`), the fact reading `1`, then `True`, an equal
+    value of another type, then each again (or tuples holding them): one executable for each type, each
+    computing with its own fact's (an int32 and a bool; row 21717), and a fact answering as it did again
+    reusing the one it made, tracing none: collected (`options.collecting`), called, under an eager
+    transformation, or warmed for both in one `options.compiled_together` block and again in another."""
     import jax
     import jax.numpy as jnp
 
@@ -222,23 +223,29 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
     def probe_fact():
         return state[0]
 
-    @options.program
-    def read(x):
-        traces.append(state[0])
-        return x, jnp.asarray(probe_fact())
+    def program():
+        @options.program
+        def read(x):
+            traces.append(state[0])
+            return x, jnp.asarray(probe_fact())
 
-    def answered_by(call) -> None:
+        return read
+
+    def answered_by(call, values=(first, other, first, other)) -> list[int]:
         answered, traced = [], []
-        for value in (first, other, first, other):
+        for value in values:
             state[0] = value
             answered.append(str(call(x_in)[1].dtype))
             traced.append(len(traces))
-        # Each answer's first call traces its program; its second, answering as it did, traces none.
-        assert answered == ["int32", "bool", "int32", "bool"] and traced[1] == traced[3], (answered, traced)
+        assert answered == ["int32", "bool", "int32", "bool"][:len(values)], (answered, traced)
+        return traced
 
     x_in = jnp.ones((2,), jnp.float32)
+    read = program()
     with options.collecting() as collected:
-        answered_by(read)
+        traced = answered_by(read)
+    # Each answer's first call traces its program; its second, answering as it did, traces none.
+    assert traced[1] == traced[3], traced
     # One executable for each type, none compiled again as the fact answers as it did.
     assert len(collected) == 2 and len(collected.live) == 2, (collected, collected.live)
     assert [str(executable(x_in)[1].dtype) for executable in collected.values()] == ["int32", "bool"]
@@ -247,4 +254,13 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
         state[0] = value
         called.append(read.executable(x_in))
     assert called[2] is called[0] and called[3] is called[1] and called[1] is not called[0], called
-    answered_by(jax.vmap(read))
+    traced = answered_by(jax.vmap(read))
+    assert traced[1] == traced[3], traced
+    warmed = program()
+    with options.compiled_together():
+        answered_by(warmed, (first, other))
+    before = len(traces)
+    with options.compiled_together():
+        answered_by(warmed, (first,))
+    # Both warmed in one block are kept: a call or another block answering as either did traces neither.
+    assert answered_by(warmed)[-1] == before, traces
