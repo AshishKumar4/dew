@@ -352,7 +352,10 @@ NEXT = {
         {"index": [16, 18, 20, 23]}],
     "labels_left": [{"labels": [[600, 601, 602, 603, 606], [604, 605, 607], [608, 609, 610], [611]]}] * 3,
     "dropped_text": [{"x": [[300, 301, 302, 303, 306], [304, 305, 307], [308, 309, 310], [311]]}] * 3,
-    "unmasked": [{"index": [8, 9, 10, 11]}, {"index": [12, 13, 14, 15]}, {"index": [0, 1, 2, 3]}]}
+    "unmasked": [{"index": [8, 9, 10, 11]}, {"index": [12, 13, 14, 15]}, {"index": [0, 1, 2, 3]}],
+    "drawn_stream": [{"i": [2], "draw": [1020206307]}, {"i": [3], "draw": [1046844838]},
+                     {"i": [0], "draw": [668646694]}, {"i": [1], "draw": [1067426152]},
+                     {"i": [2], "draw": [1020206307]}, {"i": [3], "draw": [1046844838]}]}
 """The batches a main read next of each read past its position (`seen`): main 07214f13f70 a share it drew
 with replacement under its shuffle's endless repeat, and windows it dealt by their work along `text`; main
 6b3f5b9af the windows of the joined layouts renamed apart and of the two fields, dealt by `text`'s size; main
@@ -361,7 +364,8 @@ the inventoried layout's by the segment ids it took to be `ids`'; main 117412657
 renamed apart, dealt by the columns named after `x`, and the rows whose `text` alone was renamed, dealt by
 `text`'s segment ids, and the windows whose `text` a step of the program's own dropped, dealt by `x`'s; main
 32634ba0f a run's packed windows, each pass in the first pass's order; main 517d5a7d0 the rows whose mask a
-step of the program's own left of no fixed shape, dealt by the size of `tokens`."""
+step of the program's own left of no fixed shape, dealt by the size of `tokens`; main 7cb5d7ee3 a stream's
+draws, each pass's its first pass's."""
 
 WHOLE = {
     "apart_join": ["c7cd345f29567c57", "356c8c88fe45270c", "c7cd345f29567c57"],
@@ -376,5 +380,7 @@ WHOLE = {
                    "f14c678ebacf4fcf", "61b69582a8a2e6b9"],
     "renamed_alone": ["0fd70e5450303cee", "4844a45ff79f1873", "42bec15da7965725"],
     "labels_left": ["c474dc2227b83a4c"] * 3,
-    "unmasked": ["f4e8a7393ef846e4", "aa8a5114808a8a70", "a2dcd40fe5796216"]}
+    "unmasked": ["f4e8a7393ef846e4", "aa8a5114808a8a70", "a2dcd40fe5796216"],
+    "drawn_stream": ["7caf5297e6082c39", "eae0752dc7bab4ab", "b434d999100c5ed5", "cd846fd917dcbd3d",
+                     "7caf5297e6082c39", "eae0752dc7bab4ab"]}
 """The digests (`whole`) of every leaf of the batches those mains read next, where recorded."""
