@@ -277,6 +277,20 @@ def intercepted() -> bool:
     return INTERCEPTED.value or _ruled()
 
 
+class RuleRefused(ValueError):
+    """A quantization rule matches a layer whose product multiplies a checkpoint's packed codes
+    (`refuse_rule`)."""
+
+
+def refuse_rule(what: str) -> None:
+    """Refuse a quantization rule over the module calling (Qwix's, `_ruled`), whose product, `what`'s,
+    multiplies a checkpoint's packed codes: a rule quantizes a kernel, which they are not, and the product
+    would pass it by."""
+    if _ruled():
+        raise RuleRefused(f"{what}'s kernel is packed (a checkpoint's codes, served as they are), and a "
+                          "quantization rule owns its product: load it without packed_weights")
+
+
 def _ruled() -> bool:
     """Whether a Qwix rule matches the op at this module under a direct `qwix.quantize_model` call, read
     through the rule's fact where Qwix intercepts the products (`dew.nn.qwix_rules.qwix_rule`)."""
@@ -769,14 +783,11 @@ class Dense(_LinearEnvelope, nn.Dense):
     def _over_codes(self, product: Callable[..., jax.Array], inputs: Array, *operands) -> jax.Array:
         """`product(inputs, *operands)`, the layer's over its packed kernel's own codes (`_coded`, `_packed`)
         or some columns of them, refused where another would own it, asked of its whole extents: a
-        quantization rule over it (Qwix's, `_ruled`), which quantizes a kernel, as a packed one is not, and
-        the run's recipe (`refuse_recipe`). No rule's then, its operations are none for a provider over other
-        layers to take (`unintercepted`): Qwix's own `ragged_dot` takes no output sharding, which a launch's
-        meaning states. A packed kernel its layer decodes is multiplied as any kernel, by its owner's
-        product."""
-        if _ruled():
-            raise ValueError(f"{self.name}'s kernel is packed (a checkpoint's codes, served as they "
-                             "are), and a quantization rule owns its product: load it without packed_weights")
+        quantization rule over it (`refuse_rule`) and the run's recipe (`refuse_recipe`). No rule's then, its
+        operations are none for a provider over other layers to take (`unintercepted`): Qwix's own
+        `ragged_dot` takes no output sharding, which a launch's meaning states. A packed kernel its layer
+        decodes is multiplied as any kernel, by its owner's product."""
+        refuse_rule(str(self.name))
         refuse_recipe(PACKED_OWNER, jnp.shape(inputs)[-1], self.features)
         return unintercepted(product)(inputs, *operands)
 

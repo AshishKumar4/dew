@@ -44,7 +44,7 @@ from dew.nn.coded_rows import (
     fp8_row_codes,
     rows_dot_general,
 )
-from dew.nn.dense import Dense, DenseGeneral, column_product
+from dew.nn.dense import Dense, DenseGeneral, RuleRefused, column_product
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered
 from dew.nn.kept_slices import Kept, KeptSite
@@ -901,10 +901,13 @@ def test_an_fp8_banks_product_holds_every_order():
 
 @pytest.mark.parametrize('devices', [1, pytest.param(2, marks=pytest.mark.mesh(devices=2))])
 @pytest.mark.parametrize('target', ['sm90', 'sm103'])
-def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target, devices):
+@pytest.mark.parametrize('rule', [None, 'another', '.*'], ids=['unquantized', 'another ruled', 'ruled'])
+def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target, devices, rule):
     """On a Hopper and on a Blackwell every product of an expert layer over an FP8 release's codes is Rime's
     launch over the codes and their fp32 scales, each device's over its share where a tensor axis splits
-    the banks, and none is decoded for XLA's."""
+    the banks, and none is decoded for XLA's, its gradient taken too: alike in a model Qwix quantizes by a
+    rule over another layer, whose products' interception passes them by. A rule over the layer itself, whose
+    quantized kernel a launch over codes would ignore, is refused."""
     experts, width, inner, tokens, shape = 8, 1024, 2048, 16, jax.ShapeDtypeStruct
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format='fp8_128',
                       dtype=jnp.bfloat16)
@@ -913,18 +916,31 @@ def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target
         return {'kernel': formats.Fp8Bank(shape((experts, out, depth), jnp.float8_e4m3fn),
                                           shape((experts, depth // 128, out), jnp.float32))}
 
+    if rule is not None:
+        qwix = pytest.importorskip('qwix')
+        layer = qwix.quantize_model(layer, qwix.QtProvider([
+            qwix.QtRule(module_path=rule, weight_qtype=jnp.int8)]))
+
     def run(banks, x, weights, ids):
+        def call(x):
+            return jnp.asarray(layer.apply({QUANTIZATION: banks}, x, weights, ids))
+
         with inference_exchanges():
-            return layer.apply({QUANTIZATION: banks}, x, weights, ids)
+            out = call(x)
+        return out, jax.vjp(call, x)[1](out)
 
     banks = {'gate_proj': bank(width, inner), 'up_proj': bank(width, inner), 'down_proj': bank(inner, width)}
     mesh = generation.gpu_mesh(MeshSpec(tensor=devices).build(jax.devices()[:devices]), target)
-    with (generation.assumed(target), jax.sharding.use_abstract_mesh(mesh) if devices > 1 else
+    refused = pytest.raises(RuleRefused) if rule == '.*' else contextlib.nullcontext()
+    with (refused, generation.assumed(target), jax.sharding.use_abstract_mesh(mesh) if devices > 1 else
           contextlib.nullcontext(), nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes):
         jax.jit(run).trace(banks, shape((tokens, width), jnp.bfloat16), shape((tokens, 2), jnp.float32),
                            shape((tokens, 2), jnp.int32)).lower(lowering_platforms=('cuda',))
     taken = [route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8]
-    assert len(taken) >= 3 and {route.kernel for route in taken} == {'rime'}, taken
+    if rule == '.*':
+        assert not taken, taken
+    else:
+        assert len(taken) >= 3 and {route.kernel for route in taken} == {'rime'}, taken
 
 
 @pytest.mark.mesh(devices=2)
@@ -1058,7 +1074,7 @@ def test_a_rule_over_a_linear_held_as_fp8_codes_is_refused_by_its_call_and_its_c
             return _launched_widths(lambda x: model.apply(variables, x), x)
 
     for whole, width in ((False, 64), (True, 256)):
-        with pytest.raises(ValueError, match='quantization rule'):
+        with pytest.raises(RuleRefused):
             widths(whole, 'packed')
         assert widths(whole, 'another') == {width}
 
