@@ -129,6 +129,9 @@ def tile_columns(vocab_size: int, chunks: int, columns: int) -> int:
 
 
 BF16 = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
+WIDE_BF16 = (BF16.name, BF16.name)
+"""The bf16 algorithm named for each operand, which every product takes as `BF16` (`precision_names`): a
+head's whose logits are its fp32 sums (`OutputTable.wide`), where `BF16`'s round to bf16."""
 
 
 Terms = tuple[jax.Array, jax.Array | None, jax.Array]
@@ -138,15 +141,17 @@ Terms = tuple[jax.Array, jax.Array | None, jax.Array]
 def _operand_dtype(precision: jax.lax.PrecisionLike, work: jnp.dtype):
     """The dtype the head's operands take: bf16 under the bf16 algorithm, the
     work dtype (`at_least_fp32` of the states') otherwise."""
-    return jnp.bfloat16 if precision is BF16 else work
+    return jnp.bfloat16 if precision in (BF16, WIDE_BF16) else work
 
 
 def _head_product(head: OutputTable, states) -> jax.lax.PrecisionLike:
     """The product a head's tiles take `states`, what its `OutputTable.states` gave, at: the bf16 algorithm
-    where the head's compute dtype (the states' where it states none) rounds to bf16 (`rounds_to_bf16`),
-    else exact fp32 at the head's precision."""
+    where the head's compute dtype (the states' where it states none) rounds to bf16 (`rounds_to_bf16`), its
+    logits rounded too unless the head is `wide`, else exact fp32 at the head's precision."""
     compute = states.dtype if head.compute is None else head.compute
-    return BF16 if rounds_to_bf16(compute, head.precision) else exact_float32(head.precision)
+    if not rounds_to_bf16(compute, head.precision):
+        return exact_float32(head.precision)
+    return WIDE_BF16 if head.wide else BF16
 
 
 def cotangent_operand_bytes(product: jax.lax.PrecisionLike, logits: jnp.dtype) -> int:
@@ -1146,7 +1151,8 @@ def _whole_head_bwd(chunks, precision, predict, temperature, picked, group,
         logits, pullback = _capped(widened(raw), softcap, columns, temperature)
         d_logits = _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, labels,
                                       loss_cotangent.reshape(-1), partition_cotangent.reshape(-1), picked)
-    width = None if precision is BF16 else tile_columns(active.shape[0], chunks, chunked_tile()[1])
+    width = None if precision in (BF16, WIDE_BF16) else tile_columns(
+        active.shape[0], chunks, chunked_tile()[1])
     d_states, d_table, d_cap, d_columns = _head_backward(
         pullback, d_logits, active.astype(operands), flat.astype(operands), precision, work, width)
     grad_table = d_table.astype(table.dtype)

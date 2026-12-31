@@ -220,7 +220,8 @@ class OutputTable:
     (nGPT's per-token logit gain) and `bias` added after it, the `softcap`
     applied last, and the `precision` the product runs at. `compute`, the
     model's compute dtype, decides the product's operands
-    (`dew.nn.precision.head_product`; the states' dtype where None), and an
+    (`dew.nn.precision.head_product`; the states' dtype where None), a bf16
+    product's logits its fp32 sums where `wide`, else rounded to bf16, and an
     `input_quantizer` rounds the states first as a checkpoint's head input
     quantization does. Where the matrix is an embedding's own width, the states
     reach it through a `projection` first (`Projection`), so every reader of
@@ -248,6 +249,7 @@ class OutputTable:
     scale: jax.Array | None = None
     projection: Projection | None = None
     scored: int | None = struct.field(pytree_node=False, default=None)
+    wide: bool = struct.field(pytree_node=False, default=False)
     copy: jax.Array | None = None
     """The step's compute copy of `matrix` where it holds one (`dew.nn.copies.copied`), which a product
     rounding the matrix to its dtype reads in its place (`product_matrix`): a head's that reads its matrix
@@ -306,7 +308,8 @@ class OutputTable:
         sampler applies to the head's logits."""
         states = self.states(hidden)
         logits = head_product('...d,vd->...v' if self.vocab_major else '...d,dv->...v',
-                              states, self.product_matrix(states), self.precision, compute=self.compute)
+                              states, self.product_matrix(states), self.precision, compute=self.compute,
+                              wide=self.wide)
         return capped_logits(scaled_logits(logits, self.scale, self.bias), self.softcap, temperature)
 
     def columns(self, hidden: jax.Array, ids: Sequence[int] | jax.Array, *, temperature: float = 1.0,
@@ -331,7 +334,8 @@ class OutputTable:
                                   widened(matrix),
                                   exact_float32(None), compute=wide)
         else:
-            logits = head_product(subscripts, states, matrix, self.precision, compute=self.compute)
+            logits = head_product(subscripts, states, matrix, self.precision, compute=self.compute,
+                                  wide=self.wide)
         scale = None if self.scale is None else jnp.take(self.scale, index)
         bias = None if self.bias is None else jnp.take(self.bias, index)
         return capped_logits(scaled_logits(logits, scale, bias), self.softcap, temperature)
