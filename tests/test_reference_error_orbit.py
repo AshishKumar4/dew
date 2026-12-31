@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from reference_error import GateFailure, _drawn, as_given, as_recorded, assert_as_exact, seeds_for
 
-from dew.parity import RESOLUTION
+from dew.parity_rows import RESOLUTION
 
 ROWS = 64
 

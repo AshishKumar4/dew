@@ -171,3 +171,52 @@ def test_a_host_class_judged_alone_takes_no_typical_draws_pass():
     mine, theirs = np.zeros(64), np.zeros(64)
     theirs[0], mine[0] = 30.0, 30.0 + 2 * np.log(6)
     assert _stopped(_scalars(mine, theirs), 64, at=(64,)) == (64, set(), {"inconclusive"})
+
+
+def _drawn_leaf(rng, shape: tuple[int, ...], kind: str) -> tuple[np.ndarray, np.ndarray]:
+    """A float64 truth of `kind` and an arm's value near it, in the arm's own format."""
+    if kind == "integers":
+        truth = rng.integers(-2 ** 62, 2 ** 62, shape)
+        return truth, truth + rng.integers(0, 2, shape)
+    if kind == "booleans":
+        truth = rng.integers(0, 2, shape).astype(bool)
+        return truth, truth ^ (rng.random(shape) < 0.1)
+    truth = np.asarray(rng.normal(size=shape) * 10.0 ** rng.uniform(-9, 6, shape))
+    if kind == "complex":
+        truth = np.asarray(truth + 1j * rng.normal(size=shape))
+        return truth, np.asarray(truth * (1 + 1e-7 * rng.normal(size=shape)), np.complex64)
+    if kind == "zeros":
+        truth = np.zeros(shape)
+    elif kind == "subnormals":
+        truth = np.asarray(truth * 1e-310)
+    arm = np.asarray(truth * (1 + 1e-7 * rng.normal(size=shape)),
+                     np.float32 if kind == "narrow" else np.float64)
+    if kind in ("infinite", "unknown") and arm.size:
+        arm.flat[rng.integers(arm.size)] = np.inf if kind == "infinite" else np.nan
+    return truth, np.asfortranarray(arm).reshape(shape, order="F") if kind == "strided" else arm
+
+
+def test_a_leaf_is_read_among_others_of_its_shape_as_it_is_alone():
+    """The judge's evidence on a leaf (`parity.leaf_summaries`) is its own to the bit, whatever it is read
+    beside: leaves of one shape and format are read in one array (`parity_rows._Stack`), so a statistic taken
+    over more than a leaf's own values would mix them. Over every kind of value a leaf holds, a scalar beside
+    one-element vectors, and rows and leaves on both sides of the blocks NumPy sums pairwise by."""
+    rng = np.random.default_rng(0)
+    kinds = ("narrow", "narrow", "wide", "strided", "zeros", "subnormals", "infinite", "unknown", "complex",
+             "integers", "booleans")
+    shapes = ((), (1,), (1, 1), (0,), (3, 0), (7,), (9,), (129,), (4, 8), (3, 129), (2, 3, 17), (150, 150))
+    leaves = [(kind, shape, *_drawn_leaf(rng, shape, kind)) for _ in range(4) for shape in shapes
+              for kind in kinds]
+    truths, arms = ([leaf[side] for leaf in leaves] for side in (2, 3))
+    terms = [np.abs(np.asarray(truth, np.complex128)) + rng.random(np.shape(truth)) for truth in truths]
+    for sized in (None, terms):
+        together = parity.leaf_summaries(arms, truths, sized)
+        for at, (kind, shape, truth, arm) in enumerate(leaves):
+            (alone,) = parity.leaf_summaries([arm], [truth], None if sized is None else [sized[at]])
+            if alone is None:
+                assert together[at] is None, (kind, shape)
+                continue
+            for name, value in vars(alone).items():
+                beside = getattr(together[at], name)
+                assert type(beside) is type(value), (kind, shape, name)
+                assert np.asarray(beside).tobytes() == np.asarray(value).tobytes(), (kind, shape, name)
