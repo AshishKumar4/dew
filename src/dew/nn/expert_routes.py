@@ -21,7 +21,7 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
 from dew._records import scoped
-from dew.mesh import logical_spec, mesh_axes, spec_axes
+from dew.mesh import STAGE_AXIS, logical_spec, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
@@ -495,6 +495,17 @@ def rows_split() -> tuple[str, ...]:
     return _cache.ROWS_SPLIT.value
 
 
+def rows_over() -> tuple[str, ...]:
+    """The manual mesh axes an expert's routed rows lie split over where a product of them is traced, over
+    which a statistic of its rows is one, as a Dense's over its batch: those an enclosing map splits the rows
+    over (`row_placement`'s varying ones, a checked map's exactly), then those the dispatch's own map splits
+    them over, in its order (`rows_split`); neither a pipeline's stage, whose devices run other layers, nor
+    the exchange's (`exchanged`), whose devices hold other experts (row 21633)."""
+    split = rows_split()
+    outer = tuple(axis for axis in row_placement().varying if axis not in split)
+    return tuple(axis for axis in (*outer, *split) if axis != STAGE_AXIS and axis not in exchanged())
+
+
 def row_order(spec: jax.sharding.PartitionSpec, shape: tuple[int, ...],
               mesh: jax.sharding.AbstractMesh) -> tuple[str, ...] | None:
     """The mesh axes `spec` splits routed positions of `shape` over, in the order whose devices' row-major
@@ -567,6 +578,52 @@ def with_row_axes(varying: Iterable[str] = (), *, replicated: Iterable[str] = ()
         return
     with scoped(_ROW_PLACEMENT, merged):
         yield
+
+
+@contextlib.contextmanager
+def rows_placed(positions: jax.sharding.PartitionSpec) -> Iterator[None]:
+    """Within the block, the placement over the manual axes of the map enclosing it of every expert layer's
+    routed positions (its input's leading dimensions: `P("data", "sequence")` for rows `[batch, sequence,
+    width]` a map splits so), as the map's `in_specs` lay its input, an entry past them unread: what a
+    quantization rule tiling each expert's rows in their positions' order reads (`global_positions`), which a
+    map that splits the positions into several runs a device states, as it alone knows them (row 21633). A
+    context JAX keys its traces on (`_cache.ROWS_PLACED`): a step traced under one placement, or none, is
+    traced again under another."""
+    with _cache.ROWS_PLACED(new_value=positions):
+        yield
+
+
+def global_positions(shape: tuple[int, ...], varying: tuple[str, ...]) -> jax.Array:
+    """Each routed position's place (`shape`, the positions an enclosing map varying over `varying` hands this
+    device) in the row-major order of every position of the map's (int32 `shape`): as its stated placement
+    lays them (`rows_placed`); stated none, where one axis splits them and every dimension but the last holds
+    one position here, its devices in their order, each one run of the positions whichever dimension it
+    splits; their own order where no axis does. Refused where the map splits them otherwise and states
+    nothing: the order its devices' runs stand in is no device order's (row 21633)."""
+    from dew.mesh import LayoutRefused
+
+    split = tuple(axis for axis in varying if axis != STAGE_AXIS)
+    held, stated = math.prod(shape), _cache.ROWS_PLACED.value
+    if stated is None:
+        if not split:
+            return jnp.arange(held, dtype=jnp.int32).reshape(shape)
+        if len(split) == 1 and all(size == 1 for size in shape[:-1]):
+            first = jax.lax.axis_index(split[0]) * held
+            return (first + jnp.arange(held, dtype=jnp.int32)).reshape(shape)
+        raise LayoutRefused(f"a quantization rule tiles each expert's rows in their positions' order, and an "
+                            f"enclosing map splits the positions {shape} over {split}, in an order no device "
+                            "order tells: state it, dew.nn.moe.rows_placed(P(...)) as the map's in_specs lay "
+                            "them")
+    sizes = jax.sharding.get_abstract_mesh().shape
+    places = jnp.zeros((), jnp.int32)
+    entries = spec_partitions(stated, len(shape))[:len(shape)]
+    for at, (size, entry) in enumerate(zip(shape, entries, strict=True)):
+        axes = mesh_axes(entry)
+        start = jax.lax.axis_index(axes) * size if axes else 0
+        coordinate = (start + jnp.arange(size, dtype=jnp.int32)).reshape(
+            [size if each == at else 1 for each in range(len(shape))])
+        places = places * size * math.prod(sizes[axis] for axis in axes) + coordinate
+    return jnp.broadcast_to(places, shape).astype(jnp.int32)
 
 
 class RowRun(NamedTuple):

@@ -185,35 +185,38 @@ _CODED = contracted("test_a_rounded_row_passes_its_derivatives_through")(
 
 class Sums(NamedTuple):
     """A Linear's product as rows rounded to a format take it (`sums_of`): the product `summed` in at least
-    fp32, the dtype it multiplies its operands in, the one its sums round to once scaled, and what the
-    layer's own policy makes of them then (`SumsNarrow.narrowed`)."""
+    fp32, the dtype it multiplies its operands in, the one its sums round to once scaled, what the layer's own
+    policy makes of them then (`SumsNarrow.narrowed`), and the precision its products are declared at, a
+    launch over the layer's codes computing it or refusing it (`product.packed_declared`)."""
 
     summed: Callable[..., jax.Array]
     multiplied: jnp.dtype
     rounded_to: jnp.dtype
     settled: Callable[[jax.Array], jax.Array] = as_summed
+    precision: PrecisionLike = None
 
 
 def sums_of(product: Callable[..., jax.Array] | None, form: str, dtype: jnp.dtype,
             precision: PrecisionLike = None) -> Sums:
     """The `Sums` of a Linear's `product` (its `dot_general`, None for the layer's plain one) of operands in
     `dtype`, its rows rounded to `form`: rounded to `dtype`, or left as they are of a product that states them
-    unrounded (`SumsWide`: a head's, an fp32 result's), at its own precision. Any other callable's arithmetic
-    is its own, which no sums here stand in for, and is refused."""
+    unrounded (`SumsWide`: a head's, an fp32 result's), at its own precision, which its policy declares in
+    place of the layer's `precision` (row 21634). Any other callable's arithmetic is its own, which no sums
+    here stand in for, and is refused."""
     wide, narrow = at_least_fp32(dtype), jnp.dtype(jnp.bfloat16)
     if isinstance(product, SumsWide):
         fits = form.startswith("fp8") and fp8_rows_fit_bf16(form)
         summed, settled = (product.narrowed() if fits and isinstance(product, SumsNarrow)
                            else (product.unrounded(), as_summed))
-        return Sums(summed, narrow if asks_bf16(product.asked) else dtype, wide, settled)
+        return Sums(summed, narrow if asks_bf16(product.asked) else dtype, wide, settled, product.asked)
     if product not in (None, jax.lax.dot_general, float32_dot_general):
         raise ValueError(f"a source rounds a Linear's input rows to {form!r}, and the layer's dot_general, "
                          f"{product}, states no sums of its own to scale (dew.nn.precision.SumsWide)")
     summed = functools.partial(float32_dot_general, preferred_element_type=wide)
     if asks_bf16(precision):
         algorithm = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
-        return Sums(functools.partial(summed, precision=algorithm), narrow, dtype)
-    return Sums(functools.partial(summed, precision=precision), dtype, dtype)
+        return Sums(functools.partial(summed, precision=algorithm), narrow, dtype, precision=precision)
+    return Sums(functools.partial(summed, precision=precision), dtype, dtype, precision=precision)
 
 
 def rows_dot_general(form: str, product: Callable[..., jax.Array] | None, lhs: jax.Array, rhs: jax.Array,
@@ -221,7 +224,7 @@ def rows_dot_general(form: str, product: Callable[..., jax.Array] | None, lhs: j
     """A Linear's `product` (`lhs` contracted along its last axis alone) of its input rows `lhs` rounded to
     `form`: its sums (`sums_of`) of values the dtype it multiplies in holds, each row's times its own scale or
     its values' two parts' added, then rounded once."""
-    summed, multiplied, rounded_to, settled = sums_of(product, form, lhs.dtype, precision)
+    summed, multiplied, rounded_to, settled, _ = sums_of(product, form, lhs.dtype, precision)
     (contracted, against), (batch, matched) = dimension_numbers
     coded = coded_rows(lhs, form, multiplied)
     if coded.rest is None:
@@ -350,7 +353,8 @@ def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str
     depth before their one rounding, as the parts of the rows' gradient are over a split width. An axis that
     splits the depth and the rows both hands each device every row's share of the depth and scatters their
     sums back to the rows it held. A split may cut a block (`fp8_share`). Its products are those the layer's
-    `precision` declares (`fp8_bank_product`)."""
+    `precision` declares (`fp8_bank_product`), a declaration whose sums no parts of a split depth add up to
+    taking the depth whole on every device (`expert_shares.bank_shares`, row 21624)."""
     from dew.mesh import mesh_axes, spec_axes, spec_partitions
     from dew.nn.expert_shares import block_shares, summed_shares
     from dew.nn.precision import widened
@@ -365,7 +369,7 @@ def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str
                                precision=precision)
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
-    shares = block_shares(bank, (None, *(axes or (None, None))), SCALE_DEPTH)
+    shares = block_shares(bank, (None, *(axes or (None, None))), SCALE_DEPTH, precision=precision)
     if shares is None:
         return product(x, bank, (), out_dtype)
     depth, width, _ = shares
@@ -407,22 +411,32 @@ def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Ar
 
 def _fp8_bank_tangent(out_dtype: jnp.dtype, precision: PrecisionLike, primals: tuple, tangents: tuple,
                       value: jax.Array) -> jax.Array:
+    from dew.nn.kernels._gemm.declared import held_values
     from dew.nn.kernels.formats import Fp8Bank
     from dew.nn.kernels.xla_products import xla_ragged_dot
 
     x, _, planes, group_sizes, table, first = primals
-    if first is not None:
-        planes = tuple(jax.lax.dynamic_slice_in_dim(plane, first, group_sizes.shape[0]) for plane in planes)
-    codes, scales = planes
-    held = Fp8Bank(jax.lax.stop_gradient(codes), jax.lax.stop_gradient(scales))
-    matrices = held.decoded(at_least_fp32(x.dtype))
+    wide = at_least_fp32(x.dtype)
+
+    def matrices(planes: tuple[jax.Array, jax.Array]) -> jax.Array:
+        # The bank's matrices from `first` on, frozen, decoded in the product and again in its derivative
+        # (`held_values`): what a derivative holds is the codes (rows 14220, 21626).
+        codes, scales = (jax.lax.stop_gradient(plane if first is None else jax.lax.dynamic_slice_in_dim(
+            plane, first, group_sizes.shape[0])) for plane in planes)
+        return Fp8Bank(codes, scales).decoded(wide)
+
     # Widened before they are read, so a token's routes add their cotangents wide and round once; under the
     # product's declaration where it states another arithmetic than the codes' (`product.packed_declared`).
-    moved = tangents[0].astype(matrices.dtype)
     declared = packed_declared(precision, out_dtype) is not None
-    return unintercepted(xla_ragged_dot)(moved if table is None else moved[table], matrices, group_sizes,
-                                         precision=precision if declared else None,
-                                         preferred_element_type=matrices.dtype).astype(value.dtype)
+
+    def product(moved: jax.Array, matrices: jax.Array) -> jax.Array:
+        return unintercepted(xla_ragged_dot)(moved if table is None else moved[table], matrices, group_sizes,
+                                             precision=precision if declared else None,
+                                             preferred_element_type=wide)
+
+    # Its decode made for this product once the primal rows are (`held_values`' anchor), the tangent rows
+    # linear.
+    return held_values(product, tangents[0].astype(wide), planes, matrices, x).astype(value.dtype)
 
 
 _FP8_BANK_PRODUCT = contracted("test_an_fp8_banks_product_holds_every_order")(

@@ -806,6 +806,12 @@ every device of those axes but the exchange's (`EXCHANGED`), whose devices hold 
 a rule takes over an expert's rows spans them (`dew.nn.expert_rules.ruled_product`); keyed on as `GATHERED`
 is, the program's collectives its own."""
 
+ROWS_PLACED = _context(default_value=None, priced=False)
+"""The placement an enclosing map of the caller's states of an expert layer's routed positions over its manual
+axes (`dew.nn.moe.rows_placed`, a `PartitionSpec` of the layer's input), None where it states none: the order
+a rule tiling each expert's rows reads of rows that map splits (`expert_routes.global_positions`), keyed on as
+`GATHERED` is, so a program traced under one placement, or none, is never run under another."""
+
 REPLICAS_APART = _context(default_value=(), priced=False)
 """The replica axes of the mesh a step traces on whose replicas sit on hosts apart
 (`dew.newton_schulz.spread_on`), keyed on as `GATHERED` is: Muon's spread reads it as it traces, iterating a

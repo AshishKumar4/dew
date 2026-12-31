@@ -4,6 +4,7 @@ recipe, which their codes would pass by."""
 
 import contextlib
 import functools
+import types
 
 import jax
 import jax.numpy as jnp
@@ -155,12 +156,13 @@ def test_a_rematerialized_quantized_mixture_learns_as_the_plain_one(spec):
     assert float(kept[0]) != float(learned(layer, params, call[0])[0])
 
 
-def _learned(model: nn.Module, params, x: jax.Array, rest: tuple) -> list[np.ndarray]:
+def _learned(model: nn.Module, params, x: jax.Array, rest: tuple,
+             cotangent: jax.Array | None = None) -> list[np.ndarray]:
     """`model`'s output of `x` (`rest` the rest of its call) and the gradients of its squares' sum in
-    `params` and `x`, jitted, each as fp32."""
+    `params` and `x`, or of its product with `cotangent` where given, jitted, each as fp32."""
     def loss(params, x):
         out = jnp.asarray(model.apply(params, x, *rest), jnp.float32)
-        return jnp.sum(jnp.square(out)), out
+        return (jnp.sum(jnp.square(out)) if cotangent is None else jnp.vdot(out, cotangent)), out
 
     (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(params, x)
     return [np.asarray(leaf, np.float32) for leaf in jax.tree.leaves((out, grads))]
@@ -246,6 +248,87 @@ def test_quantized_experts_over_an_explicit_mesh_compute_and_learn_as_on_one():
         peak = np.max(np.abs(expected), axis=tuple(range(1, expected.ndim)), keepdims=True)
         scale = np.maximum(peak, 1e-30)
         assert_rows_near(found / scale, expected / scale, "experts over an Explicit mesh", scaled=2.0**-6)
+
+
+@pytest.mark.mesh(devices=2)
+def test_quantized_experts_under_a_checked_map_splitting_their_rows_learn_as_on_one():
+    """Experts a rule trains (`bwd_qtype="int8"`), in no exchange (`dispatch="global"`), their rows split by
+    an enclosing checked map over its data axis, one row of the second shard's cotangent far larger in one
+    column: quantized as on one device, forward and backward, every statistic of an expert's weight gradient
+    (each column's over its rows) over all of its rows on both shards, where each shard's own rounded the
+    first shard's column at a scale of its own (row 21633)."""
+    # In float32, whose sums every layout takes alike to far within the gap a statistic of other rows makes.
+    spec, call = Quantization(bwd_qtype="int8"), _call()
+    rows = call[0].astype(jnp.float32)
+    cotangent = jnp.ones((32, WIDTH), jnp.float32).at[20, 0].set(64.0)
+    params = _drawn(_layer(dtype=jnp.float32), call)
+    model = spec.apply(_layer(dispatch="global", dtype=jnp.float32))
+
+    mapped = _row_mapped(model, jax.sharding.PartitionSpec("data"))
+    split = _learned(mapped, params, rows, call[1:], cotangent)
+    for found, expected in zip(split, _learned(model, params, rows, call[1:], cotangent), strict=True):
+        scale = np.maximum(np.max(np.abs(expected)), 1e-30)
+        assert_rows_near(found.reshape(len(found), -1) / scale, expected.reshape(len(expected), -1) / scale,
+                         "experts under a row map", scaled=2.0**-16)
+
+
+def _row_mapped(model, spec):
+    """`model` under a checked map over two devices' axis `data` splitting its rows, weights and experts drawn
+    as `spec` lays them."""
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    mesh = jax.make_mesh((2,), ("data",), devices=jax.devices()[:2], axis_types=(AxisType.Auto,))
+
+    def mapped(params, x, *rest):
+        return jax.shard_map(model.apply, mesh=mesh, in_specs=(P(), spec, spec, spec), out_specs=spec)(
+            params, x, *rest)
+
+    return types.SimpleNamespace(apply=mapped)
+
+
+@pytest.mark.mesh(devices=2)
+def test_tiled_expert_gradients_under_a_map_splitting_their_sequences_take_their_order():
+    """A rule tiling each expert's weight gradient over its rows (`bwd_weight_grad_tile_size`), its experts'
+    rows two sequences an enclosing checked map splits in halves, each device's rows two runs of the
+    positions apart: computes and learns as on one device where the map states the positions' placement
+    (`moe.rows_placed`), every tile the run of positions it is there (row 21633); refused where it states
+    none, an order no device order tells, one jitted step traced under the statement traced again outside it;
+    and the sequences split whole, each device's rows one run, in its devices' order, stated or not."""
+    import qwix
+    from jax.sharding import PartitionSpec as P
+
+    from dew.mesh import LayoutRefused
+    from dew.nn.moe import rows_placed
+
+    # In float32, whose sums every layout takes alike to far within the gap a tile of other rows makes.
+    rng = np.random.default_rng(21633)
+    x = jnp.asarray(rng.standard_normal((2, 16, WIDTH)) * np.arange(1, 33).reshape(2, 16, 1), jnp.float32)
+    rest = (jnp.full((2, 16, 2), 0.5, jnp.float32),
+            jnp.asarray(rng.integers(0, EXPERTS, (2, 16, 2)), jnp.int32))
+    params = _drawn(_layer(dtype=jnp.float32), (x, *rest))
+    rule = qwix.QtRule(weight_qtype=jnp.int8, act_qtype=jnp.int8, bwd_qtype=jnp.int8,
+                       bwd_weight_grad_tile_size=8)
+    model = qwix.quantize_model(_layer(dispatch="global", dtype=jnp.float32), qwix.QtProvider([rule]))
+    expected = _learned(model, params, x, rest)
+
+    def held(found, name):
+        for each, wanted in zip(found, expected, strict=True):
+            scale = np.maximum(np.max(np.abs(wanted)), 1e-30)
+            assert_rows_near(each.reshape(len(each), -1) / scale, wanted.reshape(len(wanted), -1) / scale,
+                             name, scaled=2.0**-16)
+
+    halves = P(None, "data")
+    with rows_placed(halves):
+        held(_learned(_row_mapped(model, halves), params, x, rest), "sequences halved, placed")
+    mapped = _row_mapped(model, halves)
+    step = jax.jit(jax.grad(lambda params, x: jnp.sum(jnp.square(mapped.apply(params, x, *rest)))))
+    with rows_placed(halves):
+        step(params, x)
+    with pytest.raises(LayoutRefused):
+        step(params, x)
+    held(_learned(_row_mapped(model, P("data")), params, x, rest), "sequences whole")
+    with rows_placed(P("data")):
+        held(_learned(_row_mapped(model, P("data")), params, x, rest), "sequences whole, stated")
 
 
 @pytest.mark.mesh(devices=4)

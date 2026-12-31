@@ -71,7 +71,7 @@ from dew.nn.division import correctly_rounded_divide as correctly_rounded_divide
 from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_power2, widened_exactly
 from dew.nn.nested import nested
 from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
-from dew.nn.programs import canonical_precision, equations, own_preset
+from dew.nn.programs import canonical_precision, dot_arithmetic, equations, own_preset
 from dew.nn.qwix_rules import qwix_rule
 from dew.nn.sharding import explicit_spec, holds_partial, holds_sum, resharded_as, spec_partitions, summed_to
 
@@ -762,6 +762,17 @@ def exact_products(precision: jax.lax.PrecisionLike, dtype: DTypeLike) -> bool:
     if (own := own_preset(dtype)) is not None:
         whole.add(own.name)
     return precision_names(effective_precision(precision)) <= whole
+
+
+def sums_apart(precision: jax.lax.PrecisionLike) -> bool:
+    """Whether a product declared at `precision` may sum a split contraction's parts apart, each in fp32, and
+    add them in fp32 (a map over shares of a matrix's depth, `dew.nn.expert_shares.summed_shares`): its sums
+    fp32's, no algorithm stated (`stated_algorithm`) or one accumulating in fp32, whose parts' sum is its own
+    in another order. An algorithm accumulating narrower (F16_F16_F16's halves) or wider (F64_F64_F64) rounds
+    the whole contraction's sum once in its own type, which parts summed apart do not (row 21624)."""
+    algorithm = stated_algorithm(precision)
+    arithmetic = None if algorithm is None else dot_arithmetic(algorithm, jnp.float32, jnp.float32)
+    return arithmetic is None or arithmetic.accumulation_bits == 32
 
 
 def products_dtype(*operands) -> jnp.dtype | None:

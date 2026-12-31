@@ -5,17 +5,18 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import math
 from collections.abc import Callable, Iterable, Iterator
 
 import jax
 import jax.numpy as jnp
 from flax.typing import Dtype, PrecisionLike
 
+from dew.mesh import STAGE_AXIS
+
 from .dense import PACKED_OWNER, WRAPPER_OWNER, refuse_rule, trained_rule
 from .expert_exchange import ExchangeRows
 from .expert_parameters import Layered
-from .expert_routes import exchanged, rows_split
+from .expert_routes import RowPlacement, global_positions, rows_over
 from .kernels import formats, generation, selection
 from .kernels.xla_products import ragged_placement
 from .numerics import projection_role, refuse_recipe
@@ -66,18 +67,24 @@ def rule_reads(dtype: Dtype, depths: Iterable[int]) -> tuple[bool, bool]:
     return any(read.places for read in each), any(read.groups for read in each)
 
 
-def held_places(held_rows: ExchangeRows, shape: tuple[int, ...], order: tuple[str, ...] | None,
-                exchanged: tuple[str, ...] | None, dtype: Dtype, depths: Iterable[int]) -> jax.Array | None:
-    """The routed positions' places, each its row-major index in `shape` laid out as the dispatch's rows
-    (`held_rows`), where a rule's product takes its tiles in their order (`rule_reads`, over rows of `depths`)
-    and the dispatch's rows stand out of it; None where they stand in it: each device's slice one run of it
-    (`order`, `expert_routes.row_order`), a map lands each expert's rows in it, and an exchange over
+def held_places(held_rows: ExchangeRows | None, shape: tuple[int, ...], order: tuple[str, ...] | None,
+                exchanged: tuple[str, ...] | None, dtype: Dtype, depths: Iterable[int],
+                outer: RowPlacement) -> jax.Array | None:
+    """The routed positions' places, each its row-major index among every position (`shape` those this device
+    is handed, `expert_routes.global_positions`: of an enclosing map's, `outer`, where it splits them) laid
+    out as the dispatch's rows (`held_rows`, None for rows standing as handed), where a rule's product takes
+    its tiles in their order (`rule_reads`, over rows of `depths`) and the dispatch's rows stand out of it;
+    None where they stand in it: no enclosing map splitting them (row 21633), each device's slice one run of
+    it (`order`, `expert_routes.row_order`), a map lands each expert's rows in it, and an exchange over
     `exchanged` too where its axes run innermost in it, landing an expert's rows sender by sender."""
-    if order is not None and (exchanged is None or order[len(order) - len(exchanged):] == exchanged):
+    split = any(axis != STAGE_AXIS for axis in outer.varying)
+    if not split and order is not None and (exchanged is None
+                                            or order[len(order) - len(exchanged):] == exchanged):
         return None
     if not rule_reads(dtype, depths)[0]:
         return None
-    return held_rows.lay(jnp.arange(math.prod(shape), dtype=jnp.int32).reshape(shape))
+    places = global_positions(shape, outer.varying)
+    return places if held_rows is None else held_rows.lay(places)
 
 
 def slot_places(places: jax.Array, top_k: int) -> jax.Array:
@@ -153,9 +160,9 @@ def ruled_product(rows: jax.Array, matrices: jax.Array, group_sizes: jax.Array, 
     # Qwix's provider, intercepting JAX's ragged dot, takes the rows' places and the manual axes they are
     # split over beside JAX's options.
     intercepted: Callable[..., jax.Array] = jax.lax.ragged_dot
-    # An expert's rows on every device the dispatch split them over but its exchange's, whose devices hold
-    # other experts: each statistic over them all, as a Dense's over its batch.
-    over = tuple(axis for axis in rows_split() if axis not in exchanged())
+    # An expert's rows on every device an enclosing map or the dispatch split them over but its exchange's,
+    # whose devices hold other experts: each statistic over them all, as a Dense's over its batch.
+    over = rows_over()
 
     def product(rows: jax.Array, matrices: jax.Array, group_sizes: jax.Array,
                 *places: jax.Array) -> jax.Array:

@@ -16,6 +16,7 @@ from dew.nn import programs
 from dew.nn.dense import Dense
 from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.formats import Bf16Window
+from dew.nn.kernels.selection import KernelRefused
 from dew.nn.precision import FP32_SUMS
 
 
@@ -106,6 +107,28 @@ def test_a_window_product_declaring_half_sums_takes_them():
         for out in (dense, product):
             held = np.isfinite(np.asarray(out))
             assert held.all() if finite else not held.any(), (declared, out)
+
+
+def test_a_window_declaring_an_algorithm_meets_its_selector_before_any_decode():
+    """A window's product declaring an algorithm its own launch does not compute meets its selector before
+    any decode (row 21625), so a run naming that launch is refused it: `gemm`'s, F32_F32_F32 into bf16,
+    whose bf16 products an ordinary launch over the decoded matrix would take, and a bfloat16 `Dense`'s,
+    F16_F16_F32, which it decoded first; neither runs Rime's ordinary GEMM over the weights made whole."""
+    window = Bf16Window.of(np.ones((256, 64), jnp.bfloat16))
+    rows = jnp.ones((8, 256), jnp.bfloat16)
+    calls = {
+        "gemm": lambda: gemm.gemm(rows, window, None, out_dtype=jnp.bfloat16, interpret_on_cpu=True,
+                                  precision=jax.lax.DotAlgorithmPreset.F32_F32_F32),
+        "dense": lambda: Dense(64, dtype=jnp.bfloat16, use_bias=False,
+                               precision=jax.lax.DotAlgorithmPreset.F16_F16_F32).apply(
+                                   {quantization.QUANTIZATION: {"kernel": window}}, rows),
+    }
+    for name, call in calls.items():
+        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"),
+              pytest.raises(KernelRefused) as refused):
+            jax.eval_shape(call)
+        assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
+            "grouped_matmul", "rime", "precision"), name
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
