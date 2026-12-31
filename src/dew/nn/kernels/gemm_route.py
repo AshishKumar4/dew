@@ -645,10 +645,12 @@ def joined_input_cotangent(
     stored: jnp.dtype, wide: jnp.dtype, unreduced: frozenset[str], options: dict,
 ) -> jax.Array | None:
     """Sum `reached`'s `d @ matrix` input gradients along a joined contraction axis in one `_gemm` when
-    concatenating `(d, matrix)` moves strictly fewer bytes than materializing `(len(reached) - 1)` wide
-    prior intermediates and the joined launch preserves the separate product's kernel choice."""
+    concatenating `(d, matrix)` moves strictly fewer per-device bytes than materializing `(len(reached) - 1)`
+    wide prior intermediates and the joined launch preserves the separate product's placement and kernel."""
     from dew.mesh import explicit_placement
     from dew.nn import programs
+    from dew.nn.kernels.gemm import _local_rime_row_programs
+    from dew.nn.kernels.projections import device_rows as rows_held, rows_split
     from dew.nn.precision_values import effective_precision
     from dew.nn.sharding import spec_partitions
 
@@ -685,8 +687,11 @@ def joined_input_cotangent(
     groups = 1 if options['dense'] or group_sizes is None else group_sizes.shape[0]
     if rows <= 0 or out_cols <= 0 or total_k <= 0:
         return None
-    prior_bytes = (len(reached) - 1) * 2 * rows * out_cols * wide.itemsize
-    concat_bytes = 2 * (rows + groups * out_cols) * total_k * compute.itemsize
+    whole = launched_whole(d0, m0, group_sizes, (), (), None, first, None, None, ())
+    split = None if whole else rows_split(d0)
+    local_rows = rows if split is None else rows_held(d0, split).shape[0]
+    prior_bytes = (len(reached) - 1) * 2 * local_rows * out_cols * wide.itemsize
+    concat_bytes = 2 * (local_rows + groups * out_cols) * total_k * compute.itemsize
     if concat_bytes >= prior_bytes:
         return None
     joined_m_shape = list(m0.shape)
@@ -696,14 +701,23 @@ def joined_input_cotangent(
     joined_options = {**options, 'first': None}
     d_sds = jax.ShapeDtypeStruct((rows, total_k), compute, sharding=d_placed)
     m_sds = jax.ShapeDtypeStruct(tuple(joined_m_shape), compute, sharding=m_placed)
+
+    def route_of(lhs_arg, rhs_arg, out_dtype, first_arg, opts) -> tuple[str, selection.Refusal | None]:
+        if split is not None and _local_rime_row_programs(
+                split, lhs_arg, rhs_arg, group_sizes, None, (), (), None, (), (), (out_dtype,), first_arg,
+                several=False, transpose_rhs=opts['transpose_rhs'], precision=opts['precision'],
+                dense=opts['dense'], summed_as=(operand_dtype,), stages=(),
+                derived=opts['derived']) is not None:
+            return grouped_matmul.RIME.name, None
+        route = selection.decided(
+            grouped_matmul.GROUPED,
+            _case(lhs_arg, rhs_arg, group_sizes, (None, (), (), (out_dtype,)), (operand_dtype,), opts))
+        return route.kernel, route.refusal
+
     with _cache.trial():
-        sep_route = selection.decided(
-            grouped_matmul.GROUPED,
-            _case(d0, m0, group_sizes, (None, (), (), (wide,)), (operand_dtype,), options))
-        join_route = selection.decided(
-            grouped_matmul.GROUPED,
-            _case(d_sds, m_sds, group_sizes, (None, (), (), (stored,)), (operand_dtype,), joined_options))
-    if join_route.refusal is not None or join_route.kernel != sep_route.kernel:
+        sep_kernel, sep_refusal = route_of(d0, m0, wide, first, options)
+        join_kernel, join_refusal = route_of(d_sds, m_sds, stored, None, joined_options)
+    if join_kernel != sep_kernel or (sep_refusal is None and join_refusal is not None):
         return None
     joined_d = jnp.concatenate([d for d, _ in reached], axis=1)
     if first is not None:
