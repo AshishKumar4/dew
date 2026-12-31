@@ -149,7 +149,7 @@ tpu = ["libtpu==0.0.53.*", "requests"]
 # setuptools. So that release is skipped, and the extra installs beside torch.
 profile = ["xprof>=2.23.1,!=2.23.2,<3"]
 # dew.quantization: quantized training and serving. Qwix declares
-# jax, jaxlib and flax>=0.12.0 unpinned, which the pins above satisfy.
+# jax and jaxlib>=0.10.0 and flax>=0.12.0, which the pins above satisfy.
 # Dew's build of it (pypi.dewml.dev): 0.1.8, get_current_rule reaching a nested
 # provider where the outer one's rules match nothing, a public
 # qwix.is_quantized(model), conv_general_qt's backward over grouped
@@ -157,9 +157,10 @@ profile = ["xprof>=2.23.1,!=2.23.2,<3"]
 # float32, CUDA convolving int8 codes exactly in float32 chunks (post4),
 # thread-safe replacement original capture (post6), and what is active on a
 # thread by public names: its interceptions, pallas' rules at a module path and
-# the root of the current module's tree (post7 to post9), and its providers' rules
-# captured to answer at any module later (post10).
-quantization = ["qwix==0.1.8.post10"]
+# the root of the current module's tree (post7 to post9), its providers' rules
+# captured to answer at any module later (post10), and a grouped product quantized
+# by its whole rule, each group as a dot_general of its own (post11).
+quantization = ["qwix==0.1.8.post11"]
 test = [
     "pytest",
     # tools/armada/ci.py's coverage report: branch coverage of src/dew over the suite on armada.
