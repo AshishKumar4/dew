@@ -604,7 +604,7 @@ class FitRun:
     stop_control: dict = dataclasses.field(default_factory=dict)
     passes_words: tuple[int, ...] = ()
     """The words of the key the fit's states draw their pass counts under, as its start places them
-    (`Trainer.placed_passes`' rule): its step's, its rollout's and its checkpoints' (row 17806); none where
+    (`Trainer._placed_passes`' rule): its step's, its rollout's and its checkpoints' (row 17806); none where
     the run draws no count."""
     last_local_saved: int | None = None
     updates: int = 0

@@ -15,6 +15,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   the numerics' own where the model states none or several; it refused both before. A run's kernel tuning
   and its lowering for another GPU are its launcher's (`--diagnostics.tune-kernels`, `dew lower`), no longer
   `Trainer` arguments.
+- `dew.training` no longer exports `UpdateBatch` and `FitPolicy`, which no argument takes since a
+  `Trainer` states `accumulation`, `update_tokens`, `split`, `remat` and `microbatches` itself; both stay in
+  `dew.training.policy`. A trainer's and a run config's plumbing is private: `Trainer.stated_objective`,
+  `state_mesh`, `placed_passes` and `passes_words`, `RunConfig.unrecorded`, `readied`, `check_process` and
+  `reads_passes`, and `DecoderRunConfig.handed_passes`. `dew.telemetry.instrumentation.compiled_flops` is
+  removed: `step_flops(executable).hardware` counts the same.
 - A layer or `gemm` over a packed matrix its own product does not take (an FP8 release, an MXFP8 bank, a
   bf16 window under fp32 rows) decodes it inside the product and again in its derivative, which holds the
   matrix packed: it held the decoded values, every layer's of a scanned run training adapters over a frozen

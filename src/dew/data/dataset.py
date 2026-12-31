@@ -847,7 +847,7 @@ class Loader:
     run reaches it is laid out over (`dew.training.ahead.phase_batch`); none for a read of one."""
     token_batches: tuple[int | None, ...] = ()
     """Each phase's token batch, of a read of phases (`batches`), which one update's tokens divide into one
-    accumulation for every phase (`dew.training.UpdateBatch.of_tokens`); none for a read of one batch,
+    accumulation for every phase (`dew.training.policy.UpdateBatch.of_tokens`); none for a read of one batch,
     `batch_tokens`'."""
     stages: tuple[Stage, ...] = ()
     """A read of phases' batches on the step clock, each from the record it starts at (`PhasedStream.stages`),
@@ -878,7 +878,7 @@ class Loader:
     @property
     def each_token_batch(self) -> tuple[int | None, ...]:
         """Each phase's token batch (`token_batches`), or the one batch's (`batch_tokens`) of a read of one:
-        what an update of tokens divides (`dew.training.UpdateBatch.of_tokens`)."""
+        what an update of tokens divides (`dew.training.policy.UpdateBatch.of_tokens`)."""
         return self.token_batches or (self.batch_tokens,)
 
     @property

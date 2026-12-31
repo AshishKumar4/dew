@@ -1868,12 +1868,6 @@ def summed_flops(counted: Mapping[CountedFlops, int] | None) -> StepFlops | None
     return total
 
 
-def compiled_flops(compiled: jax.stages.Compiled) -> float | None:
-    """The hardware FLOPs of one call of a compiled executable (`step_flops`)."""
-    flops = step_flops(compiled)
-    return None if flops is None else flops.hardware
-
-
 BACKWARD = "transpose(jvp("
 """What a backward's op names hold (`weight_gathers`): JAX traces a gradient under its forward's transpose, a
 remat's recompute of the forward among it."""

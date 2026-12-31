@@ -2169,7 +2169,7 @@ def mode_host_training(args) -> dict:
             return self.mesh.build(devices=compute_devices)
 
         @functools.cached_property
-        def state_mesh(self):
+        def _state_mesh(self):
             return (companion_mesh(self.device_mesh, transaction_devices)
                     if self.host_master else self.device_mesh)
 

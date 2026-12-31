@@ -60,7 +60,7 @@ def test_fsdp_beside_tensor_computes_each_matmul_of_the_step_once():
 def step_flops(model, mesh: MeshSpec, devices, *, layout: Layout, links=None) -> float:
     """The compiled training step's matmul FLOPs over all `devices` of `mesh`, `model` trained as a
     language model under `layout` (and `links`, where given)."""
-    from dew.telemetry.instrumentation import compiled_flops
+    from dew.telemetry.instrumentation import step_flops as executable_flops
 
     trainer = Trainer(LMObjective(model, SEQ_LEN), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
                       layout=layout, links=links, checkpoints=None, tracker=None)
@@ -68,9 +68,9 @@ def step_flops(model, mesh: MeshSpec, devices, *, layout: Layout, links=None) ->
     state, _, _ = trainer.place()
     trainer.compile(state, shard_batch(trainer.device_mesh, next(token_batches())))
     assert trainer.executable is not None
-    counted = compiled_flops(trainer.executable)
+    counted = executable_flops(trainer.executable)
     assert counted is not None
-    return counted * len(devices)
+    return counted.hardware * len(devices)
 
 
 def test_tensor_parallelism_computes_latent_attentions_down_projections_once():
