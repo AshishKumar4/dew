@@ -520,6 +520,35 @@ def test_a_kept_read_of_one_run_keeps_its_lock_through_another_runs_save_and_wai
     read.close()
 
 
+def test_a_kept_read_lets_its_lock_go_to_a_save_landed_through_another_name_of_its_directory(tmp_path):
+    """A kept read of a run's local saves (`Checkpoints.standing`) through one name of its local directory
+    reads step 2, then another handle of the run, naming that directory by a symlink of its own, saves step
+    3 and waits for it: the landing lets the read's lock go, the directory one by its device and inode
+    whatever it is named, so the save is published and the read after it lists the saves again and finds
+    it (row 21616's review: a landing let go the holds and listings of its own name alone, and a save
+    through another name of the read's directory waited on the read's lock)."""
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").symlink_to(tmp_path / "a", target_is_directory=True)
+    read = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "a"), local_every=1)
+    alias = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "b"), local_every=1)
+    read.save_local(2, state, None)
+    read.wait()
+    found = []
+
+    def around_a_save_through_the_alias() -> None:
+        found.append(read.local_save(2) is not None)
+        alias.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+        alias.wait()
+        found.append(read.local_save(3) is not None)
+
+    thread = threading.Thread(target=lambda: read.standing(around_a_save_through_the_alias), daemon=True)
+    thread.start()
+    thread.join(120)
+    assert not thread.is_alive() and found == [True, True], found
+
+
 def test_a_read_of_a_local_directory_standing_absent_lists_no_save_a_first_publication_made_after(
         tmp_path, monkeypatch):
     """A handle whose local directory does not stand as its read takes the directory's lock lists none of its
