@@ -380,13 +380,12 @@ def test_a_declared_backwards_raw_product_is_one_program_within_its_call_and_pas
     np.testing.assert_array_equal(np.asarray(past), np.asarray(whole))
 
 
-def test_a_quantized_model_a_declared_backward_differentiates_computes_under_its_own_provider():
-    """A declared derivative whose backward differentiates a model Qwix quantizes by a provider of its own (a
-    separately quantized child, its product a declared derivative's forward): the backward runs with Qwix's
-    dispatch suspended for the providers it began within, none here (`dew._cache.unintercepted`), and the
-    child's provider, entered within it, intercepts its own products (`dew._cache.suspending`), so the
-    child's value is its quantized one, as called on its own, never the whole product's (row 21483)."""
-    qwix = pytest.importorskip("qwix")
+def _differentiated_child(provider):
+    """A child model `provider` quantizes (`qwix.quantize_model`), its product a declared derivative's
+    forward, beside the product itself and a declared derivative whose backward differentiates the child
+    (rows 21483, 21386)."""
+    import qwix
+
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Protected
 
@@ -405,13 +404,47 @@ def test_a_quantized_model_a_declared_backward_differentiates_computes_under_its
         def __call__(self, x):
             return inner(x)
 
-    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
-    child = qwix.quantize_model(Child(), qwix.QtProvider([rule]))
+    child = qwix.quantize_model(Child(), provider)
     outer = derivatives.declared_derivative(
         Protected(), lambda x: x, lambda x: (x, None),
         lambda saved, cotangent: (jax.vjp(lambda x: child.apply({}, x), cotangent)[0],))
+    return product, child, outer
+
+
+def test_a_quantized_model_a_declared_backward_differentiates_computes_under_its_own_provider():
+    """A declared derivative whose backward differentiates a model Qwix quantizes by a provider of its own (a
+    separately quantized child, its product a declared derivative's forward): the backward runs with Qwix's
+    dispatch suspended for the providers it began within, none here (`dew._cache.unintercepted`), and the
+    child's provider, entered within it, intercepts its own products (`dew._cache.suspending`), so the
+    child's value is its quantized one, as called on its own, never the whole product's (row 21483)."""
+    qwix = pytest.importorskip("qwix")
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    product, child, outer = _differentiated_child(qwix.QtProvider([rule]))
     x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
     (within,) = jax.vjp(outer, x)[1](x)
+    alone = child.apply({}, x)
+    np.testing.assert_array_equal(np.asarray(within), np.asarray(alone))
+    assert not np.array_equal(np.asarray(alone), np.asarray(product(x))), alone
+
+
+def test_a_model_reusing_its_callers_provider_a_declared_backward_differentiates_computes_its_own_quantized():
+    """A declared derivative whose backward differentiates a model Qwix quantizes by the very provider the
+    model around the call is quantized by (one `QtProvider` instance, `qwix.quantize_model` of each): the
+    backward suspends that provider's dispatch (`dew._cache.unintercepted`), and the child's explicit call
+    of its scope resumes it while it runs (Qwix's `wrap_func_intercepted`, post11), its token naming the
+    re-entry so Dew's suspension holds no more within it (`dew._cache.suspending`): the child's value is its
+    quantized one, as called on its own, never the whole product's (row 21386)."""
+    qwix = pytest.importorskip("qwix")
+    provider = qwix.QtProvider([qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)])
+    product, child, outer = _differentiated_child(provider)
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return jax.vjp(outer, x)[1](x)[0]
+
+    x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
+    within = qwix.quantize_model(Parent(), provider).apply({}, x)
     alone = child.apply({}, x)
     np.testing.assert_array_equal(np.asarray(within), np.asarray(alone))
     assert not np.array_equal(np.asarray(alone), np.asarray(product(x))), alone
