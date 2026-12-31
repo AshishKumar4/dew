@@ -799,6 +799,13 @@ none outside one: the axes its banks' experts split over, a device's linear inde
 experts, which an adapter's groups read where they lie (`expert_routes.Groups.first`), keyed on as `GATHERED`
 is, so a program traced for one exchange's devices is never run for another's."""
 
+ROWS_SPLIT = _context(default_value=(), priced=False)
+"""The mesh axes an expert dispatch's map splits the routed rows over (`dew.nn.moe`'s,
+`expert_routes.rows_split`), none outside one, a pipeline's stage none of them: each expert's rows lie on
+every device of those axes but the exchange's (`EXCHANGED`), whose devices hold other experts, so a statistic
+a rule takes over an expert's rows spans them (`dew.nn.expert_rules.ruled_product`); keyed on as `GATHERED`
+is, the program's collectives its own."""
+
 REPLICAS_APART = _context(default_value=(), priced=False)
 """The replica axes of the mesh a step traces on whose replicas sit on hosts apart
 (`dew.newton_schulz.spread_on`), keyed on as `GATHERED` is: Muon's spread reads it as it traces, iterating a
