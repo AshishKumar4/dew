@@ -410,7 +410,8 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
                                        causal=causal and not folded)[:, :, :queries], -3, -2)
     if mask is None:
         return out
-    seen = jnp.any(jnp.broadcast_to(mask, rectangle), axis=-1)  # [B, H, Q]
+    # A query sees a key both the mask and the kernel's own leave it.
+    seen = jnp.any(jnp.broadcast_to(mask if masked is None else mask & ~masked, rectangle), axis=-1)  # [B, H, Q]
     return jnp.where(jnp.moveaxis(seen, 1, 2)[..., None], out, jnp.zeros((), out.dtype))
 
 
