@@ -5,6 +5,7 @@ its `input_format` names a format."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 
@@ -21,7 +22,7 @@ from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
 from dew.nn.expert_shares import block_shares, gated_shares, on_shares, summed_shares, whole_blocks
 from dew.nn.gated_mlp import named_gated_product, separate_activation
-from dew.nn.kernels import coded_launches, formats
+from dew.nn.kernels import coded_launches, formats, generation, grouped_matmul
 from dew.nn.kernels.combined import Combined
 from dew.nn.kernels.product import MXFP8, SCALE_DEPTH
 from dew.nn.moe import (
@@ -140,9 +141,11 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     adapter's update reads the rows as they are. Its arguments else `gated_experts`', `kernels` a gated MLP's
     three or a `relu2` one's two. Where banks packed in the rows' own format and a GPU's launches take the
     codes themselves (`coded_launches`), they multiply those, their meaning the products of the rows' values
-    (`_valued_experts`). Where a mesh splits MXFP8 banks into shares of whole blocks of the hidden features,
-    each device runs the layer over its own (`_block_shares`), `partial` there the axes the down product's
-    sums are added over."""
+    (`_valued_experts`), whose every product runs apart: a run naming the grouped products apart is answered
+    there, no launch planned, each product then its own selector's (`generation.consumed`), as the layer's
+    own `implementation` names them first (`moe._named`). Where a mesh splits MXFP8 banks into
+    shares of whole blocks of the hidden features, each device runs the layer over its own
+    (`_block_shares`), `partial` there the axes the down product's sums are added over."""
     plain = _plain_rows(x, compute)
     if adapted is None and form == "mxfp8" and (shares := _block_shares(kernels)) is not None:
         def own(x, gate, up, down, sizes, compute, implementation, precision, activation, limit, landed, *,
@@ -167,7 +170,12 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         read = None if routes is None else Gathered(tokens, routes.rows, None, by_token=routes.by_token)
         return valued(tokens, read, weights, held, sizes)
 
-    if adapted is None and len(kernels) == 3 and not separate_activation(activation):
+    with _named(implementation):
+        # A run naming the grouped products apart names the layer's composition, which its value route is
+        # (its gate, up and down each a product of its own): answered here, no launch of the layer planned,
+        # each product then its own selector's (`generation.consumed`).
+        apart = generation.kernel_named(generation.Choice.GROUPED_MATMUL) == grouped_matmul.APART.name
+    if adapted is None and len(kernels) == 3 and not separate_activation(activation) and not apart:
         down = kernels[-1]
         layered = isinstance(down, Layered)
         with projection_role("experts"), _named(implementation):
@@ -179,7 +187,8 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
                 summed=functools.partial(summed_shares, axes=partial, dtype=compute) if partial else None)
         if served is not None:
             return checkpoint_name(_scattered(_computed(served(), compute), scatter), Residual.DOWN_PROJ)
-    return valued(source, table, by, kernels, group_sizes, scatter=scatter, adapted=adapted, given=x)
+    with generation.consumed(generation.Choice.GROUPED_MATMUL) if apart else contextlib.nullcontext():
+        return valued(source, table, by, kernels, group_sizes, scatter=scatter, adapted=adapted, given=x)
 
 
 def _block_shares(kernels: tuple) -> tuple | None:
