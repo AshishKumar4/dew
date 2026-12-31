@@ -104,6 +104,7 @@ def accumulated_layouts():
     assert any(leaf.sharding is not None and "tensor" in str(leaf.sharding.spec) for leaf in q_leaves), (
         q_leaves)
     _check_tp_and_mixed_dim_handed_copies()
+    _check_retained_exchange_meshes()
 
 
 def _check_tp_and_mixed_dim_handed_copies() -> None:
@@ -183,6 +184,119 @@ def _check_tp_and_mixed_dim_handed_copies() -> None:
     assert any(i.op == "reduce-scatter" and i.element == "f32" for i in g_insts), g_insts
     assert not any(i.op == "all-gather" and i.element == "f32" and tuple(i.dims) == (16, 16)
                    for i in g_insts), g_insts
+
+
+def _check_retained_exchange_meshes() -> None:
+    """Verify default sequence+fsdp keeps fsdp in place (sequence-only gather/RS in both CPU and native sm103
+    HLO), data+fsdp split=2 skips GATHERED_COPY with zero planned gather bytes, and handed_copies honors
+    ExpertBox(dispatch='global') outside an existing dispatch table."""
+    import optax
+    from flax import linen as nn
+    from jax.core import ShapedArray
+    from sharded import between_devices
+    from test_loop import VOCAB, tiny
+    from token_support import repeated_token_batch
+
+    from dew.distributed.batches import shard_batch
+    from dew.mesh import DEFAULT_RULES, spec_partitions
+    from dew.nn.backbones import loop_gathering
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels import generation
+    from dew.nn.programs import equations
+    from dew.nn.protocols import GATHERED_COPY
+    from dew.nn.sharding import placing
+    from dew.objectives.lm import LMObjective
+    from dew.telemetry.trace import collective
+    from dew.training import Layout, MeshSpec, Trainer
+    from dew.training.ahead import compile_ahead
+    from dew.training.stages import gathering_planned
+
+    layout, experts = Layout(min_shard=1), 16
+    whole, half = {(experts, 32, 64), (experts, 64, 32)}, {(8, 32, 64), (8, 64, 32)}
+
+    def moe_model(*, dispatch: str = "auto", gathered: bool = True):
+        return tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=gathered), dtype="bfloat16",
+                    mixture=Mixture(experts=experts, top_k=experts, layers=(1,), dispatch=dispatch),
+                    kv_shared_layers=(1,))
+
+    auto_model, planned_model = moe_model(), moe_model(gathered=False)
+    # 17 tokens -> 16 input positions, divisible by sequence=2.
+    batch16 = next(repeated_token_batch(VOCAB, 8, 17))
+
+    # 1. sequence=2 + fsdp=2: state_spec folds (fsdp, sequence) onto exp; only sequence moves (8, not 16).
+    seq_mesh = MeshSpec(fsdp=2, sequence=2).build(jax.devices()[:4])
+    seq_run = Trainer(LMObjective(auto_model, 16), optax.adam(1e-3), key=0, mesh=seq_mesh, checkpoints=None,
+                      tracker=None, layout=layout)
+    seq_state, seq_batch = seq_run.place()[0], shard_batch(seq_mesh, batch16)
+    exp_specs = [spec_partitions(leaf.sharding.spec, leaf.ndim)[0]
+                 for p, leaf in jax.tree_util.tree_leaves_with_path(seq_state.variables["params"])
+                 if "experts" in str(p)]
+    assert exp_specs and all(s == ("fsdp", "sequence") for s in exp_specs), exp_specs
+    seq_plan = gathering_planned(LMObjective(planned_model, 16), seq_state.variables, seq_mesh, layout=layout)
+    seq_exp = [r for r in (seq_plan.leaves if seq_plan else ()) if "experts" in r.path]
+    assert len(seq_exp) == 3 and all(r.shape[0] == 8 for r in seq_exp), seq_exp
+    seq_step = seq_run.compile(seq_state, seq_batch)
+    assert seq_run._compiled is not None and seq_run._compiled.planned.candidate.traced is not None
+    seq_traced = [(eq.primitive.name, tuple(out.shape), read.dtype)
+                  for eq in equations(seq_run._compiled.planned.candidate.traced)
+                  if eq.primitive.name in ("all_gather", "reduce_scatter")
+                  and isinstance(out := eq.outvars[0].aval, ShapedArray)
+                  and isinstance(read := eq.invars[0].aval, ShapedArray) and len(out.shape) == 3]
+    assert not [m for m in seq_traced if m[1] in whole], seq_traced
+    assert (sum(n == "all_gather" and s in half and dt == jnp.bfloat16 for n, s, dt in seq_traced),
+            sum(n == "reduce_scatter" and s[0] == 4 and dt == jnp.float32 for n, s, dt in seq_traced)
+            ) == (3, 3), seq_traced
+    _, seq_loss, *_ = seq_step(seq_state, seq_batch)
+    assert all(np.isfinite(np.asarray(v)).all() for v in jax.tree.leaves(seq_loss)), seq_loss
+
+    # Native sm103 compiled HLO for sequence=2 + fsdp=2: sequence-only bf16 all-gather (8) and f32 RS (4).
+    sm_mesh = MeshSpec(fsdp=2, sequence=2).build(generation.compile_only_gpus("sm103", 4, 2**36))
+    sm_run = Trainer(LMObjective(auto_model, 16), optax.adam(1e-3), key=0, mesh=sm_mesh, checkpoints=None,
+                     tracker=None, layout=layout)
+    compile_ahead(sm_run, batch16)
+    assert sm_run.executable is not None
+    sm_hlo = [(kind, shape, el, op.runs) for op in between_devices(sm_run.executable)
+              if (kind := collective(op.op)) and not op.op.endswith("-start")
+              for shape, el in zip(op.shapes, op.arrays, strict=True) if len(shape) == 3]
+    assert not [m for m in sm_hlo if m[1] in whole], sm_hlo
+    assert (sum(r for k, s, el, r in sm_hlo if k == "all-gather" and s in half and el == "bf16"),
+            sum(r for k, s, el, r in sm_hlo if k == "reduce-scatter" and s[0] == 4 and el == "f32")
+            ) == (3, 3), sm_hlo
+
+    # 2. data=2 + fsdp=4 split=2: 0 planned extra bytes, skips GATHERED_COPY, 0 bank collectives.
+    df_mesh = MeshSpec(fsdp=4).build(jax.devices()[:8])
+    assert df_mesh.shape["data"] == 2 and df_mesh.shape["fsdp"] == 4, df_mesh.shape
+    df_run = Trainer(LMObjective(auto_model, 16), optax.adam(1e-3), split=2, key=0, mesh=df_mesh,
+                     checkpoints=None, tracker=None, layout=layout)
+    df_state = df_run.place()[0]
+    df_batch = shard_batch(df_mesh, next(repeated_token_batch(VOCAB, 16, 17)))
+    df_plan = gathering_planned(LMObjective(planned_model, 16), df_state.variables, df_mesh, layout=layout)
+    df_exp = [r for r in (df_plan.leaves if df_plan else ()) if "experts" in r.path]
+    assert len(df_exp) == 3 and all(r.extra == 0 for r in df_exp), df_exp
+    df_step = df_run.compile(df_state, df_batch)
+    assert df_run._compiled is not None and df_run._compiled.planned.candidate.traced is not None
+    handed = (df_run._compiled.planned.candidate.prepared.compute or {}).get(GATHERED_COPY, {})
+    assert not any("experts" in str(p) for p, _ in jax.tree_util.tree_leaves_with_path(handed)), handed
+    df_moved = [eq for eq in equations(df_run._compiled.planned.candidate.traced)
+                if eq.primitive.name in ("all_gather", "reduce_scatter")
+                and isinstance(out := eq.outvars[0].aval, ShapedArray) and tuple(out.shape) in whole]
+    assert not df_moved, df_moved
+    _, df_loss, *_ = df_step(df_state, df_batch)
+    assert all(np.isfinite(np.asarray(v)).all() for v in jax.tree.leaves(df_loss)), df_loss
+
+    # 3. handed_copies outside an existing dispatch table honors ExpertBox(dispatch='global') vs 'auto'.
+    fsdp2 = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    for dispatch, expected_banks in (("global", 3), ("auto", 0)):
+        m = moe_model(dispatch=dispatch)
+        raw_vars = jax.eval_shape(m.init, jax.random.key(0), jnp.zeros((2, 8), jnp.int32))
+        with jax.set_mesh(fsdp2), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+            hc = jax.eval_shape(
+                lambda held, fn=m.summed_reads: loop_gathering.handed_copies(
+                    held, ("fsdp",), jax.sharding.get_abstract_mesh(), fn, scope=("params",)),
+                raw_vars["params"])
+        got = sum("experts" in str(p) for p, _ in jax.tree_util.tree_leaves_with_path(hc))
+        assert got == expected_banks, (dispatch, got)
 
 
 def test_a_layouts_step_read_back_from_the_compilation_cache_runs_as_compiled(tmp_path):
