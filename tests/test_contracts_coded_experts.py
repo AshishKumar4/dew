@@ -870,10 +870,14 @@ def test_a_linear_over_an_fp8_releases_codes_computes_as_vllm(width, inner, rows
     assert whole.dtype == jnp.float32 and np.any(whole != whole.astype(jnp.bfloat16))
 
 
-def test_an_fp8_banks_product_holds_every_order():
-    """The product of FP8 rows and an FP8 bank moves as the rows' product with the bank's values does,
-    forward, back and at a second order, through a gather and from a bank's middle matrix on, one group
-    empty: its rows' rounding passed straight through, the bank frozen."""
+@pytest.mark.parametrize('precision', [None, jax.lax.DotAlgorithmPreset.F32_F32_F32],
+                         ids=['its-codes', 'a-declared-algorithm'])
+def test_an_fp8_banks_product_holds_every_order(precision):
+    """The product of FP8 rows and an FP8 bank is the rows' values' product with the bank's values and moves
+    as it does, forward, back and at a second order, through a gather and from a bank's middle matrix on, one
+    group empty: its rows' rounding passed straight through, the bank frozen. Declaring a dot algorithm,
+    which the codes' product is not, the products take it, and its selector's launches refuse it (row
+    21582)."""
     rng = np.random.default_rng(0xF8C2)
     bank, sizes = _fp8_bank(rng, 300, 200, 6), jnp.asarray([5, 0, 8], jnp.int32)
     bank = dataclasses.replace(bank, scales=np.full_like(bank.scales, 1 / 448))
@@ -882,7 +886,8 @@ def test_an_fp8_banks_product_holds_every_order():
     held = np.asarray(_values(bank, jnp.float32))[3 + np.repeat(np.arange(3), np.asarray(sizes))]
 
     def product(x):
-        return fp8_bank_product(x, fp8_row_codes(x, 'fp8_128'), bank, sizes, table=table, first=jnp.int32(3))
+        return fp8_bank_product(x, fp8_row_codes(x, 'fp8_128'), bank, sizes, table=table, first=jnp.int32(3),
+                                precision=precision)
 
     def turned(rows):
         return np.einsum('rd,rdw->rw', np.asarray(rows)[np.asarray(table)], held)
@@ -891,12 +896,48 @@ def test_an_fp8_banks_product_holds_every_order():
         each = np.einsum('rw,rdw->rd', cotangent, held)
         return np.stack([each[np.asarray(table) == at].sum(0) for at in range(len(x))])
 
+    coded = fp8_row_codes(x, 'fp8_128')
+    rows = np.asarray(coded.codes, np.float64) * np.repeat(np.asarray(coded.scales, np.float64).T, 128, -1)
+    assert_rows_near(np.asarray(product(x)), turned(rows[:, :300]), 'an FP8 bank', scaled=1e-5)
+    stated = [each for each in equations(jax.make_jaxpr(product)(x)) if 'precision' in each.params
+              and precision in jax.tree.leaves(each.params['precision'])]
+    assert bool(stated) == (precision is not None), stated
+    if precision is not None:
+        # Its selector's launches refuse the declaration: left to it, XLA's product; named, a refusal.
+        with generation.assumed('sm90'), generation.routes() as routes:
+            jax.eval_shape(product, x)
+        assert {(route.kernel, route.refusal and route.refusal.code) for route in routes
+                if route.choice == 'blockwise_fp8'} == {('xla', 'precision')}, routes
+        with (generation.assumed('sm90'), generation.chosen(blockwise_fp8='rime'),
+              pytest.raises(KernelRefused) as refused):
+            jax.eval_shape(product, x)
+        assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
+            'blockwise_fp8', 'rime', 'precision')
     _, passed = jax.jvp(product, (x,), (moved,))
     assert_rows_near(np.asarray(passed), turned(moved), 'an FP8 bank, tangent', scaled=1e-5)
     out, pull = jax.vjp(product, x)
     assert_rows_near(np.asarray(pull(out)[0]), back(np.asarray(out)), 'an FP8 bank, gradient', scaled=1e-5)
     _, twice = jax.jvp(jax.grad(lambda x: jnp.sum(product(x) ** 2)), (x,), (moved,))
     assert_rows_near(np.asarray(twice), 2 * back(turned(moved)), 'an FP8 bank, second order', scaled=1e-5)
+
+
+def test_an_fp8_banks_product_declaring_half_sums_multiplies_its_values():
+    """A product declaring half-precision sums (F16_F16_F16) multiplies the rows' values by the bank's under
+    them: codes of 448 under scales of 1/448 each, whose products of codes alone (448², past FP16's largest)
+    a half sum would overflow, multiply as their values, ones, forward and for the rows' gradient (row
+    21582)."""
+    depth, width, tokens = 256, 128, 4
+    bank = formats.Fp8Bank(jnp.full((1, width, depth), 448, jnp.float8_e4m3fn),
+                           jnp.full((1, depth // 128, width), 1 / 448, jnp.float32))
+    x = jnp.ones((tokens, depth), jnp.float32)
+
+    def product(x):
+        return fp8_bank_product(x, fp8_row_codes(x, 'fp8_128'), bank, jnp.asarray([tokens], jnp.int32),
+                                precision=jax.lax.DotAlgorithmPreset.F16_F16_F16)
+
+    out, pull = jax.vjp(product, x)
+    np.testing.assert_array_equal(np.asarray(out), np.full((tokens, width), depth, np.float32))
+    np.testing.assert_array_equal(np.asarray(pull(jnp.ones_like(out))[0]), np.full((tokens, depth), width))
 
 
 @pytest.mark.parametrize('devices', [1, pytest.param(2, marks=pytest.mark.mesh(devices=2))])
@@ -1141,6 +1182,67 @@ def test_the_parts_of_a_split_fp8_banks_input_gradient_add_before_they_round(exp
     with jax.set_mesh(MeshSpec(tensor=2).build(jax.devices()[:2])), nn.logical_axis_rules(DEFAULT_RULES):
         back = jax.jit(lambda x: jax.vjp(product, x)[1](moved)[0])(jnp.ones((4, 128), jnp.bfloat16))
     np.testing.assert_array_equal(back.astype(jnp.float32), 2.0**-12)
+
+
+def _coded_layer_traced(form: str, *, precision=None, named: dict | None = None):
+    """A layer whose release rounds its inputs to its packed banks' `form`, traced for an sm103 under
+    `precision`, `named` the kernels the run names: its program and the expert products' routes."""
+    import dew.kernels
+
+    experts, width, inner, tokens, shape = 8, 1024, 2048, 16, jax.ShapeDtypeStruct
+
+    def fp8(x):
+        # An FP8 release's bank (`formats.Fp8Bank`): its codes K-last, a scale a 128-deep block of a column.
+        return formats.Fp8Bank(jnp.swapaxes(x, -1, -2).astype(jnp.float8_e4m3fn),
+                               jnp.ones((x.shape[0], x.shape[1] // 128, x.shape[2]), jnp.float32))
+
+    pack = {'nvfp4': formats.NvFp4.quantized, 'mxfp8': formats.MxFp8Bank.of, 'fp8_128': fp8}[form]
+    banks = {name: {'kernel': jax.eval_shape(pack, shape(sides, jnp.bfloat16))} for name, sides in (
+        ('gate_proj', (experts, width, inner)), ('up_proj', (experts, width, inner)),
+        ('down_proj', (experts, inner, width)))}
+    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
+                      activation=Situ(GATE_CAP, UP_CAP) if form == 'nvfp4' else 'swiglu',
+                      dtype=jnp.bfloat16, precision=precision)
+    with (generation.assumed('sm103'), nn.logical_axis_rules(DEFAULT_RULES), dew.kernels.use(**named or {}),
+          generation.routes() as routes):
+        graph = jax.make_jaxpr(lambda banks, *call: layer.apply({QUANTIZATION: banks}, *call))(
+            banks, shape((tokens, width), jnp.bfloat16), shape((tokens, 2), jnp.float32),
+            shape((tokens, 2), jnp.int32))
+    return graph, [route for route in routes if route.choice in EXPERT_PRODUCTS]
+
+
+@pytest.mark.parametrize("form", ["nvfp4", "mxfp8"])
+def test_a_coded_layer_named_apart_runs_its_products_apart(form):
+    """A layer whose launches take its rows' codes, the run naming the grouped products apart
+    (`Kernels(grouped_matmul='apart')`): no launch of the layer whole (its rows coded by none), its three
+    products each its own call under its own selector, which may take a launch of its own (row 21581); left
+    to its selectors, the layer launches whole over the codes."""
+    assert _rows_coded(_coded_layer_traced(form)[0]) == 2
+    graph, routes = _coded_layer_traced(form, named={'grouped_matmul': 'apart'})
+    assert _rows_coded(graph) == 0
+    layer = [route for route in routes if route.site.startswith('dew.nn.kernels.coded_launches')]
+    assert [route.kernel for route in layer] == ['apart'], routes
+    products = [route for route in routes if route not in layer]
+    assert len(products) >= 3 and all(route.kernel != 'apart' for route in products), routes
+
+
+@pytest.mark.parametrize("form", ["nvfp4", "mxfp8", "fp8_128"])
+def test_a_coded_layer_declaring_a_dot_algorithm_computes_it(form):
+    """A layer declaring a dot algorithm its launches do not compute (F16_F16_F16: half-precision sums)
+    hands its products to their own selectors, its launches' refusal said, each product the declared
+    algorithm's over its bank's decoded values (`test_gemm_nvfp4`'s witness their arithmetic); one declaring
+    none launches over its rows' codes (row 21582). An FP8 release's products, which no layer's launches
+    take, multiply its rows' values by its bank's under the algorithm (`fp8_bank_product`)."""
+    algorithm = jax.lax.DotAlgorithmPreset.F16_F16_F16
+    graph, routes = _coded_layer_traced(form, precision=algorithm)
+    if form != 'fp8_128':
+        assert _rows_coded(_coded_layer_traced(form)[0]) == 2
+        assert _rows_coded(graph) == 0
+        said = [route.refusal.code for route in routes if route.refusal is not None]
+        assert 'precision' in said, routes
+    dots = [each for each in equations(graph) if each.primitive.name in ('dot_general', 'ragged_dot_general')]
+    stated = [each for each in dots if algorithm in jax.tree.leaves(each.params.get('precision'))]
+    assert len(stated) >= 3, [each.params.get('precision') for each in dots]
 
 
 @pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])

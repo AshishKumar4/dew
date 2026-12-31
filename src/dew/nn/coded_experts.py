@@ -5,6 +5,7 @@ its `input_format` names a format."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 
@@ -22,7 +23,7 @@ from dew.nn.expert_routes import Gathered, _scattered, gathered
 from dew.nn.expert_rules import parted_rows, ruled
 from dew.nn.expert_shares import block_shares, gated_shares, on_shares, summed_shares, whole_blocks
 from dew.nn.gated_mlp import named_gated_product, separate_activation
-from dew.nn.kernels import coded_launches, formats
+from dew.nn.kernels import coded_launches, formats, generation, grouped_matmul
 from dew.nn.kernels.combined import Combined
 from dew.nn.kernels.product import MXFP8, SCALE_DEPTH
 from dew.nn.moe import (
@@ -51,7 +52,7 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
     stack = kernel.stack if isinstance(kernel, Layered) else kernel
     if isinstance(stack, formats.Fp8Bank):
         with _named(implementation):
-            out = fp8_experts_product(rounded, table, kernel, EXPERT_AXES[name], group_sizes)
+            out = fp8_experts_product(rounded, table, kernel, EXPERT_AXES[name], group_sizes, precision)
         return _scattered(out, scatter)
     coded = rounded.values
     project = functools.partial(expert_projection, dtype=compute, precision=precision,
@@ -89,13 +90,14 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
 
 
 def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKernel | Layered,
-                        axes: LogicalAxes, group_sizes: jax.Array) -> jax.Array:
+                        axes: LogicalAxes, group_sizes: jax.Array, precision: PrecisionLike = None
+                        ) -> jax.Array:
     """The `rounded` rows' product with an FP8 release's bank `kernel`, a scanned run's from its layer's first
     matrix on. Where mesh axes split the bank, each device codes and multiplies its share of the rows
     (`coded_rows.fp8_share`), and the shares' fp32 sums are added before their one rounding, as their parts of
     the rows' gradient are; a bank split another way (its experts) leaves the product to its selector over the
-    whole (`fp8_bank_product`). A quantization's rule or a recipe over the layer is refused
-    (`expert_rules.ruled`)."""
+    whole (`fp8_bank_product`), each product the one the layer's `precision` declares. A quantization's rule
+    or a recipe over the layer is refused (`expert_rules.ruled`)."""
     ruled((kernel,))
     compute = rounded.compute
 
@@ -109,7 +111,7 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
     if shares is None:
         bank, first = matrices(kernel, group_sizes.shape[0])
         return fp8_bank_product(rounded.x, rounded.codes, bank, group_sizes, first=first, out_dtype=compute,
-                                table=None if table is None else table.rows)
+                                table=None if table is None else table.rows, precision=precision)
     depth = shares.depth
 
     def shared(x, kernels, sizes, landed, bias) -> jax.Array:
@@ -122,7 +124,7 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
         bank, first = matrices(held, sizes.shape[0])
         own, codes, bank = fp8_share(tokens, rounded.form, compute, bank, depth)
         out = fp8_bank_product(own, codes, bank, sizes, table=rows, first=first,
-                               out_dtype=at_least_fp32(compute) if depth else compute)
+                               out_dtype=at_least_fp32(compute) if depth else compute, precision=precision)
         return summed_shares(out, depth, compute)
 
     x = rounded.x if table is None else table._replace(tokens=rounded.x)
@@ -141,9 +143,10 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     adapter's update reads the rows as they are. Its arguments else `gated_experts`', `kernels` a gated MLP's
     three or a `relu2` one's two. Where banks packed in the rows' own format and a GPU's launches take the
     codes themselves (`coded_launches`), they multiply those, their meaning the products of the rows' values
-    (`_valued_experts`). Where a mesh splits MXFP8 banks into shares of whole blocks of the hidden features,
-    each device runs the layer over its own (`_block_shares`), `partial` there the axes the down product's
-    sums are added over."""
+    (`_valued_experts`), whose every product runs apart: a run naming the grouped products apart is answered
+    there, each product then its own selector's (`generation.consumed`). Where a mesh splits MXFP8 banks into
+    shares of whole blocks of the hidden features, each device runs the layer over its own
+    (`_block_shares`), `partial` there the axes the down product's sums are added over."""
     plain = _plain_rows(x, compute)
     if adapted is None and form == "mxfp8" and (shares := _block_shares(kernels)) is not None:
         def own(x, gate, up, down, sizes, compute, implementation, precision, activation, limit, landed, *,
@@ -177,10 +180,13 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
                 None if table is None else coded_launches.Routes(table.rows, table.by_token), by, group_sizes,
                 down.layer if layered else None,
                 tuple(kernel.stack for kernel in kernels) if layered else kernels, meaning,
+                precision=precision,
                 summed=functools.partial(summed_shares, axes=partial, dtype=compute) if partial else None)
         if served is not None:
             return checkpoint_name(_scattered(_computed(served(), compute), scatter), Residual.DOWN_PROJ)
-    return valued(source, table, by, kernels, group_sizes, scatter=scatter, adapted=adapted, given=x)
+    apart = generation.kernel_named(generation.Choice.GROUPED_MATMUL) == grouped_matmul.APART.name
+    with generation.consumed(generation.Choice.GROUPED_MATMUL) if apart else contextlib.nullcontext():
+        return valued(source, table, by, kernels, group_sizes, scatter=scatter, adapted=adapted, given=x)
 
 
 def _block_shares(kernels: tuple) -> tuple | None:

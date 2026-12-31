@@ -19,6 +19,7 @@ from dew._rime.hooks import Program
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import formats, generation, grouped_matmul, selection
 from dew.nn.kernels._gemm.hooks import Hooks
+from dew.nn.kernels.gemm import packed_declared
 from dew.nn.kernels.grouped_rows import as_groups, group_offsets
 from dew.nn.sharding import launched_whole
 
@@ -178,11 +179,12 @@ def _served(tokens: jax.Array, routes: Routes | None, weights: jax.Array | None,
 @dataclasses.dataclass(frozen=True)
 class Case:
     """A layer's launches as their selector reads them: Rime's planner's answer on all of them together, at
-    their operands' shapes, or why no launch states the layer (`asked`), and whether each operand is whole
-    where it runs."""
+    their operands' shapes, or why no launch states the layer (`asked`), whether each operand is whole where
+    it runs, and why the launches compute no product the layer declares, None where they do (`declared`)."""
 
     asked: composites.Launch | str
     whole: bool
+    declared: str | None = None
 
     def refused(self) -> selection.Refusal | None:
         if isinstance(self.asked, str):
@@ -196,22 +198,27 @@ CODED: selection.Op[Case] = selection.Op(generation.Choice.GROUPED_MATMUL, (
                               "device's share codes its rows as the whole does: an NVFP4 row's scale is its "
                               "whole hidden row's largest, which no launch is given, and MXFP8's shares hold "
                               "whole blocks of the hidden features alone", 'ledger 1306', kind='handoff'),
+        selection.Requirement('precision', lambda case: case.declared is None,
+                              lambda case: str(case.declared), generation.INHERENT, kind='handoff'),
         selection.analysed('rime', lambda case: case.refused(), generation.INHERENT, 'handoff')), rime=True),
-    selection.Kernel('xla', (), generic=True, portable=True)))
+    *(selection.Kernel[Case](kernel.name, (), generic=True, portable=True)
+      for kernel in grouped_matmul.GROUPED.kernels if kernel.name != 'rime')))
 """An expert layer's products over its rows' codes, the grouped products' choice (an `ExpertMLP`'s
-`implementation`): Rime's launches wherever its planner takes all of them, else each product over the same
-rows' values by its own selector (`coded_experts.coded_experts`)."""
+`implementation`): Rime's launches wherever its planner takes all of them and they compute the product the
+layer declares, else each product over the same rows' values by its own selector
+(`coded_experts.coded_experts`), as every other name the choice admits (`grouped_matmul.GROUPED`'s: its
+products apart, XLA's program) has them."""
 
 
 def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes | None,
              weights: jax.Array | None, sizes: jax.Array, layer: jax.Array | None, banks: tuple,
-             meaning: Callable[..., jax.Array], *, summed: Callable[[jax.Array], jax.Array] | None = None
-             ) -> Callable[[], jax.Array] | None:
+             meaning: Callable[..., jax.Array], *, precision: jax.lax.PrecisionLike,
+             summed: Callable[[jax.Array], jax.Array] | None = None) -> Callable[[], jax.Array] | None:
     """The layer's launches bound to its operands where the selector runs them, None where it hands the layer
     to its products apart: `tokens` in bfloat16 through three packed `banks` of the rows' own `form` (a gate,
     an up and a down, read at a stack's `layer` where given), the gated `activation`'s hidden rows taking
-    their routing `weights` before they are coded where given. Their derivatives are `meaning`'s, the same
-    layer over the rows' values, of the same operands."""
+    their routing `weights` before they are coded where given, the products the layer's `precision` declares.
+    Their derivatives are `meaning`'s, the same layer over the rows' values, of the same operands."""
     if (tokens.dtype != jnp.bfloat16
             or not all(isinstance(bank, STORED.get(form, ())) and bank.shape[-3] == sizes.shape[0]
                        for bank in banks)):
@@ -222,12 +229,13 @@ def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes 
     operands = (tokens, routes, weights, sizes, first, banks)
     if any(isinstance(bank, formats.NvFp4) and bank.columned for bank in banks):
         hidden = "a bank holds a factor a column, and the launches take one a matrix"
+    declared = packed_declared(precision, jnp.bfloat16)
     if isinstance(hidden, str):
-        selection.select(CODED, Case(hidden, launched_whole(operands)))
+        selection.select(CODED, Case(hidden, launched_whole(operands), declared))
         return None
     served = functools.partial(_served, layer=Layer(form, hidden), summed=summed)
-    if selection.select(CODED, Case(composites.launch(served, *operands),
-                                    launched_whole(operands))).kernel != 'rime':
+    if selection.select(CODED, Case(composites.launch(served, *operands), launched_whole(operands),
+                                    declared)).kernel != 'rime':
         return None
     bound = bind(Statement("test_an_expert_layer_rounds_its_inputs_as_vllm_does", meaning=meaning),
                  Realization(served))
