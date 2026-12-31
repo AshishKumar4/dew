@@ -55,7 +55,6 @@ from dew.nn.derivatives import Realization, Statement, bind, marked, with_gradie
 from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
 from dew.nn.kernels._gemm import epilogue_vjp, quantized, sides as hook_sides
 from dew.nn.kernels._gemm.factored import factored
-from dew.nn.kernels._gemm.scaled import ScaledCase, rime_declined, scaled_op
 from dew.nn.kernels._gemm.hooks import (
     ColumnLocal,
     Hooks,
@@ -66,6 +65,7 @@ from dew.nn.kernels._gemm.hooks import (
     launch_parts,
     stated_forms,
 )
+from dew.nn.kernels._gemm.scaled import ScaledCase, rime_declined, scaled_op
 from dew.nn.kernels.axes import GROUPS
 from dew.nn.kernels.call_scope import one_call
 from dew.nn.kernels.formats import (
