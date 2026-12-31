@@ -224,7 +224,7 @@ def agreed_values[T](phase: str, operation: Callable[[], T],
         word = json.dumps(said(held[0]))
     except BaseException as failure:
         error = _unheard(failure)
-    if len(participants()) == 1:
+    if len(participants()) == 1 and _ROUND_TRANSPORT.get() is None:
         if error is not None:
             raise error
         words = [word]
@@ -409,6 +409,22 @@ def _place() -> str:
     return f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
 
 
+_ROUND_TRANSPORT: contextvars.ContextVar[Callable[[str, str], list[str]] | None] = contextvars.ContextVar(
+    "dew_agreement_round", default=None)
+"""The round transport this context's agreements exchange words through (`round_through`), None the pool's."""
+
+
+@contextlib.contextmanager
+def round_through(exchange: Callable[[str, str], list[str]]) -> Iterator[None]:
+    """Within the block, this context's agreements exchange words through `exchange(phase, word)` instead
+    of the pool's coordination service while preserving `_agree`'s ranked outcome and failure propagation."""
+    token = _ROUND_TRANSPORT.set(exchange)
+    try:
+        yield
+    finally:
+        _ROUND_TRANSPORT.reset(token)
+
+
 _READY_CLIENT: contextvars.ContextVar[Any] = contextvars.ContextVar("dew_ready_client", default=None)
 """The client this context's waits for a ready process go through (`ready_through`), None the pool's."""
 
@@ -581,9 +597,10 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
     cancelled = error is not None and not isinstance(error, Exception)
     word = f"= {word}" if error is None else (
         f"{CANCELLED if cancelled else '! '}{_shown(f'{type(error).__name__}: {error}')}")
+    transport = _ROUND_TRANSPORT.get()
     with interrupts_held():
-        published = error is not None and publish_failure(error, f"phase {phase}")
-        words = _round(word, phase, published=published)
+        published = error is not None and transport is None and publish_failure(error, f"phase {phase}")
+        words = _round(word, phase, published=published) if transport is None else transport(phase, word)
         failed = [rank for rank, said in enumerate(words) if said.startswith("!")]
         if not failed:
             return [said[2:] for said in words]

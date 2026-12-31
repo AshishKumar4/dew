@@ -1640,32 +1640,29 @@ def _two_rank_stream_vote(
     on_round: Callable[[int, int, bool], None] | None = None, *, size: int = 2,
     on_pair: Callable[[int, int, bool, bool], None] | None = None,
 ):
-    """Build a real `size`-rank 4-bit voting pair `(make_vote, rounds)` with an optional hook."""
-    vote_lock = threading.Lock()
-    round_votes: dict[int, list[tuple[bool, bool, bool, bool]]] = {}
-    round_ready: dict[int, threading.Event] = {}
-    rank_round: dict[int, int] = {}
+    """Build a real `size`-rank round transport `(make_vote, rounds)` with an optional hook."""
+    vote_lock, round_words, round_ready, rank_round = threading.Lock(), {}, {}, {}
 
     def make_vote(rank: int):
         rank_round[rank] = 0
 
-        def vote(_phase: str, *, acquired: bool, fits_committed: bool,
-                 cancelled: bool = False, waited: bool = False) -> tuple[bool, bool, bool, bool]:
+        def vote(_phase: str, word: str) -> list[str]:
             step = rank_round[rank]
             rank_round[rank] += 1
-            if on_round is not None:
-                on_round(rank, step, acquired)
-            if on_pair is not None:
-                on_pair(rank, step, acquired, fits_committed)
+            if word.startswith("= ") and (on_round is not None or on_pair is not None):
+                bits = json.loads(word[2:])
+                if on_round is not None:
+                    on_round(rank, step, bool(bits[0]))
+                if on_pair is not None:
+                    on_pair(rank, step, bool(bits[0]), bool(bits[1]))
             with vote_lock:
-                votes = round_votes.setdefault(step, [])
+                words = round_words.setdefault(step, {})
                 event = round_ready.setdefault(step, threading.Event())
-                votes.append((acquired, fits_committed, cancelled, waited))
-                if len(votes) == size:
+                words[rank] = word
+                if len(words) == size:
                     event.set()
             assert event.wait(5), f"{size}-rank vote {step} timed out"
-            every_acquired, every_fits, every_cancelled, every_waited = zip(*round_votes[step], strict=True)
-            return all(every_acquired), all(every_fits), any(every_cancelled), any(every_waited)
+            return [round_words[step][r] for r in sorted(round_words[step])]
 
         return vote
 
@@ -2232,9 +2229,9 @@ def _check_tentative_kind_split_and_promotion() -> None:
         threading.Event() for _ in range(8))
     counts: list[tuple[int, int, int]] = []
 
-    def bg_vote(_p: str, *, acquired: bool, **_kw) -> tuple[bool, bool, bool, bool]:
-        assert acquired and (in_vote.set() or True) and rel_vote.wait(5)
-        return True, True, False, True
+    def bg_vote(_p: str, word: str) -> list[str]:
+        assert json.loads(word[2:])[0] and (in_vote.set() or True) and rel_vote.wait(5)
+        return [word, "= [true, true, false, true]"]
 
     def hold(reserved: int, entered: threading.Event, release: threading.Event | None = None) -> None:
         with slots.held(reserved=reserved):

@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import functools
 import itertools
+import json
 import math
 import threading
 import time
@@ -1564,13 +1565,13 @@ def _check_promoted_overlapping_subsets() -> None:
 
     def make_vote(bar: threading.Barrier, mark: threading.Event | None = None,
                   hold: threading.Event | None = None):
-        def _vote(_phase: str, *, acquired: bool, **_kw) -> tuple[bool, bool, bool, bool]:
-            assert acquired
+        def _vote(_phase: str, word: str) -> list[str]:
+            assert json.loads(word[2:])[0]
             if mark is not None:
                 mark.set()
             bar.wait(timeout=5)
             assert hold is None or hold.wait(5), "opposite delivery gate timed out"
-            return True, True, False, True
+            return [word, "= [true, true, false, true]"]
         return _vote
 
     workers = [threading.Thread(target=fn, daemon=True) for fn in (
@@ -1601,7 +1602,7 @@ def _check_promoted_overlapping_subsets() -> None:
 
     def run_free() -> None:
         with solo.held_collective(reserved=0, order_key=(1, "", "free"),
-                                  agree_all=lambda _p, **_k: (True, True, False, True)):
+                                  agree_all=lambda _p, word: [word, "= [true, true, false, true]"]):
             free_counts.append((solo._waited, solo._behind))
             free_in.set()
             assert free_rel.wait(5)
@@ -1627,6 +1628,136 @@ def _check_promoted_overlapping_subsets() -> None:
         free_rel.set()
         step_rel.set()
     assert solo._total_active() == 0
+    _check_anchor_failure_and_late_awaited(admission)
+
+
+def _check_rank_local_anchor_failure(admission) -> None:
+    """Rank-local anchor failures unwind all peers through `_coordination.agreed_values` on both the pool
+    `_round` path and an injected round transport, preserving noncontiguous `peers` identity (21599)."""
+    from dew import _coordination
+
+    peers = (2, 5)
+
+    def fail_mem() -> int:
+        raise OSError("cgroup memory unavailable")
+
+    def run_case(*, injected: bool) -> None:
+        r0 = admission.CompileSlots(lambda: 1, available_memory=fail_mem)
+        r1 = admission.CompileSlots(lambda: 1, available_memory=lambda: 100)
+        r1_in_vote, round_lock, round_done = threading.Event(), threading.Lock(), threading.Event()
+        words, arrived, local_slot = ["", ""], [0], threading.local()
+        outcomes: list[BaseException | None] = [None, None]
+
+        def exchange(slot: int, word: str) -> list[str]:
+            with round_lock:
+                words[slot] = word
+                arrived[0] += 1
+                if slot == 1:
+                    r1_in_vote.set()
+                if arrived[0] == 2:
+                    round_done.set()
+            assert round_done.wait(5), "two-peer admission rendezvous deadlocked on rank-local failure"
+            return list(words)
+
+        def run_peer(slot: int, slots) -> None:
+            local_slot.slot = slot
+            transport = (lambda _p, word, s=slot: exchange(s, word)) if injected else None
+            try:
+                with slots.held_collective(reserved=30, order_key=(1, "", "boom"),
+                                           peers=peers, agree_all=transport):
+                    pass
+            except BaseException as failure:
+                outcomes[slot] = failure
+
+        with pytest.MonkeyPatch.context() as mp:
+            if not injected:
+                mp.setattr(_coordination, "publish_failure", lambda *_a, **_k: False)
+                mp.setattr(_coordination, "_round",
+                           lambda word, _phase, *, published=False: exchange(local_slot.slot, word))
+            t1 = threading.Thread(target=run_peer, args=(1, r1), daemon=True)
+            t0 = threading.Thread(target=run_peer, args=(0, r0), daemon=True)
+            t1.start()
+            assert r1_in_vote.wait(5) and r1._tentative_behind == 1 and r1._tentative_reserved == 30
+            t0.start()
+            t0.join(5)
+            t1.join(5)
+        assert isinstance(outcomes[0], OSError) and isinstance(outcomes[1], _coordination.PeerFailure)
+        assert outcomes[1].rank == 2
+        with _coordination.within(peers):
+            assert _coordination._heard(outcomes[0])
+        assert all(s._tentative_behind == 0 and s._tentative_waited == 0
+                   and s._total_active() == 0 and s._total_reserved() == 0
+                   and not s._pending_collective for s in (r0, r1))
+
+    run_case(injected=False)
+    run_case(injected=True)
+
+
+def _check_anchor_failure_and_late_awaited(admission) -> None:
+    """Mid-vote and post-commit local `Behind.awaited` transitions retain foreground occupancy (21600)."""
+    _check_rank_local_anchor_failure(admission)
+
+    def assert_blocks_foreground(slot_owner, release: threading.Event) -> None:
+        gate = threading.Event()
+
+        def probe() -> None:
+            with slot_owner.held(reserved=0):
+                gate.set()
+
+        contender = threading.Thread(target=probe, daemon=True)
+        contender.start()
+        time.sleep(0.05)
+        assert not gate.is_set()
+        release.set()
+        assert gate.wait(5)
+        contender.join(5)
+
+    mid, mid_leaves = admission.CompileSlots(lambda: 1), admission.Behind[None]()
+    mid_in, mid_rel = threading.Event(), threading.Event()
+    mid_counts: list[tuple[int, int, int]] = []
+
+    def mid_vote(_p: str, word: str) -> list[str]:
+        assert json.loads(word[2:])[0]
+        mid_leaves.awaited = True
+        return [word]
+
+    def run_mid() -> None:
+        with admission.behind(mid_leaves), mid.held_collective(
+                reserved=0, order_key=(1, "", "mid"), agree_all=mid_vote):
+            mid_counts.append((mid._waited, mid._behind, mid._promoted_behind))
+            mid_in.set()
+            assert mid_rel.wait(5)
+
+    t_mid = threading.Thread(target=run_mid, daemon=True)
+    try:
+        t_mid.start()
+        assert mid_in.wait(5) and mid_counts == [(1, 0, 0)]
+        assert_blocks_foreground(mid, mid_rel)
+        t_mid.join(5)
+    finally:
+        mid_rel.set()
+    assert mid._total_active() == 0 and mid._promoted_behind == 0
+
+    late, late_leaves = admission.CompileSlots(lambda: 1), admission.Behind[None]()
+    late_in, late_rel = threading.Event(), threading.Event()
+
+    def run_late() -> None:
+        with admission.behind(late_leaves), late.held_collective(
+                reserved=0, order_key=(1, "", "late"), agree_all=lambda _p, word: [word]):
+            late_in.set()
+            assert late_rel.wait(5)
+
+    t_late = threading.Thread(target=run_late, daemon=True)
+    try:
+        t_late.start()
+        assert late_in.wait(5) and late._behind == 1 and late._promoted_behind == 0
+        late_leaves._waited_on()
+        assert late._promoted_behind == 1 and not late_leaves._tickets
+        assert_blocks_foreground(late, late_rel)
+        t_late.join(5)
+    finally:
+        late_rel.set()
+    assert late._total_active() == 0 and late._promoted_behind == 0 and not late_leaves._tickets
 
 
 @pytest.mark.usefixtures("unshared")
