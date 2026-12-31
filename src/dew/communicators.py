@@ -48,10 +48,10 @@ import jax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from dew import _pool, _xla_flags
-from dew._coordination import agreed_values
 from dew._builds import dew_cache_dir
 from dew._cache import keep, kept_beside, read_kept
 from dew._code import code_digest
+from dew._coordination import agreed_values
 from dew._devices import (
     backend_open,
     cuda_driver_version,

@@ -20,7 +20,7 @@ import inspect
 import itertools
 import logging
 import math
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -372,15 +372,15 @@ def destination(device=None) -> GpuTarget:
     return gpu_target() if device is None or assumption() is not None else device_target(device)
 
 
-def own_device(devices: Sequence):
+def own_device(devices: Iterable):
     """The first of `devices` (a mesh's, a call's) this process holds, else their first: the device a key
     every process of a pool shares resolves its target from (`target_key`, `target_flags`), each process its
     own, whose facts its own driver reports (`runtime_facts`), never one process its device's and the others
     the table's of a device another holds (row 21791)."""
     import jax
 
-    rank = jax.process_index()
-    return next((device for device in devices if device.process_index == rank), devices[0])
+    rank, held = jax.process_index(), tuple(devices)
+    return next((device for device in held if device.process_index == rank), held[0])
 
 
 def target_key(device=None) -> str:

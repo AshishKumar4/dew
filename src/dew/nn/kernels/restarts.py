@@ -368,7 +368,7 @@ def _context() -> list:
             placement, [(variable.name, held) for variable, held in variables], rest]
 
 
-def surroundings(devices: Sequence) -> str | None:
+def surroundings(devices: Iterable) -> str | None:
     """What a trace here reads past what its caller states, as every process states it: its thread's
     (`_context`), Dew's whole package, the releases it runs on, and the target its programs on `devices`
     derive for and the XLA flags deciding what they compute, read of this process's own of them
