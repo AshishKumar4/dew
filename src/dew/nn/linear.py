@@ -1986,8 +1986,9 @@ class GatedDeltaNet(nn.Module):
                              "a wrapper multiplies this layer's packed in_proj_all whole; serve its maps "
                              "unpacked or name no delta_gates kernel")
         rest, *gated = taken
-        mixed, z = jnp.split(checkpoint_name(constrain(rest, RESIDUAL), Residual.DELTA_PROJ), [qkv], axis=-1)
-        b, a = (checkpoint_name(constrain(gate, HEADS[:3]), Residual.DELTA_PROJ) for gate in gated)
+        mixed, z = jnp.split(
+            checkpoint_name(constrain(rest, RESIDUAL), Residual.DELTA_IN_PROJ), [qkv], axis=-1)
+        b, a = (checkpoint_name(constrain(gate, HEADS[:3]), Residual.DELTA_IN_PROJ) for gate in gated)
         return mixed, z, b, a
 
     def _project(self, x):
@@ -2007,8 +2008,8 @@ class GatedDeltaNet(nn.Module):
         B, S, _ = x.shape
 
         def projected(dense, axes=RESIDUAL):
-            # Each output named (`Residual.DELTA_PROJ`), which a rung keeps rather than recompute the GEMM.
-            return checkpoint_name(constrain(dense(x), axes), Residual.DELTA_PROJ)
+            # Each output named (`Residual.DELTA_IN_PROJ`), which a rung keeps rather than recompute the GEMM.
+            return checkpoint_name(constrain(dense(x), axes), Residual.DELTA_IN_PROJ)
 
         if self.has_variable('params', 'in_proj_all'):
             group = self._input_group()
@@ -2023,17 +2024,17 @@ class GatedDeltaNet(nn.Module):
             gates = (self.in_proj_b, self.in_proj_a)
             if joins(gates, Choice.DELTA_GATES, x):
                 joined = constrain(joined_dense(x, gates, axis=-1), HEADS)
-                b, a = jnp.moveaxis(checkpoint_name(joined, Residual.DELTA_PROJ), -1, 0)
+                b, a = jnp.moveaxis(checkpoint_name(joined, Residual.DELTA_IN_PROJ), -1, 0)
             else:
                 b, a = (projected(dense, HEADS[:3]) for dense in gates)
             if (plan := side_by_side((self.in_proj_qkv, self.in_proj_z), x)) is not None:
-                mixed, z = (checkpoint_name(constrain(part, RESIDUAL), Residual.DELTA_PROJ)
+                mixed, z = (checkpoint_name(constrain(part, RESIDUAL), Residual.DELTA_IN_PROJ)
                             for part in plan())
                 return mixed, z, b, a
             return projected(self.in_proj_qkv), projected(self.in_proj_z), b, a
         else:
             if (plan := side_by_side((self.in_proj_qkvz, self.in_proj_ba), x)) is not None:
-                qkvz, ba = (checkpoint_name(constrain(part, RESIDUAL), Residual.DELTA_PROJ)
+                qkvz, ba = (checkpoint_name(constrain(part, RESIDUAL), Residual.DELTA_IN_PROJ)
                             for part in plan())
             else:
                 qkvz, ba = projected(self.in_proj_qkvz), projected(self.in_proj_ba)
@@ -2252,7 +2253,7 @@ class GatedDeltaNet(nn.Module):
                             named=not normed)
         if fused:
             # The fused step gated and normalized its output (`_fused_hooks`), in its epilogue's dtype.
-            return projected_output(self.out_proj, out.astype(mixed.dtype), Residual.DELTA_PROJ, _squares)
+            return projected_output(self.out_proj, out.astype(mixed.dtype), Residual.DELTA_OUT_PROJ, _squares)
 
         if not normed:
             # A token kernel's output a row's token whole (`SteppedToken`), the norm's by its heads.
@@ -2268,7 +2269,7 @@ class GatedDeltaNet(nn.Module):
             out = self.norm(out.astype(mixed.dtype), gate)
         # The gated norm's output, its epilogue's or XLA's, as the out projection's weight gradient reads it.
         out = checkpoint_name(out.reshape(B, S, self.value_features), Residual.MIXER_NORMED)
-        return projected_output(self.out_proj, out, Residual.DELTA_PROJ, _squares)
+        return projected_output(self.out_proj, out, Residual.DELTA_OUT_PROJ, _squares)
 
 
 class DepthwiseConv1d(nn.Module):

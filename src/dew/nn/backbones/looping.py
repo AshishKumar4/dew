@@ -419,6 +419,21 @@ def _write_spec_for_run(module, reads: ResidualReads, run: tuple[int, int],
     return spec.run(0, reads.block_size, (end - start) // reads.block_size) if periodic else spec
 
 
+def first_pass_prior_bank(module, reads: ResidualReads, run: tuple[int, int], state, *,
+                          periodic: bool, scanned_span: bool):
+    """The `prior_bank` for one run of a residual-read first pass (`_read_pass` and
+    `loop_gathering._one_pass`), carrying `WriteSpec` whenever `ResidualReads.write_control` is active."""
+    from .decoder_stages import SCANNED_SPAN
+
+    ws = _write_spec_for_run(module, reads, run, None, None, periodic=periodic,
+                             scanned_span=scanned_span and not periodic)
+    if periodic:
+        return recorded_reads(state, reads, run, writes=ws)
+    if ws is not None:
+        return ws
+    return SCANNED_SPAN if scanned_span else None
+
+
 def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, decode: bool, store,
                span_exchange: Literal["capture"] | SpannedRecord | None = None, **inputs):
     """One pass of a residual-read loop's block (`ResidualReads`) over its input `x`: its first (`bank` None),
@@ -437,33 +452,25 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
         runs, scan_sub_block = plan
         # A training step's sub-blocks each one scan of their layers, as its later evaluations' read banks
         # run theirs (`_evaluated`), the decoder storing them a layer a run (`loop_spans`).
-        from .decoder_stages import SCANNED_SPAN
-
-        spanned = {"prior_bank": SCANNED_SPAN} if scan_sub_block else {}
         spans = len(runs) < len(reads.sub_blocks(span))
         state, offsets, pass_writes = x, [], []
         for start, end in runs:
             opened = state
-            if end - start > reads.block_size:
-                ws = _write_spec_for_run(module, reads, (start, end), None, None, periodic=True)
-                carried = stack(state, span=(start, end),
-                                prior_bank=recorded_reads(state, reads, (start, end), writes=ws))
-                state = carried.stream
-                offsets.append(carried.state.written)
-                if carried.state.writes is not None:
-                    pass_writes.extend(carried.state.writes)
+            is_periodic = end - start > reads.block_size
+            prior = first_pass_prior_bank(module, reads, (start, end), state, periodic=is_periodic,
+                                          scanned_span=scan_sub_block)
+            ran = stack(state, span=(start, end), **({} if prior is None else {"prior_bank": prior}))
+            if is_periodic:
+                state = ran.stream
+                offsets.append(ran.state.written)
+                if ran.state.writes is not None:
+                    pass_writes.extend(ran.state.writes)
                 continue
-            ws = _write_spec_for_run(module, reads, (start, end), None, None, periodic=False,
-                                     scanned_span=bool(spanned))
-            if ws is not None:
-                ran = stack(state, span=(start, end), prior_bank=ws)
-                if isinstance(ran, WriteCarry):
-                    state = ran.stream
-                    pass_writes.extend(ran.writes)
-                else:
-                    state = ran
+            if isinstance(ran, WriteCarry):
+                state = ran.stream
+                pass_writes.extend(ran.writes)
             else:
-                state = stack(state, span=(start, end), **spanned)
+                state = ran
             offsets.append(_offset(state, opened, compact=spans))
         point, compact = _joined(offsets), _compact_bank(module, reads)
         if isinstance(point, SpanOffsets) and not compact:

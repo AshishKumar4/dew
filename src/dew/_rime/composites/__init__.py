@@ -79,8 +79,11 @@ from .gemm import (
 )
 from .recurrence import depthwise_conv1d_bwd, depthwise_conv1d_fwd, recurrence_step, recurrence_step_staged
 from .rows import (
+    BLOCK_QUANTIZE_HAS_GATHER,
+    EXPERT_ORDER,
     block_quantize,
     chunked_prefix_scan,
+    expert_order,
     gated_read,
     gather_row,
     indexer_scores,
@@ -110,7 +113,9 @@ from .walks import (
 )
 
 __all__ = [
+    "BLOCK_QUANTIZE_HAS_GATHER",
     "COMPOSITE_VERSION",
+    "EXPERT_ORDER",
     "GATES",
     "K_PARTS",
     "ROUTED_PROLOGUE_A",
@@ -143,6 +148,7 @@ __all__ = [
     "depthwise_conv1d_fwd",
     "diagonal_scan",
     "diagonal_scan_bwd",
+    "expert_order",
     "gate_applied",
     "gated_read",
     "gather_row",

@@ -1722,3 +1722,74 @@ def test_an_fp8_release_serves_its_weights_as_its_own_codes(source, tmp_path):
         np.testing.assert_array_equal(np.asarray(written[name]), np.asarray(tensor), err_msg=name)
     alone = Pretrained.load(directory, dtype='bfloat16', packed_weights=True, unrounded_inputs=True)
     assert QUANTIZATION not in alone.variables
+
+
+def test_coded_projection_accepts_gather_table_rows():
+    """`expert_routes.gathered`, `_rows_at`, `coded_experts`, `_coded_projection`, and direct
+    `fp8_bank_product` (incl. `_fp8_bank_tangent`) all accept structured `Gather` tables forward and back."""
+    from dew.nn.coded_experts import _coded_projection, coded_experts, fp8_experts_product
+    from dew.nn.coded_rows import CodedRows, fp8_bank_product, fp8_row_codes
+    from dew.nn.expert_routes import _rows_at, gathered
+    from dew.nn.kernels.grouped_rows import Gather
+
+    rng = np.random.default_rng(0xC0DE)
+    n_tok, k_slots, groups, k_dim, n_dim = 4, 2, 2, 128, 128
+    tokens = jnp.asarray(rng.standard_normal((n_tok, k_dim)), jnp.bfloat16)
+    scales = jnp.asarray(np.abs(rng.standard_normal((n_tok,))) + 0.1, jnp.float32)
+    kernel = jnp.asarray(rng.standard_normal((groups, k_dim, n_dim)), jnp.bfloat16)
+    down_k = jnp.asarray(rng.standard_normal((groups, n_dim, k_dim)), jnp.bfloat16)
+    order = jnp.arange(n_tok * k_slots, dtype=jnp.int32)
+    sizes = jnp.asarray([n_tok, n_tok], jnp.int32)
+    gather_obj = Gather(order, slots=k_slots, in_range=True)
+    plain_idx = order // k_slots
+    g_table = Gathered(tokens, gather_obj, None)
+    plain_table = Gathered(tokens, plain_idx, None)
+
+    # Canonical materialization and permutation boundaries (`expert_routes.gathered` & `_rows_at`).
+    np.testing.assert_array_equal(np.asarray(gathered(g_table)), np.asarray(gathered(plain_table)))
+    np.testing.assert_array_equal(
+        np.asarray(gathered(_rows_at(g_table, order[::-1]))),
+        np.asarray(gathered(_rows_at(plain_table, order[::-1]))),
+    )
+
+    for rest in (None, jnp.asarray(rng.standard_normal((n_tok, k_dim)) * 0.1, jnp.bfloat16)):
+        rounded_in = RoundedRows(tokens, 'nvfp4', jnp.bfloat16)
+        rounded_in.__dict__['values'] = CodedRows(tokens, scales, rest)
+        got = _coded_projection(rounded_in, g_table, kernel, 'gate_proj', group_sizes=sizes,
+                                compute=jnp.bfloat16, implementation='xla', precision=None)
+        want = _coded_projection(rounded_in, plain_table, kernel, 'gate_proj', group_sizes=sizes,
+                                 compute=jnp.bfloat16, implementation='xla', precision=None)
+        assert_rows_near(np.asarray(got, np.float32), np.asarray(want, np.float32),
+                         f"coded_projection Gather rest={rest is not None}", scaled=1e-2)
+
+    # Full owning `coded_experts` value + reverse through a structured `Gather` table.
+    def layer_loss(toks, rows_table):
+        out = coded_experts(Gathered(toks, rows_table, None), (kernel, kernel, down_k), sizes,
+                            jnp.bfloat16, 'xla', None, 'swiglu', None, 'fp8_128')
+        return jnp.sum(out.astype(jnp.float32))
+
+    val_g, grad_g = jax.jit(jax.value_and_grad(lambda t: layer_loss(t, gather_obj)))(tokens)
+    val_p, grad_p = jax.jit(jax.value_and_grad(lambda t: layer_loss(t, plain_idx)))(tokens)
+    np.testing.assert_array_equal(np.asarray(val_g), np.asarray(val_p))
+    np.testing.assert_array_equal(np.asarray(grad_g), np.asarray(grad_p))
+
+    fp8_bank = _fp8_bank(rng, k_dim, n_dim, groups)
+    # Direct `fp8_bank_product(..., table=Gather(...))` exercises `_fp8_bank_tangent` on raw `Gather`.
+    got_dir, jvp_dir = jax.jvp(
+        lambda t: fp8_bank_product(t, fp8_row_codes(t, 'fp8_128'), fp8_bank, sizes, table=gather_obj),
+        (tokens,), (jnp.ones_like(tokens),))
+    want_dir, jvp_ref = jax.jvp(
+        lambda t: fp8_bank_product(t, fp8_row_codes(t, 'fp8_128'), fp8_bank, sizes, table=plain_idx),
+        (tokens,), (jnp.ones_like(tokens),))
+    np.testing.assert_array_equal(np.asarray(got_dir), np.asarray(want_dir))
+    np.testing.assert_array_equal(np.asarray(jvp_dir), np.asarray(jvp_ref))
+    got_fp8, got_jvp = jax.jvp(
+        lambda t: fp8_experts_product(RoundedRows(t, 'fp8_128', jnp.bfloat16), g_table, fp8_bank,
+                                      ('exp', 'embed', 'mlp'), sizes),
+        (tokens,), (jnp.ones_like(tokens),))
+    want_fp8, want_jvp = jax.jvp(
+        lambda t: fp8_experts_product(RoundedRows(t, 'fp8_128', jnp.bfloat16), plain_table, fp8_bank,
+                                      ('exp', 'embed', 'mlp'), sizes),
+        (tokens,), (jnp.ones_like(tokens),))
+    np.testing.assert_array_equal(np.asarray(got_fp8), np.asarray(want_fp8))
+    np.testing.assert_array_equal(np.asarray(got_jvp), np.asarray(want_jvp))

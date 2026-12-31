@@ -4,18 +4,24 @@ consumer stores its row sums in (`SUMMED`), and the price of a product with its 
 against the product and the consumers apart (`priced`), which a paired gated MLP weighs
 (`gated_mlp`)."""
 
+import collections
 import dataclasses
-from collections.abc import Callable
+import functools
+from collections.abc import Callable, Hashable
 
 import jax
 import jax.numpy as jnp
+from jax.ad_checkpoint import checkpoint_name
 from jax.extend import core as jax_core
 
+from dew import _cache
+from dew._facts import Held
 from dew._rime import facts as cost, op_work, pricing
-from dew.nn.kernels import grouped_matmul, targets
+from dew.nn.kernels import generation, grouped_matmul, targets
 from dew.nn.kernels._gemm import quantized
 from dew.nn.kernels.generation import INHERENT, Choice
-from dew.nn.kernels.selection import Kernel, Op, Refusal, Requirement, analysed
+from dew.nn.kernels.hooks import NO_HOOK, Hook
+from dew.nn.kernels.selection import Kernel, Op, Refusal, Requirement, analysed, decided
 
 
 @dataclasses.dataclass(frozen=True)
@@ -152,3 +158,76 @@ EPILOGUE: Op[StoredConsumer] = Op(Choice.GEMM_EPILOGUE, (
 in XLA, where a product named portable takes it. The kernel is Rime's grouped GEMM (`grouped_matmul.RIME`),
 the one whose hooks a stage runs in, wherever Rime's plugin or XLA compiles the program; one named takes every
 call or refuses it (`selection.KernelRefused`), never falls back."""
+
+_SQUARES: collections.OrderedDict[Hashable, Held[generation.Route]] = collections.OrderedDict()
+
+
+def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=False,
+                    prologue=NO_HOOK, epilogue=NO_HOOK, applied=None, applied_name=None):
+    """The checkpointed rows and their sum of squares where that store wins.
+    Else None leaves the caller its ordinary product and norm."""
+    store = planned_squares(rows, matrix, name, norm, precision=precision, interpret_on_cpu=interpret_on_cpu,
+                            prologue=prologue, epilogue=epilogue, applied=applied, applied_name=applied_name)
+    return None if store is None else store(rows, matrix, epilogue.sides)
+
+
+def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=False,
+                    prologue=NO_HOOK, epilogue=NO_HOOK, applied=None, applied_name=None):
+    """Price the local shapes first. The winning store takes the rows, matrix and actual epilogue sides."""
+    from dew.nn.kernels import gemm as gemm_mod, gemm_route, norm_swiglu
+    from dew.nn.kernels._gemm.hooks import StatedEpilogue
+    from dew.nn.kernels.options import DECISIONS_HELD, choice_context
+    from dew.nn.norms import Squared
+
+    dtype, finish = jnp.dtype(rows.dtype), epilogue.fn
+
+    def squared(acc, *sides):
+        value = acc if finish is None else finish(acc, *sides)
+        rounded = value.astype(dtype)
+        return rounded, jnp.square(rounded.astype(jnp.float32))
+
+    after = StatedEpilogue(squared, out_forms=(None, SUMMED))
+    outputs = (dtype, jnp.dtype(jnp.float32))
+    inputs, weight, original, before, held = jax.tree.map(
+        lambda v: jax.ShapeDtypeStruct(v.shape, v.dtype), (rows, matrix, epilogue, prologue, applied))
+    key = inputs, weight, original, before, held, norm, precision, interpret_on_cpu, choice_context()
+
+    def priced_route():
+        # The complete rows of this device's projection, after its map has
+        # gathered the weight. Its quoted norm reads these same rows.
+        source = inputs.update(shape=(inputs.shape[0], weight.shape[-1]))
+
+        def consumer() -> Refusal | None:
+            # Only a supplied-total norm consumer uses the GEMM sum-of-squares epilogue.
+            with generation.probing():
+                return norm_swiglu.supplied_total_refused(
+                    norm.norm.implementation, source, norm.scale, norm.norm.result_dtype(dtype),
+                    fp32_statistics=True, dynamic_epsilon=norm.dynamic_epsilon)
+
+        call = {"precision": precision, "interpret_on_cpu": interpret_on_cpu, "prologue": before,
+                "applied": held}
+        # Every reason the stage does not apply is its selector's (`EPILOGUE`): one a call names fused
+        # raises there, never falling back to the ordinary projection.
+        planned = StoredLaunch(
+            weight.shape[-1], dtype, consumer,
+            functools.partial(gemm_route.stored_launch, inputs, weight, original, after, outputs, **call),
+            functools.partial(gemm_route.plain_on_rime, inputs, weight, original, **call))
+        return decided(EPILOGUE, StoredConsumer(planned=planned))
+
+    route = _cache.holding(_SQUARES, key, priced_route, DECISIONS_HELD)
+    if route.kernel != 'fused':
+        return None
+
+    def store(rows, matrix, sides):
+        # The stage this launch runs, reported at every launch storing squares (a held decision traces none).
+        generation.published(route)
+        out, partials = gemm_mod.gemm(
+            rows, matrix, epilogue=Hook(after, sides), out_dtype=dtype,
+            stages=(Choice.GEMM_EPILOGUE,), out_dtypes=outputs, summed_as=(dtype,),
+            precision=precision, prologue=prologue, interpret_on_cpu=interpret_on_cpu,
+            applied=applied, applied_name=applied_name)
+        # The norm reads both leaves. Saving just one would replay the whole product.
+        value = Squared(out, jax.lax.stop_gradient(partials).sum(axis=0)[:, None])
+        return value if name is None else jax.tree.map(lambda leaf: checkpoint_name(leaf, name), value)
+
+    return store
