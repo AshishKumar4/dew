@@ -158,6 +158,22 @@ print(json.dumps(sorted(sys.modules)))
             if name in foreign or name.startswith(tuple(f"{prefix}." for prefix in foreign))] == []
 
 
+def test_dews_launches_and_their_tuning_import_no_other_librarys_launch_base():
+    """`import dew` and a launch's whole machinery, its base, its stored picks, its tuner and the fla port's
+    launches, import no tokamax: Dew's launches are its own (`tuning.KernelOp`), and `import dew` makes no
+    JAX user context of another library's (row 21789)."""
+    script = """
+import json, sys
+import dew
+from dew.nn.kernels import fla_gdn, fla_kda, pick_store, tuning_run
+print(json.dumps(sorted(name for name in sys.modules if name.split(".")[0] == "tokamax")))
+"""
+    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                         env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)}, timeout=120)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout.splitlines()[-1]) == []
+
+
 @pytest.mark.parametrize("module", ["dew.nn.precision", "dew.nn.derivatives"])
 def test_a_primitive_owner_registers_no_triton_lowering_as_it_is_imported(module):
     """A module owning primitives, imported in a fresh interpreter, leaves Pallas Triton's lowering rules
