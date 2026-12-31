@@ -251,14 +251,18 @@ BUILT_FOR_AN_H100 = (
 """A fresh process importing Dew and telling the flags a build of its programs for an H100 states."""
 
 
-def test_a_step_compiled_ahead_on_a_cpu_host_states_the_flags_its_gpu_run_holds(tmp_path):
+def test_a_step_compiled_ahead_on_a_cpu_host_states_the_flags_its_gpu_run_holds(tmp_path, monkeypatch):
     """A CUDA build's flags (`BuildTarget.built`, which its loader holds against its own) in a process opening
     the CPU alone, as a step compiled ahead on a CPU host is, are a process opening XLA's CUDA backend's, the
     run loading it: Dew's CUDA loop default among both (`compiles_cuda`), where the CPU host's build left it
-    out and the GPU's run refused the build (row 21720). A CPU's or a TPU's build states none of XLA's GPU
-    compiler's flags, which decide nothing its programs compute (`computation_flags`)."""
+    out and the GPU's run refused the build (row 21720). A build Rime's PJRT plugin compiles, and a CPU's or a
+    TPU's, states none of XLA's GPU compiler's flags, which decide nothing its programs compute
+    (`computation_flags`), so a Rime run, which strips Dew's default, loads one built where it was held."""
+    from types import SimpleNamespace
+
     from dew._devices import cuda_plugin
-    from dew.training.ahead import computation_flags
+    from dew.nn.kernels.generation import built_target
+    from dew.training.ahead import BuildTarget, computation_flags
 
     py_paths = [str(ROOT / "src")]
     if not cuda_plugin():
@@ -283,6 +287,12 @@ def test_a_step_compiled_ahead_on_a_cpu_host_states_the_flags_its_gpu_run_holds(
     precision = "--xla_allow_excess_precision=false"
     plugin = f"{precision} --xla_gpu_enable_libnvjitlink=false --xla_gpu_enable_command_buffer=+WHILE"
     assert computation_flags(plugin, gpu=False) == computation_flags(precision, gpu=False) == (precision,)
+    rime = SimpleNamespace(platform="rime_cuda", client=SimpleNamespace(platform_version="rime"))
+    rime_builds = []
+    for flags in (plugin, precision):
+        monkeypatch.setenv("XLA_FLAGS", flags)
+        rime_builds.append(BuildTarget.built(built_target("sm90"), 1, compiled_on=rime).flags)
+    assert rime_builds == [(precision,), (precision,)], rime_builds
 
 
 DISPATCH = """

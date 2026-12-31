@@ -727,7 +727,7 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
     return {
         "version": 1,
         "program": digest,
-        "xla_flags": " ".join(computation_flags(gpu=capability(target.generation) is not None)),
+        "xla_flags": " ".join(computation_flags(gpu=xla_cuda(target, found[0] if found else None))),
         "topology": topology_record,
         "autotune": autotune_digest(found),
         "links": link_records,
@@ -753,6 +753,14 @@ HOST_FLAGS = ("--xla_force_host_platform_device_count",)
 does, its own devices compared apart (`BuildTarget`): JAX's compilation cache leaves them out of its key
 too (jax/_src/cache_key.py, `xla_flags_to_exclude_from_cache_key`). A GPU tier part's prepare sees no GPU
 and its run the GPUs it holds, each its host devices (tests/lane_environment.py)."""
+
+
+def xla_cuda(target: GpuTarget, device=None) -> bool:
+    """Whether XLA's CUDA compiler compiles `target`'s programs on `device` (its attested compiler: none of
+    Rime's PJRT plugin, `rime_build`; XLA's where none is given): the one reader of XLA's GPU flags a build
+    and its pretrace key state (`computation_flags`), so a Rime build holds alike where a process holds Dew's
+    CUDA loop default and where one strips it (row 21720)."""
+    return capability(target.generation) is not None and (device is None or rime_build(device) is None)
 
 
 def computation_flags(flags: str | None = None, *, gpu: bool = True) -> tuple[str, ...]:
@@ -860,7 +868,7 @@ class BuildTarget:
                              "a verifiable libtpu library on disk")
         return BuildTarget(target.generation, target.multiprocessors, devices,
                            importlib.metadata.version("jax"), importlib.metadata.version("jaxlib"),
-                           computation_flags(gpu=cuda or rime is not None), platform.machine(), memory,
+                           computation_flags(gpu=xla_cuda(target, compiled_on)), platform.machine(), memory,
                            plugin=rime if rime is not None else plugin_builds() if cuda else "",
                            libraries=cuda_libraries() if cuda and rime is None else (),
                            topology=None if topology is None else topology_digest(topology), chips=chips,
