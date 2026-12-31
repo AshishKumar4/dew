@@ -537,10 +537,13 @@ def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[],
     withdrawn, on every process, where that round failed on any (the review of the swept reads' fix: one
     process's write past another's failed submission stood whole, a save the pool could recover from it)."""
     def submitting() -> Exception | None:
-        lacking = (_lacking(checkpoints, lambda: _set_aside(checkpoints, step), 0)
-                   or _lacking(checkpoints, save, size))
+        lacking = _lacking(checkpoints, lambda: _set_aside(checkpoints, step), 0)
+        # The directory identified before its writer is handed the save, which a kept read of it would hold
+        # from publishing were its landing to let go of nothing (the review of row 21616's fix).
         checkpoints._local_unlanded = Unlanded(step, size, lacking, identity,
                                                directory=_identified(checkpoints.local_path))
+        lacking = lacking or _lacking(checkpoints, save, size)
+        checkpoints._local_unlanded = checkpoints._local_unlanded._replace(lacking=lacking)
         return lacking
 
     agreed("a local save's admission", interrupts_landed)
@@ -584,7 +587,12 @@ def landed(checkpoints: Checkpoints) -> None:
         drained = _drained(checkpoints)
         if drained.broke is not None:
             return None
-        return 0 if drained.lacking is None else drained.size
+        if drained.lacking is None:
+            return 0
+        # Its partial write cleared at each landing till one settles the save: a clearing that fails leaves
+        # the want of room kept for the next (the review of row 21615's fix).
+        cleared(checkpoints.local_path)
+        return drained.size
 
     with interrupts_held():
         _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
@@ -622,7 +630,7 @@ def landed(checkpoints: Checkpoints) -> None:
 
 def _drained(checkpoints: Checkpoints) -> Unlanded:
     """The save in flight's record (`_local_unlanded`) with what its writer's wait found, waited for once
-    (`Unlanded.drained`): its disk short of room (`lacking`, its partial write cleared), another failure
+    (`Unlanded.drained`): its disk short of room (`lacking`, which its landing clears), another failure
     (`broke`), or neither, kept in the record as soon as it is known, so a landing a round cancelled replays
     it, where a writer raises its failure once and a second wait would find it landed (the review of row
     21615's fix: a failure lost to a round another process cancelled, and the copies that finished read)."""
@@ -637,11 +645,10 @@ def _drained(checkpoints: Checkpoints) -> Unlanded:
     except Exception as failure:  # Its writer's own, kept for every landing of the save to state.
         checkpoints._local_unlanded = unlanded._replace(drained=True, broke=failure)
         return checkpoints._local_unlanded
+    checkpoints._local_unlanded = unlanded._replace(drained=True, lacking=lacking)
     if lacking is not None:
-        cleared(checkpoints.local_path)
         _log.warning("the local checkpoint of step %d finds %s full: skipped, the steps before it as they "
                      "were (%s: %s)", unlanded.step, checkpoints.local_path, type(lacking).__name__, lacking)
-    checkpoints._local_unlanded = unlanded._replace(drained=True, lacking=lacking)
     return checkpoints._local_unlanded
 
 
