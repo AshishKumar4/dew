@@ -1216,19 +1216,12 @@ class CausalSelfAttention(nn.Module):
         bank = self.relative_bank
         if decode and shared is None:
             # A cached row's keys lie within its slots: no query reads the bank as far back as their count.
-            bank = bank[:, :self._band_width(keys)]
+            bank = bank[:, :spec.band_width(keys)]
         if bias is None and shared is None and (masking.listed or (
                 (in_turn or decode) and not self._sows and spec.extent < keys)):
             return RelativeTerms(states, bank, query_slots, key_slots)
         relative = relative_logits(states, bank, query_slots, key_slots)
         return relative if bias is None else bias + relative
-
-    @nn.nowrap
-    def _band_width(self, keys: int) -> int:
-        """The columns a relative bias's band holds over a cached row of `keys` slots: its extent, or every
-        slot where the row has fewer."""
-        assert self.relative_bias is not None
-        return min(self.relative_bias.extent, keys)
 
     @property
     def _whole_norm(self) -> bool:
@@ -1796,7 +1789,7 @@ class CausalSelfAttention(nn.Module):
                 and store.tile(masking.query, self.ctx.attn_logit_softcap, sinks) == queries))):
             return False
         ordinary = self._ordinary(masking) and not any(field is not None for field in masking.groups)
-        width = None if self.relative_bias is None else self._band_width(store.keys_read)
+        width = None if self.relative_bias is None else self.relative_bias.band_width(store.keys_read)
         return (ordinary and masking.kept is None and not self._sows
                 and (metadata is None or metadata.position_bias is None)
                 and not (self._reads_places or self.ctx.kv_cache.documents)

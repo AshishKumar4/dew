@@ -75,6 +75,11 @@ class RelativeBias:
         if self.rank < 1 or self.extent < 1 or (self.clip is not None and not self.clip > 0):
             raise ValueError(f"a relative bias holds a positive rank, extent and clip, got {self}")
 
+    def band_width(self, keys: int) -> int:
+        """The columns its band holds over a cached row of `keys` slots: its extent, or every slot where the
+        row has fewer, whose keys lie within them."""
+        return min(self.extent, keys)
+
 
 def relative_logits(states: jax.Array, bank: jax.Array, query_places: jax.Array, key_places: jax.Array,
                     ) -> jax.Array:
