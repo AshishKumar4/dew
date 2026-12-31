@@ -20,6 +20,7 @@ JSON (`value_json`).
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -31,7 +32,7 @@ import secrets
 import threading
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping
-from typing import ClassVar, NamedTuple, Protocol
+from typing import Any, ClassVar, NamedTuple, Protocol
 
 import jax
 import jax.core
@@ -63,7 +64,7 @@ class BenchmarkData:
     compile_time_ms: float
     lower_time_ms: float
     evaluation_times_ms: tuple[float, ...]
-    metadata: Mapping[str, object]
+    metadata: Mapping[str, Any]
     peak_memory_mb: float | None = None
 
     @property
@@ -217,16 +218,16 @@ the first of them collected, and a lookup whose references no longer reach its c
 object took) is none."""
 
 
-class Arguments(Mapping):
+class Arguments(Mapping[str, Any]):
     """A launch's arguments by name, in its `_fwd`'s order (`BoundArguments.arguments`), or as its picks are
     keyed (`KernelOp._get_autotuning_cache_key`): a mapping, hashable as its items are."""
 
     __slots__ = ("_items",)
 
-    def __init__(self, items: Mapping[str, object]) -> None:
-        self._items = dict(items)
+    def __init__(self, named: Mapping[str, Any]) -> None:
+        self._items = dict(named)
 
-    def __getitem__(self, name: str) -> object:
+    def __getitem__(self, name: str):
         return self._items[name]
 
     def __iter__(self) -> Iterator[str]:
@@ -251,7 +252,7 @@ class BoundArguments:
     defaults applied, `config` none of them."""
 
     op: KernelOp
-    arguments: Mapping[str, object]
+    arguments: Mapping[str, Any]
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "arguments", Arguments(self.arguments))
@@ -262,11 +263,11 @@ class BoundArguments:
 
     @property
     def args(self) -> tuple:
-        return inspect.BoundArguments(self.signature, dict(self.arguments)).args
+        return inspect.BoundArguments(self.signature, collections.OrderedDict(self.arguments)).args
 
     @property
-    def kwargs(self) -> dict[str, object]:
-        return inspect.BoundArguments(self.signature, dict(self.arguments)).kwargs
+    def kwargs(self) -> Mapping[str, Any]:
+        return inspect.BoundArguments(self.signature, collections.OrderedDict(self.arguments)).kwargs
 
     @property
     def heuristics_config(self) -> Hashable:
@@ -296,7 +297,7 @@ def _signature(op: type[KernelOp]) -> inspect.Signature:
 
 
 @dataclasses.dataclass(frozen=True)
-class KernelOp:
+class KernelOp[C: Hashable]:
     """One Pallas launch: its heuristic (a template's derived) config, or, where an opt-in tuning run
     measured its variants on this GPU model (`tune`), the fastest of them; `config` given, that one.
 
@@ -319,7 +320,7 @@ class KernelOp:
         """Canonical cost-model calibration family for this op (explicit class declaration or module stem)."""
         return self.calibration_family or type(self).__module__.rsplit(".", 1)[-1]
 
-    config: Hashable | None = None
+    config: C | None = None
     _: dataclasses.KW_ONLY
     revision: int = 1
     pulled: bool = dataclasses.field(default=False, repr=False)
@@ -333,11 +334,11 @@ class KernelOp:
             if field.name in self.HOOKS:
                 object.__setattr__(self, field.name, self.prepared(field.name, getattr(self, field.name)))
 
-    def _fwd(self, *args, config: Hashable, **kwargs):
-        """The launch of its arguments at `config`: its outputs."""
+    def _fwd(self, *args, **kwargs):
+        """The launch of its arguments at the `config` among them: its outputs."""
         raise NotImplementedError(f"{type(self).__name__} states no launch")
 
-    def _get_heuristics_config(self, ba: BoundArguments) -> Hashable:
+    def _get_heuristics_config(self, ba: BoundArguments) -> C:
         """The config its derivation takes for `ba`."""
         raise NotImplementedError(f"{type(self).__name__} states no heuristic config")
 
@@ -385,7 +386,7 @@ class KernelOp:
                                                 Placement.current()))
             return self._captured(config, ba.args, ba.kwargs, hooks, capture)
 
-    def _captured(self, config: Hashable, args: tuple, kwargs: dict, hooked: bool,
+    def _captured(self, config: Hashable, args: tuple, kwargs: Mapping[str, Any], hooked: bool,
                   capture: Callable | None = None):
         """Name hooked kernels and certify the same program the launch executes."""
         from dew.nn.kernels import launch_names
@@ -634,7 +635,7 @@ class KernelOp:
 
 
 @dataclasses.dataclass(frozen=True)
-class Relieved[C: Hashable](KernelOp):
+class Relieved[C: Hashable](KernelOp[C]):
     """A launch whose derivation, from its operands' shapes alone, steps past its refusals
     (`refusals.refused`: a compile found a kernel of it spilling): its heuristic, else the first config its
     relief (`relief`) steps it to that no compile refused, else the relief's last again, kept (`keeps`), so no
