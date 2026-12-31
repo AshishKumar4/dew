@@ -7,8 +7,10 @@ layouts were renamed apart, and a pack of two fields whose first's layout was re
 by its size; layouts renamed over others', read by the names a main carried them under, as it took a pack's
 columns to be (`inventoried`) and as it read a field's layout by its name (`masked_apart`); a run's
 packed stream repeated before its batch, each pass of which a main read in its first's order
-(`run_packed`); and a stream given a draw a row and repeated as written, each pass of which a main drew as
-its first (`drawn_stream`)."""
+(`run_packed`); a stream given a draw a row and repeated as written, each pass of which a main drew as its
+first (`drawn_stream`); and a stream given a draw a row by a program's Grain step and one by Dew's random
+step, repeated as written, each pass of which main f708a04cd drew the Grain step's as its first and Dew's
+anew (`drawn_grain_stream`)."""
 
 import hashlib
 
@@ -268,6 +270,22 @@ def drawn_stream() -> Loader:
                    seed=0, loading=READ)
 
 
+def native_drawn(row, rng) -> dict:
+    """`row` with a draw a program's own Grain step gives it (`native`)."""
+    return {**row, "native": np.int64(rng.integers(0, 1 << 30))}
+
+
+def drawn_grain_stream() -> Loader:
+    """Four rows read as a stream, each given a draw by a program's own Grain step (`native_drawn`, under a
+    `map`) and then one by Dew's random step (`drawn`), repeated as written, in batches of one: main
+    f708a04cd drew each pass's Grain draws as its first pass drew them, and Dew's anew
+    (`dew.data.plan.NATIVE_DRAWS`, `STREAM_DRAWS`)."""
+    rows = Pipeline(Memory([{"i": np.int64(index)} for index in range(4)]))
+    native = rows.grain(lambda read: read.random_map(native_drawn).map(dict), identity="saved-native@1")
+    return compile(native.random_map(drawn, identity="saved-drawn-after@1").repeat().batch(1),
+                   read="streamed", seed=0, loading=READ)
+
+
 def whole(batch) -> str:
     """A digest of every leaf of a batch, each by its path, its type, its shape and its bytes."""
     digest = hashlib.sha256()
@@ -282,7 +300,8 @@ def seen(batch) -> dict:
     """What a batch of these reads holds: each row's index and its draw, or the documents each packed row
     holds in order, each document's tokens one value of its own."""
     if "i" in batch or "index" in batch:
-        return {key: np.asarray(batch[key]).tolist() for key in ("i", "index", "draw") if key in batch}
+        return {key: np.asarray(batch[key]).tolist() for key in ("i", "index", "draw", "native")
+                if key in batch}
     field = next(name for name in ("text", "tokens", "labels", "x") if name in batch)
     return {field: [[int(token) for token in dict.fromkeys(row.tolist()) if token]
                     for row in np.asarray(batch[field])]}
@@ -303,7 +322,7 @@ SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2),
          "labels_left": (lambda: compile(labels_left(), seed=0, loading=READ), 2),
          "dropped_text": (lambda: compile(dropped_text(), seed=0, loading=READ), 2),
          "unmasked": (lambda: compile(unmasked(), read="indexed", seed=0, loading=READ), 2),
-         "drawn_stream": (drawn_stream, 2)}
+         "drawn_stream": (drawn_stream, 2), "drawn_grain_stream": (drawn_grain_stream, 2)}
 """Each read whose position a main saved, and the steps it read before."""
 
 NEXT = {
@@ -355,7 +374,14 @@ NEXT = {
     "unmasked": [{"index": [8, 9, 10, 11]}, {"index": [12, 13, 14, 15]}, {"index": [0, 1, 2, 3]}],
     "drawn_stream": [{"i": [2], "draw": [1020206307]}, {"i": [3], "draw": [1046844838]},
                      {"i": [0], "draw": [668646694]}, {"i": [1], "draw": [1067426152]},
-                     {"i": [2], "draw": [1020206307]}, {"i": [3], "draw": [1046844838]}]}
+                     {"i": [2], "draw": [1020206307]}, {"i": [3], "draw": [1046844838]}],
+    "drawn_grain_stream": [
+        {"i": [2], "draw": [257686067], "native": [1028276356]},
+        {"i": [3], "draw": [845834252], "native": [521982283]},
+        {"i": [0], "draw": [1041905429], "native": [541004530]},
+        {"i": [1], "draw": [412745163], "native": [261038461]},
+        {"i": [2], "draw": [450179821], "native": [1028276356]},
+        {"i": [3], "draw": [203867111], "native": [521982283]}]}
 """The batches a main read next of each read past its position (`seen`): main 07214f13f70 a share it drew
 with replacement under its shuffle's endless repeat, and windows it dealt by their work along `text`; main
 6b3f5b9af the windows of the joined layouts renamed apart and of the two fields, dealt by `text`'s size; main
@@ -382,5 +408,7 @@ WHOLE = {
     "labels_left": ["c474dc2227b83a4c"] * 3,
     "unmasked": ["f4e8a7393ef846e4", "aa8a5114808a8a70", "a2dcd40fe5796216"],
     "drawn_stream": ["7caf5297e6082c39", "eae0752dc7bab4ab", "b434d999100c5ed5", "cd846fd917dcbd3d",
-                     "7caf5297e6082c39", "eae0752dc7bab4ab"]}
+                     "7caf5297e6082c39", "eae0752dc7bab4ab"],
+    "drawn_grain_stream": ["f852a7839cd6957e", "be530b7e4eed2c18", "d3708d839bf70bd0", "93a8f0af75dfaf53",
+                           "5946210bbf53ee79", "2dd52081be60dfa4"]}
 """The digests (`whole`) of every leaf of the batches those mains read next, where recorded."""

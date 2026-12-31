@@ -15,7 +15,17 @@ import grain.python as pygrain
 from dew._records import integer
 from dew.data.analysis import _drops, _identity, _volatile
 from dew.data.handoff import _Barren
-from dew.data.mixing import COUNTS_DRAWS, CUT, PASS, Streak, passed, rewound, sliced
+from dew.data.mixing import (
+    COUNTS_DRAWS,
+    COUNTS_NATIVE_DRAWS,
+    CUT,
+    DRAWN_INPUT,
+    PASS,
+    Streak,
+    passed,
+    rewound,
+    sliced,
+)
 from dew.data.ordering import PassRows
 from dew.data.pipeline import (
     Artifact,
@@ -256,32 +266,45 @@ class CutIterator(pygrain.DatasetIterator):
 
 
 class Drawn(pygrain.IterDataset):
-    """Random maps' draws over a stream (Grain's: Dew's own random step, or any a program's Grain step makes,
-    however deep among its datasets), its position marked so beside Grain's (`COUNTS_DRAWS`): a repeat that
-    reads each pass as its own goes on counting the rows each drew for (`dew.data.mixing.rewound`,
-    `dew.data.mixing.opened`), so each pass draws anew, as the read's own repeat draws
-    (`dew.data.plan.STREAM_DRAWS`, `NATIVE_DRAWS`)."""
+    """A stream whose position is marked (`mark`) beside Grain's: Dew's own random step's draws over it
+    (`COUNTS_DRAWS`), a program's Grain step's, however deep among its datasets (`COUNTS_NATIVE_DRAWS`), or
+    that step's input, where those end (`DRAWN_INPUT`). A repeat that reads each pass as its own goes on
+    counting the rows each drew for (`dew.data.mixing.rewound`, `dew.data.mixing.opened`), so each pass draws
+    anew, as the read's own repeat draws (`dew.data.plan.STREAM_DRAWS`, `NATIVE_DRAWS`)."""
 
-    def __init__(self, rows: pygrain.IterDataset):
+    def __init__(self, rows: pygrain.IterDataset, mark: str = COUNTS_DRAWS):
         super().__init__(rows)
-        self._rows = rows
+        self._rows, self._mark = rows, mark
 
     def __iter__(self) -> pygrain.DatasetIterator:
-        return DrawnIterator(self._rows.__iter__())
+        return DrawnIterator(self._rows.__iter__(), self._mark)
+
+
+def drawn_native(rows: pygrain.MapDataset | pygrain.IterDataset,
+                 function: Callable[[pygrain.MapDataset | pygrain.IterDataset],
+                                    pygrain.MapDataset | pygrain.IterDataset],
+                 seed: int, *, counts: bool) -> pygrain.MapDataset | pygrain.IterDataset:
+    """`function`, a program's Grain step, of `rows` seeded `seed`: where its draws over a stream count on
+    past a pass (`counts`, `dew.data.plan.NATIVE_DRAWS`; row 21676), its input marked where its datasets end
+    (`DRAWN_INPUT`) and the stream it makes marked for every random map's draws among them
+    (`COUNTS_NATIVE_DRAWS`)."""
+    given = Drawn(rows, DRAWN_INPUT) if counts and isinstance(rows, pygrain.IterDataset) else rows
+    made = function(given.seed(seed))
+    return Drawn(made, COUNTS_NATIVE_DRAWS) if counts and isinstance(made, pygrain.IterDataset) else made
 
 
 class DrawnIterator(pygrain.DatasetIterator):
-    """Grain's random map's read (`Drawn`) and its position, which names it drawn."""
+    """A marked stream's read (`Drawn`) and its position, which names its mark."""
 
-    def __init__(self, rows: pygrain.DatasetIterator):
+    def __init__(self, rows: pygrain.DatasetIterator, mark: str = COUNTS_DRAWS):
         super().__init__(rows)
-        self._rows = rows
+        self._rows, self._mark = rows, mark
 
     def __next__(self):
         return next(self._rows)
 
     def get_state(self):
-        return {**self._rows.get_state(), COUNTS_DRAWS: True}
+        return {**self._rows.get_state(), self._mark: True}
 
     def set_state(self, state) -> None:
         self._rows.set_state(state)

@@ -969,7 +969,8 @@ def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
                                   "two_fields_carried", "overwritten", "overwritten_validity",
                                   "renamed_overwritten", "inventoried", "masked_apart", "run_packed",
-                                  "renamed_alone", "labels_left", "dropped_text", "unmasked", "drawn_stream"])
+                                  "renamed_alone", "labels_left", "dropped_text", "unmasked", "drawn_stream",
+                                  "drawn_grain_stream"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
@@ -993,7 +994,10 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     fixed shape, which main 517d5a7d0 read as gone, dealing the rows by the size of `tokens`, and named so
     (`WorkBalance.LAYOUTS`; row 21559's review: the facts-aware reading kept the mask under that name); and a
     stream given a draw a row and repeated as written, each pass of which main 7cb5d7ee3 drew as its first
-    (`dew.data.plan.STREAM_DRAWS`, row 21652). Each
+    (`dew.data.plan.STREAM_DRAWS`, row 21652); and a stream given a draw by a program's Grain step and one by
+    Dew's random step, each pass of which main f708a04cd drew the Grain step's as its first and Dew's anew,
+    through the pass boundary (`dew.data.plan.NATIVE_DRAWS`; the review of row 21676's fix: the Grain step's
+    count was carried, and the resumed rows changed). Each
     reads on the batches that main read next, whole where it
     recorded them (`WHOLE`), and a position it saves past the first reads on the rest alike, naming the rule
     it was read by."""
