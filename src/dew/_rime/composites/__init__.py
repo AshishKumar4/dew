@@ -62,6 +62,7 @@ from .common import (
     verdict,
 )
 from .gemm import (
+    K_PARTS,
     ROUTED_PROLOGUE_A,
     batched_gemm,
     gemm,
@@ -111,6 +112,7 @@ from .walks import (
 __all__ = [
     "COMPOSITE_VERSION",
     "GATES",
+    "K_PARTS",
     "ROUTED_PROLOGUE_A",
     "Bias",
     "Carried",

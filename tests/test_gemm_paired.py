@@ -401,3 +401,161 @@ def _check_explicit_tp_joined_backward(step, counts, sizes, rows, groups, depth,
         assert len(gmm_calls) == 1 and 'epilogue = "plain"' in gmm_calls[0].config, gmm_calls
 
 
+def test_deferred_bf16_inlined_gemms_and_batched_gemm_keep_direct_bf16_without_concat():
+    """Verify deferred `b_parts=2` / BF16-rounded hooked `rime.gemm` and `rime.batched_gemm` inline to
+    direct BF16 dots without weight concatenation while keeping unrounded FP32 hooks and `accurate=True`
+    wide."""
+    from reference_error import assert_rows_near
+
+    from dew._rime import hooks as rime_hooks
+    from dew._rime.composites.gemm import (
+        _batched_gemm_decomp,
+        _batched_gemm_inlined,
+        _gemm_decomp,
+        _gemm_inlined,
+        _lanes_rounded_bf16,
+    )
+
+    key = jax.random.key(0)
+    a = jax.random.normal(key, (64, 32), jnp.bfloat16)
+    b0 = jax.random.normal(jax.random.fold_in(key, 1), (48, 32), jnp.bfloat16)
+    b1 = jax.random.normal(jax.random.fold_in(key, 2), (48, 32), jnp.bfloat16)
+    res = jax.random.normal(jax.random.fold_in(key, 3), (64, 48), jnp.bfloat16)
+
+    swiglu_hook = rime_hooks.program(
+        lambda g, u: (g.astype(jnp.bfloat16), u.astype(jnp.bfloat16),
+                      (jax.nn.silu(g.astype(jnp.bfloat16).astype(jnp.float32))
+                       * u.astype(jnp.bfloat16).astype(jnp.float32)).astype(jnp.bfloat16)),
+        2, (), ("rows", "columns"), jnp.float32, (jnp.bfloat16, jnp.bfloat16, jnp.bfloat16), tile=(64, 48),
+    ).text
+    assert _lanes_rounded_bf16(swiglu_hook, 2)
+    kw_pair = {"epilogue": "swiglu", "scale_mode": "none", "accumulate": False, "uses_pdl": False,
+               "accurate": False, "b_layout": "nk", "b_parts": 2, "output_dtype": "bf16",
+               "hook": swiglu_hook}
+    j_pair = jax.make_jaxpr(lambda x, w0, w1: _gemm_inlined(x, w0, w1, **kw_pair))(a, b0, b1).jaxpr
+    assert not any(eqn.primitive.name == "concatenate" for eqn in j_pair.eqns)
+    dots_pair = [eqn for eqn in j_pair.eqns if eqn.primitive.name == "dot_general"]
+    assert len(dots_pair) == 2 and all(e.params["preferred_element_type"] == jnp.bfloat16 for e in dots_pair)
+    for got, ref in zip(_gemm_inlined(a, b0, b1, **kw_pair), _gemm_decomp(a, b0, b1, **kw_pair), strict=True):
+        assert_rows_near(np.asarray(got, np.float32), np.asarray(ref, np.float32), "inlined b_parts=2",
+                         scaled=2e-2)
+
+    res_hook = rime_hooks.program(
+        lambda x, s: (x.astype(jnp.bfloat16).astype(jnp.float32) + s).astype(jnp.bfloat16),
+        1, [(jax.ShapeDtypeStruct((64, 48), jnp.bfloat16), ("rows", "columns"))],
+        ("rows", "columns"), jnp.float32, (jnp.bfloat16,), tile=(64, 48),
+    ).text
+    assert _lanes_rounded_bf16(res_hook, 1)
+    kw_res = {"epilogue": "plain", "scale_mode": "none", "accumulate": False, "uses_pdl": False,
+              "accurate": False, "b_layout": "nk", "b_parts": 1, "output_dtype": "bf16", "hook": res_hook}
+    j_res = jax.make_jaxpr(lambda x, w, s: _gemm_inlined(x, w, s, **kw_res))(a, b0, res).jaxpr
+    dots_res = [eqn for eqn in j_res.eqns if eqn.primitive.name == "dot_general"]
+    assert len(dots_res) == 1 and dots_res[0].params["preferred_element_type"] == jnp.bfloat16
+    assert_rows_near(np.asarray(_gemm_inlined(a, b0, res, **kw_res), np.float32),
+                     np.asarray(_gemm_decomp(a, b0, res, **kw_res), np.float32), "inlined bf16 hook",
+                     scaled=2e-2)
+    j_acc = jax.make_jaxpr(
+        lambda x, w, s: _gemm_inlined(x, w, s, **{**kw_res, "accurate": True})
+    )(a, b0, res).jaxpr
+    dots_acc = [eqn for eqn in j_acc.eqns if eqn.primitive.name == "dot_general"]
+    assert len(dots_acc) == 1 and dots_acc[0].params["preferred_element_type"] == jnp.float32
+
+    f32_hook = rime_hooks.program(
+        lambda x, s: (x + s).astype(jnp.bfloat16),
+        1, [(jax.ShapeDtypeStruct((64, 48), jnp.bfloat16), ("rows", "columns"))],
+        ("rows", "columns"), jnp.float32, (jnp.bfloat16,), tile=(64, 48),
+    ).text
+    assert not _lanes_rounded_bf16(f32_hook, 1)
+    j_f32 = jax.make_jaxpr(
+        lambda x, w, s: _gemm_inlined(x, w, s, **{**kw_res, "hook": f32_hook})
+    )(a, b0, res).jaxpr
+    dots_f32 = [eqn for eqn in j_f32.eqns if eqn.primitive.name == "dot_general"]
+    assert len(dots_f32) == 1 and dots_f32[0].params["preferred_element_type"] == jnp.float32
+
+    ba = jax.random.normal(key, (4, 32, 32), jnp.bfloat16)
+    bb = jax.random.normal(jax.random.fold_in(key, 4), (4, 48, 32), jnp.bfloat16)
+    j_bat = jax.make_jaxpr(
+        lambda x, y: _batched_gemm_inlined(x, y, uses_pdl=False, accurate=False, output_dtype="bf16")
+    )(ba, bb).jaxpr
+    dots_bat = [eqn for eqn in j_bat.eqns if eqn.primitive.name == "dot_general"]
+    assert len(dots_bat) == 1 and dots_bat[0].params["preferred_element_type"] == jnp.bfloat16
+    assert_rows_near(
+        np.asarray(_batched_gemm_inlined(ba, bb, uses_pdl=False, accurate=False, output_dtype="bf16"),
+                   np.float32),
+        np.asarray(_batched_gemm_decomp(ba, bb, uses_pdl=False, accurate=False, output_dtype="bf16"),
+                   np.float32),
+        "inlined batched_gemm", scaled=2e-2,
+    )
+
+
+def test_k_parted_gmm_decomp_shared_tgmm_gather_and_padded_rows_on_sm103():
+    """Verify `rime.grouped_gmm` `k_parts=2` decomposition and FLOP accounting, shared `rime.gather_row`
+    across paired TGMMs, and 2D padded `expert_routes.padded_rows` routing through `rime.gather_row` with
+    OOB zero-fill and exact backward."""
+    from reference_error import assert_rows_near
+
+    from dew._rime.composites.gemm import _grouped_gmm_decomp, _grouped_gmm_work
+    from dew.nn.expert_routes import padded_rows
+    from dew.nn.kernels.grouped_rows import Gather
+    from dew.nn.kernels.lowered import kernel_calls
+
+    key = jax.random.key(0)
+    gw0 = jax.random.normal(jax.random.fold_in(key, 5), (2, 16, 32), jnp.bfloat16)
+    gw1 = jax.random.normal(jax.random.fold_in(key, 6), (2, 16, 32), jnp.bfloat16)
+    ga0 = jax.random.normal(jax.random.fold_in(key, 7), (12, 32), jnp.bfloat16)
+    ga1 = jax.random.normal(jax.random.fold_in(key, 8), (12, 32), jnp.bfloat16)
+    goff = jnp.asarray([0, 5, 12], jnp.int32)
+    kp_out = _grouped_gmm_decomp(ga0, gw0, ga1, gw1, goff, epilogue="plain", scale_mode="none",
+                                 gather_mode="none", accumulate=False, uses_pdl=False, accurate=False,
+                                 b_layout="nk", k_parts=2, output_dtype="f32")
+    kp_ref = (_grouped_gmm_decomp(ga0, gw0, goff, epilogue="plain", scale_mode="none", gather_mode="none",
+                                  accumulate=False, uses_pdl=False, accurate=False, b_layout="nk",
+                                  output_dtype="f32")
+              + _grouped_gmm_decomp(ga1, gw1, goff, epilogue="plain", scale_mode="none", gather_mode="none",
+                                    accumulate=False, uses_pdl=False, accurate=False, b_layout="nk",
+                                    output_dtype="f32"))
+    assert_rows_near(np.asarray(kp_out), np.asarray(kp_ref), "k_parts=2 decomp", scaled=1e-5)
+    kp_work = _grouped_gmm_work(
+        _grouped_gmm_decomp,
+        tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (ga0, gw0, ga1, gw1, goff)),
+        b_layout="nk", k_parts=2,
+    )
+    assert kp_work.model == kp_work.hardware == float(2 * 12 * 16 * 64), kp_work
+
+    gpu1 = generation.compile_only_gpus("sm103", 1, 268 << 30)[0]
+    mesh1 = jax.sharding.Mesh([gpu1], ("data",))
+    sh = jax.sharding.NamedSharding(mesh1, jax.sharding.PartitionSpec())
+    toks_s = jax.ShapeDtypeStruct((1024, 256), jnp.bfloat16, sharding=sh)
+    w_s = jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16, sharding=sh)
+    sz_s = jax.ShapeDtypeStruct((4,), jnp.int32, sharding=sh)
+    tbl_s = jax.ShapeDtypeStruct((2048,), jnp.int32, sharding=sh)
+    inv_s = jax.ShapeDtypeStruct((1024,), jnp.int32, sharding=sh)
+    def paired_loss(t, g, u, sz, idx):
+        return jnp.sum(sum(y.astype(jnp.float32) for y in gemm.gemm(
+            t, g, sz, paired=u, gather=Gather(idx, in_range=True),
+            out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.bfloat16),
+        )))
+
+    with jax.set_mesh(mesh1), generation.assumed("sm103"):
+        low_tgmm = jax.jit(jax.value_and_grad(paired_loss, argnums=(1, 2))).lower(
+            toks_s, w_s, w_s, sz_s, tbl_s)
+        calls = kernel_calls(low_tgmm, unrun=True)
+        g_calls = [c for c in calls if c.kind == "rime" and c.name == "gather_row"]
+        tgmm_calls = [c for c in calls if c.kind == "rime" and c.name == "grouped_tgmm"]
+        assert len(g_calls) == 1 and len(tgmm_calls) == 2, (g_calls, tgmm_calls)
+        with generation.chosen(routed_sum="xla"):
+            low_xla = jax.jit(jax.value_and_grad(paired_loss, argnums=(1, 2))).lower(
+                toks_s, w_s, w_s, sz_s, tbl_s)
+        assert not any(c.kind == "rime" and c.name == "gather_row"
+                       for c in kernel_calls(low_xla, unrun=True))
+        low_pad = jax.jit(padded_rows).lower(toks_s, tbl_s, inv_s)
+        assert any(c.kind == "rime" and c.name == "gather_row" for c in kernel_calls(low_pad, unrun=True))
+    x_small = jnp.asarray([[1.0, 2.0], [3.0, 4.0]], jnp.bfloat16)
+    perm_oob = jnp.asarray([1, 2, 0, 2], jnp.int32)
+    inv_oob = jnp.asarray([2, 0], jnp.int32)
+    out_oob, g_oob = jax.jit(jax.value_and_grad(
+        lambda x_: jnp.sum(padded_rows(x_, perm_oob, inv_oob).astype(jnp.float32))
+    ))(x_small)
+    assert float(out_oob) == 10.0 and np.array_equal(np.asarray(g_oob, np.float32), np.ones((2, 2)))
+
+

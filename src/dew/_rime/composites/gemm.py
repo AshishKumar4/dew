@@ -34,6 +34,10 @@ ROUTED_PROLOGUE_A: bool = any(
 """Whether the installed Rime wheel supports `routed_prologue_a` on `rime.grouped_gmm`, indexing
 `prologue_a` side operands by routed slot `[0, M_out)` rather than source row `[0, M_src)`."""
 
+K_PARTS: bool = any(
+    attr["name"] == "k_parts" for attr in SCHEMA["composites"]["rime.grouped_gmm"]["attrs"])
+"""Whether the installed Rime wheel supports `k_parts=2` on `rime.grouped_gmm`."""
+
 
 def _lanes(acc: jax.Array, epilogue: str) -> list[jax.Array]:
     """A product's sums as its epilogue reads them: whole (`plain`), or a gated pair's halves (`swiglu`)."""
@@ -203,17 +207,48 @@ def _read_through(matrix: jax.Array, program: str | None, sides: tuple[jax.Array
     return made.astype(hooks.output_dtypes(program)[0])
 
 
-def _epilogue_through(acc: jax.Array, epilogue: str, program: str, sides: tuple[jax.Array, ...],
-                      groups: jax.Array | None = None) -> tuple[jax.Array, ...]:
-    """The output and further outputs of an epilogue program at each of `acc`'s elements, its lanes
-    `_lanes`'."""
+def _epilogue_lanes(lanes: list[jax.Array] | tuple[jax.Array, ...], program: str,
+                    sides: tuple[jax.Array, ...],
+                    groups: jax.Array | None = None) -> tuple[jax.Array, ...]:
+    """The output and further outputs of an epilogue program at each element of `lanes`."""
     from dew._rime import hooks
 
-    lanes = _lanes(acc, epilogue)
     rows = jnp.arange(lanes[0].shape[0], dtype=jnp.int32)[:, None]
     cols = jnp.arange(lanes[0].shape[1], dtype=jnp.int32)[None, :]
     made = hooks.apply(program, lanes, sides, rows=rows, cols=cols, groups=groups)
     return tuple(value.astype(dtype) for value, dtype in zip(made, hooks.output_dtypes(program), strict=True))
+
+
+def _epilogue_through(acc: jax.Array, epilogue: str, program: str, sides: tuple[jax.Array, ...],
+                      groups: jax.Array | None = None) -> tuple[jax.Array, ...]:
+    """The output and further outputs of an epilogue program at each of `acc`'s elements, its lanes
+    `_lanes`'."""
+    return _epilogue_lanes(_lanes(acc, epilogue), program, sides, groups=groups)
+
+
+@functools.cache
+def _lanes_rounded_bf16(program: str, count: int) -> bool:
+    """Whether every lane node of `program` (over `count` accumulator lanes) is immediately rounded to
+    bfloat16 at every consumer or stored directly as unspanned bfloat16, so a direct BF16 dot preserves the
+    hook's rounding contract without materializing an FP32 accumulator tensor."""
+    from dew._rime import hooks
+
+    parsed = hooks.info(program)
+    if parsed["unsigned"]:
+        return False
+    nodes = parsed["nodes"]
+    lane_ids = {idx for idx, (op, args, _) in enumerate(nodes) if op == "lane" and args[0] < count}
+    if not lane_ids:
+        return False
+    for op, args, tag_name in nodes:
+        if op in ("lane", "side", "entry", "const", "int") or (op != "round" and not args):
+            continue
+        if op == "round" and tag_name == "bf16":
+            continue
+        if any(arg in lane_ids for arg in args):
+            return False
+    return not any(var in lane_ids and (dtype_tag != "bf16" or span is not None)
+                   for var, dtype_tag, span in parsed["outputs"])
 
 
 def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, accumulate: bool, uses_pdl: bool,
@@ -241,17 +276,58 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, accumulat
 
 
 def _gemm_inlined(a: jax.Array, b: jax.Array, *extra: jax.Array, **attrs) -> CompositeOut:
-    """`_gemm_decomp`'s value as XLA runs it on a GPU whose plain bf16 products Rime leaves to it: its library
-    sums in fp32 and stores bf16 in one launch, where the decomposition's fp32 sums would be stored, read back
-    and rounded by a second. A product `gemm_xla.direct_dtype` keeps wide stays the decomposition's."""
+    """`_gemm_decomp`'s value as XLA runs it on a GPU whose bf16 dense products Rime leaves to it: direct
+    bf16 cuBLASLt dots whenever the output or hook already rounds accumulator lanes to bf16, and separate
+    gate/up dots for `b_parts=2` so XLA never concatenates weight matrices or materializes a wide FP32
+    intermediate tensor."""
     from dew.nn.kernels.gemm_xla import direct_dtype
 
+    scale_mode = attrs.get("scale_mode", "none")
+    b_parts = attrs.get("b_parts", 1)
+    epilogue = attrs.get("epilogue", "plain")
+    hook = attrs.get("hook")
+    out_tag = attrs.get("output_dtype")
     at = 0 if attrs.get("b_layout") == "kn" else 1
-    alone = (not extra and attrs["epilogue"] == "plain" and attrs.get("output_dtype") in (None, "bf16")
-             and all(attrs.get(program) is None for program in ("hook", "prologue_a", "prologue_b")))
-    if not alone or direct_dtype(a, 1, b, at, jnp.bfloat16, None, None) is None:
+    plain_inputs = (
+        not attrs.get("accurate") and scale_mode == "none"
+        and not attrs.get("has_a_tensor_scale") and not attrs.get("has_b_tensor_scale")
+        and all(attrs.get(p) is None for p in ("prologue_a", "prologue_b"))
+    )
+    if not plain_inputs:
         return _gemm_decomp(a, b, *extra, **attrs)
-    return lax.dot_general(a, b, (((1,), (at,)), ((), ())), preferred_element_type=jnp.bfloat16)
+    if b_parts == 1:
+        if (not extra and hook is None and epilogue == "plain" and out_tag in (None, "bf16")
+                and direct_dtype(a, 1, b, at, jnp.bfloat16, None, None) == jnp.bfloat16):
+            return lax.dot_general(a, b, (((1,), (at,)), ((), ())), preferred_element_type=jnp.bfloat16)
+        if (hook is not None and epilogue == "plain" and _lanes_rounded_bf16(hook, 1)
+                and direct_dtype(a, 1, b, at, jnp.bfloat16, None, None) == jnp.bfloat16):
+            e_sides = _programs_operands((a, b, *extra), hook, None, None, first=False)[0]
+            acc = lax.dot_general(a, b, (((1,), (at,)), ((), ())), preferred_element_type=jnp.bfloat16)
+            made = _epilogue_lanes((acc,), hook, e_sides)
+            return made[0] if len(made) == 1 else made
+        return _gemm_decomp(a, b, *extra, **attrs)
+    if b_parts == 2:
+        b1 = extra[0]
+        both_bf16 = (direct_dtype(a, 1, b, at, jnp.bfloat16, None, None) == jnp.bfloat16
+                     and direct_dtype(a, 1, b1, at, jnp.bfloat16, None, None) == jnp.bfloat16)
+        lane_count = 2 if epilogue != "plain" else 1
+        can_bf16 = both_bf16 and (
+            _lanes_rounded_bf16(hook, lane_count) if hook is not None
+            else (epilogue == "plain" and out_tag in (None, "bf16"))
+        )
+        dot_dt = jnp.bfloat16 if can_bf16 else jnp.float32
+        first = lax.dot_general(a, b, (((1,), (at,)), ((), ())), preferred_element_type=dot_dt)
+        second = lax.dot_general(a, b1, (((1,), (at,)), ((), ())), preferred_element_type=dot_dt)
+        if hook is None:
+            out_dt = _dtype_from_tag(out_tag) if out_tag is not None else a.dtype
+            if epilogue == "swiglu":
+                return (_silu_f32(first.astype(jnp.float32)) * second.astype(jnp.float32)).astype(out_dt)
+            return jnp.concatenate([first, second], axis=-1).astype(out_dt)
+        e_sides = _programs_operands((a, b, *extra), hook, None, None, first=False)[0]
+        lanes = (first, second) if lane_count == 2 else (jnp.concatenate([first, second], axis=-1),)
+        made = _epilogue_lanes(lanes, hook, e_sides)
+        return made[0] if len(made) == 1 else made
+    return _gemm_decomp(a, b, *extra, **attrs)
 
 
 def _parts_asked() -> int | None:
@@ -333,7 +409,7 @@ def _halves_joined(operands: tuple[jax.Array, ...], scale_mode: str, *, axis: in
 
 def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
                         accumulate: bool, uses_pdl: bool, accurate: bool, b_layout: str = "nk",
-                        b_parts: int = 1, output_dtype: str | None = None,
+                        b_parts: int = 1, k_parts: int = 1, output_dtype: str | None = None,
                         has_a_tensor_scale: bool = False, has_b_tensor_scale: bool = False,
                         hook: str | None = None, prologue_a: str | None = None,
                         prologue_b: str | None = None, prologue_b_packing: str | None = None,
@@ -342,7 +418,11 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     from dew.nn.kernels.xla_products import ragged_placement
 
     del accumulate, uses_pdl, accurate
-    if b_parts == 2:
+    if k_parts == 2:
+        a_in = jnp.concatenate([operands[0], operands[2]], axis=1)
+        w_in = jnp.concatenate([operands[1], operands[3]], axis=1 if b_layout == "kn" else 2)
+        operands = (a_in, w_in, *operands[4:])
+    elif b_parts == 2:
         operands = _halves_joined(operands, scale_mode, axis=2 if b_layout == "kn" else 1)
     offsets = operands[2]
     e_sides, a_sides, b_sides, bank_first, rows_at = _programs_operands(
@@ -399,17 +479,20 @@ def _scatter_rows(value: jax.Array, rows_at: jax.Array, *, summed: bool = False)
 
 def _grouped_gmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
                       scale_mode: str = "none", gather_mode: str = "none", b_layout: str = "nk",
-                      b_parts: int = 1, **attrs: AttrInput) -> Work:
+                      b_parts: int = 1, k_parts: int = 1, **attrs: AttrInput) -> Work:
     del decomposition, attrs
     a = operands[0]
+    k_past = 2 if k_parts == 2 else 0
     if gather_mode == "gathered_rows":
-        gather_slot = 2 + b_parts
+        gather_slot = 2 + b_parts + k_past
         if scale_mode != "none":
             gather_slot += (0 if scale_mode in _WEIGHT_ONLY else 1) + b_parts
         m = operands[gather_slot].shape[0]
     else:
         m = a.shape[0]
     k = _scaled_width(a, 1, scale_mode, ("block_scaled_nvfp4",))
+    if k_parts == 2:
+        k += _scaled_width(operands[2], 1, scale_mode, ("block_scaled_nvfp4",))
     b_axis = 2 if b_layout == "kn" else 1
     b_modes = ("block_scaled_nvfp4", "nvfp4_w") if b_layout == "kn" else ()
     n = sum(_scaled_width(operands[1 + i], b_axis, scale_mode, b_modes) for i in range(b_parts))
@@ -418,9 +501,9 @@ def _grouped_gmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStr
 
 
 def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
-                w1: jax.Array | None = None, epilogue: str = "plain", scale_mode: str = "none",
-                gather_mode: str = "none", uses_pdl: bool = False, accurate: bool | None = None,
-                b_layout: str = "nk", output_dtype: jnp.dtype | None = None,
+                a1: jax.Array | None = None, w1: jax.Array | None = None, epilogue: str = "plain",
+                scale_mode: str = "none", gather_mode: str = "none", uses_pdl: bool = False,
+                accurate: bool | None = None, b_layout: str = "nk", output_dtype: jnp.dtype | None = None,
                 has_a_tensor_scale: bool = False, has_b_tensor_scale: bool = False,
                 hook: str | None = None, prologue_a: str | None = None,
                 prologue_b: str | None = None, prologue_b_packing: str | None = None,
@@ -428,25 +511,37 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
                 routed_prologue_a: bool = False) -> CompositeOut:
     """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`; `[G, N, words]` packed as
     `prologue_b_packing` states) or `W[G, K, N]` (`'kn'`), or a single matrix `W[1, ...]` shared across
-    `G > 1` logical groups (`first is None`, `shared_matrix`, row 20922): when `w1` is given (`b_parts=2`),
-    `w` and `w1` are the two halves of a gated weight bank side by side, the block scales of a coded one a
-    half each, `w`'s then `w1`'s, after A's; its element programs as `gemm`'s; where `first` (an `int32[1]`)
-    is given, `W` a bank whose matrix `first + g` group `g` multiplies; where `scatter` (an `int32[rows]`
-    permutation) is given, the product's row `r` at the output's row `scatter[r]`, every output alike; both
-    after every other operand, in that order."""
+    `G > 1` logical groups (`first is None`, `shared_matrix`, row 20922): when `w1` is given without `a1`
+    (`b_parts=2`), `w` and `w1` are the two halves of a gated weight bank side by side, the block scales of a
+    coded one a half each, `w`'s then `w1`'s, after A's; when both `a1` and `w1` are given (`k_parts=2`),
+    computes `a @ w^T + a1 @ w1^T` in one accumulator with operand order `(a, w, a1, w1, group_offsets)`; its
+    element programs as `gemm`'s; where `first` (an `int32[1]`) is given, `W` a bank whose matrix `first + g`
+    group `g` multiplies; where `scatter` (an `int32[rows]` permutation) is given, the product's row `r` at
+    the output's row `scatter[r]`, every output alike; both after every other operand, in that order."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     if gather_mode not in ("none", "gathered_rows"):
         raise ValueError(f"Unsupported gather_mode: {gather_mode!r} (expected 'none' or 'gathered_rows')")
+    if a1 is not None and w1 is None:
+        raise ValueError("k_parts=2 requires both a1 and w1")
+    if a1 is not None and w1 is not None:
+        k_parted, b_parted = True, False
+        lead: tuple[jax.Array, ...] = (a, w, a1, w1)
+    elif w1 is not None:
+        k_parted, b_parted = False, True
+        lead = (a, w, w1)
+    else:
+        k_parted, b_parted = False, False
+        lead = (a, w)
     # Its work its rows' products, each against its group's matrix, the most its groups' sizes take.
     return _emit_working(
-        "rime.grouped_gmm", _grouped_gmm_decomp, _grouped_gmm_work, a, w,
-        *(() if w1 is None else (w1,)), group_offsets, *extra,
+        "rime.grouped_gmm", _grouped_gmm_decomp, _grouped_gmm_work, *lead, group_offsets, *extra,
         *(() if first is None else (jnp.asarray(first, jnp.int32).reshape(1),)),
         *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)),
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=False,
         uses_pdl=uses_pdl, accurate=accurate,
-        b_layout=("kn" if b_layout == "kn" else None), b_parts=(2 if w1 is not None else None),
+        b_layout=("kn" if b_layout == "kn" else None), b_parts=(2 if b_parted else None),
+        k_parts=(2 if k_parted else None),
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
         has_a_tensor_scale=(True if has_a_tensor_scale else None),
         has_b_tensor_scale=(True if has_b_tensor_scale else None),
@@ -463,6 +558,17 @@ def _batched_gemm_decomp(a: jax.Array, b: jax.Array, *, uses_pdl: bool, accurate
                            preferred_element_type=jnp.float32).astype(out_dt)
 
 
+def _batched_gemm_inlined(a: jax.Array, b: jax.Array, *, uses_pdl: bool, accurate: bool,
+                          output_dtype: str | None = None) -> jax.Array:
+    """Direct BF16 batched cuBLASLt dot when Rime defers a plain BF16 `rime.batched_gemm` to XLA."""
+    from dew.nn.kernels.gemm_xla import direct_dtype
+
+    if (not accurate and output_dtype in (None, "bf16")
+            and direct_dtype(a, 2, b, 2, jnp.bfloat16, None, None) == jnp.bfloat16):
+        return lax.dot_general(a, b, (((2,), (2,)), ((0,), (0,))), preferred_element_type=jnp.bfloat16)
+    return _batched_gemm_decomp(a, b, uses_pdl=uses_pdl, accurate=accurate, output_dtype=output_dtype)
+
+
 def _batched_gemm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
                        **attrs: AttrInput) -> Work:
     del decomposition, attrs
@@ -474,8 +580,8 @@ def _batched_gemm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeSt
 def batched_gemm(a: jax.Array, b: jax.Array, *, uses_pdl: bool = False, accurate: bool | None = None,
                  output_dtype: jnp.dtype | None = None) -> jax.Array:
     """Emit `rime.batched_gemm` for `Y[B, M, N] = A[B, M, K] @ B[B, N, K]^T`."""
-    return _emit_working("rime.batched_gemm", _batched_gemm_decomp, _batched_gemm_work, a, b,
-                         uses_pdl=uses_pdl, accurate=accurate,
+    return _emit_inlined("rime.batched_gemm", _batched_gemm_decomp, _batched_gemm_inlined, a, b,
+                         work=_batched_gemm_work, uses_pdl=uses_pdl, accurate=accurate,
                          output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 

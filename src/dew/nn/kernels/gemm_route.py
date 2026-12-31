@@ -590,6 +590,10 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
 
     def apart(lhs, sizes, table, *cotangents):
+        if (len(cotangents) >= 2 and not dense and table is not None and not interpret_on_cpu
+                and jnp.dtype(lhs.dtype) == jnp.dtype(first.dtype)
+                and (pre := grouped_matmul.gather_for_tgmm(lhs, table)) is not None):
+            lhs, table = pre, None
         tables = None if table is None else (table, None)
         return tuple(_gemm_t(lhs, each, None if dense else sizes, None, (), (), out_dtype=out_dtype,
                              precision=precision, interpret_on_cpu=interpret_on_cpu, gather=tables,
@@ -741,6 +745,55 @@ def _joined_local_plan(
             jax.sharding.use_abstract_mesh(manual_mesh))
 
 
+def _joined_route_choice(
+    d0_probe, m0_probe, d_sds, m_sds, sz_probe, first, operand_dtype, wide, local_out_dtype,
+    prior_bytes: int, concat_bytes: int, can_k_part: bool, options: dict, joined_options: dict, probe_ctx,
+) -> tuple[Callable | None, bool]:
+    """Select `(kp_launch, can_concat)` for `joined_input_cotangent`: return `(None, False)` with zero
+    probes when neither concatenation nor `k_parts=2` is eligible; otherwise check the separate route once,
+    carry its quote directly to compete against `k_parts=2`, and gate concatenation on traffic parity."""
+    from dew.nn.kernels.gemm import _local_rime_row_programs
+    from dew.nn.kernels.projections import rows_split
+
+    concat_fits = concat_bytes < prior_bytes
+    if not concat_fits and not can_k_part:
+        return None, False
+
+    def route_of(lhs_arg, rhs_arg, out_dtype, first_arg, opts, *, need_quote: bool = False
+                 ) -> tuple[str, selection.Refusal | None, float | None]:
+        w = launched_whole(lhs_arg, rhs_arg, sz_probe, (), (), None, first_arg, None, None, ())
+        sp = None if w else rows_split(lhs_arg)
+        if sp is not None and _local_rime_row_programs(
+                sp, lhs_arg, rhs_arg, sz_probe, None, (), (), None, (), (), (out_dtype,), first_arg,
+                several=False, transpose_rhs=opts['transpose_rhs'], precision=opts['precision'],
+                dense=opts['dense'], summed_as=(operand_dtype,), stages=(),
+                derived=opts['derived']) is not None:
+            return grouped_matmul.RIME.name, None, None
+        case = _case(lhs_arg, rhs_arg, sz_probe, (None, (), (), (out_dtype,)), (operand_dtype,), opts)
+        route = selection.decided(grouped_matmul.GROUPED, case)
+        secs = (case.rime.quote.seconds
+                if (need_quote and route.kernel == grouped_matmul.RIME.name
+                    and isinstance(case.rime, grouped_matmul.RimeLaunch)) else None)
+        return route.kernel, route.refusal, secs
+
+    with probe_ctx, _cache.trial():
+        sep_kernel, sep_refusal, sep_s = route_of(
+            d0_probe, m0_probe, wide, first, options, need_quote=can_k_part)
+        can_concat = False
+        if concat_fits:
+            join_kernel, join_refusal, _ = route_of(d_sds, m_sds, local_out_dtype, None, joined_options)
+            can_concat = join_kernel == sep_kernel and not (sep_refusal is None and join_refusal is not None)
+        kp_launch: Callable | None = None
+        if can_k_part and sep_kernel == grouped_matmul.RIME.name and sep_s is not None:
+            planned = grouped_matmul.k_parted_plan(
+                d0_probe, m0_probe, d0_probe, m0_probe, sz_probe, out_dtype=local_out_dtype, first=first,
+                precision=options['precision'])
+            if (planned is not None and planned.quote.seconds is not None
+                    and planned.quote.seconds <= 2.0 * sep_s):
+                kp_launch = planned.launch
+    return kp_launch, can_concat
+
+
 def joined_input_cotangent(
     reached: list[tuple[jax.Array, jax.Array]], group_sizes, compute: jnp.dtype, operand_dtype: jnp.dtype,
     stored: jnp.dtype, wide: jnp.dtype, unreduced: frozenset[str], options: dict,
@@ -754,8 +807,6 @@ def joined_input_cotangent(
     from dew.mesh import explicit_placement
     from dew.nn import programs
     from dew.nn.contracted import partial_contraction
-    from dew.nn.kernels.gemm import _local_rime_row_programs
-    from dew.nn.kernels.projections import rows_split
     from dew.nn.precision_values import effective_precision
 
     if options['gather'] is not None:
@@ -797,50 +848,36 @@ def joined_input_cotangent(
      local_rows, local_out_cols, local_groups, local_total_k, probe_ctx) = _joined_local_plan(
         d0, m0, d_placed, m_placed, k_axes, group_sizes, joined_m_shape, total_k, groups,
         mat_k_axis, mat_n_axis, compute, stored, wide, unreduced, options)
+    k_set = frozenset(k_axes)
     prior_bytes = (len(reached) - 1) * 2 * local_rows * local_out_cols * wide.itemsize
     concat_bytes = 2 * (local_rows + local_groups * local_out_cols) * local_total_k * compute.itemsize
-    if concat_bytes >= prior_bytes:
+    can_k_part = (len(reached) == 2 and sz_probe is not None and options['transpose_rhs']
+                  and not options['dense'] and not options['interpret_on_cpu']
+                  and not (unreduced - k_set) and grouped_matmul.k_parts_eligible()
+                  and reached[1][0].shape == d0.shape and reached[1][1].shape == m0.shape)
+    kp_launch, can_concat = _joined_route_choice(
+        d0_probe, m0_probe, d_sds, m_sds, sz_probe, first, operand_dtype, wide, local_out_dtype,
+        prior_bytes, concat_bytes, can_k_part, options, joined_options, probe_ctx)
+    if kp_launch is None and not can_concat:
         return None
 
-    def route_of(lhs_arg, rhs_arg, out_dtype, first_arg, opts) -> tuple[str, selection.Refusal | None]:
-        w = launched_whole(lhs_arg, rhs_arg, sz_probe, (), (), None, first_arg, None, None, ())
-        sp = None if w else rows_split(lhs_arg)
-        if sp is not None and _local_rime_row_programs(
-                sp, lhs_arg, rhs_arg, sz_probe, None, (), (), None, (), (), (out_dtype,), first_arg,
-                several=False, transpose_rhs=opts['transpose_rhs'], precision=opts['precision'],
-                dense=opts['dense'], summed_as=(operand_dtype,), stages=(),
-                derived=opts['derived']) is not None:
-            return grouped_matmul.RIME.name, None
-        route = selection.decided(
-            grouped_matmul.GROUPED,
-            _case(lhs_arg, rhs_arg, sz_probe, (None, (), (), (out_dtype,)), (operand_dtype,), opts))
-        return route.kernel, route.refusal
+    def run_local(ds, ms, sz_local, first_local, out_dt, unred):
+        if kp_launch is not None:
+            return jnp.asarray(kp_launch(ds[0], ms[0], ds[1], ms[1], sz_local, first_local))
+        jd = jnp.concatenate(ds, axis=1)
+        sl = ([jax.lax.dynamic_slice_in_dim(m, first_local, groups, axis=0) for m in ms]
+              if first_local is not None else list(ms))
+        jm = jnp.concatenate(sl, axis=mat_k_axis)
+        return jnp.asarray(_gemm(
+            jd, jm, sz_local, None, (), (), None, (), (), (out_dt,), several=False,
+            summed_as=(operand_dtype,), unreduced=unred, **joined_options))
 
-    with probe_ctx, _cache.trial():
-        sep_kernel, sep_refusal = route_of(d0_probe, m0_probe, wide, first, options)
-        join_kernel, join_refusal = route_of(d_sds, m_sds, local_out_dtype, None, joined_options)
-    if join_kernel != sep_kernel or (sep_refusal is None and join_refusal is not None):
-        return None
+    ds_all, ms_all = tuple(d for d, _ in reached), tuple(m for _, m in reached)
     if k_axes:
         assert out_sharding is not None
-        k_set = frozenset(k_axes)
-
-        def local_joined(ds, ms, sz_local, first_local):
-            jd = jnp.concatenate(ds, axis=1)
-            sl = ([jax.lax.dynamic_slice_in_dim(m, first_local, groups, axis=0) for m in ms]
-                  if first_local is not None else list(ms))
-            jm = jnp.concatenate(sl, axis=mat_k_axis)
-            return jnp.asarray(_gemm(
-                jd, jm, sz_local, None, (), (), None, (), (), (local_out_dtype,), several=False,
-                summed_as=(operand_dtype,), unreduced=unreduced - k_set, **joined_options))
-
         return partial_contraction(
-            local_joined, (tuple(d for d, _ in reached), tuple(m for _, m in reached), group_sizes, first),
+            lambda ds, ms, sz_local, first_local: run_local(
+                ds, ms, sz_local, first_local, local_out_dtype, unreduced - k_set),
+            (ds_all, ms_all, group_sizes, first),
             summed=k_axes, out=out_sharding, requested=unreduced, always=True, reduced_dtype=stored)
-    joined_d = jnp.concatenate([d for d, _ in reached], axis=1)
-    sliced = ([jax.lax.dynamic_slice_in_dim(m, first, groups, axis=0) for _, m in reached]
-              if first is not None else [m for _, m in reached])
-    joined_m = jnp.concatenate(sliced, axis=mat_k_axis)
-    return jnp.asarray(_gemm(joined_d, joined_m, group_sizes, None, (), (), None, (), (), (stored,),
-                             several=False, summed_as=(operand_dtype,), unreduced=unreduced,
-                             **joined_options))
+    return run_local(ds_all, ms_all, group_sizes, first, stored, unreduced)
