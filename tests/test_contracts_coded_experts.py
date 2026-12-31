@@ -990,6 +990,26 @@ def test_a_block_two_devices_hold_rounds_at_the_scale_its_largest_sets(owner, fo
         assert_rows_near(np.asarray(shared), np.asarray(whole), f'{owner}, {form} rows, {name}', scaled=1e-6)
 
 
+class _ColumnReader(nn.Module):
+    """A biased 256-column Linear's first 64 columns, read apart or taken of its whole call."""
+
+    whole: bool = False
+
+    @nn.compact
+    def __call__(self, x):
+        layer = Dense(256, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, name='packed')
+        read = None if self.whole else column_product(layer, x, [(0, 64)])
+        return layer(x)[..., :64] if read is None else read
+
+
+def _launched_widths(call, x) -> set[int]:
+    """The widths of the grouped products `call(x)` launches on an H100."""
+    with generation.assumed('sm90'):
+        graph = jax.make_jaxpr(call)(x)
+    return {each.outvars[0].aval.shape[-1] for each in equations(graph)
+            if each.primitive.name == 'composite' and each.params['name'] == 'rime.grouped_gmm'}
+
+
 @pytest.mark.parametrize('stated', ['model', 'scope', 'scope around a model rounding another'])
 def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(stated):
     """A parent reading some columns of a biased Linear held as FP8 codes gets those of its whole call, its
@@ -1000,22 +1020,13 @@ def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(stated):
     site, scoped = 'packed' if stated == 'model' else 'another', stated != 'model'
     record = InputQuantization(sites=((site, 'fp8_rows'),), rows='fp8_128')
 
-    class Reader(nn.Module):
-        whole: bool = False
-
-        @nn.compact
-        def __call__(self, x):
-            layer = Dense(256, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, name='packed')
-            read = None if self.whole else column_product(layer, x, [(0, 64)])
-            return layer(x)[..., :64] if read is None else read
-
     x = jnp.asarray(np.random.default_rng(3).standard_normal((128, 256)), jnp.bfloat16)
     marks = {} if scoped else record.declared()['packed']
     variables = {QUANTIZATION: {'packed': {**marks, 'kernel': bank}},
                  'params': {'packed': {'bias': jnp.arange(256, dtype=jnp.bfloat16)}}}
 
     apart, called = (each if stated == 'scope' else record.apply(each)
-                     for each in (Reader(), Reader(whole=True)))
+                     for each in (_ColumnReader(), _ColumnReader(whole=True)))
 
     def run(x, model, *roles):
         recipe = LowPrecision(recipe='nvfp4', roles=roles)
@@ -1023,17 +1034,33 @@ def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(stated):
               projection_role('mixer'), INPUT_ROWS('fp8_128') if scoped else contextlib.nullcontext()):
             return jnp.asarray(model.apply(variables, x), jnp.float32)
 
-    def launched(model):
-        with generation.assumed('sm90'):
-            graph = jax.make_jaxpr(lambda x: run(x, model, 'mlp'))(x)
-        return {each.outvars[0].aval.shape[-1] for each in equations(graph)
-                if each.primitive.name == 'composite' and each.params['name'] == 'rime.grouped_gmm'}
-
-    assert (launched(apart), launched(called)) == ({64}, {256})
+    launched = [_launched_widths(lambda x, model=model: run(x, model, 'mlp'), x) for model in (apart, called)]
+    assert launched == [{64}, {256}]
     assert_rows_near(np.asarray(run(x, apart, 'mlp')), np.asarray(run(x, called, 'mlp')),
                      'columns read apart', scaled=2.0**-7)
     with pytest.raises(RecipeRefused):
         run(x, apart, 'mixer')
+
+
+def test_a_rule_over_a_linear_held_as_fp8_codes_is_refused_by_its_call_and_its_column_read():
+    """A Linear multiplying an FP8 release's own codes refuses a Qwix rule over it, whose quantized kernel
+    its launch would pass by, in its whole call and where a parent reads its columns apart; a rule over
+    another layer leaves both their launches."""
+    qwix = pytest.importorskip('qwix')
+    variables = {QUANTIZATION: {'packed': {'kernel': _fp8_bank(np.random.default_rng(0xC02), 256, 256)}},
+                 'params': {'packed': {'bias': jnp.arange(256, dtype=jnp.bfloat16)}}}
+    x = jnp.asarray(np.random.default_rng(4).standard_normal((128, 256)), jnp.bfloat16)
+
+    def widths(whole, path):
+        provider = qwix.QtProvider([qwix.QtRule(module_path=path, weight_qtype=jnp.int8)])
+        model = qwix.quantize_model(_ColumnReader(whole=whole), provider)
+        with INPUT_ROWS('fp8_128'):
+            return _launched_widths(lambda x: model.apply(variables, x), x)
+
+    for whole, width in ((False, 64), (True, 256)):
+        with pytest.raises(ValueError, match='quantization rule'):
+            widths(whole, 'packed')
+        assert widths(whole, 'another') == {width}
 
 
 @pytest.mark.mesh(devices=2)

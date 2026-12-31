@@ -643,22 +643,20 @@ class Dense(_LinearEnvelope, nn.Dense):
             return None
         if self.has_variable(QUANTIZATION, "kernel"):
             matrix = self.get_variable(QUANTIZATION, "kernel")
-            # A rule over a packed kernel its whole call refuses (`_packed`).
-            if (not isinstance(matrix, PACKED_FORMATS) or tuple(matrix.shape) != (depth, self.features)
-                    or _ruled()):
+            if not isinstance(matrix, PACKED_FORMATS) or tuple(matrix.shape) != (depth, self.features):
                 return None
             matrix = fetched(matrix)
             if form is not None:
                 if not isinstance(matrix, Fp8Bank):
                     return None
-                refuse_recipe(PACKED_OWNER, depth, self.features)
+                self._keep_codes(depth)
                 kept = None if bias is None else columns_of(bias, spans, -1)
                 return self._coded(inputs, matrix.columns(spans), form, kept)
             if isinstance(matrix, (MxFp8Bank, Fp8Bank)):
                 kernel = _tied_decoded(matrix, inputs, self.dtype or jnp.bfloat16)
             elif not isinstance(matrix, Bf16Window) or _windowed(self, depth, bias):
                 # The packed product of the columns' codes and scales (`columns`), each column's its own.
-                refuse_recipe(PACKED_OWNER, depth, self.features)
+                self._keep_codes(depth)
                 kept = None if bias is None else columns_of(bias, spans, -1)
                 return self._packed(inputs, matrix.columns(spans), kept,
                                     sum(end - start for start, end in spans))
@@ -753,14 +751,14 @@ class Dense(_LinearEnvelope, nn.Dense):
             # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
             kernel = _tied_decoded(kernel, inputs)
         if INPUT_ROWS.value is not None and isinstance(kernel, Fp8Bank):
-            refuse_recipe(PACKED_OWNER, width, self.features)
+            self._keep_codes(width)
             return self._coded(inputs, kernel, INPUT_ROWS.value, fetched(bias))
         # Else a product of FP8 rows takes a matrix (`coded_rows.rows_dot_general`).
         rounds = INPUT_ROWS.value is not None and isinstance(kernel, WORD_PACKED_FORMATS)
         if rounds or isinstance(kernel, (MxFp8Bank, Fp8Bank)):
             kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
-            refuse_recipe(PACKED_OWNER, width, self.features)
+            self._keep_codes(width)
             return self._packed(inputs, kernel, fetched(bias))
         stored = bias
         inputs, kernel, bias = _promoted(self, inputs, kernel, bias)
@@ -771,6 +769,16 @@ class Dense(_LinearEnvelope, nn.Dense):
             recorded(self, 'amax_history', inputs)
         return _biased(self, inputs, kernel, dimensions, bias, lambda bias: bias, stored, tensor_scale=scale)
 
+    @nn.nowrap
+    def _keep_codes(self, depth: int) -> None:
+        """Refuse what would own the product of a layer about to multiply its packed kernel's own codes
+        (`_coded`, `_packed`), asked of its whole extents: a quantization rule over it (Qwix's, `_ruled`),
+        which quantizes a kernel, as a packed one is not, and the run's recipe (`refuse_recipe`). A packed
+        kernel its layer decodes is multiplied as any kernel, by its owner's product."""
+        if _ruled():
+            raise ValueError(f"{self.name}'s kernel is packed (a checkpoint's codes, served as they "
+                             "are), and a quantization rule owns its product: load it without packed_weights")
+        refuse_recipe(PACKED_OWNER, depth, self.features)
 
     @nn.nowrap
     def _coded(self, inputs: Array, matrix: Fp8Bank, form: str, bias: Array | None) -> jax.Array:
@@ -795,18 +803,14 @@ class Dense(_LinearEnvelope, nn.Dense):
         time to int8, each {-1, 0, 1} code's product exact, the scales after) or a lossless bfloat16
         window's (`gemm.window_product`, row 5387: the inputs rounded to bfloat16 times its weights, each
         decoded exactly, in the template's stages where it runs), its fp32 sum plus its bias
-        rounded once to the layer's dtype. Frozen, as the codes are a
-        checkpoint's; a quantization rule over the site (Qwix's) quantizes a kernel, which a packed one is
-        not, and is refused. A source's stored input scale at the site (a W4A4 NVFP4 weight's, row 11674)
-        quantizes and dequantizes its input before the layer's call (`quantization.InputQuantization`), so
-        the rows this product reads are those, in bfloat16 as a W4A4 load serves them (`Pretrained.load`).
+        rounded once to the layer's dtype. Frozen, as the codes are a checkpoint's. A source's stored input
+        scale at the site (a W4A4 NVFP4 weight's, row 11674) quantizes and dequantizes its input before the
+        layer's call (`quantization.InputQuantization`), so the rows this product reads are those, in
+        bfloat16 as a W4A4 load serves them (`Pretrained.load`).
         `features`, the width of `matrix` and `bias` where they are columns of the layer's (`column_product`),
         else its own."""
         from dew.nn.kernels.gemm import nvfp4_product, ternary_weight_product, window_product
 
-        if _ruled():
-            raise ValueError(f"{self.name}'s kernel is packed (a checkpoint's codes, served as they "
-                             "are), and a quantization rule owns its product: load it without packed_weights")
         width = jnp.shape(inputs)[-1]
         dtype = self.dtype if self.dtype is not None else jnp.result_type(inputs)
         # The rows counted, not inferred: a packed matrix of no depth takes inputs of no width.
