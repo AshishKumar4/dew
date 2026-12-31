@@ -1196,11 +1196,11 @@ SPANS_HELD = 4096
 
 _KERNEL_RECORD_DEPS = None
 _SPAN_KEY_DEPS = None
-_SEALED_SPANS: weakref.WeakKeyDictionary[types.FunctionType, tuple[types.FunctionType, ...]] = (
+_SEALED_SPANS: weakref.WeakKeyDictionary[types.FunctionType, tuple[Callable, ...]] = (
     weakref.WeakKeyDictionary()
 )
 """Weak mapping from private composite wrapper closures (`_declared_composite`) to their pure zero-closure
-library dependencies; values hold no reference back to the key."""
+library dependencies (or immutable `functools.partial`s); values hold no reference back to the key."""
 
 
 def _kernel_record_deps():
@@ -1222,29 +1222,78 @@ def _span_key_deps():
     return _SPAN_KEY_DEPS
 
 
+_GUARD_ATOMS = (bool, int, float, complex, str, bytes, np.dtype)
+
+
+def _immutable_guard(value) -> tuple[bool, Hashable]:
+    """Return `(True, key)` iff `value` is deeply immutable and hashable (so its `_stated.stated` digest
+    cannot mutate in place), distinguishing types (`1` vs `True`) and float NaN/signed zero."""
+    if value is None:
+        return True, None
+    kind = type(value)
+    if kind in _GUARD_ATOMS or isinstance(value, np.dtype):
+        if kind in (float, complex):
+            return True, (kind, repr(value))
+        return True, (kind, value)
+    if isinstance(value, tuple) and kind is tuple:
+        parts: list[Hashable] = []
+        for element in value:
+            ok, key = _immutable_guard(element)
+            if not ok:
+                return False, None
+            parts.append(key)
+        return True, (tuple, tuple(parts))
+    return False, None
+
+
 def _pure_function_guard(
     function: Callable, library_fn: Callable[[types.FunctionType], bool],
-) -> tuple[str, str, types.CodeType] | None:
-    """Return `(module, qualname, code)` iff `function` is a zero-closure library function with no defaults
-    or `__wrapped__` attribute whose canonical `_stated.stated` digest cannot silently mutate."""
-    if (isinstance(function, types.FunctionType) and type(function) is types.FunctionType
-            and library_fn(function) and function.__closure__ is None
-            and function.__defaults__ is None and function.__kwdefaults__ is None
-            and "__wrapped__" not in function.__dict__):
-        return (function.__module__, function.__qualname__, function.__code__)
-    return None
+) -> Hashable | None:
+    """Return an immutable guard key iff `function` is a zero-closure library function (or
+    `functools.partial` over one) with deeply immutable defaults/arguments and no `__wrapped__` attribute
+    whose canonical `_stated.stated` digest cannot silently mutate."""
+    if isinstance(function, functools.partial) and type(function) is functools.partial:
+        inner = _pure_function_guard(function.func, library_fn)
+        if inner is None:
+            return None
+        ok_args, args_key = _immutable_guard(function.args)
+        if not ok_args:
+            return None
+        kw_parts: list[tuple[str, Hashable]] = []
+        for name, bound in sorted(function.keywords.items()):
+            ok_bound, bound_key = _immutable_guard(bound)
+            if not ok_bound:
+                return None
+            kw_parts.append((name, bound_key))
+        return ("partial", inner, args_key, tuple(kw_parts))
+    if (not isinstance(function, types.FunctionType) or type(function) is not types.FunctionType
+            or not library_fn(function) or function.__closure__ is not None
+            or "__wrapped__" in function.__dict__):
+        return None
+    ok_def, def_key = _immutable_guard(function.__defaults__)
+    if not ok_def:
+        return None
+    if function.__kwdefaults__ is None:
+        kwdef_key: Hashable = None
+    else:
+        kwdef_parts: list[tuple[str, Hashable]] = []
+        for name, default in sorted(function.__kwdefaults__.items()):
+            ok_default, default_key = _immutable_guard(default)
+            if not ok_default:
+                return None
+            kwdef_parts.append((name, default_key))
+        kwdef_key = tuple(kwdef_parts)
+    return (function.__module__, function.__qualname__, function.__code__, def_key, kwdef_key)
 
 
 def seal_span(function: types.FunctionType, dependencies: tuple[Callable, ...]) -> None:
     """Register a private composite wrapper whose own closures are immutable and depend only on pure
-    zero-closure library `dependencies`, holding no strong reference to `function`."""
+    zero-closure library `dependencies` (or immutable partials over them), holding no strong reference to
+    `function`."""
     _, library_fn, _, _, _ = _span_key_deps()
-    pure_deps: list[types.FunctionType] = []
-    for dep in dependencies:
-        if not isinstance(dep, types.FunctionType) or _pure_function_guard(dep, library_fn) is None:
-            return
-        pure_deps.append(dep)
-    _SEALED_SPANS[function] = tuple(pure_deps)
+    if any(_pure_function_guard(dep, library_fn) is None for dep in dependencies):
+        return
+    _SEALED_SPANS[function] = tuple(dependencies)
 
 
 @jax_util.weakref_lru_cache(maxsize=SPANS_HELD, trace_context_in_key=False)

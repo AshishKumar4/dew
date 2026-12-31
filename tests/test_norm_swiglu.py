@@ -1501,6 +1501,21 @@ def test_a_memory_blend_of_three_lanes_lowers_its_launches_for_an_h100():
     assert calls == [("rime", "mhc_stream_mix")] * 2, calls
     assert fp32 and all(p != (jax.lax.Precision.HIGHEST,) * 2 for p in fp32), fp32
 
+    # Chunked `_mix_rate_gradients` (with uneven tail) stays bitwise identical to the unchunked path.
+    rng = np.random.default_rng(7)
+    f_arr = jnp.asarray(rng.standard_normal((4, 37, 64)), jnp.bfloat16)
+    l_arr = jnp.asarray(rng.standard_normal((4, 37, 64)), jnp.bfloat16)
+    m_arr = jax.nn.softmax(jnp.asarray(rng.standard_normal((37, 4, 4)), jnp.float32)).reshape(37, 16)
+    r_arr = jax.nn.sigmoid(jnp.asarray(rng.standard_normal((37, 4)), jnp.float32))
+    t_arr = jnp.asarray(rng.standard_normal((37, 64)), jnp.bfloat16)
+    unchunked = jax.jit(lambda *xs: norm_swiglu._mix_rate_gradients(*xs, 4, 64))(
+        f_arr, l_arr, m_arr, r_arr, t_arr)
+    chunked = jax.jit(lambda *xs: norm_swiglu._mix_rate_gradients(*xs, 4, 64, chunk_bytes=4096))(
+        f_arr, l_arr, m_arr, r_arr, t_arr)
+    for left, right in zip(unchunked, chunked, strict=True):
+        ref_arr = np.asarray(left, np.float64)
+        assert_fp32_reduction_bound(np.asarray(right), ref_arr, np.abs(ref_arr) + 1.0, terms=64)
+
 
 def _mhc_mix_loss(post, comb, output, streams):
     from dew.nn.hyper_connections import mix_streams

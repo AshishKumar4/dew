@@ -37,10 +37,11 @@ from jax.typing import DTypeLike
 from .. import _cache
 from .._records import ADDED, scoped
 from ..batch import FROZEN
-from ..mesh import LOOP_ROWS, whole_along
+from ..mesh import LOOP_ROWS, mesh_axes, spec_axes, spec_partitions, whole_along
 from .activations import logistic, silu
 from .derivative_kinds import Protected
 from .derivatives import contracted, declared_tangent
+from .kernels.norm_swiglu import streaming_row_chunk, streaming_working_bytes
 from .precision import accumulated, at_least_fp32, rms_statistics, widened
 from .sharding import (
     REPLICAS,
@@ -49,11 +50,11 @@ from .sharding import (
     constrained,
     declared,
     explicit_placement,
+    manual_map,
     over_replicas,
     placed_zeros,
     residual_axes,
     rows_taken,
-    spec_partitions,
     sums_first,
     varying_like,
     with_partitions,
@@ -1245,22 +1246,86 @@ def legacy_place(path: Sequence[str]) -> tuple[str, ...]:
     return own if tuple(path[:-1]) in legacy_collections(module, {name: ()}).get(name, ()) else tuple(path)
 
 
-def _memory_logits(rows, inverse, weights, query, bias):
-    """Each lane's normalized rows' logit against its `query`, `rows` the lanes `[h, ..., d]` in at least fp32
-    and `inverse` their inverse RMS `[h, ..., 1]` (`_rows_and_inverse`), which scales the product's sums."""
-    weights = over_streams(weights, rows.ndim - 1)
-    return (jnp.einsum('h...d,hd->...h', rows, query) * _lane_last(inverse) * rows.shape[-1] ** -0.5
-            + mixed_table(weights, bias))
-
-
 def _lane_last(inverse):
     """Lanes' inverse RMS `[h, ..., 1]` laid out as their logits are, `[..., h]`."""
     return jnp.moveaxis(inverse[..., 0], 0, -1)
 
 
+def _local_lane_dots(lanes: jax.Array, queries: jax.Array, eps: float, *,
+                     chunk_bytes: int | None = None) -> jax.Array:
+    """Normalized dot products `[*lead, H, J]` of local `lanes` `[H, *lead, D]` against `queries` `[H, J, D]`
+    under the shared `streaming_working_bytes` / `streaming_row_chunk` working-set policy."""
+    count, *lead, width = lanes.shape
+    local_rows = math.prod(lead)
+    elem_bytes = max(4, jnp.dtype(lanes.dtype).itemsize)
+    budget = streaming_working_bytes() if chunk_bytes is None else chunk_bytes
+    chunk_rows = streaming_row_chunk(local_rows, width * elem_bytes, chunk_bytes=budget)
+    scan_lanes = count > 1 and (chunk_rows < local_rows or count * local_rows * width * elem_bytes > budget)
+    inv_sqrt_d = width ** -0.5
+    if not scan_lanes and chunk_rows >= local_rows:
+        rows, inverse = _rows_and_inverse(lanes, eps)
+        return jnp.einsum('h...d,hjd->...hj', rows, queries) * _lane_last(inverse)[..., None] * inv_sqrt_d
+
+    def one_slice(lane_sl: jax.Array, query: jax.Array) -> jax.Array:
+        rows, inverse = _rows_and_inverse(lane_sl, eps)
+        return jnp.einsum('td,jd->tj', rows, query) * inverse * inv_sqrt_d
+
+    def per_lane(lane_2d: jax.Array, query: jax.Array) -> jax.Array:
+        if chunk_rows >= local_rows:
+            return one_slice(lane_2d, query)
+        n_full = local_rows // chunk_rows
+        full = n_full * chunk_rows
+
+        @jax.checkpoint
+        def step(_, chunk: jax.Array) -> tuple[tuple, jax.Array]:
+            return (), one_slice(chunk, query)
+
+        _, blocks = jax.lax.scan(step, (), lane_2d[:full].reshape(n_full, chunk_rows, width))
+        out = blocks.reshape(full, queries.shape[1])
+        if full < local_rows:
+            tail = jax.checkpoint(one_slice)(lane_2d[full:], query)
+            out = jnp.concatenate([out, tail], axis=0)
+        return out
+
+    lanes_3d = lanes.reshape(count, local_rows, width)
+    if count == 1:
+        dots = per_lane(lanes_3d[0], queries[0])[:, None, :]
+    else:
+        @jax.checkpoint
+        def lane_step(_, pair: tuple[jax.Array, jax.Array]) -> tuple[tuple, jax.Array]:
+            return (), per_lane(pair[0], pair[1])
+
+        _, stacked = jax.lax.scan(lane_step, (), (lanes_3d, queries))
+        dots = jnp.moveaxis(stacked, 0, 1)
+    return dots.reshape(*lead, count, queries.shape[1])
+
+
+def _lane_dots(lanes: jax.Array, queries: jax.Array, eps: float, *,
+               chunk_bytes: int | None = None) -> jax.Array:
+    """Normalized dot products `[*lead, H, J]` of `lanes` `[H, *lead, D]` against `queries` `[H, J, D]`,
+    chunking within each device's local token shard via `manual_map` when Explicit axes split leading dims."""
+    placed = explicit_placement(jax.typeof(lanes))
+    if placed is not None:
+        parts = spec_partitions(placed.spec, lanes.ndim)
+        lead_parts = parts[1:-1]
+        lead_axes = {ax for entry in lead_parts for ax in mesh_axes(entry)}
+        q_placed = explicit_placement(jax.typeof(queries))
+        q_axes = set() if q_placed is None else set(spec_axes(q_placed.spec))
+        if lead_axes and parts[0] is None and parts[-1] is None and lead_axes.isdisjoint(q_axes):
+            q_spec = jax.sharding.PartitionSpec() if q_placed is None else q_placed.spec
+            lane_spec = jax.sharding.PartitionSpec(None, *lead_parts, None)
+            out_spec = jax.sharding.PartitionSpec(*lead_parts, None, None)
+            return manual_map(
+                lambda l_loc, q_loc: _local_lane_dots(l_loc, q_loc, eps, chunk_bytes=chunk_bytes),
+                (lane_spec, q_spec), out_spec,
+            )(lanes, queries)
+    return _local_lane_dots(lanes, queries, eps, chunk_bytes=chunk_bytes)
+
+
 @functools.partial(jax.checkpoint, static_argnums=(4,))
 def _memory_read(lanes, weights, query, bias, eps):
-    logits = _memory_logits(*_rows_and_inverse(lanes, eps), weights, query, bias)
+    weights = over_streams(weights, lanes.ndim - 1)
+    logits = _lane_dots(lanes, query[:, None, :], eps)[..., 0] + mixed_table(weights, bias)
     return jnp.einsum('...h,h...d->...d', jax.nn.softmax(logits), lanes).astype(lanes.dtype)
 
 
@@ -1268,14 +1333,12 @@ def _memory_read(lanes, weights, query, bias, eps):
 def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
     from .hyper_connections import softmax_sinkhorn
 
-    rows, inverse = _rows_and_inverse(lanes, eps)
-    weights = over_streams(weights, rows.ndim - 1)
+    weights = over_streams(weights, lanes.ndim - 1)
     if qm is None:  # one lane, which no mixer has (`CrossPassMemory`)
-        rate = logistic(_memory_logits(rows, inverse, weights, qb, bb))
+        rate = logistic(_lane_dots(lanes, qb[:, None, :], eps)[..., 0] + mixed_table(weights, bb))
         return mixed_lanes(lanes, None, rate, total)
     q_all = jnp.concatenate([qb[:, None, :], qm], axis=1)
-    scale = _lane_last(inverse)[..., None] * rows.shape[-1] ** -0.5
-    all_dots = jnp.einsum('h...d,hjd->...hj', rows, q_all) * scale
+    all_dots = _lane_dots(lanes, q_all, eps)
     rate = logistic(all_dots[..., 0] + mixed_table(weights, bb))
     logits = all_dots[..., 1:] + mixed_table(weights, bm)
     axes = residual_axes(total)

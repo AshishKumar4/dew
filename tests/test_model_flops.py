@@ -716,3 +716,139 @@ def test_a_looped_decoders_stream_head_is_counted_at_every_collapse_of_its_strea
     plain = model(HyperConnections(hc_mult=2, head="mean"))
     assert learned.model_flops(lengths) - plain.model_flops(lengths) == collapses * head
 
+
+def _rime_work_cases() -> list[tuple]:
+    """Representative composite `(work_rule, decomp, abstract_operands, attrs, bounded)` cases for O(1)
+    analytic `WorkRule` parity verification."""
+    import jax.numpy as jnp
+
+    import dew._rime.composites.attention as att_c
+    import dew._rime.composites.common as cc
+    import dew._rime.composites.recurrence as rec_c
+    import dew._rime.composites.rows as rows_c
+    import dew._rime.composites.walks as walks_c
+    from dew._rime.composites.gemm import (
+        _batched_gemm_decomp,
+        _batched_gemm_work,
+        _gemm_decomp,
+        _gemm_work,
+        _grouped_gmm_decomp,
+        _grouped_gmm_work,
+        _grouped_tgmm_decomp,
+        _grouped_tgmm_work,
+        _linear_ce_decomp,
+        _linear_ce_merge_decomp,
+        _merge_gemv,
+        _pair_nk_work,
+        _splitk_gemv_decomp,
+        _syrk_decomp,
+        _syrk_work,
+        _whole_tgmm_work,
+    )
+
+    s = jax.ShapeDtypeStruct
+    bf16, f32, i32, u8 = jnp.bfloat16, jnp.float32, jnp.int32, jnp.uint8
+    return [
+        (_gemm_work, _gemm_decomp, (s((32, 64), bf16), s((48, 64), bf16)),
+         {"epilogue": "plain", "scale_mode": "none", "accumulate": False, "uses_pdl": False,
+          "accurate": False}, False),
+        (_gemm_work, _gemm_decomp,
+         (s((32, 64), bf16), s((64, 48), bf16), s((64, 48), bf16)),
+         {"epilogue": "swiglu", "scale_mode": "none", "accumulate": False, "uses_pdl": False,
+          "accurate": False, "b_layout": "kn", "b_parts": 2}, False),
+        (_gemm_work, _gemm_decomp,
+         (s((32, 32), u8), s((64, 32), u8), s((32, 4), u8), s((64, 4), u8)),
+         {"epilogue": "plain", "scale_mode": "block_scaled_nvfp4", "accumulate": False,
+          "uses_pdl": False, "accurate": False}, False),
+        (_grouped_gmm_work, _grouped_gmm_decomp,
+         (s((32, 64), bf16), s((4, 48, 64), bf16), s((4, 48, 64), bf16), s((5,), i32), s((40,), i32)),
+         {"epilogue": "swiglu", "scale_mode": "none", "gather_mode": "gathered_rows",
+          "accumulate": False, "uses_pdl": False, "accurate": False, "b_parts": 2}, True),
+        (_batched_gemm_work, _batched_gemm_decomp,
+         (s((3, 16, 64), bf16), s((3, 32, 64), bf16)), {"uses_pdl": False, "accurate": False}, False),
+        (_whole_tgmm_work, _grouped_tgmm_decomp,
+         (s((32, 48), bf16), s((40, 64), bf16), s((2,), i32), s((40,), i32)),
+         {"scale_mode": "none", "gather_mode": "gathered_rows", "accumulate": False,
+          "uses_pdl": False, "accurate": False}, False),
+        (_grouped_tgmm_work, _grouped_tgmm_decomp,
+         (s((48, 32), u8), s((64, 32), u8), s((5,), i32), s((48, 4), u8), s((64, 4), u8)),
+         {"scale_mode": "block_scaled_nvfp4", "gather_mode": "none", "accumulate": False,
+          "uses_pdl": False, "accurate": False}, True),
+        (_pair_nk_work, _splitk_gemv_decomp, (s((4, 64), bf16), s((48, 64), bf16)),
+         {"epilogue": "plain", "routed": False, "accumulate": False, "requested_splits": 1,
+          "uses_pdl": False, "accurate": False}, False),
+        (cc.zero_work, _merge_gemv, (s((4, 2, 48), f32),),
+         {"output_dtype": "bf16", "io_dtype": "bf16", "accurate": False}, False),
+        (_syrk_work, _syrk_decomp, (s((32, 64), bf16),), {"uses_pdl": False}, False),
+        (_pair_nk_work, _linear_ce_decomp,
+         (s((16, 64), bf16), s((128, 64), bf16), s((16,), i32)),
+         {"has_bias": False, "round_logits": False, "emit_best": False, "accurate": False,
+          "uses_pdl": False, "requested_tile_n": 64}, False),
+        (cc.zero_work, _linear_ce_merge_decomp,
+         (s((2, 16), f32), s((2, 16), f32), s((2, 16), f32), s((2, 16), f32), s((16,), i32)),
+         {"vocab_size": 128, "emit_best": False, "accurate": False, "uses_pdl": False}, False),
+        (cc.zero_work, rows_c._row_norm_fwd_of(jnp.dtype(bf16)), (s((16, 64), bf16), s((64,), bf16)),
+         {"kind": "rmsnorm", "residual": "none", "gate_form": "none", "gate_activation": "silu",
+          "has_weight": True, "has_bias": False, "weight_offset": False, "after_cast": False,
+          "inverse_rounded": False, "weight_first": False, "weight_period": 1,
+          "inject_group_size": 1, "accurate": False, "uses_pdl": False, "eps": 1e-6}, False),
+        (rows_c._mhc_collapsed_norm_work, rows_c._collapsed_of(jnp.dtype(bf16), None),
+         (s((16, 256), bf16), s((16, 4), f32), s((64,), bf16)),
+         {"streams": 4, "backward": False, "has_weight": True, "weight_offset": False,
+          "after_cast": False, "has_read_cotangent": False, "weight_first": False,
+          "inverse_rounded": False, "eps": 1e-6, "accurate": False, "uses_pdl": False}, False),
+        (rows_c._mhc_collapsed_norm_work, rows_c._collapsed_of(jnp.dtype(bf16), 1),
+         (s((16, 256), bf16), s((16, 4), f32), s((16, 64), bf16), s((16,), f32), s((64,), bf16)),
+         {"streams": 4, "backward": True, "has_weight": True, "weight_offset": False,
+          "after_cast": False, "has_read_cotangent": False, "weight_first": False,
+          "inverse_rounded": False, "eps": 1e-6, "accurate": False, "uses_pdl": False}, False),
+        (rows_c._mhc_stream_mix_work, rows_c._stream_mix_of(None),
+         (s((16, 256), bf16), s((16, 16), f32), s((16, 4), f32), s((16, 64), bf16)),
+         {"kind": "mhc_residual_mix", "streams": 4, "backward": False, "uses_pdl": False}, False),
+        (rows_c._indexer_scores_work(32), rows_c._indexer_scores_of(32),
+         (s((2, 8, 4, 16), bf16), s((2, 32, 16), bf16)),
+         {"scale": 0.25, "uses_pdl": False}, False),
+        (cc.zero_work, rec_c._conv_fwd_of(((16, 0, "bfloat16"),)),
+         (s((2, 8, 16), bf16), s((16, 4), bf16)),
+         {"has_bias": False, "has_silu": True, "has_state_in": False, "has_state_out": False,
+          "accurate": False, "uses_pdl": False}, False),
+        (cc.zero_work, rec_c._conv_bwd_of(((16, 0, "bfloat16"),)),
+         (s((2, 8, 16), bf16), s((16, 4), bf16), s((2, 8, 16), bf16)),
+         {"has_bias": False, "has_silu": True, "has_state_in": False, "has_state_out": False,
+          "accurate": False, "uses_pdl": False}, False),
+        (cc.zero_work, walks_c._diagonal_scan_decomp,
+         (s((2, 8, 16), bf16), s((2, 8, 16), f32), s((2, 16), f32)), {"span_tokens": 4}, False),
+        (cc.zero_work, att_c._merge_of(jnp.dtype(bf16)),
+         (s((4, 2, 2, 16), f32), s((4, 2, 2), f32)), {}, False),
+    ]
+
+
+def test_analytic_rime_composite_work_rules_match_traced_flops():
+    """Every O(1) analytic composite `WorkRule` matches `traced_flops` (`products_work`) exactly without
+    invoking a CPU `jax.make_jaxpr` trace during `_work_of`."""
+    import jax.numpy as jnp
+
+    import dew._rime.composites.common as cc
+    import dew._rime.composites.recurrence as rec_c
+    from dew._rime.composites.gemm import _grouped_gmm_decomp, _grouped_tgmm_decomp
+
+    s, i32 = jax.ShapeDtypeStruct, jnp.int32
+    conv_bwd = rec_c._conv_bwd_of(((16, 0, "bfloat16"),))
+    for rule, decomp, ops, attrs, bounded in _rime_work_cases():
+        assert rule is not cc.products_work and rule is not cc.bounded_products_work
+        got_w = rule(decomp, ops, **attrs)
+        if attrs.get("gather_mode") == "gathered_rows":
+            # `rows_taken` lowers through `empty2`, which `traced_flops` leaves unsized; analytic rules count
+            # the exact gathered product `2 * M_gathered * N * K`.
+            expected_flops = float(2 * 40 * (96 if decomp is _grouped_gmm_decomp else 48) * 64)
+            assert got_w == cc.Work(expected_flops, expected_flops, bounded=bounded), (decomp, got_w)
+        elif rule is cc.zero_work and decomp is conv_bwd:
+            # `jax.vjp(xla_conv1d)` also lowers through `empty2`; `zero_work` sizes `depthwise_conv1d_bwd`.
+            assert got_w == cc.ZERO_WORK, (decomp, got_w)
+        else:
+            ref_ops = (ops[0], ops[1], s((2,), i32), *ops[3:]) if decomp is _grouped_tgmm_decomp else ops
+            expected_w = (cc.bounded_products_work if bounded else cc.products_work)(decomp, ref_ops, **attrs)
+            assert got_w == expected_w, (decomp, got_w, expected_w)
+        clean_entries = tuple((k, type(v), v) for k, v in sorted(attrs.items()))
+        assert cc._work_of(rule, decomp, clean_entries, ops)
+

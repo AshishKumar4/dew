@@ -1739,6 +1739,37 @@ def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
     assert np.array_equal(np.asarray(val_cached), np.asarray(val_fresh))
     assert np.array_equal(np.asarray(grad_cached), np.asarray(grad_fresh))
 
+    # Keyword-default (`gemm`), `functools.partial` (`row_norm_fwd`), and precision-scoped (`attention`)
+    # composites all seal and hit `_cached_span_statement`; mutable partial args are rejected by the guard.
+    import functools
+
+    from dew._stated import library_function
+
+    assert derivatives._pure_function_guard(
+        functools.partial(composites.rows._row_norm_fwd_decomp, _out_dtype=jnp.dtype(jnp.bfloat16)),
+        library_function,
+    ) is not None
+    assert derivatives._pure_function_guard(
+        functools.partial(composites.rows._row_norm_fwd_decomp, _out_dtype={"mutable": 1}),
+        library_function,
+    ) is None
+    w = jnp.ones((8, 8), jnp.bfloat16)
+    qkv = jnp.ones((1, 4, 8), jnp.bfloat16)
+    norm_scale = jnp.ones((8,), jnp.bfloat16)
+    jax.clear_caches()
+    span_hits_before = derivatives._cached_span_statement.cache_info().hits
+    with generation.assumed("sm103"):
+        def multi_composites(x, weight, scale, q):
+            g = composites.gemm(x, weight) + composites.gemm(x, weight)
+            n = (composites.row_norm_fwd(x, weight=scale, out_dtype=jnp.bfloat16)[0]
+                 + composites.row_norm_fwd(x, weight=scale, out_dtype=jnp.bfloat16)[0])
+            a1 = composites.attention_surface(q, q, q, layout="bhsd", mask="causal", scale=0.25)[0]
+            a2 = composites.attention_surface(q, q, q, layout="bhsd", mask="causal", scale=0.25)[0]
+            return g, n, a1 + a2
+
+        jax.eval_shape(multi_composites, arr, w, norm_scale, qkv)
+    assert derivatives._cached_span_statement.cache_info().hits >= span_hits_before + 3
+
     factor = 1.0
     nested_box = ({"scale": 1.0},)
 

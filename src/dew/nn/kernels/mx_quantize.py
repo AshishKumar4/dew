@@ -74,7 +74,7 @@ def supports(format: str) -> tuple[Requirement[QuantizeCase], ...]:
         return case.rows > 0 and case.depth > 0 and along % block == 0
 
     return (
-        Requirement('capability', lambda case: generation.cuda_at_least(8, 9),
+        Requirement('capability', lambda case: generation.rime_at_least(8, 9),
                     "the E4M3 convert needs a GPU of sm89 or later", row=INHERENT),
         Requirement('dtype', lambda case: case.dtype in DTYPES,
                     lambda case: f"the launch reads bf16, fp16 or fp32 sources, not {case.dtype}",
