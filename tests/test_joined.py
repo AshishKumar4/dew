@@ -5,6 +5,7 @@ faster."""
 import contextlib
 import dataclasses
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -38,10 +39,12 @@ def recipe_products(recipe: str, function, *args) -> int:
     return sum(route.choice == choice and route.kernel != "unquantized" for route in found)
 
 
-def side_by_side_products(monkeypatch, function, *args) -> set[tuple[frozenset[str], int]]:
+def side_by_side_products(monkeypatch, function, *args, trace: Callable = jax.eval_shape
+                          ) -> set[tuple[frozenset[str], int]]:
     """Each one product `function`'s trace over `args` (abstract) takes of several projections' kernels
     side by side (`joined._one_product`, a recipe's or a GEMM's): the projections it holds, by name, and its
-    output's width; none where it hands them back each to its own call."""
+    output's width; none where it hands them back each to its own call. `trace(function, *args)` traces it:
+    its abstract evaluation, or a compile for a GPU (`kernel_compile.lowered_for`)."""
     from dew.nn import joined
 
     taken, product = set(), joined._one_product
@@ -54,7 +57,7 @@ def side_by_side_products(monkeypatch, function, *args) -> set[tuple[frozenset[s
 
     with monkeypatch.context() as patched:
         patched.setattr(joined, "_one_product", recorded)
-        jax.eval_shape(function, *args)
+        trace(function, *args)
     return taken
 
 
@@ -681,6 +684,64 @@ def test_attention_and_mla_mixers_join_extended_input_projections_under_fp8_reci
                            seeds=JOINED_SEEDS["recipe gates"])
     if kind == "attn_gate":
         _assert_mixer_lora_handoff(layer, params, x_val, cot, None, "gate_proj")
+
+
+TERMS_PROJECTIONS = frozenset({"q_proj", "k_proj", "v_proj", "relative", "sink_proj"})
+"""The projections an attention layer reading a relative bias and sinks of its own joins side by side."""
+
+
+def _attention_terms(dtype=jnp.bfloat16) -> CausalSelfAttention:
+    """An attention layer whose queries read a relative bias and sinks of their own (Inkling 2's), of 32
+    heads, whose sinks and bias states, one a head, lie on MXFP8's 32-wide blocks."""
+    from dew.nn.attention_terms import RelativeBias
+
+    return CausalSelfAttention(MixerContext(emb_features=128, num_heads=32, num_kv_heads=4, head_dim=16,
+                                            max_seq_len=32, dtype=dtype),
+                               projected_sinks=True, relative_bias=RelativeBias(rank=1, extent=8))
+
+
+def _under_mxfp8(run):
+    """`run` under an MXFP8 recipe over the mixer's projections."""
+    from dew.nn.numerics import LowPrecision, Numerics
+
+    return _under_mixer_recipe(Numerics(low_precision=LowPrecision(recipe="mxfp8", roles=("mixer",))), run)
+
+
+def test_an_attention_layers_relative_bias_and_sinks_project_beside_its_query_key_and_value():
+    """A layer whose queries read a relative bias and sinks of their own (Inkling 2's) projects the bias's
+    states and the sinks beside its query, key and value, one MXFP8 product of the five where the run joins
+    its projections (`CausalSelfAttention._query`), and computes and learns as with each projection apart, on
+    par from float64 (check 1)."""
+    layer, wide = _attention_terms(), _attention_terms(jnp.float64)
+    params = nn.unbox(layer.init(jax.random.key(0), jnp.zeros((2, 32, 128), jnp.bfloat16)))
+    draw = drawing(params, (2, 32, 128), jnp.bfloat16)
+    with row_joins("qkv", joins=False):
+        apart = recipe_products("mxfp8", _under_mxfp8(layer.apply), params, draw(0)[1])
+    with row_joins("qkv"):
+        assert recipe_products("mxfp8", _under_mxfp8(layer.apply), params, draw(0)[1]) == apart - 4, apart
+    assert_joined_as_exact("qkv", _under_mxfp8(with_gradients(layer.apply)), draw,
+                           with_gradients(wide.apply), "a relative bias's states and sinks beside the query",
+                           seeds=JOINED_SEEDS["recipe gates"])
+
+
+def test_an_attention_layers_relative_bias_and_sinks_join_its_query_as_a_b300_compiles_it(monkeypatch):
+    """Traced and compiled for a B300 (`sm103`, compile-only: `kernel_compile.lowered_for`) under MXFP8, the
+    layer of `test_an_attention_layers_relative_bias_and_sinks_project_beside_its_query_key_and_value` takes
+    its query, key, value, relative bias states and sinks in one product side by side
+    (`joined._one_product`), as that GPU's kernels choose it, and XLA compiles the program for it. (A bf16
+    run's join on it is Rime's grouped GEMM's, which takes no matrices side by side.)"""
+    from kernel_compile import lowered_for
+
+    layer = _attention_terms()
+    x = jax.ShapeDtypeStruct((2, 32, 128), jnp.bfloat16)
+    params = jax.eval_shape(lambda: nn.unbox(layer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype))))
+
+    def compiled(function, *args):
+        return lowered_for(function, args, "sm103").compile()
+
+    with row_joins("qkv"):
+        products = side_by_side_products(monkeypatch, _under_mxfp8(layer.apply), params, x, trace=compiled)
+    assert TERMS_PROJECTIONS in {names for names, _ in products}, products
 
 
 def test_extended_side_by_side_guards_qsa_dce_unaligned_width_and_mla_overrides():
