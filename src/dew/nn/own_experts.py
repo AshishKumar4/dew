@@ -16,8 +16,18 @@ from dew import _cache
 from dew.mesh import LogicalAxes
 
 from .expert_parameters import _parameter_specs, _read_parameters, banks_placed_over
-from .expert_routes import Gathered, _scattered, expert_axes, gathered, weighs_hidden, with_row_axes
+from .expert_routes import (
+    Gathered,
+    _combined_with,
+    _scattered,
+    expert_axes,
+    gathered,
+    weighs_hidden,
+    with_row_axes,
+)
 from .expert_rules import placed_rows, row_places
+from .kernels.combined import Combined
+from .precision import at_least_fp32
 from .sharding import held_manual, placed_for_map
 
 
@@ -36,12 +46,14 @@ def own_projects(project: Callable, gathered_project: Callable | None, parameter
                  mesh: jax.sharding.AbstractMesh, held: Collection[str] = ()
                  ) -> tuple[Callable, Callable | None]:
     """A global dispatch's `project` and `gathered_project` over its rows, past the axes a map over them holds
-    (`held`): each device's own experts' (`OwnExperts`) over the axes `own_axes` finds, the rows entering it
-    gathered (no `gathered_project`); as they are where it finds none."""
+    (`held`): each device's own experts' (`OwnExperts`) over the axes `own_axes` finds, both, the rows a
+    gathered project is handed gathered before the map, so their landing (a combine into their tokens) is
+    its; as they are where it finds none."""
     own = own_axes(parameters, parameter_axes, num_experts, mesh, held)
     if not own:
         return project, gathered_project
-    return OwnExperts(project, own, parameter_axes, num_experts, groups, output_dtype), None
+    owned = OwnExperts(project, own, parameter_axes, num_experts, groups, output_dtype)
+    return owned, None if gathered_project is None else owned
 
 
 @dataclasses.dataclass(frozen=True)
@@ -51,8 +63,10 @@ class OwnExperts:
     leaves): a map over them, each device projecting the run of rows its own experts are
     routed, from the group sizes of the experts before them on, under their own sizes and ids and its banks
     where they lie (read as an exchange's device reads them, `_read_parameters`), each row's output laid at
-    its row and the devices' summed once, each row one device's, the rest zeros, then landed as the rows
-    say (`_scattered`: at their slots, or weighed and summed into their tokens).
+    its row, the rest zeros, and the devices' summed once, each row one device's, then landed at their
+    slots (`_scattered`); rows weighed and summed into their tokens (`Combined`) are summed into them on
+    each device first where that moves fewer bytes (`_summed_first`), so the devices add a token's
+    accumulator where they would its routes' rows, the tokens' first term after them, rounded once.
 
     The rows enter the map gathered (`expert_routes.gathered`: a token's routes read with their reverse,
     summed wide once), so each route's cotangent is one device's: a device summing the routes it holds would
@@ -83,7 +97,7 @@ class OwnExperts:
                                      explicit=manual <= set(mesh.explicit_axes))
         held = jax.tree.unflatten(jax.tree.structure(parameters), stored)
 
-        def body(rows, weights, places, sizes, ids, parameters):
+        def body(rows, weights, places, sizes, ids, parameters, summed):
             first = jax.lax.axis_index(self.axes) * groups
             local = jax.lax.dynamic_slice_in_dim(sizes, first, groups)
             count = jnp.arange(rows.shape[0])
@@ -102,12 +116,37 @@ class OwnExperts:
                   placed_rows(None if places is None else places[read])):
                 out, observed = self.project(mine, local, (ids[read] - first).astype(ids.dtype), banks)
             laid = jnp.zeros_like(out).at[jnp.where(taken, at, rows.shape[0])].set(out, mode='drop')
+            if summed is not None:
+                # The combine is linear: each device sums its own routes into their tokens, wide, and the
+                # devices' sums are added, a token's row a device where a route's would be.
+                laid = _combined_with(laid, summed)
             return jax.lax.psum(laid, self.axes), jax.lax.pmax(observed, self.axes)
 
         places = row_places()
-        specs = (P(), None if weights is None else P(), None if places is None else P(), P(), P(), held)
+        combined = landing if isinstance(landing, Combined) else None
+        summed = None if combined is None else _summed_first(combined, rows.shape[0], self.output_dtype)
+        specs = (P(), None if weights is None else P(), None if places is None else P(), P(), P(), held,
+                 None if summed is None else P())
         # Placed as the map takes them where an axis it holds is Explicit (`sharding.placed_for_map`).
-        operands = placed_for_map(specs, (rows, weights, places, sizes, ids, parameters), manual)
+        operands = placed_for_map(specs, (rows, weights, places, sizes, ids, parameters, summed), manual)
         out, observed = jax.shard_map(body, mesh=mesh, axis_names=manual, in_specs=specs,
                                       out_specs=(P(), P()), check_vma=False)(*operands)
-        return _scattered(out, landing), observed
+        if combined is None or summed is None:
+            return _scattered(out, landing), observed
+        # The tokens' first term, then their one rounding (`combined.weighted_slots`).
+        out = out if combined.initial is None else combined.initial.astype(out.dtype) + out
+        return out if combined.wide else out.astype(self.output_dtype), observed
+
+
+def _summed_first(landing: Combined, slots: int, dtype: Dtype) -> Combined | None:
+    """`landing`'s tokens as each device of `OwnExperts` sums its own routes into them, where a token's
+    accumulator moves fewer bytes across the devices than its routes' rows would (`slots` of them, of the
+    product's `dtype`): in the whole sum's accumulator (`combined.weighted_slots`'), the weights widened to
+    it, a wider first term's width kept, and that term left out, added once after the devices' sums. None
+    where the rows move no more (a route a token, or two of a half-width product's), which the devices then
+    add, the tokens summed from them after."""
+    first = () if landing.initial is None else (landing.initial.dtype,)
+    wide = at_least_fp32(dtype, landing.weights.dtype, *first)
+    if landing.table.shape[0] * wide.itemsize >= slots * jnp.dtype(dtype).itemsize:
+        return None
+    return dataclasses.replace(landing, weights=landing.weights.astype(wide), initial=None, wide=True)

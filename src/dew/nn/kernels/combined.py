@@ -40,7 +40,8 @@ class Combined:
     routes' weights take theirs through `weights` alone); `initial`, `[tokens, width]` where given, each
     token's sum's first term (a mixture's shared experts' output, its routes' added to it in the one wide
     sum before its rounding), its cotangent the tokens' own; `wide`, when True, keeps the combined token
-    accumulator in at least fp32 so linear terms (an adapter's down update) share one final round to the
+    accumulator (`weighted_slots`': at least fp32, the weights' and the initial's dtype where wider) so
+    linear terms (an adapter's down update, the devices' own experts' sums) share one final round to the
     compute dtype. A call of no epilogue and no stacked layer."""
 
     order: jax.Array
@@ -61,9 +62,10 @@ def summed_routes(out: jax.Array, table: jax.Array, weights: jax.Array,
                   initial: jax.Array | None = None, *, wide: bool = False,
                   oob_fill: bool = False) -> jax.Array:
     """`out` (`[slots, width]`) weighed and summed into each token (`[tokens, width]`) after `initial`:
-    at least fp32 and the weights' and initial's width, rounded once to `out.dtype` (or kept in at least
-    fp32 when `wide`), on the routed sums' launch where its selector takes it."""
-    out_dtype = at_least_fp32(out.dtype) if wide else None
+    at least fp32 and the weights' and initial's width, rounded once to `out.dtype` (or kept in that
+    accumulator when `wide`), on the routed sums' launch where its selector takes it."""
+    first = () if initial is None else (initial.dtype,)
+    out_dtype = at_least_fp32(out.dtype, weights.dtype, *first) if wide else None
     if routed_kernel(out, table, weights, initial=initial, output=out_dtype) == 'rime':
         return gather_sum(out, table, weights, initial=initial, dtype=out_dtype)
     return weighted(out, table, weights, initial, out_dtype=out_dtype, oob_fill=oob_fill)

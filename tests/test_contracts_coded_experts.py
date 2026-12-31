@@ -868,19 +868,36 @@ def test_an_expert_layer_launched_over_its_codes_refuses_a_rule_or_a_recipe_over
 def test_an_expert_layer_naming_xla_takes_a_rule_over_its_dense_banks_whatever_the_run_names():
     """A Qwix rule over an expert layer's grouped products, its banks dense and its rows rounded to FP8,
     under a run naming Rime's grouped launch: the layer's own `implementation='xla'` names its products first
-    (`moe._named`), so the rule's product, XLA's, is taken, as each product apart takes it."""
+    (`moe._named`), so the rule's product, XLA's, is taken, as each product apart takes it: the layer computes
+    and takes its input's gradient as it does under no name, which the rule's int8 weights set apart from the
+    layer's own."""
     qwix = pytest.importorskip('qwix')
     experts, width, inner, tokens = 4, 256, 256, 8
-    layer = qwix.quantize_model(ExpertMLP(
-        num_experts=experts, hidden_features=inner, out_features=width, input_format='fp8_128',
-        implementation='xla', dtype=jnp.bfloat16), qwix.QtProvider([
-            qwix.QtRule(module_path='.*', op_names=('ragged_dot',), weight_qtype=jnp.int8)]))
-    given = (jnp.ones((tokens, width), jnp.bfloat16), jnp.full((tokens, 2), 0.5, jnp.float32),
+    plain = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format='fp8_128',
+                      implementation='xla', dtype=jnp.bfloat16)
+    layer = qwix.quantize_model(plain, qwix.QtProvider([
+        qwix.QtRule(module_path='.*', op_names=('ragged_dot',), weight_qtype=jnp.int8)]))
+    rng = np.random.default_rng(0x667)
+    given = (jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16),
+             jnp.full((tokens, 2), 0.5, jnp.float32),
              jnp.asarray(np.stack([np.arange(2) + at % 3 for at in range(tokens)]), jnp.int32))
     variables = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width,
                           dtype=jnp.bfloat16).init(jax.random.key(0), *given)
+
+    def pulled(model):
+        def both():
+            x, *routes = given
+            out, pull = jax.vjp(lambda x: model.apply(variables, x, *routes), x)
+            return out, *pull(out)
+        return [np.asarray(each, np.float32) for each in jax.jit(both)()]
+
+    ruled = pulled(layer)
     with generation.chosen(grouped_matmul='rime'):
-        jax.make_jaxpr(lambda *given: layer.apply(variables, *given))(*given)
+        named = pulled(layer)
+    unruled = pulled(plain)
+    for found, wanted, own in zip(named, ruled, unruled, strict=True):
+        np.testing.assert_array_equal(found, wanted)
+        assert np.any(found != own)
 
 
 def _fp8_bank(rng, depth: int, width: int, count: int | None = None):

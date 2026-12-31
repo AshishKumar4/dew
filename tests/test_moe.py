@@ -535,10 +535,11 @@ def test_experts_an_expert_axis_splits_launch_their_products_over_rows_every_dev
 
 
 @OWN_EXPERTS
-def test_experts_an_expert_axis_splits_compute_over_rows_every_device_holds_as_one_device_does(axes):
+@pytest.mark.parametrize("top_k", [2, 4])
+def test_experts_an_expert_axis_splits_compute_over_rows_every_device_holds_as_one_device_does(top_k, axes):
     """A global dispatch over rows the axes splitting its banks by their experts leave whole (`OWN_EXPERTS`):
     each device projects its own experts' rows, and the layer's output and every gradient are one
-    device's."""
+    device's, the devices adding their routes' rows (two a token) or each token's sum of them (four)."""
     from flax import linen as nn
     from reference_error import assert_rows_near
 
@@ -550,8 +551,8 @@ def test_experts_an_expert_axis_splits_compute_over_rows_every_device_holds_as_o
     rng = np.random.default_rng(0x7F)
     layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global")
     x = jnp.asarray(rng.normal(size=(tokens, width)), jnp.bfloat16)
-    ids = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
-    weights = jnp.asarray(rng.uniform(size=(tokens, 2)), jnp.float32)
+    ids = jnp.asarray(np.stack([rng.permutation(experts)[:top_k] for _ in range(tokens)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(size=(tokens, top_k)), jnp.float32)
     params = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))["params"]
 
     pulled = _layer_pulled(layer, weights, ids)
@@ -565,6 +566,121 @@ def test_experts_an_expert_axis_splits_compute_over_rows_every_device_holds_as_o
         assert_rows_near(np.asarray(got, np.float32).reshape(-1, got.shape[-1]),
                          np.asarray(want, np.float32).reshape(-1, want.shape[-1]),
                          jax.tree_util.keystr(path), scaled=2e-2)
+
+
+@OWN_EXPERTS
+@pytest.mark.parametrize("top_k", [1, 4])
+def test_experts_over_rows_every_device_holds_add_the_fewest_bytes_across_their_owners(top_k, axes):
+    """A global dispatch's own experts (`own_experts.OwnExperts`) under a combined dispatch: the devices add
+    each token's fp32 accumulator, each device's own routes summed into it first, where that is fewer bytes
+    than its routes' bf16 rows (four routes a token), and the rows where it is not (one), so no sum over
+    the experts' owners carries more, alone, beside a tensor axis or beside fsdp."""
+    from flax import linen as nn
+    from reference_error import equations
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.training import MeshSpec
+
+    experts, width, hidden, shape = 8, 256, 256, jax.ShapeDtypeStruct
+    tokens = _own_rows(axes, 15)
+    layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global")
+    banks = {name: {"kernel": shape((experts, *((hidden, width) if name == "down_proj" else (width, hidden))),
+                                    jnp.bfloat16)} for name in ("gate_proj", "up_proj", "down_proj")}
+    mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        program = jax.make_jaxpr(lambda banks, *given: layer.apply({"params": banks}, *given))(
+            banks, shape((tokens, width), jnp.bfloat16), shape((tokens, top_k), jnp.float32),
+            shape((tokens, top_k), jnp.int32))
+    # The owners' axis: the expert axis, or fsdp beside rows the expert axis splits.
+    owners, local = ("fsdp", tokens // 2) if "fsdp" in axes else ("expert", tokens)
+    summed = [each.aval.size * each.aval.dtype.itemsize for equation in equations(program)
+              if equation.primitive.name.startswith("psum") and owners in equation.params["axes"]
+              for each in equation.invars]
+    least = local * width * min(4, 2 * top_k)
+    assert summed and max(summed) <= least, (summed, least)
+
+
+@pytest.mark.mesh(devices=2)
+def test_experts_over_rows_every_device_holds_sum_their_tokens_in_the_whole_sums_accumulator():
+    """A combined dispatch's own experts (`own_experts.OwnExperts`) under float64 routing weights, eight
+    routes a token: each device's sum of its own routes into their tokens is kept in the whole sum's float64
+    accumulator until the devices' are added, so two alike experts on two devices, weighed 1 + 2**-40 and
+    -1, leave each token the residual a float32 sum would lose, as one device does."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.training import MeshSpec
+
+    experts, width, hidden, tokens, residual = 8, 64, 64, 15, 2.0**-40
+    rng = np.random.default_rng(0x666)
+    with jax.enable_x64(new_val=True):
+        layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global")
+        x = jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16)
+        ids = jnp.asarray(np.tile([0, 4, 1, 2, 3, 5, 6, 7], (tokens, 1)), jnp.int32)
+        weights = jnp.asarray(np.tile([1 + residual, -1, 0, 0, 0, 0, 0, 0], (tokens, 1)), jnp.float64)
+        params = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))["params"]
+        # Expert 4, the other device's, as expert 0.
+        params = jax.tree.map(lambda bank: bank.at[4].set(bank[0]), params)
+        apply = jax.jit(lambda params, x: layer.apply({"params": params}, x, weights, ids))
+        whole = apply(params, x)
+        mesh = MeshSpec(expert=2).build(jax.devices()[:2])
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            split = apply(params, x)
+    # The residuals at their rows' own magnitude (a power of two's scaling, exact).
+    found, wanted = (np.asarray(each, np.float64) / residual for each in (split, whole))
+    assert_rows_near(found, wanted, "tokens", scaled=2e-2)
+
+
+@pytest.mark.mesh(devices=2)
+def test_experts_beside_replicated_biases_run_on_each_devices_own_experts():
+    """GPT-OSS's experts on an Explicit expert axis, their banks split over it and their biases held whole on
+    every device: rows no batch axis divides still run on each device's own experts
+    (`own_experts.OwnExperts`, its rows' outputs added over the experts' axis), each reading its own
+    experts' biases, where the partitioner would gather every bank whole for each product, and the layer
+    computes and learns, its biases' gradients too, as one device does."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near, equations
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.gpt_oss import GptOssExperts
+
+    experts, hidden, inner, tokens = 4, 64, 32, 15
+    layer = GptOssExperts(hidden_size=hidden, intermediate_size=inner, num_local_experts=experts,
+                          dispatch="global", dtype=jnp.float32)
+    rng = np.random.default_rng(0x665)
+    x = jnp.asarray(rng.standard_normal((tokens, hidden)), jnp.float32)
+    ids = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(size=(tokens, 2)), jnp.float32)
+    params = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))["params"]
+    # Biases of their own, which a device reading another's experts' would show.
+    params = {name: leaf + jnp.asarray(rng.standard_normal(leaf.shape), leaf.dtype) * 0.1
+              for name, leaf in params.items()}
+
+    def loss(params, x):
+        out = layer.apply({"params": params}, x, weights, ids)
+        return jnp.sum(jnp.square(out)), out
+
+    learned = jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)
+    whole = jax.jit(learned)(params, x)
+    mesh = jax.make_mesh((2,), ("expert",), devices=jax.devices()[:2], axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        placed = {name: jax.device_put(leaf, NamedSharding(mesh, P("expert") if leaf.ndim == 3 else P()))
+                  for name, leaf in params.items()}
+        rows = jax.device_put(x, NamedSharding(mesh, P()))
+        program = jax.make_jaxpr(loss)(placed, rows)
+        split = jax.jit(learned)(placed, rows)
+    owned = [equation for equation in equations(program)
+             if equation.primitive.name.startswith("psum") and "expert" in equation.params["axes"]]
+    assert owned, "no device ran its own experts"
+    for (path, found), wanted in zip(jax.tree_util.tree_leaves_with_path(split), jax.tree.leaves(whole),
+                                     strict=True):
+        found, wanted = (np.asarray(each, np.float32).reshape(-1, np.shape(each)[-1] if np.ndim(each) else 1)
+                         for each in (found, wanted))
+        assert_rows_near(found, wanted, jax.tree_util.keystr(path), scaled=1e-5)
 
 
 @pytest.mark.mesh(devices=2)

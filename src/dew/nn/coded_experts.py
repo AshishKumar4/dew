@@ -135,9 +135,8 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
     (`coded_rows.fp8_share`), and the shares' fp32 sums are added before their one rounding, as their parts of
     the rows' gradient are; a bank split another way (its experts) leaves the product to its selector over the
     whole (`fp8_bank_product`), each product the one the layer's `precision` declares, a declaration whose
-    sums no parts of a split depth add up to taking the depth whole on every device (row 21624). A
-    quantization's rule or a recipe over the layer is refused (`expert_rules.ruled`)."""
-    ruled((kernel,))
+    sums no parts of a split depth add up to taking the depth whole on every device (row 21624), its layer
+    admitted already (`coded_experts`)."""
     compute = rounded.compute
 
     def matrices(held, groups: int) -> tuple[formats.Fp8Bank, jax.Array | None]:
@@ -174,6 +173,26 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
                   compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
                   limit: float | None, forms: ExpertForms, scatter: jax.Array | Combined | None = None,
                   adapted: Adapters | None = None, *, partial: tuple[str, ...] = ()) -> jax.Array:
+    """`_coded_experts`, the layer admitted once first: a quantization's rule over its grouped products or a
+    recipe over its packed banks (`expert_rules.ruled`), or a recipe taking a projection whose rows the
+    release rounds, is refused before any realization is chosen, the launches over the codes taking none of
+    them, the layer's own `implementation` naming its products first (`moe._named`), as each product's own
+    check reads it."""
+    with _named(implementation):
+        ruled(kernels)
+    with projection_role("experts"):
+        for name, kernel in zip(expert_projections(activation), kernels, strict=True):
+            stack = kernel.stack if isinstance(kernel, Layered) else kernel
+            if projection_form(forms, name) is not None and recipe_takes_experts(stack):
+                refuse_recipe(f"the mixture's expert_inputs ({forms})", *stack.shape[-2:])
+    return _coded_experts(x, kernels, group_sizes, compute, implementation, precision, activation, limit,
+                          forms, scatter, adapted, partial=partial)
+
+
+def _coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array,
+                   compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
+                   limit: float | None, forms: ExpertForms, scatter: jax.Array | Combined | None = None,
+                   adapted: Adapters | None = None, *, partial: tuple[str, ...] = ()) -> jax.Array:
     """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to its
     projection's format of `forms` (`coded_rows.projection_form`, `coded_rows.coded_rows`), as they are where
     its release leaves that projection: the tokens once a format for the gate and up projections, whichever
@@ -187,24 +206,14 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     products apart is answered there, no launch planned, each product then its own selector's
     (`generation.consumed`), as the layer's own `implementation` names them first (`moe._named`). Where a mesh
     splits MXFP8 banks into shares of whole blocks of the hidden features, each device runs the layer over its
-    own (`_block_shares`), `partial` there the axes the down product's sums are added over. A quantization's
-    rule over the layer's grouped products or a recipe over its packed banks (`expert_rules.ruled`), or a
-    recipe taking a projection whose rows the release rounds, is refused before any realization is chosen,
-    the launches over the codes taking none of them, the layer's own `implementation` naming its products
-    first (`moe._named`), as each product's own check reads it."""
-    with _named(implementation):
-        ruled(kernels)
-    with projection_role("experts"):
-        for name, kernel in zip(expert_projections(activation), kernels, strict=True):
-            stack = kernel.stack if isinstance(kernel, Layered) else kernel
-            if projection_form(forms, name) is not None and recipe_takes_experts(stack):
-                refuse_recipe(f"the mixture's expert_inputs ({forms})", *stack.shape[-2:])
+    own (`_block_shares`), `partial` there the axes the down product's sums are added over. Its layer
+    admitted already (`coded_experts`)."""
     plain = _plain_rows(x, compute)
     if adapted is None and forms == "mxfp8" and (shares := _block_shares(kernels, precision)) is not None:
         def own(x, gate, up, down, sizes, compute, implementation, precision, activation, limit, landed, *,
                 adapted, partial) -> jax.Array:
-            return coded_experts(x, (gate, up, down), sizes, compute, implementation, precision, activation,
-                                 limit, forms, landed, adapted, partial=partial)
+            return _coded_experts(x, (gate, up, down), sizes, compute, implementation, precision, activation,
+                                  limit, forms, landed, adapted, partial=partial)
 
         gate, up, down = kernels
         return _gated_on_shares(shares, plain, gate, up, down, group_sizes, compute, implementation,
