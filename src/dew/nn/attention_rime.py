@@ -553,13 +553,13 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
     def launch(query, pools, owner, start, end, lengths, sink, scales, band, state, gating):
         bias = None if not band else rime_attention.Bias("band", (band[0],), band[1])
         cache = rime_attention.DecodeCache(*pools, table=owner if page_size else None,
-                                       sources=owner if sources else None, scales=scales or None,
-                                       value_dim=value_dim if in_key else None)
+                                           sources=owner if sources else None, scales=scales or None,
+                                           value_dim=value_dim if in_key else None)
         seen = KeySpans(start, end, None, None, keys=keys, lengths=None if spans else lengths)
+        gated = None if gate is None else rime_attention.Gate(gating, gate.activation, gate.scale)
         return _decoded(sm, query, cache, seen, sinks=sink if sinks else None, bias=bias,
                         softcap=1.0 if softcap else None, scale=None, precision=precision, walks=walks,
-                        carried=rime_attention.Carried(*state) if state else None,
-                        gate=None if gate is None else rime_attention.Gate(gating, gate.activation, gate.scale))
+                        carried=rime_attention.Carried(*state) if state else None, gate=gated)
 
     return generation.unplaced(lambda: rime_common.declined(sm, launch, *operands))
 
@@ -596,13 +596,14 @@ def decode(query: jax.Array, cache: rime_attention.DecodeCache, spans: KeySpans,
     host targeting no GPU runs the direct launch's meaning, which walks the keys once whatever the count. Its
     products at the call's `precision` (stated, or the run's: an fp32 call declaring IEEE fp32 products,
     `attention.products_precision`, at the highest, TF32's at the default), its launches' and their meaning's
-    and its planner's probe alike. A `carried` state (`rime_attention.Carried`: `[B, H, T]` natural statistics,
-    `[B, T, H, Dv]` values) is the softmax's before the cache's first key, the output rounded once after both:
-    keys read elsewhere, as a loop's later pass reads its own window's beside its first pass's store
-    (`pass_keys.carried`) and a block drafter its block's beside its context (`block_draft.block_state`). An
-    output `gate` (`rime_attention.Gate`, a model's `activations.Gated` hook as `attention._rime_gate` takes it,
-    in its own dtype) gates the output in f32 in the epilogue of the launch that rounds it once: the merge's
-    where the step splits, the direct launch's where it does not (row 21547)."""
+    and its planner's probe alike. A `carried` state (`rime_attention.Carried`: `[B, H, T]` natural
+    statistics, `[B, T, H, Dv]` values) is the softmax's before the cache's first key, the output rounded once
+    after both: keys read elsewhere, as a loop's later pass reads its own window's beside its first pass's
+    store (`pass_keys.carried`) and a block drafter its block's beside its context
+    (`block_draft.block_state`). An output `gate` (`rime_attention.Gate`, a model's `activations.Gated` hook
+    as `attention._rime_gate` takes it, in its own dtype) gates the output in f32 in the epilogue of the
+    launch that rounds it once: the merge's where the step splits, the direct launch's where it does not (row
+    21547)."""
     from dew.nn.attention import products_precision
 
     return _decoded(target_sm(), query, cache, spans, reach=reach, sinks=sinks, bias=bias, softcap=softcap,
