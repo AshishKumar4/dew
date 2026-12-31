@@ -64,7 +64,8 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
             return splash_attention(query, key, value, descriptor if mask is None else mask, softcap=softcap,
                                     sinks=sinks, segment_ids=segment_ids, interpret=interpret)
 
-        return apart_from_padding(kernel, query, key, value, None if padded is None else (padded, padding))
+        sides = None if padded is None or padding is None else (padded, padding)
+        return apart_from_padding(kernel, query, key, value, sides)
 
     # The call's mask and documents are operands of the precision's reverse law, as a fused call's are in
     # `attention._attention_kernel`: a rule staged past the trace that made them (a gradient taken outside a
@@ -103,7 +104,10 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
 def document_padding(documents) -> tuple[jax.Array, jax.Array] | None:
     """Document 0's queries `[B, Q]` and keys `[B, K]` of a call's own `documents` (padding), None without
     any (`apart_from_padding`)."""
-    return None if documents is None else tuple(ids == 0 for ids in document_ids(documents))
+    if documents is None:
+        return None
+    queries, keys = document_ids(documents)
+    return queries == 0, keys == 0
 
 
 def apart_from_padding(attend: Callable[..., jax.Array], query, key, value,
