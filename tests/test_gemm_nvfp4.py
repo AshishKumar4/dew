@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
+from flax import linen as nn
 from generation_support import COMPILES_ON_CPU
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
@@ -305,24 +306,83 @@ DECLARED_MATRICES = {
 """Packed matrices `[depth, width]` of each format a product declaring an arithmetic multiplies by value."""
 
 
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "default"])
 @pytest.mark.parametrize("fmt", DECLARED_MATRICES)
-def test_a_declared_packed_product_holds_its_matrix_packed_across_its_derivative(fmt):
-    """`gemm.gemm` of a packed matrix declaring an arithmetic its own product does not compute (F32_F32_F32)
-    multiplies the matrix's values made inside the product and again inside its derivative: the derivative
-    saves no array of its values, which a scanned run training adapters over a frozen packed layer stacked for
-    every layer (rows 14220, 21626); its planes, a byte or less a value, are all it holds. An FP8 or MXFP8
-    bank's call does so in every form, several outputs too, which no packed product takes."""
+def test_a_packed_product_holds_its_matrix_packed_across_its_derivative(fmt, declared):
+    """`gemm.gemm` of a packed matrix holds it packed across its derivative, declaring an arithmetic its own
+    product does not compute (F32_F32_F32) or at its default one: its own product its codes, and a call it
+    does not take (a declared one's, an FP8 release's or an MXFP8 bank's, a window's under fp32 rows) the
+    matrix's values made inside the product and again inside its derivative. The derivative saves no array
+    of its values, which a scanned run training adapters over a frozen packed layer stacked for every layer
+    (rows 14220, 21626, 21651); its planes, a byte or less a value, are all it holds. An FP8 or MXFP8 bank's
+    call does so in every form, several outputs too, which no packed product takes."""
     depth, width = 256, 128
-    matrix, rows = DECLARED_MATRICES[fmt](depth, width), _ints(21626, 8, depth, dtype=jnp.bfloat16)
+    wide = fmt == "window" and not declared
+    matrix = DECLARED_MATRICES[fmt](depth, width)
+    rows = _ints(21626, 8, depth, dtype=jnp.float32 if wide else jnp.bfloat16)
     forms = [{}, {"out_dtypes": (jnp.float32,)}] if fmt in ("fp8", "mxfp8") else [{}]
     for form in forms:
         def product(rows, form=form):
             return gemm.gemm(rows, matrix, None, out_dtype=jnp.float32,
-                             precision=jax.lax.DotAlgorithmPreset.F32_F32_F32, **form)
+                             precision=jax.lax.DotAlgorithmPreset.F32_F32_F32 if declared else None, **form)
 
         held = [aval for aval in saved_past_arguments(product, rows)
                 if aval.size >= depth * width and jnp.dtype(aval.dtype).itemsize > 1]
         assert not held, (form, held)
+
+
+@pytest.mark.parametrize("fmt", ["window", "fp8", "mxfp8"])
+def test_a_layer_decoding_its_packed_kernel_holds_it_packed_across_its_derivative(fmt):
+    """A `Dense` over a packed kernel its own product does not take (an FP8 release's, an MXFP8 bank's, a
+    window under fp32 rows) multiplies the kernel's values made inside its product and again inside its
+    derivative (`Dense._over_values`), as `gemm.gemm` does: the derivative saves no array of them (row 21651),
+    of its whole call or of some of its columns (`Dense.read_columns`)."""
+    depth, width = 256, 128
+    dtype = jnp.float32 if fmt == "window" else jnp.bfloat16
+    layer = Dense(width, use_bias=False, dtype=dtype)
+    held = {QUANTIZATION: {"kernel": DECLARED_MATRICES[fmt](depth, width)}}
+    rows = _ints(21651, 8, depth, dtype=dtype)
+    for read in ({}, {"method": "read_columns", "spans": [(0, 64)], "form": None}):
+        def product(rows, read=read):
+            return layer.apply(held, rows, **read)
+
+        saved = [aval for aval in saved_past_arguments(product, rows)
+                 if aval.size >= depth * 64 and jnp.dtype(aval.dtype).itemsize > 1]
+        assert not saved, (read, saved)
+
+
+@pytest.mark.parametrize("fmt", ["fp8", "mxfp8"])
+def test_a_scanned_stack_decoding_packed_kernels_holds_no_layers_values_for_its_backward(fmt):
+    """A stack of layers scanned over (`nn.scan`), each over a packed kernel its product decodes
+    (`Dense._over_values`), differentiated by its input, compiled: for six more layers its temporaries grow by
+    what its forward's do and less than one decoded matrix besides, where the scan's residuals held every
+    layer's values, a decoded matrix a layer (row 21651). What its forward holds a layer is its backend's."""
+    depth = width = 512
+    rows = _ints(21651, 8, depth, dtype=jnp.bfloat16)
+
+    class Layer(nn.Module):
+        @nn.compact
+        def __call__(self, x, _):
+            return Dense(width, use_bias=False, dtype=jnp.bfloat16, name="proj")(x), None
+
+    def temporaries(layers: int) -> np.ndarray:
+        stacked = jax.tree.map(lambda leaf: jnp.asarray(np.stack([np.asarray(leaf)] * layers)),
+                               DECLARED_MATRICES[fmt](depth, width))
+        stack = nn.scan(Layer, variable_axes={QUANTIZATION: 0}, length=layers)()
+
+        def loss(x, kernels):
+            out, _ = stack.apply({QUANTIZATION: {"proj": {"kernel": kernels}}}, x, None)
+            return jnp.sum(out.astype(jnp.float32))
+
+        sizes = []
+        for run in (loss, jax.grad(loss)):
+            stats = jax.jit(run).lower(rows, stacked).compile().memory_analysis()
+            assert stats is not None
+            sizes.append(stats.temp_size_in_bytes)
+        return np.array(sizes)
+
+    forward, backward = temporaries(8) - temporaries(2)
+    assert backward - forward < depth * width * 2, (forward, backward)
 
 
 @pytest.mark.parametrize("columned", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
