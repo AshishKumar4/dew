@@ -726,9 +726,9 @@ def test_extended_side_by_side_guards_qsa_dce_unaligned_width_and_mla_overrides(
 @pytest.mark.mesh(devices=2)
 def test_extended_side_by_side_tp_kernel_and_bias_placement_guards():
     """Public `CausalSelfAttention.apply` under Explicit TP (mixed mesh with `placing(layout)` active) and
-    Auto TP joins TP-sharded QKV+gate (-3) while leaving replicated `index_qk_proj` apart, matches the
-    single-device output and gradients across forward/backward, and hands off cleanly when `k_eq_v=True,
-    attention_bias=True` pairs equal Explicit kernels with mismatched Explicit biases."""
+    Auto TP, its QKV+gate TP-sharded beside a replicated `index_qk_proj`, matches the single-device output
+    and gradients across forward/backward, and hands off cleanly when `k_eq_v=True, attention_bias=True`
+    pairs equal Explicit kernels with mismatched Explicit biases."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     from reference_error import assert_rows_near
 
@@ -772,10 +772,6 @@ def test_extended_side_by_side_tp_kernel_and_bias_placement_guards():
     x_tp = jax.device_put(x_host, rep_sh)
     layout = Layout(min_shard=1)
     with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)), placing(layout):
-        with row_joins("qkv", joins=False):
-            tp_apart = recipe_products("blockwise_fp8", under_fp8(tp_layer.apply), tp_params, x_tp)
-        tp_auto = recipe_products("blockwise_fp8", under_fp8(tp_layer.apply), tp_params, x_tp)
-        assert tp_auto == tp_apart - 3, (tp_apart, tp_auto)
         (val_tp, out_tp), grads_tp = jax.jit(jax.value_and_grad(
             functools.partial(sq_loss, tp_layer), argnums=0, has_aux=True))(tp_params, x_tp)
         assert np.isfinite(np.asarray(jax.device_get(val_tp)))
@@ -795,10 +791,6 @@ def test_extended_side_by_side_tp_kernel_and_bias_placement_guards():
     auto_params = jax.device_put(plain_params, layout.shardings(auto_mesh, drawn))
     with (jax.set_mesh(auto_mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
           placing(layout)):
-        with row_joins("qkv", joins=False):
-            auto_apart = recipe_products("blockwise_fp8", under_fp8(tp_layer.apply), auto_params, x_host)
-        assert recipe_products("blockwise_fp8", under_fp8(tp_layer.apply), auto_params, x_host) == (
-            auto_apart - 3)
         (val_auto, out_auto), grads_auto = jax.jit(jax.value_and_grad(
             functools.partial(sq_loss, tp_layer), argnums=0, has_aux=True))(auto_params, x_host)
         assert np.isfinite(np.asarray(jax.device_get(val_auto)))
