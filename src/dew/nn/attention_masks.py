@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.mesh import explicit_placement, mesh_axes, spec_partitions
+from dew.mesh import explicit_placement, mesh_axes, placed_once, spec_partitions
 
 from .documents import CrossDocuments, document_ids, query_ranks
 from .precision import at_least_fp32, float32_einsum, operand_precision
@@ -848,8 +848,8 @@ def _query_plan(named: list) -> jax.sharding.NamedSharding | None:
 
 def _spec_on(plan: jax.sharding.NamedSharding, x, names: tuple) -> jax.sharding.PartitionSpec:
     """The spec of `x` at `plan` (`_query_plan`) by its dimensions' `names`: its rows and queries as the plan
-    splits them; a dimension of another name (a query head's) as it lies where its axes are none of the
-    plan's; every other dimension, and one of a single entry (a row every row shares), whole."""
+    splits them; a dimension of another name (a query head's) on the axes it lies on that the plan's are not
+    (`mesh.placed_once`); every other dimension, and one of a single entry (a row every row shares), whole."""
     held = dict(zip(("rows", "queries"), spec_partitions(plan.spec, 2), strict=True))
     taken = {axis for axes in held.values() for axis in mesh_axes(axes)}
     placed = explicit_placement(jax.typeof(x))
@@ -860,7 +860,7 @@ def _spec_on(plan: jax.sharding.NamedSharding, x, names: tuple) -> jax.sharding.
             return None
         if name in held:
             return held[name]
-        return own if not taken & set(mesh_axes(own)) else None
+        return placed_once([own], taken)[0]
 
     return jax.sharding.PartitionSpec(*(entry(name, size, own) for name, size, own
                                         in zip(names, jnp.shape(x), stood, strict=True)))
