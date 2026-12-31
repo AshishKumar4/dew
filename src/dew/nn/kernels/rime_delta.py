@@ -22,9 +22,6 @@ from dew.nn.kernels.forked_documents import AlignedDocuments, Forked, zero_padde
 from dew.nn.residuals import Residual, recomputed_memory
 from dew.nn.sharding import varying_like
 
-RCP_LN2 = 1.4426950408889634
-"""1 / ln 2: Rime's launches take each chunk's decay cumulated in base 2 and exponentiate with `ex2`."""
-
 
 def document_tables(forked: Forked, length: int, *, entered: bool = False, turns=None):
     """A forked call's chunk table `int32 [B, NC, 4]` (each chunk's mask its first row's alone) and forks
@@ -47,10 +44,10 @@ def document_tables(forked: Forked, length: int, *, entered: bool = False, turns
 
 def _segment_begins(table, forks, batch: int, length: int):
     """Document starts on dense rows and occupied chunk starts on forked rows, `[B, T]`.
-    These mark the spans the decay accumulates within (`_cumulated`). A chunk's products read one
-    document's exponents' differences alone, and its first document's from the chunk's first token, so each
-    document's decays cumulate from its own first token, as it alone would, its gradient none of another's
-    (whose sums cancel only in exact arithmetic)."""
+    These mark the spans a key dimension's decay accumulates within (`_cumulated`). A chunk's products read
+    one document's exponents' differences alone, and its first document's from the chunk's first token, so
+    each document's decays cumulate from its own first token, as it alone would, its gradient none of
+    another's (whose sums cancel only in exact arithmetic)."""
     if table is None:
         return None
     if forks is None:
@@ -63,7 +60,8 @@ def _segment_begins(table, forks, batch: int, length: int):
 
 
 def _cumulated(g, begins, *, reverse: bool, aligned: bool, addend=None, reset=None):
-    """Natural-log decays to base-two prefixes, or their transpose, one channel and chunk per scan.
+    """A key dimension's natural-log decays to base-two prefixes, or their transpose, one channel and chunk
+    per scan (a head's steps its launches take as they come, `composites.chunked._exponents`).
 
     A packed row resets the affine multiplier at each document edge. A forked document lays
     its chunks from its own start, so a chunk can straddle two physical tiles. Only the part
@@ -86,7 +84,7 @@ def _cumulated(g, begins, *, reverse: bool, aligned: bool, addend=None, reset=No
     values = tiled(g.astype(jnp.float32))
     mask = None if reset is None else jnp.pad(reset, ((0, 0), (0, padding))).reshape(batch * count, width)
     scan = functools.partial(_rime_composites.chunked_prefix_scan, threads_per_block=32, reverse=reverse,
-                             input_scale=RCP_LN2, addend=None if addend is None else tiled(addend),
+                             input_scale=chunked.RCP_LN2, addend=None if addend is None else tiled(addend),
                              zero_mask=None if mask is None else mask.astype(jnp.float32))
     if begins is None:
         sums = tokens(scan(values))
@@ -117,48 +115,66 @@ def _written(v, beta):
 
 
 def _walk(k, v, beta, exps, h0, reads, chunks, forks, turns, entries, held: int, decay: str, delta: bool,
-          *, leaves: bool = False, independent: bool = False):
-    """The WY form and the state walk: `(W, inverse, H_c, V_new, final)`, a forked call's documents each from
-    its slot of `h0`'s given memories and the `held` its documents leave, plus its entry write where `entries`
-    gives them, `final` those left `[B, held, Hv, Dk, Dv]` where it `leaves` them; the linear rule's (`delta`
-    false) its gated values in `V_new`'s place, no WY form."""
+          *, whole: bool = False, leaves: bool = False, independent: bool = False):
+    """The WY form and the state walk: `(W, inverse, H_c, V_new, final, keys)`, a forked call's documents each
+    from its slot of `h0`'s given memories and the `held` its documents leave, plus its entry write where
+    `entries` gives them, `final` those left `[B, held, Hv, Dk, Dv]` where it `leaves` them; the linear rule's
+    (`delta` false) its gated values in `V_new`'s place, no WY form; `H_c` fp32 where `whole`. A decay per key
+    dimension's WY launch gives its keys as the state reads them (`keys`, the key tape `[B, T, Hv, Dk]`),
+    which the walk reads in theirs, each chunk's last exponent alone of the decays
+    (`composites.chunked._key_tape`); None otherwise."""
+    taped = delta and decay == "per_key_dim"
     if delta:
-        w, u, inverse = _rime_composites.recurrence_chunk_wu(
-            k, v, beta, exps, reads=reads, chunks=chunks, decay=decay)
+        w, u, inverse, *keys = _rime_composites.recurrence_chunk_wu(
+            k, v, beta, exps, reads=reads, chunks=chunks, decay=decay, key_tape=taped)
     else:
         # The linear walk gates its decayed keys in fp32 and takes the values as they come.
-        w, u, inverse = None, v, None
+        w, u, inverse, keys = None, v, None, []
     states, *updates = _rime_composites.recurrence_chunk_h(
-        k, w, u, exps, h0, chunks=chunks, forks=forks, turns=turns, entries=entries, held=held,
-        beta=None if delta else beta, decay=decay, has_state_out=not leaves, independent=independent)
+        keys[0] if taped else k, w, u, exps, h0, chunks=chunks, forks=forks, turns=turns, entries=entries,
+        held=held, beta=None if delta else beta, decay=decay, has_state_out=not leaves,
+        independent=independent, key_tape=taped, whole=whole)
     corrected, final = updates[:2] if delta else (_written(v, beta), updates[0])
-    return w, inverse, states, corrected, final
+    return w, inverse, states, corrected, final, (keys[0] if taped else None)
 
 
 def _forward(query, key, value, g, beta, state, reads, chunks, forks, turns, entries, own, scale: float,
              decay: str, keep: bool, held: int, delta: bool, readout: tuple[str, int], wide: bool,
-             leaves: bool = False, independent: bool = False):
-    begins = None if g is None else _segment_begins(chunks, forks, *value.shape[:2])
-    # At a real reset the gate multiplies identically zero memory and has
-    # no derivative. Forked starts enter a memory slot, so keep their gate.
-    reset = begins if forks is None else None
-    if g is not None and state is None and forks is None:
-        first = jax.lax.broadcasted_iota(jnp.int32, g.shape[:2], 1) == 0
-        reset = first if reset is None else reset | first
-    exps = None if g is None else _cumulated(g, begins, reverse=False, aligned=forks is None, reset=reset)
+             whole: bool = False, leaves: bool = False, independent: bool = False):
+    # A head's natural-log steps the launches take as they come, each exponent a sum of the steps it spans
+    # (`composites.chunked._exponents`): a step a reset leaves scales a zero memory alone, and the document
+    # tables keep every sum to one document. A key dimension's cumulated a chunk at a time from each
+    # document's first token.
+    begins = reset = None
+    if decay == "per_key_dim":
+        begins = _segment_begins(chunks, forks, *value.shape[:2])
+        # At a real reset the gate multiplies identically zero memory and has
+        # no derivative. Forked starts enter a memory slot, so keep their gate.
+        reset = begins if forks is None else None
+        if state is None and forks is None:
+            first = jax.lax.broadcasted_iota(jnp.int32, g.shape[:2], 1) == 0
+            reset = first if reset is None else reset | first
+    exps = (_cumulated(g, begins, reverse=False, aligned=forks is None, reset=reset)
+            if decay == "per_key_dim" else g)
     # The queries as the launches read them, scaled and rounded once to their dtype.
     scaled = (query.astype(jnp.float32) * scale).astype(query.dtype)
-    w, inverse, states, corrected, final = _walk(
+    w, inverse, states, corrected, final, keys = _walk(
         key, value.astype(key.dtype), beta, exps, state, reads, chunks, forks, turns, entries, held, decay,
-        delta, leaves=leaves, independent=independent)
+        delta, whole=whole, leaves=leaves, independent=independent)
     # Each value stripe needs the same keywise Gram. The readout already
     # computed it. A rematerialized walk retains no extra token rows.
     save_scores = keep and decay == "per_key_dim"
+    # Beside the walk's key tape, the readout's queries as they read the entering state: the state adjoint
+    # reads the three tapes together, each chunk's last exponent alone of the decays (`_backward`).
+    tapes = save_scores and keys is not None
     projection = _rime_composites.recurrence_chunk_o(
         scaled, key, corrected, states, exps, chunks=chunks, own=own, decay=decay,
-        readout=readout[0], ranks=readout[1], wide=wide, score_tape=save_scores)
-    out, scores = projection if isinstance(projection, tuple) else (projection, None)
-    memory = checkpoint_name((w, inverse, states, corrected, scores), Residual.DELTA_MEMORY) if keep else None
+        readout=readout[0], ranks=readout[1], wide=wide, score_tape=save_scores, query_tape=tapes,
+        whole=whole)
+    # Its tapes as the state adjoint reads them: the scores, then the queries' and keys' where taped.
+    out, *taped = projection if isinstance(projection, tuple) else (projection,)
+    taped = (*taped, keys) if tapes else tuple(taped)
+    memory = checkpoint_name((w, inverse, states, corrected, taped), Residual.DELTA_MEMORY) if keep else None
     residual = (query, key, value, beta, exps, begins, reset, state, reads, chunks, forks, turns, entries,
                 own, memory)
     return (out, final), residual
@@ -180,23 +196,25 @@ def _initial_decays(dg, state, dh0, begins, scaled, dout, readout):
 
 
 def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, readout: tuple[str, int],
-              wide: bool, residual, cotangent):
+              wide: bool, whole: bool, residual, cotangent):
     (query, key, value, gates, exps, begins, reset, state, reads, chunks, forks, turns, entries,
      own, memory) = residual
     scaled = (query.astype(jnp.float32) * scale).astype(query.dtype)
     # The state adjoint folds the scale into the per-head gate. Rounding
-    # this product twice in bf16 dominates the gradient of a supplied memory.
-    gated_query = decay == "per_head" and query.dtype == jnp.bfloat16
+    # this product twice in bf16 dominates the gradient of a supplied memory; whole, the launches multiply
+    # the scaled query in fp32, rounded once.
+    gated_query = decay == "per_head" and query.dtype == jnp.bfloat16 and not whole
     dout, dfinal = cotangent
     if memory is None:
         # Rebuilt once the cotangents arrive, so no layer's memory waits at the forward's peak (row 15043).
         (key, value, gates, exps, state, reads, entries), dout = jax.lax.optimization_barrier(
             ((key, value, gates, exps, state, reads, entries), dout))
-        w, inverse, states, corrected, _ = _walk(key, value.astype(key.dtype), gates, exps, state, reads,
-                                                 chunks, forks, turns, entries, held, decay, delta)
-        scores = None
+        w, inverse, states, corrected, _, _ = _walk(key, value.astype(key.dtype), gates, exps, state, reads,
+                                                    chunks, forks, turns, entries, held, decay, delta,
+                                                    whole=whole)
+        taped = ()
     else:
-        w, inverse, states, corrected, scores = memory
+        w, inverse, states, corrected, taped = memory
     # Only the tensor products need a narrow cotangent: they read dO in the tokens' dtype, as the upstream's
     # chunked backward does (the fast forms' contract, a wide output's cotangent too). The current-write
     # reduction reads it in fp32, and a skip its caller sums reads it whole.
@@ -205,20 +223,24 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
     dout = dout.astype(key.dtype)
     # A forked call's given memories' gradients in the entering state's place (`composites.chunked`), its
     # documents' entry writes' last where it adds them. The linear rule's values read wider than the launches
-    # (`rule`) take their gradient `dV_new` wide, rounded once to their width after its gate.
+    # (`rule`) take their gradient `dV_new` wide, rounded once to their width after its gate. A kept walk of a
+    # decay per key dimension reads its query and key tapes beside its scores (`taped`).
     exits, dh0, dcorrected, *rest = _rime_composites.recurrence_chunk_bwd_dq_dh(
         query if gated_query else scaled, key, dout, w, exps, dfinal.astype(jnp.float32),
-        chunks=chunks, forks=forks, turns=turns, q_scale=scale if gated_query else 1.0, scores=scores,
+        chunks=chunks, forks=forks, turns=turns, q_scale=scale if gated_query else 1.0, taped=taped,
         given=0 if forks is None else state.shape[1], held=held,
         entries=0 if entries is None else entries.shape[1], decay=decay, delta_rule=delta,
-        readout=readout[0], ranks=readout[1],
+        readout=readout[0], ranks=readout[1], whole=whole,
         wide=not delta and jnp.dtype(value.dtype).itemsize > jnp.dtype(key.dtype).itemsize)
     # The given states' and entry writes' gradients in their own dtypes, the walk's carried at the widest
     # its steps read (`composites.chunked._carried`: a float64 reference's tokens over fp32 states).
     dentries = None if entries is None else rest[-1].astype(entries.dtype)
+    # A head's steps' own gradients each launch gives, every term a product spanning the step
+    # (`composites.chunked._step_decays`, `_exponents`), where the cumulative exponents' summed back to a
+    # step's cancel to their products' rounding (row 21335).
     dq, dk, *dw_dg = _rime_composites.recurrence_chunk_bwd_wy_key(
         scaled, key, corrected, dout, states, exits, dcorrected if delta else None, exps, chunks=chunks,
-        decay=decay, delta_rule=delta, readout=readout[0], ranks=readout[1])
+        decay=decay, delta_rule=delta, readout=readout[0], ranks=readout[1], whole=whole)
     dq, dk, dreads, down = dq.astype(jnp.float32), dk.astype(jnp.float32), None, None
     if delta:
         # With reads of the correction's own, the WY backward's keys' gradient through its Gram's columns and
@@ -250,8 +272,12 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
     key_heads = key.shape[2]
     dq = _by_key_heads(dq.astype(jnp.float32) * scale, key_heads).astype(scaled.dtype)
     dk = _by_key_heads(dk, key_heads).astype(key.dtype)
-    dg = (None if exps is None else
-          _cumulated(dexps[0], begins, reverse=True, aligned=forks is None, reset=reset, addend=addend))
+    if exps is None:
+        dg = None
+    elif decay == "per_head":
+        dg = dexps[0] if addend is None else dexps[0] + addend
+    else:
+        dg = _cumulated(dexps[0], begins, reverse=True, aligned=forks is None, reset=reset, addend=addend)
     if dg is not None and dg.ndim == 4 and state is not None:
         if forks is None:
             dg = _initial_decays(dg, state, dh0, begins, scaled, dout, readout)
@@ -272,18 +298,20 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
 
 
 def _primal(query, key, value, g, beta, state, reads, chunks, forks, turns, entries, own, scale: float,
-            decay: str, keep: bool, held: int, delta: bool, readout: tuple[str, int], wide: bool):
+            decay: str, keep: bool, held: int, delta: bool, readout: tuple[str, int], wide: bool,
+            whole: bool):
     # A primal has no residual consumer even where a training step
     # keeps this walk. Only O reads H, in the tokens' dtype.
     del keep
     return _forward(query, key, value, g, beta, state, reads, chunks, forks, turns, entries, own,
-                    scale, decay, keep=False, held=held, delta=delta, readout=readout, wide=wide)[0]
+                    scale, decay, keep=False, held=held, delta=delta, readout=readout, wide=wide,
+                    whole=whole)[0]
 
 
 rule = derivatives.bind(
     derivatives.Statement("test_the_rime_delta_rule_holds_its_orders",
                           law=derivatives.Reverse(_forward, _backward),
-                          nondiff_argnums=(12, 13, 14, 15, 16, 17, 18)),
+                          nondiff_argnums=(12, 13, 14, 15, 16, 17, 18, 19)),
     derivatives.Realization(_primal, kind=derivative_kinds.KernelGlue()))
 """The chunked delta rule on Rime's launches, `(out, final)`, or the linear rule's (`delta` false, `S' = D S +
 beta k v^T`: no WY form, its values written at their gate as the states' launch takes them): queries and keys
@@ -302,9 +330,11 @@ bonus, `(q_i^T diag(own) k_i) v_i` beside a readout before the update) or None;
 `scale` the queries', `decay` Rime's name of the decay's kind, `keep` whether the backward reads the forward's
 memory or rebuilds it (`recomputed_memory`), `held` the slots a forked call's documents leave their finals in,
 `delta` the rule, `readout` the state each query reads (`local_rule`'s), `wide` whether its caller reads the
-output wider than the values. A forked call's `state` is its given memories `[B, S', Hv, Dk, Dv]` fp32, each
-document entering its slot of them or of the held. The output in the values' dtype, or fp32 where `wide`
-(unrounded, its caller rounding it once), the final state fp32 (a forked call's row's last document's)."""
+output wider than the values, `whole` whether its launches keep their states and scores fp32
+(`composites.chunked`, `recurrence_chunk.whole_intermediates`). A forked call's `state` is its given
+memories `[B, S', Hv, Dk, Dv]` fp32, each document entering its slot of them or of the held. The output in
+the values' dtype, or fp32 where `wide` (unrounded, its caller rounding it once), the final state fp32 (a
+forked call's row's last document's)."""
 
 
 def _whole_fragment(x, axis: int = -1):
@@ -316,7 +346,7 @@ def _whole_fragment(x, axis: int = -1):
 def local_rule(query, key, value, g, beta, state, starts=None, reads=None, firsts=None, loads=None,
                stores=None, entries=None, own=None, turns=None, *, scale: float, held: int = 0,
                delta: bool = True, readout: tuple[str, int] = ("after", 1), wide: bool = False,
-               leaves: bool = False, lane: int = 0, independent: bool = False):
+               whole: bool = False, leaves: bool = False, lane: int = 0, independent: bool = False):
     """`rule` on one shard's operands as the delta rule's routes take them (`recurrence_chunk.rime_rule`): the
     queries, keys and values in their common dtype, the decay None where the rule has none, packed documents'
     first tokens `starts` `[B, T]`, each a sequence on its row's chunks (`chunked.dense_table`), the
@@ -331,7 +361,8 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
     the weight of each token's own write `own` `[Hv, Dk]`, the same on every row (its gradient summed
     over them, `varying_like`). Each query reads the state `readout` names, `(form, ranks)`
     (`composites.chunked.READOUTS`: after its token's update, before it, or apart from each group of `ranks`
-    tokens' writes). The output in fp32 where its caller reads it `wide`."""
+    tokens' writes). The output in fp32 where its caller reads it `wide`; its states and scores fp32 where
+    `whole` (`rule`'s)."""
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
     if loads is None:
         batch, length = value.shape[:2]
@@ -361,10 +392,10 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
             1.0 if weigh else scale, decay)
     if leaves:
         (out, final), _ = _forward(*args, keep=False, held=held, delta=delta, readout=readout,
-                                   wide=wide or weigh, leaves=True,
+                                   wide=wide or weigh, whole=whole, leaves=True,
                                    independent=independent and lane == chunked.CHUNK)
     else:
-        out, final = rule(*args, not recomputed_memory(), held, delta, readout, wide or weigh)
+        out, final = rule(*args, not recomputed_memory(), held, delta, readout, wide or weigh, whole)
     out = out[..., :dv]
     if weigh:
         out = (out * scale).astype(jnp.float32 if wide else value.dtype)

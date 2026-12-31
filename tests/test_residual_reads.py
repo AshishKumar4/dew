@@ -1708,7 +1708,8 @@ def test_an_adapted_reads_kernel_gradient_is_rimes_launch_on_each_shards_rows_wh
     assert bool(found) == (grouped == "rime"), [(inst.target, inst.shapes) for inst in found]
 
 
-def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone(dtype):
     """A recomputed loop's training step reading its residuals three layers at a time, compiled for a GPU, its
     blocks under a save list whose spans' reverses recompute each sub-block outside it
     (`RematPolicy.spanned_local`): its span forward computes its layers as their rung does, under no
@@ -1716,12 +1717,14 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
     more launches, fusions and either library's products, than under the list alone (row 17115's review: the
     forward ran as no rung does, nine fusions more; a replay staged apart, as no rung does, held one more).
     In fp32, whose steps launch the same of Rime's kernels under both: two fewer, and seven more where the
-    forward runs as no rung does. In bf16 Rime prices what it fuses in each apart, and folds an input
-    norm with its casts under the list alone (row 21273)."""
+    forward runs as no rung does. In bf16 Rime prices what it fuses in each apart, and folds each input
+    norm into its q, k and v products under both, a span's forward as the list's (row 21273: under the
+    list alone, its spanned norms left XLA's loops beside their casts)."""
     from jax.sharding import Mesh
     from test_loop import tiny
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.kernels import generation
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.telemetry import hlo
 
@@ -1730,13 +1733,14 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
 
     def launches(rung) -> int:
         loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True)
-        model = tiny(num_layers=6, dtype="float32", remat=rung, loop=loop, emb_features=256)
+        model = tiny(num_layers=6, dtype=dtype, remat=rung, loop=loop, emb_features=256)
         tree = jax.eval_shape(model.init, jax.random.key(0), ids)
 
         def loss(params):
             return jnp.sum(model.apply({**tree, "params": params}, ids, train=True), dtype=jnp.float32)
 
-        with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
+        # The attention XLA's under both rungs, which a host with no cuDNN lowers (bf16 picks cuDNN's).
+        with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))), generation.chosen(attention="xla"):
             compiled = jax.jit(jax.value_and_grad(loss)).lower(tree["params"]).compile()
         return sum(each.opcode == "fusion" or each.custom_call_target == "__rime$kernel"
                    or "cublas" in (each.custom_call_target or "")
