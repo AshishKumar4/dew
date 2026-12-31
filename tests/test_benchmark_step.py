@@ -8,10 +8,12 @@ every suite run.
 """
 
 import dataclasses
+import gc
 import json
 import os
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -105,6 +107,32 @@ def test_a_cpu_smoke_case_measures_a_finite_step_through_the_trainer(architectur
     # The CPU step runs no launch its count leaves out, nor a loop counted at its bound: its count is the
     # step's own; one that does is reported (row 3023).
     assert (row["unsized_kernels"], row["utilization_bound"]) == (0, "")
+
+
+def test_no_collection_of_what_a_compile_left_is_timed_as_its_steps(monkeypatch):
+    """Python collects the whole heap once what was made since outnumbers a quarter of it, which a compile
+    leaves to the steps after it: a timed window of 24 took it for steps 8 times slower."""
+    tool = load("benchmark_step")
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
+    import benchmark_models as models
+    config = tool.BenchmarkConfig(preset='cpu-smoke', architectures=['causal_transformer'], dtype='float32')
+    (case,) = tool.build_cases(config)
+    trainer, left = models.build_trainer(case), []
+
+    class Cycle:
+        def __init__(self):
+            self.itself = self
+
+    def compiled(*_):
+        left.append(weakref.ref(Cycle()))
+
+    monkeypatch.setattr(trainer, "compile", compiled)
+    gc.disable()
+    try:
+        with models.compiled_step(case, trainer):
+            assert left[0]() is None
+    finally:
+        gc.enable()
 
 
 SMOKE_CASE = ("--preset", "cpu-smoke", "--architectures", "causal_transformer", "--dtype", "float32",
