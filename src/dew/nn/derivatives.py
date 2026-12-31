@@ -65,7 +65,7 @@ from dew.nn.derivative_kinds import (
     marked_call_p,
     undeclared,
 )
-from dew.nn.qwix_rules import held_rules, interception_token, qwix_entry
+from dew.nn.qwix_rules import held_rules, qwix_entry
 from dew.telemetry import derivations
 
 if TYPE_CHECKING:
@@ -1053,9 +1053,9 @@ class _InContext:
         if _CALLING.get() is context:
             # Traced within its call: in the context the call stands in, Qwix's rules read where they are.
             return _cache.as_carried(self.function, suspended=self.suspended)(*args)
-        # The providers the rule begins within: its call's held rules answer, at the call's module, while no
-        # other enters; Qwix's dispatch suspended where the call's was (`_cache.as_carried`).
-        with context.carried.restored(), _cache.QWIX_AROUND(interception_token()):
+        # Entered as its call stood (`_cache.entered_rule`): its held rules answering while the providers it
+        # begins within stand, their dispatch suspended where the call's was.
+        with _cache.entered_rule(context.carried):
             return _cache.as_carried(self.function, suspended=self.suspended)(*args)
 
 

@@ -380,6 +380,209 @@ def test_a_declared_backwards_raw_product_is_one_program_within_its_call_and_pas
     np.testing.assert_array_equal(np.asarray(past), np.asarray(whole))
 
 
+def test_a_quantized_model_a_declared_backward_differentiates_computes_under_its_own_provider():
+    """A declared derivative whose backward differentiates a model Qwix quantizes by a provider of its own (a
+    separately quantized child, its product a declared derivative's forward): the backward runs with Qwix's
+    dispatch suspended for the providers it began within, none here (`dew._cache.unintercepted`), and the
+    child's provider, entered within it, intercepts its own products (`dew._cache.suspending`), so the
+    child's value is its quantized one, as called on its own, never the whole product's (row 21483)."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    weight = _raw_weight()
+    transposed = (((1,), (1,)), ((), ()))
+
+    def product(x):
+        return jax.lax.dot_general(x, weight, _CONTRACTED)
+
+    inner = derivatives.declared_derivative(
+        Protected(), product, lambda x: (product(x), None),
+        lambda saved, cotangent: (jax.lax.dot_general(cotangent, weight, transposed),))
+
+    class Child(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return inner(x)
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    child = qwix.quantize_model(Child(), qwix.QtProvider([rule]))
+    outer = derivatives.declared_derivative(
+        Protected(), lambda x: x, lambda x: (x, None),
+        lambda saved, cotangent: (jax.vjp(lambda x: child.apply({}, x), cotangent)[0],))
+    x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
+    (within,) = jax.vjp(outer, x)[1](x)
+    alone = child.apply({}, x)
+    np.testing.assert_array_equal(np.asarray(within), np.asarray(alone))
+    assert not np.array_equal(np.asarray(alone), np.asarray(product(x))), alone
+
+
+def test_a_linear_map_a_declared_backward_makes_expands_in_its_callers_module_under_its_calls_rule():
+    """A child a rule selects calls a declared derivative whose backward is a linear map of the cotangent
+    (`generation.linear_map`) reading the quantized attention's rule, and its parent, which the rule does not
+    select, applies the pullback within its own call under a jit of its own, which expands the map there, past
+    the rule's block: the map is entered as a declared rule past its call is (`dew._cache.entered_rule`), its
+    call's held rules answering while the providers it begins within stand, so it scales by the child's int8
+    rule, never the parent's none (row 21484)."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.kernels import generation
+
+    def scaled(residuals, x):
+        del residuals
+        return _scaled(x)
+
+    declared = derivatives.declared_derivative(
+        Protected(), _scaled, lambda x: (_scaled(x), None),
+        lambda saved, cotangent: (generation.linear_map(scaled, scaled, (), cotangent,
+                                                        out_aval=jax.typeof(cotangent)),))
+    pulled = []
+
+    class Child(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(declared, x)
+            pulled.append(pull)
+            return out
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out = Child(name="child")(x)
+            return out, jax.jit(lambda cotangent: pulled[-1](cotangent)[0])(jnp.ones_like(out))
+
+    rule = qwix.QtRule(module_path="child", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
+    for each in model.apply({}, jnp.ones((4,), jnp.float32)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def test_a_linear_map_a_suspended_backward_makes_transposes_past_its_call_with_qwix_off():
+    """A declared derivative whose backward, run with Qwix's dispatch suspended, is a linear map of the
+    cotangent (`generation.linear_map`) whose transpose contracts with a raw `jax.lax.dot_general`, in a model
+    Qwix quantizes every product of, the backward differentiated within the model's call once the call
+    returned: the map's transposition runs with Qwix's dispatch suspended as its call's was
+    (`dew._cache.entered_rule`), so it is the rule's own contraction off any model, never one the provider
+    quantizes."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.kernels import generation
+
+    weight = _raw_weight()
+    transposed = (((1,), (1,)), ((), ()))
+
+    def forward(residuals, x):
+        del residuals
+        return jax.lax.dot_general(x, weight, _CONTRACTED)
+
+    def backward(residuals, cotangent):
+        del residuals
+        return jax.lax.dot_general(cotangent, weight, transposed)
+
+    declared = derivatives.declared_derivative(
+        Protected(), lambda x: x, lambda x: (x, None),
+        lambda saved, cotangent: (generation.linear_map(forward, backward, (), cotangent,
+                                                        out_aval=jax.typeof(cotangent)),))
+
+    class Pulling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            _, pull = jax.vjp(declared, x)
+            _, again = jax.vjp(lambda cotangent: pull(cotangent)[0], x)
+            return again(x)[0]
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
+    within = qwix.quantize_model(Pulling(), qwix.QtProvider([rule])).apply({}, x)
+    np.testing.assert_array_equal(np.asarray(within), np.asarray(backward((), x)))
+
+
+_HALF_IMPORTED = """
+import builtins, importlib, importlib.abc, importlib.machinery, json, sys, threading
+import jax.numpy as jnp
+import dew
+from dew.nn.qwix_rules import interception_token
+
+assert "qwix" not in sys.modules
+entered, reached, ended = threading.Event(), threading.Event(), []
+asked, imports = importlib.import_module, builtins.__import__
+
+
+def handed(name, package=None):
+    # The reader at the import system's door for Qwix: the paused import goes on from here.
+    if name.partition(".")[0] == "qwix":
+        reached.set()
+    return asked(name, package)
+
+
+def importing(name, *arguments, **keywords):
+    # This thread at the door by any other path (a kernel library's own `import qwix` within a trace).
+    if name.partition(".")[0] == "qwix" and threading.current_thread() is threading.main_thread():
+        reached.set()
+    return imports(name, *arguments, **keywords)
+
+
+class Paused(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name != "qwix":
+            return None
+        sys.meta_path.remove(self)
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        run = spec.loader.exec_module
+
+        def held(module):
+            entered.set()
+            reached.wait()
+            run(module)
+
+        spec.loader.exec_module = held
+        return spec
+
+
+def imported():
+    try:
+        __import__("qwix")
+    except BaseException as error:
+        ended.append(repr(error))
+    else:
+        ended.append(None)
+
+
+importlib.import_module, builtins.__import__ = handed, importing
+sys.meta_path.insert(0, Paused())
+importer = threading.Thread(target=imported)
+importer.start()
+entered.wait()
+half = not hasattr(sys.modules["qwix"], "active_interception_token")
+try:
+    # Qwix's token as a trace's entry fact reads it, then a plain program traced.
+    interception_token()
+    out, error = [float(each) for each in dew.jit(lambda x: x * 2.0)(jnp.ones((3,), jnp.float32))], None
+except Exception as raised:
+    out, error = None, repr(raised)
+finally:
+    reached.set()
+    importer.join()
+print(json.dumps({"half": half, "error": error, "out": out, "imported": ended}))
+"""
+
+
+def test_a_plain_program_traces_beside_another_threads_first_import_of_qwix():
+    """Qwix's token read as a trace's entry fact reads it (`dew.nn.qwix_rules.interception_token`), then a
+    plain `dew.jit` program traced, in a fresh interpreter, while another thread's first `import qwix` stands
+    paused before its package's names are bound, until this thread reaches the import system for Qwix by any
+    path (the reader, or a kernel library's own `import qwix` within the trace): the token is asked of Qwix's
+    providers once its package is whole (`dew._cache.qwix_module`, the package imported first, which waits
+    for the import in flight), so the program computes and the import ends whole, never a half-made
+    module's missing name raised (row 21482)."""
+    pytest.importorskip("qwix")
+    from process_support import fresh
+
+    assert fresh(_HALF_IMPORTED) == {"half": True, "error": None, "out": [2.0, 2.0, 2.0], "imported": [None]}
+
+
 def test_a_quantized_attentions_recomputing_backward_applied_past_its_models_call_reads_its_calls_rule():
     """Causal attention on Rime's launch a declared derivative wraps (`derivatives.declared_derivative`), its
     backward recomputing the attention's own pullback from the queries, keys and values it saved, in a model
