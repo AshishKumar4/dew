@@ -4,18 +4,34 @@ no row refused where that is certain to repeat."""
 
 from __future__ import annotations
 
+import copy
 import logging
+import operator
 import sys
-from collections.abc import Callable, Sequence, Set
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from typing import NamedTuple
 
 import grain.experimental as gx
 import grain.python as pygrain
+from grain._src.python.dataset.transformations.prefetch import PrefetchIterDataset
 
 from dew._records import integer
 from dew.data.analysis import _drops, _identity, _volatile
 from dew.data.handoff import _Barren
-from dew.data.mixing import COUNTS_DRAWS, CUT, PASS, Streak, passed, rewound, sliced
+from dew.data.mixing import (
+    COUNTS_DRAWS,
+    COUNTS_NATIVE_DRAWS,
+    CUT,
+    DRAWN_INPUT,
+    DRAWS_HIDDEN,
+    INPUT_DRAWS,
+    PASS,
+    Streak,
+    drawn_onto,
+    passed,
+    rewound,
+    sliced,
+)
 from dew.data.ordering import PassRows
 from dew.data.pipeline import (
     Artifact,
@@ -191,9 +207,10 @@ class IndexedStream(pygrain.IterDataset):
     reading each pass as its own moves on (`dew.data.mixing.rewound`), or, rows that never end, none
     (`dew.data.mixing.ENDLESS`), whatever slice of them a loading worker reads."""
 
-    def __init__(self, rows: pygrain.MapDataset, options: pygrain.ReadOptions):
+    def __init__(self, rows: pygrain.MapDataset, options: pygrain.ReadOptions, *,
+                 allow_nones: bool = False):
         super().__init__(rows)
-        self._rows, self._options = rows, options
+        self._rows, self._options, self._allow_nones = rows, options, allow_nones
         self._endless = len(rows) == sys.maxsize
 
     def set_slice(self, selection: slice, sequential_slice: bool = False) -> None:
@@ -207,7 +224,8 @@ class IndexedStream(pygrain.IterDataset):
 
     def __iter__(self) -> pygrain.DatasetIterator:
         view = PassRows(self._rows)
-        return IndexedStreamIterator(view.to_iter_dataset(self._options).__iter__(), view, self._endless)
+        read = view.to_iter_dataset(self._options, allow_nones=self._allow_nones)
+        return IndexedStreamIterator(read.__iter__(), view, self._endless)
 
 
 class IndexedStreamIterator(pygrain.DatasetIterator):
@@ -255,35 +273,170 @@ class CutIterator(pygrain.DatasetIterator):
         self._limited.set_state(state)
 
 
-class Drawn(pygrain.IterDataset):
-    """A random map's draws over a stream (Grain's), its position marked so beside Grain's (`COUNTS_DRAWS`):
-    a repeat that reads each pass as its own goes on counting the rows it drew for (`dew.data.mixing.rewound`,
-    `dew.data.mixing.opened`), so each pass draws anew, as the read's own repeat draws
-    (`dew.data.plan.STREAM_DRAWS`)."""
+class Carrier:
+    """The counts a rewind hands a program's Grain step's input (`INPUT_DRAWS`), held by the one read of the
+    step's stream that holds the input's own copy (`DrawnIterator`, `owned`), which takes them as it opens on
+    whatever thread opens it, none past that read's next row (the review of row 21691's fix: a read's
+    context reached no input a thread of the step's own opened)."""
 
-    def __init__(self, rows: pygrain.IterDataset):
+    def __init__(self):
+        self.handed: Mapping[str, object] | None = None
+
+
+class Drawn(pygrain.IterDataset):
+    """A stream whose position is marked (`mark`) beside Grain's: Dew's own random step's draws over it
+    (`COUNTS_DRAWS`), a program's Grain step's, however deep among its datasets (`COUNTS_NATIVE_DRAWS`), or
+    that step's input, where those end (`DRAWN_INPUT`). A repeat that reads each pass as its own goes on
+    counting the rows each drew for (`dew.data.mixing.rewound`, `dew.data.mixing.opened`), so each pass draws
+    anew, as the read's own repeat draws (`dew.data.plan.STREAM_DRAWS`, `NATIVE_DRAWS`). A Grain step's stream
+    whose input opens afresh within it (`input`) reads each pass through datasets of its own read's
+    (`owned`), its input's copy taking the counts that read hands it (`carrier`)."""
+
+    def __init__(self, rows: pygrain.IterDataset, mark: str = COUNTS_DRAWS, *,
+                 input: Drawn | None = None, name: str = "a program's Grain step",
+                 carrier: Carrier | None = None):
         super().__init__(rows)
-        self._rows = rows
+        self._rows, self.mark, self.input, self.name, self.carrier = rows, mark, input, name, carrier
 
     def __iter__(self) -> pygrain.DatasetIterator:
-        return DrawnIterator(self._rows.__iter__())
+        if self.input is None:
+            drawn = DrawnIterator(self._rows.__iter__(), self)
+            if self.carrier is not None and self.carrier.handed is not None:
+                drawn.set_state(drawn_onto(drawn.get_state(), self.carrier.handed))
+            return drawn
+        carrier = Carrier()
+        own = Drawn(self.input._rows, self.input.mark, name=self.input.name, carrier=carrier)
+        return DrawnIterator(owned(self._rows, self.input, own).__iter__(), self, carrier)
+
+
+def drawn_native(rows: pygrain.MapDataset | pygrain.IterDataset,
+                 function: Callable[[pygrain.MapDataset | pygrain.IterDataset],
+                                    pygrain.MapDataset | pygrain.IterDataset],
+                 seed: int, *, ruled: Callable[[str], bool], name: str
+                 ) -> pygrain.MapDataset | pygrain.IterDataset:
+    """`function`, a program's Grain step, of `rows` seeded `seed`, the stream it makes, whether it reads one
+    or makes one of indexed rows (`to_iter_dataset`), marked for every random map's draws among its datasets
+    (`COUNTS_NATIVE_DRAWS`) where those count on past a pass (`counts`, which names the rule,
+    `dew.data.plan.NATIVE_DRAWS`; row 21676), and a stream it reads marked where its datasets end
+    (`DRAWN_INPUT`); indexed rows hold no draws' count to end (the review of row 21676's fix: a step making
+    its stream of indexed rows was counted nowhere). Where its passes are each its own (`ruled`, which names
+    the rule, `dew.data.plan.NATIVE_PASSES`), its input, opened afresh within it, draws on from the counts a
+    rewind hands it (row 21691), and each of Grain's conversions of indexed rows within it reads them a pass
+    at a time as Dew's own do (`passing`, row 21695)."""
+    given: pygrain.MapDataset | pygrain.IterDataset = rows
+    if isinstance(rows, pygrain.IterDataset) and ruled("native_draws"):
+        given = Drawn(rows, DRAWN_INPUT)
+    made = function(given.seed(seed))
+    if isinstance(made, pygrain.IterDataset) and ruled("native_passes"):
+        made = passing(made, given)
+    if not isinstance(made, pygrain.IterDataset) or not ruled("native_draws"):
+        return made
+    opened = given if isinstance(given, Drawn) and ruled("native_passes") else None
+    return Drawn(made, COUNTS_NATIVE_DRAWS, input=opened, name=name)
+
+
+def passing(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset
+            ) -> pygrain.IterDataset:
+    """`made`, a program's Grain step's stream over `given`, each of Grain's conversions of indexed rows
+    within it (`MapDataset.to_iter_dataset`) read a pass at a time as Dew's own are (`IndexedStream`, with the
+    conversion's read options), so a random map over those rows draws each pass anew, as Grain's repeat of
+    them draws (row 21695: Grain keys such a draw by the row's place, which each pass of its conversion read
+    from 0 again), rebuilt as `owned` rebuilds a step's datasets."""
+    held = {id(node): IndexedStream(node.parents[0], node._read_options, allow_nones=node._allow_nones)
+            for node in _graph(made, given) if isinstance(node, PrefetchIterDataset)
+            and len(node.parents) == 1 and isinstance(node.parents[0], pygrain.MapDataset)}
+    return _rebuilt(made, given, held) if held else made
+
+
+def owned(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset,
+          own: pygrain.IterDataset) -> pygrain.IterDataset:
+    """`made`, a program's Grain step's stream over `given`, its streams above `given` copied for one read of
+    it, with `own` in place of `given` wherever they hold it (`_rebuilt`)."""
+    return _rebuilt(made, given, {id(given): own})
+
+
+def _rebuilt(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset,
+             swaps: Mapping[int, pygrain.IterDataset]) -> pygrain.IterDataset:
+    """`made`'s streams above `given` each copied alone (`copy.copy`), holding the copies of those it holds
+    (`_swapped`), each of `swaps` in place of the one its key names; indexed rows, everything beneath `given`
+    and whatever else a stream holds (a counter, a tokenizer, a lock) shared as they are (the review of row
+    21691's fix: each read's deep copy of the step copied what it holds, and a program's own counts of its
+    reads counted none)."""
+    above = [node for node in _graph(made, given) if isinstance(node, pygrain.IterDataset)
+             and id(node) not in swaps]
+    copies = {**swaps, **{id(node): copy.copy(node) for node in above}}
+    for node in above:
+        vars(copies[id(node)]).update((key, _swapped(held, copies)) for key, held in vars(node).items())
+    return copies.get(id(made), made)
+
+
+def _swapped(value, copies: Mapping[int, pygrain.IterDataset]):
+    """`value`, held by a stream `_rebuilt` copies, as its copy holds it: the copy of a stream it is, or a
+    list, tuple or dict of the copies of those it holds; itself where it holds none."""
+    if id(value) in copies:
+        return copies[id(value)]
+    if type(value) in (list, tuple):
+        swapped = [_swapped(held, copies) for held in value]
+        return value if all(map(operator.is_, swapped, value)) else type(value)(swapped)
+    if type(value) is dict:
+        keyed = {key: _swapped(held, copies) for key, held in value.items()}
+        return value if all(map(operator.is_, keyed.values(), value.values())) else keyed
+    return value
+
+
+def _graph(made: pygrain.MapDataset | pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset
+           ) -> Iterator[pygrain.MapDataset | pygrain.IterDataset]:
+    """Every dataset of `made`'s graph above `given`, through each one's parents."""
+    seen: set[int] = set()
+    pending = [made]
+    while pending:
+        node = pending.pop()
+        if node is given or id(node) in seen:
+            continue
+        seen.add(id(node))
+        yield node
+        pending.extend(node.parents)
 
 
 class DrawnIterator(pygrain.DatasetIterator):
-    """Grain's random map's read (`Drawn`) and its position, which names it drawn."""
+    """A marked stream's read (`Drawn`) and its position, which names its mark: a program's Grain step's
+    stream, rewound with its input unopened, holds the counts that input held in its own `carrier`
+    (`INPUT_DRAWS`), which its position names until its next row is read and its input's copy takes as it
+    opens, on whatever thread opens it, each restore replacing them; and says a count it holds above the
+    input, which the pass replays (`DRAWS_HIDDEN`), once (the review of row 21691's fix: held by the shared
+    dataset, a second read of it took them, a restore left them armed, and a thread of the step's own opened
+    the input past the read's own context)."""
 
-    def __init__(self, rows: pygrain.DatasetIterator):
+    def __init__(self, rows: pygrain.DatasetIterator, drawn: Drawn, carrier: Carrier | None = None):
         super().__init__(rows)
-        self._rows = rows
+        self._rows, self._drawn, self._mark, self._carrier = rows, drawn, drawn.mark, carrier
+        self._said = False
 
     def __next__(self):
-        return next(self._rows)
+        value = next(self._rows)
+        if self._carrier is not None:
+            # The input, opened afresh for this row or open before it, holds its counts either way.
+            self._carrier.handed = None
+        return value
 
     def get_state(self):
-        return {**self._rows.get_state(), COUNTS_DRAWS: True}
+        handed = None if self._carrier is None else self._carrier.handed
+        return {**self._rows.get_state(), self._mark: True,
+                **({} if handed is None else {INPUT_DRAWS: handed})}
 
     def set_state(self, state) -> None:
-        self._rows.set_state(state)
+        # Its own mark taken off, the stream it wraps given its own position, a mark of a stream beneath it
+        # kept for that stream (the review of row 21676's fix: a program's iterator was handed the mark).
+        if DRAWS_HIDDEN in state and not self._said:
+            self._said = True
+            _log.warning("%s holds a random map's draws within a part of its position that opens afresh "
+                         "each pass, past any step of Dew's, so each pass draws as the first did",
+                         self._drawn.name)
+        if self._carrier is not None:
+            handed = state.get(INPUT_DRAWS)
+            self._carrier.handed = handed if isinstance(handed, Mapping) else None
+        self._rows.set_state({key: part for key, part in state.items()
+                              if key not in (self._mark, INPUT_DRAWS, DRAWS_HIDDEN)})
 
 
 class Passes(pygrain.IterDataset):

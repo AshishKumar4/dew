@@ -21,7 +21,7 @@ import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.kernels._gemm.hooks import Parted
-from dew.nn.kernels.grouped_rows import Gather, rows_permuted
+from dew.nn.kernels.grouped_rows import Gather, rows_permuted, rows_taken_oob
 from dew.nn.kernels.routed import gather_sum, routed_kernel
 from dew.nn.precision import at_least_fp32, widened_reduction
 
@@ -40,7 +40,8 @@ class Combined:
     routes' weights take theirs through `weights` alone); `initial`, `[tokens, width]` where given, each
     token's sum's first term (a mixture's shared experts' output, its routes' added to it in the one wide
     sum before its rounding), its cotangent the tokens' own; `wide`, when True, keeps the combined token
-    accumulator in at least fp32 so linear terms (an adapter's down update) share one final round to the
+    accumulator (`weighted_slots`': at least fp32, the weights' and the initial's dtype where wider) so
+    linear terms (an adapter's down update, the devices' own experts' sums) share one final round to the
     compute dtype. A call of no epilogue and no stacked layer."""
 
     order: jax.Array
@@ -57,15 +58,22 @@ class Combined:
         return Gather(self.order, self.table.shape[1], in_range=True)
 
 
+def combined_dtype(rows: jax.Array, weights: jax.Array, initial: jax.Array | None = None) -> jnp.dtype:
+    """The dtype a combine of `rows` weighed by `weights` after `initial` sums in: at least fp32, the weights'
+    and the initial's where wider (`weighted_slots`), which a wide combine (`Combined.wide`) keeps."""
+    return at_least_fp32(rows.dtype, weights.dtype, *(() if initial is None else (initial.dtype,)))
+
+
 def summed_routes(out: jax.Array, table: jax.Array, weights: jax.Array,
-                  initial: jax.Array | None = None, *, wide: bool = False) -> jax.Array:
+                  initial: jax.Array | None = None, *, wide: bool = False,
+                  oob_fill: bool = False) -> jax.Array:
     """`out` (`[slots, width]`) weighed and summed into each token (`[tokens, width]`) after `initial`:
-    at least fp32 and the weights' and initial's width, rounded once to `out.dtype` (or kept in at least
-    fp32 when `wide`), on the routed sums' launch where its selector takes it."""
-    out_dtype = at_least_fp32(out.dtype) if wide else None
+    at least fp32 and the weights' and initial's width, rounded once to `out.dtype` (or kept in that
+    accumulator when `wide`), on the routed sums' launch where its selector takes it."""
+    out_dtype = combined_dtype(out, weights, initial) if wide else None
     if routed_kernel(out, table, weights, initial=initial, output=out_dtype) == 'rime':
         return gather_sum(out, table, weights, initial=initial, dtype=out_dtype)
-    return weighted(out, table, weights, initial, out_dtype=out_dtype)
+    return weighted(out, table, weights, initial, out_dtype=out_dtype, oob_fill=oob_fill)
 
 
 def summed(out, combined: Combined | None):
@@ -77,11 +85,12 @@ def summed(out, combined: Combined | None):
 
 
 def weighted(rows: jax.Array, table: jax.Array, weights: jax.Array, initial: jax.Array | None = None,
-             *, out_dtype=None) -> jax.Array:
+             *, out_dtype=None, oob_fill: bool = False) -> jax.Array:
     """Each token's `rows` at its slots (`table`, `[tokens, top_k]`) weighed and summed after its `initial`
     where given (`weighted_slots`): a combine's meaning, as XLA sums it."""
-    return weighted_slots(rows[table.ravel()].reshape(*table.shape, rows.shape[-1]), weights, initial,
-                          out_dtype=out_dtype)
+    flat = table.ravel()
+    taken = rows_taken_oob(rows, flat) if oob_fill else rows[flat]
+    return weighted_slots(taken.reshape(*table.shape, rows.shape[-1]), weights, initial, out_dtype=out_dtype)
 
 
 def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | None = None,
@@ -92,7 +101,7 @@ def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | No
     dispatch's combine, a device's own slots' (`weighted`) and an exchange's landed back (`moe._dispatched`).
     The initial joins the reduction's output, where XLA forms it: joined to the terms before it, it had them
     all written out."""
-    wide = at_least_fp32(slots.dtype, weights.dtype, *(() if initial is None else (initial.dtype,)))
+    wide = combined_dtype(slots, weights, initial)
     summed = jnp.sum(slots.astype(wide) * weights.astype(wide)[..., None], axis=-2)
     return (summed if initial is None else initial.astype(wide) + summed).astype(
         slots.dtype if out_dtype is None else out_dtype)

@@ -7,6 +7,8 @@ through them."""
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import logging
@@ -24,7 +26,7 @@ from jax.sharding import NamedSharding, Sharding
 from dew import _records
 from dew._devices import deviceless
 from dew._interrupts import interrupts_held
-from dew._records import JSON, record
+from dew._records import JSON, record, scoped
 from dew.batch import Variables, under_roots
 from dew.distributed.held_rows import NO_TABLES, HeldRows, check_planes, table_groups
 from dew.distributed.regions import moved, read_by
@@ -311,6 +313,43 @@ def _refuse_reshaped(template, stored, where: str) -> None:
         raise ValueError(f"The checkpoint at {where} holds {', '.join(wrong[:6])}"
                          f"{f' and {len(wrong) - 6} more' if len(wrong) > 6 else ''}: restore it into "
                          f"the shapes it was written with.")
+
+
+_CONTINUING: contextvars.ContextVar[bool] = contextvars.ContextVar("continuing", default=False)
+"""Whether the read in context is a run's own resume (`continuing`)."""
+
+
+def continuing() -> contextlib.AbstractContextManager[None]:
+    """The context of a run's own resume (`dew.training.stages.StageLocal.restore`): no parameter its run
+    trains is read narrower than its checkpoint holds it (`_refuse_narrowed`). Any other read, of a mapping
+    or of a state, takes the dtypes its template asks."""
+    return scoped(_CONTINUING, value=True)
+
+
+def _refuse_narrowed(template, stored, where: str) -> None:
+    """Refuse a run's own resume (`continuing`) whose `template`, past its stages' layers and an earlier
+    format's names, holds a parameter its run trains (its own or a DiLoCo group's) narrower than `stored`
+    (Orbax's metadata) does (row 21689): the read casts each leaf to its template's dtype, so float32 masters
+    a run config's record kept beside bf16-true numerics (`dew.training.run_numerics.Stated`) would narrow
+    unsaid under a trainer handed those numerics alone. A wider template takes a narrower save whole, as a
+    loaded parameter widens (`dew.state.drawn_in`)."""
+    if not _CONTINUING.get():
+        return
+    held = ocp.tree.to_flat_dict(stored)
+    # The parameters of the run's own variables and, under DiLoCo, of each group's (`_holders`).
+    roots = [(*holder, "variables", "params") for holder, fields in _holders(template)
+             if "variables" in fields]
+    narrowed = sorted(f"{'/'.join(path)} {held[path].dtype} as {want.dtype}"
+                      for path, want in ocp.tree.to_flat_dict(template).items()
+                      if any(path[:len(root)] == root for root in roots) and path in held
+                      and jnp.issubdtype(want.dtype, jnp.floating)
+                      and jnp.promote_types(held[path].dtype, want.dtype) != want.dtype)
+    if narrowed:
+        more = f" and {len(narrowed) - 6} more" if len(narrowed) > 6 else ""
+        raise ValueError(f"The checkpoint at {where} holds the parameters its run trained wider than this "
+                         f"resume would store them ({', '.join(narrowed[:6])}{more}): resume it with the "
+                         f"storage it trained in (its run config, or `Trainer(numerics=...)` whose "
+                         f"`dtypes.params` holds them), or train in another directory.")
 
 
 @functools.partial(program, static_argnums=(2, 3))

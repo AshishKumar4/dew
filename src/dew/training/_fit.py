@@ -506,9 +506,9 @@ class FitPlan:
         those whose own evaluations rank no step before the end (rows 15980, 18907, 19330): one reading a
         training scalar, which the step's evaluation carries (row 15993), and one reading a suite that runs
         on no cadence (row 19145). A policy whose suites all run on cadences ranks the steps their
-        evaluations score, a winner among them saved there (`Checkpoints._candidates`), and a periodic save
-        between them stays a recovery save, scored by none and evaluating nothing, whatever another
-        policy's needs are."""
+        evaluations score, a winner among them saved there (`dew.checkpoints._room.ranked_candidates`), and a
+        periodic save between them stays a recovery save, scored by none and evaluating nothing, whatever
+        another policy's needs are."""
         reads = [self._read(selection) for selection in self._policies]
         if paused:
             return (True,) * len(reads)
@@ -604,7 +604,7 @@ class FitRun:
     stop_control: dict = dataclasses.field(default_factory=dict)
     passes_words: tuple[int, ...] = ()
     """The words of the key the fit's states draw their pass counts under, as its start places them
-    (`Trainer.placed_passes`' rule): its step's, its rollout's and its checkpoints' (row 17806); none where
+    (`Trainer._placed_passes`' rule): its step's, its rollout's and its checkpoints' (row 17806); none where
     the run draws no count."""
     last_local_saved: int | None = None
     updates: int = 0

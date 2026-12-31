@@ -59,7 +59,7 @@ class LinearCECase:
     vocabulary), why Rime's planner on an SM declines that launch (`declined(sm, *local)`), the refusal Rime
     gives it where it is traced (`refusal`, `rows_dispatch.plan_refused`, asked once and only where the
     selector weighs it), None where it runs it, and the terms the head computes that Rime's loss does not
-    (`beyond`: an excluded column, a temperature, a column scale or a soft cap)."""
+    (`beyond`: an excluded column, a temperature, a column scale, a soft cap, or fp32 logits to store)."""
 
     dtype_ok: bool
     exact: bool
@@ -120,20 +120,21 @@ launches where they take the head, else the loss's chunked XLA program, which an
 def _launch(x, weight, targets, bias, *, round_logits: bool, logits: bool, best: bool,
             picked: bool = False) -> tuple:
     """Rime's fused loss of `x` `[tokens, features]` by `weight` `[vocab, features]` against `targets`: each
-    vocabulary tile's terms (`rime.linear_ce`) merged into each row's (`rime.linear_ce_merge`), `(loss, peak,
-    mass, rest)` (or with `picked`, each row's target logit — zero for out-of-shard targets — in place of
-    `loss`, so a vocabulary shard combines `(peak, mass, rest)` across devices without cancellation, row
-    20044), its prediction after them where `best`, the stored logits last where `logits`. A target outside
-    the vocabulary scores the row's log partition (`keep_oob_logsumexp`), as the loss's XLA program does."""
-    from dew._rime import composites as rime
+    vocabulary tile's terms (`rime_gemm.linear_ce`) merged into each row's (`rime_gemm.linear_ce_merge`),
+    `(loss, peak, mass, rest)` (or with `picked`, each row's target logit — zero for out-of-shard targets — in
+    place of `loss`, so a vocabulary shard combines `(peak, mass, rest)` across devices without cancellation,
+    row 20044), its prediction after them where `best`, the stored logits last where `logits`. A target
+    outside the vocabulary scores the row's log partition (`keep_oob_logsumexp`), as the loss's XLA program
+    does."""
+    from dew._rime.composites import gemm as rime_gemm
 
     targets = targets.astype(jnp.int32)
-    tiles = rime.linear_ce(x, weight, targets, bias=None if bias is None else bias.astype(jnp.float32),
-                           round_logits=round_logits, emit_best=best, store_logits=logits)
+    tiles = rime_gemm.linear_ce(x, weight, targets, bias=None if bias is None else bias.astype(jnp.float32),
+                                round_logits=round_logits, emit_best=best, store_logits=logits)
     peaks, masses, target_logits, rests, *more = tiles
     firsts = more.pop(0) if best else None
-    merged = rime.linear_ce_merge(peaks, masses, target_logits, rests, targets, vocab_size=weight.shape[0],
-                                  in_b=firsts, keep_oob_logsumexp=True)
+    merged = rime_gemm.linear_ce_merge(peaks, masses, target_logits, rests, targets,
+                                       vocab_size=weight.shape[0], in_b=firsts, keep_oob_logsumexp=True)
     if picked:
         merged = (jnp.sum(target_logits, axis=0), *merged[1:])
     return (*merged, *more)
@@ -173,16 +174,19 @@ def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool, pla
     """`LINEAR_CE_OP`'s route for the head, decided unreported (`selection.decided`), Rime's planned at the
     operands each device's launch reads in `plan` (`_head_plan`, None refusing it), its terms beyond Rime's
     loss those its `form` states that the launch takes no bias for (`HeadForm.beyond`)."""
-    from dew._rime import composites as rime
+    from dew._rime.composites import common as rime_common
 
     dtype_ok = (jnp.dtype(x.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
                 and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype))
     launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best,
                                picked=form.picked)
+    # A launch stores its logits in its operands' dtype: a head's own only where they round to it (a bf16
+    # head's), never a wide head's fp32 sums (`OutputTable.wide`, row 21692).
+    stored = ("stored fp32 logits",) if logits and precision is not BF16_HEAD else ()
     case = LinearCECase(dtype_ok, dtype_ok and exact_products(precision, x.dtype),
                         None if plan is None else plan.local,
-                        lambda sm, *local: rime.verdict(sm, launch, launch, *_abstract(*local)),
-                        form.beyond(bias_taken=bias is not None))
+                        lambda sm, *local: rime_common.verdict(sm, launch, launch, *_abstract(*local)),
+                        form.beyond(bias_taken=bias is not None) + stored)
     return selection.decided(LINEAR_CE_OP, case)
 
 

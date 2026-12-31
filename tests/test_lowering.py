@@ -224,12 +224,12 @@ def test_a_compiled_gemm_reports_the_kernel_that_ran_its_rime_candidate(explicit
     pass leaves it to XLA after partitioning). Its lowering's report named that launch Rime's (row 21016)."""
     from kernel_compile import lowered_for, native_kernels
 
-    from dew._rime import composites
+    from dew._rime.composites import gemm as rime_gemm
     from dew.nn.kernels import assembled
     from dew.training._lowering import realized
 
     def product(x, w):
-        return composites.gemm(x, w, output_dtype=jnp.bfloat16, explicit=explicit)
+        return rime_gemm.gemm(x, w, output_dtype=jnp.bfloat16, explicit=explicit)
 
     with routes() as found:
         lowered = lowered_for(product, (jax.ShapeDtypeStruct((512, 512), jnp.bfloat16),) * 2, "sm103")

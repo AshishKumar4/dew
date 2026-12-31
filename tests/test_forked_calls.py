@@ -399,7 +399,7 @@ def _cached_fork_block():
     block's every key (`(window and causal) or block`), the fork's tokens their own key alone, the padding
     none."""
     from dew.nn.inputs import AttentionMetadata, fork_runs, fork_slots
-    from dew.nn.mixers.attention import fork_key_places
+    from dew.nn.mixers.visible_keys import fork_key_places
 
     segments = jnp.asarray([[1, 1, 1, 0, 2, 2]], jnp.int32)
     valid = segments > 0

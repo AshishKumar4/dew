@@ -24,8 +24,8 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
     from dew.training.inspection import Inspection, inspected
     from dew.training.observe import Observe
     from dew.training.phase_passes import SampledPasses
-    from dew.training.policy import FitPolicy, UpdateBatch
     from dew.training.profiling import ProfileWindow, RunProfile
+    from dew.training.rollout import Rollout
     from dew.training.runtime import Preempted, prepare_process, run_timestamp, share_pool
     from dew.training.selection import Best
     from dew.training.tracker import (
@@ -37,7 +37,7 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
         Wandb,
         WandbTracker,
     )
-    from dew.training.trainer import Rollout, Trainer
+    from dew.training.trainer import Trainer
     from dew.training.transaction import PassesProgress
 
 _EXPORTS = {
@@ -52,7 +52,6 @@ _EXPORTS = {
     "EMASpec": "dew.objectives.base",
     "Episodes": "dew.training.evaluation",
     "EvalSuite": "dew.training.evaluation",
-    "FitPolicy": "dew.training.policy",
     "Evaluation": "dew.training.evaluation",
     "Keep": "dew.checkpoints",
     "Layout": "dew.distributed.placement",
@@ -70,13 +69,12 @@ _EXPORTS = {
     "ProfileWindow": "dew.training.profiling",
     "RunProfile": "dew.training.profiling",
     "SampledPasses": "dew.training.phase_passes",
-    "Rollout": "dew.training.trainer",
+    "Rollout": "dew.training.rollout",
     "Step": "dew.objectives.base",
     "TensorBoardTracker": "dew.training.tracker",
     "Tracker": "dew.training.tracker",
     "Trackers": "dew.training.tracker",
     "Trainer": "dew.training.trainer",
-    "UpdateBatch": "dew.training.policy",
     "Wandb": "dew.training.tracker",
     "WandbTracker": "dew.training.tracker",
     "ema_update": "dew.averaging",
@@ -101,7 +99,6 @@ __all__ = [
     "Episodes",
     "EvalSuite",
     "Evaluation",
-    "FitPolicy",
     "Horizon",
     "Inspection",
     "Keep",
@@ -125,7 +122,6 @@ __all__ = [
     "Tracker",
     "Trackers",
     "Trainer",
-    "UpdateBatch",
     "Wandb",
     "WandbTracker",
     "ema_update",

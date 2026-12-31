@@ -413,11 +413,15 @@ record of one means what today's, which has none, does. A saved run's records re
 (`earlier_fields`)."""
 
 DECODED_REMOVED: Mapping[str, Mapping[str, frozenset[str] | None]] = {
-    "dew.kernels:Kernels": RETIRED_KERNELS}
+    "dew.kernels:Kernels": RETIRED_KERNELS,
+    "dew.config.trainer:TrainerConfig": {"checkpoint_faults": None}}
 """The fields a saved record's class lost since, or the values of them it no longer takes, that the decoder
 reads out of a saved record wherever its field's type reads the class (`saved_fields`, `retired`): a run's
 kernels retired since (`RETIRED_KERNELS`), which only a field typed as kernel choices holds, never data that
-looks like them. `REMOVED_FIELDS` stay `earlier_fields`' alone."""
+looks like them; a trainer's `checkpoint_faults`, which every run's record held, its default among them,
+until a save its storage fails never ended a run (row 21655), so a run saved before reads as one saved now
+(row 21719: a saved run's load and its named resume refused it). A live record holding one is refused.
+`REMOVED_FIELDS` stay `earlier_fields`' alone."""
 
 
 MOVED_CLASSES: Mapping[tuple[str, str], tuple[str, ...]] = {

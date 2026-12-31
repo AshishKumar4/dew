@@ -24,7 +24,7 @@ from resumed_support import positioned, resumed_pass
 from dew import _position
 from dew.batch import EXAMPLES_CONSUMED, SEGMENTS_FIELD, VALID_ROWS
 from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, concat, ordering, phases, text
-from dew.data.balance import _stated, _WholeBatches, balanced_order
+from dew.data.balance import _WholeBatches, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
 from dew.data.pipeline import LAID_DOCUMENTS, Mixture, Phases, Pipeline, Rejected
@@ -1415,13 +1415,42 @@ class _Counted(Memory):
         return {"rows": len(self.values)}
 
 
-def test_a_balanced_joins_rows_hold_its_members_counts_added_as_its_own_facts_fold_them():
-    """A join of two chains, each a read stating eight rows (a join of chains, not of stores, which one store
-    joins): the facts the balance gives the steps past it state its sixteen rows, its members' counts added,
-    as the chain's own facts fold a join's (`dew.data.facts.folded`; row 21657: the balance merged a join's
-    facts as a mixture's, its counts not added)."""
-    from dew.data.facts import folded
+@dataclasses.dataclass(frozen=True)
+class SixteenRows(pygrain.MapTransform):
+    """A step that says it keeps `text` of rows stated sixteen, and no field of rows stated otherwise."""
 
-    rows = [{"i": np.int64(index)} for index in range(8)]
-    joined = concat([Pipeline(_Counted(rows)), Pipeline(_Counted(rows))])
-    assert _stated(joined, ())["rows"] == folded(joined)["rows"] == 16
+    def declared(self, facts):
+        fields = dict(facts.get("fields", {}))
+        return {**facts, "fields": fields if facts.get("rows") == 16 else {
+            name: shape for name, shape in fields.items() if name != "text"}}
+
+    def map(self, element: dict) -> dict:
+        return element
+
+
+def test_a_balanced_join_gives_the_steps_past_it_its_members_counts_added():
+    """A join of two chains, each a read stating eight rows (a join of chains, not of stores, which one store
+    joins), past it a step keeping `text` only of rows stated sixteen, balanced by its rows' work: the
+    balance gives the step the join's sixteen rows, its members' counts added, so its work is read along
+    `text` and every row is dealt once (row 21657: the balance merged a join's facts as a mixture's, its
+    counts not added; row 21712: its witness read the facts alone, not what the balanced read gave the
+    step)."""
+    rows = [[{"index": np.asarray(start + index), "text": np.full(4, start + index + 1, np.int32)}
+             for index in range(8)] for start in (0, 8)]
+    joined = concat([Pipeline(_Counted(rows[0])), Pipeline(_Counted(rows[1]))]).map(SixteenRows())
+    balanced = joined.batch(4, balance=WorkBalance(steps=2))
+    assert balance.arriving_work(balanced).field == "text"
+    assert sorted(itertools.chain(*steps_of(opened(balanced), 4))) == list(range(16))
+
+
+def test_a_balanced_join_of_caption_chains_tokenized_past_it_is_read_along_the_text_it_makes():
+    """A join of two chains of captions, tokenized past the join, balanced by its rows' work: read along the
+    `text` the tokenizer makes past the join, as a single chain tokenized so is, every row dealt once (row
+    21707: the join's candidates were read before the tokenizer made `text`, and the read refused)."""
+    captions = [[{"caption": f"caption {start + index:02d}"} for index in range(8)] for start in (0, 8)]
+    joined = concat([Pipeline(Memory(captions[0])), Pipeline(Memory(captions[1]))]).map(text.tokenize())
+    data = compile(joined.batch(4, balance=WorkBalance(steps=2)), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        read = [np.asarray(batch["text"]).tolist() for batch in itertools.islice(stream, 4)]
+    assert len(read) == 4 and all(len(batch) == 4 for batch in read), read
+    assert len({tuple(row) for batch in read for row in batch}) == 16, read

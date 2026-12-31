@@ -79,6 +79,19 @@ def test_a_trees_banks_spread_back_into_its_rows():
         np.testing.assert_array_equal(actual, expected)
 
 
+def test_a_selection_keeps_the_empty_collections_it_names():
+    """`banks.narrowed` keeps a collection its selection names empty, as a placement of a model's variables
+    holds one (an empty `batch_stats`), so the narrowed tree and the placement pair leaf for leaf where a
+    bank's variables are put on it; a subtree whose named leaves the tree lacks is still left out."""
+    from dew.inference.banks import narrowed
+
+    tree = {"params": {"kernel": np.ones(2, np.float32), "bias": np.zeros(2, np.float32)}, "batch_stats": {},
+            "cache": {"value": np.zeros(2, np.float32)}}
+    selection = {"params": {"kernel": None}, "batch_stats": {}, "cache": {"key": None}}
+    kept = narrowed(tree, selection)
+    assert jax.tree.structure(kept) == jax.tree.structure({"params": {"kernel": 0}, "batch_stats": {}})
+
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("memory", ["device", "pinned_host"])
 @pytest.mark.parametrize("leading", [(4,), (2, 2)], ids=["rows", "stages-of-rows"])

@@ -123,7 +123,12 @@ def _prepare_gemm_inputs(
         a = _dequantize_gemm_operand(a, a_scales, scale_mode)
     if b_scales is not None:
         b = _dequantize_gemm_operand(b, b_scales, weight_mode or scale_mode)
-    a_eff = rows_taken(a, gather_idx) if gather_idx is not None else a
+    if gather_idx is not None:
+        from dew.nn.kernels.grouped_rows import rows_taken_oob
+
+        a_eff = rows_taken_oob(a, gather_idx)
+    else:
+        a_eff = a
     return a_eff, b, [scale for scale in tensor_scales if scale is not None], out_dt, gather_idx
 
 
@@ -400,11 +405,13 @@ def _halves_joined(operands: tuple[jax.Array, ...], scale_mode: str, *, axis: in
     """A grouped product's operands over one bank for the two halves of `b_parts=2`: `(a, w, w1, offsets)`,
     A's block scales where its mode codes it, then each half's own scales, which lie as its rows do, in
     blocks of rows or tiles of 128."""
+    from dew.nn.sharding import concatenated
+
     a, w, w1, offsets, *rest = operands
     if scale_mode != "none":
         at = 0 if scale_mode in _WEIGHT_ONLY else 1
-        rest[at:at + 2] = [jnp.concatenate(rest[at:at + 2], axis=1)]
-    return a, jnp.concatenate([w, w1], axis=axis), offsets, *rest
+        rest[at:at + 2] = [concatenated(rest[at:at + 2], axis=1)]
+    return a, concatenated([w, w1], axis=axis), offsets, *rest
 
 
 def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
@@ -564,7 +571,7 @@ def _batched_gemm_inlined(a: jax.Array, b: jax.Array, *, uses_pdl: bool, accurat
     from dew.nn.kernels.gemm_xla import direct_dtype
 
     if (not accurate and output_dtype in (None, "bf16")
-            and direct_dtype(a, 2, b, 2, jnp.bfloat16, None, None) == jnp.bfloat16):
+            and direct_dtype(a, 2, b, 2, jnp.bfloat16, None, None, batch=((0,), (0,))) == jnp.bfloat16):
         return lax.dot_general(a, b, (((2,), (2,)), ((0,), (0,))), preferred_element_type=jnp.bfloat16)
     return _batched_gemm_decomp(a, b, uses_pdl=uses_pdl, accurate=accurate, output_dtype=output_dtype)
 

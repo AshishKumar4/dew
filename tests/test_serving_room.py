@@ -1063,9 +1063,9 @@ def test_prompts_in_a_forward_of_their_own_go_together_by_width_and_draw_at_once
     """Prompts whose layers take no mixed step (`biased`, Inkling 2's attention) prefill in a forward of their
     own. Eight come together to a server prepared for them, short and long in turn: where a forward's fixed
     seconds outweigh its tokens', the four short go in the first step, none padded to a long one's width, and
-    draw their first tokens in it, no row beside them fed; the long go in the next. Both steps run at the
-    count of rows prepared, and the stepping thread compiles neither. A server whose caller names an
-    admission of eight takes all eight in its first step, as it says it does.
+    draw their first tokens in it, no row beside them fed; the long go in the next. Every count of rows a
+    step could take of them is prepared, and the stepping thread compiles neither. A server whose caller
+    names an admission of eight takes all eight in its first step, as it says it does.
     Each request draws what it draws alone, as it does admitted one a step."""
     lone = flow_task("biased")
     requests = [(tuple(1 + (at + place) % 9 for place in range(70 if at % 2 else 3 + at % 3)), 5)
@@ -1075,7 +1075,7 @@ def test_prompts_in_a_forward_of_their_own_go_together_by_width_and_draw_at_once
     assert server.sizes.two_forwards
     server.prepare([3, 70])
     assert {(size.rows, size.piece.width, size.alone) for size in server.programs.over.admits} == set(
-        itertools.product((1, 4), (64, 128), (False, True)))
+        itertools.product((1, 2, 4), (64, 128), (False, True)))
     clocked(server, 100, {64: 100, 128: 101, 256: 103, 512: 107, 1024: 115})
     with compiled_on_this_thread() as compiled:
         tickets = submitted(server, requests)
@@ -1089,6 +1089,25 @@ def test_prompts_in_a_forward_of_their_own_go_together_by_width_and_draw_at_once
     assert {(size.rows, size.piece.width, size.alone) for size in sizes_run(server)} == {
         (4, 64, True), (4, 128, False)}
     assert_drawn_alone(tickets, lone, requests)
+
+    # Three slots seat a burst of three, a count no power of two is: a step of two whole prompts is ready too.
+    odd = Server.from_task(lone, slots=3, capacity=128, cache=DenseKV())
+    odd.prepare([3])
+    assert {(size.rows, size.alone) for size in odd.programs.over.admits} == set(
+        itertools.product((1, 2, 3), (False, True)))
+    pair = requests[0:4:2]
+    with compiled_on_this_thread() as compiled:
+        tickets = submitted(odd, pair)
+        odd.run()
+    assert not [name for name in compiled if "step" in name], compiled
+    assert (2, 64, True) in {(size.rows, size.piece.width, size.alone) for size in sizes_run(odd)}
+    assert_drawn_alone(tickets, lone, pair)
+
+    # A pool of pages too few for every row at capacity replays a preempted prompt wider than it began: a
+    # short prompt is whole at its own width as at its replay's, every count of it prepared at both.
+    paged = Server.from_task(lone, slots=8, capacity=128, cache=PagedKV(page_size=16, pages=32))
+    paged.prepare([60])
+    assert {size.rows for size in paged.programs.over.admits if size.piece.width == 64} == {1, 2, 4, 8}
 
     named = Server.from_task(lone, slots=8, capacity=128, admission=8, cache=DenseKV())
     tickets = submitted(named, requests)

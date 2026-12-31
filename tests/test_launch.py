@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 from lane_environment import outside_any_cluster
-from process_support import drained, output, owned
+from process_support import drained, output, owned, selected_platforms
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # The launches below stand in for Slurm, Open MPI or a plain host with
@@ -455,11 +455,11 @@ def test_a_slurm_step_of_one_task_a_node_runs_in_place_and_joins_with_every_gpu(
                       env={**GPU_HOST, **step})
     said = output(placed, timeout=120)
     assert placed.returncode == 0 and marker.read_text() == "x", said
-    for name in ("JAX_PLATFORMS", "JAX_LOCAL_DEVICE_IDS"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("JAX_LOCAL_DEVICE_IDS", raising=False)
     for name, value in {**step, "CUDA_VISIBLE_DEVICES": GPU_HOST["CUDA_VISIBLE_DEVICES"]}.items():
         monkeypatch.setenv(name, value)
-    joining = runtime.joining_of(Slurm())
+    with selected_platforms(None):
+        joining = runtime.joining_of(Slurm())
     assert (joining.local_device_ids, joining.detection) == ((0, 1, 2, 3), "slurm")
 
 

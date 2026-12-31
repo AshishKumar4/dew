@@ -1115,13 +1115,37 @@ repeat draw, so each pass draws anew. A Dew before it drew each pass's rows as i
 a read restored to a position that Dew saved, which names none, reads on so (`SINCE`; row 21652). Taken
 wherever a random step draws over a stream."""
 
-LOWERED = ("windows", "completion", "passes", "stream_passes", "stream_draws")
+NATIVE_DRAWS = "pass-counted"
+"""How a random step a program's own Grain step makes (`Pipeline.grain`) draws over a stream a repeat reads
+each pass of as its own: from the rows it drew for in every pass before (`dew.data.passes.Drawn`), wherever
+among that step's datasets it draws, as `STREAM_DRAWS` has Dew's own random steps draw, and every random
+step's draws carried on where an elastic order opens its stream afresh each pass
+(`dew.data.elastic_order._StreamOrder`). A Dew before it drew each pass's rows as its first pass drew them,
+and a read restored to a position that Dew saved, which names none, reads on so (`SINCE`; row 21676). Taken
+wherever a program's Grain step makes a stream, and wherever an elastic order reads one."""
+
+NATIVE_PASSES = "own-pass"
+"""How a program's own Grain step reads each pass a repeat reads as its own: its input, opened afresh within
+it (a program's lazy iterator), draws on from the counts the rewind handed it (`dew.data.passes.Drawn`, row
+21691), and each of Grain's conversions of indexed rows within it reads them a pass at a time, as Dew's own
+read of indexed rows does (`dew.data.passes.passing`, row 21695). A Dew before it opened each afresh and read
+each pass's conversion from its first row, so each pass drew as the first, and a read restored to a position
+that Dew saved, which names none, reads on so (`SINCE`). Taken wherever a program's Grain step makes a
+stream."""
+
+DRAW_RULES: Mapping[str, str] = {"stream_draws": STREAM_DRAWS, "native_draws": NATIVE_DRAWS,
+                                 "native_passes": NATIVE_PASSES}
+"""Each rule of how a random step draws over a stream past a repeat's pass, by its name."""
+
+LOWERED = ("windows", "completion", "passes", "stream_passes", "stream_draws", "native_draws",
+           "native_passes")
 """The rules a read's lowering takes as it makes its datasets (`dew.data.lowering._Build.noted`): how a window
 shuffle by index windows each pass (`WINDOWS`), how a reorder holds the counts of its examples where it
 holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`), where a read cut per share
 repeats past its whole shuffle (`PASSES`), how a repeat of a stream reads its passes (`STREAM_PASSES`), and
-how a random step over a stream draws each pass (`STREAM_DRAWS`). A reader names them in the positions it
-saves and compares them as it restores one (`lowered_alike`), on the read it makes there."""
+how a random step over a stream draws each pass (`STREAM_DRAWS`, `NATIVE_DRAWS`, `NATIVE_PASSES`). A reader
+names them in the positions it saves and compares them as it restores one (`lowered_alike`), on the read it
+makes there."""
 
 
 def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None:
@@ -1150,15 +1174,16 @@ def lowered(plan: Mapping[str, object], noted: Mapping[str, str], unnamed: froze
     return {**plan, "rules": {**held, **named, **noted}}
 
 
-SINCE = ("balance_work", "balance_fields", "passes", "stream_passes", "stream_draws")
+SINCE = ("balance_work", "balance_fields", "passes", "stream_passes", "stream_draws", "native_draws",
+         "native_passes")
 """The rules a position names only since Dew came to record them, each a way of reading beside an earlier one
 a read still takes: a balance's work of the windows a step lays out (`dew.data.pipeline.WorkBalance.LAID`),
 the name a balance reads its field by (`dew.data.pipeline.WorkBalance.CARRIED`), where a read cut per
 share repeats past its whole shuffle (`PASSES`), how a repeat of a stream reads its passes
-(`STREAM_PASSES`), and how a random step over a stream draws each pass (`STREAM_DRAWS`). A read restored to
-a position naming none (`unnamed`) reads on to its end as the Dew that saved it did, and saves positions that
-name none; one naming another way is refused as any rule's is. A plan is identified without them
-(`Plan.parts`), as a saved run's finished phases were before Dew recorded them."""
+(`STREAM_PASSES`), and how a random step over a stream draws each pass (`STREAM_DRAWS`, `NATIVE_DRAWS`). A
+read restored to a position naming none (`unnamed`) reads on to its end as the Dew that saved it did, and
+saves positions that name none; one naming another way is refused as any rule's is. A plan is identified
+without them (`Plan.parts`), as a saved run's finished phases were before Dew recorded them."""
 
 
 EARLIER: Mapping[str, tuple[str, ...]] = {

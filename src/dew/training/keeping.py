@@ -661,8 +661,8 @@ and their scales), whose bytes scale with the rows where the rows reach the oper
 projection's rows coded transposed), and are whole at every split where they do not (its matrix's)."""
 
 
-RECURRENT: frozenset[str] = frozenset({Residual.SCAN, Residual.CONV, Residual.DELTA_PROJ, *DELTA_RESIDUALS,
-                                       *MEMORY_RESIDUALS})
+RECURRENT: frozenset[str] = frozenset({Residual.SCAN, Residual.CONV, Residual.DELTA_IN_PROJ,
+                                       Residual.DELTA_OUT_PROJ, *DELTA_RESIDUALS, *MEMORY_RESIDUALS})
 """The values a recurrence's layers name for their backward (`dew.nn.residuals`): its scan, short conv, a
 delta rule's projections, decay, inverse and memory, an in-context memory's carry and chunks; recomputed, each
 replays its sequential scan or conv, which reads memory far more than it computes (`FitSearch.lighter`)."""

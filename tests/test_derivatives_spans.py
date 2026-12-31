@@ -1699,8 +1699,12 @@ def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
     recording/fact slots cleanly; and `loop_gathering.read_dtypes` reuses its cache across remat rungs."""
     import jax.numpy as jnp
 
-    from dew._rime import composites
-    from dew._rime.composites import common as composite_common
+    from dew._rime.composites import (
+        attention as rime_attention,
+        common as composite_common,
+        gemm as rime_gemm,
+        rows as rime_rows,
+    )
     from dew.nn import derivatives, residuals
     from dew.nn.derivative_kinds import Protected
     from dew.nn.kernels import generation, options
@@ -1723,12 +1727,12 @@ def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
     before_span_hits = derivatives._cached_span_statement.cache_info().hits
 
     def loss_fn(x):
-        return jnp.sum(composites.swiglu(x, layout="packed")) + jnp.sum(
-            composites.swiglu(x[:4], layout="packed"))
+        return jnp.sum(rime_rows.swiglu(x, layout="packed")) + jnp.sum(
+            rime_rows.swiglu(x[:4], layout="packed"))
 
     with generation.assumed("sm90"):
         jax.make_jaxpr(
-            lambda x: composites.swiglu(x, layout="packed") + composites.swiglu(x, layout="packed")
+            lambda x: rime_rows.swiglu(x, layout="packed") + rime_rows.swiglu(x, layout="packed")
         )(arr)
     assert composite_common._plan_of.cache_info().hits > before_plan_hits
     val_cached, grad_cached = jax.jit(jax.value_and_grad(loss_fn))(arr)
@@ -1746,11 +1750,11 @@ def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
     from dew._stated import library_function
 
     assert derivatives._pure_function_guard(
-        functools.partial(composites.rows._row_norm_fwd_decomp, _out_dtype=jnp.dtype(jnp.bfloat16)),
+        functools.partial(rime_rows._row_norm_fwd_decomp, _out_dtype=jnp.dtype(jnp.bfloat16)),
         library_function,
     ) is not None
     assert derivatives._pure_function_guard(
-        functools.partial(composites.rows._row_norm_fwd_decomp, _out_dtype={"mutable": 1}),
+        functools.partial(rime_rows._row_norm_fwd_decomp, _out_dtype={"mutable": 1}),
         library_function,
     ) is None
     w = jnp.ones((8, 8), jnp.bfloat16)
@@ -1760,11 +1764,11 @@ def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
     span_hits_before = derivatives._cached_span_statement.cache_info().hits
     with generation.assumed("sm103"):
         def multi_composites(x, weight, scale, q):
-            g = composites.gemm(x, weight) + composites.gemm(x, weight)
-            n = (composites.row_norm_fwd(x, weight=scale, out_dtype=jnp.bfloat16)[0]
-                 + composites.row_norm_fwd(x, weight=scale, out_dtype=jnp.bfloat16)[0])
-            a1 = composites.attention_surface(q, q, q, layout="bhsd", mask="causal", scale=0.25)[0]
-            a2 = composites.attention_surface(q, q, q, layout="bhsd", mask="causal", scale=0.25)[0]
+            g = rime_gemm.gemm(x, weight) + rime_gemm.gemm(x, weight)
+            n = (rime_rows.row_norm_fwd(x, weight=scale, out_dtype=jnp.bfloat16)[0]
+                 + rime_rows.row_norm_fwd(x, weight=scale, out_dtype=jnp.bfloat16)[0])
+            a1 = rime_attention.attention_surface(q, q, q, layout="bhsd", mask="causal", scale=0.25)[0]
+            a2 = rime_attention.attention_surface(q, q, q, layout="bhsd", mask="causal", scale=0.25)[0]
             return g, n, a1 + a2
 
         jax.eval_shape(multi_composites, arr, w, norm_scale, qkv)
@@ -2098,6 +2102,32 @@ def _check_partial_span_cache_and_order(activations):
             KernelGlue(), functools.partial(ordered_fn, a=1.0, b=4.0))(z))(jnp.ones((3,), jnp.float32))
         assert float(val_ab2[0]) == 9.0
         assert derivatives._cached_span_statement.cache_info().hits > hits_before
+        # `PartitionSpec.unreduced_kind` distinguishes SUM vs MAX unreduced specs (row 21673).
+        spec_sum = jax.sharding.PartitionSpec(
+            unreduced=frozenset({"x"}), unreduced_kind=jax.sharding.UnreducedKind.sum)
+        spec_max = jax.sharding.PartitionSpec(
+            unreduced=frozenset({"x"}), unreduced_kind=jax.sharding.UnreducedKind.max)
+        g_sum = derivatives._pure_function_guard(
+            functools.partial(ordered_fn, spec=spec_sum), library_function)
+        g_max = derivatives._pure_function_guard(
+            functools.partial(ordered_fn, spec=spec_max), library_function)
+        assert g_sum is not None and g_max is not None and g_sum != g_max
+        # Rebinding the module entry invalidates the old function's pure guard (row 21674), and a same-name
+        # reload updates live marked forward and gradient values on a warm span cache (row 21731).
+        v1, g1 = jax.value_and_grad(lambda z: jnp.sum(derivatives.marked(
+            KernelGlue(), functools.partial(ordered_fn, a=1.0, b=4.0))(z)))(one_x)
+        assert float(v1) == 18.0 and float(g1[0]) == 9.0, (v1, g1)
+
+        def _ordered_kw_v2(z, **kw):
+            weight = sum(val * (pos + 1) for pos, val in enumerate(kw.values())) + 10.0
+            return z * weight
+
+        _, ordered_fn_v2 = _frozen_lib_function(order_mod, "ordered_kw", _ordered_kw_v2)
+        assert derivatives._pure_function_guard(
+            functools.partial(ordered_fn, a=1.0), library_function) is None
+        v2, g2 = jax.value_and_grad(lambda z: jnp.sum(derivatives.marked(
+            KernelGlue(), functools.partial(ordered_fn_v2, a=1.0, b=4.0))(z)))(one_x)
+        assert float(v2) == 38.0 and float(g2[0]) == 19.0, (v2, g2)
     finally:
         sys.modules.pop(order_mod, None)
 
@@ -2107,9 +2137,12 @@ def _check_partial_span_cache_and_order(activations):
         derivatives.seal_span(_wrapped, (activations._dispatched_gated,))
         return _wrapped
 
+    # Sealed closures sharing `__code__`, each marked at one input shape on a warm cache: each its own
+    # statement, so each computes with its own scale, the first's again after the second's (row 21713).
     s_one, s_two = _make_sealed(2.0), _make_sealed(5.0)
-    g_one = derivatives._pure_function_guard(functools.partial(s_one), library_function, allow_sealed=True)
-    g_two = derivatives._pure_function_guard(functools.partial(s_two), library_function, allow_sealed=True)
-    assert g_one is not None and g_two is not None and g_one != g_two
-    assert (derivatives._cached_span_statement(functools.partial(s_one), "Protected", g_one)
-            != derivatives._cached_span_statement(functools.partial(s_two), "Protected", g_two))
+    for sealed, scale in ((s_one, 2.0), (s_two, 5.0), (s_one, 2.0)):
+        def spanned(z, sealed=sealed):
+            return derivatives.marked(KernelGlue(), functools.partial(sealed))(z)
+
+        out = jax.jit(spanned)(jnp.ones((2,), jnp.float32))
+        assert float(out[0]) == scale, (scale, out)

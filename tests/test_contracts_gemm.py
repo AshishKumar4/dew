@@ -1441,6 +1441,30 @@ def test_a_combined_grouped_gemm_holds_every_order(kernel, form):
                         plain_fn=plain, taking=BOUND_ORDERS)
 
 
+def test_a_wide_combined_grouped_gemm_sums_its_tangent_in_its_weights_and_initials_width():
+    """A grouped gemm whose combine is kept wide (`combined.Combined.wide`) under float64 routing weights and
+    initial sums its value and its tangent in their accumulator (`combined.combined_dtype`, row 21734): two
+    routes of alike products of four, weighed 1 + 2**-40 and -1 after an initial of one, leave the residual a
+    float32 sum loses, forward and along those directions."""
+    from dew.nn.kernels.combined import Combined
+
+    with jax.enable_x64(new_val=True):
+        order, table = jnp.asarray([0, 1], jnp.int32), jnp.asarray([[0, 1]], jnp.int32)
+        rows, matrices = jnp.ones((2, 4), jnp.float32), jnp.ones((2, 4, 3), jnp.float32)
+        weights = jnp.asarray([[1 + 2.0**-40, -1.0]], jnp.float64)
+        initial = jnp.ones((1, 3), jnp.float64)
+
+        def combined(weights, initial):
+            scales = jax.lax.stop_gradient(weights.ravel()[order])
+            return gemm.gemm(rows, matrices, jnp.asarray([1, 1], jnp.int32), out_dtype=jnp.float32,
+                             scatter=Combined(order, table, weights, scales, initial, wide=True))
+
+        out, tangent = jax.jvp(combined, (weights, initial), (weights, initial))
+        wanted = np.full((1, 3), 1 + 4 * 2.0**-40, np.float64)
+        for each in (out, tangent):
+            np.testing.assert_array_equal(np.asarray(each), wanted)
+
+
 @pytest.mark.parametrize("dtype", ["bfloat16", "float8_e4m3fn"])
 def test_a_narrow_combined_grouped_gemms_rows_matrices_and_route_weights_take_their_gradients(dtype):
     """A `combined.Combined` grouped gemm of bf16 or e4m3 rows and matrices at their own compute, its output

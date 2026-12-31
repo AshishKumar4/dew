@@ -26,7 +26,8 @@ from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
 from dew import _cache, _devices, _facts
-from dew._rime import composites
+from dew._rime.composites import common as rime_common
+from dew._rime.composites.attention import Bias, Dropping, Gate, GateForm, band_dense
 from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_tangents_formed_at
@@ -110,8 +111,6 @@ from .sharding import SCORES, concatenated, sequence_shards, typed_mesh, varying
 from .visibility import window_sides
 
 if TYPE_CHECKING:
-    from dew._rime import composites
-
     from .rope import RimePrologued
 
 AttentionImpl = Literal["auto", "reference", "xla", "cudnn", "triton", "flash", "tpu", "rime",
@@ -184,7 +183,7 @@ class SeparableBias(NamedTuple):
     """An additive bias of a query's term and a key's, `rows[b, h, q] + columns[b, h, k]`, `rows`
     `[B or 1, H or 1, Q]` and `columns` `[B or 1, H or 1, K]`: FoX's cumulative log forget gate at the query
     less the key's (`forgetting_attention`). Rime's attention reads the pair as a query and a key score
-    parameter, the logits adding their sum (`composites.Bias`), so a logit takes their difference and not
+    parameter, the logits adding their sum (`Bias`), so a logit takes their difference and not
     each term's magnitude; every other route takes it written out (`dense`)."""
 
     rows: jax.Array
@@ -215,7 +214,7 @@ class SeparableBias(NamedTuple):
 class BandBias:
     """An additive bias held within a band of `W` keys about each query, `values` `[B or 1, H or 1, Q, W]`: a
     query's column `c` the bias of key `origin + c`, by its `origins` `[B or 1, Q]` int32, every key outside
-    its band biased by nothing, as Rime's attention reads it (`composites.band_dense`): an input-conditioned
+    its band biased by nothing, as Rime's attention reads it (`band_dense`): an input-conditioned
     relative bias (Inkling 2's, `attention_terms.relative_band`) at `Q extent` entries a head, where its
     `[B, H, Q, K]` writing out holds 96 GiB at 32768 keys. Every route takes it written out (`dense`)."""
 
@@ -233,8 +232,8 @@ class BandBias:
         return self.values.dtype
 
     def dense(self, keys: int) -> jax.Array:
-        """The bias written out over `keys`, `[B or 1, H or 1, Q, K]` (`composites.band_dense`)."""
-        return composites.band_dense(self.values, self.origins, jnp.arange(keys, dtype=jnp.int32))
+        """The bias written out over `keys`, `[B or 1, H or 1, Q, K]` (`band_dense`)."""
+        return band_dense(self.values, self.origins, jnp.arange(keys, dtype=jnp.int32))
 
     def placed(self, queries: Placing, keys: Placing) -> "BandBias":
         """Its values' and origins' queries placed by `queries` (`PlacedBias`), of its own kind; its band's
@@ -319,8 +318,7 @@ def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
         # Masks and biases broadcast over [B, H, Q, K]; only the last two
         # dimensions grow, and a padded query row or key column sees nothing.
         def pad_tail(x, fill):
-            return jnp.pad(x, ((0, 0),) * (x.ndim - 2) + ((0, q_pad), (0, kv_pad)),
-                           constant_values=fill)
+            return jnp.pad(x, ((0, 0),) * (x.ndim - 2) + ((0, q_pad), (0, kv_pad)), constant_values=fill)
         mask = None if mask is None else pad_tail(mask, fill=False)
         bias = None if bias is None else pad_tail(bias, 0)
     kv_lengths = key_value_seq_lengths
@@ -611,14 +609,14 @@ def _hooked_output(output_hook: Hook | None, fill) -> bool:
 def _rime_declined(query, key, value, *, causal: bool, sliding_window, bias, dropout: bool, filled: bool,
                    in_key: bool, prologues, output_hook: Hook | None,
                    **operands) -> Callable[[str], str | None]:
-    """Why Rime's planner on a target declines a call's own launches (`composites.verdict`, keyed by the
+    """Why Rime's planner on a target declines a call's own launches (`rime_common.verdict`, keyed by the
     launch itself: what it closes over), asked once for every call alike: `rime_attention` of its operands
     as its dispatch hands Rime's route them (its prologues kept for the launch, `_prologues_kept`; a route
     bias as its band; the output hook the dispatch hands the launch, whose gate it takes; a fill's statics
     and a dropping call's at an abstract seed and its places), forward and, for operands of one batch,
     reverse, traced abstractly in the call's own mesh context, so that each device's launches are planned at
     its shard's shapes and its target's facts. None where the planner takes every one."""
-    from dew._rime import composites
+    from dew._rime.composites import common as rime_common
 
     fill = 0.0 if filled else None
     output = output_hook if _hooked_output(output_hook, fill) else None
@@ -640,7 +638,7 @@ def _rime_declined(query, key, value, *, causal: bool, sliding_window, bias, dro
         out, pull = jax.vjp(attended, query, key, value)
         return out, pull(out)
 
-    return lambda sm: composites.verdict(sm, step, step, query, key, value, seed)
+    return lambda sm: rime_common.verdict(sm, step, step, query, key, value, seed)
 
 
 def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, softcap, segment_ids,
@@ -653,7 +651,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
     causality, window, documents (`segment_ids`, or `CrossDocuments` aligned to their last keys), key lengths
     and starts, block and image groups, and key validity and counted places, with probability dropout at
     `dropout_rate` drawn from `dropout_seed` at the call's global places. A softcap caps each logit; a
-    `bias` is added after it in Rime's form of its terms (`composites.Bias`): one a key's `[B or 1, H or 1, 1,
+    `bias` is added after it in Rime's form of its terms (`Bias`): one a key's `[B or 1, H or 1, 1,
     K]` (ALiBi's, over the keys' logical places), a dense one `[B or 1, H or 1, Q, K]`, a `SeparableBias`'s
     query and key terms (FoX's), a band's values beside their origins; sinks are a logit of no value a head
     or a query and head. A `fill` (`mask_fill`) is every hidden key's logit; a call that hides no key, a
@@ -669,7 +667,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
     sharded sequence axis. An fp32 call declaring IEEE fp32 products (`precision`, stated or the run's)
     computes at the launch's highest precision (`products_precision`).
     """
-    from dew._rime import composites
+    from dew._rime.composites.attention import DecodeCache
     from dew.nn.kernels.hooks import output_hooked_rows, prologued
 
     from . import attention_rime
@@ -714,8 +712,8 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
             return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
         if decoding:
             keyed = in_key and (hooks is None or hooks[1].fn is None)
-            cache = composites.DecodeCache(key, None if keyed else value,
-                                           value_dim=value.shape[-1] if keyed else None)
+            cache = DecodeCache(key, None if keyed else value,
+                                value_dim=value.shape[-1] if keyed else None)
             out = attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap,
                                         precision=precision, gate=launched_gate)
             if gate is not None and launched_gate is None:
@@ -763,33 +761,33 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                       **_bias_sides(bias, query.shape[1], key.shape[1]), **_side_shards(prologues, output))
 
 
-def _rime_dropping(rate: float, seed, places, rows, heads) -> "composites.Dropping | None":
+def _rime_dropping(rate: float, seed, places, rows, heads) -> "Dropping | None":
     """A dropping call's draw on Rime's launch at `rate` from `seed`, at the call's global places: a
     sequence exchange's slice's (`attention_rime.DropPlaces`), else its shard's global `rows` and `heads`."""
-    from dew._rime import composites
+    from dew._rime.composites.attention import Dropping
 
     if seed is not None and places is not None:
-        return composites.Dropping(rate, seed, places.rows, places.heads, places.queries, places.keys)
+        return Dropping(rate, seed, places.rows, places.heads, places.queries, places.keys)
     if seed is not None and rows is not None and heads is not None:
-        return composites.Dropping(rate, seed, rows, heads)
+        return Dropping(rate, seed, rows, heads)
     return None
 
 
-def _rime_bias(bias, rows_bias, columns_bias, band_values, band_origins) -> "composites.Bias | None":
-    """A call's bias in Rime's form of its terms (`composites.Bias`), from its shard's sides
+def _rime_bias(bias, rows_bias, columns_bias, band_values, band_origins) -> "Bias | None":
+    """A call's bias in Rime's form of its terms (`Bias`), from its shard's sides
     (`_bias_sides`): a separable bias's query and key terms, a band's values beside their origins, a key's
     `[B or 1, H or 1, K]` or a dense one."""
-    from dew._rime import composites
+    from dew._rime.composites.attention import Bias
 
     if rows_bias is not None and columns_bias is not None:
-        return composites.Bias("separable", (rows_bias, columns_bias))
+        return Bias("separable", (rows_bias, columns_bias))
     if band_values is not None and band_origins is not None:
-        return composites.Bias("band", (band_values,), band_origins)
+        return Bias("band", (band_values,), band_origins)
     if bias is None:
         return None
     if bias.shape[2] == 1:
-        return composites.Bias("key", (bias[:, :, 0],))
-    return composites.Bias("dense", (bias,))
+        return Bias("key", (bias[:, :, 0],))
+    return Bias("dense", (bias,))
 
 
 def _bias_sides(bias, queries: int, keys: int) -> dict:
@@ -824,7 +822,7 @@ def _values_kept(launched: "RimePrologued", width: int) -> bool:
     return launched.key_rope[1] == "trailing" and spared >= width
 
 
-def _rime_gate(hook: Hook | None) -> composites.Gate | None:
+def _rime_gate(hook: Hook | None) -> Gate | None:
     """An output `hook` as Rime's launch takes it in its epilogue: an output gate (`activations.Gated`, over
     its one side's values, in their own dtype), None for any other."""
     from .activations import Gated
@@ -832,7 +830,7 @@ def _rime_gate(hook: Hook | None) -> composites.Gate | None:
     if hook is None or not isinstance(hook.fn, Gated):
         return None
     (side,) = hook.sides
-    return composites.Gate(side.value, hook.fn.activation)
+    return Gate(side.value, hook.fn.activation)
 
 
 def _sided(hook: Hook, site: str, sides: dict) -> Hook:
@@ -897,8 +895,7 @@ def weighted_values(equation, weights, value, *, precision=None) -> jax.Array:
     split = [jax.typeof(value).sharding.spec, jax.typeof(weights).sharding.spec]
     keys_split = any(len(spec) > axis and spec[axis] is not None
                      for spec, axis in zip(split, (value.ndim - 3, weights.ndim - 1), strict=True))
-    if (value.dtype != jnp.float32 or keys <= VALUE_BLOCK or keys_split
-            or sums_in_float64(weights, value)):
+    if (value.dtype != jnp.float32 or keys <= VALUE_BLOCK or keys_split or sums_in_float64(weights, value)):
         return float32_einsum(equation, weights, value, precision=precision)
 
     def whole(weights, value):
@@ -1425,7 +1422,8 @@ def _scaled_dot_product_attention_body(
         scale_logits, mask_fill: float | None, route: Route | None, deciding: list[Route] | None,
         query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None,
         context_named: bool = False, key_sources: int | None = None):
-    value, in_key = _value_of(query, key, value)
+    _one_head_width_refused(query, key)
+    value, in_key = _value_of(key, value)
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
     # One form of the documents before any placement reads which side each lies on (`query_axes`).
@@ -1517,12 +1515,15 @@ def dispatched_route(query, key, value, **call) -> Route:
     return decided[0]
 
 
-def _value_of(query: jax.Array, key: jax.Array, value) -> tuple[jax.Array, bool]:
-    """A call's value as an array, and whether it was given as its keys' leading columns (`KeyColumns`):
-    then their slice, within the keys' width. Its queries and keys share one head width, which every route's
-    logits contract, refused before any routes (row 21627: a kernel's padding read a narrower key's zeros)."""
+def _one_head_width_refused(query: jax.Array, key: jax.Array) -> None:
+    """Every entry's first read (the body's, the dispatch's): queries and keys of two head widths refused."""
     if query.shape[-1] != key.shape[-1]:
         raise ValueError(f"queries and keys share a head width, not {query.shape[-1]} and {key.shape[-1]}")
+
+
+def _value_of(key: jax.Array, value) -> tuple[jax.Array, bool]:
+    """A call's value as an array, and whether it was given as its keys' leading columns (`KeyColumns`):
+    then their slice, within the keys' width."""
     if not isinstance(value, KeyColumns):
         return value, False
     if not 0 < value.width <= key.shape[-1]:
@@ -1569,7 +1570,7 @@ def _fill_weighed(ran: Callable[..., jax.Array], fill: float, query, key,
         return functools.partial(ran, 'rime', fill)
     if ATTENTION.kernel(BLOCKWISE.name).refused(case) is None:
         def blockwise() -> jax.Array:
-            with composites.meaning():
+            with rime_common.meaning():
                 return ran('rime', fill)
         return blockwise
     return functools.partial(ran, 'reference', fill)
@@ -1696,10 +1697,8 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
 
         from dew._rime.composites.common import xla_passthrough
 
-        out = xla_passthrough(
-            lambda q, k, v, *vis: forward_differentiable(
-                folded, folded_reference, q, k, v, *vis, primal_alone=True),
-            query, key, value, *held)
+        out = xla_passthrough(lambda q, k, v, *vis: forward_differentiable(
+            folded, folded_reference, q, k, v, *vis, primal_alone=True), query, key, value, *held)
     elif implementation == 'xla':
         # Its softmax takes the textbook derivative y (g - sum(y g)) (`jax.softmax_custom_jvp`, which jax
         # ships off), exactly zero for a query that reads one key, as torch's and the reference path's.
@@ -1797,6 +1796,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     An eligible output hook runs in the kernel's epilogue. All other paths apply it once
     after attention, including a call with no tiles.
     """
+    _one_head_width_refused(query, key)
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
@@ -1885,7 +1885,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         call, resolved, (query, key, value, bias, sinks), (*operands, *sides, *kept, *alive), counts,
         operands_of, hook_of, prologues_of, live_of, hooked, causal, parameters))
 
-    with (composites.meaning() if route.kernel == BLOCKWISE.name else contextlib.nullcontext()):
+    with (rime_common.meaning() if route.kernel == BLOCKWISE.name else contextlib.nullcontext()):
         if mask_fill is None:
             out = ran()
         elif resolved == 'reference':
@@ -1968,7 +1968,7 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
     walk = on('rime', fill)
 
     def walked(*arrays):  # Rime's meaning walked a block of keys at a time (`BLOCKWISE`'s), no launch.
-        with composites.meaning():
+        with rime_common.meaning():
             return walk(*arrays)
 
     # Its custom VJP its reverse mode, as measured; Rime's walk its forward mode (an ordinary jvp's).
@@ -2005,8 +2005,7 @@ def _prologues_kept(query, key, prologues: tuple[Hook | None, Hook | None] | Non
         shared = all(extent == 1 for side in pair[1].sides
                      for axis, extent in zip(side.axes, jnp.shape(side.value), strict=True)
                      if axis == "heads")
-        keep = (resolved == 'rime' and fill is None and shared
-                and primal_alone(resolved) is None
+        keep = (resolved == 'rime' and fill is None and shared and primal_alone(resolved) is None
                 and not (_cache.FORWARD_MODE_ATTENTION.value and reverse_only(resolved)))
     if keep:
         return query, key, pair, in_key
@@ -2292,11 +2291,10 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
                and (block_groups is not None or image_groups is not None))
     case = AttentionCase(
         queries=q_len, keys=kv_len, rows=math.prod(query.shape[:-3]), heads=query.shape[-2],
-        kv_heads=key.shape[-2],
         head_dim=query.shape[-1], value_dim=(key if value is None else value).shape[-1],
         dtype=jnp.dtype(query.dtype), key_dtype=jnp.dtype(key.dtype),
         value_dtype=jnp.dtype((key if value is None else value).dtype),
-        causal=bool(causal), window=sliding_window,
+        kv_heads=key.shape[-2], causal=bool(causal), window=sliding_window,
         documents=None if segment_ids is None else 'cross' if cross else 'own',
         aligned=cross and (causal or sliding_window is not None), max_segments=max_segments,
         lengths=key_value_seq_lengths is not None, starts=key_value_seq_starts is not None,
@@ -2321,7 +2319,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         quantized=quantized_rule(sinks is not None, dropout), filled=filled, in_key=in_key,
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
         launch=launched(query, key) if query.ndim == 4 else None,
-        gate=None if (gating := _rime_gate(output_hook)) is None else composites.GateForm.of(gating))
+        gate=None if (gating := _rime_gate(output_hook)) is None else GateForm.of(gating))
     if tpu and case.splash_mask:
         rows, heads, _ = case.launched
         grid = splash_grid(heads, causal, sliding_window, mask, segment_ids,

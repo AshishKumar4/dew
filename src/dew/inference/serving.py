@@ -409,8 +409,8 @@ class Server:
         `prompts`, each a count of tokens or a prompt as `submit` takes it, seated alone and as many as a step
         seats of a burst that fills the server (`serving_sizes.Padding`), prompts of each length in turn.
         Where prompts prefill in a forward of their own (`StepSizes.two_forwards`) it compiles counts between
-        those too, each a quarter of the next: a wave smaller than a burst then runs in a step of about its
-        size, neither a prompt a step nor padded to the burst's.
+        those too, every count of whole prompts, of pieces going on from a prefix's pages each a quarter of
+        the next: a wave smaller than a burst runs in a step of its size, not a prompt a step nor a burst's.
         They read every slot of every row and feed each its widest reachable block, so a step waits on no
         compile, however far its rows draw and however many come together. A step that reads fewer slots, runs
         fewer rows or seats another number compiles behind them once they have spent as long in its place as
@@ -435,9 +435,9 @@ class Server:
         # Each process has read prompts of its own: where these may part from them is `_pieces`' (`reaches`).
         kept = [() if paged is None else paged.boundaries(row) for row in rows]
 
-        def pieces(row: Row, ends: Sequence[int], *, fitted: bool, alone: bool = False) -> dict[Piece, int]:
-            return self._pieces(row, reaches=len(row.prompt) if self.reuses_prefixes else 0, kept=ends,
-                                fitted=fitted, alone=alone)
+        def pieces(row: Row, ends: Sequence[int], **options) -> dict[Piece, int]:
+            reaches = len(row.prompt) if self.reuses_prefixes else 0
+            return self._pieces(row, reaches=reaches, kept=ends, **options)
 
         def admitted(fitted: bool) -> dict[AdmittedSize, Iterable[Held]]:
             """The steps of each prompt's pieces, where `fitted` as serving would cut them in the room the
@@ -465,14 +465,12 @@ class Server:
         judges = 2 if self.sizes.repeatable else 1
         self.programs.judged(size for size in admitted(fitted=False) if size.rows <= judges)
         sizes = admitted(fitted=True)
-        coming: Counter[int] = Counter()
-        if self.sizes.by_width:
-            # How many prompts of a burst that fills an admission, the named in turn, have a piece of each
-            # width.
-            widths = [{piece.width for piece in pieces(row, ends, fitted=True)}
+        coming, whole = Counter[int](), set[Piece]()
+        if self.sizes.two_forwards:
+            # A full burst's prompts (the named in turn) at each width; the pieces prefilling one whole.
+            widths = [{piece.width for piece in pieces(row, ends, fitted=True, whole=whole)}
                       for row, ends in zip(rows, kept, strict=True)]
-            coming.update(width for each in itertools.islice(itertools.cycle(widths), self.admission)
-                          for width in each)
+            coming.update(itertools.chain(*itertools.islice(itertools.cycle(widths), self.admission)))
         fitting: list[AdmittedSize] = []
         for _, more in itertools.groupby(sorted(sizes, key=lambda size: (size[1:], size.rows)),
                                          key=lambda size: size[1:]):
@@ -483,8 +481,9 @@ class Server:
                 if (most := self.programs.fitting(every[::-1])[0]) is not None:
                     counts = {one.rows, most.rows}
                     if self.sizes.two_forwards:
-                        counts |= {padded_count(most.rows >> shift, self.sizes.share)
-                                   for shift in range(0, most.rows.bit_length(), 2)}
+                        # The burst's counts up to the most: each of whole prompts, of pieces every second.
+                        ladder = [size.rows for size in reversed(every) if size.rows <= most.rows]
+                        counts |= set(ladder[::1 if most.piece in whole else 2])
                     fitting += [size for size in every if size.rows in counts]
                 continue
             # As many rows as a step has room for, worked up to from one as a step does.
@@ -629,16 +628,15 @@ class Server:
     def _in_a_burst(self, sizes: list[AdmittedSize], coming: Counter[int]) -> list[AdmittedSize]:
         """Of `sizes`, an admission at each count of rows up to as many prompts as come together, the fewest
         first, those up to the count a step of theirs takes (`_least_lost`): of the prompts of a burst, as
-        many as are `coming` at their width where a step takes one width of them (`StepSizes.bucketed`);
-        each, where they lie in lanes, as `_lanes_taken` chose them."""
+        many as are `coming` at their width where a step takes one width of them (`StepSizes.bucketed`), its
+        steps untimed and able to take them all; each, where they lie in lanes, as `_lanes_taken` chose."""
         if sizes[0].laned:
             return sizes
-        most, width = sizes[-1].rows, sizes[0].piece.width
-        if self.sizes.by_width:
-            most = min(most, max(1, -(-coming[width] // self.groups)))
-        counts, _, _ = self._least_lost([[width] * most], width, drawing=0, counted=sizes[0].counted,
-                                        cuts=False)
-        return [size for size in sizes if size.rows <= counts[0]]
+        width, share = sizes[0].piece.width, self.sizes.share
+        most = (padded_count(max(1, -(-coming[width] // self.groups)), share) if self.sizes.by_width
+                else self._least_lost([[width] * sizes[-1].rows], width, drawing=0, counted=sizes[0].counted,
+                                      cuts=False)[0][0])
+        return [size for size in sizes if size.rows <= most]
 
     def draft_price(self) -> float:
         """What each token of a speculative block past its first adds to a step, as a share of a step of one
@@ -858,13 +856,14 @@ class Server:
                 part.batch = jax.tree.leaves(moving["page"])[0].shape[0]
 
     def _pieces(self, row: Row, *, start: int = 0, reaches: int = 0, kept: Sequence[int] = (),
-                fitted: bool = False, alone: bool = False) -> dict[Piece, int]:
-        """The pieces `row`'s prompt prefills in from its token `start` on, each ending where a step's does
-        (`piece_end`), at the boundaries `kept` past which its state is kept among them
-        (`PagedRows.boundaries`), and, where pages computed before may hold any of its tokens up to `reaches`,
-        from each page's end there, and to each where it may part from them (`Pages.parting`); each size by
-        its earliest end, which tells whether a piece may run alone (`Dense.alone`). Each is cut, where
-        `fitted`, to what the devices have room for now of the step that runs it, `alone` where it may."""
+                fitted: bool = False, alone: bool = False, whole: set[Piece] | None = None
+                ) -> dict[Piece, int]:
+        """The pieces `row`'s prompt prefills in from token `start` on, each ending where a step's does
+        (`piece_end`), at the boundaries `kept` past which its state is kept (`PagedRows.boundaries`), and,
+        where pages computed before may hold any of its tokens up to `reaches`, from each page's end there and
+        to each where it may part from them (`Pages.parting`); each size by its earliest end, which tells
+        whether a piece may run alone (`Dense.alone`), each cut, where `fitted`, to the room the devices have
+        for its step, `alone` where it may; those from its first token to its end (a replay's) in `whole`."""
         length, rows, spans = self.sizes.replay_extent(len(row.prompt)), self.rows, group_spans(row.groups)
         if length > len(row.prompt) and reaches:
             # On replay, any later page can end a prefix or keep its state. The original prompt's
@@ -881,6 +880,11 @@ class Server:
 
         pieces: dict[Piece, int] = {}
 
+        def held(piece: Piece, begin: int, end: int) -> None:
+            pieces[piece] = min(pieces.get(piece, end), end)
+            if whole is not None and begin == 0 and end >= len(row.prompt):
+                whole.add(piece)
+
         def sized(begin: int, ends: Callable[..., int]) -> int:
             end, pad = ends(), rows.chunk or 0
             while True:
@@ -889,7 +893,7 @@ class Server:
                                     alone and self.sizes.alone(drawing=False, final=end == length))
                 fits, known, _ = self.programs.fitting([size]) if fitted else (size, {}, None)
                 if fits is not None or (cut := shorter(size, ends(cut=1) - begin, known)) is None:
-                    pieces[piece] = min(pieces.get(piece, end), end)
+                    held(piece, begin, end)
                     return end
                 pad = cut_piece(ends, begin, end, cut)
                 end = ends(cut=pad)
@@ -905,15 +909,14 @@ class Server:
             boundary = ((begin // stride + 1) * stride if page else max(begin + 1, len(row.prompt)))
             while boundary < end:
                 piece = self.sizes.piece([(begin, boundary, rows.chunk or 0)])
-                if pieces.get(piece, length) > boundary:
-                    if page:
-                        part = ends(begin, (boundary,))
-                        if part() != boundary:  # A group of tokens spans this boundary.
-                            boundary += stride
-                            continue
-                        sized(begin, part)
-                    else:
-                        pieces[piece] = boundary
+                if not page:
+                    held(piece, begin, boundary)
+                elif pieces.get(piece, length) > boundary:
+                    part = ends(begin, (boundary,))
+                    if part() != boundary:  # A group of tokens spans this boundary.
+                        boundary += stride
+                        continue
+                    sized(begin, part)
                 through = min(begin + piece.width, piece.slots or end)
                 boundary = (through // stride + 1) * stride
 

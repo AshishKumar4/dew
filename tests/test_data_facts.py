@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any, NamedTuple, TypedDict
 
 import pytest
+import typing_extensions
 
 from dew.data import Files, Loading, Memory, mix
 from dew.data.compile import compile
@@ -324,6 +325,28 @@ def test_a_view_over_a_raw_parquet_store_states_its_asked_facts_reading_no_schem
 
 
 
+class _Stating(Memory):
+    """Rows held in memory that state their count, their texts' length and a scalar label, as a store does
+    (`dew.data.pipeline.Stated`)."""
+
+    def stated(self):
+        return {"rows": len(self.values), "fields": {"text": [len(self.values[0]["text"])], "label": []}}
+
+
+def test_a_join_of_stores_states_the_fields_a_join_of_their_chains_states():
+    """Two stores of texts of two lengths beside a scalar label: their join as one store (`Concatenate`)
+    states the fields a join of their chains states, the label of its shape and the text of none, their
+    counts added (row 21723: the store join stated no field at all where one field's shapes differed)."""
+    from dew.data import concat
+    from dew.data.facts import UNSHAPED, folded
+
+    short = _Stating([{"text": [1, 2], "label": 0} for _ in range(3)], identity="short")
+    long = _Stating([{"text": [1, 2, 3, 4], "label": 1} for _ in range(5)], identity="long")
+    stores, chains = folded(concat([short, long])), folded(concat([Pipeline(short), Pipeline(long)]))
+    held = [(facts.get("fields"), facts.get(UNSHAPED), facts.get("rows")) for facts in (stores, chains)]
+    assert held == [({"label": []}, ["text"], 8)] * 2, held
+
+
 def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time(tmp_path):
     shared = counted_file(tmp_path)
     parts = [Pipeline(Concatenate((shared, Memory([{"x": 10 + index} for index in range(6)], identity=name))))
@@ -510,6 +533,11 @@ class TypedLabel(TypedDict):
     weight: int
 
 
+class ExtendedLabel(typing_extensions.TypedDict):
+    label: int
+    weight: int
+
+
 @dataclasses.dataclass(frozen=True)
 class DataLabel:
     label: int
@@ -529,18 +557,25 @@ class TypedRecord:
 
 
 @dataclasses.dataclass(frozen=True)
+class ExtendedRecord:
+    def __call__(self, row):
+        return {"x": row["x"] + ExtendedLabel(label=2, weight=5)["label"]}
+
+
+@dataclasses.dataclass(frozen=True)
 class DataRecord:
     def __call__(self, row):
         return {"x": row["x"] + DataLabel(2, 5).label}
 
 
-@pytest.mark.parametrize("step", [NamedRecord, TypedRecord, DataRecord])
+@pytest.mark.parametrize("step", [NamedRecord, TypedRecord, ExtendedRecord, DataRecord])
 def test_a_step_making_a_record_of_a_class_its_annotations_declare_resumes_exactly(step):
     """A step that makes a record of a class whose annotations declare its fields, a named tuple, a typed
-    dict or a dataclass, resumes exactly where its read was saved, on Python 3.12 and 3.14 alike: on 3.14 the
-    provider a library made around the class body's annotations is Python's machinery, as 3.12's
-    `__annotations__` is (row 21653: a named tuple's provider was read as the program's code, the namespace
-    of its class body walked and its cell refused, so the step had no identity on 3.14)."""
+    dict, `typing_extensions`'s typed dict or a dataclass, resumes exactly where its read was saved, on Python
+    3.12 and 3.14 alike: on 3.14 the provider a library made around the class body's annotations is Python's
+    machinery, as 3.12's `__annotations__` is (row 21653: a named tuple's provider was read as the program's
+    code, the namespace of its class body walked and its cell refused, so the step had no identity on 3.14;
+    row 21677: so was `typing_extensions`'s own provider)."""
     _label_resume(step(), step(), 2, [])
 
 

@@ -93,7 +93,7 @@ def test_an_nvfp4_matrix_holds_its_codes_in_their_own_depth_order():
     # NVFP4, ternary, and window packings share Rime's single validated Packing codec (row 20652).
     import rime as _rime
 
-    from dew._rime.composites import packing
+    from dew._rime.composites.gemm import packing
     from dew.nn.kernels._gemm.ternary import TERNARY_PACKING
     from dew.nn.kernels._gemm.window import WINDOW_PACKING
 
@@ -349,6 +349,66 @@ def test_a_layer_decoding_its_packed_kernel_holds_it_packed_across_its_derivativ
         saved = [aval for aval in saved_past_arguments(product, rows)
                  if aval.size >= depth * 64 and jnp.dtype(aval.dtype).itemsize > 1]
         assert not saved, (read, saved)
+
+
+STACKED_HELD = {
+    "window": formats.Bf16Window.of,
+    "fp8": lambda bank: formats.Fp8Bank(np.swapaxes(bank, -1, -2).astype(ml_dtypes.float8_e4m3fn),
+                                        np.ones((*bank.shape[:-2], bank.shape[-2] // 128, bank.shape[-1]),
+                                                np.float32)),
+    "mxfp8": lambda bank: formats.MxFp8Bank.of(bank.astype(np.float32)),
+}
+"""Each packed format a call at a layer holds (`declared.held_gemm`), of a layer's integer bank `[groups,
+depth, width]`, exactly: a window under fp32 rows, which its window product does not take, an FP8 release's
+or an MXFP8 bank's under bf16 rows."""
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("fmt", STACKED_HELD)
+def test_a_stacked_packed_matrix_at_a_layer_decodes_that_layers_matrices_alone(fmt):
+    """`gemm.gemm` of a stack of packed matrices at `layer` whose own product does not take the call
+    (`STACKED_HELD`) reads that layer's first matrices, one a group, as the stack of their weights does at it
+    (`grouped_rows.layer_matrices`), its paired stack's alike and as it lies beside them, the matrices not
+    square, forward and back, and decodes those alone, never the stack (row 21685): compiled for a B300
+    (`sm103`, compile-only), forward and backward, no instruction but the given stack holds as many values as
+    it holds weights."""
+    from dew.telemetry import hlo
+
+    layers, groups, depth, width = 8, 3, 256, 128
+    sizes, at = jnp.asarray([4, 2], jnp.int32), jnp.int32(5)
+    weights = _ints(21685, layers, groups, depth, width, dtype=jnp.bfloat16)
+    # A scanned load's stack: each layer's bank encoded alone, its planes stacked.
+    matrix = jax.tree.map(lambda *planes: np.stack(planes), *(
+        STACKED_HELD[fmt](np.asarray(bank)) for bank in weights))
+    rows = _ints(21686, 6, depth, dtype=jnp.float32 if fmt == "window" else jnp.bfloat16)
+    pair = _ints(21687, layers, groups, depth, width, dtype=jnp.bfloat16)
+    cotangents = (_ints(21688, 6, width), _ints(21689, 6, width))
+
+    def product(rows, matrix):
+        return gemm.gemm(rows, matrix, sizes, layer=at, out_dtype=jnp.float32)
+
+    def paired(rows, pair, matrix):
+        return gemm.gemm(rows, matrix, sizes, paired=pair, layer=at, out_dtype=jnp.float32,
+                         out_dtypes=(jnp.float32, jnp.float32))
+
+    def pulled(matrix):
+        out, pull = jax.vjp(functools.partial(paired, matrix=matrix), rows, pair)
+        return out, pull(cotangents)
+
+    np.testing.assert_array_equal(np.asarray(product(rows, matrix)), np.asarray(product(rows, weights)))
+    jax.tree.map(np.testing.assert_array_equal, pulled(matrix), pulled(weights))
+
+    def step(rows, matrix):
+        return jax.grad(lambda rows: jnp.sum(product(rows, matrix)))(rows)
+
+    planes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), np.asarray(leaf).dtype), matrix)
+    given = (jax.ShapeDtypeStruct(rows.shape, rows.dtype), planes)
+    with generation.chosen(grouped_matmul="xla"):
+        compiled = lowered_for(step, given, "sm103").compile()
+    module, = hlo.compiled_modules(compiled)
+    stack = layers * groups * depth * width
+    assert not [op.name for op in hlo.instructions(module)
+                if op.opcode != "parameter" and np.prod(op.proto.shape.dimensions) >= stack]
 
 
 @pytest.mark.parametrize("fmt", ["fp8", "mxfp8"])
@@ -1239,7 +1299,7 @@ def an_nvfp4_launch_writes_its_quantizers_bytes() -> None:
     got_vec = formats.NvFp4Block.packed(codes_v, scales_v, want_vec.scale)
     for a, b in ((got_vec.codes, want_vec.codes), (got_vec.scales, want_vec.scales)):
         np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-    from dew._rime.composites import planned
+    from dew._rime.composites.common import planned
 
     with generation.assumed("sm103"), planned("sm_103a") as vec_verdicts:
         jax.eval_shape(lambda v: formats.NvFp4Block.quantized(v, slices=(0, 0, 1)), vec)
@@ -1279,7 +1339,7 @@ def test_nvfp4_scales_follow_the_product_that_reads_them(sliced):
                   if eq.params.get("name") == "rime.block_quantize"]
         assert len(bq_eqs) == expected_bq, [eq.params.get("attributes") for eq in bq_eqs]
         if sliced:
-            from dew._rime.composites import planned
+            from dew._rime.composites.common import planned
 
             with jax.default_device(devices[0]), generation.assumed("sm103"), planned("sm_103a") as verdicts:
                 jax.eval_shape(step, *operands)

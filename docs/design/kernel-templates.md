@@ -237,7 +237,7 @@ rows composites own the standalone launch: the norms (`rime.row_norm_fwd`/`_bwd`
 elementwise row program (`rime.row_map`, an entrywise prologue's pullback). A consumer supplies the
 element program and its rounding points; each composite's decomposition is the launch's meaning.
 
-**From a call to a launch.** `dew._rime.composites.launch` captures the callable, its operands as
+**From a call to a launch.** `dew._rime.composites.common.launch` captures the callable, its operands as
 abstract shapes and dtypes, and its static attributes. The planner sees one shard's work. The
 decomposition defines the results and gives the compiler a portable computation. The native contract
 includes operand order, result shapes and dtypes, aliases and any outputs that must start at zero.

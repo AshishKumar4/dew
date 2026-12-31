@@ -15,7 +15,7 @@ from flax import linen as nn
 from jax.ad_checkpoint import checkpoint_name
 from jax.typing import DTypeLike
 
-from dew._rime import composites
+from dew._rime.composites import attention as rime_attention
 from dew.layout import Coordinates
 from dew.mesh import logical_spec
 from dew.nn import attention_rime
@@ -35,7 +35,6 @@ from dew.nn.attention_masks import (
     KeyBits,
     alibi_bias,
     causal_attention_mask,
-    chunk_mask,
     key_spans,
     max_attention_logits,
     repeat_kv_heads,
@@ -64,9 +63,7 @@ from dew.nn.inputs import (
     coordinates_of,
     counted_places,
     document_reach,
-    fork_runs,
     fork_slots,
-    intersected_runs,
 )
 from dew.nn.inspection import QK
 from dew.nn.joined import members_apart, projected_output, side_by_side_group
@@ -106,6 +103,13 @@ from dew.nn.kv_cache import (
 from dew.nn.local_attention import local_attention
 from dew.nn.mixer_base import MixerBase, MixerContext, PassKV
 from dew.nn.mixers import pass_keys
+from dew.nn.mixers.visible_keys import (
+    call_visibility,
+    dense_visibility,
+    fork_anchor,
+    group_fields,
+    keys_valid,
+)
 from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm, RmsRead
 from dew.nn.paged_entries import GroupedRows, PagedEntries
@@ -145,7 +149,6 @@ from dew.nn.sharding import (
 )
 from dew.nn.short_conv_site import ShortConvs, ShortConvSite
 from dew.nn.value_experts import RoutedValues
-from dew.nn.visibility import windowed
 
 
 def temperature_scale(positions, floor_scale: float, attn_scale: float, *, dtype: DTypeLike):
@@ -201,18 +204,6 @@ def mixed_attention_refusal(ctx: MixerContext, *, alibi: bool, relative_bias: bo
     return None if not named else ", ".join(named)
 
 
-def _keys_valid(metadata: AttentionMetadata | None, batch: int, keys: int, *, cached: bool = False
-                ) -> jax.Array | None:
-    """Validate and return `metadata.key_valid` as boolean `[B, keys]`, or None; a `cached` call's over its
-    cache's slots, those of its `keys` it reaches (`kv_cache.within_reach`)."""
-    if metadata is None or metadata.key_valid is None:
-        return None
-    valid = jnp.asarray(within_reach(metadata.key_valid, keys) if cached else metadata.key_valid)
-    if valid.shape != (batch, keys) or valid.dtype != jnp.bool_:
-        raise ValueError("attention_key_valid must be boolean [B, keys]")
-    return valid
-
-
 def _splits_heads(heads: jax.Array, axes: LogicalAxes) -> bool:
     """Whether a mesh axis splits `heads` `[B, S, heads, D]` along its heads: an Explicit one its type places
     there (`explicit_spec`), or an Auto one its constraint does (`logical_spec` over the Auto axes,
@@ -228,119 +219,14 @@ class _Groups(NamedTuple):
     image_groups: jax.Array | None = None
 
 
-def group_fields(causal: bool, *, images: bool, blocks: bool) -> tuple[str, ...]:
-    """`AttentionMetadata` bidirectional group field names read by a causal layer."""
-    return tuple(name for name, reads in (("image_groups", images), ("block_groups", blocks))
-                 if reads and causal)
+class _Beside(NamedTuple):
+    """What a call's query projection ran beside it (`CausalSelfAttention._query`), each its projection's
+    output where the selector joined it to the query's launch, else None for its reader to make: the
+    indexer's projection, the relative bias's states and the projected sinks."""
 
-
-class CallVisibility(NamedTuple):
-    """Explicit per-call visibility (pairwise mask, key runs, or forks) overriding default causality."""
-
-    mask: jax.Array | None
-    runs: jax.Array | None
-    window: int | None
-    key_places: jax.Array
-    query_places: jax.Array | None = None
-    valid: jax.Array | None = None
-
-
-def call_visibility(metadata: AttentionMetadata, rotary_positions, *, batch: int, queries: int, keys: int,
-                    key_places, sliding_window: int | None, cached: bool = False,
-                    anchor: tuple[jax.Array, jax.Array] | None = None,
-                    groups: tuple[str, ...] = ()) -> CallVisibility | None:
-    """Resolve call-level pairwise mask, key runs, or fork runs (intersected with sliding window)."""
-    forked = fork_runs(metadata, batch, queries, anchor if cached else None, groups)
-    if metadata.pairwise_mask is None and metadata.key_runs is None and forked is None:
-        # A validity alone hides its keys from the layer's own visibility (`_masking`), no call's.
-        return None
-    key_positions, pairwise = metadata.key_positions, metadata.pairwise_mask
-    if cached:
-        # A caller states them over its cache's slots, of which the call may read its rows' first alone.
-        key_positions, pairwise = jax.tree.map(lambda held: within_reach(held, keys),
-                                               (key_positions, pairwise))
-    valid = _keys_valid(metadata, batch, keys, cached=cached)
-    if key_positions is not None and key_positions.shape != (batch, keys):
-        raise ValueError("attention_key_positions must be [B, keys]")
-    if forked is not None and cached and sliding_window is not None and key_positions is None:
-        # A windowed layer reads its cached keys at their places, which forks derive (`fork_key_places`).
-        assert anchor is not None, "a cached call over forks follows its row's cache"
-        key_positions = fork_key_places(metadata, rotary_positions, anchor[0], batch, queries, keys)
-    # A cached call's queries are not its keys: they are read at their rotary positions.
-    query_places = jnp.broadcast_to(jnp.asarray(rotary_positions), (batch, queries)) if cached else None
-    runs = None
-    if metadata.key_runs is not None:
-        runs = jnp.asarray(metadata.key_runs)
-        if runs.ndim != 4 or runs.shape[:2] != (batch, queries) or runs.shape[-1] != 2:
-            raise ValueError("attention_key_runs must be [B, queries, R, 2]")
-    if forked is not None:
-        runs = forked if runs is None else intersected_runs(forked, runs)
-        if not cached and metadata.valid is not None:
-            # An uncached call's keys are its tokens: its forks read its real ones alone.
-            real = jnp.asarray(metadata.valid, bool)
-            valid = real if valid is None else real & jnp.asarray(valid, bool)
-    if pairwise is not None:
-        pairwise = jnp.asarray(pairwise)
-        if pairwise.shape != (batch, queries, keys) or pairwise.dtype != jnp.bool_:
-            raise ValueError("attention_pairwise_mask must be boolean [B, queries, keys]")
-        # The caller's visibility, its key validity beside it: a later pass counts its window over what the
-        # query's ancestry reaches before the validity hides a key (`pass_keys.windowed`), as over runs.
-        mask = pairwise[:, None]
-        if forked is not None:
-            mask = mask & visibility_mask(queries, keys, causal=False, sliding_window=None, key_runs=runs)
-        if sliding_window is not None and (key_positions is not None or (forked is not None and not cached)):
-            query_positions = jnp.broadcast_to(jnp.asarray(rotary_positions), (batch, queries))
-            places = jnp.broadcast_to(jnp.asarray(key_places if key_positions is None else key_positions),
-                                      (batch, keys))
-            mask = mask & windowed(query_positions[:, :, None], places[:, None, :], sliding_window,
-                                   causal=False)[:, None]
-        return CallVisibility(mask, None, None, key_places if key_positions is None else key_positions,
-                              query_places, valid)
-    window = sliding_window if key_positions is not None or (forked is not None and not cached) else None
-    key_places = key_places if key_positions is None else key_positions
-    return CallVisibility(None, runs, window, key_places, query_places, valid)
-
-
-def fork_key_places(metadata: AttentionMetadata, rotary_positions, first: jax.Array, batch: int,
-                    queries: int, keys: int) -> jax.Array:
-    """Per-cache-slot positions `[B, keys]` for a windowed cached call over forks."""
-    positions = jnp.broadcast_to(jnp.asarray(rotary_positions, jnp.int32), (batch, queries))
-    written = fork_slots(metadata, batch, queries, first)
-    real = written >= 0
-    slots = jnp.arange(keys, dtype=jnp.int32)[None, :]
-    root = jnp.min(jnp.where(real, positions, jnp.iinfo(jnp.int32).max), axis=-1, keepdims=True)
-    rows = jnp.arange(batch)[:, None]
-    cached = root - first[:, None] + slots
-    held = cached.at[rows, jnp.where(real, written, keys)].set(positions, mode="drop")
-    return held.astype(jnp.int32)
-
-
-def fork_anchor(written: jax.Array, documents: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Return `(first_written_slot, continued_document_start_slot)` `[B]` each for cached fork calls."""
-    keys = documents.shape[-1]
-    written = jnp.asarray(written, jnp.int32)
-    first = jnp.min(jnp.where(written >= 0, written, keys), axis=-1)
-    slots = jnp.arange(keys, dtype=jnp.int32)[None, :]
-    before = slots < first[:, None]
-    # The row's last cached document, which the call's first continues (`Append.documents`).
-    continued = jnp.max(jnp.where(before, documents, 0), axis=-1, keepdims=True)
-    start = jnp.min(jnp.where(before & (documents == continued) & (continued > 0), slots, first[:, None]),
-                    axis=-1)
-    return first, start
-
-
-def dense_visibility(mask, documents, causal: bool, window: int | None, valid, runs, places, key_places,
-                     queries: int, keys: int, chunk: int | None, *, block_groups=None,
-                     image_groups=None, query_slots=None) -> jax.Array:
-    """Materialize `[B, 1, queries, keys]` visibility mask, intersecting optional `chunk` blocks: a call's
-    own places (`places`) count its keys where they are its queries, a cached call's keys theirs
-    (`key_places`, its cache's slots past its queries)."""
-    own = places if queries == keys else (places, key_places)
-    counted = (places, key_places) if runs is not None else None if valid is None else own
-    seen = visibility_mask(queries, keys, causal, window, mask, documents, block_groups=block_groups,
-                           image_groups=image_groups, key_valid=valid, key_runs=runs, places=counted,
-                           query_slots=query_slots)
-    return seen if chunk is None else seen & chunk_mask(places, key_places, chunk)
+    indexed: jax.Array | None = None
+    relative: jax.Array | None = None
+    sinks: jax.Array | None = None
 
 
 class _Masking(NamedTuple):
@@ -374,7 +260,7 @@ class _Masking(NamedTuple):
     sources: int | None = None
     """How many of `key`, the first, lie in a source of their own (a looped block's first pass's,
     `pass_keys.sources`), every run within one (`scaled_dot_product_attention`'s `key_sources`)."""
-    carried: composites.Carried | None = None
+    carried: rime_attention.Carried | None = None
     """A later pass's cached step's own keys of its window as the softmax's state before its first pass's
     store's first key, which its decode starts from where the store lies (`pass_keys.cached`)."""
 
@@ -1042,9 +928,15 @@ class CausalSelfAttention(nn.Module):
         deferred = self._defers(decode, kv_store, local)
         together = decode and S == 1 and self._norms_together()
         normed = not (deferred or together)
-        query, gate, projected_kv, indexed_raw = self._query(
+        # A mixed step's attention reads neither the sinks nor the bias of its own projections here.
+        mixed = (attention_metadata if decode and attention_metadata is not None
+                 and attention_metadata.admitted is not None else None)
+        query, gate, projected_kv, beside = self._query(
             x, sites=call.site_inputs, normed=normed,
-            index=self._joins_indexer(kv_store, call.site_inputs, decode, S))
+            index=self._joins_indexer(kv_store, call.site_inputs, decode, S),
+            relative=mixed is None and not local and self.relative_bias is not None,
+            sinks=mixed is None and self.projected_sinks)
+        indexed_raw = beside.indexed
         reference = call.reference
         if reference is not None:
             # The reference's queries, through the same projection, norms (`_step_normed`'s too) and rotation,
@@ -1085,20 +977,20 @@ class CausalSelfAttention(nn.Module):
         shared, key, prologues = pass_keys.published(self, kv_store, key, value, counted, positions,
                                                      segment_ids, prologues, decode, append,
                                                      attention_metadata)
-        if decode and attention_metadata is not None and attention_metadata.admitted is not None:
-            attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
+        if mixed is not None:
+            attention = self._mixed_attended(query, key, value, positions, mixed, x=x,
                                              rotary_positions=rotary_positions,
                                              key_input=(call.site_inputs or {}).get('k'), kv_store=kv_store,
                                              indexed_raw=indexed_raw)
             return project(attention, gate, B, S, own_value, progress)
-        sinks = self._call_sinks(x, paired=reference is not None)
+        sinks = self._call_sinks(x, paired=reference is not None, projected=beside.sinks)
         if local and shared is None:
             attention = checkpoint_name(local_attention(
                 query, key, value, window=self.ctx.sliding_window, chunk=self.ctx.attention_chunk,
                 places=None if logical_positions is None else counted, segment_ids=segment_ids,
                 max_segments=None if segment_ids is None else tokens.max_segments,
                 valid=tokens.valid, right_padded=tokens.right_padded,
-                key_valid=_keys_valid(attention_metadata, B, S),
+                key_valid=keys_valid(attention_metadata, B, S),
                 dtype=self.ctx.dtype, precision=self.ctx.precision,
                 force_fp32_for_softmax=self.ctx.force_fp32_for_softmax, sinks=sinks,
                 softcap=self.ctx.attn_logit_softcap), Residual.CONTEXT)
@@ -1124,7 +1016,7 @@ class CausalSelfAttention(nn.Module):
                                    and shared is None and not (self.ctx.attention_dropout_rate and train)
                                    and self._lists(masking, append.store, attention_metadata))
         bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, in_turn,
-                                paired=reference is not None, shared=shared)
+                                paired=reference is not None, shared=shared, projected=beside.relative)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
         # double: it is applied past their difference (`_referenced`).
         apart = self.exclusive_self_attention and own_value is not None
@@ -1135,10 +1027,11 @@ class CausalSelfAttention(nn.Module):
         return project(self._referenced(attention, reference), None if taken is not None else gate, B, S,
                        own_value, progress)
 
-    def _call_sinks(self, x, *, paired: bool) -> jax.Array | None:
-        """The call's sinks: projected from its input, else the layer's, each head's beside its reference
-        pair's where `paired`."""
-        sinks = self.sink_proj(x).astype(at_least_fp32(x.dtype)) if self.projected_sinks else self.sinks
+    def _call_sinks(self, x, *, paired: bool, projected: jax.Array | None = None) -> jax.Array | None:
+        """The call's sinks: projected from its input (`projected` where the query's launch made them,
+        `_query`), else the layer's, each head's beside its reference pair's where `paired`."""
+        made = (self.sink_proj(x) if projected is None else projected) if self.projected_sinks else None
+        sinks = self.sinks if made is None else made.astype(at_least_fp32(x.dtype))
         return paired_heads(sinks, sinks, axis=-1) if paired and sinks is not None else sinks
 
     def _placed_heads(self, query, key, value, positions, places, rotary_positions, tokens, deferred: bool,
@@ -1180,10 +1073,12 @@ class CausalSelfAttention(nn.Module):
 
     def _logit_bias(self, x, masking: _Masking, positions, places, counted,
                     attention_metadata: AttentionMetadata | None, decode: bool, in_turn: bool, *,
-                    paired: bool = False, shared: PassKV | pass_keys.OwnWindow | None = None):
-        """ALiBi, the caller's position_bias and a relative bias, over a later pass's two sources where it
-        reads its first pass's keys (`shared`, `pass_keys.both`), a paired head's its pair's (`paired`): a
-        cached call's each key at its slot of its first pass's store (`masking.key_places`). A relative bias
+                    paired: bool = False, shared: PassKV | pass_keys.OwnWindow | None = None,
+                    projected: jax.Array | None = None):
+        """ALiBi, the caller's position_bias and a relative bias (its states `projected` where the query's
+        launch made them, `_query`), over a later pass's two sources where it reads its first pass's keys
+        (`shared`, `pass_keys.both`), a paired head's its pair's (`paired`): a cached call's each key at its
+        slot of its first pass's store (`masking.key_places`). A relative bias
         alone over one source is `RelativeTerms` (a band reads a query's own key at its index) where the call
         is one work list (`_lists`), or its queries (a decode step's, ones `in_turn`) lie among more keys
         than a band holds and no QK-Clip max is sown."""
@@ -1208,7 +1103,8 @@ class CausalSelfAttention(nn.Module):
         else:
             raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
                              f"{keys} keys are not its {length} tokens")
-        states = self.relative(x).reshape(batch, length, self.ctx.num_heads, spec.rank)
+        states = (self.relative(x) if projected is None else projected).reshape(
+            batch, length, self.ctx.num_heads, spec.rank)
         states = (clipped(states, spec.clip, 1e-6, self.relative_scale) if spec.clip is not None
                   else (states.astype(jnp.float32) * self.relative_scale).astype(states.dtype))
         if spec.temperature:
@@ -1234,11 +1130,20 @@ class CausalSelfAttention(nn.Module):
         return ('q', 'k') if self.ctx.k_eq_v else ('q', 'k', 'v')
 
     def _query(self, x, keys: bool = True, sites: Mapping[str, jax.Array] | None = None,
-               normed: bool = True, *, index: bool = False, need_gate: bool = True):
-        """Project and norm query heads, optional output gate, and optional packed/fused `(key, value)`."""
+               normed: bool = True, *, index: bool = False, need_gate: bool = True, relative: bool = False,
+               sinks: bool = False):
+        """Project and norm query heads, optional output gate, and optional packed/fused `(key, value)`;
+        beside them (`_Beside`), the indexer's projection where `index` asks it, and the relative bias's
+        states and the projected sinks where the call reads them (`relative`, `sinks`), each of the input
+        projections one launch where the selector joins them side by side (`side_by_side_group`), else each
+        made where it is read."""
         B, S, _ = x.shape
         own_gate = need_gate and self.ctx.output_gate and self.gate_projection != 'query'
         extras = ((self.gate_proj,) if own_gate else ()) + ((self.indexer.index_qk_proj,) if index else ())
+        # The bias's states and the sinks join a launch the query's projections share already: beside one
+        # projection alone (a packed one's) they would make a join of their own, which a run's kernels may
+        # refuse where its projection alone was taken (row 21696).
+        terms = ((self.relative,) if relative else ()) + ((self.sink_proj,) if sinks else ())
         projected_kv = joined = None
         group = self._group()
         if group is not None and self._packed():
@@ -1259,13 +1164,18 @@ class CausalSelfAttention(nn.Module):
             base = ((self.q_proj, self.k_proj, self.v_proj) if same and group is not None
                     else (self.q_proj, self.k_proj) if same and not self.ctx.kv_shared and self.ctx.k_eq_v
                     else (self.q_proj,))
-            joined = side_by_side_group(base, extras, x)
+            joined = side_by_side_group(base, extras + (terms if len(base) > 1 else ()), x)
             projected = self.q_proj(x) if joined is None else joined[id(self.q_proj)]
             if joined is not None and len(base) > 1:
                 second = self.v_proj if len(base) == 3 else self.k_proj
                 projected_kv = (joined[id(self.k_proj)], joined[id(second)])
-        gate_raw = None if joined is None or not own_gate else joined.get(id(self.gate_proj))
-        indexed_raw = None if joined is None or not index else joined.get(id(self.indexer.index_qk_proj))
+
+        def held(projection: nn.Module) -> jax.Array | None:
+            return None if joined is None else joined.get(id(projection))
+
+        gate_raw = held(self.gate_proj) if own_gate else None
+        beside = _Beside(held(self.indexer.index_qk_proj) if index else None,
+                         held(self.relative) if relative else None, held(self.sink_proj) if sinks else None)
         projected = checkpoint_name(projected, Residual.Q_PROJ)
         if self._whole_norm:
             projected = self.q_norm(projected)
@@ -1286,7 +1196,7 @@ class CausalSelfAttention(nn.Module):
             query = clipped(query, self.qk_clip.threshold, self.qk_clip.eps,
                             self.q_clip_scale if self.qk_clip.query_scale else None)
         # o_proj's sum returns to the residual placement in the block.
-        return constrain(query, HEADS), gate, projected_kv, indexed_raw
+        return constrain(query, HEADS), gate, projected_kv, beside
 
     @property
     def reads_context(self) -> bool:
@@ -1509,7 +1419,7 @@ class CausalSelfAttention(nn.Module):
             query_slots = None if anchor is None else fork_slots(attention_metadata, B, S, anchor[0])
             groups = (_Groups(block_groups=groups.block_groups)
                       if not decode or query_slots is not None else _Groups())
-        elif (key_valid := _keys_valid(attention_metadata, B, key.shape[-3], cached=decode)) is not None:
+        elif (key_valid := keys_valid(attention_metadata, B, key.shape[-3], cached=decode)) is not None:
             if mask is not None:
                 mask, implementation = mask & key_valid[:, None, None, :], masked()
             else:
@@ -2014,7 +1924,7 @@ class CausalSelfAttention(nn.Module):
                      dense_kv: tuple[jax.Array, jax.Array] | Callable[[], tuple[jax.Array, jax.Array]],
                      paged_reads: jax.Array, dense_reads: jax.Array, starts, sinks,
                      route: tuple[Route | None, Route | None] | None = None, gate=None, at=None,
-                     carried: composites.Carried | None = None) -> jax.Array:
+                     carried: rime_attention.Carried | None = None) -> jax.Array:
         """Run one decode step through a paged kernel when available, else gathered `_decode_attention`,
         its output gated by `gate` where given: the gathered call's template takes it (`output_hook`), the
         paged kernel's output after it. Given `at` `[rows, S, K]`, a row's S queries each read slots of their

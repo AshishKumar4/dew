@@ -910,7 +910,7 @@ def narrowed(tree: Mapping, selection: Mapping) -> dict:
             if not isinstance(value, Mapping):
                 raise ValueError(f"selection descends through leaf {name!r}")
             value = narrowed(value, selected)
-            if not value:
+            if not value and selected:
                 continue
         elif isinstance(value, Mapping):
             raise ValueError(f"selection treats subtree {name!r} as a leaf")

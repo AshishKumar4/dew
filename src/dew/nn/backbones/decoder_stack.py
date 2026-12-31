@@ -80,7 +80,7 @@ from ..sharding import (
     with_stacked_axes,
     within_scanned_run,
 )
-from .decoder_block import DecoderBlock, RematPolicy, scanned_remat
+from .decoder_block import DecoderBlock, RematPolicy, scan_unroll, scanned_remat
 from .layer_names import (
     LAYER_ROWS,
     array_rows,
@@ -1135,10 +1135,10 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
         inputs, store, read_rows = _run_inputs_and_rows(
             run, specs[first], first, count, periodic=periodic, kv_store=kv_store,
             per_layer_input=per_layer_input, prior_bank=layer_bank, publishes=publishes)
+        body_specs = run.specs if periodic else (specs[first],)
         run_writes, write_rows = _run_writes(write_spec, pass_slot, layer_bank, first - base_layer, count,
-                                             len(run.specs) if periodic else 1)
-        passes = _run_passes(store, run.specs if periodic else (specs[first],), first, count)
-
+                                             len(body_specs))
+        passes = _run_passes(store, body_specs, first, count)
         def step(layer, carry, per_layer_input, store, given, *, row=None, bank=layer_bank, write_row=None,
                  run_writes=run_writes, passes=passes):
             # A provider writes its keys and values into the store it is given; inside a lifted
@@ -1190,8 +1190,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             collected_writes.extend(layer_writes or ())
             passes.update(store, written, passes.iterated(published, periodic=False), scanned=False)
         elif layer_bank is None and run_writes is None and _updates_in_backward(
-                run, run.specs if periodic else (specs[first],), train=train, decode=decode,
-                fetching=fetching, store=store, inputs=inputs):
+                run, body_specs, train=train, decode=decode, fetching=fetching, store=store, inputs=inputs):
             # A run reading a pass's bank scans as below: the in-backward run applies a layer on its weights
             # and the call's metadata alone (`_updated_in_backward`), its carry placed as below's.
             x = _updated_in_backward(run, residual_carry(x), attention_metadata, remat, first)
@@ -1202,7 +1201,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 run, x if layer_bank is None else SpanCarry(x, layer_bank.state), layer_bank, read_rows,
                 attention_metadata=attention_metadata, first=first, kept=kept,
                 chunk=remat.spanned_chunk if isinstance(remat, RematPolicy) else None,
-                store=store, write_spec=run_writes, passes=passes)
+                store=store, write_spec=run_writes, passes=passes, body_specs=body_specs)
             passes.update(store, {}, published, scanned=True)
             return spanned
         else:
@@ -1214,7 +1213,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 x, layer_writes, published = _scanned_run(
                     run, carry, stepped, store, inputs, count=count, periodic=periodic, fetching=fetching,
                     train=train, decode=decode, remat=remat, read_rows=read_rows, write_rows=write_rows,
-                    passes=passes)
+                    passes=passes, body_specs=body_specs)
             collected_writes.extend(layer_writes or ())
             passes.update(store, {}, published, scanned=True)
     return WriteCarry(x, tuple(collected_writes)) if collected_writes else x
@@ -1417,9 +1416,55 @@ def _first_read_row(prior_bank, read_rows):
     return jax.tree.map(lambda leaf: leaf[0], read_rows)
 
 
+def _scanned_step(layer, carry, operands, *, store, step, rows, inputs, policy, quantized, experts,
+                  carried, parents, entering, periodic, passes, train_unroll):
+    """One iteration of `_scanned_run`'s `nn.scan`, slicing `inputs`, mapping cached/expert/quantized/row
+    collections, and applying the row remat policy."""
+    index, row, write_row, pass_rows = operands
+    carry, at = carry if carried else (carry, index)
+    per_layer_input = jax.tree.map(
+        lambda leaf: jax.lax.dynamic_index_in_dim(leaf, index, axis=2, keepdims=False), inputs)
+
+    def layered(layer, carry):
+        out, _, writes, published = step(layer, carry, per_layer_input, store,
+                                         passes.given(pass_rows, periodic=periodic), row=row,
+                                         write_row=write_row)
+        return out, (writes, passes.iterated(published, periodic=periodic))
+
+    if carried:
+        bank = {'cache': layer.variables['cache']}
+        layered = nn.map_variables(
+            layered, 'cache', init=False, mutable=True,
+            trans_in_fn=functools.partial(cache_at_layer, layer=at, rows=parents, hosted=index,
+                                          entering=entering),
+            trans_out_fn=functools.partial(cache_from_layer, bank, layer=at, alike=True))
+    if experts:
+        layered = nn.map_variables(layered, (BANKED_EXPERTS,), init=False, mutable=False,
+                                   trans_in_fn=functools.partial(at_iteration, layer=at))
+    if quantized:
+        layered = nn.map_variables(layered, 'params', init=False, mutable=False, trans_in_fn=held_scales)
+
+    def left(stepped_out) -> tuple:
+        out, writes = stepped_out
+        return ((out, at + 1) if carried else out), writes
+
+    if not rows:
+        return left(layered(layer, carry))
+
+    def read(layer, carry, index):
+        with contextlib.nullcontext() if train_unroll else scanned_remat():
+            return nn.map_variables(layered, (LAYER_ROWS, *rows), init=False, mutable=False,
+                                    trans_in_fn=functools.partial(_rows_joined, index=index))(
+                layer, carry)
+
+    rematted = nn.remat(read, policy=policy, prevent_cse=train_unroll)
+    return left(rematted(layer, carry, index))
+
+
 def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int, periodic: bool,
                  fetching: bool, train: bool, decode: bool, remat: RematPolicy | None, read_rows=None,
-                 write_rows=None, passes: RunPasses) -> tuple:
+                 write_rows=None, passes: RunPasses,
+                 body_specs: Sequence[LayerSpec] = ()) -> tuple:
     """A run of `count` like layers (a periodic run's repeats of its period) under flax's scan, each
     iteration calling `step` on its layer (`_scanned_runs`): its output, its write control's writes in layer
     order (None where `write_rows` controls none, or a sub-block scan's state carries them), and what its
@@ -1457,53 +1502,15 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     entering = {'cache': run.variables['cache']} if carried else {}
 
     policy = _rows_recomputed(remat)
+    unroll = (scan_unroll(body_specs, repeats)
+              if train and not decode and not fetching and not carried and not run.is_initializing() else 1)
+    train_unroll = unroll > 1
 
-    def scanned(layer, carry, operands, *, store=store, step=step, rows=rows, inputs=inputs,
-                policy=policy, quantized=quantized, experts=experts, carried=carried, parents=parents,
-                entering=entering):
-        index, row, write_row, pass_rows = operands
-        carry, at = carry if carried else (carry, index)
-        # The iteration's per-layer input, its layers along axis 2.
-        per_layer_input = jax.tree.map(
-            lambda leaf: jax.lax.dynamic_index_in_dim(leaf, index, axis=2, keepdims=False), inputs)
-
-        def layered(layer, carry):
-            out, _, writes, published = step(layer, carry, per_layer_input, store,
-                                             passes.given(pass_rows, periodic=periodic), row=row,
-                                             write_row=write_row)
-            return out, (writes, passes.iterated(published, periodic=periodic))
-
-        if carried:
-            bank = {'cache': layer.variables['cache']}
-            layered = nn.map_variables(
-                layered, 'cache', init=False, mutable=True,
-                trans_in_fn=functools.partial(cache_at_layer, layer=at, rows=parents, hosted=index,
-                                              entering=entering),
-                trans_out_fn=functools.partial(cache_from_layer, bank, layer=at, alike=True))
-        if experts:
-            layered = nn.map_variables(layered, (BANKED_EXPERTS,), init=False, mutable=False,
-                                       trans_in_fn=functools.partial(at_iteration, layer=at))
-
-        if quantized:
-            layered = nn.map_variables(layered, 'params', init=False, mutable=False,
-                                       trans_in_fn=held_scales)
-        def left(stepped_out) -> tuple:
-            out, writes = stepped_out
-            return ((out, at + 1) if carried else out), writes
-
-        if not rows:
-            return left(layered(layer, carry))
-
-        def read(layer, carry, index):
-            with scanned_remat():
-                return nn.map_variables(layered, (LAYER_ROWS, *rows), init=False, mutable=False,
-                                        trans_in_fn=functools.partial(_rows_joined, index=index))(
-                    layer, carry)
-        # Under no scope of its own: the rows' policy keeps what a rung keeps by its names, every
-        # product besides under none or one recomputing named residuals (`_rows_recomputed`), each
-        # value a rung's to keep or drop as a block's; the rows it read it never keeps.
-        rematted = nn.remat(read, policy=policy, prevent_cse=False)
-        return left(rematted(layer, carry, index))
+    def scanned(layer, carry, operands):
+        return _scanned_step(
+            layer, carry, operands, store=store, step=step, rows=rows, inputs=inputs, policy=policy,
+            quantized=quantized, experts=experts, carried=carried, parents=parents, entering=entering,
+            periodic=periodic, passes=passes, train_unroll=train_unroll)
     # A parameter its module boxed (`nn.with_logical_partitioning`) stacks with an unnamed layer
     # axis, which the run's view cuts off again per layer (`_rows`). A decode step's rows it
     # broadcasts exist before the scan and it outputs nothing broadcast, so flax's trace of its body
@@ -1514,7 +1521,8 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     apart = (*whole, *(('cache',) if carried else ()))
     scanning = nn.scan(scanned, variable_axes={nn.DenyList(apart) if apart else True: 0},
                        variable_broadcast=whole or False, variable_carry='cache' if carried else False,
-                       split_rngs={True: True}, length=repeats, metadata_params={nn.PARTITION_NAME: None},
+                       split_rngs={True: True}, length=repeats, unroll=unroll,
+                       metadata_params={nn.PARTITION_NAME: None},
                        check_constancy_invariants=not decode and run.is_initializing())
     if experts:
         # The expert kernels moved out of scanned params / QUANTIZATION into the broadcast collection.

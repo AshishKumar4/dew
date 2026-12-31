@@ -26,7 +26,7 @@ from .kernels.targets import capability
 from .precision import wide_cpu_arithmetic
 
 if TYPE_CHECKING:
-    from dew._rime import composites
+    from dew._rime.composites.attention import GateForm
 
 SIXTEEN_BIT = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
@@ -175,7 +175,7 @@ class AttentionCase:
     products: str = "default"
     """The launch's product precision (`attention.products_precision`), resolved from the call and run
     at the same point as the arithmetic requirement. Its planner takes that precision too."""
-    gate: "composites.GateForm | None" = None
+    gate: "GateForm | None" = None
     """The output gate Rime's launch takes in its epilogue (`attention._rime_gate`), in its values' own dtype,
     which a decode step's plan is asked of (`_decode_refusal`, row 21572)."""
 

@@ -486,6 +486,13 @@ def test_deferred_bf16_inlined_gemms_and_batched_gemm_keep_direct_bf16_without_c
                    np.float32),
         "inlined batched_gemm", scaled=2e-2,
     )
+    # P0 21671: vmapped/batched BF16 vector products (M=1 or N=1 with B>1) must stay FP32-accumulated.
+    for a_vec, b_vec in ((ba[:, :1, :], bb), (ba, bb[:, :1, :])):
+        j_vec = jax.make_jaxpr(
+            lambda x, y: _batched_gemm_inlined(x, y, uses_pdl=False, accurate=False, output_dtype="bf16")
+        )(a_vec, b_vec).jaxpr
+        dots_vec = [eqn for eqn in j_vec.eqns if eqn.primitive.name == "dot_general"]
+        assert len(dots_vec) == 1 and dots_vec[0].params["preferred_element_type"] == jnp.float32, dots_vec
 
 
 def test_k_parted_gmm_decomp_shared_tgmm_gather_and_padded_rows_on_sm103():

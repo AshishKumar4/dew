@@ -53,6 +53,16 @@ def gather_rows(gather) -> jax.Array:
     return gather.rows if isinstance(gather, Gather) else gather
 
 
+def rows_taken_oob(rows: jax.Array, indices: jax.Array) -> jax.Array:
+    """Gather `rows` along axis 0 at `indices` (any rank) with explicit OOB zero-fill, preserving Explicit
+    sharding on leading index and trailing payload axes."""
+    ids = jnp.asarray(indices)
+    valid = (ids >= 0) & (ids < rows.shape[0])
+    safe = jnp.where(valid, ids, 0)
+    mask = valid.reshape((*ids.shape, *((1,) * (rows.ndim - 1))))
+    return jnp.where(mask, rows_taken(rows, safe), jnp.zeros((), rows.dtype))
+
+
 def rows_permuted(x: jax.Array, permutation: jax.Array, axis: int = 0) -> jax.Array:
     """`x`'s rows along `axis` at `permutation`'s order, placed as `x` is where an Explicit axis splits it
     (a permutation of its rows, whose placement its own is): JAX takes no gather of a split axis without its
@@ -118,11 +128,10 @@ def scattered(outs, scatter):
         return outs
     # A combined product's rows summed into their tokens as XLA sums them, a meaning no launch differentiates
     # (`kernels.combined.weighted`; that module imports this package).
-    from dew.nn.kernels.combined import Combined, weighted
-    from dew.nn.precision import at_least_fp32
+    from dew.nn.kernels.combined import Combined, combined_dtype, weighted
 
     if isinstance(scatter, Combined):
-        out_dtype = at_least_fp32(outs.dtype) if scatter.wide else None
+        out_dtype = combined_dtype(outs, scatter.weights, scatter.initial) if scatter.wide else None
         return weighted(outs, scatter.table, scatter.weights, scatter.initial, out_dtype=out_dtype)
 
     def written(out):

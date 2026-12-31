@@ -51,7 +51,7 @@ def build(decoder: CausalTransformer, projections) -> None:
         decoder.lm_head = Dense(
             features=projections['lm_head'][1], use_bias=False, dtype=at_least_fp32(decoder.dtype),
             precision=decoder.precision,
-            dot_general=head_dot_general(decoder.dtype, decoder.precision),
+            dot_general=head_dot_general(decoder.dtype, decoder.precision, wide=decoder.wide_logits),
             kernel_axes=HEAD_AXES['lm_head'], name='lm_head', **normal_kernel(decoder.initializer_range))
     if decoder.continuum is not None:
         decoder.continuum_level = continuum_modules(decoder.continuum, decoder.emb_features, decoder.dtype,
@@ -106,16 +106,18 @@ def bounds(decoder: CausalTransformer, states) -> HeadTerms:
 
 def head_logits(decoder: CausalTransformer, x):
     """The fp32 head over states past the continuum levels (`continuum_states`), or final states: its
-    scores (`head_scores`) under the final logit cap, in the run's output dtype."""
+    scores (`head_scores`) under the final logit cap, in the run's output dtype, a wide head's
+    (`CausalTransformer.wide_logits`) in at least fp32 whatever the run outputs (row 21693)."""
     logits, computed = _scored_logits(decoder, x)
     # Returned in the run's output dtype (`output_dtype`), past the fp32 gains, bias and cap.
+    dtype = output_dtype(computed if decoder.dtype is None else decoder.dtype)
     return capped_logits(logits, decoder.final_logit_softcap).astype(
-        output_dtype(computed if decoder.dtype is None else decoder.dtype))
+        jnp.promote_types(dtype, jnp.float32) if decoder.wide_logits else dtype)
 
 
 def head_scores(decoder: CausalTransformer, x) -> jax.Array:
     """The head's scores of `x` before the final logit cap, in at least fp32: what a drafter sums its own
-    scores with before it caps them (`dew.nn.block_draft.draft`)."""
+    scores with before it caps them (`dew.nn.block_draft.draft`), rounding both to its states' dtype."""
     return _scored_logits(decoder, x)[0]
 
 
@@ -152,7 +154,8 @@ def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]
         if rounds_to_bf16(compute, decoder.precision):
             # The product's bf16 operand, through the step's copy where it holds one (`copies.read_narrow`).
             table = read_narrow(decoder.embed_tokens, 'embedding', table, jnp.bfloat16)
-        logits = head_product('...d,vd->...v', x, table[:width], decoder.precision, compute=compute)
+        logits = head_product('...d,vd->...v', x, table[:width], decoder.precision, compute=compute,
+                              wide=decoder.wide_logits)
     elif decoder.lm_head.features == width or not _scored_alone(decoder):
         # Every column the head stores, its first `width` scored (`output_vocab`).
         logits = decoder.lm_head(x)[..., :width]
@@ -291,7 +294,7 @@ def head_table(decoder: CausalTransformer) -> OutputTable:
                                 else rounds.scored_in(decoder.dtype, decoder.precision)),
                        input_quantizer=rounds,
                        scale=_scored(token_gains(decoder), width), projection=projection,
-                       scored=None if width == stored else width, copy=copy,
+                       scored=None if width == stored else width, wide=decoder.wide_logits, copy=copy,
                        stored=held is not None and is_stored(*held, matrix))
 
 

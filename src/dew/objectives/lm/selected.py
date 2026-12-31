@@ -172,7 +172,7 @@ def _plain_block_fwd(
     head: OutputTable, subscripts: str, temperature: float,
     st: jax.Array, ch: jax.Array, tbl: jax.Array, sc: jax.Array | None, bs: jax.Array | None,
 ) -> jax.Array:
-    logits = head_product(subscripts, st, tbl[ch], head.precision, compute=head.compute)
+    logits = head_product(subscripts, st, tbl[ch], head.precision, compute=head.compute, wide=head.wide)
     s_term = None if sc is None else sc[ch]
     b_term = None if bs is None else bs[ch]
     return capped_logits(scaled_logits(logits, s_term, b_term), head.softcap, temperature)
@@ -189,7 +189,7 @@ def _plain_block_bwd(
     compute = st.dtype if head.compute is None else head.compute
 
     def block_fn(st_w, rows_w, s_w, b_w):
-        logits = head_product(subscripts, st_w, rows_w, head.precision, compute=compute)
+        logits = head_product(subscripts, st_w, rows_w, head.precision, compute=compute, wide=head.wide)
         return capped_logits(scaled_logits(logits, s_w, b_w), head.softcap, temperature)
 
     s_w = None if sc is None else sc[ch].astype(wide)
@@ -441,7 +441,7 @@ def selected_block_step(
                         loc_ch: jax.Array, loc_sc: jax.Array | None, loc_bs: jax.Array | None) -> jax.Array:
         s_eff = loc_sc[loc_ch] if (loc_sc is not None and not scale_sharded) else s_val
         b_eff = loc_bs[loc_ch] if (loc_bs is not None and not bias_sharded) else b_val
-        logits = bf16_logits(dot) if bf16_round else dot
+        logits = bf16_logits(dot) if bf16_round and not head.wide else dot
         return capped_logits(scaled_logits(logits, s_eff, b_eff), head.softcap, temperature)
 
     local_fwd = _sharded_local_fwd(

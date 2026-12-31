@@ -171,8 +171,13 @@ def written_once(path: str | os.PathLike, contents: str | bytes) -> bool:
     """Write `contents`, text or bytes, as the whole of `path` where no file is there, whether this call
     wrote it: written to a temporary beside it, then linked to its name, which fails where the name is
     taken, never replacing a file another process may be reading (a shared mount's readers stalled on a
-    file replaced under them), the temporary removed either way. A name holds one content (a digest of it),
-    so a writer that finds it taken drops its own."""
+    file replaced under them), the temporary removed either way; a bucket's object made by its store only
+    where none stands (`publisher`: GCS's if-generation-match, S3's If-None-Match). A name holds one content
+    (a digest of it), so a writer that finds it taken drops its own."""
+    if is_uri(str(path)):
+        if (store := publisher()) is None:
+            raise OSError(f"no store writes the bucket at {path}: the data layer is not imported")
+        return store.published(str(path), contents.encode() if isinstance(contents, str) else contents, None)
     target = Path(path)
     temporary = _beside(target, ".tmp")
     try:

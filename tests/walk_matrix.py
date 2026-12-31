@@ -15,7 +15,7 @@ import numpy as np
 from kernel_matrix import AXES, matrix_cell, ran_alone
 from reference_error import assert_as_exact
 
-from dew._rime import composites
+from dew._rime.composites import walks as rime_walks
 from dew.nn.kernels import diagonal, generation, rwkv4
 from dew.nn.kernels.selection import KernelRefused
 
@@ -86,7 +86,7 @@ def as_fla(fn):
     def run(time_decay, *operands):
         out, final = fn(time_decay, *operands)
         decay = jnp.broadcast_to(-jnp.exp(jnp.asarray(time_decay, final.dtype)), final[:, 2].shape)
-        eps = jax.lax.fma(composites.wkv4_ages(final).astype(final.dtype), decay, final[:, 2])
+        eps = jax.lax.fma(rime_walks.wkv4_ages(final).astype(final.dtype), decay, final[:, 2])
         return out, jnp.stack([final[:, 0], final[:, 1], eps], axis=1)
 
     return run
