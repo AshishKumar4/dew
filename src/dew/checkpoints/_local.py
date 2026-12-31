@@ -382,7 +382,7 @@ def held(checkpoints: Checkpoints) -> Held:
     marked: set[Copy] = set()
     strays: list[str] = []
     unlanded = checkpoints._local_unlanded
-    refused = unlanded.save if unlanded is not None and unlanded.withdrawn else None
+    refusing = unlanded is not None and unlanded.withdrawn
 
     def found() -> None:
         # Each copy the pool agreed stands, or one its pool, as large as this one, may each hold whole of
@@ -393,7 +393,8 @@ def held(checkpoints: Checkpoints) -> Held:
                     continue
                 copy, custom = committed
                 agreed = not custom.get("agreed") or (step.path / AGREED).exists()
-                if copy.save != refused and (agreed or custom.get("processes") == jax.process_count()):
+                refused = refusing and unlanded is not None and copy.save == unlanded.save
+                if not refused and (agreed or custom.get("processes") == jax.process_count()):
                     places[copy] = str(directory)
                     if agreed:
                         marked.add(copy)
@@ -430,9 +431,13 @@ def held(checkpoints: Checkpoints) -> Held:
 
     roots = by_rank([text(record(copies, "a process's local saves").get("root"),
                           "a process's local directory") for copies in told])
-    listed, agreed = saves("held"), saves("agreed")
+    # A save any holder's mark publishes is every holder's, its agreement the pool's (the review of row
+    # 21655's fix: a holder whose mark failed lost its copy, which the pool needed where another's replica was
+    # gone).
+    listed = saves("held")
+    published = frozenset().union(*saves("agreed").values())
     whole = frozenset.intersection(*listed.values())
-    copies = {rank: frozenset(copy for copy in own if copy in agreed[rank] or copy in whole)
+    copies = {rank: frozenset(copy for copy in own if copy in published or copy in whole)
               for rank, own in listed.items()}
     unpublished = [copy for copy in places if copy not in copies[jax.process_index()]]
     strays.extend(str(epath.Path(places.pop(copy)) / str(copy.step)) for copy in unpublished)

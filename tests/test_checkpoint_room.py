@@ -8,6 +8,7 @@ import dataclasses
 import errno
 import fcntl
 import hashlib
+import json
 import os
 import shutil
 import signal
@@ -50,7 +51,7 @@ from test_multiprocess import (
 )
 
 from dew.checkpoints import Checkpoints, Keep
-from dew.checkpoints._local import ASIDE
+from dew.checkpoints._local import AGREED, ASIDE
 from dew.checkpoints._room import MARGIN, need
 from dew.checkpoints._step_records import UnsharedDirectory, selecting, step_header
 from dew.config import RunConfig, TrainerConfig
@@ -67,7 +68,8 @@ def lifted(refused: Callable[[], bool], fixed: Callable[[], None],
            late: threading.Event) -> Iterator[None]:
     """Within the block, a thread that waits until a save is `refused`, then has its storage `fixed`, sets
     `late` ten seconds on and sends this process SIGUSR1 until the block ends: a run's last save, held, tried
-    again at once on the signal where its storage takes it, `late` saying whether it waited past the signal."""
+    again at once on the signal where its storage takes it, `late` saying whether it waited past the
+    signal."""
     done, timer = threading.Event(), threading.Timer(10.0, late.set)
 
     def lift() -> None:
@@ -782,6 +784,27 @@ def test_a_configured_resumes_after_hook_waits_on_a_second_handles_local_save_of
 
     state = config(3).train(Regression(), data(), name="run", after=after)
     assert (int(state.step), outcome) == (3, [True, False]), outcome
+
+
+def test_a_local_copy_an_earlier_dew_wrote_without_a_save_id_is_read_and_kept_past_the_next_save(tmp_path):
+    """A local step as an earlier Dew wrote it, its record naming no save id nor asking for the pool's
+    agreement (`_local.AGREED`): a fresh handle reads it as the latest, and the next save keeps it beside the
+    new step, as it keeps the step before every save it writes (the review of row 21655's fix: such a copy
+    read as one no evidence published, and the next save deleted it)."""
+    state, local, writer, _ = saved_locally(tmp_path)
+    step = Path(writer.local_path) / "2"
+    writer.close()
+    header = step / "_CHECKPOINT_METADATA"
+    written = json.loads(header.read_text())
+    for key in ("save", "agreed"):
+        written["custom_metadata"].pop(key)
+    header.write_text(json.dumps(written))
+    (step / AGREED).unlink()
+    reader = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1)
+    assert reader.latest == 2 and reader.local_save(2) is None
+    reader.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+    reader.wait()
+    assert reader.latest == 3 and step.exists()
 
 
 def test_a_local_step_written_again_keeps_its_earlier_copy_until_the_new_one_lands(tmp_path):
