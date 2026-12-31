@@ -807,7 +807,7 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
         multihost_utils.sync_global_devices("local step replaced")
 
     write(0)
-    prepared = config._read(args.name, lambda read: read)
+    prepared = config.read_resume(args.name, lambda read: read)
     assert prepared.selected.step == 2
     if not lost:
         # Only rank one finished the next save before interruption. Rank zero still covers step 2.
@@ -821,19 +821,19 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
             shutil.rmtree(local)
             backup.rename(local)
         multihost_utils.sync_global_devices("partial advance")
-    unchanged = config._read(args.name, lambda read: (read.checkpoints.control(2)["committed_tokens"],
+    unchanged = config.read_resume(args.name, lambda read: (read.checkpoints.control(2)["committed_tokens"],
                                                       read.checkpoints.latest), prepared)
     assert unchanged == (0, 2), unchanged
     write(1)
     if not lost:
         # The prepared save stands set aside beside the newer write until a later save's room deletes it.
-        reopened = config._read(args.name, lambda read: read.checkpoints.control(2)["committed_tokens"],
+        reopened = config.read_resume(args.name, lambda read: read.checkpoints.control(2)["committed_tokens"],
                                 prepared)
         assert reopened == 0, reopened
         with config.checkpoints(args.name) as writer:
             writer.save_local(3, dataclasses.replace(state, step=state.step + 2), None)
     with pytest.raises(PeerFailure if lost and jax.process_index() == 1 else ValueError) as refused:
-        config._read(args.name, lambda read: read, prepared)
+        config.read_resume(args.name, lambda read: read, prepared)
     if isinstance(refused.value, PeerFailure):
         assert refused.value.rank == 0 and refused.value.phase == "resume metadata"
 

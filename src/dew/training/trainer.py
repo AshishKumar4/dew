@@ -36,7 +36,7 @@ from dew._process import pooled, ready_process
 from dew._records import JSON
 from dew.batch import TOKENS, TRAINING_FLOPS, Batch, Variables, at_path, owned_dicts, placed_at, unboxed
 from dew.checkpoints import Checkpoints, Resume
-from dew.checkpoints._step_records import closed, selecting
+from dew.checkpoints._step_records import scope_closed, selecting
 from dew.data.dataset import (
     Checkpointable,
     DataPartition,
@@ -1434,7 +1434,7 @@ class Trainer(Generic[Loss, Effects]):
                 plan, run, interval, current, position, placed, abstract,
                 resumed=initial is None and interval.resumable is not None, fresh=fresh)
 
-        interval, position, placed_state = closed(scope, started)
+        interval, position, placed_state = scope_closed(scope, started)
         # The fit's states draw their pass counts as the checkpoint it resumes drew them, else under this
         # trainer's key: a state it was handed starts its run afresh (`PhasePasses.began`).
         run.passes_words = self._placed_words(

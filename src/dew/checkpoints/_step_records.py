@@ -131,11 +131,11 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
     """One lifetime from choosing a step (`Selected.of`, checking again the generation a build `prepared`)
     through placing its arrays, and the choice: its local saves stand as they were chosen
     (`Checkpoints.standing`'s scope) until the scope closes, as a fit closes it once placed
-    (`Trainer._started_fit`).
-    Nested readers borrow that scope and its choice. Entered and left within its owner's hold, the owner's
-    work alone let in (`selecting`: `Trainer._fit`, `Trainer.place`; `TrainerConfig._read`; a fit closes it
-    as it starts within one, `closed`), so the scope is taken, published with what lets it go, and let go
-    whole however its owner ends (the review of the swept reads' fix)."""
+    (`Trainer._started_fit`). Nested readers borrow that scope and its choice. Entered and left within its
+    owner's hold, the owner's work alone let in (`selecting`: `Trainer._fit`, `Trainer.place`;
+    `TrainerConfig.read_resume`; a fit closes it as it starts within one, `scope_closed`), so the scope is
+    taken, published with what lets it go, and let go whole however its owner ends (the review of the swept
+    reads' fix)."""
     if (reading := checkpoints._reading_resume) is not None:
         yield reading[1], reading[0]
         return
@@ -162,7 +162,7 @@ def selecting[T](checkpoints: Checkpoints | None, work: Callable[[contextlib.Exi
         return let(lambda: work(scope))
 
 
-def closed[T](scope: contextlib.ExitStack, work: Callable[[], T]) -> T:
+def scope_closed[T](scope: contextlib.ExitStack, work: Callable[[], T]) -> T:
     """`work` let in, then `scope` closed held, as a fit closes its resume's choice at its start (`chose`)."""
     with interrupts_held_but() as let, scope:
         return let(work)

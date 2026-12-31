@@ -481,7 +481,8 @@ class TrainerConfig:
         """The policies the run ranks its checkpoints by (`best`), None for the run's default."""
         return None if self.best is None else (self.best,)
 
-    def _read[T](self, name: str, work: Callable[[ResumeRead], T], prepared: ResumeRead | None = None) -> T:
+    def read_resume[T](self, name: str, work: Callable[[ResumeRead], T],
+                       prepared: ResumeRead | None = None) -> T:
         """`work` given the snapshot a build's config replacements share, without adding it to the run record:
         the read in progress of the run `name` (`_READING`), else one made here. Made here, its checkpoints,
         its choice and its saves' scope (`chose`) are opened and closed held, and published with what lets
@@ -513,7 +514,7 @@ class TrainerConfig:
             return True
         if self.name is None:
             return False
-        return self._read(self.name, lambda read: read.selected.step is not None)
+        return self.read_resume(self.name, lambda read: read.selected.step is not None)
 
     def directory(self, name: str) -> str:
         """The directory of the run `name`'s checkpoints and record: where this run lives (`location`) for its
@@ -561,7 +562,7 @@ class TrainerConfig:
             return PackedLayout(model if name is None else part(model, name))
 
         if self.resume != "never" and self.name is not None and (
-                layout := self._read(self.name, recorded)) is not None:
+                layout := self.read_resume(self.name, recorded)) is not None:
             return layout
         return PackedLayout() if SOURCE_SHAPES.get() else True
 

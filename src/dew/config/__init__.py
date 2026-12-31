@@ -353,7 +353,7 @@ class Prepared[LossT, EffectsT]:
         return self._run(name)
 
     def _run(self, name: str, lowering: LowerTarget | None = None) -> TrainState:
-        return self.run.trainer._read(name, lambda _: self.run.train(
+        return self.run.trainer.read_resume(name, lambda _: self.run.train(
             self.objective, self.dataset, name=name, metrics=self.metrics, rollout=self.rollout,
             summary=self.summary, validation=self.validation, after=self.after, lowering=lowering),
             self._resume)
@@ -371,7 +371,7 @@ class Prepared[LossT, EffectsT]:
         raise AssertionError("a run compiled ahead for a target ends by raising")
 
     def inspected(self, name: str) -> dict[str, float]:
-        return self.run.trainer._read(name, lambda _: self.run.viewed(
+        return self.run.trainer.read_resume(name, lambda _: self.run.viewed(
             self.objective, self.dataset, name=name, rollout=self.rollout, validation=self.validation),
             self._resume)
 
@@ -1300,7 +1300,7 @@ class RunConfig:
         trainer = self.trainer
         if trainer.name is None or trainer.resume == "never":
             return self.resumed().pinned().build_run()
-        return trainer._read(trainer.name, lambda read: dataclasses.replace(
+        return trainer.read_resume(trainer.name, lambda read: dataclasses.replace(
             self.resumed().pinned().build_run(), _resume=read))
 
     def resumed(self, paths: Sequence[str] | None = None) -> Self:
@@ -1324,7 +1324,7 @@ class RunConfig:
         # (`prepare`, every field), never where they are built already (`readied`'s data plan version).
         defaulting = paths is None
         if (unset or defaulting) and trainer.name is not None and trainer.resume != "never":
-            saved, run = trainer._read(trainer.name, lambda read: (
+            saved, run = trainer.read_resume(trainer.name, lambda read: (
                 read.record, run if read.record is None else run._timed_as(read)))
             recorded = None if saved is None else self._saved_as(saved)
             # A field of a record the saved run held none of (a teacher it had not) takes nothing.
@@ -1521,7 +1521,7 @@ class RunConfig:
         if trainer.name is None or trainer.resume == "never":
             return None
         directory = trainer.directory(trainer.name)
-        return trainer._read(trainer.name, lambda read: None if read.record is None else directory)
+        return trainer.read_resume(trainer.name, lambda read: None if read.record is None else directory)
 
     def resumed_own(self) -> "ResumedStep | None":
         """The step of its own this run resumes from, where it resumes one (a named run its `resume` lets
@@ -1537,8 +1537,8 @@ class RunConfig:
         trainer = self.trainer
         if trainer.name is None or trainer.resume == "never":
             return None
-        return trainer._read(trainer.name,
-                             lambda read: ResumedStep.of(read.checkpoints, trainer.directory(trainer.name)))
+        directory = trainer.directory(trainer.name)
+        return trainer.read_resume(trainer.name, lambda read: ResumedStep.of(read.checkpoints, directory))
 
     def pinned_as_resumed(self, directory: str, *paths: str) -> Self:
         """This run resuming its own step in `directory` (`resumed_run`) with each source pin at `paths` it
@@ -1552,7 +1552,7 @@ class RunConfig:
         # (`PlanOrderChanged`, row 15434).
         name = self.trainer.name
         if name is not None and self.trainer.directory(name) == directory:
-            saved = self.trainer._read(name, lambda read: read.record)
+            saved = self.trainer.read_resume(name, lambda read: read.record)
         else:
             saved = None
         if saved is None:
@@ -1746,7 +1746,7 @@ class RunConfig:
         on and the run's directory before the checkpoint is published, as a
         decision run fits its calibration there, so what it writes is published.
         """
-        return self.trainer._read(name, lambda read: self._train(
+        return self.trainer.read_resume(name, lambda read: self._train(
             read, objective, dataset, name, metrics, rollout, summary, validation, after, lowering))
 
     def _train(self, read: ResumeRead, objective: Objective[Loss, Effects], dataset: Dataset | Loader,
@@ -1872,7 +1872,7 @@ class RunConfig:
                 return target.compiled(trainer, dataset, steps, dataset.examples if steps is None else None,
                                        self.trainer.resume, plan)
 
-        return self.trainer._read(name, compiled)
+        return self.trainer.read_resume(name, compiled)
 
     def viewed(self, objective: Objective[Loss, Effects], dataset: Dataset | Loader, *, name: str,
                rollout: Rollout | None = None,
@@ -1896,7 +1896,7 @@ class RunConfig:
                 batch = first_step_batch(trainer, loader, steps, loader.examples if steps is None else None)
                 return inspected(trainer, batch, steps=steps)
 
-        return run.trainer._read(name, viewing)
+        return run.trainer.read_resume(name, viewing)
 
     def inspected(self) -> dict[str, float]:
         """What the run's inspection (`TrainerConfig.inspection`) logs of one sampled update over its training
@@ -1928,7 +1928,7 @@ class RunConfig:
                 read.checkpoints.resumed(self.trainer.resume)
                 return recorded_param_groups(read.record) if read.record is not None else None
 
-            recorded = self.trainer._read(name, recorded_groups)
+            recorded = self.trainer.read_resume(name, recorded_groups)
             # The record's own groups where the run names none, else its own; either claims what the run
             # draws fresh, or is refused where it draws none, as a `Trainer` given the config takes them
             # (`OptimConfig.claiming`), which then finds them claimed. Its own on a resume whose objective
