@@ -309,7 +309,9 @@ class DrawnIterator(pygrain.DatasetIterator):
         return {**self._rows.get_state(), self._mark: True}
 
     def set_state(self, state) -> None:
-        self._rows.set_state(state)
+        # Its own mark taken off, the stream it wraps given its own position, a mark of a stream beneath it
+        # kept for that stream (the review of row 21676's fix: a program's iterator was handed the mark).
+        self._rows.set_state({key: part for key, part in state.items() if key != self._mark})
 
 
 class Passes(pygrain.IterDataset):

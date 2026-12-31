@@ -8,6 +8,7 @@ import itertools
 from dataclasses import dataclass
 from pathlib import Path
 
+import grain.python as pygrain
 import numpy as np
 import pytest
 from data_support import Questioned, WideDraw
@@ -804,8 +805,6 @@ def test_a_repeated_native_step_past_a_cut_to_none_reads_on_past_an_empty_pass_i
     on their next pass, keeps another, which the repeat reads on to (row 21617's review: the cut to none was
     read as leaving every pass past it empty, the native step's rows among them, and the repeat refused the
     read at its first empty pass)."""
-    import grain.python as pygrain
-
     def made(rows):
         own = pygrain.MapDataset.source([{"i": np.int64(100 + index)} for index in range(8)]).shuffle(seed=5)
         return own if isinstance(rows, pygrain.MapDataset) else own.to_iter_dataset()
@@ -939,16 +938,61 @@ def _indexed_draws(rows):
     return rows.to_iter_dataset().random_map(_drawn).map(dict)
 
 
-@pytest.mark.parametrize("mode, step", [("streamed", _streamed_draws), ("indexed", _indexed_draws)],
-                         ids=["stream", "indexed"])
+@dataclasses.dataclass(frozen=True)
+class _Cursor:
+    """A program's own iterator's position, exactly the fields it states (`_StrictRows`)."""
+
+    parent: object
+    seen: int
+
+
+class _StrictRows(pygrain.IterDataset):
+    """A program's own stream over `rows`, whose iterator restores its position by exactly the fields it
+    states, refusing any other (`_Cursor`)."""
+
+    def __init__(self, rows: pygrain.IterDataset):
+        super().__init__(rows)
+        self._rows = rows
+
+    def __iter__(self) -> pygrain.DatasetIterator:
+        return _StrictIterator(self._rows.__iter__())
+
+
+class _StrictIterator(pygrain.DatasetIterator):
+    def __init__(self, rows: pygrain.DatasetIterator):
+        super().__init__(rows)
+        self._rows, self._seen = rows, 0
+
+    def __next__(self):
+        self._seen += 1
+        return next(self._rows)
+
+    def get_state(self):
+        return {"parent": self._rows.get_state(), "seen": self._seen}
+
+    def set_state(self, state) -> None:
+        cursor = _Cursor(**state)
+        self._rows.set_state(cursor.parent)
+        self._seen = cursor.seen
+
+
+def _strict_draws(rows):
+    """A stream's rows given a draw each, read through a program's own iterator of a strict position."""
+    return _StrictRows(rows.random_map(_drawn).map(dict))
+
+
+@pytest.mark.parametrize("mode, step", [("streamed", _streamed_draws), ("indexed", _indexed_draws),
+                                        ("streamed", _strict_draws)], ids=["stream", "indexed", "strict"])
 def test_a_written_repeat_of_a_programs_grain_step_draws_each_pass_anew_and_resumes_on(mode, step):
     """Two rows a program's own Grain step gives a draw each, deeper than the last dataset it makes (Grain's
     `random_map`, then a `map`), over a stream it reads or one it makes of indexed rows, repeated as written:
     each pass draws anew, and the read restored to a position it saved in its first pass reads on through the
-    next as though it never stopped (row 21676: the step's draws were counted nowhere past a pass, and each
-    pass replayed the first's; its review: so they were where the step made its stream of indexed rows)."""
+    next as though it never stopped, a program's own iterator handed exactly the position it stated, at each
+    pass's rewind and at the restore (row 21676: the step's draws were counted nowhere past a pass, and each
+    pass replayed the first's; its review: so they were where the step made its stream of indexed rows, and
+    a program's iterator was handed the draws' mark)."""
     rows = Memory([{"i": np.int64(index)} for index in range(2)])
-    chain = rows.grain(step, identity=f"drawn-grain-{mode}@1").repeat().batch(1)
+    chain = rows.grain(step, identity=f"drawn-grain-{step.__name__}@1").repeat().batch(1)
     data = compile(chain, read=mode, seed=0, loading=READ)
     with positioned(data.train) as stream:
         read = _drawn_rows(itertools.islice(stream, 6))
