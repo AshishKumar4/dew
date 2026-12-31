@@ -168,28 +168,17 @@ def kept() -> Iterator[None]:
     finally:
         _HOLDS.keeping = depth
         if not depth:
-            _unkept(list(_HOLDS.held))
+            _unkept()
 
 
-def _unkept(keys: list[tuple[int, int]]) -> None:
-    """This thread's holds of the directories `keys` names that only its kept reads keep (`kept`), none of
-    its reads or moves standing in them, let go, with every listing its kept reads took: a read after it
-    lists the pool's saves again and takes the lock again, as one after the thread's own move does
-    (`made_room`)."""
+def _unkept() -> None:
+    """This thread's holds that only its kept reads keep (`kept`), none of its reads or moves standing in
+    them, let go, with every listing its kept reads took: a read after it lists the pool's saves again and
+    takes the lock again, as one after the thread's own move does (`made_room`)."""
     _HOLDS.listed.clear()
-    for key in keys:
-        if (hold := _HOLDS.held.get(key)) is not None and not (hold.reads or hold.moves):
+    for key, hold in list(_HOLDS.held.items()):
+        if not (hold.reads or hold.moves):
             _let_go(key, hold)
-
-
-def _unkept_before_writing(checkpoints: Checkpoints) -> None:
-    """`_unkept` of this process's local directory, before the thread waits on its local writer, whose
-    publication takes the directory whole (`Published`): a lock the thread kept for its kept read left the
-    publication, on Orbax's writer's thread, waiting on the thread waiting on it (row 21535: a save and its
-    wait, or a pinned-host save landing as it is written, inside `Checkpoints.standing`). The writer open,
-    its directory stands (`Checkpoints._open_local`)."""
-    stat = os.stat(checkpoints.local_path)
-    _unkept([(stat.st_dev, stat.st_ino)])
 
 
 class Published(ocp.path.atomicity.AtomicRenameTemporaryPath):
@@ -523,8 +512,6 @@ def landed(checkpoints: Checkpoints) -> None:
         never opened (`_set_aside`: its submission refused first), none in flight there."""
         interrupts_landed()  # What a held save or wait kept lands in its agreement.
         local = checkpoints._local_manager
-        if local is not None:
-            _unkept_before_writing(checkpoints)
         failed = unlanded.lacking or (None if local is None else _lacking(
             checkpoints, lambda: interrupts_let(local.wait_until_finished), unlanded.size))
         if failed is None:
@@ -535,6 +522,13 @@ def landed(checkpoints: Checkpoints) -> None:
         return unlanded.size
 
     with interrupts_held():
+        # Every listing the thread's kept reads took, and every lock it keeps for them alone, let go on every
+        # process that lands the save, held, before any wait: the writer's publication, on Orbax's writer's
+        # thread, asks the directory whole, which a kept lock left waiting on the thread waiting on it (row
+        # 21535: a save and its wait, or a pinned-host save landing as it is written, inside
+        # `Checkpoints.standing`); and a process whose landing its round cancelled, or whose writer never
+        # opened, lists again after it as its peers do (the review of its fix).
+        _unkept()
         _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
         needed = max(integers(told, "the bytes each local save lacked"))
         if unlanded.withdrawn:

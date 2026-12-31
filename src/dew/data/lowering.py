@@ -117,7 +117,7 @@ from dew.data.mixing import (
     mixed_indexed,
 )
 from dew.data.ordering import PassWindows, Places, Skipping, WindowShuffle
-from dew.data.passes import Cut, IndexedStream, Moves, Passes, barren_bound, moving
+from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, joined_moves, moving
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
@@ -1656,22 +1656,6 @@ class _Build:
         (`reordering`)."""
         return frozenset(place for owner, place in self.reordering if owner == id(pipeline))
 
-    def joined_moves(self, pipeline: Pipeline) -> Moves:
-        """What the chains `pipeline` mixes, reads in phases or joins make on a later pass of a stream's
-        repeat over it (`Moves`): each member's steps that make other rows each pass (`moving`, over its own
-        steps and the chains it reads in turn), and the shuffles that order a member's indexed rows by their
-        pass, which a cut past the join turns into other rows, each lowered by this build or a member's,
-        which share their record of them (`reordering`). Row 21532: a shuffle inside a joined member, read
-        past a cut the join's chain wrote, was no step of the chain's, and the repeat refused the read at its
-        empty first pass, which a later one fills."""
-        varying: list[str] = []
-        ordering: list[str] = []
-        for child in children(pipeline):
-            inner, reordered = self.joined_moves(child), self.reordered_at(child)
-            varying += moving(child.stages, advancing=self.advancing, reordered=reordered, joined=inner)
-            ordering += [*inner.ordering, *(_identity(child.stages[at]).name for at in sorted(reordered))]
-        return Moves(tuple(dict.fromkeys(varying)), tuple(dict.fromkeys(ordering)))
-
     @property
     def advancing(self) -> bool:
         """Whether a stream this build repeats reads each pass as its own pass of the indexed rows under it
@@ -1981,9 +1965,10 @@ class _Build:
             # under it where they advance: only a step that varies, or then a cut past a shuffle, may make
             # another row on a later pass.
             before = pipeline.stages[:at]
+            joined = joined_moves(pipeline, self.reordered_at, advancing=self.advancing)
             named = moving(before, advancing=self.advancing, reordered=self.reordered_at(pipeline),
-                           joined=self.joined_moves(pipeline))
-            certain = not any(_drops(written) for written in before) or not named
+                           joined=joined)
+            certain = not (joined.drops or any(_drops(written) for written in before)) or not named
             varying = () if certain else named
             share = f"{_name(pipeline)} (share {partition.index} of {partition.count})"
             return self.repeated(rows, stage.epochs, share, certain=certain, varying=varying)

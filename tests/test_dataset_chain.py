@@ -731,24 +731,36 @@ def test_an_endless_stream_whose_window_shuffle_a_cut_follows_is_refused_at_its_
         next(stream)
 
 
-def test_a_repeated_join_cut_and_filtered_reads_on_past_an_empty_pass_its_shuffled_member_fills():
-    """A concatenation of shuffled indexed rows and an expansion, which streams, cut to its first row,
-    filtered of the row its first pass reads first and repeated endlessly: the first pass is empty, and the
-    next, reading its own pass of the shuffled rows, keeps another, which the repeat reads on to (row 21532:
-    the shuffle, inside the joined member, was no step of the chain the cut and the repeat were written in,
-    and the repeat refused the read at its empty first pass)."""
+@pytest.mark.parametrize("filtered", ["after", "within"])
+def test_a_repeated_join_reads_on_past_an_empty_pass_its_shuffled_member_fills(filtered):
+    """A concatenation of shuffled indexed rows and an expansion, which streams, repeated endlessly, and
+    filtered of the row its first pass reads first: past the join, cut to that one row (`after`), or within
+    the shuffled member, cut to its first row, the expansion filtered of every row (`within`). The first pass
+    is empty, and the next, reading its own pass of the shuffled rows, keeps another, which the repeat reads
+    on to (row 21532: the shuffle, inside the joined member, was no step of the chain the cut and the repeat
+    were written in, and the repeat refused the read at its empty first pass; its review: a member's filter,
+    no step of that chain, left the repeat certain every pass would be as empty as the first)."""
     shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3)
     halved = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(_halves,
                                                                                    identity="halves@1")
-    joined = concat([shuffled, halved]).take(1)
-    data = compile(joined.repeat().batch(1), read="indexed", seed=0, loading=READ)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        first, second = (_held(batch)[0] for batch in itertools.islice(stream, 2))
-    kept = joined.filter(lambda row: int(row["i"]) != first, reason="first", identity=f"other-than-{first}@1")
-    data = compile(kept.repeat().batch(1), read="indexed", seed=0, loading=READ)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        read = _held(next(stream))[0]
-    assert first != second and read == second, (first, second, read)
+
+    def joined(dropped: int | None) -> Pipeline:
+        def kept(chain: Pipeline) -> Pipeline:
+            return chain if dropped is None else chain.filter(
+                lambda row: int(row["i"]) != dropped, reason="first", identity=f"other-than-{dropped}@1")
+
+        if filtered == "after":
+            return kept(concat([shuffled, halved]).take(1))
+        return concat([kept(shuffled.take(1)), halved.filter(lambda row: False, reason="none",
+                                                            identity="none@1")])
+
+    def read(dropped: int | None, count: int) -> list[int]:
+        data = compile(joined(dropped).repeat().batch(1), read="indexed", seed=0, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            return [_held(batch)[0] for batch in itertools.islice(stream, count)]
+
+    first, second = read(None, 2)
+    assert first != second and read(first, 1) == [second], (first, second)
 
 
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",

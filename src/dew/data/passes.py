@@ -6,14 +6,14 @@ from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Sequence, Set
+from collections.abc import Callable, Sequence, Set
 from typing import NamedTuple
 
 import grain.experimental as gx
 import grain.python as pygrain
 
 from dew._records import integer
-from dew.data.analysis import _identity, _volatile
+from dew.data.analysis import _drops, _identity, _volatile
 from dew.data.handoff import _Barren
 from dew.data.mixing import CUT, PASS, Streak, passed, rewound, sliced
 from dew.data.ordering import PassRows
@@ -25,12 +25,14 @@ from dew.data.pipeline import (
     Map,
     MapWithIndex,
     Native,
+    Pipeline,
     Prefetch,
     RandomMap,
     Shuffle,
     Slice,
     Stage,
     Workers,
+    children,
 )
 
 _log = logging.getLogger("dew.data.lowering")
@@ -43,12 +45,14 @@ def varies(stage: Stage) -> bool:
 
 class Moves(NamedTuple):
     """What the rows a chain reads in place of a store (the chains it mixes, reads in phases or joins) do on
-    a later pass of a stream's repeat over them (`dew.data.lowering._Build.joined_moves`): the steps that make
-    other rows each pass (`varying`), and the shuffles that order indexed rows by their pass (`ordering`),
-    which a cut past them turns into other rows."""
+    a later pass of a stream's repeat over them (`joined_moves`): the steps that make
+    other rows each pass (`varying`), the shuffles that order indexed rows by their pass (`ordering`), which a
+    cut past them turns into other rows, and whether a step of theirs drops or makes rows (`drops`,
+    `dew.data.analysis._drops`), so a pass of them may be empty where another is not."""
 
     varying: tuple[str, ...] = ()
     ordering: tuple[str, ...] = ()
+    drops: bool = False
 
 
 def moving(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = frozenset(),
@@ -71,6 +75,27 @@ def moving(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = fr
         elif isinstance(stage, (Slice, Limit)):
             named.extend(shuffles)
     return tuple(dict.fromkeys(named))
+
+
+def joined_moves(pipeline: Pipeline, reordered: Callable[[Pipeline], Set[int]], *, advancing: bool) -> Moves:
+    """What the chains `pipeline` mixes, reads in phases or joins make on a later pass of a stream's repeat
+    over it (`Moves`): each member's steps that make other rows each pass (`moving`, over its own steps and
+    the chains it reads in turn), the shuffles that order a member's indexed rows by their pass, which a cut
+    past the join turns into other rows, each at its place in its member's steps the build lowered over
+    indexed rows (`reordered`, `dew.data.lowering._Build.reordering`), and whether a member's step drops or
+    makes rows, so a pass of the join may be empty where another is not. Row 21532: a shuffle inside a
+    joined member, read past a cut the join's chain wrote, was no step of the chain's, and the repeat refused
+    the read at its empty first pass, which a later one fills; its review: a member's filter, no step of the
+    chain, left the repeat certain every pass would be as empty as the first."""
+    varying: list[str] = []
+    ordering: list[str] = []
+    drops = False
+    for child in children(pipeline):
+        inner, places = joined_moves(child, reordered, advancing=advancing), reordered(child)
+        varying += moving(child.stages, advancing=advancing, reordered=places, joined=inner)
+        ordering += [*inner.ordering, *(_identity(child.stages[at]).name for at in sorted(places))]
+        drops = drops or inner.drops or any(_drops(stage) for stage in child.stages)
+    return Moves(tuple(dict.fromkeys(varying)), tuple(dict.fromkeys(ordering)), drops)
 
 
 def barren_bound(stages: Sequence[Stage], passes: tuple[int, int] | None, ran: int,
