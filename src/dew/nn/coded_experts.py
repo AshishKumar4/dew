@@ -16,7 +16,15 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.mesh import LogicalAxes
 from dew.nn.activations import GatedActivation, gated_hook, gated_product, relu2, swiglu_clamped
-from dew.nn.coded_rows import CodedRows, RoundedRows, formed_in, fp8_bank_product, fp8_share
+from dew.nn.coded_rows import (
+    CodedRows,
+    ExpertForms,
+    RoundedRows,
+    formed_in,
+    fp8_bank_product,
+    fp8_share,
+    projection_form,
+)
 from dew.nn.derivatives import Realization, Statement, bind, straight_through
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
@@ -154,27 +162,28 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
 
 def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array,
                   compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
-                  limit: float | None, form: str, scatter: jax.Array | Combined | None = None,
+                  limit: float | None, forms: ExpertForms, scatter: jax.Array | Combined | None = None,
                   adapted: Adapters | None = None, *, partial: tuple[str, ...] = ()) -> jax.Array:
-    """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to `form`
-    (`coded_rows.coded_rows`): the tokens once for the gate and up projections, whichever experts read them,
-    and the hidden activation for the down projection, formed as wide as its release forms it (`formed_in`)
-    and rounded once to `compute`, each product's sums taking its rows' scales before their one rounding. The
-    hidden rows `x` states routing weights of (`Gathered.weights`) take them before that rounding. An
-    adapter's update reads the rows as they are. Its arguments else `gated_experts`', `kernels` a gated MLP's
-    three or a `relu2` one's two. Where banks packed in the rows' own format and a GPU's launches take the
-    codes themselves (`coded_launches`), they multiply those, their meaning the products of the rows' values
-    (`_valued_experts`), whose every product runs apart: a run naming the grouped products apart is answered
-    there, no launch planned, each product then its own selector's (`generation.consumed`), as the layer's
-    own `implementation` names them first (`moe._named`). Where a mesh splits MXFP8 banks into
-    shares of whole blocks of the hidden features, each device runs the layer over its own
-    (`_block_shares`), `partial` there the axes the down product's sums are added over."""
+    """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to its
+    projection's format of `forms` (`coded_rows.projection_form`, `coded_rows.coded_rows`), as they are where
+    its release leaves that projection: the tokens once a format for the gate and up projections, whichever
+    experts read them, and the hidden activation for the down projection, formed as wide as its release forms
+    it (`formed_in`) and rounded once to `compute`, each product's sums taking its rows' scales before their
+    one rounding. The hidden rows `x` states routing weights of (`Gathered.weights`) take them before that
+    rounding. An adapter's update reads the rows as they are. Its arguments else `gated_experts`', `kernels` a
+    gated MLP's three or a `relu2` one's two. Where banks packed in the rows' one format (every projection's)
+    and a GPU's launches take the codes themselves (`coded_launches`), they multiply those, their meaning the
+    products of the rows' values (`_valued_experts`), whose every product runs apart: a run naming the grouped
+    products apart is answered there, no launch planned, each product then its own selector's
+    (`generation.consumed`), as the layer's own `implementation` names them first (`moe._named`). Where a mesh
+    splits MXFP8 banks into shares of whole blocks of the hidden features, each device runs the layer over its
+    own (`_block_shares`), `partial` there the axes the down product's sums are added over."""
     plain = _plain_rows(x, compute)
-    if adapted is None and form == "mxfp8" and (shares := _block_shares(kernels)) is not None:
+    if adapted is None and forms == "mxfp8" and (shares := _block_shares(kernels)) is not None:
         def own(x, gate, up, down, sizes, compute, implementation, precision, activation, limit, landed, *,
                 adapted, partial) -> jax.Array:
             return coded_experts(x, (gate, up, down), sizes, compute, implementation, precision, activation,
-                                 limit, form, landed, adapted, partial=partial)
+                                 limit, forms, landed, adapted, partial=partial)
 
         gate, up, down = kernels
         return _gated_on_shares(shares, plain, gate, up, down, group_sizes, compute, implementation,
@@ -185,7 +194,7 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     source = source.astype(compute)
     by = x.weights if isinstance(x, Gathered) else None
     valued = functools.partial(_valued_experts, compute=compute, implementation=implementation,
-                               precision=precision, activation=activation, limit=limit, form=form,
+                               precision=precision, activation=activation, limit=limit, forms=forms,
                                partial=partial)
 
     def meaning(tokens, routes, weights, sizes, first, banks) -> jax.Array:
@@ -198,12 +207,14 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         # (its gate, up and down each a product of its own): answered here, no launch of the layer planned,
         # each product then its own selector's (`generation.consumed`).
         apart = generation.kernel_named(generation.Choice.GROUPED_MATMUL) == grouped_matmul.APART.name
-    if adapted is None and len(kernels) == 3 and not separate_activation(activation) and not apart:
+    # The launches code the rows once in one format, every projection's alike.
+    gated = len(kernels) == 3 and not separate_activation(activation)
+    if adapted is None and isinstance(forms, str) and gated and not apart:
         down = kernels[-1]
         layered = isinstance(down, Layered)
         with projection_role("experts"), _named(implementation):
             served = coded_launches.launches(
-                form, gated_hook(activation, limit), source,
+                forms, gated_hook(activation, limit), source,
                 None if table is None else coded_launches.Routes(table.rows, table.by_token), by, group_sizes,
                 down.layer if layered else None,
                 tuple(kernel.stack for kernel in kernels) if layered else kernels, meaning,
@@ -231,21 +242,32 @@ def _block_shares(kernels: tuple) -> tuple | None:
 
 def _valued_experts(source: jax.Array, table: Gathered | None, by: jax.Array | None, kernels: tuple,
                     group_sizes: jax.Array, *, compute: Dtype, implementation: str, precision: PrecisionLike,
-                    activation: GatedActivation, limit: float | None, form: str,
+                    activation: GatedActivation, limit: float | None, forms: ExpertForms,
                     scatter: jax.Array | Combined | None = None, adapted: Adapters | None = None,
                     given: jax.Array | Gathered | formats.MxFp8 | None = None,
                     partial: tuple[str, ...] = ()) -> jax.Array:
     """`coded_experts` over its rows' values, in every differentiation mode: the rows `source`, or those
-    `table` reads of them, rounded once for their products, the hidden rows times their routing weights `by`
-    where given. An adapter's update (`adapted`) reads the rows as the layer was `given` them."""
+    `table` reads of them, rounded once a format for their products and read as they are by a projection its
+    release leaves (`coded_rows.projection_form`), the hidden rows times their routing weights `by` where
+    given. An adapter's update (`adapted`) reads the rows as the layer was `given` them."""
     *opening, down = kernels
-    tokens = RoundedRows(source, form, compute)
     project = functools.partial(_coded_projection, group_sizes=group_sizes, compute=compute,
                                 implementation=implementation, precision=precision)
     names = (Residual.UP_PROJ,) if len(opening) == 1 else (Residual.GATE_PROJ, Residual.UP_PROJ)
     axes = ('up_proj',) if len(opening) == 1 else ('gate_proj', 'up_proj')
-    made = tuple(_computed(project(tokens, table, kernel, name), compute)
-                 for name, kernel in zip(axes, opening, strict=True))
+    # The tokens rounded once to each format the gate and up projections read them in.
+    opening_forms = {projection_form(forms, name) for name in axes}
+    tokens = {form: RoundedRows(source, form, compute) for form in opening_forms if form is not None}
+
+    def opened(name: str, kernel) -> jax.Array:
+        form = projection_form(forms, name)
+        if form is None:
+            read = source if table is None else table._replace(tokens=source)
+            return expert_projection(read, kernel, group_sizes, compute, implementation, precision,
+                                     weight_axes=EXPERT_AXES[name])
+        return project(tokens[form], table, kernel, name)
+
+    made = tuple(_computed(opened(name, kernel), compute) for name, kernel in zip(axes, opening, strict=True))
     if adapted is not None:
         assert given is not None, "an adapted layer states the rows it was given"
         made = (adapted.paired(given, (made[0], made[1])) if len(made) == 2
@@ -256,12 +278,16 @@ def _valued_experts(source: jax.Array, table: Gathered | None, by: jax.Array | N
         return (relu2(*made) if len(made) == 1
                 else gated_product(activation)(*swiglu_clamped(made[0], made[1], limit)))
 
-    hidden = activated(*(each.astype(formed_in(form, compute)) for each in made))
+    lowered = projection_form(forms, 'down_proj')
+    hidden = activated(*(each.astype(formed_in(lowered, compute)) for each in made))
     hidden = (hidden if by is None else hidden * by[:, None].astype(hidden.dtype)).astype(compute)
     hidden = hidden if len(made) == 1 else named_gated_product(hidden)
 
     def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
-        return project(RoundedRows(hidden, form, compute), None, down, 'down_proj', scatter=landed,
+        if lowered is None:
+            return expert_projection(hidden, down, group_sizes, compute, implementation, precision,
+                                     scatter=landed, weight_axes=EXPERT_AXES['down_proj'], partial=partial)
+        return project(RoundedRows(hidden, lowered, compute), None, down, 'down_proj', scatter=landed,
                        partial=partial)
 
     out = _computed(adapted_rows(adapted, len(opening), hidden, down_rows, scatter, partial=partial), compute)

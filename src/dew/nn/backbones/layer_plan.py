@@ -22,6 +22,7 @@ from ..rope import Scaling, rope_scaling_from_record
 if TYPE_CHECKING:
     # A layer's place in the depth mixture, which the plan carries and the block reads.
     from ..attention_residuals import ResidualSite
+    from ..coded_rows import ExpertForms
     from ..hyper_connections import HyperConnections
 
 
@@ -175,8 +176,8 @@ class LayerSpec:
     """The layer's place among Kimi K3's blocks of attention residuals, or None
     without them. It differs at every block boundary, so a scanned run never
     crosses one."""
-    expert_inputs: str | None = None
-    """The format its routed experts round their input rows to (`Mixture.expert_inputs`), None for none."""
+    expert_inputs: ExpertForms = None
+    """The formats its routed experts round their input rows to (`Mixture.expert_inputs`), None for none."""
     engram: int | None = None
     """The layer's place among the engram layers, whose bucket ids it reads
     before its attention; None for a layer without a lookup."""

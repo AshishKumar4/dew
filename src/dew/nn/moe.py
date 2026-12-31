@@ -60,7 +60,7 @@ from .activations import (
     swiglu_clamped,
 )
 from .blocks import normal_kernel
-from .coded_rows import by_row
+from .coded_rows import ExpertForms, by_row, expert_projections, layer_forms, projection_form
 from .expert_exchange import (
     WIRES,
     MxFp8Only,
@@ -2084,14 +2084,15 @@ class ExpertProjection(BankProjection):
 
     activation: GatedActivation
     swiglu_limit: float | None
-    input_format: str | None = None
-    """The format each product's input rows round to (`ExpertMLP.input_format`)."""
+    input_format: ExpertForms = None
+    """The formats each product's input rows round to (`ExpertMLP.input_format`)."""
 
     @property
     def weighs_hidden(self) -> bool:
         """MXFP8's powers of two do not follow a row's routing weight, which its release multiplies in before
-        rounding (vLLM's `ops/activation.py`); a scale of the rows' own largest does."""
-        return self.input_format == 'mxfp8'
+        rounding the hidden rows its down projection reads (vLLM's `ops/activation.py`); a scale of the rows'
+        own largest does."""
+        return projection_form(self.input_format, 'down_proj') == 'mxfp8'
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  expert_ids: jax.Array, parameters: tuple) -> Projected:
@@ -2201,7 +2202,8 @@ class ExpertMLP(nn.Module):
     (`Llama4TextMoe.forward`), not the same as weighting outputs, since the gate
     is not linear.
 
-    `input_format` is the format each product's input rows round to (`coded_experts`), None as they are.
+    `input_format` is the format each product's input rows round to, or each projection's own
+    (`coded_rows.expert_forms`, `coded_experts`), None as they are.
     """
     num_experts: int
     hidden_features: int
@@ -2214,7 +2216,7 @@ class ExpertMLP(nn.Module):
     scale_inputs: bool = False
     init_std: float | None = None  # gate/up normal std; None: per-expert lecun normal
     output_init_std: float | None = None  # down normal std; None follows init_std
-    input_format: str | None = None
+    input_format: ExpertForms = None
     dtype: Dtype | None = None
     precision: PrecisionLike = None
 
@@ -2281,7 +2283,7 @@ class ExpertMLP(nn.Module):
         project = ExpertProjection(
             self.implementation, self.precision, compute, tuple(history is not None for history in histories),
             reads.sites, reads.site, reads.each, activation=self.activation, swiglu_limit=self.swiglu_limit,
-            input_format=self.input_format)
+            input_format=layer_forms(self.input_format, expert_projections(self.activation)))
         scales = delayed_scales(histories)
         joined = (initial if initial is not None and not self.scale_inputs
                   and initial.dtype == jnp.dtype(compute) else None)
@@ -2361,8 +2363,8 @@ class SparseMLP(nn.Module):
     precision: PrecisionLike = None
     pass_rows: int = 0
     """Its router's rows of change on a loop's later passes (`Router.pass_rows`), none outside a loop."""
-    expert_inputs: str | None = None
-    """The format its experts round their input rows to (`ExpertMLP.input_format`)."""
+    expert_inputs: ExpertForms = None
+    """The formats its experts round their input rows to (`ExpertMLP.input_format`)."""
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:

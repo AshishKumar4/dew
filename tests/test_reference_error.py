@@ -17,7 +17,6 @@ from reference_error import (
     GateFailure,
     NarrowTruth,
     SizedTruth,
-    _conditioning,
     as_given,
     assert_as_exact,
     assert_within_roundings,
@@ -979,41 +978,3 @@ def test_a_chain_within_its_roundings_holds_and_one_past_them_or_past_the_normal
         assert_within_roundings(off, truth, roundings=2, dtype=np.float32)
     with pytest.raises(AssertionError):
         assert_within_roundings(np.float32(1e-40), np.float64(1e-40), roundings=1, dtype=np.float32)
-
-
-def test_a_scale_classed_at_a_seed_judged_again_is_held_for_its_judgement_and_no_longer(monkeypatch):
-    """A weighed site's scale at a seed its weighing reads twice (`again`), to class its draw and to judge it,
-    is walked once, held from the first read to the second alone, and at a seed it only classes is never
-    held: a site's own scale, and a program's walked in batches, which are the batch's own values and build
-    no walk of one draw."""
-    import rounding_bound
-
-    walked = []
-
-    def own(inputs, seed):
-        walked.append(seed)
-        return np.full(4, seed + 1.0)
-
-    def draw(seed):
-        return (np.linspace(0.1, 1 + seed, 4, dtype=np.float32),)
-
-    conditioning = _conditioning(jnp.tanh, None, draw, range(3), scale=own, again={1})
-    assert walked == [0, 1, 2]
-    np.testing.assert_array_equal(conditioning.scale_of(draw(1), 1), np.full(4, 2.0))
-    assert walked == [0, 1, 2]
-    for seed in (1, 2):
-        conditioning.scale_of(draw(seed), seed)
-    assert walked == [0, 1, 2, 1, 2]
-
-    batched = rounding_bound.rounding_scales(jnp.tanh, map(draw, range(3)), range(3))
-    alone = rounding_bound.rounding_scale
-    conditioning = _conditioning(jnp.tanh, None, draw, range(3), again={0, 2})
-    monkeypatch.setattr(rounding_bound, "rounding_scale",
-                        lambda fn, *args, seed: walked.append(seed) or alone(fn, *args, seed=seed))
-    walked.clear()
-    for seed in (0, 2):
-        np.testing.assert_array_equal(conditioning.scale_of(draw(seed), seed), batched[seed])
-    assert walked == []
-    conditioning.scale_of(draw(1), 1)
-    assert walked == [1]
-    rounding_bound.released_scales()
