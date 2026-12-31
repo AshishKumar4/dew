@@ -478,7 +478,10 @@ def _placed(state: Parts, passes: Parts, whole: Parts | None) -> Parts:
     that never end (`CUT`) at its first count, what it cuts as `whole`, the part's whole position as it last
     stood, holds it."""
     if isinstance(state, Mapping) and isinstance(passes, Mapping) and READ in passes:
-        return {**state, READ: passes[READ], ADVANCING: True}
+        # A lazy reader within, rewound against where it stood as `whole` holds it: its parts that open
+        # where they stood with it (`STOOD`, `_UNOPENED`).
+        return (rewound(state, whole, advancing=True) if isinstance(whole, Mapping)
+                else {**state, READ: passes[READ], ADVANCING: True})
     if isinstance(state, Mapping) and isinstance(passes, Mapping) and CUT in passes:
         return {**state, "parent": record(whole, "a cut part's position")["parent"]}
     if isinstance(state, Mapping) and isinstance(passes, Mapping):
@@ -524,12 +527,12 @@ def frontier(state: Parts) -> Parts | None:
 
 
 def stood(passes: Parts | None) -> bool:
-    """Whether a part with frontier `passes` opens again where it last stood (`RESUMED`, `CUT`), so its lazy
-    reader keeps its whole position as it closes it."""
+    """Whether a part with frontier `passes`, or a part of a lazy reader within it, opens again where it last
+    stood (`RESUMED`, `CUT`), so its lazy reader keeps its whole position as it closes it, the one a lazy
+    reader within rewinds against (`_placed`; the review of row 21235's fix: a nested concatenation, reopened
+    past its frontier alone, found no position for its endless member)."""
     if isinstance(passes, Mapping) and (RESUMED in passes or CUT in passes):
         return True
-    if isinstance(passes, Mapping) and READ in passes:
-        return False
     parts = passes.values() if isinstance(passes, Mapping) else passes or ()
     return any(stood(part) for part in parts if isinstance(part, Mapping | list | tuple))
 
