@@ -106,6 +106,48 @@ def _update_of_two_calls(objective, optimizer):
     return step
 
 
+class _CountedRegression(Regression):
+    """`Regression` counting three real tokens a row (`Objective.counts_tokens`), its calls judged by no
+    device verdict (`Objective.admit_device`)."""
+
+    counts_tokens = True
+
+    def scored_tokens(self, batch):
+        return np.full(len(batch["x"]), 3, np.int64)
+
+
+class _CountedAdmitted(_CountedRegression):
+    """`_CountedRegression`, every call admitted by a device verdict (`Objective.clocked_admission`)."""
+
+    @property
+    def clocked_admission(self):
+        return lambda batch, updates: batch["index"][0] >= 0
+
+
+@pytest.mark.parametrize("objective", [_CountedRegression, _CountedAdmitted], ids=["unjudged", "admitted"])
+def test_a_custom_steps_token_budget_ends_its_fit_at_the_update_reaching_it_and_its_resume_counts_on(
+        tmp_path, objective):
+    """A custom step whose update is two calls (`_update_of_two_calls`), each row three real tokens, fit to a
+    budget a token past one update's, then resumed to a token past two: each fit ends at the call whose
+    update reaches its budget, its tokens committed as each update commits, never mid-update, whether or not a
+    device verdict judges its calls (row 21656: unjudged, its calls stated no commit, each charged its tokens
+    as it ran, and the budget ended the fit at an update's first call)."""
+    from dew.checkpoints import Checkpoints
+
+    def fitted(tokens: int):
+        trainer = Trainer(objective(), optax.sgd(0.1), key=jax.random.key(0),
+                          checkpoints=Checkpoints(str(tmp_path / "run")),
+                          advanced=TrainerAdvanced(step=_update_of_two_calls))
+        return trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=10,
+                           max_tokens=tokens)
+
+    update = 2 * 3 * BATCH
+    state = fitted(update + 1)
+    assert (int(state.step), int(state.updates)) == (4, 2), state.step
+    state = fitted(2 * update + 1)
+    assert (int(state.step), int(state.updates)) == (6, 3), state.step
+
+
 def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_keep_every_contested_call(
         monkeypatch):
     """A custom step whose update is two calls, committed at the second (`_update_of_two_calls`), every

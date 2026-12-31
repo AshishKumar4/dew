@@ -67,15 +67,7 @@ def folded(pipeline: Pipeline) -> Mapping[str, object]:
     changes records and doesn't say how (`Declares`) leaves their fields unknown, so `fields` goes; the
     rest stays."""
     source = pipeline.source
-    if isinstance(source, Combined):
-        held = [folded(child) for child in source.pipelines]
-        facts = merge_facts(held)
-        if isinstance(source, Concatenated):
-            # A join holds its members' records one after another: each count every member states, added
-            # (`counted`), and none of a count one of them leaves unstated.
-            facts = {**{name: value for name, value in facts.items() if name not in COUNTED}, **counted(held)}
-    else:
-        facts = dict(stated(source))
+    facts = combined_facts(source) if isinstance(source, Combined) else dict(stated(source))
     for stage in pipeline.stages:
         if isinstance(stage, TokenBudget):
             # Its batch is rows of the one length the chain's rows hold, where it is whole rows of it.
@@ -85,6 +77,18 @@ def folded(pipeline: Pipeline) -> Mapping[str, object]:
             facts = facts if rows is None else {**facts, "batch": rows}
         else:
             facts = _after(stage, facts)
+    return facts
+
+
+def combined_facts(source: Combined) -> Mapping[str, object]:
+    """The facts a combination's records hold before its own stages: its corpora's merged (`merge_facts`),
+    and, of a join, which holds its members' records one after another, each count every member states added
+    (`counted`), none of a count one of them leaves unstated. The one fold of a combination's facts, every
+    reader's (`folded`, `dew.data.balance`; row 21657: the balance merged a join's counts as a mixture's)."""
+    held = [folded(child) for child in source.pipelines]
+    facts = merge_facts(held)
+    if isinstance(source, Concatenated):
+        facts = {**{name: value for name, value in facts.items() if name not in COUNTED}, **counted(held)}
     return facts
 
 

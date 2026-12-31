@@ -40,13 +40,12 @@ from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.facts import (
+    combined_facts,
     declared_opaquely,
     facts_past,
     facts_through,
     fields_held,
     fields_past,
-    folded,
-    merge_facts,
     seeded,
 )
 from dew.data.ordering import Placed, Windowed, WindowOrder
@@ -355,11 +354,12 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
 
 def _stated(pipeline: Pipeline, before: Sequence[Written]) -> Mapping[str, object]:
     """The facts `pipeline`'s rows hold past `before`, the first of its written stages (`_written`): its
-    corpora's merged (`dew.data.facts.merge_facts`), or what its source states beneath the memory reads whose
-    steps those stages begin with, past each of them (`facts_through`)."""
+    corpora's, folded as every reader folds a combination's (`dew.data.facts.combined_facts`), or what its
+    source states beneath the memory reads whose steps those stages begin with, past each of them
+    (`facts_through`)."""
     source = pipeline.source
     if isinstance(source, Combined):
-        return facts_through(merge_facts([folded(child) for child in children(pipeline)]), before)
+        return facts_through(combined_facts(source), before)
     while materialized(source):
         source = source.source
     return facts_through(stated(source), before)

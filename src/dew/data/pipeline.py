@@ -1610,7 +1610,9 @@ class Dataset:
         the record's place in the run's order, its epoch included: the same in
         every read mode and reader for one order, and on resume; a different
         shuffle draws differently, and a read cut per share (one that drops
-        records, or a streamed one) keys it by the record's place in its share."""
+        records, or a streamed one) keys it by the record's place in its share,
+        counted on through every pass of a repeat, written or the read's own
+        (`dew.data.plan.STREAM_DRAWS`)."""
         for step in steps:
             if _declares_rejects(step):
                 raise TypeError(f"{_named_step(step)} drops records; apply it with random_filter_map")
