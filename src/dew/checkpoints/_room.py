@@ -62,7 +62,7 @@ from dew._coordination import (
 from dew._files import written_once
 from dew._interrupts import HEARD, interrupts_firm, interrupts_held, interrupts_let
 from dew._records import JSON, integer, listed
-from dew._waits import Notice
+from dew._waits import Notice, condition_waited
 from dew.checkpoints._payloads import RESUME
 from dew.checkpoints._run_record import RUN_FILE, identified, record_text, run_record
 from dew.checkpoints._step_files import FROZEN_STORE
@@ -725,19 +725,25 @@ def waking(checkpoints: Checkpoints) -> Iterator[Callable[[float, bool], str | N
     wait began, where it wants room, on SIGUSR1, or on Enter where the process's input is a terminal, and
     returns the directory typed before Enter, None where none was. Every process takes SIGUSR1's handler
     while it waits, so a signal sent to any process ends no process; the main thread alone may take one, which
-    it gives back."""
-    asked = threading.Event()
+    it gives back. The handler only notes the signal, taking no lock (`asked`), and the main thread's wait
+    ends on it as every main-thread wait does on a signal (`dew._waits.condition_waited`, the signal's wakeup
+    byte), checking the note within the second where it waits on its terminal (row 21708: the handler set an
+    event whose lock the thread it interrupted held, in that event's wait or clear, and process 0 waited on
+    it for ever)."""
+    asked: list[int] = []
     main = threading.current_thread() is threading.main_thread()
-    previous = signal.signal(signal.SIGUSR1, lambda number, frame: asked.set()) if main else None
+    previous = signal.signal(signal.SIGUSR1, lambda number, frame: asked.append(number)) if main else None
     terminal = sys.stdin is not None and sys.stdin.isatty()
+    resting = threading.Condition(threading.Lock())
 
     def wait(seconds: float, room: bool) -> str | None:
         held = _bytes(checkpoints) if room else -1
         ends, typed = time.monotonic() + seconds, None
-        while (not asked.is_set() and (not room or _bytes(checkpoints) <= held)
+        while (not asked and (not room or _bytes(checkpoints) <= held)
                and (left := ends - time.monotonic()) > 0):
             if not terminal:
-                asked.wait(min(left, 1.0))
+                with interrupts_held(), resting:
+                    condition_waited(resting, lambda: bool(asked), min(left, 1.0))
             elif select.select([sys.stdin], [], [], min(left, 1.0))[0]:
                 typed = sys.stdin.readline().strip() or None
                 break

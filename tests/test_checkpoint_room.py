@@ -59,7 +59,7 @@ from dew.checkpoints._step_records import selecting, step_header
 from dew.config import RunConfig, TrainerConfig
 from dew.data.dataset import Loader
 from dew.state import TrainState
-from dew.telemetry.records import CheckpointRequested, CheckpointSkipped
+from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitStarted
 from dew.training import Layout, Trainer, TrainerAdvanced
 
 ROOM_WORKER = Path(__file__).with_name("checkpoint_room_worker.py")
@@ -1119,6 +1119,48 @@ def test_a_configured_run_whose_record_its_storage_fails_at_its_start_trains_and
     state = config.train(Regression(), Loader(lambda partition: Counting(), None, None, BATCH), name="run")
     assert int(state.step) == 2 and len(failed) == 1 and committed_steps(runs / "run") == [1, 2]
     assert RunConfig.load(str(runs / "run")).trainer.steps == 2
+
+
+def test_a_runs_last_save_waiting_through_a_storm_of_sigusr1_lands_once_its_storage_takes_it(tmp_path):
+    """A run's last save its storage fails, waiting while SIGUSR1 reaches its process as fast as a thread can
+    send it, each signal taken by the wait at any point of it: the wait never stops for good, and once the
+    storage takes the save the next signal lands it and the run ends (row 21708: the signal's handler took a
+    lock the wait it interrupted held, and process 0 waited for ever)."""
+    reports = run_pool("signalled_wait", tmp_path, 1, script=ROOM_WORKER, devices=1, timeout=240)
+    assert reports == [{"step": 4, "committed": [2, 4]}], reports
+
+
+@pytest.mark.parametrize("resume", ["auto", "never"])
+def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_step_or_starts_afresh(
+        tmp_path, monkeypatch, resume):
+    """A run whose persistent checkpoints' listing fails with an I/O error as it starts: resuming ("auto"), it
+    resumes the step its local tier holds, said; started afresh ("never"), it lists nothing to choose a step
+    and trains from its first, the directory's failure said (row 21711: the listing's failure ended the run,
+    a valid local save beside it, or one that resumes none)."""
+    directory, local = str(tmp_path / "run"), str(tmp_path / "local")
+
+    def trainer(tracker=None):
+        checkpoints = Checkpoints(directory, local_directory=local, local_every=1, keep=10)
+        return Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
+                       tracker=tracker)
+
+    data = Loader(lambda partition: Counting(), None, None, BATCH)
+    if resume == "auto":
+        trainer().fit(data, steps=2, checkpoint_every=2)
+    names, failed = type(ocp.step.standard_name_format()), []
+    find_all = names.find_all
+
+    def listed(name_format, root):
+        if not failed and Path(str(root)) == Path(directory):
+            failed.append(str(root))
+            raise OSError(errno.EIO, f"Input/output error listing {root}")
+        return find_all(name_format, root)
+
+    monkeypatch.setattr(names, "find_all", listed)
+    tracker = RecordingTracker()
+    state = trainer(tracker).fit(data, steps=4, checkpoint_every=2, resume=resume)
+    started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
+    assert (int(state.step), started.start_step, len(failed)) == (4, 2 if resume == "auto" else 0, 1)
 
 
 def test_a_runs_last_save_its_storage_never_takes_writes_its_local_copy_then_raises(tmp_path):

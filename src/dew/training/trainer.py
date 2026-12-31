@@ -1336,7 +1336,7 @@ class Trainer(Generic[Loss, Effects]):
                 return run.over(returning)
         with signal_wake(), _faults.recording(directory):
             reading = self.checkpoints if state is None else None
-            return selecting(reading, lambda scope: fitting(scope, admitted))
+            return selecting(reading, lambda scope: fitting(scope, admitted), fresh=resume == "never")
 
     def _fit_plan(
         self,

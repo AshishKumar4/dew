@@ -1063,6 +1063,58 @@ def three_failures(args) -> dict:
     return report
 
 
+def signalled_wait(args) -> dict:
+    """One process's fit of four steps saving every second one, whose last save its storage fails with an I/O
+    error while a thread signals the process SIGUSR1 as fast as it can for two seconds, the save's wait
+    taking each; then the storage takes it, and SIGUSR1 every 50 ms wakes the wait to try again. Reports the
+    step the run ended at and the steps committed."""
+    import os
+    import signal
+    import time
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+    from room_support import Quoted, Stated
+
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    failing, ended = threading.Event(), threading.Event()
+    failing.set()
+
+    def refuses(step: int, size: int) -> bool:
+        return failing.is_set() and step == 4
+
+    def io_error(step: int) -> BaseException:
+        return OSError(errno.EIO, f"Input/output error writing step {step}")
+
+    checkpoints = Quoted(str(args.out.parent / "run"), refuses, io_error, room=Stated(1 << 60), keep=10,
+                         wait=120.0)
+
+    def signalling() -> None:
+        while 4 not in checkpoints.refused and not ended.is_set():
+            time.sleep(0.01)
+        storm = time.monotonic() + 2.0
+        while time.monotonic() < storm and not ended.is_set():
+            os.kill(os.getpid(), signal.SIGUSR1)
+        failing.clear()
+        while not ended.wait(0.05):
+            os.kill(os.getpid(), signal.SIGUSR1)
+
+    # A signal landing past the save's wait, which takes SIGUSR1 for its own while it waits, ends nothing.
+    signal.signal(signal.SIGUSR1, lambda number, frame: None)
+    thread = threading.Thread(target=signalling, daemon=True)
+    thread.start()
+    try:
+        state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
+            Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=2)
+    finally:
+        ended.set()
+        thread.join()
+    return {"step": int(state.step), "committed": checkpoints.committed()}
+
+
 def blind_rank(args) -> dict:
     """Two processes sharing a checkpoint directory, rank 1 reading the mark process 0 writes there as absent
     (`os.path.exists`, as an NFS client caching its lookup reads it) until the fit's third save: a four-step
@@ -1363,7 +1415,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "cancelled_failed_write": failed_write,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank,
-         "blind_record": blind_rank}
+         "blind_record": blind_rank, "signalled_wait": signalled_wait}
 
 
 def main(argv=None) -> None:
