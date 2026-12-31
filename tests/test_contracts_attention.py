@@ -1644,19 +1644,30 @@ def test_keys_of_another_width_than_their_queries_are_refused_before_routing(ent
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_sequence_split_call_of_unlike_head_widths_is_refused_as_it_traces():
+def test_a_sequence_split_call_of_unlike_head_widths_is_refused_before_its_prologue_runs():
     """A causal call of 64-wide queries beside 32-wide keys over a two-way sequence axis is refused as it
-    traces, by the body's first read (`attention._one_head_width_refused`) (row 21684)."""
+    traces before any of its work: its query prologue, which a split call applies ahead of its shards'
+    dispatch, is never traced (the body's first read, `attention._one_head_width_refused`; row 21684: the
+    refusal at the dispatch alone came past it)."""
     from jax.sharding import AxisType
 
     from dew.mesh import SEQUENCE_AXIS
+    from dew.nn.kernels.hooks import Hook
+
+    traced = []
+
+    def recorded(tile, positions):
+        del positions
+        traced.append(tile.shape)
+        return tile
 
     query = jax.ShapeDtypeStruct((1, 32, 4, 64), jnp.bfloat16)
     narrow = jax.ShapeDtypeStruct((1, 32, 2, 32), jnp.bfloat16)
     mesh = jax.make_mesh((2,), (SEQUENCE_AXIS,), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     with jax.set_mesh(mesh), pytest.raises(ValueError):
-        jax.eval_shape(lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, causal=True), query,
-                       narrow, narrow)
+        jax.eval_shape(lambda q, k, v: attention.scaled_dot_product_attention(
+            q, k, v, causal=True, query_prologue=Hook(recorded)), query, narrow, narrow)
+    assert not traced, traced
 
 
 @pytest.mark.gpu
