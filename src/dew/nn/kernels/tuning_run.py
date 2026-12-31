@@ -1405,7 +1405,7 @@ def oracle_enabled(target: targets.GpuTarget | None = None, *, collective: bool 
 
 def tuning_mode(*, physical: bool, target: targets.GpuTarget | None = None,
                 ) -> Literal["off", "physical", "oracle"]:
-    """How a run that asks for kernel tuning (`Trainer.tune_kernels`) tunes (`'physical'`, `'oracle'`, or
+    """How a run that asks for kernel tuning (a trainer's `_tune_kernels`) tunes (`'physical'`, `'oracle'`, or
     `'off'`) once the target is established, shared by `_candidates`, `lower_for`, `compile_ahead`, and
     `dew lower ... target:ahead` (row 19166)."""
     if physical:
