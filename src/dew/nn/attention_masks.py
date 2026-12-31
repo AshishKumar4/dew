@@ -281,7 +281,7 @@ def _on_shards(local: Callable[..., jax.Array], spans: KeySpans, *whole: jax.Arr
                                                                                          strict=True)]
     plan = _query_plan(named)
     if plan is None or not any(plan.spec):
-        return local(spans, *whole)
+        return local(_each_rows(spans), *whole)
     specs = [_spec_on(plan, leaf, side) for leaf, side in named]
     arrays = [jax.sharding.reshard(leaf, jax.sharding.NamedSharding(plan.mesh, spec))
               for leaf, spec in zip(arrays, specs, strict=True)]
@@ -291,13 +291,23 @@ def _on_shards(local: Callable[..., jax.Array], spans: KeySpans, *whole: jax.Arr
     out = jax.sharding.PartitionSpec(*bound[:2])
 
     def shard(*given):
-        return local(jax.tree_util.tree_unflatten(tree, given[:len(arrays)]), *given[len(arrays):])
+        held = jax.tree_util.tree_unflatten(tree, given[:len(arrays)])
+        return local(_each_rows(held), *given[len(arrays):])
 
     every = jax.sharding.PartitionSpec()
     with typed_mesh(arrays[0]):
         return manual_map(shard, (*specs, *(every,) * len(whole)), out)(
             *arrays, *(jax.sharding.reshard(each, jax.sharding.NamedSharding(plan.mesh, every))
                        for each in whole))
+
+
+def _each_rows[Rowed](arrays: Rowed) -> Rowed:
+    """`arrays`, a tree of a call's arrays each of its rows first (`KeySpans`, `_per_query`'s operands), with
+    each of one row every row shares (a call's documents `[1, K]` beside its rows' own packed words) laid out
+    to the rows the others hold: their readers walk each row's arrays together. On a device's own rows
+    (`_on_shards`), those rows alone, never a copy of the call's."""
+    rows = max(jnp.shape(leaf)[0] for leaf in jax.tree.leaves(arrays))
+    return jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (rows, *jnp.shape(leaf)[1:])), arrays)
 
 
 def _reads(spans: KeySpans) -> jax.Array:
@@ -344,16 +354,18 @@ def _reads_words(queries, keys, words):
     return jax.lax.scan(visit, live, blocks)[0]
 
 
-def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, queries: int,
-          keys: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, queries: int, keys: int,
+          plan: jax.sharding.NamedSharding | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Each row's key indices in document order `[B, K]`, and where each query's document runs in it,
     `[lo, hi)` `[B, Q]` int32: a stable sort of the keys' ids (in any order), so a document's keys keep
-    their index order; without ids, every key in index order, one run."""
+    their index order; without ids, every key in index order, one run, laid as a call's key and query sides
+    are at its `plan` (`_sides_laid`), as its ids' would lie."""
     from .kernels import generation
 
     if key_ids is None:
         order = jnp.broadcast_to(jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys))
-        return order, jnp.zeros((batch, queries), jnp.int32), jnp.full((batch, queries), keys, jnp.int32)
+        return (_laid(plan, order, ("rows", None)), _laid(plan, jnp.zeros((batch, queries), jnp.int32)),
+                _laid(plan, jnp.full((batch, queries), keys, jnp.int32)))
 
     order = jnp.argsort(key_ids, axis=1, stable=True)
     ordered = jnp.take_along_axis(key_ids, order, axis=1)
@@ -388,9 +400,7 @@ def _per_query(here: Callable[..., jax.Array], keyed: jax.Array | np.ndarray,
 
     from .sharding import manual_map, typed_mesh
 
-    rows = np.broadcast_shapes(keyed.shape[:1], *(x.shape[:1] for x in wanted))
-    keyed = jnp.broadcast_to(keyed, rows + keyed.shape[1:])
-    wanted = tuple(jnp.broadcast_to(x, rows + x.shape[1:]) for x in wanted)
+    keyed, wanted = _each_rows((jnp.asarray(keyed), wanted))
     found = named_partitions(((keyed, ("rows", None)), *((x, ("rows", "queries")) for x in wanted)),
                              ("rows", "queries"))
     if found is None:
@@ -483,9 +493,9 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     start, end = jnp.zeros_like(index), jnp.full_like(index, keys)
     # Each query's document's first key and one past its last, which bound a block's keys; 0 for padding.
     floor, bound = start, end
-    query_ids, key_ids = (None, None) if segment_ids is None else document_ids(segment_ids)
-    query_ids = None if query_ids is None else _laid(plan, query_ids)
-    order, run_lo, run_hi = _runs(query_ids, key_ids, batch, queries, keys)
+    query_ids, key_ids = (None, None) if segment_ids is None else _sides_laid(plan, document_ids(segment_ids))
+    positions = None if positions is None else _sides_laid(plan, positions)
+    order, run_lo, run_hi = _runs(query_ids, key_ids, batch, queries, keys, plan)
     present = run_hi > run_lo
     if segment_ids is not None:
         # A document's first and last keys in document order are its smallest and largest key index.
@@ -535,9 +545,8 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     if chunk is not None:
         # Without places a chunk counts a query by its own key's index (`slots`, a cross call's aligned
         # place, else its own index).
-        query_places, key_places = (
-            (place, jnp.broadcast_to(jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys)))
-            if positions is None else positions)
+        query_places, key_places = positions or (place, _laid(plan, jnp.broadcast_to(
+            jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys)), ("rows", None)))
         wanted = chunk_of(query_places, chunk)
         by_places.append((chunk_of(key_places, chunk), wanted, wanted))
         if runs is None:
@@ -842,12 +851,22 @@ def _spec_on(plan: jax.sharding.NamedSharding, x, names: tuple) -> jax.sharding.
                                         for name, size in zip(names, jnp.shape(x), strict=True)))
 
 
-def _laid(plan: jax.sharding.NamedSharding | None, x: jax.Array) -> jax.Array:
-    """`x`, a call's rows by its queries `[B, Q]`, at `plan` (`_query_plan`); itself off one."""
+def _laid(plan: jax.sharding.NamedSharding | None, x: jax.Array,
+          names: tuple[str | None, ...] = ("rows", "queries")) -> jax.Array:
+    """`x`, a call's rows by its queries `[B, Q]` or by its keys (`names` `("rows", None)`, the keys whole),
+    at `plan` (`_query_plan`); itself off one."""
     if plan is None:
         return x
-    spec = _spec_on(plan, x, ("rows", "queries"))
+    spec = _spec_on(plan, x, names)
     return jax.sharding.reshard(x, jax.sharding.NamedSharding(plan.mesh, spec))
+
+
+def _sides_laid(plan: jax.sharding.NamedSharding | None,
+                sides: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+    """A call's query side `[B, Q]` and key side `[B, K]` (its documents, its places) at `plan`
+    (`_query_plan`): the queries' as they lie, the keys' whole over the keys at the queries' rows, which a
+    sort, search or gather in document order reads along."""
+    return _laid(plan, sides[0]), _laid(plan, sides[1], ("rows", None))
 
 
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
