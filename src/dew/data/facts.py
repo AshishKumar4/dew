@@ -204,16 +204,13 @@ def merge_facts(facts: Iterable[Mapping[str, object]], *,
     alike, slot maxima and `measured` facts as their largest, a field's shape where every one of
     them states it alike, and a fact of each member (`PerMember`) joined; a fact two state differently
     is no fact of the run, whatever a third states."""
+    facts = list(facts)
     combined: dict[str, object] = {}
     # A fact of each member joined in a mapping of the merge's own, each corpus's added in place.
     joined: dict[str, PerMember] = {}
     conflicted: set[str] = set()
     stated_slots: list[Mapping[str, object]] = []
-    shapes: list[Mapping[str, object]] = []
-    members: list[frozenset[str]] = []  # The fields each holds.
     for given in facts:
-        shapes.append(record(given.get("fields", {}), "fields"))
-        members.append(frozenset(fields_held(given)))
         for key, value in given.items():
             if key == "slots":
                 stated_slots.append(record(value, "slots"))
@@ -236,12 +233,20 @@ def merge_facts(facts: Iterable[Mapping[str, object]], *,
                 conflicted.add(key)
     shared = {key: value for key, value in combined.items() if key not in conflicted}
     slots = largest_bounds(stated_slots)
+    return {**shared, **({"slots": slots} if slots else {}), **merged_fields(facts)}
+
+
+def merged_fields(facts: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    """The fields several stores or corpora read together hold, as every join of them states them (a chain
+    join's `merge_facts`, a store join's `dew.data.sources.concatenate.Concatenate`): each field's shape
+    where every one of them states it alike, and a field every one holds in no shape they all state alike
+    held of no fixed shape (`UNSHAPED`; row 21723: a store join of texts of two shapes stated no field)."""
+    shapes = [record(given.get("fields", {}), "fields") for given in facts]
     shaped = ({name: shape for name, shape in shapes[0].items()
                if all(other.get(name) == shape for other in shapes[1:])} if shapes else {})
-    # A field every member holds, in no shape all of them state alike, is held of no fixed shape.
+    members = [frozenset(fields_held(given)) for given in facts]
     unfixed = sorted(frozenset.intersection(*members) - frozenset(shaped)) if members else []
-    return {**shared, **({"slots": slots} if slots else {}), **({"fields": shaped} if shaped else {}),
-            **({UNSHAPED: unfixed} if unfixed else {})}
+    return {**({"fields": shaped} if shaped else {}), **({UNSHAPED: unfixed} if unfixed else {})}
 
 
 def largest_bounds(stated: Iterable[Mapping[str, object]]) -> dict[str, JSON]:

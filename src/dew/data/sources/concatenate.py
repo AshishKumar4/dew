@@ -10,6 +10,7 @@ import grain.python as grain
 import numpy as np
 
 from dew.data.dataset import Records
+from dew.data.facts import UNSHAPED, merged_fields
 from dew.data.pipeline import Dataset
 from dew.data.sources.base import (
     COUNTED,
@@ -64,8 +65,9 @@ class Concatenate(Dataset):
         """What every source states of its records, as one store's: the counts (`COUNTED`) added
         where each source states one, the tokenizer contract where the sources that state it agree
         (`tokenizer_contract`, which refuses two), the rules any part's rows were counted by
-        where every part states its own (`count_rules`), and any other fact, class names among
-        them, where every source states the one value."""
+        where every part states its own (`count_rules`), the fields every one holds, each of the shape all
+        state alike, else of none (`merged_fields`), and any other fact, class names among them, where every
+        source states the one value."""
         return self._merged([source.metadata() for source in self.sources])
 
     def stated(self) -> Mapping[str, object]:
@@ -87,10 +89,13 @@ class Concatenate(Dataset):
             elif key in COUNTED:
                 if key in sums:
                     facts[key] = sums[key]
+            elif key in ("fields", UNSHAPED):
+                continue
             elif key not in contract and len(values) == len(stated) and all(
                     value == values[0] for value in values):
                 facts[key] = values[0]
-        return facts
+        # The fields every part holds, as a chain's join states them (`merged_fields`).
+        return {**facts, **merged_fields(stated)}
 
     def lengths(self) -> np.ndarray | None:
         lengths = [source.lengths() for source in self.sources]
