@@ -1258,13 +1258,15 @@ def test_a_save_finding_another_runs_record_in_its_directory_clears_nothing_of_t
 
 def test_a_save_whose_store_reopens_past_its_buckets_transport_failing_is_skipped_and_the_run_saves_on(
         tmp_path):
-    """A run saving every step, step 2's save failing as a bucket's transport fails, raising no `OSError`,
-    which lets the store's manager go, and the store's reopening at step 3 failing alike: both saves are
-    skipped, faults of the run's storage, and the run saves step 4 and ends (row 21747: the reopening stood
-    outside the save's storage seam, and the transport's failure ended the run)."""
-    checkpoints = Unreachable(str(tmp_path / "run"), scheduled({2: 1}),
-                              lambda step: TransportError(f"the transport ended writing step {step}"),
-                              keep=10)
+    """A run saving every step, step 2's save failing with an I/O error, which lets the store's manager go,
+    and the store's reopening at step 3 failing as a bucket's transport fails, raising no `OSError`: both
+    saves are skipped, faults of the run's storage, and the run saves step 4 and ends (row 21747: the
+    reopening stood outside the save's storage seam, and the transport's failure ended the run)."""
+    def transported(step: int) -> BaseException:
+        return TransportError(f"the transport ended reopening the store past step {step}")
+
+    checkpoints = Unreachable(str(tmp_path / "run"), scheduled({2: 1}), _io_error, keep=10,
+                              reopening=transported)
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
         Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=1)
     assert (int(state.step), checkpoints.unopened) == (4, [2])
