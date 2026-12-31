@@ -42,12 +42,15 @@ _late_policy_warned = False
 
 
 def _write_xla_flags(updated: str) -> None:
-    """Write `XLA_FLAGS` (clearing the variable when empty) and refresh `_UNPARSED`/`_UNOPENED`."""
+    """Write `XLA_FLAGS` (clearing the variable when empty) and refresh `_UNPARSED`/`_UNOPENED`, the policy
+    flags Dew appended still its own (`_applied`) where they were before the write."""
+    held = _applied()
     if updated:
         os.environ['XLA_FLAGS'] = updated
     else:
         os.environ.pop('XLA_FLAGS', None)
     _seen()
+    _record_applied(held)
 
 
 def apply_xla_flags(flags: str | None) -> None:
@@ -249,27 +252,49 @@ def run_flag(name: str) -> str | None:
     if not values:
         return None
     default = _policy_default(name)
-    sole_default = (name in (_environment.read(APPLIED) or "").split() and default is not None
-                    and values == [default])
+    sole_default = name in _applied() and default is not None and values == [default]
     return None if sole_default else values[-1]
 
 
+def _applied() -> set[str]:
+    """The names of the policy flags Dew appended to XLA_FLAGS as they stand (`APPLIED`): none where XLA_FLAGS
+    no longer go on from the flags Dew wrote (`POLICY_FLAGS`), a caller having replaced them (a child given
+    flags of its own, or a file of flags, under the variables it inherited), whose settings are its own,
+    Dew's values though they carry (row 21664)."""
+    written = _environment.read(POLICY_FLAGS)
+    if written is None or not os.environ.get("XLA_FLAGS", "").startswith(written):
+        return set()
+    return set((_environment.read(APPLIED) or "").split())
+
+
+def _record_applied(names: set[str]) -> None:
+    """Record `names` as the policy flags Dew appended to XLA_FLAGS (`APPLIED`) beside XLA_FLAGS as they
+    stand (`POLICY_FLAGS`), or neither where it appended none."""
+    if names:
+        os.environ[APPLIED] = " ".join(sorted(names))
+        os.environ[POLICY_FLAGS] = os.environ.get("XLA_FLAGS", "")
+    else:
+        os.environ.pop(APPLIED, None)
+        os.environ.pop(POLICY_FLAGS, None)
+
+
 def _apply_policy(policy: Mapping[str, str]) -> None:
-    """Append each unset flag in `policy` to `XLA_FLAGS` and record its provenance in `APPLIED`."""
+    """Append each unset flag in `policy` to `XLA_FLAGS` and record its provenance (`_record_applied`)."""
+    applied = _applied()
     for name, setting in policy.items():
         if xla_flag(name) is None:
             apply_xla_flags(setting)
-            os.environ[APPLIED] = " ".join(sorted({*(_environment.read(APPLIED) or "").split(), name}))
+            applied.add(name)
+    _record_applied(applied)
 
 
 def _strip_policy(policy: Mapping[str, str]) -> None:
-    """Remove each provenance-tagged Dew default occurrence in `policy` (always the first occurrence, since
-    `_apply_policy` appends only when unset) from `XLA_FLAGS` and `APPLIED`, refreshing `_seen()` and leaving
-    any unmarked caller pin or later caller-appended override intact."""
-    applied = set((_environment.read(APPLIED) or "").split())
+    """Remove each Dew default in `policy` Dew appended to XLA_FLAGS as they stand (`_applied`: always the
+    first occurrence, since `_apply_policy` appends only when unset) from them and from its provenance,
+    refreshing `_seen()` and leaving any caller pin, a later caller-appended override, and every flag of
+    XLA_FLAGS a caller replaced intact."""
+    applied = _applied()
     to_check = applied & policy.keys()
-    if not to_check:
-        return
     flags = os.environ.get("XLA_FLAGS", "")
     changed = False
     for name in to_check:
@@ -279,11 +304,7 @@ def _strip_policy(policy: Mapping[str, str]) -> None:
             changed = changed or removed
     if changed:
         _write_xla_flags(flags)
-    remaining = sorted(applied - to_check)
-    if remaining:
-        os.environ[APPLIED] = " ".join(remaining)
-    else:
-        os.environ.pop(APPLIED, None)
+    _record_applied(applied - to_check)
 
 
 def keep_roundings() -> None:
@@ -321,7 +342,13 @@ _CUDA_POLICY = {
 APPLIED = "DEW_XLA_POLICY_APPLIED"
 """The names of the `_POLICY` / `_CUDA_POLICY` flags `keep_roundings` or `graph_loops` appended to XLA_FLAGS
 itself, in the environment its process's children inherit with them: which of XLA_FLAGS' settings are Dew's
-defaults (`run_flag`), and which the run named, a caller's though it names Dew's value."""
+defaults (`run_flag`), and which the run named, a caller's though it names Dew's value; while XLA_FLAGS go
+on from the flags Dew wrote (`POLICY_FLAGS`, `_applied`)."""
+
+POLICY_FLAGS = "DEW_XLA_POLICY_FLAGS"
+"""XLA_FLAGS as Dew last wrote them beside `APPLIED`, inherited with it: a child whose XLA_FLAGS go on from
+them (flags appended past them) holds Dew's defaults where Dew appended them, one given flags of its own
+none (`_applied`)."""
 
 
 def backend_open() -> bool:

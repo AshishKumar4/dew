@@ -113,9 +113,10 @@ _CHECK_LOOP_POLICY_HOLD = (
 )
 
 
-def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_applied: str) -> None:
+def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_applied: str, tmp_path) -> None:
     """Verify non-CUDA children skip `+WHILE`, strip inherited Dew-tagged `+WHILE` from both `XLA_FLAGS` and
-    `_UNPARSED` (`flags_hold` after `import jax`), and preserve unmarked pins and later caller overrides."""
+    `_UNPARSED` (`flags_hold` after `import jax`), and preserve unmarked pins, later caller overrides, and the
+    flags of a child that replaced XLA_FLAGS under a parent's provenance (row 21664)."""
     for override in (
         {"JAX_PLATFORMS": "cpu"},
         {"JAX_PLATFORMS": "rime_cuda,cpu"},
@@ -143,7 +144,7 @@ def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_app
     ):
         assert _run_hold({
             **override, "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE",
-            "DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer",
+            **_inherited("--xla_gpu_enable_command_buffer=+WHILE"),
         }) == [applied, None, None, False, False], override
     assert _run_hold({
         "JAX_PLATFORMS": "tpu", "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE",
@@ -152,16 +153,31 @@ def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_app
                 "--xla_gpu_enable_command_buffer=+WHILE")
     assert _run_hold({
         "JAX_PLATFORMS": "tpu", "XLA_FLAGS": repeated,
-        "DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer",
+        **_inherited("--xla_gpu_enable_command_buffer=+WHILE"),
     }) == [applied, "+WHILE", "+WHILE", True, True]
     assert _run_hold({
-        "XLA_FLAGS": repeated, "DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer",
+        "XLA_FLAGS": repeated, **_inherited("--xla_gpu_enable_command_buffer=+WHILE"),
     }) == [want_applied, "+WHILE", "+WHILE", True, True]
     assert _run_hold({
         "JAX_PLATFORMS": "tpu",
         "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE --xla_gpu_enable_command_buffer=-CUBLAS",
-        "DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer",
+        **_inherited("--xla_gpu_enable_command_buffer=+WHILE"),
     }) == [applied, "-CUBLAS", "-CUBLAS", False, False]
+    # A child that replaced XLA_FLAGS, with flags of its own or a file of them, under the provenance its
+    # parent's Dew wrote of other flags: its `+WHILE` is its own, never stripped (row 21664).
+    flags_file = tmp_path / "flags"
+    flags_file.write_text("--xla_gpu_enable_command_buffer=+WHILE")
+    for replaced in ("--xla_gpu_enable_command_buffer=+WHILE", str(flags_file)):
+        assert _run_hold({
+            "JAX_PLATFORMS": "tpu", "XLA_FLAGS": replaced,
+            **_inherited("--xla_allow_excess_precision=false --xla_gpu_enable_command_buffer=+WHILE"),
+        }) == [applied, "+WHILE", "+WHILE", True, False], replaced
+
+
+def _inherited(written: str) -> dict[str, str]:
+    """The provenance a parent's Dew passes its children of the CUDA loop default it appended to the flags it
+    wrote, `written` (`dew._devices.APPLIED`, `POLICY_FLAGS`)."""
+    return {"DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer", "DEW_XLA_POLICY_FLAGS": written}
 
 
 @pytest.mark.parametrize(("given", "applied", "named"), [
@@ -202,7 +218,7 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
     assert json.loads(done.stdout.strip().splitlines()[-1]) == [
         want_applied, named, loops, loops_run, *provider]
     if not given:
-        _check_cuda_loop_policy_children(env, applied, want_applied)
+        _check_cuda_loop_policy_children(env, applied, want_applied, tmp_path)
 
 
 DISPATCH = """
