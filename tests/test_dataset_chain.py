@@ -731,15 +731,16 @@ def test_an_endless_stream_whose_window_shuffle_a_cut_follows_is_refused_at_its_
         next(stream)
 
 
-@pytest.mark.parametrize("filtered", ["after", "within"])
+@pytest.mark.parametrize("filtered", ["after", "within", "within_unwritten"])
 def test_a_repeated_join_reads_on_past_an_empty_pass_its_shuffled_member_fills(filtered):
     """A concatenation of shuffled indexed rows and an expansion, which streams, repeated endlessly, and
     filtered of the row its first pass reads first: past the join, cut to that one row (`after`), or within
-    the shuffled member, cut to its first row, the expansion filtered of every row (`within`). The first pass
-    is empty, and the next, reading its own pass of the shuffled rows, keeps another, which the repeat reads
-    on to (row 21532: the shuffle, inside the joined member, was no step of the chain the cut and the repeat
-    were written in, and the repeat refused the read at its empty first pass; its review: a member's filter,
-    no step of that chain, left the repeat certain every pass would be as empty as the first)."""
+    the shuffled member, cut to its first row, the expansion filtered of every row (`within`), its repeat
+    written or the training read's own (`within_unwritten`). The first pass is empty, and the next, reading
+    its own pass of the shuffled rows, keeps another, which the repeat reads on to (row 21532: the shuffle,
+    inside the joined member, was no step of the chain the cut and the repeat were written in, and the
+    repeat refused the read at its empty first pass; its review: a member's filter, no step of that chain,
+    left the repeat, written or not, certain every pass would be as empty as the first)."""
     shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3)
     halved = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(_halves,
                                                                                    identity="halves@1")
@@ -755,7 +756,8 @@ def test_a_repeated_join_reads_on_past_an_empty_pass_its_shuffled_member_fills(f
                                                             identity="none@1")])
 
     def read(dropped: int | None, count: int) -> list[int]:
-        data = compile(joined(dropped).repeat().batch(1), read="indexed", seed=0, loading=READ)
+        chain = joined(dropped) if filtered == "within_unwritten" else joined(dropped).repeat()
+        data = compile(chain.batch(1), read="indexed", seed=0, loading=READ)
         with contextlib.closing(data.train(DataPartition())) as stream:
             return [_held(batch)[0] for batch in itertools.islice(stream, count)]
 
