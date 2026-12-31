@@ -888,24 +888,25 @@ def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(scoped):
     variables = {QUANTIZATION: {'packed': {**marks, 'kernel': bank}},
                  'params': {'packed': {'bias': jnp.arange(256, dtype=jnp.bfloat16)}}}
 
-    def run(x, whole, *roles):
-        model = Reader(whole) if scoped else record.apply(Reader(whole))
+    apart, called = (each if scoped else record.apply(each) for each in (Reader(), Reader(whole=True)))
+
+    def run(x, model, *roles):
         recipe = LowPrecision(recipe='nvfp4', roles=roles)
         with (run_precision(Numerics(DTYPE_PRESETS['bf16-mixed'], low_precision=recipe)),
               projection_role('mixer'), INPUT_ROWS('fp8_128') if scoped else contextlib.nullcontext()):
             return jnp.asarray(model.apply(variables, x), jnp.float32)
 
-    def launched(whole):
+    def launched(model):
         with generation.assumed('sm90'):
-            graph = jax.make_jaxpr(lambda x: run(x, whole, 'mlp'))(x)
+            graph = jax.make_jaxpr(lambda x: run(x, model, 'mlp'))(x)
         return {each.outvars[0].aval.shape[-1] for each in equations(graph)
                 if each.primitive.name == 'composite' and each.params['name'] == 'rime.grouped_gmm'}
 
-    assert (launched(False), launched(True)) == ({64}, {256})
-    assert_rows_near(np.asarray(run(x, False, 'mlp')), np.asarray(run(x, True, 'mlp')), 'columns read apart',
-                     scaled=2.0**-7)
+    assert (launched(apart), launched(called)) == ({64}, {256})
+    assert_rows_near(np.asarray(run(x, apart, 'mlp')), np.asarray(run(x, called, 'mlp')),
+                     'columns read apart', scaled=2.0**-7)
     with pytest.raises(RecipeRefused):
-        run(x, False, 'mixer')
+        run(x, apart, 'mixer')
 
 
 @pytest.mark.mesh(devices=2)

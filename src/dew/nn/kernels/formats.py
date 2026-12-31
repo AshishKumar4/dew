@@ -9,7 +9,7 @@ import functools
 import hashlib
 import math
 from collections.abc import Sequence
-from typing import ClassVar, Literal, NamedTuple, overload
+from typing import ClassVar, Literal, NamedTuple, Self, overload
 
 import jax
 import jax.numpy as jnp
@@ -240,6 +240,27 @@ class _Packed:
         return jnp.dtype(jnp.bfloat16)
 
     @property
+    def shape(self) -> tuple[int, ...]:
+        """The matrix's `[..., depth, width]`."""
+        raise NotImplementedError
+
+    def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
+        """Each field's axes, the matrix's `axes` as the field lays them."""
+        raise NotImplementedError
+
+    def columns(self, spans: Sequence[tuple[int, int]]) -> Self:
+        """Its output columns in `spans` (`[start, end)` each, side by side) as a matrix of their own, a
+        bank's each of its matrices': each field's entries along the width where it holds one a column
+        (`leaf_axes`: codes, block scales, a window's meta, a tensor scale a column), else the field whole (a
+        tensor scale a matrix), its form its own. Each column's codes and scales are its own alone, so the
+        product of it is those columns of its own product, exactly (row 15047: a packed projection's members
+        read apart, `dew.nn.dense.column_product`)."""
+        laid = self.leaf_axes((*(None,) * (len(self.shape) - 1), "width"))
+        return dataclasses.replace(self, **{
+            name: columns_of(getattr(self, name), spans, axes.index("width") - len(axes))
+            for name, axes in laid.items() if "width" in axes})
+
+    @property
     def placement_leaf(self) -> jax.Array | np.ndarray:
         """Primary array leaf whose placement governs checkpoint digest sharding."""
         return placement_leaf(self)
@@ -376,17 +397,6 @@ class NvFp4(_Packed):
         return {"words": (*leading, width, depth), "scales": (*leading, width, depth),
                 "scale": (*leading, width) if self.columned else tuple(leading)}
 
-    def columns(self, spans: Sequence[tuple[int, int]]) -> "NvFp4":
-        """Its output columns in `spans` (`[start, end)` each, side by side) as a matrix of their own, a
-        bank's each of its matrices': each column's codes and block scales (`words`, `scales`, their width's
-        axis), its tensor scale's columns where it is one a column (`columned`), else its own whole (one a
-        matrix, a bank's one a group), its form its own. Each column's codes and scales are its own alone, so
-        the product of it is those columns of its own product, exactly (row 15047: a packed projection's
-        members read apart, `dew.nn.dense.column_product`)."""
-        scale = columns_of(self.scale, spans, -1) if self.columned else self.scale
-        return dataclasses.replace(self, words=columns_of(self.words, spans, -2),
-                                   scales=columns_of(self.scales, spans, -2), scale=scale)
-
     def layer(self, index: jax.Array, groups: int | None = None) -> "NvFp4":
         """A stack of banks' bank at layer `index` (a traced index): its fields led by a layers axis before
         their group axis (a scanned load's stacked banks, row 4861), each field's slice at it; its first
@@ -399,8 +409,8 @@ class NvFp4(_Packed):
 def columns_of(leaf: jax.Array | np.ndarray, spans: Sequence[tuple[int, int]],
                axis: int) -> jax.Array | np.ndarray:
     """`leaf`'s entries in `spans` (`[start, end)` each, side by side, in their order) along `axis`: a packed
-    matrix's output columns, which its fields lay along their width's axis (`NvFp4.columns`,
-    `TernaryWeights.columns`, `Bf16Window.columns`). A host array's are a host array."""
+    matrix's output columns, which its fields lay along their width's axis (`_Packed.columns`,
+    `TernaryWeights.columns`). A host array's are a host array."""
     xp = np if isinstance(leaf, np.ndarray) else jnp
     index = [slice(None)] * np.ndim(leaf)
     parts = []
@@ -1443,14 +1453,6 @@ class Bf16Window(_Packed):
         planes = column_axes(axes)
         return {"words": planes, "meta": planes}
 
-    def columns(self, spans: Sequence[tuple[int, int]]) -> "Bf16Window":
-        """Its output columns in `spans` (`[start, end)` each, side by side) as a window of their own: each
-        column's words and meta (its width's axis), its form its own. Each column's groups, bases and escapes
-        are its own alone, so each weight decodes as it did, and the product of it is those columns of its own
-        product, exactly (row 15047)."""
-        return dataclasses.replace(self, words=columns_of(self.words, spans, -2),
-                                   meta=columns_of(self.meta, spans, -2))
-
 
     def decoded(self, dtype=jnp.bfloat16) -> jax.Array:
         """The matrix `[..., depth, width]` in `dtype`, each weight its stored bits again (a bit operation a
@@ -1610,12 +1612,6 @@ class Fp8Bank(_Packed):
     def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
         *leading, depth, width = axes
         return {"codes": (*leading, width, depth), "scales": (*leading, depth, width)}
-
-    def columns(self, spans: Sequence[tuple[int, int]]) -> "Fp8Bank":
-        """Its output columns in `spans` as a matrix of their own (`NvFp4.columns`): each column's codes under
-        its own blocks' scales."""
-        return dataclasses.replace(self, codes=columns_of(self.codes, spans, -2),
-                                   scales=columns_of(self.scales, spans, -1))
 
     def layer(self, index: jax.Array, groups: int | None = None) -> "Fp8Bank":
         codes, scales = (jax.lax.dynamic_index_in_dim(jnp.asarray(plane), index, keepdims=False)[:groups]
