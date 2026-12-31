@@ -1433,7 +1433,6 @@ class Trainer(Generic[Loss, Effects]):
             return interval, position, self._opened(
                 plan, run, interval, current, position, placed, abstract,
                 resumed=initial is None and interval.resumable is not None, fresh=fresh)
-
         interval, position, placed_state = scope_closed(scope, started)
         # The fit's states draw their pass counts as the checkpoint it resumes drew them, else under this
         # trainer's key: a state it was handed starts its run afresh (`PhasePasses.began`).

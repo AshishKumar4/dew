@@ -198,13 +198,6 @@ class Scoring(NamedTuple):
     """Whether the run's `stop` counts it."""
 
 
-def signature_digest(signature: Hashable) -> str:
-    """The digest of a step's batch signature (`batch_signature`, keyed by its phase's passes), which names
-    the step compiled for it in a run's records (`StepCompiled.signature`, `ProfileTraced.signature`),
-    computed once a compile."""
-    return hashlib.sha256(repr(signature).encode()).hexdigest()[:16]
-
-
 @dataclasses.dataclass(frozen=True)
 class FitPlan:
     """What one `Trainer.fit` call was asked for."""
