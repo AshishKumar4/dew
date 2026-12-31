@@ -567,7 +567,8 @@ def share_extra(updates: tuple[LowRank | None, ...], sizes: jax.Array, hidden_ax
             a_spec = P(*(None,) * (update.a.ndim - 2), hidden_axes or None, None)
             b_spec = P(*(None,) * (update.b.ndim - 1), width_axes or None)
         values.extend((update.a, update.b, update.key))
-        specs.extend((jax.tree.map(lambda _: a_spec, update.a), jax.tree.map(lambda _: b_spec, update.b),
+        specs.extend((jax.tree.map(lambda _, sp=a_spec: sp, update.a),
+                      jax.tree.map(lambda _, sp=b_spec: sp, update.b),
                       None if update.key is None else P()))
     values.append(sizes)
     specs.append(P())
