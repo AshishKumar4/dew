@@ -1810,7 +1810,7 @@ class Checkpoints:
                 # Its writer opened, its directory made on a first save, inside the submission's agreement.
                 _local.submitted(self, step, need_here(state_tree), lambda: self._open_local().save(
                     step, args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
-                    force=True, custom_metadata=custom))
+                    force=True, custom_metadata=custom), identity)
             if _in_place(state_tree):
                 # Pinned-host state is written before returning (`_in_place` says why).
                 with region("checkpoint.write_in_place"):

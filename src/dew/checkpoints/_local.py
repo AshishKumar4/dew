@@ -27,7 +27,13 @@ from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
 from dew._coordination import agreed, agreed_values, by_rank
 from dew._files import locked, unlocked
-from dew._interrupts import interrupts_held, interrupts_landed, interrupts_let, interrupts_let_within
+from dew._interrupts import (
+    interrupts_firm,
+    interrupts_held,
+    interrupts_landed,
+    interrupts_let,
+    interrupts_let_within,
+)
 from dew._records import JSON, integer, integers, json_value, listed, record, text
 from dew.checkpoints._handlers import _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
@@ -92,11 +98,14 @@ class Listed(NamedTuple):
 
 class Unlanded(NamedTuple):
     """The local save in flight until a wait settles it (`landed`): its step, the bytes this process writes of
-    it, and what its submission failed on where this process's disk was already short of room."""
+    it, what its submission failed on where this process's disk was already short of room, its id
+    (`generation`), and whether the pool refused it (`withdrawn`: its submission failed on some process)."""
 
     step: int
     size: int
     lacking: Exception | None
+    save: str
+    withdrawn: bool = False
 
 
 def grids_recorded(written: Mapping[str, JSON]) -> JSON:
@@ -443,7 +452,8 @@ def _set_aside(checkpoints: Checkpoints, step: int) -> None:
     local.reload()
 
 
-def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[], bool]) -> None:
+def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[], bool],
+              identity: str) -> None:
     """`save`, this process's local save of `step`, `size` bytes, handed to its writer past its copy of the
     step set aside (`_set_aside`), on every process or on none: a disk already short of room is settled where
     the save is waited for (`landed`), any other failure raised on each, before one waits for a save another
@@ -451,16 +461,22 @@ def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[],
     in that agreement (`Checkpoints.save_local`), so no process writes a save another cancelled (the review
     of the swept reads' fix: one process cancelling as another began its write left a save the pool could
     recover from that one). Past it, in flight on every process from before the submission's round
-    (`_local_unlanded`), whatever that round says, so a wait drains each process's write, begun or not."""
+    (`_local_unlanded`), whatever that round says, so a wait drains each process's write, begun or not, and
+    withdrawn, on every process, where that round failed on any (the review of the swept reads' fix: one
+    process's write past another's failed submission stood whole, a save the pool could recover from it)."""
     def submitting() -> Exception | None:
         lacking = (_lacking(checkpoints, lambda: _set_aside(checkpoints, step), 0)
                    or _lacking(checkpoints, save, size))
-        checkpoints._local_unlanded = Unlanded(step, size, lacking)
+        checkpoints._local_unlanded = Unlanded(step, size, lacking, identity)
         return lacking
 
     agreed("a local save's admission", interrupts_landed)
-    checkpoints._local_unlanded = Unlanded(step, size, None)
-    agreed("a local save's submission", submitting)
+    checkpoints._local_unlanded = unlanded = Unlanded(step, size, None, identity)
+    try:
+        agreed("a local save's submission", submitting)
+    except BaseException:
+        checkpoints._local_unlanded = (checkpoints._local_unlanded or unlanded)._replace(withdrawn=True)
+        raise
 
 
 def landed(checkpoints: Checkpoints) -> None:
@@ -490,11 +506,30 @@ def landed(checkpoints: Checkpoints) -> None:
 
     with interrupts_held():
         _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
-        checkpoints._local_unlanded = None
-        if needed := max(integers(told, "the bytes each local save lacked")):
-            assert checkpoints.local_directory is not None
+        needed = max(integers(told, "the bytes each local save lacked"))
+        if needed or unlanded.withdrawn:
+            # A save the pool did not take, skipped or refused, withdrawn on every process (`_withdrawn`).
+            with interrupts_firm():
+                _withdrawn(checkpoints, unlanded)
             checkpoints._local_written = None
+        checkpoints._local_unlanded = None
+        if needed:
+            assert checkpoints.local_directory is not None
             checkpoints.skips.append(CheckpointSkipped(checkpoints.local_directory, unlanded.step, needed))
+
+
+def _withdrawn(checkpoints: Checkpoints, unlanded: Unlanded) -> None:
+    """This process's copy of a save the pool did not take, skipped for want of room on some process or its
+    submission refused on one (`Unlanded`), deleted where it stands in its step's place by its exact id, the
+    earlier copy of its step set aside for it left to stand (`ASIDE`): no process keeps a save the pool could
+    read from it (the review of the swept reads' fix: one whole replica of a refused save was read as the
+    latest)."""
+    place = epath.Path(checkpoints.local_path) / str(unlanded.step)
+    if (copy := _copy_at(place)) is None or copy.save != unlanded.save:
+        return
+    interrupts_let_within(standing(checkpoints, moving=True), place.rmtree)
+    if checkpoints._local_manager is not None:
+        checkpoints._local_manager.reload()
 
 
 def made_room(checkpoints: Checkpoints, step: int) -> int:

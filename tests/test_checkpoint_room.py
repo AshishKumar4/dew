@@ -574,7 +574,8 @@ def test_a_first_local_copy_one_host_has_no_room_to_make_its_directory_for_is_sk
     """Two processes whose first local copy finds rank 1's disk with no room to make its local directory as
     its writer opens: every process skips that copy alike, as one with no space is, and trains on, the
     copies after it landing on both disks. Where that copy is the run's one, every process settles it as the
-    run ends, rank 0 keeping its own copy and rank 1 holding none. Where rank 1 is refused its directory for
+    run ends, and neither keeps a copy of it, rank 0's withdrawn by its id, a save the pool skipped no process
+    holds for it to read (the review of the swept reads' fix). Where rank 1 is refused its directory for
     want of permission, every process raises it. After each, the pool's own save lands on every process, rank
     0's count of Orbax's saves ahead by the copy it began (`operations_aligned`)."""
     flags = {"script": ROOM_WORKER, "devices": 1}
@@ -583,7 +584,7 @@ def test_a_first_local_copy_one_host_has_no_room_to_make_its_directory_for_is_sk
                                      ("refused_local", tmp_path / "refused", 2, flags))
     assert [(report["step"], report["local"]) for report in first] == [(3, [2, 3])] * 2, first
     assert [report["reported"] for report in first] == [[1], []], first
-    assert [(report["step"], report["local"]) for report in only] == [(1, [1]), (1, [])], only
+    assert [(report["step"], report["local"]) for report in only] == [(1, []), (1, [])], only
     assert [(report["raised"], report["committed"]) for report in refused] == [
         ("PeerFailure", [1]), ("PermissionError", [1])], refused
 
@@ -799,6 +800,17 @@ def test_an_interrupt_in_a_local_save_leaves_each_write_in_flight_for_the_next_w
     assert reports == [
         {"raised": "KeyboardInterrupt", "registered": settling, "drained": True, "first": True},
         {"raised": "PeerCancelled", "registered": settling, "drained": True, "first": True}], reports
+
+
+@pytest.mark.distributed
+def test_a_local_save_one_process_refuses_past_its_admission_is_withdrawn_from_every_process(tmp_path):
+    """Two processes saving a local step, process 0's writer refusing it past the save's admission as process
+    1 writes its whole copy: both saves raise, and once a wait drains the write on both, the pool reads the
+    step before it, process 1's copy withdrawn by its id (the review of the swept reads' fix: that copy stood
+    and was read as the latest)."""
+    reports = run_pool("refused_write", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": "RuntimeError", "first": True},
+                       {"raised": "PeerFailure", "first": True}], reports
 
 
 @pytest.mark.distributed

@@ -714,6 +714,46 @@ def settled_interrupt(args) -> dict:
     return report
 
 
+def refused_write(args) -> dict:
+    """Two processes, each with a local directory of its own, copying a step and waiting for it, then the
+    next, process 0's writer refusing it past the save's admission as process 1 writes its whole copy, a
+    replica of every shard: reports what each save raised and whether, once a wait drained the write on both,
+    the pool reads the first step, process 1's copy of the refused one withdrawn by its id (the review of the
+    swept reads' fix: that copy stood, and the pool read the refused save from it)."""
+    import contextlib
+    import dataclasses
+    from unittest import mock
+
+    import jax
+    import optax
+    import orbax.checkpoint as ocp
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.checkpoints import Checkpoints
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints = Checkpoints(str(args.out.parent / "run"), local_every=1,
+                              local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+    first = int(state.step)
+    checkpoints.save_local(first, state, None)
+    checkpoints.wait()
+    refusing = (mock.patch.object(ocp.CheckpointManager, "save", side_effect=RuntimeError("writer refused"))
+                if jax.process_index() == 0 else contextlib.nullcontext())
+    raised = None
+    try:
+        with refusing:
+            checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
+    except Exception as failure:  # the refusal's outcome is the report
+        raised = type(failure).__name__
+    checkpoints.wait()
+    report = {"raised": raised, "first": checkpoints.latest == first}
+    checkpoints.close()
+    return report
+
+
 def replica_local(args) -> dict:
     """Two processes, one device each, copying every step of a fit replicated on both to their hosts' own
     disks, each under a local directory of its own (`local<rank>`); rank 1's copies then lost, and the pool's
@@ -931,7 +971,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "interrupted_deletion": interrupted_deletion, "replica_local": replica_local,
          "late_interrupt": late_interrupt, "cut_commit": cut_commit, "room_interrupt": room_interrupt,
          "write_settling": write_interrupt, "write_submitting": write_interrupt,
-         "settled_interrupt": settled_interrupt,
+         "settled_interrupt": settled_interrupt, "refused_write": refused_write,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 
