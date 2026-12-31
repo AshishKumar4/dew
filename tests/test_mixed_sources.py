@@ -1724,6 +1724,62 @@ def test_knot_mix_preserves_arbitrary_leading_and_trailing_explicit_axes():
         assert_rows_near(np.asarray([[got_l]], np.float32), np.asarray([[ref_l]], np.float32),
                          f"adapted_shift bf16_bf16_f32 B={batch} loss", scaled=2e-2)
         _assert_leaves_near(got_g, ref_g, f"adapted_shift bf16_bf16_f32 B={batch} grad", scaled=2e-2)
+        if at_arr.shape[1] > 1:
+            _check_knot_precision_modes(shifted_loss, srcs, at_arr, queries, bias, width, narrow,
+                                        ref_o, ref_l, ref_g)
+
+
+def _check_knot_precision_modes(shifted_loss, srcs, at_arr, queries, bias, width, narrow,
+                                ref_o, ref_l, ref_g) -> None:
+    """Default fast mode stays on TF32 (`HIGH`), narrowing presets (`BF16_BF16_F32` and half-accumulator
+    `F16_F16_F16`) upgrade to TF32 (`HIGH`) in fast mode and `HIGHEST` under `forms='accurate'` (21598)."""
+    from dew.nn import programs
+    from dew.nn.numerics import Numerics
+    from dew.nn.precision import precision_names
+
+    half_accum = Numerics(matmul=jax.lax.DotAlgorithmPreset.F16_F16_F16)
+    acc_default = Numerics(forms="accurate")
+    acc_half = Numerics(matmul=jax.lax.DotAlgorithmPreset.F16_F16_F16, forms="accurate")
+    with generation.assumed("sm103"), generation.run_precision(half_accum):
+        (f16_l, f16_o), f16_g = jax.jit(
+            jax.value_and_grad(shifted_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+                srcs, at_arr, queries, bias)
+    assert_rows_near(np.asarray(f16_o, np.float32).reshape(-1, width),
+                     np.asarray(ref_o, np.float32).reshape(-1, width),
+                     "adapted_shift f16_f16_f16 out", scaled=2e-2)
+    assert_rows_near(np.asarray([[f16_l]], np.float32), np.asarray([[ref_l]], np.float32),
+                     "adapted_shift f16_f16_f16 loss", scaled=2e-2)
+    _assert_leaves_near(f16_g, ref_g, "adapted_shift f16_f16_f16 grad", scaled=2e-2)
+
+    def dot_precisions(policy):
+        with (generation.assumed("sm103"), jax.default_matmul_precision("default"),
+              generation.run_precision(policy)):
+            traced = jax.make_jaxpr(
+                jax.value_and_grad(shifted_loss, argnums=(0, 1, 2, 3), has_aux=True)
+            )(srcs, at_arr, queries, bias)
+        knots_dim = queries.shape[0]
+        names: set[str] = set()
+        for eq in programs.equations(traced.jaxpr):
+            if eq.primitive.name == "dot_general" and all(
+                isinstance(v.aval, ShapedArray) and v.aval.dtype == jnp.float32 for v in eq.invars
+            ) and any(
+                isinstance(v.aval, ShapedArray) and knots_dim in v.aval.shape for v in eq.invars
+            ):
+                names.update(precision_names(eq.params.get("precision")))
+        return names
+
+    for label, policy in (("fast", Numerics()), ("bf16", narrow), ("f16_accum", half_accum)):
+        precs = dot_precisions(policy)
+        assert "HIGH" in precs and "HIGHEST" not in precs, (label, precs)
+    for label, policy in (("accurate", acc_default), ("accurate_f16", acc_half)):
+        precs = dot_precisions(policy)
+        assert "HIGHEST" in precs, (label, precs)
+    with (generation.assumed("sm103"), jax.default_matmul_precision("default"),
+          generation.run_precision(Numerics())):
+        lowered_for(
+            jax.value_and_grad(shifted_loss, argnums=(0, 1, 2, 3), has_aux=True),
+            (srcs, at_arr, queries, bias), "sm103",
+        ).compile()
 
 
 def _assert_leaves_near(got, ref, label: str, *, scaled: float) -> None:

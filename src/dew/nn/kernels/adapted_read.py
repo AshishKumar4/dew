@@ -29,13 +29,7 @@ import numpy as np
 
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.hooks import Hook, Side
-from dew.nn.precision import (
-    EXACT_FLOAT32,
-    at_least_fp32,
-    computed_dot,
-    float32_dot_general,
-    operand_precision,
-)
+from dew.nn.precision import at_least_fp32, computed_dot, float32_dot_general, operand_precision
 
 from . import gemm
 from ._gemm.hooks import ColumnLocal
@@ -344,12 +338,15 @@ def _shift_epilogue_tile(
                 if cfg.need_bias or cfg.weighed:
                     b_parts.append(jnp.sum(shares_c[:, pos:pos + 1] * ov, axis=0))
             else:
+                from . import mixed_sources
+
+                prec = mixed_sources.knot_precision()
                 if cfg.need_bias:
                     b_parts.append(jnp.einsum("tr,td->rd", w_c * shares_c[:, pos:pos + 1], ov,
-                                              precision=EXACT_FLOAT32, preferred_element_type=cfg.wide))
+                                              precision=prec, preferred_element_type=cfg.wide))
                 if w_part is not None:
                     w_part = w_part + shares_c[:, pos:pos + 1] * jnp.einsum(
-                        "td,rd->tr", ov, bias_w[:, pos, :], precision=EXACT_FLOAT32,
+                        "td,rd->tr", ov, bias_w[:, pos, :], precision=prec,
                         preferred_element_type=cfg.wide)
             d_shares_list.append(jnp.sum(ov * (starts_row[0, pos] + beta_s), axis=-1))
             if cfg.need_starts:
@@ -446,10 +443,11 @@ def _shift_tile_pullback(
         q_rows_c = q_group[None, :]
     else:
         need_q = cfg.need_queries
-        k_part = (jnp.matmul(w_c.T, d_scores_c, precision=EXACT_FLOAT32, preferred_element_type=cfg.wide)
+        prec = mixed_sources.knot_precision()
+        k_part = (jnp.matmul(w_c.T, d_scores_c, precision=prec, preferred_element_type=cfg.wide)
                   if known_w is not None else None)
         if w_part is not None and known_w is not None:
-            w_part = w_part + jnp.matmul(d_scores_c, known_w.T, precision=EXACT_FLOAT32,
+            w_part = w_part + jnp.matmul(d_scores_c, known_w.T, precision=prec,
                                          preferred_element_type=cfg.wide)
         q_rows_c = mixed_sources.knot_mix(w_c, queries_w)
 
@@ -538,24 +536,25 @@ def _pull_grouped_shift(
     s_bars = [jax.tree.map(lambda leaf: leaf.reshape(tokens, cfg.width), o) for o in s_all]
     fixed_bar = None if fx_all is None else fx_all.reshape(tokens, cfg.pre)
 
-    queries_bar = (jnp.matmul(ws.T, d_q_mix, precision=EXACT_FLOAT32, preferred_element_type=cfg.wide)
+    prec = mixed_sources.knot_precision()
+    queries_bar = (jnp.matmul(ws.T, d_q_mix, precision=prec, preferred_element_type=cfg.wide)
                    if (cfg.need_queries and d_q_mix is not None) else jnp.zeros_like(qs))
     bias_bar = (None if bs is None else (
-        jnp.einsum("ar,and->rnd", ws, d_betas_mix, precision=EXACT_FLOAT32, preferred_element_type=cfg.wide)
+        jnp.einsum("ar,and->rnd", ws, d_betas_mix, precision=prec, preferred_element_type=cfg.wide)
         if (cfg.need_bias and d_betas_mix is not None) else jnp.zeros_like(bs)))
     known_bar = (None if kn is None else (
-        jnp.matmul(ws.T, d_scores_grouped, precision=EXACT_FLOAT32, preferred_element_type=cfg.wide)
+        jnp.matmul(ws.T, d_scores_grouped, precision=prec, preferred_element_type=cfg.wide)
         if d_scores_grouped is not None else jnp.zeros_like(kn)))
     if cfg.weighed:
         w_bar = d_at_low if d_at_low is not None else jnp.zeros_like(ws)
         if d_q_mix is not None:
-            w_bar = w_bar + jnp.matmul(d_q_mix, qs.T, precision=EXACT_FLOAT32,
+            w_bar = w_bar + jnp.matmul(d_q_mix, qs.T, precision=prec,
                                        preferred_element_type=cfg.wide)
         if bs is not None and d_betas_mix is not None:
-            w_bar = w_bar + jnp.einsum("and,rnd->ar", d_betas_mix, bs, precision=EXACT_FLOAT32,
+            w_bar = w_bar + jnp.einsum("and,rnd->ar", d_betas_mix, bs, precision=prec,
                                        preferred_element_type=cfg.wide)
         if kn is not None and d_scores_grouped is not None:
-            w_bar = w_bar + jnp.matmul(d_scores_grouped, kn.T, precision=EXACT_FLOAT32,
+            w_bar = w_bar + jnp.matmul(d_scores_grouped, kn.T, precision=prec,
                                        preferred_element_type=cfg.wide)
     else:
         w_bar = jnp.zeros_like(ws)
