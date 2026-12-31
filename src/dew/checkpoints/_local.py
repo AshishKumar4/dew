@@ -27,7 +27,7 @@ from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
 from dew._coordination import agreed, agreed_values, by_rank
 from dew._files import locked, unlocked
-from dew._interrupts import interrupts_held, interrupts_let
+from dew._interrupts import interrupts_held, interrupts_let, interrupts_let_within
 from dew._records import JSON, integer, integers, json_value, listed, record, text
 from dew.checkpoints._handlers import _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
@@ -143,12 +143,14 @@ def kept() -> Iterator[None]:
     until the block ends, its last if nested (`Checkpoints.standing`): a call, or a resume from its choice of
     step through the chosen step's last read, reads the saves it listed as it listed them, listed once
     (`latest`). It takes no lock itself: the first is taken where the pool lists its local saves together
-    (`held`), inside that agreement, so a process refused it fails there with its peers told."""
-    # Its count taken and given back each whole under a hold, inside the block whose exit gives it back, so an
-    # interrupt lands with none half taken nor kept past its read (the review of the swept reads: one landing
-    # as a kept read began left its count taken and its listing standing, and the process's next read of a
-    # handle at the same address took that listing for its own, entering no agreement of the pool's listing
-    # where its peers did).
+    (`held`), inside that agreement, so a process refused it fails there with its peers told.
+
+    Entered and left within a hold, its work alone let in (`interrupts_let_within`, `_standing_read`; a
+    resume's choice, `dew.checkpoints._step_records.chose`): an interrupt landing as a block's exit began
+    left its count taken and its listing standing, and the process's next read of a handle at the same
+    address took that listing for its own, entering no agreement of the pool's listing where its peers did
+    (the review of the swept reads). Its count is taken and given back whole besides, for a scope a
+    generator's block closes."""
     depth: int | None = None
     try:
         with interrupts_held():
@@ -175,7 +177,8 @@ class Published(ocp.path.atomicity.AtomicRenameTemporaryPath):
     between a read's two listings)."""
 
     async def finalize(self) -> None:
-        with _standing(str(self.get_final().parent), moving=True):
+        # Held whole, a rename: its directory's hold taken and given back within the hold.
+        with interrupts_held(), _standing(str(self.get_final().parent), moving=True):
             await super().finalize()
 
 
@@ -236,6 +239,11 @@ def _stood(directory: str, moving: bool) -> tuple[tuple[int, int], _Hold] | None
             if unheld:  # This scope's descriptor, held by none.
                 os.close(hold.fd)
                 del held[key]
+            elif not hold.moves:
+                # The reads standing in it shared again: `flock` lets a shared lock go before it waits for
+                # the exclusive one (the review of the swept reads' fix: an interrupt in that wait left a
+                # counted read unlocked).
+                locked(hold.fd, shared=True)
             raise
     hold.moves += moving
     hold.reads += not moving
@@ -283,12 +291,14 @@ def held(checkpoints: Checkpoints) -> Held:
     root = epath.Path(checkpoints.local_path)
     places: dict[Copy, str] = {}
 
+    def found() -> None:
+        for directory in (root, root / ASIDE):
+            for step in ocp.step.standard_name_format().find_all(directory):
+                if (copy := _copy_at(step.path)) is not None:
+                    places[copy] = str(directory)
+
     def own() -> JSON:
-        with standing(checkpoints):
-            for directory in (root, root / ASIDE):
-                for found in ocp.step.standard_name_format().find_all(directory):
-                    if (copy := _copy_at(found.path)) is not None:
-                        places[copy] = str(directory)
+        interrupts_let_within(standing(checkpoints), found)
         saves = {name: [json_value([*copy], "a local save") for copy, place in places.items()
                         if name == "held" or place != str(root)] for name in ("held", "aside")}
         return {"root": str(root), **saves}
@@ -431,9 +441,12 @@ def _set_aside(checkpoints: Checkpoints, step: int) -> None:
     if step not in local.all_steps():
         return
     root = epath.Path(checkpoints.local_path)
-    with standing(checkpoints, moving=True):
+
+    def aside() -> None:
         (root / ASIDE).mkdir(exist_ok=True)
         (root / str(step)).rename(root / ASIDE / str(step))
+
+    interrupts_let_within(standing(checkpoints, moving=True), aside)
     local.reload()
 
 
@@ -491,11 +504,15 @@ def made_room(checkpoints: Checkpoints, step: int) -> int:
     kept = None if found is None else found.copy
 
     def room() -> None:
-        if doomed := [epath.Path(directory) / str(copy.step) for copy, directory in inventory.places.items()
-                      if copy != kept]:
-            with standing(checkpoints, moving=True):
-                for path in doomed:
-                    path.rmtree()
+        doomed = [epath.Path(directory) / str(copy.step) for copy, directory in inventory.places.items()
+                  if copy != kept]
+
+        def deleted() -> None:
+            for path in doomed:
+                path.rmtree()
+
+        if doomed:
+            interrupts_let_within(standing(checkpoints, moving=True), deleted)
         # The writer, where it is open, lists what stands; a first save opens it as it is submitted.
         if checkpoints._local_manager is not None:
             checkpoints._local_manager.reload()
@@ -520,7 +537,7 @@ def _standing_read[**P, T](read: Callable[Concatenate[Checkpoints, P], T]
                            ) -> Callable[Concatenate[Checkpoints, P], T]:
     @functools.wraps(read)
     def standing_read(checkpoints: Checkpoints, /, *args: P.args, **kwargs: P.kwargs) -> T:
-        with checkpoints.standing():
-            return read(checkpoints, *args, **kwargs)
+        return interrupts_let_within(checkpoints.standing(),
+                                     functools.partial(read, checkpoints, *args, **kwargs))
 
     return standing_read

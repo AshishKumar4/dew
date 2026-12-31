@@ -1490,10 +1490,11 @@ class Checkpoints:
                 deletions.append(Deletion(functools.partial(_rmtrees, doomed)))
             return cuts
 
-        # The cut made, agreed and held as one: an interrupt lands once every process holds the cut's
-        # deletion, process 0 its worker, or, the cut agreed by none, once process 0's worker has ended (row
-        # 21477: one landing as the agreement let it go left process 0 holding no deletion its peers met it
-        # to settle).
+        # The cut made, agreed and published as one: an interrupt lands once every process holds the cut's
+        # deletion, process 0 its worker, and reads each step it cut by the items it kept, or, the cut agreed
+        # by none, once process 0's worker has ended (row 21477: one landing as the agreement let it go left
+        # process 0 holding no deletion its peers met it to settle; the review of its fix: one landing as the
+        # hold ended left the handle reading the items the deletion takes).
         with interrupts_held():
             try:
                 _, told = agreed_values("a projection's cut of the steps", cut,
@@ -1507,14 +1508,13 @@ class Checkpoints:
                 # Every process holds the cut's deletion, process 0 its worker, which every one settles at
                 # one meeting (`deletion_settled`).
                 self._deleting = deletions[0] if deletions else None, frozenset(int(step) for step in cuts)
-        self._swept = True
-        for step, kept in cuts.items():
-            payloads = tuple(strings(kept, "a step's kept items"))
-            for cache in (self._committed, self._staged):
-                if int(step) in cache:
-                    cache[int(step)] = cache[int(step)]._replace(payloads=payloads)
-        if cuts:
-            self._metadata = None
+                self._metadata = None
+            self._swept = True
+            for step, kept in cuts.items():
+                payloads = tuple(strings(kept, "a step's kept items"))
+                for cache in (self._committed, self._staged):
+                    if int(step) in cache:
+                        cache[int(step)] = cache[int(step)]._replace(payloads=payloads)
 
     def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False, *,
                 frozen_ema: bool = False, rows: HeldRows = NO_TABLES

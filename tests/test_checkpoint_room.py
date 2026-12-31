@@ -731,7 +731,8 @@ def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_t
     landing as it drains: the interrupts end process 0's run once that deletion has deleted all it cut, and
     process 1's on the cancellation (row 21411: the run left at once, the deletion running on, which its close
     no longer waited for; Code-12's review: so it did on the second interrupt; row 21473: CPython 3.12's
-    interrupted join read the worker as ended while it deleted on)."""
+    interrupted join read the worker as ended while it deleted on). One arriving as the pool agrees a cut lands
+    once the handle reads each step by the items the cut kept (row 21477's review)."""
     reports = run_pool("interrupted_deletion", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
     assert reports == [{"raised": "KeyboardInterrupt", "ended": True},
                        {"raised": "PeerCancelled", "ended": True}], reports
@@ -739,6 +740,13 @@ def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_t
     # its word: its close raises it, the deletion let go on both, and both close again together.
     late = run_pool("late_interrupt", tmp_path / "late", 2, script=ROOM_WORKER, devices=1, timeout=300)
     assert late == [{"raised": "KeyboardInterrupt"}, {"raised": None}], late
+    # An interrupt arriving on process 0 as the pool agrees a cut: it lands once its handle, as its peer's,
+    # reads each step the cut kept by the items kept, from what it holds.
+    commit = run_pool("cut_commit", tmp_path / "commit", 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert commit[0]["raised"] == "KeyboardInterrupt", commit
+    for report in commit:
+        kept = {step: [items, True] for step, items in report["cut"].items()}
+        assert report["cut"] and report["read"] == kept, commit
 
 
 @pytest.mark.distributed

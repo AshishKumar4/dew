@@ -33,6 +33,7 @@ from typing_extensions import TypeVar as DefaultTypeVar
 from dew import _cache, _coordination, _faults, _position
 from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
+from dew._interrupts import interrupts_held_but
 from dew._process import pooled, ready_process
 from dew._records import JSON
 from dew.batch import TOKENS, TRAINING_FLOPS, Batch, Variables, at_path, owned_dicts, placed_at, unboxed
@@ -836,12 +837,18 @@ class Trainer(Generic[Loss, Effects]):
         """
         self._ready()
         _restoring.reset_objective(self)
-        with selecting(self.checkpoints):
+
+        def placed() -> tuple[TrainState, Placement[TrainState], bytes | None, JSON]:
             start = self._started()
             with self._taking():
                 state, shardings, position = self._placed(start, positioned=True)
             checkpoints, resume = self.checkpoints, start.resume
-            training = None if checkpoints is None or resume is None else checkpoints.training(resume)
+            return (state, shardings, position,
+                    None if checkpoints is None or resume is None else checkpoints.training(resume))
+
+        # The resume's choice taken and let go held, its saves' scope whole (`chose`), the placing let in.
+        with interrupts_held_but() as let, selecting(self.checkpoints):
+            state, shardings, position, training = let(placed)
         # The state returned draws its pass counts as its checkpoint's run drew them (row 17806).
         return self.placed_passes(state, training), shardings, position
 
@@ -1428,14 +1435,18 @@ class Trainer(Generic[Loss, Effects]):
     def _started_fit(self, plan: FitPlan, run: FitRun, scope: contextlib.ExitStack,
                      initial: TrainState | None):
         """Join the state read and release its future and snapshot before the first donation."""
-        with scope:
+        def started():
             with run.startup.phase("start", "tracing the state's start"):
                 current, position, placed, abstract, fresh = self._starting(run, plan.dataset, initial, scope)
             run.last_checkpoint = time.perf_counter()
             interval = self._interval(run, current, self.checkpoints, abstract)
-            placed_state = self._opened(
+            return interval, position, self._opened(
                 plan, run, interval, current, position, placed, abstract,
                 resumed=initial is None and interval.resumable is not None, fresh=fresh)
+
+        # The scope a resume's choice holds its saves in closed held (`chose`), the start's work let in.
+        with interrupts_held_but() as let, scope:
+            interval, position, placed_state = let(started)
         # The fit's states draw their pass counts as the checkpoint it resumes drew them, else under this
         # trainer's key: a state it was handed starts its run afresh (`PhasePasses.began`).
         run.passes_words = self._placed_words(
