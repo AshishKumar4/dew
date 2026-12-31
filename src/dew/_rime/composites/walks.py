@@ -18,7 +18,7 @@ import jax.numpy as jnp
 from dew.nn.precision import softplus
 from dew.nn.sharding import varying_like
 
-from .common import _emit
+from .common import _emit, _emit_working, zero_work
 
 
 def _diagonal_meaning(x: jax.Array, g: jax.Array, state: jax.Array, starts: jax.Array | None,
@@ -77,8 +77,8 @@ def diagonal_scan(x: jax.Array, g: jax.Array, state: jax.Array, starts: jax.Arra
     documents, `starts [B, T]` int32; `(y [B, T, C] in x's dtype, final [B, C] fp32, entering [B, spans, C]
     fp32)` at spans of `span_tokens`."""
     operands = (x, g, state, *(() if starts is None else (starts,)))
-    return _emit("rime.diagonal_scan", _diagonal_scan_decomp, *operands, span_tokens=span_tokens,
-                 uses_pdl=uses_pdl)
+    return _emit_working("rime.diagonal_scan", _diagonal_scan_decomp, zero_work, *operands,
+                         span_tokens=span_tokens, uses_pdl=uses_pdl)
 
 
 def diagonal_scan_bwd(x: jax.Array, g: jax.Array, entering: jax.Array, dy: jax.Array, dfinal: jax.Array,
@@ -89,8 +89,8 @@ def diagonal_scan_bwd(x: jax.Array, g: jax.Array, entering: jax.Array, dy: jax.A
     group's channels' shares summed, dstate [B, C] fp32)`, every state recomputed from its span's entering
     one."""
     operands = (x, g, entering, *(() if starts is None else (starts,)), dy, dfinal)
-    return _emit("rime.diagonal_scan_bwd", _diagonal_scan_bwd_decomp, *operands, span_tokens=span_tokens,
-                 uses_pdl=uses_pdl)
+    return _emit_working("rime.diagonal_scan_bwd", _diagonal_scan_bwd_decomp, zero_work, *operands,
+                         span_tokens=span_tokens, uses_pdl=uses_pdl)
 
 
 class _Table(NamedTuple):
@@ -369,11 +369,11 @@ def wkv4(key, value, decay, bonus, state, starts, *, span_tokens: int):
     """Emit the normalized walk. Keys and values may use different storage dtypes. Its output has their
     common dtype, its final state and the entering states of its turns fp32 carries (`wkv4_carry`)."""
     operands = (key, value, decay, bonus, state, *(() if starts is None else (starts,)))
-    return _emit("rime.wkv4", _wkv4_decomp, *operands, span_tokens=span_tokens)
+    return _emit_working("rime.wkv4", _wkv4_decomp, zero_work, *operands, span_tokens=span_tokens)
 
 
 def wkv4_bwd(key, value, decay, bonus, entering, starts, dy, dfinal, *, span_tokens: int):
     """Emit the walk back from the last state and the readouts' cotangents. Return both token gradients,
     each row's share of the parameter gradients and the entering state's cotangent."""
     operands = (key, value, decay, bonus, entering, *(() if starts is None else (starts,)), dy, dfinal)
-    return _emit("rime.wkv4_bwd", _wkv4_bwd_decomp, *operands, span_tokens=span_tokens)
+    return _emit_working("rime.wkv4_bwd", _wkv4_bwd_decomp, zero_work, *operands, span_tokens=span_tokens)

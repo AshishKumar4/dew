@@ -16,12 +16,10 @@ dot products with XLA's own dot for better accuracy.
 registers between warpgroups during execution. Dew leaves a
 preallocated GPU pool spatially partitioned, XLA's default: one allocator
 serves a step's collective memory from its lower end and every other buffer
-from its upper end, all of it within the pool a plan counts. Dew leaves command buffer
-kinds at XLA's defaults, which omit loops. Capturing a loop with a conditional
-ragged all-to-all can deadlock multiple GPUs. An explicit
-`--xla_gpu_enable_command_buffer=+WHILE` runs a while loop's trips as a CUDA
-graph's, with no host read of its predicate between them. If you set any of them
-yourself in XLA_FLAGS, your value is kept.
+from its upper end, all of it within the pool a plan counts. On CUDA (skipped
+when opening a TPU), `--xla_gpu_enable_command_buffer=+WHILE` runs a while
+loop's trips as a CUDA graph's, with no host read of its predicate between them.
+If you set any of them yourself in XLA_FLAGS, your value is kept.
 
 `import dew` also has XLA's GPU client run each call from a thread of its own
 (`PJRT_GPU_ENABLE_ASYNC_DISPATCH=1`, `dew._devices.dispatch_asynchronously`), so
@@ -66,11 +64,13 @@ from typing import TYPE_CHECKING
 from dew._devices import (
     connect_at_creation as _connect_at_creation,
     dispatch_asynchronously as _dispatch_asynchronously,
+    graph_loops as _graph_loops,
     keep_roundings as _keep_roundings,
 )
 from dew._exports import lookup as _lookup
 
 _keep_roundings()
+_graph_loops()
 _dispatch_asynchronously()
 _connect_at_creation()
 

@@ -310,6 +310,88 @@ def _stepped(model):
     return run
 
 
+def _check_explicit_sequence_lane_dots():
+    """All-leading-axes-sharded Explicit `MeshSpec(sequence=2)` (`[H, 1, 32768, 4096]`, 256 MiB FP32 per
+    local shard) chunks inside the local shard under `streaming_working_bytes()` in both forward and backward
+    (no full-lane reverse-scan carry, compiled `sm103` f32 intervals within budget) and matches unchunked."""
+    from jax.core import ShapedArray
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from reference_error import assert_fp32_reduction_bound, assert_rows_near
+
+    from dew.nn import pass_rules, programs
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.norm_swiglu import streaming_working_bytes
+    from dew.training.live_buffers import assignment_of
+
+    seq_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("sequence",),
+                    axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(seq_mesh), generation.assumed("sm103"):
+        budget = streaming_working_bytes()
+        for n_lanes in (1, 2):
+            lanes_seq = jax.ShapeDtypeStruct(
+                (n_lanes, 1, 32768, 4096), jnp.bfloat16,
+                sharding=NamedSharding(seq_mesh, PartitionSpec(None, None, "sequence", None)))
+            queries_seq = jax.ShapeDtypeStruct(
+                (n_lanes, 4, 4096), jnp.float32, sharding=NamedSharding(seq_mesh, PartitionSpec()))
+            traced, out_shape = jax.make_jaxpr(
+                lambda l_in, q_in: pass_rules._lane_dots(l_in, q_in, 1e-6),
+                return_shape=True)(lanes_seq, queries_seq)
+            assert out_shape.sharding.spec == PartitionSpec(None, "sequence", None, None)
+
+            def _seq_loss(l_in, q_in):
+                return jnp.sum(pass_rules._lane_dots(l_in, q_in, 1e-6))
+
+            bwd_traced = jax.make_jaxpr(jax.value_and_grad(_seq_loss, argnums=(0, 1)))(lanes_seq, queries_seq)
+            for kind, jaxpr in (("fwd", traced.jaxpr), ("bwd", bwd_traced.jaxpr)):
+                widened_max = max(
+                    (int(np.prod(v.aval.shape)) * v.aval.dtype.itemsize
+                     for eq in programs.equations(jaxpr)
+                     if eq.primitive.name == "convert_element_type"
+                     for v in eq.outvars
+                     if isinstance(v.aval, ShapedArray) and v.aval.dtype == jnp.float32),
+                    default=0,
+                )
+                assert 0 < widened_max <= budget, (kind, n_lanes, widened_max, budget)
+                for eq in programs.equations(jaxpr):
+                    if eq.primitive.name == "scan":
+                        num_consts, num_carry = programs.scan_counts(eq)
+                        carries = eq.invars[num_consts:num_consts + num_carry]
+                        carry_max = max(
+                            (int(np.prod(v.aval.shape)) * v.aval.dtype.itemsize
+                             for v in carries if isinstance(v.aval, ShapedArray)),
+                            default=0,
+                        )
+                        assert carry_max <= budget, (kind, n_lanes, carry_max, budget)
+            comp = jax.jit(jax.value_and_grad(_seq_loss, argnums=(0, 1))).lower(
+                lanes_seq, queries_seq).compile()
+            intervals = assignment_of(comp).intervals()
+            max_f32 = max((math.prod(iv.shape) * 4 for iv in intervals if iv.dtype == "f32"), default=0)
+            assert 0 < max_f32 <= budget, (n_lanes, max_f32, budget)
+
+    cpu_mesh = Mesh(np.array(jax.devices()[:2]), ("sequence",), axis_types=(AxisType.Explicit,))
+    rng = np.random.default_rng(16710)
+    for n_lanes in (1, 2):
+        l_bf = jnp.asarray(rng.normal(size=(n_lanes, 1, 22, 32)).astype(np.float32), jnp.bfloat16)
+        q_f32 = jnp.asarray(rng.normal(size=(n_lanes, 3, 32)).astype(np.float32), jnp.float32)
+        ref = jax.jit(jax.value_and_grad(
+            lambda li, qi: (jnp.sum(o := pass_rules._lane_dots(li, qi, 1e-6, chunk_bytes=1 << 30)), o),
+            argnums=(0, 1), has_aux=True))(l_bf, q_f32)
+        with jax.set_mesh(cpu_mesh):
+            l_sh = jax.device_put(l_bf, NamedSharding(cpu_mesh, PartitionSpec(None, None, "sequence", None)))
+            q_sh = jax.device_put(q_f32, NamedSharding(cpu_mesh, PartitionSpec()))
+            got = jax.jit(jax.value_and_grad(
+                lambda li, qi: (jnp.sum(o := pass_rules._lane_dots(li, qi, 1e-6, chunk_bytes=512)), o),
+                argnums=(0, 1), has_aux=True))(l_sh, q_sh)
+        assert_fp32_reduction_bound(np.asarray(got[0][1]), np.asarray(ref[0][1], np.float64),
+                                    np.abs(np.asarray(ref[0][1], np.float64)) + 1.0, terms=64)
+        assert_rows_near(np.asarray(got[1][0], np.float32).reshape(-1, 32),
+                         np.asarray(ref[1][0], np.float32).reshape(-1, 32),
+                         f"seq_lane_dots_dl H={n_lanes}", scaled=1e-2)
+        assert_fp32_reduction_bound(np.asarray(got[1][1]), np.asarray(ref[1][1], np.float64),
+                                    np.abs(np.asarray(ref[1][1], np.float64)) + 1.0, terms=64)
+
+
+@pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
 def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_launches_where_chosen(rows):
     """The streamed memory loop's step (`_streamed_memory_loop`), lowered for H100s with the fused launches
@@ -339,6 +421,36 @@ def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_laun
     launched = [call.name for call in calls if call.kind == "rime"]
     wanted = ("mhc_stream_mix", "mhc_stream_mix", "row_norm_fwd", "sinkhorn", "sinkhorn")
     assert all(launched.count(name) >= wanted.count(name) for name in wanted), names
+
+    # Chunked `_lane_dots` matches the unchunked path (including uneven tail) on 1 device and Explicit mesh.
+    from reference_error import assert_fp32_reduction_bound, assert_rows_near
+
+    from dew.nn import pass_rules
+
+    if rows == 1:
+        rng = np.random.default_rng(11)
+        lanes = jnp.asarray(rng.standard_normal((4, 2, 11, 2, 32)), jnp.bfloat16)
+        queries = jnp.asarray(rng.standard_normal((4, 5, 32)), jnp.float32)
+
+        def dots_loss(l_in, q_in, chunk_bytes):
+            out = pass_rules._lane_dots(l_in, q_in, 1e-6, chunk_bytes=chunk_bytes)
+            return jnp.sum(out * out), out
+
+        ref = jax.jit(jax.value_and_grad(
+            lambda l_in, q_in: dots_loss(l_in, q_in, 1 << 30),
+            argnums=(0, 1), has_aux=True))(lanes, queries)
+        got = jax.jit(jax.value_and_grad(
+            lambda l_in, q_in: dots_loss(l_in, q_in, 2048),
+            argnums=(0, 1), has_aux=True))(lanes, queries)
+        out_ref = np.asarray(ref[0][1], np.float64)
+        assert_fp32_reduction_bound(np.asarray(got[0][1]), out_ref, np.abs(out_ref) + 1.0, terms=64)
+        assert_rows_near(np.asarray(got[1][0], np.float32).reshape(-1, 32),
+                         np.asarray(ref[1][0], np.float32).reshape(-1, 32),
+                         "chunked_lane_dots_dl", scaled=1e-2)
+        dq_ref = np.asarray(ref[1][1], np.float64)
+        assert_fp32_reduction_bound(np.asarray(got[1][1]), dq_ref, np.abs(dq_ref) + 1.0, terms=64)
+    else:
+        _check_explicit_sequence_lane_dots()
 
 
 @pytest.mark.gpu(reason="the fused Sinkhorn and blend launches, Rime's, on a GPU")

@@ -112,18 +112,28 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
     one before importing Dew, Dew's own value though it is, keeps it its own (the pin's confirm review: an
     identical flag a caller exported read as Dew's, and a program's options turned every YNNPACK fusion
     off)."""
-    # Leave command buffer kinds at XLA's default, or keep a caller's explicit loop capture.
-    loops = "+WHILE" if given else None
+    # Enable CUDA graph loop capture by default when a CUDA plugin is present (and not opening a TPU),
+    # while preserving any explicit caller command-buffer setting (row 21577).
+    from dew._devices import cuda_plugin
+
+    loops = "-WHILE" if given else ("+WHILE" if cuda_plugin() else None)
     flags = (f"{given} --xla_gpu_enable_command_buffer={loops} --xla_gpu_enable_libnvjitlink=true"
-             if loops else given)
+             if given else given)
     env = {**os.environ, "XLA_FLAGS": flags,
            "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
     env.pop("DEW_XLA_POLICY_APPLIED", None)
+    env.pop("JAX_PLATFORMS", None)
     done = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True, env=env,
                           cwd=ROOT, check=False)
     assert done.returncode == 0, done.stderr
     provider = ("true", "true") if given else (None, "false")
     assert json.loads(done.stdout.strip().splitlines()[-1]) == [applied, named, loops, *provider]
+    if not given:
+        tpu_env = {**env, "JAX_PLATFORMS": "tpu"}
+        tpu_done = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True,
+                                  env=tpu_env, cwd=ROOT, check=False)
+        assert tpu_done.returncode == 0, tpu_done.stderr
+        assert json.loads(tpu_done.stdout.strip().splitlines()[-1])[2] is None
 
 
 DISPATCH = """

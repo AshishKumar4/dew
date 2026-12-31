@@ -379,7 +379,7 @@ def gpu_target(identifier: str | None = None) -> GpuTarget:
         device = jax.local_devices()[0] if assumption() is not None else placed_device()
         # A device of this process's or a compile-only one; an abstract mesh's states its kind alone.
         real = isinstance(device, jax.Device) and is_gpu(device.platform) and assumption() is None
-        if real and gpu_placed():
+        if real and is_gpu(jax.default_backend()) and is_gpu(placed_platform()):
             _one_kind(_run_devices())
         return _resolved(device, device_generation(), real)
     return named_target(identifier)
@@ -1606,6 +1606,12 @@ def lowering_platform() -> str | None:
 def cuda_at_least(major: int, minor: int) -> bool:
     """Whether this lowering targets CUDA at or above the required compute capability."""
     cc = lowering_capability()
+    return cc is not None and cc >= (major, minor)
+
+
+def rime_at_least(major: int, minor: int) -> bool:
+    """Whether Rime's kernels (`rime_capability`) target CUDA at or above `(major, minor)`."""
+    cc = rime_capability()
     return cc is not None and cc >= (major, minor)
 
 

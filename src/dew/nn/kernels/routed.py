@@ -59,9 +59,16 @@ truth's), handed to XLA's sums even where the launches are named."""
 def _preferred(case: RoutedCase) -> str:
     """The B200's unweighted pull matched the fused XLA reduction. Compare the
     scheduled waves including repeated table reads against a single pass: Rime's
-    launch takes one CTA a token on sm80+ at any width. The weighted combine's
-    reverse has a separate dot and conversion and stays on XLA."""
-    if case.pull is None or not case.placed or not case.whole:
+    launch takes one CTA a token on sm80+ at any width. On XLA, the weighted
+    combine's reverse has a separate dot and conversion and stays on XLA; on
+    Rime's own compiler (`not xla_lowers()`), prefer `rime.gather_row` so
+    routed gathers never materialize `[tokens, top_k, width]` intermediates."""
+    if not case.placed or not case.whole:
+        return 'xla'
+    if not generation.xla_lowers():
+        return ('rime' if case.matching_dtypes
+                and _rime_rows.rime_planned(case, _rime_rows.launch_declined) else 'xla')
+    if case.pull is None:
         return 'xla'
     target = generation.gpu_target()
     values, table, out = case.pull

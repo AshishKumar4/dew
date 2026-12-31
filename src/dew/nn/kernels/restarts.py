@@ -716,5 +716,5 @@ class Restart:
             return _checks_read(tree.unflatten(exported.call(*jax.tree.leaves((dynamic, named)))))
 
         return self.program.jitted(
-            called, gpu=self.platform in ("cuda", "gpu", "rime_cuda")
+            called, gpu=self.platform in XLA_GPU_PLATFORMS
         ).lower(*self.args, **self.kwargs)
