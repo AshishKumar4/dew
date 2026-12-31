@@ -1184,8 +1184,8 @@ def test_the_parts_of_a_split_fp8_banks_input_gradient_add_before_they_round(exp
     np.testing.assert_array_equal(back.astype(jnp.float32), 2.0**-12)
 
 
-def _coded_layer_traced(form: str, *, precision=None, named: dict | None = None):
-    """A layer whose release rounds its inputs to its packed banks' `form`, traced for an sm103 under
+def _coded_layer_traced(form: str, *, precision=None, named: dict | None = None, target: str = 'sm103'):
+    """A layer whose release rounds its inputs to its packed banks' `form`, traced for `target` under
     `precision`, `named` the kernels the run names: its program and the expert products' routes."""
     import dew.kernels
 
@@ -1203,7 +1203,7 @@ def _coded_layer_traced(form: str, *, precision=None, named: dict | None = None)
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
                       activation=Situ(GATE_CAP, UP_CAP) if form == 'nvfp4' else 'swiglu',
                       dtype=jnp.bfloat16, precision=precision)
-    with (generation.assumed('sm103'), nn.logical_axis_rules(DEFAULT_RULES), dew.kernels.use(**named or {}),
+    with (generation.assumed(target), nn.logical_axis_rules(DEFAULT_RULES), dew.kernels.use(**named or {}),
           generation.routes() as routes):
         graph = jax.make_jaxpr(lambda banks, *call: layer.apply({QUANTIZATION: banks}, *call))(
             banks, shape((tokens, width), jnp.bfloat16), shape((tokens, 2), jnp.float32),
@@ -1216,14 +1216,20 @@ def test_a_coded_layer_named_apart_runs_its_products_apart(form):
     """A layer whose launches take its rows' codes, the run naming the grouped products apart
     (`Kernels(grouped_matmul='apart')`): no launch of the layer whole (its rows coded by none), its three
     products each its own call under its own selector, which may take a launch of its own (row 21581); left
-    to its selectors, the layer launches whole over the codes."""
+    to its selectors, the layer launches whole over the codes, or, where none takes it, runs XLA's program,
+    not its products apart."""
+    def layer(routes) -> list:
+        return [route for route in routes if route.site.startswith('dew.nn.kernels.coded_launches')]
+
     assert _rows_coded(_coded_layer_traced(form)[0]) == 2
     graph, routes = _coded_layer_traced(form, named={'grouped_matmul': 'apart'})
     assert _rows_coded(graph) == 0
-    layer = [route for route in routes if route.site.startswith('dew.nn.kernels.coded_launches')]
-    assert [route.kernel for route in layer] == ['apart'], routes
-    products = [route for route in routes if route not in layer]
+    assert [route.kernel for route in layer(routes)] == ['apart'], routes
+    products = [route for route in routes if route not in layer(routes)]
     assert len(products) >= 3 and all(route.kernel != 'apart' for route in products), routes
+    # Unnamed where no launch takes the layer (a Hopper's), XLA's program, the launches' refusal said.
+    _, routes = _coded_layer_traced(form, target='sm90')
+    assert [(route.kernel, route.refusal is not None) for route in layer(routes)] == [('xla', True)], routes
 
 
 @pytest.mark.parametrize("form", ["nvfp4", "mxfp8", "fp8_128"])
