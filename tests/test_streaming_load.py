@@ -16,7 +16,6 @@ import pytest
 from model_support import attending
 
 
-
 @attending("reference")
 @pytest.mark.parametrize("where", ["device", "host"])
 def test_a_source_trained_from_keeps_its_arrays_after_the_step_donates_the_state(where):

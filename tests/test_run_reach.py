@@ -320,7 +320,7 @@ def test_a_decision_run_scales_its_loss_at_its_backbones_compute_and_records_its
     from dew.training import MeshSpec
     from dew.training.distributed import trainer_scope
     from dew.training.phase_passes import numerics_record
-    from dew.training.transaction import stated_compute
+    from dew.training.run_numerics import stated_compute
 
     run = decision(tmp_path, drawn=False)
     precision = Numerics(DTYPE_PRESETS["16-mixed"])

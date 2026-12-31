@@ -17,18 +17,16 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-import logging
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import Generic, NamedTuple
+from typing import Generic
 
 import jax
 import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import optax
-from flax import linen, struct
+from flax import struct
 from flax.training import dynamic_scale as dynamic_scale_lib
-from jax.typing import DTypeLike
 from typing_extensions import TypeVar
 
 from dew._cache import outside_pricing
@@ -57,7 +55,6 @@ from dew.nn.inspection import (
 )
 from dew.nn.kernels.options import abstract_signature, owned_program, trace_context
 from dew.nn.moe import fixed_routers
-from dew.nn.numerics import Numerics
 from dew.nn.precision import at_least_fp32, widened
 from dew.nn.programs import called, computed
 from dew.nn.protocols import COPIES, GATHERED_COPY, UPDATE_SCOPE
@@ -90,8 +87,6 @@ from dew.training.inspection import Inspection, Summaries, stacked, summaries
 from dew.training.model_flops import step_counts
 from dew.training.narrow import HandedCopies, dict_keys, forward_copies, forward_variables, held_copies
 from dew.training.staging import fetched, in_device, staged
-
-_log = logging.getLogger(__name__)
 
 Loss = TypeVar("Loss", default=Ratio | jax.Array | float)
 Effects = TypeVar("Effects", default=None)
@@ -905,84 +900,6 @@ def compact_qk(tree, calls: bool = False):
 
     compacted = jax.tree_util.tree_map_with_path(compact, tree)
     return folded(compacted) if calls and isinstance(compacted, Mapping) else compacted
-
-
-class Stated(NamedTuple):
-    """What a run's record states of its model's dtypes that its trainer reads off no module (`Trainer`'s
-    `_stated`, `dew.config.RunConfig.built`): the compute dtype it records (`RunConfig.compute_dtype`) and
-    whether it states the parameters' storage (its model's `param_dtype`)."""
-
-    compute: str
-    stored: bool
-
-
-class NumericsRead(NamedTuple):
-    """A trainer's numerics as `numerics_read` resolves them over its objective."""
-
-    numerics: Numerics
-    """What every program it traces runs under, and its checkpoints record."""
-    scaled: bool
-    """Whether it scales its loss dynamically."""
-    drawn: str | None
-    """The dtype it stores the parameters it draws fresh in; None, each as its module draws it."""
-    masters: Numerics | None
-    """The numerics whose `dtypes.params` a loaded parameter stored narrower widens to where `drawn` names
-    none (`dew.state.drawn_in`); None, float32."""
-
-
-def _computes[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> set[str | None]:
-    """The compute dtypes the modules `objective` trains state as their own (a Flax module's `dtype` field),
-    None for each that states none (Flax's None, its compute inferred from its inputs and parameters
-    together, or a module that takes no dtype, computing as it is written)."""
-    return {jnp.dtype(dtype).name if (dtype := _own(entry.module, "dtype")) is not None else None
-            for entry in objective.program_key() if entry.trained}
-
-
-def stated_compute[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> str | None:
-    """The one compute dtype every module `objective` trains states as its own (`_computes`): a model
-    computes in the dtype it was built with, a field of its own no trainer sets. None where one states none,
-    or they state several: no reading of a module's own fields establishes what its submodules compute in."""
-    stated = _computes(objective)
-    return next(iter(stated)) if len(stated) == 1 else None
-
-
-def _own(module: linen.Module, name: str) -> DTypeLike | None:
-    """The dtype `module` states in its own field `name` (`dtype`, `param_dtype`); None where it states
-    none."""
-    return next((getattr(module, field.name) for field in dataclasses.fields(module) if field.name == name),
-                None)
-
-
-def numerics_read[LossT, EffectsT](objective: Objective[LossT, EffectsT], numerics: Numerics,
-                                   recorded: Stated | None = None) -> NumericsRead:
-    """A trainer's `numerics` (`Trainer`'s) over `objective` (`NumericsRead`), the one resolution of a run's
-    numerics, a run config's among them (`dew.config.RunConfig.trained_numerics`).
-
-    Where every module `objective` trains states one compute dtype as its own (`stated_compute`), a field of
-    the model no trainer sets, the numerics compute in it, winning where they state another (said, as a run
-    config's model stating its own dtype wins), and each module's storage is as its own field states it,
-    unknown where it states none (a wrapper's, whose submodules draw as they are written): the numerics'
-    dtype is applied to every fresh leaf then. Where they state none or several (a wrapper's None, a head
-    beside a backbone stating its own), no compute is established: the programs run under the numerics as
-    given, the loss is scaled at the compute the run's record states (`recorded`), else at the one the
-    modules that state one agree on (the numerics' own where none agree), each module draws its fresh
-    parameters itself where the record states their storage, else unless the numerics store them other than
-    Flax's float32 (`Numerics.drawn_dtype`), and a loaded parameter widens to float32 or what is drawn, as a
-    run config's trainer read such a record before its numerics reached it."""
-    stated = stated_compute(objective)
-    if stated is None:
-        agreed = _computes(objective) - {None}
-        compute, stored = recorded or (next(iter(agreed)) if len(agreed) == 1 else None, False)
-        drawn = None if stored else numerics.drawn_dtype()
-        return NumericsRead(numerics, numerics.scales_loss(compute), drawn, None)
-    if stated != jnp.dtype(numerics.dtypes.compute).name:
-        _log.info("the model computes in %s, the dtype its modules state, not its numerics' %s: its loss "
-                  "scale and its programs read %s", stated, numerics.dtypes.compute, stated)
-        numerics = dataclasses.replace(numerics, dtypes=dataclasses.replace(numerics.dtypes, compute=stated))
-    owned = [_own(entry.module, "param_dtype") for entry in objective.program_key() if entry.trained]
-    drawn = numerics.dtypes.params if None in owned else numerics.drawn_dtype(
-        [dtype for dtype in owned if dtype is not None])
-    return NumericsRead(numerics, numerics.scales_loss(), drawn, numerics)
 
 
 def _advance_scale(scale: dynamic_scale_lib.DynamicScale, finite: jax.Array):

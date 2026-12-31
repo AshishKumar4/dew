@@ -12,7 +12,6 @@ from multiprocess_worker import BATCH, MIXED_RATE, TINY, VOCAB, mixed_validity_s
 from process_support import serve_mode, worker_parser
 
 
-
 def mode_sequence_hybrid(args) -> dict:
     """One training step of a small hybrid decoder, Mamba-2 and attention layers, split two ways over
     the sequence across the pool, one device a process, so each half of every sequence lies on another

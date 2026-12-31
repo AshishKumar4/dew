@@ -2048,7 +2048,7 @@ class RunConfig:
         ahead), so a run that trains and one that compiles ahead build the one trainer. The trainer is
         the training package's lazy export (`dew.training`), read where a run trains or compiles
         ahead, so a config read alone reads none of it."""
-        from dew.training.transaction import Stated
+        from dew.training.run_numerics import Stated
 
         trainer = self.trainer
         # What its record states of its model's dtypes, which its numerics are read at where its modules
@@ -2079,7 +2079,7 @@ class RunConfig:
         itself. Where its modules state no one compute dtype (Flax's None, a head beside its backbone), its
         precision as it is: the one its programs trace under (`traced`) and its checkpoints record, each
         module drawing as its record builds it."""
-        from dew.training.transaction import stated_compute
+        from dew.training.run_numerics import stated_compute
 
         precision = self.trainer.precision
         stated = self.model.fields.get("param_dtype")

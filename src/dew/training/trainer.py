@@ -190,12 +190,13 @@ from dew.training.restoring import (
     resuming,
 )
 from dew.training.rollout import PassDrawing, Rollout, _reported, _rollout_metrics, passes_drawn
+from dew.training.run_numerics import Stated, numerics_read
 from dew.training.runtime import PreemptionNotice, signal_wake, waited
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal, ema_fields
 from dew.training.startup import Startup, preflighted, resumed_step, run_data
 from dew.training.tracker import Tracker
-from dew.training.transaction import Stated, numerics_read, traced_loss
+from dew.training.transaction import traced_loss
 
 _log = logging.getLogger(__name__)
 
@@ -243,7 +244,54 @@ def _objective_axes(objective: Objective[Loss, Effects]) -> Callable[[], dict[tu
 
 
 class Trainer(Generic[Loss, Effects]):
-    """Runs an `Objective`: gradients, sharding, EMA, checkpoints and logging."""
+    """Runs an `Objective`: gradients, sharding, EMA, checkpoints and logging.
+
+    `optimizer` is an optimizer's spec (`Muon()`, `AdamW(b2=0.95)`), run at `lr`, or along `schedule`, its
+    peak `lr` where it names none, its gradient's norm clipped to `clip` where that is above 0
+    (`OptimConfig`, which each `fit` builds over its updates); an `OptimConfig`, which states those
+    itself; or an optax transformation, which states its own rate. The run steps the objective's
+    (`Objective.optimizer`), made from it. One optimizer update adds up `accumulation` batches, or the
+    batches of `update_tokens` tokens, a whole number of the data's token batches, which `fit` reads its
+    steps from; neither named, one batch (`UpdateBatch`). `split` is the microbatches each step's batch
+    is read in, its rows split evenly, and `remat` what the step recomputes, each "auto", the planner's
+    (`compile`), by default; under a mesh of pipeline stages `microbatches` is those the stages feed, a
+    multiple of them, None one a stage (`FitPolicy`). `mesh` is a `MeshSpec` or a native
+    `jax.sharding.Mesh` of any axes, and `layout` where the state lives on it (`Layout`), whose rules
+    name its axes (`Layout.data_axes` its rows'); None, the run's layout chooser decides
+    (`dew.training.streaming.laid_start`).
+
+    `numerics` are the run's (`dew.nn.numerics.Numerics`, a run config's `trainer.precision`): every
+    program the trainer traces runs under their products, forms, low-precision recipe and outputs
+    (`generation.run_precision`), its entry points' and a step compiled ahead's (`trainer_scope`), the
+    parameters it draws fresh are stored in their `dtypes.params` and their `loss_scaling` scales the
+    loss, each at the compute dtype the model states as its own (`numerics_read`); None, the model's
+    own, its loss unscaled. `checkpoints` takes the run's saves, `tracker` its numbers and artifacts,
+    `profile` the steps a profiler traces (`ProfileWindow`) and `inspection` what the run watches at its
+    sampled steps (`dew.training.inspection`). `rollout` runs once per batch read, before the step and
+    outside replay. `step` replaces the built-in transaction: a custom step then owns the clocks, the
+    scaler, the EMA and the mutable writes, and the compiled wrapper owns only the attempted-step
+    counter; it passes a model that reads the run's progress it (`PassesProgress`). `diloco` trains the
+    mesh's diloco groups apart, every few updates averaged (`dew.training.diloco`). A looped model runs
+    `phase_passes`' count of passes a phase of the run's data, or `sampled_passes`' drawn per
+    microbatch (`dew.training.phase_passes`). `data_resume` is how a resume treats its data: "relaxed"
+    starts it again where its plan differs, "exact" refuses. `skip_nonfinite` skips a step that is not
+    finite, which a run otherwise takes and stops at (training.md). `ahead` is a step compiled ahead
+    (`dew.training.ahead`), run as the first step where it is that program; one compiled without its
+    GPU kind's tuned choices (`AheadOfTime.tuned`) is not run: the run compiles its step as without
+    it, said once (`AheadOfTime.runnable`). `links` states an axis's `Link` by name in place of
+    measuring it (`_links`): for devices no peak table names, or to decide as another machine would.
+
+    A run's launcher alone sets the rest: `_lower_for`, a CUDA generation the first step is lowered for
+    in place of compiling it (`_lowering.Lowered`; `dew lower`'s check), or a GPU's own target
+    (`generation.gpu_target()`, `tools/kernel_picks.py`); `_tune_kernels`, measuring each of Dew's own
+    launches that declares variants to time (`dew.nn.kernels.tuning_run.tune`,
+    `--diagnostics.tune-kernels`), else each launch takes its derived config; `_record`, each step
+    returning in its metrics what each evaluation sampled or passed (`taken_record`,
+    `tools/layout_parity.py`); and `_stated`, what a run config's record states of its model's dtypes
+    (`Stated`), which `numerics` are read at where its modules establish no one compute
+    (`numerics_read`).
+
+    """
 
     _examples: int | None = None  # the bound of a run on the examples clock (`TrainState.consumed`)
     layout: Layout
@@ -291,60 +339,9 @@ class Trainer(Generic[Loss, Effects]):
         _record: bool = False,
         _stated: Stated | None = None,
     ):
-        """Hold everything a run needs, without opening any of it.
-
-        The mesh, the compiled step and the capabilities' resources come into being in `fit`, so constructing
-        a Trainer allocates nothing.
-
-        `optimizer` is an optimizer's spec (`Muon()`, `AdamW(b2=0.95)`), run at `lr`, or along `schedule`, its
-        peak `lr` where it names none, its gradient's norm clipped to `clip` where that is above 0
-        (`OptimConfig`, which each `fit` builds over its updates); an `OptimConfig`, which states those
-        itself; or an optax transformation, which states its own rate. The run steps the objective's
-        (`Objective.optimizer`), made from it. One optimizer update adds up `accumulation` batches, or the
-        batches of `update_tokens` tokens, a whole number of the data's token batches, which `fit` reads its
-        steps from; neither named, one batch (`UpdateBatch`). `split` is the microbatches each step's batch
-        is read in, its rows split evenly, and `remat` what the step recomputes, each "auto", the planner's
-        (`compile`), by default; under a mesh of pipeline stages `microbatches` is those the stages feed, a
-        multiple of them, None one a stage (`FitPolicy`). `mesh` is a `MeshSpec` or a native
-        `jax.sharding.Mesh` of any axes, and `layout` where the state lives on it (`Layout`), whose rules
-        name its axes (`Layout.data_axes` its rows'); None, the run's layout chooser decides
-        (`dew.training.streaming.laid_start`).
-
-        `numerics` are the run's (`dew.nn.numerics.Numerics`, a run config's `trainer.precision`): every
-        program the trainer traces runs under their products, forms, low-precision recipe and outputs
-        (`generation.run_precision`), its entry points' and a step compiled ahead's (`trainer_scope`), the
-        parameters it draws fresh are stored in their `dtypes.params` and their `loss_scaling` scales the
-        loss, each at the compute dtype the model states as its own (`numerics_read`); None, the model's
-        own, its loss unscaled. `checkpoints` takes the run's saves, `tracker` its numbers and artifacts,
-        `profile` the steps a profiler traces (`ProfileWindow`) and `inspection` what the run watches at its
-        sampled steps (`dew.training.inspection`). `rollout` runs once per batch read, before the step and
-        outside replay. `step` replaces the built-in transaction: a custom step then owns the clocks, the
-        scaler, the EMA and the mutable writes, and the compiled wrapper owns only the attempted-step
-        counter; it passes a model that reads the run's progress it (`PassesProgress`). `diloco` trains the
-        mesh's diloco groups apart, every few updates averaged (`dew.training.diloco`). A looped model runs
-        `phase_passes`' count of passes a phase of the run's data, or `sampled_passes`' drawn per
-        microbatch (`dew.training.phase_passes`). `data_resume` is how a resume treats its data: "relaxed"
-        starts it again where its plan differs, "exact" refuses. `skip_nonfinite` skips a step that is not
-        finite, which a run otherwise takes and stops at (training.md). `ahead` is a step compiled ahead
-        (`dew.training.ahead`), run as the first step where it is that program; one compiled without its
-        GPU kind's tuned choices (`AheadOfTime.tuned`) is not run: the run compiles its step as without
-        it, said once (`AheadOfTime.runnable`). `links` states an axis's `Link` by name in place of
-        measuring it (`_links`): for devices no peak table names, or to decide as another machine would.
-
-        A run's launcher alone sets the rest: `_lower_for`, a CUDA generation the first step is lowered for
-        in place of compiling it (`_lowering.Lowered`; `dew lower`'s check), or a GPU's own target
-        (`generation.gpu_target()`, `tools/kernel_picks.py`); `_tune_kernels`, measuring each of Dew's own
-        launches that declares variants to time (`dew.nn.kernels.tuning_run.tune`,
-        `--diagnostics.tune-kernels`), else each launch takes its derived config; `_record`, each step
-        returning in its metrics what each evaluation sampled or passed (`taken_record`,
-        `tools/layout_parity.py`); and `_stated`, what a run config's record states of its model's dtypes
-        (`Stated`), which `numerics` are read at where its modules establish no one compute
-        (`numerics_read`)."""
-        if isinstance(optimizer, OptimizerSpec):
-            optimizer = OptimConfig(optimizer=optimizer, lr=lr, schedule=schedule, clip=clip)
-        elif lr is not None or schedule is not None or clip:
-            raise ValueError(f"lr, schedule and clip set an optimizer spec's run (Trainer(objective, Muon(), "
-                             f"lr=3e-4)); {type(optimizer).__name__} states its own")
+        """Hold everything a run needs, without opening any of it: the mesh, the compiled step and the
+        capabilities' resources come into being in `fit`, so constructing a Trainer allocates nothing. Its
+        arguments are the class's (`Trainer`)."""
         update = UpdateBatch(batches=accumulation, tokens=update_tokens)
         fit = FitPolicy(split=split, remat=remat, microbatches=microbatches)
         # The run's numerics at the compute its model states, whether they scale its loss and the dtype its
@@ -359,16 +356,7 @@ class Trainer(Generic[Loss, Effects]):
         self.objective = self.stated_objective = objective
         self._admitted_training: str | None = None
         self._resumed_objectives: dict[str, Objective[Loss, Effects]] = {}
-        # A config's groups take what the objective draws fresh (`OptimConfig.claiming`); a built one keys.
-        self._given = optimizer if isinstance(optimizer, optax.GradientTransformation) else None
-        if isinstance(optimizer, optax.GradientTransformation):
-            given = objective.optimizer(optimizer)
-            # A transformation built by a layer-wise config that the objective runs as given (`layerwise`).
-            self._layerwise = layerwise(given)
-            self._config, self._optimizer = None, declaring(given, _objective_axes(objective))
-        else:
-            self._layerwise = False
-            self._config, self._optimizer = optimizer.claiming(*objective.fresh_trained()), None
+        self._optimizing(objective, optimizer, lr, schedule, clip)
         from dew.nn.inputs import seed_of
         # A seed's key is made when first read, after `fit` readies the process (`key`).
         self.seed, self._given_key, self._key = seed_of(key), key, None
@@ -420,6 +408,27 @@ class Trainer(Generic[Loss, Effects]):
         self._shape, self._layout_stated = RunShape(split=stated), layout is not None
         self._given_layout = Layout() if layout is None else layout
         self._laid_out(self._given_layout)
+
+    def _optimizing(self, objective: Objective[Loss, Effects],
+                    optimizer: OptimizerSpec | OptimConfig | optax.GradientTransformation,
+                    lr: float | None, schedule: ScheduleBase | None, clip: float):
+        """Take the run's optimizer (`Trainer`'s `optimizer`, `lr`, `schedule` and `clip`): a config's groups
+        take what the objective draws fresh (`OptimConfig.claiming`); a built transformation keys, made the
+        objective's (`Objective.optimizer`)."""
+        if isinstance(optimizer, OptimizerSpec):
+            optimizer = OptimConfig(optimizer=optimizer, lr=lr, schedule=schedule, clip=clip)
+        elif lr is not None or schedule is not None or clip:
+            raise ValueError(f"lr, schedule and clip set an optimizer spec's run (Trainer(objective, Muon(), "
+                             f"lr=3e-4)); {type(optimizer).__name__} states its own")
+        self._given = optimizer if isinstance(optimizer, optax.GradientTransformation) else None
+        if isinstance(optimizer, optax.GradientTransformation):
+            given = objective.optimizer(optimizer)
+            # A transformation built by a layer-wise config that the objective runs as given (`layerwise`).
+            self._layerwise = layerwise(given)
+            self._config, self._optimizer = None, declaring(given, _objective_axes(objective))
+        else:
+            self._layerwise = False
+            self._config, self._optimizer = optimizer.claiming(*objective.fresh_trained()), None
 
     @property
     def optimizer(self) -> optax.GradientTransformation:

@@ -19,7 +19,6 @@ from pathlib import Path
 from flax import linen as nn
 from process_support import placement_axes, serve_mode, worker_parser
 
-
 VOCAB = 32
 SEQ_LEN = 8
 PROMPT = 5

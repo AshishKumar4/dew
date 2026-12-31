@@ -49,6 +49,7 @@ from dew.data import Loading, Phase, Tokens, phases
 from dew.data.dataset import DataPartition, Loader
 from dew.distributed.batches import shard_batch
 from dew.inference.images import Images
+from dew.nn.numerics import Numerics
 from dew.telemetry.records import RECORD_TYPES, EvaluationFailed
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 from dew.training.evaluation import Evaluation
@@ -1385,24 +1386,17 @@ def mode_training_contract(args) -> dict:
     """A rejected shard, and the checkpoint its dropped window leaves, in a real pool."""
     from test_training_transactions import Tiny
 
-    from dew.nn.numerics import Numerics
-
     class Rows(Tiny):
         def loss(self, variables, batch, step):
             return super().loss(variables, {**batch, "bad": jnp.any(batch["bad"])}, step)
 
     checkpoints = Checkpoints(args.run_dir)
     def build():
-        return Trainer(Rows(composite=True), optax.adamw(.03, weight_decay=.1), key=jax.random.PRNGKey(9),
-                       accumulation=2, numerics=Numerics(loss_scaling="dynamic"), checkpoints=checkpoints)
-
-    def short(state):
-        """`state` under a loss scale that grows after every finite update, so the rejection's back-off and
-        the growth past it both fall within the run."""
-        return dataclasses.replace(state, scale=state.scale.replace(growth_interval=1))
-
-    trainer = build()
-    state = short(trainer.place()[0])
+        trainer = Trainer(Rows(composite=True), optax.adamw(.03, weight_decay=.1), key=jax.random.PRNGKey(9),
+                          accumulation=2, numerics=Numerics(loss_scaling="dynamic"), checkpoints=checkpoints)
+        state = trainer.place()[0]  # its scale grows every finite update: the back-off and regrowth both land
+        return trainer, dataclasses.replace(state, scale=state.scale.replace(growth_interval=1))
+    trainer, state = build()
     rank, processes = jax.process_index(), jax.process_count()
     per_process = 8 // processes
     begin, end = rank * per_process, (rank + 1) * per_process
@@ -1423,8 +1417,7 @@ def mode_training_contract(args) -> dict:
             checkpoints.save(2, state, None, {"loss": float(as_numpy(loss))})
     checkpoints.wait()
     uninterrupted = as_numpy(state)
-    resumed_trainer = build()
-    restored = short(resumed_trainer.place()[0])
+    resumed_trainer, restored = build()
     step = resumed_trainer.compile(restored, data[2])
     for batch in data[2:]:
         restored, *_ = step(restored, batch)

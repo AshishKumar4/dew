@@ -11,7 +11,6 @@ from process_support import serve_mode, worker_parser
 from rl_support import pooled_rollout
 
 
-
 def refused_reloads(server) -> list[bool]:
     """Whether this process saw `server` refuse each of three reloads: of weights the first process alone
     holds; of another mesh's, the first process handed a leaf of misshapen; and of each process's own, the

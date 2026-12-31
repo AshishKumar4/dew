@@ -683,15 +683,19 @@ def _decided(backbone: nn.Module, head: nn.Module, held=None) -> Objective:
             return held
 
         def fresh_variables(self, key, given):
-            x = jnp.ones((1, 2), jnp.float32)
-            first, second = jax.random.split(key)
-            model = given["params"]["model"] if given else nn.unbox(self.model.init(first, x))["params"]
-            return {"params": {"model": model, "head": nn.unbox(self.other.init(second, x))["params"]}}
+            drawn = nn.unbox(self.model.init(key, jnp.ones((1, 2), jnp.float32)))
+            return {"params": {"model": drawn["params"]}}
+
+        def complete_variables(self, key, tree):
+            # The head drawn beside the backbone, held or drawn, as a decision objective draws its head.
+            head = nn.unbox(self.other.init(jax.random.fold_in(key, 1), jnp.ones((1, 2), jnp.float32)))
+            return {**tree, "params": {**tree["params"], "head": head["params"]}}
 
         def loss(self, variables, batch, step):
             params = variables["params"]
-            prediction = (self.model.apply({"params": params["model"]}, batch["x"]).astype(jnp.float32)
-                          + self.other.apply({"params": params["head"]}, batch["x"]).astype(jnp.float32))
+            model = jnp.asarray(self.model.apply({"params": params["model"]}, batch["x"]), jnp.float32)
+            head = jnp.asarray(self.other.apply({"params": params["head"]}, batch["x"]), jnp.float32)
+            prediction = model + head
             return jnp.mean((prediction - batch["y"]) ** 2), Aux({})
 
     return Decided()
@@ -705,19 +709,19 @@ def test_a_run_records_dtypes_resolve_its_numerics_where_its_modules_establish_n
     and a record stating its parameters' storage (float32) under bf16-true keeps a fresh head as its module
     draws it and widens a loaded bfloat16 backbone to float32 masters, where the numerics alone store both
     in bfloat16. The numerics the programs run under, and a checkpoint records, are the run's either way."""
-    from dew.training.transaction import Stated
+    from dew.training.run_numerics import Stated
 
     read = numerics_reader([])
     half, mixed = _decided(nn.Dense(1, dtype=jnp.float16), read(jnp.float32)), Numerics()
     alone = Trainer(half, optax.sgd(.1), key=jax.random.key(0), numerics=mixed)
     recorded = Trainer(half, optax.sgd(.1), key=jax.random.key(0), numerics=mixed,
-                       _stated=Stated("float16", False))
+                       _stated=Stated("float16", stored=False))
     assert not alone.dynamic_scale and alone.initial_state().scale is None
     assert recorded.dynamic_scale and recorded.numerics == mixed
     assert recorded.initial_state().scale is not None
 
     backbone = nn.Dense(1, dtype=jnp.float32)
-    narrow = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+    narrow = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.bfloat16),
                           nn.unbox(backbone.init(jax.random.key(1), jnp.ones((1, 2), jnp.float32)))["params"])
     stored = _decided(backbone, read(None), {"params": {"model": narrow}})
     true = Numerics(DTYPE_PRESETS["bf16-true"])
@@ -729,7 +733,7 @@ def test_a_run_records_dtypes_resolve_its_numerics_where_its_modules_establish_n
 
     wide, half_width = {jnp.dtype(jnp.float32)}, {jnp.dtype(jnp.bfloat16)}
     assert kept(Trainer(stored, optax.sgd(.1), key=jax.random.key(0), numerics=true,
-                        _stated=Stated("float32", True))) == (wide, wide)
+                        _stated=Stated("float32", stored=True))) == (wide, wide)
     assert kept(Trainer(stored, optax.sgd(.1), key=jax.random.key(0), numerics=true)) == (
         half_width, half_width)
 

@@ -34,9 +34,9 @@ def _decoder(*, remat=None, rows=8, seed=0, dtype=jnp.bfloat16, precision=None):
 
 
 def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8,
-             remat=None, longer=None, seed=0, scale=None):
+             remat=None, longer=None, seed=0, unit_scale=False):
     """Alternate two real batch shapes where requested, with a float64 truth for numerical comparisons, the
-    loss scaled where `scale` states its dynamic scale (`DynamicScale`), its state's from the start."""
+    loss scaled dynamically from a scale of one where `unit_scale` asks (its state's `DynamicScale`)."""
     from dew.batch import TEXT_KEY
     from dew.training import Layout, MeshSpec, Trainer
 
@@ -49,11 +49,13 @@ def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8
         trainer = Trainer(objective, optimizer, key=jax.random.key(seed), mesh=MeshSpec(),
                           layout=Layout(min_shard=1, tolerance=1.0), accumulation=accumulation, split=split,
                           numerics=Numerics(Dtypes(params="float64") if wide else Dtypes(),
-                                            loss_scaling="auto" if scale is None else "dynamic"))
+                                            loss_scaling="dynamic" if unit_scale else "auto"))
         # A configured optimizer built over the run's updates, as a fit builds it.
         trainer._horizon(steps // accumulation)
         state = trainer.initial_state()
-        state = state if scale is None else dataclasses.replace(state, scale=scale)
+        if unit_scale:
+            unit = state.scale.replace(scale=jnp.ones_like(state.scale.scale))
+            state = dataclasses.replace(state, scale=unit)
         batches = [batch, long] if long else [batch]
         programs = [trainer.compile(state, inputs) for inputs in batches]
     losses = []
@@ -713,7 +715,6 @@ def test_a_step_taking_its_gradients_at_its_copies_trains_as_one_taking_them_at_
     master (`at_copies` takes none under a scale) and holds no copies, its products casting the masters
     themselves (check 1)."""
     from flax import linen as nn
-    from flax.training.dynamic_scale import DynamicScale
 
     from dew.optim import AdamW, Muon
     from dew.training.narrow import at_copies, held_copies, program_reads
@@ -731,8 +732,7 @@ def test_a_step_taking_its_gradients_at_its_copies_trains_as_one_taking_them_at_
                      (chained.variables, chained.compute, jax.tree.leaves(chained.opt_state)))
 
     def run(copies, seed):
-        state, losses, _ = _trained(config, copies=True, seed=int(seed),
-                                    scale=None if copies else DynamicScale(scale=1.0))
+        state, losses, _ = _trained(config, copies=True, seed=int(seed), unit_scale=not copies)
         # Its moments held in float32 whatever its parameters' dtype (`OptimConfig`'s), so no float64 truth
         # of them: the hand-off arms above hold them bit for bit.
         return {"state": state.variables, "losses": losses}
