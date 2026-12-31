@@ -1258,3 +1258,32 @@ def test_compiled_with_ambient_pass_keys_and_compiled_passes():
     for exe in (warm_rime_exe, rime_pass[0].executable):
         assert any(op.custom_call_target == "__rime$kernel"
                    for op in hlo.instructions(hlo.compiled_modules(exe)[0]))
+
+
+def test_an_fp32_product_asked_whole_hands_its_declaration_to_the_portable_product_unless_named():
+    """An fp32 GEMM (`kernels.gemm.gemm`) at 'highest' traced for an H100, whose Rime kernels multiply fp32
+    operands in TF32: its declaration alone refuses them (`product.TF32`, `Product.declared_alone`), so
+    unnamed its route hands the call to XLA's product, as a step's routes read a hand-off (by design, no gap),
+    and named it raises that refusal."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.nn.kernels import selection
+    from dew.nn.kernels.gemm import gemm
+
+    rows = jax.ShapeDtypeStruct((256, 64), jnp.float32)
+    matrix = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+
+    def product(rows, matrix):
+        return gemm(rows, matrix, out_dtype=jnp.float32)
+
+    with generation.assumed("sm90"), jax.default_matmul_precision("highest"):
+        with generation.routes() as taken:
+            jax.eval_shape(product, rows, matrix)
+        with generation.chosen(grouped_matmul="rime"), pytest.raises(selection.KernelRefused):
+            jax.eval_shape(product, rows, matrix)
+    grouped = [(route.kernel, route.refusal) for route in taken
+               if route.choice is generation.Choice.GROUPED_MATMUL]
+    assert grouped and all(kernel == "xla" and refusal is not None
+                           and (refusal.code, refusal.kind) == ("declaration", "handoff")
+                           for kernel, refusal in grouped), grouped

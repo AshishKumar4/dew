@@ -33,6 +33,11 @@ class Product:
     promoted: bool
     refusal: str | None
     precision: jax.lax.PrecisionLike = None
+    declared_alone: bool = False
+    """Whether `refusal` is the declaration's alone (`NARROWED`, `TF32`): a dot algorithm narrowing or
+    widening the products, or fp32 products asked above the default precision, which the portable product
+    computes as declared. An unforced call hands such a product there; a forced one is refused
+    (`grouped_matmul`'s 'declaration')."""
 
 
 class BlockFormat(NamedTuple):
@@ -77,8 +82,12 @@ def declared(compute: Dtype, precision: jax.lax.PrecisionLike, *, outputs: tuple
     each step promoted, as those launches tell it from a TF32 product."""
     compute = jnp.dtype(compute)
     above = not asks_default_precision(precision, configured=True, dtype=compute)
-    return Product(compute, formed or eight(compute) or promoted(above=above, outputs=outputs),
-                   _refusal(compute, operands, above and not formed, precision), precision)
+    structural = _structural_refusal(compute, operands)
+    algorithm = None if eight(compute) or exact_products(precision, compute) else NARROWED
+    whole = TF32 if above and not formed and compute == jnp.dtype(jnp.float32) else None
+    refusal = algorithm or structural or whole
+    return Product(compute, formed or eight(compute) or promoted(above=above, outputs=outputs), refusal,
+                   precision, declared_alone=refusal is not None and structural is None)
 
 
 def promoted(*, above: bool, outputs: tuple) -> bool:
@@ -92,20 +101,25 @@ def promoted(*, above: bool, outputs: tuple) -> bool:
     return above and jnp.dtype(jnp.float32) in {jnp.dtype(dtype) for dtype in outputs}
 
 
-def _refusal(compute: jnp.dtype, operands: tuple, above: bool, precision: jax.lax.PrecisionLike = None
-             ) -> str | None:
-    if not eight(compute) and not exact_products(precision, compute):
-        return ("a declared dot algorithm narrows or widens the products, which the kernels multiply whole "
-                "with fp32 sums")
+def _structural_refusal(compute: jnp.dtype, operands: tuple) -> str | None:
+    """Why the kernels compute no product of these operands at any declaration: an operand fp32 does not
+    hold, or a `compute` dtype they do not multiply in."""
     # An operand fp32 holds is no complex one and none wider (8-bit floats promote implicitly to nothing).
     if any(jnp.issubdtype(dtype, jnp.complexfloating) or jnp.dtype(dtype).itemsize > 4
            for dtype in (compute, *operands)):
         return "an operand fp32 does not hold, and the kernels sum gradients in fp32"
-    if half(compute) or eight(compute):
+    if half(compute) or eight(compute) or compute == jnp.dtype(jnp.float32):
         return None
-    if compute != jnp.dtype(jnp.float32):
-        return f"the kernels do not multiply in {compute.name}"
-    return "fp32 products above the default precision, and the kernels multiply in TF32" if above else None
+    return f"the kernels do not multiply in {compute.name}"
+
+
+NARROWED = ("a declared dot algorithm narrows or widens the products, which the kernels multiply whole with "
+            "fp32 sums")
+"""A declaration the kernels do not compute (`declared`): an algorithm whose products are not the operands'
+whole ones (`precision.exact_products`)."""
+
+TF32 = "fp32 products above the default precision, and the kernels multiply in TF32"
+"""A declaration the kernels do not compute (`declared`): fp32 products asked whole."""
 
 
 def interpreted(product: Product, lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.Array:

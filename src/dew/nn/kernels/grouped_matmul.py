@@ -133,14 +133,18 @@ SUPPORTS = (
     _Need('placement', lambda case: case.whole,
           "a mesh axis splits the operands, or a shard_map that checks varying axes holds them, and the "
           "kernels see whole arrays", row='ledger 1306'),
+    _Need('declaration', lambda case: case.explicit or not case.product.declared_alone,
+          lambda case: f"{case.product.refusal}: the portable product computes the declaration",
+          row='ledger 1295', kind='handoff'),
     _Need('product', lambda case: case.product.refusal is None, lambda case: case.product.refusal or '',
           row='ledger 1295'),
     _Need('extents', lambda case: 0 not in case.extents, "the call has no rows, depth or width",
           row=INHERENT),
 )
 """What every launch needs of a grouped product: a GPU that runs it, whole operands, a product the kernels
-compute exactly on the target (its declaration's refusal), and some extent on each axis (a product of no rows,
-depth or width is XLA's program, its sum of nothing)."""
+compute exactly on the target (its declaration's refusal; one of the declaration alone,
+`Product.declared_alone`, a hand-off to the portable product where no call names the kernels), and some
+extent on each axis (a product of no rows, depth or width is XLA's program, its sum of nothing)."""
 
 
 def _drawn(case: GroupedCase) -> bool:
