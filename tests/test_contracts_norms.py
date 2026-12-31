@@ -520,7 +520,7 @@ def test_a_bound_meanings_rule_with_no_direction_moving_returns_its_values_symbo
     frozen = jnp.zeros((5,), jnp.float32)
     zeros = tuple(SymbolicZero(jax.typeof(operand).to_tangent_aval()) for operand in (x, frozen))
     # The rule as JAX registered it, its first argument the context its call stands in (`_Calling`).
-    value, tangent = bound.rule.jvp(_Context(_cache.carried()), (x, frozen), zeros)
+    value, tangent = bound.rule.jvp(_Context(_cache.carried(), False), (x, frozen), zeros)
     np.testing.assert_array_equal(np.asarray(value), np.asarray(rounded(x, frozen)))
     assert isinstance(tangent, SymbolicZero), tangent
     assert tangent.aval == jax.typeof(value).to_tangent_aval(), tangent.aval

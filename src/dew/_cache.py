@@ -23,7 +23,7 @@ import threading
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import NamedTuple, Protocol
 
 import jax
@@ -1454,15 +1454,30 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
     return value
 
 
+def qwix_module(name: str = "qwix._src.interception") -> ModuleType | None:
+    """Qwix's module `name` (its interception by default: the providers this thread is within and the
+    suspension of their dispatch) where some code imported Qwix, None where none did, which no provider is
+    entered without. Taken through the import system (`importlib.import_module`), which waits for an import
+    another thread has begun to bind its names, so no reader meets a module half made (row 21482: a plain
+    trace read Qwix's token while another thread's first `import qwix` was binding it). The one reader of
+    Qwix's presence: its token (`dew.nn.qwix_rules.interception_token`), the suspension of its dispatch
+    (`unintercepted`), whether a provider is on (`dew.nn.dense.providing`) and its stored arrays' type
+    (`dew.quantization`)."""
+    if "qwix" not in sys.modules:
+        return None
+    return importlib.import_module(name)
+
+
 def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
     """`function` run with a quantization provider's interception off, where Qwix is loaded (its
     `disable_interceptions`, qwix/_src/interception.py): a trace of Dew's own, a quantized attention's
     forward and backward, whose products are no model's for a rule to quantize. The rules Qwix answers at
     its call are held within it (`QWIX_RULES`, `dew.nn.qwix_rules.held_rules`) while its providers stand
-    (`QWIX_AROUND`), Qwix's dispatch suspended there: the quantized operation it realizes reads its call's
-    rules, and so does a declared call within it, whenever JAX traces that call's rule. `function` itself
-    where no provider can intercept."""
-    interception = sys.modules.get("qwix._src.interception")
+    (`QWIX_AROUND`), Qwix's dispatch suspended for those providers (`QWIX_SUSPENDED`): the quantized
+    operation it realizes reads its call's rules, and so does a declared call within it, whenever JAX traces
+    that call's rule, while a provider entered within (a separately quantized model's, called there)
+    intercepts its own products (`suspending`). `function` itself where no provider can intercept."""
+    interception = qwix_module()
     if interception is None:
         return function
     disabled = interception.disable_interceptions(function)
@@ -1471,20 +1486,49 @@ def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) ->
     def held(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
         from dew.nn.qwix_rules import held_rules, interception_token
 
-        with (QWIX_RULES(held_rules()), QWIX_AROUND(interception_token()),
-              QWIX_SUSPENDED(new_value=True)):
+        token = interception_token()
+        with QWIX_RULES(held_rules()), QWIX_AROUND(token), QWIX_SUSPENDED(token or ()):
             return disabled(*args, **kwargs)
 
     return held
 
 
+def suspending() -> bool:
+    """Whether Qwix's dispatch is suspended where a trace stands (`unintercepted`): the providers this thread is
+    within those whose dispatch was suspended (`QWIX_SUSPENDED`), none entered or left since; a provider
+    entered within (a separately quantized model's, called in a declared backward) intercepts its own
+    products, its token another (row 21483)."""
+    from dew.nn.qwix_rules import interception_token
+
+    held = QWIX_SUSPENDED.value
+    return held is not None and held == (interception_token() or ())
+
+
 def as_carried[**Arguments, Result](function: Callable[Arguments, Result], *,
                                      suspended: bool = False) -> Callable[Arguments, Result]:
     """`function` as the states it runs in stood (`Carried.restored`): with Qwix's dispatch suspended
-    (`unintercepted`) where they stood suspended (`QWIX_SUSPENDED`), a rule JAX traces past a call made so,
-    whose products are no model's for a rule to quantize, as the call's own were not; or wherever it runs,
-    `suspended` (a declared derivative's backward, `dew.nn.derivatives._InContext`)."""
-    return unintercepted(function) if suspended or QWIX_SUSPENDED.value else function
+    (`unintercepted`) where it stands suspended (`suspending`), a rule JAX traces past a call made so (a
+    rule entered as its call stood, `entered_rule`), whose products are no model's for a rule to quantize,
+    as the call's own were not; or wherever it runs, `suspended` (a declared derivative's backward,
+    `dew.nn.derivatives._InContext`)."""
+    return unintercepted(function) if suspended or suspending() else function
+
+
+@contextlib.contextmanager
+def entered_rule(carried: Carried, suspended: bool) -> Iterator[None]:
+    """A rule JAX traces past its call, in the context the call stood in (`carried`, `Carried.restored`): a
+    declared derivative's (`dew.nn.derivatives._InContext`) and a linear map's expansion, transposition and
+    tangent (`dew.nn.kernels.generation.linear_map`), alike. The rules its call held (`QWIX_RULES`) answer, at
+    the call's module, while the providers this thread is within as it begins stand (`QWIX_AROUND`, rows
+    20894, 21484), and their dispatch is suspended where the call's was (`suspended`, the call's
+    `suspending`; `QWIX_SUSPENDED`), a provider entered within the rule intercepting its own (row 21483).
+    Neither is carried itself: the providers a token names are this process's, which a linear map's key
+    holds none of (`Carried.traced`)."""
+    from dew.nn.qwix_rules import interception_token
+
+    token = interception_token()
+    with carried.restored(), QWIX_AROUND(token), QWIX_SUSPENDED((token or ()) if suspended else None):
+        yield
 
 
 INTERCEPTED = _context(default_value=False)
@@ -1623,11 +1667,13 @@ the rule its own; its providers' activations this process's alone (neither price
 as the scope Qwix's facts answer within (`SCOPE_STATES`); registered after `QWIX_RULES` so existing labels
 never shift."""
 
-QWIX_SUSPENDED = _context(default_value=False, priced=False)
-"""Whether Qwix's dispatch is suspended where a trace stands (`unintercepted`): carried with a declared call
-(`captured`) to a rule JAX traces past it (its forward or tangent at a later linearization, a linear map's
-transposition), which runs suspended as its call did (`as_carried`), never intercepted where the call was
-not; registered after `QWIX_AROUND` so existing labels never shift."""
+QWIX_SUSPENDED = _context(None, priced=False, portable=False)
+"""The providers of Qwix's whose dispatch a trace suspended (`unintercepted`: their
+`dew.nn.qwix_rules.interception_token`, `()` for none), None where it suspended none: its dispatch stays
+suspended while this thread's providers are those (`suspending`), a provider entered within intercepting its
+own; a rule JAX traces past a call takes whether the call stood suspended (`entered_rule`), its providers
+this process's alone (neither priced nor portable); registered after `QWIX_AROUND` so existing labels never
+shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX

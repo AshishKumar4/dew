@@ -61,7 +61,6 @@ import inspect
 import itertools
 import math
 import re
-import sys
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
@@ -75,7 +74,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
-from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
+from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing, qwix_module
 from dew._records import scoped
 from dew.batch import merge, unboxed
 from dew.layout import Coordinates
@@ -515,12 +514,11 @@ def intercepted_nonlinear(module: LinearProducts, name: str, input_scales: bool 
 
 
 def _quantized_array() -> type | None:
-    """Qwix's `QArray` where Qwix is loaded and binds it, else None: a stored quantized array exists only
-    then, so a tree without one never imports Qwix, and a Qwix another thread is still importing (its module
-    present, its `QArray` not yet bound) holds none (as `dew.nn.dense.providing` reads it, row 11804)."""
-    qwix = sys.modules.get("qwix")
-    held = None if qwix is None else vars(qwix).get("QArray")
-    return held if isinstance(held, type) else None
+    """Qwix's `QArray` where Qwix is loaded, else None: a stored quantized array exists only then, so a tree
+    without one never imports Qwix (`dew._cache.qwix_module`, which waits for an import another thread began,
+    rows 11804, 21482)."""
+    qwix = qwix_module("qwix")
+    return None if qwix is None else qwix.QArray
 
 
 def holds_quantized(params: Mapping) -> bool:

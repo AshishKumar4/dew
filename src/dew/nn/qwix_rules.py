@@ -7,7 +7,6 @@ products, an entry fact (`qwix_entry`). Reads Qwix only where some code imported
 from __future__ import annotations
 
 import dataclasses
-import sys
 from collections.abc import Hashable
 from typing import TYPE_CHECKING, Protocol
 
@@ -23,9 +22,10 @@ _RULED = ("dot_general", "einsum", "dot")
 def interception_token():
     """The providers of Qwix's whose interception this thread is within (`qwix.active_interception_token`:
     one per provider entered, whatever rules they answer, a provider intercepting Qwix's rule queries alone
-    among them), None where none is; none where no code imported Qwix, which no provider enters unimported."""
-    qwix = sys.modules.get("qwix")
-    return None if qwix is None else qwix.active_interception_token()
+    among them), None where none is; none where no code imported Qwix, which no provider enters unimported
+    (`dew._cache.qwix_module`, which waits for an import another thread began)."""
+    interception = _cache.qwix_module()
+    return None if interception is None else interception.active_interception_token()
 
 
 class _Tree:
@@ -232,12 +232,15 @@ def _entry() -> tuple:
     """Where a program begins as Qwix decides its products: the active providers' dispatch keys (their kinds,
     rules and own options) in the order their dispatch falls through them (`qwix.pallas.active_rules`), the
     calling module's path as their rules are read there (`_path`: a declared call's own where its held rules
-    answer, past Qwix's interception too), and a declared call's held rules (`_rules_held`), each stated,
-    none where there is none: a rule read where the program began placed beneath it (`_from_begin`), asked
-    again beneath wherever the program is taken, another call's held rules answering at that call."""
+    answer, past Qwix's interception too), a declared call's held rules (`_rules_held`), each stated, none
+    where there is none, and whether their dispatch stands suspended there (`dew._cache.suspending`: a
+    declared backward's held span, whose products no provider takes): a rule read where the program began
+    placed beneath it (`_from_begin`), asked again beneath wherever the program is taken, another call's held
+    rules answering at that call."""
     token = interception_token()
     held = _rules_held(token)
-    return () if token is None else _stack(token), _path(token), None if held is None else held.statement
+    return (() if token is None else _stack(token), _path(token), None if held is None else held.statement,
+            token is not None and _cache.suspending())
 
 
 def _stack(token) -> Hashable:
