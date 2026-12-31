@@ -73,6 +73,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [21493]
 - RL: lossless records, composed methods and real publication. [729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
+- Other findings. [21595]
 
 ## Algebra
 
@@ -92,5 +93,5 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - dew-ops: the land queue, the GPU fleet and its tier. [19469, 21565]
 - Final post18 native wheels and Python correction. [19945]
-- Dew's CI, test cache and compile-ahead tests. [11756, 14356, 21570]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580]
+- Dew's CI, test cache and compile-ahead tests. [11756, 14356]
