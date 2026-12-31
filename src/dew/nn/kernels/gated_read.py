@@ -16,7 +16,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime import composites, rows_dispatch as _rime_rows
+from dew._rime import rows_dispatch as _rime_rows
+from dew._rime.composites import common as rime_common
 from dew.nn.derivatives import Statement, bind
 from dew.nn.kernels import generation, norm_swiglu as norms, row_maps, selection
 from dew.nn.kernels.generation import INHERENT, Choice
@@ -39,7 +40,7 @@ class GatedReadCase:
     placed: bool
     rows: int
     ways: int
-    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
+    launch: rime_common.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 def _read_preferred(case: GatedReadCase) -> str:
@@ -53,14 +54,18 @@ def _read_preferred(case: GatedReadCase) -> str:
 
 def _launched(up, streams, ways: int) -> jax.Array:
     """The read of a device's rows `streams` `[rows, ways * width]` gated by `up` (`rime.gated_read`)."""
-    out = composites.gated_read(up, streams, ways=ways, out_dtype=jnp.result_type(up, streams))
+    from dew._rime.composites import rows as composite_rows
+
+    out = composite_rows.gated_read(up, streams, ways=ways, out_dtype=jnp.result_type(up, streams))
     assert isinstance(out, jax.Array)
     return out
 
 
 def _pulled(up, streams, gradient, ways: int) -> tuple[jax.Array, jax.Array]:
     """The up product's and the streams' cotangents of `_launched` from the read's `gradient`."""
-    d_up, d_streams = composites.gated_read(up, streams, gradient, ways=ways)
+    from dew._rime.composites import rows as composite_rows
+
+    d_up, d_streams = composite_rows.gated_read(up, streams, gradient, ways=ways)
     return d_up, d_streams
 
 
@@ -95,7 +100,7 @@ def implementation(streams, ways: int, dtype, *, axes=None) -> str:
     rows = math.prod(local.shape[:-1])
     operands = (jax.ShapeDtypeStruct((rows, streams.shape[-1]), each) for each in (up, streams.dtype))
     case = GatedReadCase(dtypes, norms.rows_placed((streams,), spec), rows, ways,
-                         composites.launch(_read_launches, *operands, ways=ways))
+                         rime_common.launch(_read_launches, *operands, ways=ways))
     return select(GATED_READ, case).kernel
 
 

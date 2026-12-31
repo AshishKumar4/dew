@@ -329,6 +329,11 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
         if not held:  # Where an earlier Dew refused the join (row 21342): the fields' own columns too.
             offered = [(*each.fields, *each.owned) for each in arrived]
             held = [field for field in offered[0] if all(field in names for names in offered)]
+        if not held and reading == WorkBalance.CARRIED:
+            # Chains holding no token field before the join, a step of the join's own making one, read as a
+            # single chain's are, by the fields a step makes past them (row 21707: a join of caption chains
+            # tokenized past it was refused, its candidates read before the tokenizer made `text`).
+            held = list(TOKEN_FIELDS)
         columns = sorted(frozenset.intersection(*(each.held for each in arrived)))
         held = sorted(held, key=lambda field: field != TOKEN_FIELDS[0])
         if reading not in _BY_LAYOUT:

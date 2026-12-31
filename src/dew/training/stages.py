@@ -614,10 +614,14 @@ class StageLocal(HeldForm):
                 step: int | str | None, share: DataPartition | None = None
                 ) -> tuple[TrainState | Mapping[str, object], bytes | None]:
         """`checkpoints.restore` of `template`, a state or some of its fields, each stacked run's
-        layers read onto their own stage's devices (`checkpointed`) and stacked there (`restored`)."""
+        layers read onto their own stage's devices (`checkpointed`) and stacked there (`restored`), as the
+        run's own resume, which reads no parameter its run trains narrower than it was saved
+        (`continuing`)."""
+        from dew.checkpoints._state_trees import continuing
+
         # A host table read onto its placement's rows from the rows the step holds it in, its own or another
         # count of devices' (`HeldRows.reading`).
-        with self.tables.reading():
+        with self.tables.reading(), continuing():
             restored, position = checkpoints.restore(self.state(template, self.checkpointed), step,
                                                      share=share)
         return self.state(restored, self.restored), position

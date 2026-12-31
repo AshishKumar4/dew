@@ -9,7 +9,8 @@ import dataclasses
 import jax
 import jax.numpy as jnp
 
-from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
+from dew._rime import rows_dispatch as _rime_rows
+from dew._rime.composites import common as rime_common
 from dew.mesh import explicit_placement
 from dew.nn.kernels.grouped_rows import rows_taken_oob
 from dew.nn.precision import at_least_fp32
@@ -34,7 +35,7 @@ class RoutedCase:
     dtypes: frozenset[jnp.dtype]
     unweighted_tokens: int | None = None
     matching_dtypes: bool = False
-    launch: _rime_composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
+    launch: rime_common.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 ROUTED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
@@ -102,10 +103,10 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
     # Rime's launches read a dot's `against` as its rows and a sum's initial as its output.
     if against is not None:
         matching = jnp.dtype(against.dtype) == rows_dt
-        launch = _rime_composites.launch(gather_dot, rows, table, against, dtype=output)
+        launch = rime_common.launch(gather_dot, rows, table, against, dtype=output)
     else:
         matching = initial is None or jnp.dtype(initial.dtype) == out_dt
-        launch = _rime_composites.launch(gather_sum, rows, table, weights, initial=initial, dtype=output)
+        launch = rime_common.launch(gather_sum, rows, table, weights, initial=initial, dtype=output)
     case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, table, *extras),
                       frozenset(dtypes), unweighted_tokens, matching_dtypes=matching, launch=launch)
     return select(ROUTED, case).kernel
@@ -114,14 +115,18 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
 def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
                initial: jax.Array | None = None, dtype=None) -> jax.Array:
     """Gather and sum `rows` at `table`, starting from `initial`: Rime's launch (`rime.gather_row`)."""
+    from dew._rime.composites import rows as composite_rows
+
     w = None if weights is None else weights.astype(jnp.float32)
-    return _rime_composites.gather_row(
+    return composite_rows.gather_row(
         rows, table.astype(jnp.int32), kind="gather_sum", weights=w, initial=initial, dtype=dtype)
 
 
 def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype) -> jax.Array:
     """Dot each routed row of `rows` at `table` with `against`: Rime's launch (`rime.gather_row`)."""
-    return _rime_composites.gather_row(
+    from dew._rime.composites import rows as composite_rows
+
+    return composite_rows.gather_row(
         rows, table.astype(jnp.int32), kind="gather_dot", against=against, dtype=dtype)
 
 

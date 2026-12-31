@@ -63,11 +63,11 @@ class ScaledCase:
 
 def rime_declined(launch: Callable, *operands) -> Callable[[str], str | None]:
     """Why Rime's planner on an SM declines `launch` at `operands` (abstract, `gemm._abstract`), asked when
-    called (`ScaledCase.declined`, `composites.verdict`, keyed by the launch itself: every layer's call alike
-    asks once); None where it takes it."""
-    from dew._rime import composites as rime
+    called (`ScaledCase.declined`, `composites.common.verdict`, keyed by the launch itself: every layer's call
+    alike asks once); None where it takes it."""
+    from dew._rime.composites import common as rime_common
 
-    return lambda sm: rime.verdict(sm, launch, launch, *operands)
+    return lambda sm: rime_common.verdict(sm, launch, launch, *operands)
 
 
 def _rime_takes(product: str, kind: str = 'capability', *, summed: bool = False
@@ -121,8 +121,8 @@ def rime_scaled(route: generation.Route) -> bool:
 @functools.lru_cache(maxsize=16)
 def _gathered_tiled_b_on(sm: str, mode: str) -> bool:
     """Whether the installed Rime planner on `sm` accepts rank-5 pre-tiled B scales alongside flat A scales
-    for gathered block-scaled `rime.grouped_gmm`."""
-    from dew._rime import composites as rime
+    for gathered block-scaled `rime_gemm.grouped_gmm`."""
+    from dew._rime.composites import common as rime_common, gemm as rime_gemm
 
     code = jnp.float4_e2m1fn if mode == 'block_scaled_nvfp4' else jnp.float8_e4m3fn
     lhs = formats.Laid.of(jax.ShapeDtypeStruct((128, 128), jnp.bfloat16), code, transpose=False)
@@ -132,10 +132,11 @@ def _gathered_tiled_b_on(sm: str, mode: str) -> bool:
     gi = jax.ShapeDtypeStruct((128,), jnp.int32)
 
     def probe(a_in, w_in, off_in, asc_in, wsc_in, gi_in):
-        return rime.grouped_gmm(a_in, w_in, off_in, asc_in, wsc_in, gi_in, scale_mode=mode,
-                                gather_mode='gathered_rows', output_dtype=jnp.dtype(jnp.bfloat16))
+        return rime_gemm.grouped_gmm(a_in, w_in, off_in, asc_in, wsc_in, gi_in, scale_mode=mode,
+                                     gather_mode='gathered_rows', output_dtype=jnp.dtype(jnp.bfloat16))
 
-    return rime.launch(probe, lhs.codes, rhs.codes, off, lhs.scales, rhs_tiled, gi).declined(sm) is None
+    launched = rime_common.launch(probe, lhs.codes, rhs.codes, off, lhs.scales, rhs_tiled, gi)
+    return launched.declined(sm) is None
 
 
 def gathered_tiled_b(mode: str) -> bool:
@@ -236,9 +237,11 @@ def paired_grouped_gmm(
     lhs_sc: jax.Array, mat_sc: jax.Array, mat1_sc: jax.Array,
     tail: tuple[jax.Array, ...], *, gather_mode: str, stated: dict,
 ) -> jax.Array | tuple[jax.Array, ...]:
-    """Emit paired `b_parts=2` `rime.grouped_gmm`, aligning asymmetric Explicit halves with `placed_alike`
-    and running equal Explicit N-sharded halves locally per shard under `manual_map` when admitted."""
-    from dew._rime import composites as rime, rows_dispatch
+    """Emit paired `b_parts=2` `rime_gemm.grouped_gmm`, aligning asymmetric Explicit halves with
+    `placed_alike` and running equal Explicit N-sharded halves locally per shard under `manual_map` when
+    admitted."""
+    from dew._rime import rows_dispatch
+    from dew._rime.composites import common as rime_common, gemm as rime_gemm
     from dew.mesh import explicit_placement, mesh_axes, spec_axes, spec_partitions
     from dew.nn.contracted import replicated_over
     from dew.nn.sharding import manual_map, mapped_part, placed_alike
@@ -267,8 +270,8 @@ def paired_grouped_gmm(
                         sc_spec, sc_spec, *other_specs[3:])
 
             def raw_local(a, w, w1, off, asc, wsc, w1sc, *rest):
-                return rime.grouped_gmm(a, w, off, asc, wsc, w1sc, *rest, w1=w1,
-                                        gather_mode=gather_mode, **stated)
+                return rime_gemm.grouped_gmm(a, w, off, asc, wsc, w1sc, *rest, w1=w1,
+                                             gather_mode=gather_mode, **stated)
 
             def local_gmm(a, w, w1, off, asc, wsc, w1sc, *rest):
                 made = raw_local(a, w, w1, off, asc, wsc, w1sc, *rest)
@@ -284,7 +287,7 @@ def paired_grouped_gmm(
                     jax.ShapeDtypeStruct(jax.sharding.NamedSharding(sub, sp).shard_shape(arr.shape),
                                          arr.dtype)
                     for arr, sp in zip(args, in_specs, strict=True))
-                admitted = rime.verdict(sm, raw_local, raw_local, *local_abs) is None
+                admitted = rime_common.verdict(sm, raw_local, raw_local, *local_abs) is None
             if admitted:
                 out_spec = jax.sharding.PartitionSpec(None, None, n_entry)
                 mesh_ctx = (jax.sharding.use_abstract_mesh(placed.mesh.abstract_mesh)
@@ -297,5 +300,5 @@ def paired_grouped_gmm(
         w1_codes, _ = replicated_over(w1_codes, n_axes)
         mat_sc, _ = replicated_over(mat_sc, n_axes)
         mat1_sc, _ = replicated_over(mat1_sc, n_axes)
-    return rime.grouped_gmm(lhs_codes, mat_codes, offsets, lhs_sc, mat_sc, mat1_sc, *tail,
-                            w1=w1_codes, gather_mode=gather_mode, **stated)
+    return rime_gemm.grouped_gmm(lhs_codes, mat_codes, offsets, lhs_sc, mat_sc, mat1_sc, *tail,
+                                 w1=w1_codes, gather_mode=gather_mode, **stated)

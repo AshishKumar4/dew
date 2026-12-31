@@ -1,6 +1,6 @@
 """Dew: Muon's symmetric products, `X @ X^T` (`symmetric_gram`) and `c0 I + c1 A + c2 A @ A`
-(`symmetric_polynomial`), their squares Rime's symmetric product (`composites.syrk`, a tile on and below the
-diagonal formed once and mirrored) where the product is the default one its kernels multiply, else XLA's,
+(`symmetric_polynomial`), their squares Rime's symmetric product (`composites.gemm.syrk`, a tile on and below
+the diagonal formed once and mirrored) where the product is the default one its kernels multiply, else XLA's,
 with their reverse modes (rows 11941, 12485)."""
 
 from __future__ import annotations
@@ -35,11 +35,11 @@ def _on_rime(dtype, precision: PrecisionLike, out_dtype) -> bool:
 
 def _symmetric_square(operand: jax.Array, out_dtype) -> jax.Array:
     """Each of `operand`'s matrices (`[..., m, k]`) times its transpose, `[..., m, m]`, its fp32 sums rounded
-    once to `out_dtype`: Rime's symmetric product (`composites.syrk`), a stack's matrices mapped over."""
-    from dew._rime import composites as rime
+    once to `out_dtype`: Rime's symmetric product (`composites.gemm.syrk`), a stack's matrices mapped over."""
+    from dew._rime.composites import gemm as rime_gemm
 
     def square(matrix: jax.Array) -> jax.Array:
-        return rime.syrk(matrix, output_dtype=jnp.dtype(out_dtype))
+        return rime_gemm.syrk(matrix, output_dtype=jnp.dtype(out_dtype))
 
     for _ in range(operand.ndim - 2):
         square = jax.vmap(square)

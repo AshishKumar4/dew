@@ -260,6 +260,30 @@ def test_a_runs_loop_leaving_its_passes_to_its_search_parses_reads_back_and_resu
         run(remat=remat).check_resume(parsed.record())
 
 
+@pytest.mark.parametrize("faults", ["continue", "raise"])
+def test_a_run_saved_with_retired_checkpoint_faults_loads_and_resumes_as_one_now(tmp_path, faults):
+    """A run's record an earlier Dew saved with the trainer's `checkpoint_faults`, which every record held,
+    its default among them, until a save its storage fails never ended a run: the run loads
+    (`RunConfig.load`) and its named resume reads its record (`check_resume`) as one saved now, while a live
+    record naming the field is refused (row 21719: the saved run's load and resume refused it)."""
+    import json
+
+    from dew.config import TrainerConfig
+
+    run = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(tmp_path), steps=3))
+    run.save(str(tmp_path / "now"))
+    record = json.loads((tmp_path / "now" / "run.json").read_text())
+    trainer = record["fields"]["trainer"]
+    inner = trainer.get("fields", trainer)
+    inner["checkpoint_faults"] = faults
+    (tmp_path / "earlier").mkdir()
+    (tmp_path / "earlier" / "run.json").write_text(json.dumps(record))
+    assert RunConfig.load(str(tmp_path / "earlier")) == RunConfig.load(str(tmp_path / "now"))
+    run.check_resume(record)
+    with pytest.raises(ValueError):
+        RunConfig.read(record)
+
+
 def test_a_saved_steps_and_a_releases_retired_indexer_pin_read_as_no_pin():
     """The lightning indexer's Pallas Triton scores (`indexer_scores='triton'`, Rime's since), pinned by a
     step or a release an earlier Dew saved: each reads as no pin (`_records.retired_kernels`:

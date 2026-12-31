@@ -21,7 +21,8 @@ import jax
 import jax.numpy as jnp
 
 from dew import _cache
-from dew._rime import composites as _rime_composites, rows_dispatch
+from dew._rime import rows_dispatch
+from dew._rime.composites import common as rime_common, gemm as rime_gemm
 from dew._rime.hooks import Program
 from dew._rime.op_work import eight
 from dew.nn.kernels.product import Product
@@ -57,12 +58,12 @@ class RimeLaunch(NamedTuple):
 
     launch: Callable
     operands: tuple
-    quote: _rime_composites.Quote
+    quote: rime_common.Quote
 
     @classmethod
     def planned(cls, sm: str, launch: Callable, operands: tuple) -> RimeLaunch:
         """Keep the price with the exact callable and operands that earned it."""
-        return cls(launch, operands, _rime_composites.quote(sm, launch, launch, *operands))
+        return cls(launch, operands, rime_common.quote(sm, launch, launch, *operands))
 
 
 type HookPrograms = tuple[Program | None, Program | None] | str
@@ -244,7 +245,7 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     if case.kind.dense and (banked or case.gathered or case.scattered):
         return "a dense product of a bank's matrix, or gathered or scattered rows"
     if (_needs_routed_prologue_a(case.gathered, None if prologue is None else prologue.text)
-            and not _rime_composites.ROUTED_PROLOGUE_A):
+            and not rime_gemm.ROUTED_PROLOGUE_A):
         return "a row-addressed routed prologue on gathered rows without Rime routed_prologue_a support"
     return None
 
@@ -388,8 +389,8 @@ def _rime_admitted(case: GroupedCase) -> RimeLaunch | selection.Refusal:
     """
     if (unfit := _rime_unfit(case)) is not None:
         return selection.Refusal('rime', f"Rime's GEMMs do not take {unfit}", INHERENT)
-    plan = (_rime_composites.grouped_tgmm if _is_gradient(case)
-            else _rime_composites.gemm if case.kind.dense else _rime_composites.grouped_gmm)
+    plan = (rime_gemm.grouped_tgmm if _is_gradient(case)
+            else rime_gemm.gemm if case.kind.dense else rime_gemm.grouped_gmm)
     taken: list[RimeLaunch] = []
 
     def declined(sm: str) -> str | None:
@@ -412,18 +413,18 @@ def _rime_gemv(case: GroupedCase, sm: str) -> RimeLaunch:
     operands = tuple(args[:2])
 
     def direct(tokens, other):
-        return _rime_composites.splitk_gemv(tokens, other[0], output_dtype=out_dtype)
+        return rime_gemm.splitk_gemv(tokens, other[0], output_dtype=out_dtype)
 
     single = RimeLaunch.planned(sm, direct, operands)
     if single.quote.reason is not None:
         return single
-    parts = _rime_composites.gemv_parts(sm, args[0], case.extents[2], out_dtype)
+    parts = rime_gemm.gemv_parts(sm, args[0], case.extents[2], out_dtype)
     if parts == 1:
         return single
 
     def split(tokens, other):
-        sums = _rime_composites.splitk_gemv(tokens, other[0], output_dtype=out_dtype, requested_splits=parts)
-        return _rime_composites.splitk_gemv_merge(sums, io_dtype=tokens.dtype, output_dtype=out_dtype)
+        sums = rime_gemm.splitk_gemv(tokens, other[0], output_dtype=out_dtype, requested_splits=parts)
+        return rime_gemm.splitk_gemv_merge(sums, io_dtype=tokens.dtype, output_dtype=out_dtype)
 
     paired = RimeLaunch.planned(sm, split, operands)
     return paired if paired.quote.beats(single.quote) else single
@@ -446,7 +447,7 @@ def gather_for_tgmm(op: jax.Array, tbl) -> jax.Array | None:
 
 def k_parts_eligible() -> bool:
     """Whether the current target, Rime schema (`K_PARTS`), and `grouped_matmul` choice allow `k_parts=2`."""
-    return (_rime_composites.K_PARTS and rows_dispatch.target_sm() is not None
+    return (rime_gemm.K_PARTS and rows_dispatch.target_sm() is not None
             and selection.forced(generation.Choice.GROUPED_MATMUL) in (None, RIME.name))
 
 
@@ -473,7 +474,7 @@ def k_parted_plan(a0, w0, a1, w1, group_sizes, *, out_dtype, first=None,
         return None
 
     def launch(a0_in, w0_in, a1_in, w1_in, sizes_in, first_in):
-        return _rime_composites.grouped_gmm(
+        return rime_gemm.grouped_gmm(
             a0_in, w0_in, group_offsets(sizes_in), a1=a1_in, w1=w1_in,
             b_layout="nk", output_dtype=out_dtype, first=first_in)
 
@@ -490,7 +491,7 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
     the call reads them (`gather_mode`) and scattered where it lands them (`scatter`); a kernel gradient's
     each group's rows of `tokens` transposed times its rows of the cotangent (`[G, K, N]`), each operand's
     rows at its table's entries where it has one, its FP32 sums where Rime's plan at `sm` splits a narrow
-    output's into parts (`composites.tgmm_parts`); every other's at its one matrix."""
+    output's into parts (`composites.gemm.tgmm_parts`); every other's at its one matrix."""
     args, options = case.stated
     tokens, other = args[:2]
     out_dtype = jnp.dtype(options['out_dtype'])
@@ -513,7 +514,7 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
         # A call stating its outputs' dtypes takes their tuple, one or more.
         return (made,) if several and not isinstance(made, tuple) else made
 
-    if plan is _rime_composites.gemm:
+    if plan is rime_gemm.gemm:
         b_layout = 'nk' if options['trans_rhs'] else 'kn'
 
         def dense(tokens, other, paired_b, sides):
@@ -524,7 +525,7 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
 
         return dense, (tokens, other, paired, sides)
 
-    if plan is _rime_composites.grouped_tgmm:
+    if plan is rime_gemm.grouped_tgmm:
         tables = (args[4] if len(args) > 4 else None) or (None, None)
         # Rime's kernel gradient loads rows that lie as they are by TMA, and rows a table gathers through its
         # staging threads' transpose of both operands, whose B300 rate is a small fraction of its tensor
@@ -535,7 +536,7 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
         # adds up alone, and rounds them once after (`tgmm_parts`). An epilogue program runs on whole sums
         # (`splits=1`), so it stores `out_dtype` directly.
         narrow = hook is None and jnp.dtype(out_dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
-        summed = narrow and _rime_composites.tgmm_parts(sm, rows, steps, args[2].shape[0],
+        summed = narrow and rime_gemm.tgmm_parts(sm, rows, steps, args[2].shape[0],
                                                        gather_mode='none') > 1
 
         def _rime_gathered(operands: tuple, tbls: tuple) -> tuple:
@@ -619,12 +620,12 @@ def batched_launched(lhs: jax.Array | jax.ShapeDtypeStruct, rhs: jax.Array | jax
     out_dt = jnp.dtype(out_dtype)
 
     def launch(a: jax.Array, b: jax.Array) -> jax.Array:
-        return _rime_composites.batched_gemm(a, b, output_dtype=out_dt)
+        return rime_gemm.batched_gemm(a, b, output_dtype=out_dt)
 
     a_abs = jax.ShapeDtypeStruct(lhs.shape, lhs.dtype)
     b_abs = jax.ShapeDtypeStruct(rhs.shape, rhs.dtype)
     refused = rows_dispatch.plan_refused(
-        lambda sm: _rime_composites.verdict(sm, launch, launch, a_abs, b_abs), "GEMM")
+        lambda sm: rime_common.verdict(sm, launch, launch, a_abs, b_abs), "GEMM")
     return launch if refused is None else None
 
 

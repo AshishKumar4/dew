@@ -187,30 +187,33 @@ def mixed_seconds(asked, function: Callable, *operands) -> Mixed:
     around them as Rime prices XLA's fused schedule (`dew._rime.pricing.segments_priced`); none where no GPU
     is targeted, Rime's planner states no price for a launch (it prices its GEMMs' alone) or declines one, or
     XLA's work is unpriced. Held for every call alike, `asked` its key, beside the facts it read
-    (`composites.held_verdict`). What a caller weighing ways to run one computation (a ranking's pass widths,
+    (`rime_common.held_verdict`). What a caller weighing ways to run one computation (a ranking's pass widths,
     `dew.nn.qsa`) reads of each."""
-    from dew._rime import composites, rows_dispatch
+    from dew._rime import rows_dispatch
+    from dew._rime.composites import common as rime_common
 
     sm = rows_dispatch.target_sm()
     if sm is None:
         return Mixed(None)
-    return composites.held_verdict(sm, ("mixed", asked), operands,
-                                   lambda unplaced: _mixed(sm, function, unplaced))
+    return rime_common.held_verdict(sm, ("mixed", asked), operands,
+                                    lambda unplaced: _mixed(sm, function, unplaced))
 
 
 def _mixed(sm: str, function: Callable, operands: tuple) -> Mixed:
     """`mixed_seconds`' price of `function` at `operands` for target `sm` from its one trace, its Rime
-    launches traced as themselves (`composites.launch_prices`): the verdicts the launches its program keeps
-    live state (`_live_launches`, `composites.quoted`) beside the XLA work around them in the same program."""
-    from dew._rime import composites, pricing
+    launches traced as themselves (`rime_common.launch_prices`): the verdicts the launches its program keeps
+    live state (`_live_launches`, `rime_common.quoted`) beside the XLA work around them in the same
+    program."""
+    from dew._rime import pricing
+    from dew._rime.composites import common as rime_common
 
-    with composites.launch_prices(sm):
+    with rime_common.launch_prices(sm):
         traced = priced_trace(function, *operands)
     flat = pricing.flattened_live(traced.jaxpr, _opened_for_pricing)
     if flat is None:
         return Mixed(None)
     live = _live_launches(flat)
-    quoted = composites.quoted(live) if live else composites.Quote(None, 0.0)
+    quoted = rime_common.quoted(live) if live else rime_common.Quote(None, 0.0)
     if quoted.reason is not None or quoted.seconds is None:
         return Mixed(None, quoted.reason)
     around = pricing.segments_priced(flat, generation.gpu_target(), _opened_for_pricing,
@@ -219,11 +222,11 @@ def _mixed(sm: str, function: Callable, operands: tuple) -> Mixed:
 
 
 def _live_launches(flat: jax_core.Jaxpr) -> list:
-    """Each Rime launch live in `flat` (a price's trace, `composites.launch_prices`) and the planner's verdict
-    its results state (`composites.stated_quote`), once a launch however many of its results state it: a
-    launch the program drops quoted nowhere, and one whose results state none (traced apart from the
+    """Each Rime launch live in `flat` (a price's trace, `rime_common.launch_prices`) and the planner's
+    verdict its results state (`rime_common.stated_quote`), once a launch however many of its results state
+    it: a launch the program drops quoted nowhere, and one whose results state none (traced apart from the
     price) priced by none."""
-    from dew._rime import composites
+    from dew._rime.composites import common as rime_common
 
     tagged = {equation.invars[0]: tag for equation in flat.eqns
               if (tag := programs.metadata_tag(equation)) is not None and isinstance(equation.invars[0],
@@ -232,9 +235,9 @@ def _live_launches(flat: jax_core.Jaxpr) -> list:
     for equation in flat.eqns:
         if programs.is_rime_composite(equation):
             stated = [found for var in equation.outvars
-                      if var in tagged and (found := composites.stated_quote(tagged[var])) is not None]
+                      if var in tagged and (found := rime_common.stated_quote(tagged[var])) is not None]
             name = str(equation.params["name"])
-            launched.append(stated[0] if stated else (name, composites.Quote(None, None)))
+            launched.append(stated[0] if stated else (name, rime_common.Quote(None, None)))
     return launched
 
 

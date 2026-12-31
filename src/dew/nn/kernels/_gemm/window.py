@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 from flax.typing import PrecisionLike
 
-from dew._rime.composites import packing
+from dew._rime.composites.gemm import packing
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, gemm_words, xla_products
 from dew.nn.kernels._gemm.declared import declared_product
@@ -107,7 +107,7 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
         lambda words, sizes: launched_whole(lhs, window, group_sizes), name="window_product",
         interpret_on_cpu=interpret_on_cpu, declared=said)
     if said is not None:
-        return declared_product(rows, window.admitted(), None if dense else sizes, out_dtype=out_dtype,
+        return declared_product(rows, window, None if dense else sizes, out_dtype=out_dtype,
                                 precision=precision, compute=jnp.bfloat16, interpret_on_cpu=interpret_on_cpu)
     if rime:
         value, pulled, portable = gemm_words.word_packed_rules(WINDOW_READ, bank, interpret_on_cpu,

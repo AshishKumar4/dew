@@ -93,7 +93,7 @@ def test_an_nvfp4_matrix_holds_its_codes_in_their_own_depth_order():
     # NVFP4, ternary, and window packings share Rime's single validated Packing codec (row 20652).
     import rime as _rime
 
-    from dew._rime.composites import packing
+    from dew._rime.composites.gemm import packing
     from dew.nn.kernels._gemm.ternary import TERNARY_PACKING
     from dew.nn.kernels._gemm.window import WINDOW_PACKING
 
@@ -1299,7 +1299,7 @@ def an_nvfp4_launch_writes_its_quantizers_bytes() -> None:
     got_vec = formats.NvFp4Block.packed(codes_v, scales_v, want_vec.scale)
     for a, b in ((got_vec.codes, want_vec.codes), (got_vec.scales, want_vec.scales)):
         np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-    from dew._rime.composites import planned
+    from dew._rime.composites.common import planned
 
     with generation.assumed("sm103"), planned("sm_103a") as vec_verdicts:
         jax.eval_shape(lambda v: formats.NvFp4Block.quantized(v, slices=(0, 0, 1)), vec)
@@ -1339,7 +1339,7 @@ def test_nvfp4_scales_follow_the_product_that_reads_them(sliced):
                   if eq.params.get("name") == "rime.block_quantize"]
         assert len(bq_eqs) == expected_bq, [eq.params.get("attributes") for eq in bq_eqs]
         if sliced:
-            from dew._rime.composites import planned
+            from dew._rime.composites.common import planned
 
             with jax.default_device(devices[0]), generation.assumed("sm103"), planned("sm_103a") as verdicts:
                 jax.eval_shape(step, *operands)

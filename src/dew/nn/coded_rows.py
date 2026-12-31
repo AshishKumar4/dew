@@ -92,8 +92,9 @@ def expert_projections(activation: GatedActivation) -> tuple[str, ...]:
 def projection_forms(forms: ExpertForms, projections: tuple[str, ...]) -> FrozenDict[str, str]:
     """Each of an expert layer's `projections`' formats under its `forms` (`expert_forms`), by name, one whose
     rows stay as they are named none: the one spelling of a layer's rounding whichever `forms` states it in (a
-    format for every projection, or each named). A format named for a projection the experts do not have is
-    refused."""
+    format for every projection, or each named). A format named for a projection the experts do not have, or
+    one no `row_format` names, is refused, as a mixture's are."""
+    forms = expert_forms(forms)
     if isinstance(forms, Mapping) and (unknown := set(forms) - set(projections)):
         raise ValueError(f"these experts' projections are {', '.join(projections)}: no "
                          f"{', '.join(sorted(unknown))} rounds its rows")
@@ -125,7 +126,7 @@ class CodedRows(NamedTuple):
 def coded_rows(x: jax.Array, form: str, compute: Dtype) -> CodedRows:
     """`x` `[..., depth]` rounded to `form` (`row_format`) from the dtype it comes in, its values in
     `compute`. A derivative passes the rounding straight through: the rows' own, over their scales."""
-    return _CODED(x, form, jnp.dtype(compute))
+    return _CODED(x, row_format(form), jnp.dtype(compute))
 
 
 def formed_in(form: str | None, compute: Dtype) -> Dtype:
@@ -140,8 +141,12 @@ def formed_in(form: str | None, compute: Dtype) -> Dtype:
 def _coded(x: jax.Array, form: str, compute: jnp.dtype) -> CodedRows:
     if form == "mxfp8":
         return _fp8(x, fp8_row_format(32, power_of_two=True), compute, floor=_LEAST)
-    if form.startswith("fp8"):
-        return _fp8(x, form, compute)
+    if form == "nvfp4":
+        return _nvfp4(x, compute)
+    return _fp8(x, form, compute)
+
+
+def _nvfp4(x: jax.Array, compute: jnp.dtype) -> CodedRows:
     wide = at_least_fp32(x.dtype)
     codes, blocks, scales = bits.nvfp4_rows_coded(x.astype(wide))
     each = jnp.repeat(blocks.astype(wide), x.shape[-1] // blocks.shape[-1], axis=-1)

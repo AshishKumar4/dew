@@ -554,10 +554,8 @@ class AheadOfTime:
         """The step a file at `path` holds as `whole` (`filed`)."""
         step = _saved(whole, path, AheadOfTime, "step")
         if step.binding_version != _BINDING_VERSION:
-            raise ValueError(
-                f"{path} holds a step with program binding version {step.binding_version!r} "
-                f"(expected {_BINDING_VERSION}): compile it ahead again"
-            )
+            raise ValueError(f"{path} holds a step with program binding version {step.binding_version!r} "
+                             f"(expected {_BINDING_VERSION}): compile it ahead again")
         if "autotuned" not in record(step.plan, "plan"):
             raise ValueError(f"{path} holds a step compiled ahead before its plan said whether XLA tuned it "
                              "(`autotuned`); compile it ahead again")
@@ -607,8 +605,7 @@ class AheadOfTime:
         """Whether `device` runs launches derived for `self.target` (`derived_for`, `load_pretraced`)."""
         if self.target is None or device.generation != self.target.generation:
             return False
-        return tpu(self.target) or (
-            device.shared_limit is not None and self.target.shared_limit is not None
+        return tpu(self.target) or (device.shared_limit is not None and self.target.shared_limit is not None
             and device.shared_limit >= self.target.shared_limit
             and device.multiprocessors == self.target.multiprocessors)
 
@@ -650,8 +647,7 @@ class AheadOfTime:
         18876, 18939)."""
         if self.pretrace_key is None or live_key is None:
             return False
-        if (live_key != self.pretrace_key
-                or self.built is None or (has_sampled and self.sampled is None)
+        if (live_key != self.pretrace_key or self.built is None or (has_sampled and self.sampled is None)
                 or (has_prepare != (self.prepare is not None))):
             return False
         found = list(devices)
@@ -720,14 +716,13 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
         "mesh": mesh_record,
         "chips": tpu_chips(found),
     }
-    link_records: list[JSON] = [
-        [axis, link.bytes_per_second, link.flops_per_second] for axis, link in sorted(links.items())
-    ]
+    link_records: list[JSON] = [[axis, link.bytes_per_second, link.flops_per_second]
+                                for axis, link in sorted(links.items())]
     sites_record: list[JSON] = [*sorted(staging_sites)]
     return {
         "version": 1,
         "program": digest,
-        "xla_flags": " ".join(computation_flags()),
+        "xla_flags": " ".join(computation_flags(gpu=xla_cuda(target, found[0] if found else None))),
         "topology": topology_record,
         "autotune": autotune_digest(found),
         "links": link_records,
@@ -752,15 +747,23 @@ too (jax/_src/cache_key.py, `xla_flags_to_exclude_from_cache_key`). A GPU tier p
 and its run the GPUs it holds, each its host devices (tests/lane_environment.py)."""
 
 
-def computation_flags(flags: str | None = None) -> tuple[str, ...]:
-    """The XLA flags, `XLA_FLAGS` by default, that decide what a program computes (Dew's rounding and
-    division, dew/__init__.py, among them): every one but a phase's own (`PHASE_FLAGS`) and its host's
-    (`HOST_FLAGS`), in their order, as XLA reads a flag given twice by its last value; text XLA reads past
-    them, which states nothing (a flags file's comment), none of them."""
+def xla_cuda(target: GpuTarget, device=None) -> bool:
+    """Whether XLA's CUDA compiler compiles `target`'s programs on `device` (its attested compiler: no Rime
+    plugin's, `rime_build`; XLA's where none is given), the one reader of XLA's GPU flags a build and its
+    pretrace key state (`computation_flags`): a Rime build's hold alike under any loop default (row 21720)."""
+    return capability(target.generation) is not None and (device is None or rime_build(device) is None)
+
+
+def computation_flags(flags: str | None = None, *, gpu: bool = True) -> tuple[str, ...]:
+    """The XLA flags, `XLA_FLAGS` by default, that decide what a program of a GPU (`gpu`) or of another
+    device computes (Dew's rounding and division, dew/__init__.py, among them): every one but a phase's own
+    (`PHASE_FLAGS`), its host's (`HOST_FLAGS`) and for another device's XLA's GPU compiler's (`--xla_gpu_`, so
+    its build holds alike on a host with JAX's CUDA plugin and one without; row 21720), in their order, as
+    XLA reads a flag given twice by its last value; text XLA reads past them (a flags file's comment) none."""
     given = os.environ.get("XLA_FLAGS", "") if flags is None else flags
+    apart = (*PHASE_FLAGS, *HOST_FLAGS) if gpu else (*PHASE_FLAGS, *HOST_FLAGS, "--xla_gpu_")
     # Each flag read whole as XLA reads it (`dew._xla_flags`): a quoted dump path naming a flag is no flag.
-    return tuple(span for name, span in _xla_flags.spans(given)
-                 if name and not name.startswith((*PHASE_FLAGS, *HOST_FLAGS)))
+    return tuple(span for name, span in _xla_flags.spans(given) if name and not name.startswith(apart))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -855,7 +858,7 @@ class BuildTarget:
                              "a verifiable libtpu library on disk")
         return BuildTarget(target.generation, target.multiprocessors, devices,
                            importlib.metadata.version("jax"), importlib.metadata.version("jaxlib"),
-                           computation_flags(), platform.machine(), memory,
+                           computation_flags(gpu=xla_cuda(target, compiled_on)), platform.machine(), memory,
                            plugin=rime if rime is not None else plugin_builds() if cuda else "",
                            libraries=cuda_libraries() if cuda and rime is None else (),
                            topology=None if topology is None else topology_digest(topology), chips=chips,
@@ -1080,8 +1083,7 @@ class AheadPrograms:
         devices = self.target.loaded_devices()
         self.target.held(devices)
         if not compiling.compiled_as_here(devices, tuned=self.tuned, at_run=bool(self.at_run)):
-            raise ValueError(
-                f"programs {', '.join(self.at_run)} were compiled without their GPU and leave a "
+            raise ValueError(f"programs {', '.join(self.at_run)} were compiled without their GPU and leave a "
                 "convolution's algorithm to run time (compiling.DEVICELESS_CONVOLUTION_PICKS): compile them "
                 "on this GPU"
                 if self.at_run else
@@ -1107,9 +1109,8 @@ def _saved[Saved: (AheadOfTime, AheadPrograms)](whole: bytes, path: str | Path, 
     try:
         loaded = pickle.loads(whole)
     except (ModuleNotFoundError, AttributeError, ValueError, TypeError, pickle.UnpicklingError) as err:
-        raise ValueError(
-            f"{path} holds {what} saved by an incompatible Dew ({err}): compile it ahead again"
-        ) from err
+        raise ValueError(f"{path} holds {what} saved by an incompatible Dew ({err}): compile it ahead "
+                         "again") from err
     if not isinstance(loaded, kind):
         raise ValueError(f"{path} holds no {what} compiled ahead of time")
     if isinstance(loaded, AheadOfTime) and kind is AheadOfTime:
@@ -2439,8 +2440,7 @@ def _weights_among(evaluated: Variables) -> Callable[[jax.stages.Compiled], int]
 def _signature(tree) -> tuple:
     """`tree`'s structure and each leaf's shape and dtype: what an argument and the state's weights share
     where the one is the other."""
-    return jax.tree.structure(tree), tuple((tuple(leaf.shape), leaf.dtype)
-                                           for leaf in jax.tree.leaves(tree))
+    return jax.tree.structure(tree), tuple((tuple(leaf.shape), leaf.dtype) for leaf in jax.tree.leaves(tree))
 
 
 def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start: Start, planned: Planned,

@@ -26,7 +26,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
+from dew._rime import rows_dispatch as _rime_rows
+from dew._rime.composites import common as rime_common
 from dew.nn.activations import silu
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.precision import L2NORM_EPS, at_least_fp32, broadcast_summed, l2_normed
@@ -89,15 +90,15 @@ def _conv_launches(x, taps, bias, valid, documents, *, parts, activation, out):
 
 def _rime_conv_declined(case: ConvCase, sm: str) -> str | None:
     """Why Rime's own planner declines the conv's forward and backward launches at its operands on `sm`
-    (`composites.Launch.declined`, as XLA's pass plans them), under the run's numerics."""
+    (`composites.common.Launch.declined`, as XLA's pass plans them), under the run's numerics."""
     batch, seq_len, channels = case.shape
     masks = jax.ShapeDtypeStruct((batch, seq_len), jnp.int32)
     operands = (jax.ShapeDtypeStruct(case.shape, case.dtype),
                 jax.ShapeDtypeStruct((channels, case.taps), case.taps_dtype),
                 None if case.bias is None else jax.ShapeDtypeStruct((channels,), case.bias),
                 masks if case.valid else None, masks if case.documents else None)
-    return _rime_composites.launch(_conv_launches, *operands, parts=case.parts, activation=case.activation,
-                                   out=case.out).declined(sm)
+    return rime_common.launch(_conv_launches, *operands, parts=case.parts, activation=case.activation,
+                              out=case.out).declined(sm)
 
 
 RIME_CONV = _rime_rows.rime_kernel(SUPPORTS, _rime_conv_declined, "short conv")
@@ -153,7 +154,9 @@ def conv_bias(bias: jax.Array, leading: tuple[int, ...]) -> jax.Array:
 
 def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: float, dtype):
     """Each piece's output (`rime.depthwise_conv1d_fwd`)."""
-    out = _rime_composites.depthwise_conv1d_fwd(
+    from dew._rime.composites import recurrence as rime_recurrence
+
+    out = rime_recurrence.depthwise_conv1d_fwd(
         x, taps, bias=bias, valid=valid,
         documents=documents, pieces=conv_pieces_form(parts, dtype), has_silu=activation, norm_eps=eps)
     return (out,) if isinstance(out, jax.Array) else tuple(out)
@@ -161,7 +164,9 @@ def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: floa
 
 def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bool, eps: float, dtype):
     """Every gradient (`rime.depthwise_conv1d_bwd`): the input's, the taps' and the bias's."""
-    dx, dw, *rest = _rime_composites.depthwise_conv1d_bwd(
+    from dew._rime.composites import recurrence as rime_recurrence
+
+    dx, dw, *rest = rime_recurrence.depthwise_conv1d_bwd(
         x, taps, [jnp.asarray(cotangent, dtype) for cotangent in cotangents],
         bias=bias, valid=valid, documents=documents,
         pieces=conv_pieces_form(parts, dtype), has_silu=activation, norm_eps=eps)

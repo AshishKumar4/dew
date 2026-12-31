@@ -33,7 +33,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax.core import eval_jaxpr
 
-from dew._rime import composites, rows_dispatch
+from dew._rime import rows_dispatch
+from dew._rime.composites import common as rime_common
 from dew.mesh import spec_axes
 from dew.nn import programs
 from dew.nn.derivatives import Realization, Statement, bind
@@ -645,7 +646,7 @@ class MixedCase:
     Rime's planner is asked of it (`launch`, `_launch` at the shard's operands)."""
 
     dtypes: frozenset[np.dtype]
-    launch: composites.Launch = dataclasses.field(compare=False, repr=False)
+    launch: rime_common.Launch = dataclasses.field(compare=False, repr=False)
 
 
 SUPPORTS: tuple[Requirement[MixedCase], ...] = (
@@ -737,7 +738,7 @@ def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: f
     its outputs a tuple, each `[..., D]`."""
     read, operands, lead = _prepared(values, at, queries, starts, bias, known, valid, kind=kind, eps=eps,
                                      scaled=scaled, stream=stream, shifted=shifted)
-    case = MixedCase(_dtypes(values), composites.launch(functools.partial(_launch, read), *operands))
+    case = MixedCase(_dtypes(values), rime_common.launch(functools.partial(_launch, read), *operands))
     run = (_launched(read) if select(MIXED_SOURCES, case).kernel == 'rime'
            else functools.partial(_reference, read))
     out = run(*operands)
@@ -1144,8 +1145,10 @@ def _rime_attrs(read: _Read, sources, known, valid) -> dict:
 def _launch(read: _Read, sources, weights, queries, starts, bias, known, valid) -> tuple:
     """The read on Rime's launch: its outputs, the departure (or the shifted state) and where `read.stream`
     the stream its starts weigh, each `[R, D]`."""
+    from dew._rime.composites import rows as rime_rows
+
     operands = _rime_operands(sources, weights, queries, starts, bias, known, valid)
-    return composites.mixed_sources(*operands, **_rime_attrs(read, sources, known, valid))
+    return rime_rows.mixed_sources(*operands, **_rime_attrs(read, sources, known, valid))
 
 
 def _groups(rows: int) -> int:
@@ -1159,10 +1162,12 @@ def _rime_reverse(read: _Read, operands: _Operands, cotangent, *, weighed: bool)
     sources' apart and a partial source's state and anchor, the knots' tables' partial sums summed and each
     row's weights', starts' and known scores' summed over the rows each serves; the row weights' where
     `weighed`, else zeros."""
+    from dew._rime.composites import rows as rime_rows
+
     sources, weights, queries, starts, bias, known, valid = operands
     rows = _leaves(sources[0])[0].shape[0]
     cotangents = tuple(_zeroed(each, (rows, read.width)) for each in cotangent)
-    found = iter(composites.mixed_sources(
+    found = iter(rime_rows.mixed_sources(
         *_rime_operands(*operands), *(each.astype(read.dtype) for each in cotangents),
         backward=True, want_dweights=weighed, groups=_groups(rows),
         **_rime_attrs(read, sources, known, valid)))

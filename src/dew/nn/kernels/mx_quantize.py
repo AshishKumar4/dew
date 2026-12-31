@@ -17,7 +17,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime import composites, hooks as _rime_hooks, rows_dispatch
+from dew._rime import hooks as _rime_hooks, rows_dispatch
+from dew._rime.composites import common as rime_common
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.float_bits import exact_power2, largest_magnitude, raw_fields
 from dew.nn.kernels import formats, generation
@@ -69,6 +70,8 @@ def supports(format: str) -> tuple[Requirement[QuantizeCase], ...]:
     the activation then runs in XLA and its quantization is a launch of its own), and Rime's planner taking
     the launch (`declined`, `rows_dispatch.plan_refused`: a decline Rime's own reason under the row
     tracking the quantization's plan)."""
+    from dew._rime.composites import rows as rime_rows
+
     block = {"mxfp8": MXFP8.depth, "nvfp4": 16}[format]
 
     def fit(case: QuantizeCase) -> bool:
@@ -88,7 +91,7 @@ def supports(format: str) -> tuple[Requirement[QuantizeCase], ...]:
         Requirement('program', lambda case: _untranslatable(case) is None,
                     lambda case: f"Rime's element programs state none of the gated activation: "
                                  f"{_untranslatable(case)}", row=INHERENT, kind='handoff'),
-        Requirement('gather', lambda case: not case.gathered or composites.BLOCK_QUANTIZE_HAS_GATHER,
+        Requirement('gather', lambda case: not case.gathered or rime_rows.BLOCK_QUANTIZE_HAS_GATHER,
                     "the installed Rime wheel does not support gathered block quantization",
                     row=INHERENT, kind='handoff'),
         analysed('rime_plan', lambda case: rows_dispatch.plan_refused(
@@ -105,8 +108,10 @@ def _untranslatable(case: QuantizeCase) -> str | None:
 def _quantized(x, *rest, format: str, case: QuantizeCase):
     """A source's quantization as its launch makes it (`rime.block_quantize`), sharing `case`'s full
     normalized descriptor across admission and emission."""
+    from dew._rime.composites import rows as rime_rows
+
     gather, scale = (rest[0], rest[1:]) if case.gathered else (None, rest)
-    return composites.block_quantize(
+    return rime_rows.block_quantize(
         x, format=format, transpose=case.transpose, tiled_scales=case.tiled, gather=gather,
         tensor_scale_buf=scale[0] if scale else None,
         prologue=case.prologue, input_parts=2 if case.prologue is not None else 1,
@@ -115,7 +120,7 @@ def _quantized(x, *rest, format: str, case: QuantizeCase):
 
 
 def declined(case: QuantizeCase, format: str, sm: str) -> str | None:
-    """Why Rime's planner on `sm` declines `format`'s quantization of `case` (`composites.Launch.declined`);
+    """Why Rime's planner on `sm` declines `format`'s quantization of `case` (`rime_common.Launch.declined`);
     None where it takes it."""
     if case.program_error is not None:
         return case.program_error
@@ -123,7 +128,7 @@ def declined(case: QuantizeCase, format: str, sm: str) -> str | None:
     scale = (jax.ShapeDtypeStruct((), jnp.float32),) if format == "nvfp4" else ()
     src_rows = case.rows if case.source_rows is None else case.source_rows
     width = case.depth * 2 if case.prologue is not None else case.depth
-    return composites.launch(
+    return rime_common.launch(
         _quantized, jax.ShapeDtypeStruct((src_rows, width), case.dtype), *gather, *scale,
         format=format, case=case).declined(sm)
 
@@ -156,13 +161,15 @@ def quantized_gathered(x: jax.Array, gather: jax.Array, *,
                        tiled: bool = True) -> tuple[jax.Array, jax.Array] | None:
     """Transposed MXFP8 codes and tiled scales of `x[gather]` (OOB / negative indices zero-filled)
     directly from `x [M_src, C]` in one fused launch when admitted by `QUANTIZE`; None elsewhere."""
+    from dew._rime.composites import rows as rime_rows
+
     if x.ndim != 2 or gather.ndim != 1 or not tiled or gather.shape[0] == 0:
         return None
     logical = jax.ShapeDtypeStruct((gather.shape[0], x.shape[1]), x.dtype)
     if not launched(QUANTIZE, logical, transpose=True, whole=launched_whole(x, gather),
                     tiled=tiled, gathered=True, source_rows=x.shape[0]):
         return None
-    codes, scales = composites.block_quantize(
+    codes, scales = rime_rows.block_quantize(
         jax.lax.stop_gradient(x), gather=gather.astype(jnp.int32),
         format="mxfp8", transpose=True, tiled_scales=tiled)
     return codes, _scaled(scales)
@@ -225,17 +232,19 @@ def launched(op: Op[QuantizeCase], x, *, transpose: bool, whole: bool | None = N
 
 
 def rime_quantized(x: jax.Array, *sides: jax.Array, **attrs) -> tuple[jax.Array, ...]:
-    """`composites.block_quantize`'s outputs over `x` (`[..., rows, depth]`, or a 1D vector `[depth]`
+    """`rime_rows.block_quantize`'s outputs over `x` (`[..., rows, depth]`, or a 1D vector `[depth]`
     launched as `[1, depth]`) at `attrs`, laid as Dew reads them: the launch takes a matrix or a batch of
     them (`[B, rows, depth]`, `x`'s leading axes one), each output laid back at `x`'s leading axes, and a
     batch's scales in their block-scale tiles (`tiled_scales`, `tiled_scales_col`; the launch's 512 bytes a
     tile, in their order) as `formats.scales_tiled`'s `[..., rows / 128, depth / 128, 32, 16]`."""
+    from dew._rime.composites import rows as rime_rows
+
     if x.ndim == 1:
-        return tuple(each[0] for each in composites.block_quantize(x[None, :], *sides, **attrs))
+        return tuple(each[0] for each in rime_rows.block_quantize(x[None, :], *sides, **attrs))
 
     lead = x.shape[:-2]
     batch = x.reshape(-1, *x.shape[-2:]) if len(lead) > 1 else x
-    made = composites.block_quantize(batch, *sides, **attrs)
+    made = rime_rows.block_quantize(batch, *sides, **attrs)
     tiled = {1} if attrs.get("tiled_scales") else set()
     tiled |= {3} if attrs.get("dual_orientation") and attrs.get("tiled_scales_col") else set()
 

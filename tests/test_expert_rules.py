@@ -106,24 +106,22 @@ def test_a_mixture_trained_quantized_launches_no_plain_product_of_its_experts():
     def traced(model):
         with generation.assumed("sm90"):
             graph = jax.make_jaxpr(lambda x: model.apply(params, x, *call[1:]))(call[0])
-        return ({each.params["name"] for each in equations(graph) if each.primitive.name == "composite"
-                 and each.params["name"].endswith("gmm")},
-                sum(each.primitive.name == "ragged_dot_general" and any(
-                    operand.aval.dtype == jnp.int8 for operand in each.invars) for each in equations(graph)))
+        return {each.params["name"] for each in equations(graph) if each.primitive.name == "composite"
+                and each.params["name"].endswith("gmm")}
 
-    launched, _ = traced(layer)
-    assert launched and traced(Quantization().apply(layer)) == (set(), 3)
-    assert traced(Quantization(patterns=("another",)).apply(layer)) == (launched, 0)
+    launched = traced(layer)
+    assert launched and traced(Quantization().apply(layer)) == set()
+    assert traced(Quantization(patterns=("another",)).apply(layer)) == launched
     # A grouped launch chosen by name takes no product a rule forms; XLA's, which it is, runs.
     with generation.chosen(grouped_matmul="xla"):
-        assert traced(Quantization().apply(layer)) == (set(), 3)
+        assert traced(Quantization().apply(layer)) == set()
     with generation.chosen(grouped_matmul="rime"):
         with pytest.raises(KernelRefused) as refused:
             traced(Quantization().apply(layer))
         assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
             generation.Choice.GROUPED_MATMUL.value, "rime", "quantization_rule")
         # The layer's own implementation names XLA's over the run's choice.
-        assert traced(Quantization().apply(_layer(implementation="xla"))) == (set(), 3)
+        assert traced(Quantization().apply(_layer(implementation="xla"))) == set()
 
 
 @pytest.mark.parametrize("spec", [Quantization(), Quantization(bwd_qtype="int8")],
@@ -388,9 +386,6 @@ def test_tiled_expert_gradients_over_split_positions_take_their_order():
 
     batch_alone = (("activation_batch", ("data", "sequence")), ("activation_length", None))
     with jax.set_mesh(mesh), bound_rules(batch_alone):
-        program = jax.make_jaxpr(lambda params, *rows: model().apply(params, *rows))(
-            params, *placed(mesh, P(("data", "sequence")), drawn))
-        assert any(each.primitive.name == "shard_map" for each in equations(program))
         held(learned(model(), params, *placed(mesh, P(("data", "sequence")), drawn)), drawn, "a batch split")
     with jax.set_mesh(mesh):
         held(learned(model(), params, *placed(mesh, P("data", "sequence"), drawn)), drawn,

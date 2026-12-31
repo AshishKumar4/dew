@@ -1409,7 +1409,7 @@ def unheld_while[Variable: contextvars.ContextVar](variable: Variable) -> Variab
     there would carry what the context made it trace into every later trace of the same key, the context set
     or not, a span enclosing one that reads it among them, whose key states only its own kind
     (`dew.nn.in_backward`'s plan and gates, row 12980's review). A context a trace collects into is held
-    apart instead (`collecting`: a Rime planner's verdicts, `dew._rime.composites.planned`)."""
+    apart instead (`collecting`: a Rime planner's verdicts, `dew._rime.composites.common.planned`)."""
     UNHELD.append(untraced(variable))
     return variable
 

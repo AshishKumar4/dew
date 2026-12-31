@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.typing import PrecisionLike
 
-from dew._rime.composites import packing
+from dew._rime.composites.gemm import packing
 from dew.nn import precision as arithmetic
 from dew.nn.derivatives import Realization, Statement, bind, contracted, straight_through, surrogate
 from dew.nn.kernels import gemm, gemm_words

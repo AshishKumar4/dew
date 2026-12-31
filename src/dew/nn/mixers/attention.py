@@ -15,7 +15,7 @@ from flax import linen as nn
 from jax.ad_checkpoint import checkpoint_name
 from jax.typing import DTypeLike
 
-from dew._rime import composites
+from dew._rime.composites import attention as rime_attention
 from dew.layout import Coordinates
 from dew.mesh import logical_spec
 from dew.nn import attention_rime
@@ -260,7 +260,7 @@ class _Masking(NamedTuple):
     sources: int | None = None
     """How many of `key`, the first, lie in a source of their own (a looped block's first pass's,
     `pass_keys.sources`), every run within one (`scaled_dot_product_attention`'s `key_sources`)."""
-    carried: composites.Carried | None = None
+    carried: rime_attention.Carried | None = None
     """A later pass's cached step's own keys of its window as the softmax's state before its first pass's
     store's first key, which its decode starts from where the store lies (`pass_keys.cached`)."""
 
@@ -1924,7 +1924,7 @@ class CausalSelfAttention(nn.Module):
                      dense_kv: tuple[jax.Array, jax.Array] | Callable[[], tuple[jax.Array, jax.Array]],
                      paged_reads: jax.Array, dense_reads: jax.Array, starts, sinks,
                      route: tuple[Route | None, Route | None] | None = None, gate=None, at=None,
-                     carried: composites.Carried | None = None) -> jax.Array:
+                     carried: rime_attention.Carried | None = None) -> jax.Array:
         """Run one decode step through a paged kernel when available, else gathered `_decode_attention`,
         its output gated by `gate` where given: the gathered call's template takes it (`output_hook`), the
         paged kernel's output after it. Given `at` `[rows, S, K]`, a row's S queries each read slots of their

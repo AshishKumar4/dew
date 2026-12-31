@@ -19,7 +19,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
+from dew._rime import rows_dispatch as _rime_rows
+from dew._rime.composites import common as rime_common
 from dew.nn import categorical
 from dew.nn.activations import logistic
 from dew.nn.derivative_kinds import KernelGlue, Protected
@@ -196,7 +197,7 @@ class RouterCase:
     whole: bool
     own: bool
     dtype: np.dtype
-    launch: _rime_composites.Launch | None = None
+    launch: rime_common.Launch | None = None
 
 
 SUPPORTS: tuple[Requirement[RouterCase], ...] = (
@@ -251,11 +252,13 @@ def _routing(form: RouterForm, counted: bool, logits: jax.Array, *bias: jax.Arra
 @functools.cache
 def _differentiated(form: RouterForm, counted: bool = False):
     """Share one decomposition per router form across admission, dispatch and work estimation."""
+    from dew._rime.composites import rows as composite_rows
+
     decomposition = functools.partial(_routing, form, counted)
 
     def launched(logits, *bias):
-        return _rime_composites.router(logits, *bias, meaning=decomposition, emit_counts=counted,
-                                       **form.attrs())
+        return composite_rows.router(logits, *bias, meaning=decomposition, emit_counts=counted,
+                                     **form.attrs())
 
     def meaning(logits, *bias, value):
         # The kernel's own choices read again: the scores and the chosen weights the router's own

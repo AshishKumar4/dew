@@ -291,8 +291,34 @@ def is_recording() -> bool:
     return bool(_RECORDINGS.get())
 
 
+def typed(answer: Hashable) -> Hashable:
+    """`answer` (a stated one, `stated`) with each member's type beside it, its tuples' and sets' members'
+    too: an equal value of another type (`1` and `True`, `(1,)` and `(True,)`, `0` and `0.0`), which a
+    program reading it computes otherwise with, is another answer. The identity a fact's answer is compared
+    (`alike`) and keyed (`still_or_answered`, `answered`, `recorded`) by (row 21717)."""
+    kind = type(answer)
+    if isinstance(answer, tuple) and kind is tuple:
+        return tuple, tuple(map(typed, answer))
+    if isinstance(answer, frozenset) and kind is frozenset:
+        return frozenset, frozenset(map(typed, answer))
+    return kind, answer
+
+
+def alike(now: Hashable, held: Hashable) -> bool:
+    """Whether a fact answering `now` answers as it did when it answered `held`: their `typed` identities
+    equal, the same answer at once and a tuple member by member, building none on the common path."""
+    if now is held:
+        return True
+    kind = type(now)
+    if kind is not type(held):
+        return False
+    if isinstance(now, tuple) and isinstance(held, tuple) and kind is tuple:
+        return len(now) == len(held) and all(map(alike, now, held))
+    return typed(now) == typed(held) if kind is frozenset else now == held
+
+
 def _matches(entry: tuple[Callable[[], Hashable], Hashable]) -> bool:
-    return entry[0]() == entry[1]
+    return alike(entry[0](), entry[1])
 
 
 def still(reads: Facts) -> bool:
@@ -302,19 +328,20 @@ def still(reads: Facts) -> bool:
 
 
 def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | None:
-    """Return None when every fact of `reads` still matches its recorded answer (without allocating sets),
-    else the frozenset of current `(question, current_answer)` pairs (`answered`)."""
+    """Return None when every fact of `reads` still matches its recorded answer (`alike`, without allocating
+    sets), else the frozenset of current `(question, current_answer)` pairs, each answer `typed`
+    (`answered`)."""
     frozen = copied(reads)
     if not frozen:
         return None
     entries = tuple(frozen.items())
     for index, (question, (asked, answer)) in enumerate(entries):
         current = asked()
-        if current != answer:
-            out: list[tuple[Hashable, Hashable]] = [(q, a) for q, (_, a) in entries[:index]]
-            out.append((question, current))
+        if not alike(current, answer):
+            out: list[tuple[Hashable, Hashable]] = [(q, typed(a)) for q, (_, a) in entries[:index]]
+            out.append((question, typed(current)))
             for q, (fn, _) in entries[index + 1:]:
-                out.append((q, fn()))
+                out.append((q, typed(fn())))
             return frozenset(out)
     return None
 
@@ -322,13 +349,13 @@ def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | No
 def answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]]:
     """Each fact of `reads` (a `recording`'s) by its question with what it answers now: where a value made
     under other answers is held apart (`dew._cache.holding`), and held still where these are `recorded`'s."""
-    return frozenset((question, asked()) for question, (asked, _) in copied(reads).items())
+    return frozenset((question, typed(asked())) for question, (asked, _) in copied(reads).items())
 
 
 def recorded(reads: Facts) -> frozenset[tuple[Hashable, Hashable]]:
     """Each fact of `reads` (a `recording`'s) by its question with the answer it was read with: `answered`'s
     where every one answers alike (`still`)."""
-    return frozenset((question, answer) for question, (_, answer) in copied(reads).items())
+    return frozenset((question, typed(answer)) for question, (_, answer) in copied(reads).items())
 
 
 def of(fact: Callable, reads: Facts) -> Facts:
@@ -387,7 +414,7 @@ def answering(*facts: Callable, own: Callable[[Hashable], bool] = lambda key: Tr
         yield
     captured = copied(reads)
     set_here = {key for fact in facts for key, (asked, answer) in of(fact, captured).items()
-                if own(key) and asked() != answer}
+                if own(key) and not alike(asked(), answer)}
     replay(MappingProxyType({key: answered for key, answered in captured.items() if key not in set_here}))
 
 
@@ -407,11 +434,11 @@ def answering_restored(enter: Callable[[], contextlib.AbstractContextManager]) -
         yield
     captured = copied(reads)
     with detached():
-        moved = {key: answered for key, answered in captured.items() if answered[0]() != answered[1]}
+        moved = {key: answered for key, answered in captured.items() if not alike(answered[0](), answered[1])}
         own: set[Hashable] = set()
         if moved:
             with enter():
-                own = {key for key, (asked, answer) in moved.items() if asked() == answer}
+                own = {key for key, (asked, answer) in moved.items() if alike(asked(), answer)}
     replay(MappingProxyType({key: answered for key, answered in captured.items() if key not in own}))
 
 
@@ -477,8 +504,7 @@ def _declared[**Question, Answer](reader: Callable[Question, Answer], scope: Sco
             already = True
             for each in recordings:
                 prev = each.reads.get(key)
-                if prev is None or (prev[1] is not held and (
-                        type(prev[1]) is not type(held) or prev[1] != held)):
+                if prev is None or not alike(held, prev[1]):
                     already = False
                     break
             if already:
