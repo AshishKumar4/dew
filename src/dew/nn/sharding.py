@@ -1106,51 +1106,9 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     moves however its reads read it.
     `x` is first placed over the Explicit axes as `spec` places it there (from a type placing it on the
     mesh the step traces): what `dew.nn.backbones.looping`'s gathered block reads."""
-    mesh = jax.sharding.get_abstract_mesh()
-    explicit = set(mesh.explicit_axes)
-    dropped = {axes} if isinstance(axes, str) else set(axes)
-    aligned = handed_aligned_spec(spec, dropped & explicit)
-    assert aligned is not None
-    lying = kept_axes(aligned, explicit.__contains__)
-    placed = jax.sharding.reshard(x, lying)
-    kept = kept_axes(aligned, (explicit - dropped).__contains__)
-    if not reduced:
-        return jax.sharding.reshard(placed, kept)
-    stacked = stacked_axes(mesh, dropped & explicit)
-    if not stacked:
-        return jax.sharding.reshard(placed, kept)
-    # Reorder mixed `(fsdp, tensor)` -> `(tensor, fsdp)` via `aligned` so `shard_map` over `stacked`
-    # plus any retained axis sharing a dimension keeps retained shards contiguous and preserves narrow
-    # `dtype` all-gather and FP32 reduce-scatter.
-    placed_parts = spec_partitions(jax.typeof(placed).sharding.spec, x.ndim)
-    stacked_set = set(stacked)
-    split = {dim: tuple(axis for axis in mesh_axes(entry) if axis in stacked_set)
-             for dim, entry in enumerate(placed_parts)
-             if set(mesh_axes(entry)) & stacked_set}
-    own = jax.sharding.PartitionSpec(*(split.get(dim) for dim in range(x.ndim)))
-    shared_retained = {axis for dim in split for axis in mesh_axes(placed_parts[dim])
-                       if axis not in stacked_set}
-    mapped = stacked_set | shared_retained
+    from dew.nn.copies import gathered_over_many
 
-    def _entry(names: tuple[str, ...]) -> str | tuple[str, ...] | None:
-        return None if not names else names[0] if len(names) == 1 else names
-
-    in_spec = jax.sharding.PartitionSpec(*(
-        _entry(tuple(axis for axis in mesh_axes(entry) if axis in mapped))
-        for entry in placed_parts))
-    out_spec = jax.sharding.PartitionSpec(*(
-        _entry(tuple(axis for axis in mesh_axes(entry) if axis in shared_retained))
-        for entry in placed_parts), reduced=frozenset(stacked))
-
-    def gathered(shard, *copied):
-        # A step's copy takes this narrowing's place once a plan holds one (`narrowly`'s `copied`), and
-        # moves in its place where the caller hands it (`copy`).
-        return narrowly(functools.partial(_all_gathered, spec=own), shard, dtype, copied=True,
-                        copy=copied[0] if copied else None)
-
-    operands = (placed,) if copy is None else (placed, jax.sharding.reshard(copy, lying))
-    return jax.shard_map(gathered, in_specs=(in_spec,) * len(operands), out_specs=out_spec,
-                         axis_names=mapped, check_vma=False)(*operands)
+    return gathered_over_many(((x, spec, reduced, dtype, copy),), axes)[0]
 
 
 def stacked_axes(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Collection[str]
@@ -1243,26 +1201,9 @@ def handed_over(copy: jax.Array, axes: Collection[str],
     once (a reduce-scatter of axis 0's sum to where the parameter lies). Pass the leaf's canonical `spec`
     when reading from an Auto or mixed outer mesh inside `explicit_over` so non-`axes` partitions stay
     sharded."""
-    mesh = jax.sharding.get_abstract_mesh()
-    stacked = stacked_axes(mesh, axes)
-    count = math.prod(mesh.shape[name] for name in stacked)
-    if copy.ndim < 3 or copy.shape[0] != count:
-        raise ValueError(f"a handed copy of a matrix is stacked over the {count} devices of {stacked} "
-                         f"({count}, *leaf), got {copy.shape}")
-    explicit = set(mesh.explicit_axes)
-    if spec is not None:
-        retained = spec_partitions(
-            kept_axes(spec, lambda axis: axis in explicit and axis not in set(stacked)),
-            copy.ndim - 1)
-    else:
-        placed = explicit_placement(jax.typeof(copy))
-        retained = (() if placed is None else spec_partitions(
-            kept_axes(placed.spec, lambda axis: axis not in set(stacked)), copy.ndim)[1:])
-    copy_spec = jax.sharding.PartitionSpec(stacked, *retained)
-    whole = jax.sharding.PartitionSpec(*(None,) * (copy.ndim - 1), reduced=frozenset(stacked))
-    own = jax.shard_map(lambda held: held[0], in_specs=jax.sharding.PartitionSpec(stacked), out_specs=whole,
-                        axis_names=set(stacked), check_vma=False)
-    return own(jax.sharding.reshard(copy, copy_spec))
+    from dew.nn.copies import handed_over_many
+
+    return handed_over_many(((copy, spec),), axes)[0]
 
 
 def explicit_over[T](fn: Callable[[jax.Array], T], x: jax.Array) -> T:
