@@ -920,7 +920,8 @@ def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[
         into.mkdir(parents=True, exist_ok=True)
         part = into / f"{hashlib.sha256(row_['name'].encode()).hexdigest()[:16]}.part"
         part.write_text(json.dumps(
-            {"python": python, "common": common, "class": held, "ran": run.ran, "drew": run.drew,
+            {"python": python, "common": common, "class": held, "at": time.time(), "ran": run.ran,
+             "drew": run.drew,
              "row": {field: value for field, value in row_.items() if field not in ("peak", "peak_scope")},
              **beside(file, run.ran["depends"], reading)}))
         part.replace(part.with_suffix(".json"))
@@ -991,7 +992,8 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequenc
             return "no epoch of its own"
         if getattr(current, "at", 0.0) > since:  # One begun here just now is a bare name.
             return "an epoch begun since its plan"
-        _, green = recorded_run(python, row_, run, key, each["class"], common, current, token, None)
+        _, green = recorded_run(python, row_, run, key, each["class"], common, current, token, None,
+                                at=each["at"])
         if green and (commit := head_commit()):
             # Whatever run of the row a later tree records, a plan on this commit finds this one by it.
             named = main_key(commit, python, row_["name"], each["class"])
@@ -1006,15 +1008,16 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequenc
 
 
 def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: str, common: str,
-                 current: str | None, token: str, until: float | None) -> tuple[bytes, bool]:
-    """Row `row_`'s record of its `run` on class `held`, in epoch `current`, written where its key, its last
-    run's and its shared inputs' are read (`write_result`), and its key by itself for a green: its body, and
-    whether the store took it."""
+                 current: str | None, token: str, until: float | None, *, at: float) -> tuple[bytes, bool]:
+    """Row `row_`'s record of its `run`, which ended `at`, on class `held`, in epoch `current`, written where
+    its key, its last run's and its shared inputs' are read (`write_result`), and its key by itself for a
+    green: its body, and whether the store took it. A run published by another than its task (`keep`) keeps
+    its own time, by which the plan tells the latest (`stopped_sites`)."""
     ran, parts, green = run.ran, run.parts, row_["exitCode"] == 0
     stated = (run.why or None) if key is None and green else None
     # A pending outbox revocation belongs to this execution, not to a reusable stored row.
     kept_row = {k: v for k, v in row_.items() if k != "pending_revocations"}
-    body = json.dumps({"key": key, "why": stated, "at": time.time(),
+    body = json.dumps({"key": key, "why": stated, "at": at,
                        "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
                        "parts": run.digests, **({"drew": run.drew} if run.drew else {}),
                        **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
@@ -1107,7 +1110,8 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             current = None
         elif (current := epoch_ran_in(python, row_["name"], held, common, token, began_in, until)) is None:
             continue
-        body, kept_green = recorded_run(python, row_, run, key, held, common, current, token, until)
+        body, kept_green = recorded_run(python, row_, run, key, held, common, current, token, until,
+                                        at=time.time())
         if key is not None and current not in (None, UNREAD):
             result_pointer(row_, held, key, retry=None if kept_green else body)
     if unrevoked:

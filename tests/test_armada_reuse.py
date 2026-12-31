@@ -336,6 +336,32 @@ except RuntimeError:
     assert ran.returncode == REFUSED, ran.stderr
 
 
+@pytest.mark.parametrize("call", ["fork", "waitid"])
+def test_a_plan_interrupted_as_a_process_begins_or_ends_ends_them_all_and_as_an_interrupt(call):
+    """The interrupt comes as `call`, of a process made or of one found ended, returns to the plan."""
+    script = f"""import os, signal, sys, time
+sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
+import ci
+ci.digests.host().cgroups().usable_cpus = lambda **_: 8
+called, plan = os.{call}, os.getpid()
+def interrupted(*given):
+    if (found := called(*given)) and os.getpid() == plan:
+        os.kill(plan, signal.SIGINT)
+    return found
+os.{call} = interrupted
+try:
+    ci.planning._over_processes(lambda some: (time.sleep(0 if some[0][0] == "0" else 600),),
+                                [(str(row), "") for row in range(32)])
+except KeyboardInterrupt:
+    try:
+        os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        sys.exit({REFUSED})
+"""
+    ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+    assert ran.returncode == REFUSED, ran.stderr
+
+
 @pytest.mark.parametrize(("store", "width"), [("file:///nowhere", 16), ("http://127.0.0.1:9", 4)],
                          ids=["files", "the Worker"])
 def test_a_plan_looks_as_many_rows_up_at_once_as_its_store_answers_best(ci, monkeypatch, store, width):

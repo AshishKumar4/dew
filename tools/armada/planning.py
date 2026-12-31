@@ -136,21 +136,30 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
         return [work(rows)]
     with tempfile.TemporaryDirectory() as shares:
         answers = [Path(shares, str(at)) for at in range(count)]
-        running = []
+        running: list[int] = []
+        # From the first child made to the last reaped an interrupt waits, and is waited for beside their ends:
+        # one that came between a child's end and its note left the others running, and as another error.
+        stops = {each for each in (signal.SIGINT, signal.SIGTERM) if signal.getsignal(each) != signal.SIG_IGN}
+        before, came = signal.pthread_sigmask(signal.SIG_BLOCK, ()), None
         try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {*stops, signal.SIGCHLD})
             for at, answer in enumerate(answers):
-                if child := os.fork():
-                    running.append(child)
-                else:
+                if (child := os.fork()) == 0:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, before)
                     _answered(work, rows[at::count], answer)
-            exits = []
-            while running:
-                exits.append(os.waitstatus_to_exitcode(os.waitpid(running[0], 0)[1]))
-                del running[0]
+                running.append(child)
+            # Ended and not reaped: its number is no other process's until all are, at once.
+            ended = os.WEXITED | os.WNOWAIT | os.WNOHANG
+            while came not in stops and any(os.waitid(os.P_PID, child, ended) is None for child in running):
+                told = signal.sigtimedwait({*stops, signal.SIGCHLD}, 1)
+                came = None if told is None else told.si_signo
         finally:
             for child in running:
                 os.kill(child, signal.SIGKILL)
-                os.waitpid(child, 0)
+            exits = [os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) for child in running]
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        if came is not None and came in stops:
+            signal.raise_signal(came)
         if any(exits):
             raise RuntimeError(f"processes of the plan's lookups exited {sorted(set(exits) - {0})} with no "
                                "answer: their errors are above")
