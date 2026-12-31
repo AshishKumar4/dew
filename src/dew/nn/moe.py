@@ -37,7 +37,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew import _cache, quantization
 from dew._records import scoped
-from dew._rime import composites
+from dew._rime.composites import common as rime_common
 from dew.batch import Variables
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, spec_axes, spec_partitions
 from dew.nn import expert_low_rank
@@ -524,7 +524,7 @@ class Router(nn.Module):
         side = () if bias is None else (bias,)
         counted = counting and (rows is None or _all_rows(rows))
         local_logits = logits if rows is None else projections.device_rows(logits, rows)
-        launched = composites.launch(routed, local_logits, *side, form=form, counted=counted)
+        launched = rime_common.launch(routed, local_logits, *side, form=form, counted=counted)
         case = RouterCase(whole=rows is not None or launched_whole(logits, *side),
                           own=self._chooses_by_scores(tokens, media, routes, blocks),
                           dtype=jnp.dtype(logits.dtype), launch=launched)

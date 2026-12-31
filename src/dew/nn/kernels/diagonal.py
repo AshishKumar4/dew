@@ -21,7 +21,7 @@ import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from dew._interrupts import interrupts_let_within
-from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
+from dew._rime import rows_dispatch as _rime_rows
 from dew.mesh import MeshAxes, mesh_axes, named_partitions, spec_axes
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
@@ -247,12 +247,13 @@ def _rime_scan(x, g, state, starts, span_tokens: int):
     forward's spans' entering states, which the binder keeps between them (`Realization.forward`): `state`
     `[B, D]` fp32, `starts` `[B, S]` int32 or None, `span_tokens` the walk's span
     (`rows_dispatch.ChannelWalk.span`). The walk sums each decay's gradient over its group's channels."""
+    from dew._rime.composites import walks as rime_walks
 
     def value(x, g, state, starts):
-        return tuple(_rime_composites.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)[:2])
+        return tuple(rime_walks.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)[:2])
 
     def forward(x, g, state, starts):
-        out, final, entering = _rime_composites.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)
+        out, final, entering = rime_walks.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)
         return (out, final), entering
 
     def pulled(entering, operands, cotangents, live):
@@ -260,7 +261,7 @@ def _rime_scan(x, g, state, starts, span_tokens: int):
         # never are).
         x, g, _, starts = operands
         dy, dfinal = cotangents
-        formed = _rime_composites.diagonal_scan_bwd(
+        formed = rime_walks.diagonal_scan_bwd(
             x, g, entering, jnp.asarray(dy, x.dtype), jnp.asarray(dfinal, jnp.float32), starts,
             span_tokens=span_tokens)
         return tuple(formed[index] for index in live)

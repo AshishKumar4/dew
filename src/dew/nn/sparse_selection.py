@@ -20,7 +20,8 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from dew._rime import composites, rows_dispatch
+from dew._rime import rows_dispatch
+from dew._rime.composites import attention as rime_attention, common as rime_common
 from dew._rime.composites.common import _take_optional
 from dew.mesh import logical_spec, whole_along
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
@@ -65,8 +66,8 @@ class LaunchCase:
 
     narrow: bool = True
     entries: bool = True
-    launch: composites.Launch | None = None
-    """The launches Rime's planner is asked of (`composites.launch`, `rows_dispatch.launch_declined`); None
+    launch: rime_common.Launch | None = None
+    """The launches Rime's planner is asked of (`rime_common.launch`, `rows_dispatch.launch_declined`); None
     for a selection's that states none (the indexer's)."""
 
 
@@ -104,7 +105,7 @@ SELECTED_BITS: Op[LaunchCase] = Op(Choice.SELECTED_BITS, (
 
 def _scored(query, keys: jax.Array | PagedEntries, live, *offset, scale: float,
             window_count: int | None) -> jax.Array:
-    """One launch of the summed agreements (`composites.indexer_scores`) over one shard's operands
+    """One launch of the summed agreements (`rime_rows.indexer_scores`) over one shard's operands
     (`_launched`), its slice's offset last where the slice starts past zero: under a map over lanes, one
     launch over the lanes' rows (`_folded`)."""
     paged = isinstance(keys, PagedEntries)
@@ -145,12 +146,13 @@ def _unpacked(form: _Form, arrays: tuple) -> tuple:
 def _lanes(form: _Form) -> Callable[..., jax.Array]:
     """The launch of `form` over its operands, mapped over lanes as one launch over every lane's rows
     (`_folded`), never the decomposition a composite's map evaluates past one lane."""
+    from dew._rime.composites import rows as rime_rows
 
     @jax.custom_batching.custom_vmap
     def launch(*arrays):
         query, keys, live, offset = _unpacked(form, arrays)
-        return composites.indexer_scores(query, keys, form.scale, live=live, offset=offset,
-                                         window_count=form.window_count)
+        return rime_rows.indexer_scores(query, keys, form.scale, live=live, offset=offset,
+                                        window_count=form.window_count)
 
     @launch.def_vmap
     def mapped(lanes: int, batched: list[bool], *arrays):
@@ -261,8 +263,8 @@ def _scores_case(query, keys: jax.Array | PagedEntries, operands: tuple, specs: 
     width = window_count or (keys.count if paged else keys.shape[1])
     return LaunchCase(narrow=all(jnp.dtype(each.dtype).itemsize == 2
                                  for each in (query, keys.pool if paged else keys)),
-                      entries=bool(width), launch=composites.launch(_scored, *stated, scale=scale,
-                                                                    window_count=window_count))
+                      entries=bool(width), launch=rime_common.launch(_scored, *stated, scale=scale,
+                                                                     window_count=window_count))
 
 
 def sums_in_launch(query, keys: jax.Array | PagedEntries) -> bool:
@@ -300,7 +302,7 @@ def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, li
     """`sum_h relu(q_h . k) * scale` `[B, S, chunk]` of `query` `[B, S, H, D]` against the keys every query
     shares, `keys` `[B, T, D]` or a paged cache's where they lie (`PagedEntries`, none gathered), over slice
     `[offset, offset + chunk)` (`chunk = T` when `window_count is None`), in a launch of its own
-    (`composites.indexer_scores`) where its selector takes it (`INDEXER_SCORES`: a GPU's Rime launch, both
+    (`rime_rows.indexer_scores`) where its selector takes it (`INDEXER_SCORES`: a GPU's Rime launch, both
     16-bit), its heads' agreements never in memory: on each shard of the queries' rows where a mesh's
     automatic axes are active (`sharding.rows_on_mesh`), the keys whole on each, a pool split into the shards'
     groups each its own part (`_pool_specs`). None elsewhere, the agreements `index_agreements`' to sum
@@ -421,7 +423,7 @@ class TopKCase:
 
     wide: bool
     top_k: int
-    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
+    launch: rime_common.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
@@ -463,8 +465,8 @@ def top_k_chosen(scores, keep, top_k: int) -> jax.Array:
     scores = jax.lax.stop_gradient(scores)
     wide = at_least_fp32(scores.dtype).itemsize > 4
     flat = (math.prod(scores.shape[:-1]), entries)
-    launch = composites.launch(_top_k_rime, jax.ShapeDtypeStruct(flat, scores.dtype),
-                               jax.ShapeDtypeStruct(flat, keep.dtype), top_k=count)
+    launch = rime_common.launch(_top_k_rime, jax.ShapeDtypeStruct(flat, scores.dtype),
+                                jax.ShapeDtypeStruct(flat, keep.dtype), top_k=count)
     found = _top_k_xla if select(TOP_K, TopKCase(wide, count, launch)).kernel == 'xla' else _top_k_rime
     held = functools.partial(_top_k_held, found=found, top_k=count)
     # Each leading entry a row of its own (every leading dimension named, the rows and queries first, a query
@@ -507,12 +509,14 @@ def _top_k_xla(scores, keep, *, top_k: int) -> jax.Array:
 
 
 def _top_k_rime(scores, keep, *, top_k: int) -> jax.Array:
-    """`top_k_keys` of scores `[R, T]` on Rime's launch (`composites.top_k_mask`): the order keys
+    """`top_k_keys` of scores `[R, T]` on Rime's launch (`rime_rows.top_k_mask`): the order keys
     `_order_keys` states of the scores at least fp32 formed in its walk, those `keep` forbids below every
     score, and its mask of the k-th largest a row, the ties at it lowest in index while the row's count
     lasts."""
-    return composites.top_k_mask(widened(scores), keep, top_k=top_k,
-                                 mask_output=True)
+    from dew._rime.composites import rows as rime_rows
+
+    return rime_rows.top_k_mask(widened(scores), keep, top_k=top_k,
+                                mask_output=True)
 
 
 def compact_selected_entries(picked, scores, firsts, kept: int) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -571,9 +575,11 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
 def _packed(chosen, entry, own=None, documents=None):
     """A shard's words of its selection (`selected_bits`' operands as `_packed_xla` takes them): Rime's launch
     where its selector takes it at these operands (`SELECTED_BITS`), else XLA's."""
+    from dew._rime.composites import rows as rime_rows
+
     case = LaunchCase(entries=bool(chosen.shape[-1]),
-                      launch=composites.launch(composites.packed_bits, chosen, entry, own, documents))
-    pack = composites.packed_bits if select(SELECTED_BITS, case).kernel == 'rime' else _packed_xla
+                      launch=rime_common.launch(rime_rows.packed_bits, chosen, entry, own, documents))
+    pack = rime_rows.packed_bits if select(SELECTED_BITS, case).kernel == 'rime' else _packed_xla
     return pack(chosen, entry, own, documents)
 
 
@@ -629,13 +635,15 @@ def selected_slot_bits(slots, count, documents: tuple[jax.Array, jax.Array]) -> 
     `_packed_slots_xla`) on each row/query shard without forming a `[B, Q, G]` selection mask: the keys'
     ids laid as the attention reads their words (`_laid_keys`, `key_words`), no pad of the words after;
     each query reads at most its `K` slots (`KeyBits.reads`)."""
+    from dew._rime.composites import rows as rime_rows
+
     q_ids, k_ids = documents
 
     def local(s_l, c_l, q_l, k_l):
         case = LaunchCase(entries=bool(s_l.shape[-1]),
-                          launch=composites.launch(composites.packed_slot_bits, s_l, c_l, (q_l, k_l)))
+                          launch=rime_common.launch(rime_rows.packed_slot_bits, s_l, c_l, (q_l, k_l)))
         rime = select(SELECTED_BITS, case).kernel == 'rime'
-        return (composites.packed_slot_bits if rime else _packed_slots_xla)(s_l, c_l, (q_l, k_l))
+        return (rime_rows.packed_slot_bits if rime else _packed_slots_xla)(s_l, c_l, (q_l, k_l))
 
     words = _shard_pack(
         local, slots, (count, q_ids, _laid_keys(k_ids, slots.shape[0], 0)),
@@ -888,8 +896,8 @@ def _rime_forward(absorbed, query_rot, latent, rot, indices, *, scale: float, pr
         taken = jnp.take_along_axis(local_indices, jnp.argsort(~named, axis=-1, stable=True), axis=-1)
         table = (jnp.maximum(taken, 0) + keys * jnp.arange(batch)[:, None, None]).astype(jnp.int32)
         lengths = jnp.maximum(jnp.sum(named, axis=-1), 1).reshape(-1)
-        cache = composites.DecodeCache(laid.reshape(1, batch * keys, 1, -1),
-                                       table=table.reshape(batch * length, -1), value_dim=rank)
+        cache = rime_attention.DecodeCache(laid.reshape(1, batch * keys, 1, -1),
+                                           table=table.reshape(batch * length, -1), value_dim=rank)
         spans = key_spans(1, local_indices.shape[-1], batch * length, lengths=lengths)
         out = attention_rime.decode(query.reshape(batch * length, 1, heads, -1), cache, spans, scale=scale,
                                     precision=precision)

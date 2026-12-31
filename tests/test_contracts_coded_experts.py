@@ -28,7 +28,7 @@ from safetensors.numpy import load_file, save_file
 from test_inkling2 import FIXTURES, SHAPE, decoded
 
 from dew._cache import INPUT_ROWS
-from dew._rime import composites
+from dew._rime.composites import gemm as rime_gemm, rows as rime_rows
 from dew.interop import Pretrained, codecs
 from dew.interop.codecs import source_quantization
 from dew.interop.decoder_parts import ExportRefused
@@ -497,7 +497,7 @@ def test_a_quantize_launchs_kept_and_decoded_outputs_follow_its_scale_rule():
     formed = (jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)).astype(jnp.bfloat16)
     program = coded_launches._hidden_program(gated_hook('swiglu'), None, (8, 64))
     assert not isinstance(program, str), program
-    given = functools.partial(composites.block_quantize, pair, prologue=program.text, input_parts=2)
+    given = functools.partial(rime_rows.block_quantize, pair, prologue=program.text, input_parts=2)
     *coded, kept = given(format='nvfp4', per_row_46_mae=True, kept_dtype=jnp.bfloat16)
     alone = given(format='nvfp4', per_row_46_mae=True)
     np.testing.assert_array_equal(kept.astype(jnp.float32), formed.astype(jnp.float32))
@@ -623,14 +623,14 @@ def test_two_coded_halves_of_a_bank_multiply_as_each_does_alone(form, tiled):
     """A grouped product over a gate and an up bank coded apart (`b_parts=2`), each with its own block scales
     in rows or in tiles, is each bank's product side by side, bit for bit, its rows gathered."""
     x, *banks = normal_drawn(0xB2, (20, 256), (3, 128, 256), (3, 128, 256), dtype=jnp.bfloat16)(0)
-    quantize = functools.partial(composites.block_quantize, format=form,
+    quantize = functools.partial(rime_rows.block_quantize, format=form,
                                  tensor_scale=1 / 64 if form == 'nvfp4' else None)
     rows, row_scales = quantize(x)
     (gate, gate_scales), (up, up_scales) = map(quantize, banks)
     if tiled:
         gate_scales, up_scales = map(formats.scales_tiled, (gate_scales, up_scales))
     table = jnp.asarray(np.random.default_rng(5).integers(0, 20, 36), jnp.int32)
-    multiply = functools.partial(composites.grouped_gmm, scale_mode=f'block_scaled_{form}',
+    multiply = functools.partial(rime_gemm.grouped_gmm, scale_mode=f'block_scaled_{form}',
                                  gather_mode='gathered_rows', output_dtype=jnp.bfloat16)
     offsets = jnp.asarray([0, 9, 9, 36], jnp.int32)
     both = multiply(rows, gate, offsets, row_scales, gate_scales, up_scales, table, w1=up)

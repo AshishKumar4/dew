@@ -74,10 +74,10 @@ def test_a_logistics_slope_is_the_numerics_where_it_is_called(wrapped):
 def test_silu_holds_every_order():
     """`activations.silu` (`x / (1 + e^-x)`, Dew's one logistic: its exp accurate and a true division, its
     tangent declared, row 7062): every order finite wherever float64 is a normal float32 and JAX's silu
-    is. So does Rime's SwiGLU composite (`composites.swiglu`, silu(gate) times up), its value the
-    composite's own and its tangent its decomposition's (`composites.common._emit`), against the plain
-    formula."""
-    from dew._rime import composites
+    is. So does Rime's SwiGLU composite (`rime_rows.swiglu`, silu(gate) times up), its value the
+    composite's own and its tangent its decomposition's (`dew._rime.composites.common._emit`), against the
+    plain formula."""
+    from dew._rime.composites import rows as rime_rows
 
     (x,) = normal_draw(2671, (4, 7))
     (direction,) = normal_draw(2672, x.shape)
@@ -94,7 +94,7 @@ def test_silu_holds_every_order():
         return (normal_draw([2674, seed], shape, shape, scale=scale), normal_draw([2675, seed], shape, shape),
                 normal_draw([2676, seed], shape)[0])
 
-    assert_drawn_contract(composites.swiglu, drawn, SCALES["normal"], "rime.swiglu", truth_fn=gated,
+    assert_drawn_contract(rime_rows.swiglu, drawn, SCALES["normal"], "rime.swiglu", truth_fn=gated,
                           plain_fn=gated)
     # Its derivatives the formula's, not merely finite: its tangent, a remat's gradient and that gradient's
     # tangent (a nested order), at nonzero directions and cotangents.
@@ -110,7 +110,7 @@ def test_silu_holds_every_order():
         return (jax.jvp(f, (gate, up), directions)[1], *pulled_back(gate, up),
                 *jax.jvp(pulled_back, (gate, up), directions)[1])
 
-    for at, (got, want) in enumerate(zip(orders(composites.swiglu), orders(gated), strict=True)):
+    for at, (got, want) in enumerate(zip(orders(rime_rows.swiglu), orders(gated), strict=True)):
         assert_rows_near(got, want, f"rime.swiglu's derivative {at}", scaled=1e-5)
 
 

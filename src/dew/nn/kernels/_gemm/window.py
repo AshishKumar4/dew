@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 from flax.typing import PrecisionLike
 
-from dew._rime.composites import packing
+from dew._rime.composites.gemm import packing
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, gemm_words, xla_products
 from dew.nn.kernels._gemm.declared import declared_product

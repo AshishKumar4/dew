@@ -22,7 +22,13 @@ from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
 from reference_error import assert_rows_near
 
-from dew._rime import composites
+from dew._rime.composites import (
+    attention as rime_attention,
+    common as rime_common,
+    gemm as rime_gemm,
+    recurrence as rime_recurrence,
+    rows as rime_rows,
+)
 from dew.nn.kernels import router
 from dew.nn.kernels.lowered import kernel_calls
 from dew.telemetry import hlo
@@ -51,10 +57,10 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
     dy = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
 
     def run_norm(xi, wi, bi, gi, dyi):
-        y, stream, msq = composites.row_norm_fwd(
+        y, stream, msq = rime_rows.row_norm_fwd(
             xi, kind="rmsnorm", weight=wi, branch=bi, gate=gi,
             residual="add", gate_form="gate_after", gate_activation="silu", eps=1e-6)
-        dx, dgate, dw = composites.row_norm_bwd(
+        dx, dgate, dw = rime_rows.row_norm_bwd(
             stream, dyi, msq, weight=wi, gate=gi, kind="rmsnorm",
             gate_form="gate_after", gate_activation="silu", eps=1e-6)
         return y, stream, dx, dgate, jnp.sum(dw, axis=0)
@@ -70,10 +76,10 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
     g_up = jnp.concatenate([x, branch], axis=-1)
 
     def run_swiglu(g, u, gu, d):
-        ya = composites.swiglu(g, u, layout="apart", backward=False)
-        dga, dua = composites.swiglu(g, u, d, layout="apart", backward=True)
-        yp = composites.swiglu(gu, layout="packed", backward=False)
-        dgp = composites.swiglu(gu, d, layout="packed", backward=True)
+        ya = rime_rows.swiglu(g, u, layout="apart", backward=False)
+        dga, dua = rime_rows.swiglu(g, u, d, layout="apart", backward=True)
+        yp = rime_rows.swiglu(gu, layout="packed", backward=False)
+        dgp = rime_rows.swiglu(gu, d, layout="packed", backward=True)
         return ya, dga, dua, yp, dgp
 
     ya, dga, dua, yp, dgp = _assert_emits_rime(run_swiglu, x, branch, g_up, dy, expected_names={"swiglu"})
@@ -86,8 +92,8 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
     for gate, up in ((x.astype(jnp.float32), branch), (x, branch.astype(jnp.float32))):
         cotangent = dy.astype(jnp.float32)
         y, dg, du = _assert_emits_rime(
-            lambda g, u, d: (composites.swiglu(g, u, layout="apart", backward=False),
-                             *composites.swiglu(g, u, d, layout="apart", backward=True)),
+            lambda g, u, d: (rime_rows.swiglu(g, u, layout="apart", backward=False),
+                             *rime_rows.swiglu(g, u, d, layout="apart", backward=True)),
             gate, up, cotangent, expected_names={"swiglu"})
         assert (y.dtype, dg.dtype, du.dtype) == (jnp.float32, gate.dtype, up.dtype)
         g64, u64, d64 = (np.asarray(each, np.float64) for each in (gate, up, cotangent))
@@ -110,14 +116,14 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
     starts = jnp.zeros((4,), jnp.float32)
 
     def run_mhc(s, p, m, r, b, wt, lg, q, st0):
-        yc, _rd, msq = composites.mhc_collapsed_norm(s, p, wt, streams=4, backward=False)
-        dst, dpr, dwc = composites.mhc_collapsed_norm(s, p, yc, msq, wt, streams=4, backward=True)
-        sm = composites.mhc_stream_mix(s, m, r, b, kind="mhc_residual_mix", streams=4, backward=False)
-        dsm, dbr = composites.mhc_stream_mix(sm, m, r, kind="mhc_residual_mix", streams=4, backward=True)
-        sh = composites.sinkhorn(lg, dim=4, iters=6, backward=False, eps=1e-6)
-        dsh = composites.sinkhorn(lg, sh, dim=4, iters=6, backward=True, eps=1e-6)
-        (ms,) = composites.mixed_sources(s, jnp.eye(8, dtype=jnp.float32), q, st0, kind="mixture", sources=4,
-                                         table_rows=8, scaled=True, eps=1e-6)
+        yc, _rd, msq = rime_rows.mhc_collapsed_norm(s, p, wt, streams=4, backward=False)
+        dst, dpr, dwc = rime_rows.mhc_collapsed_norm(s, p, yc, msq, wt, streams=4, backward=True)
+        sm = rime_rows.mhc_stream_mix(s, m, r, b, kind="mhc_residual_mix", streams=4, backward=False)
+        dsm, dbr = rime_rows.mhc_stream_mix(sm, m, r, kind="mhc_residual_mix", streams=4, backward=True)
+        sh = rime_rows.sinkhorn(lg, dim=4, iters=6, backward=False, eps=1e-6)
+        dsh = rime_rows.sinkhorn(lg, sh, dim=4, iters=6, backward=True, eps=1e-6)
+        (ms,) = rime_rows.mixed_sources(s, jnp.eye(8, dtype=jnp.float32), q, st0, kind="mixture", sources=4,
+                                        table_rows=8, scaled=True, eps=1e-6)
         return yc, dst, dpr, dwc, sm, dsm, dbr, sh, dsh, ms
 
     _assert_emits_rime(
@@ -175,9 +181,9 @@ def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(a
         tables = () if bias is None else (bias.reshape(rows, -1),)
         shifting = () if state is None else (state,)
         operands = (v, jnp.eye(rows, dtype=jnp.float32), q, s, *tables, k, ok, *shifting)
-        return composites.mixed_sources(*operands, kind="mixture" if bias is None else "anchored",
-                                        sources=sources, table_rows=rows, has_known=True, has_valid=True,
-                                        shifted=state is not None, scaled=True)
+        return rime_rows.mixed_sources(*operands, kind="mixture" if bias is None else "anchored",
+                                       sources=sources, table_rows=rows, has_known=True, has_valid=True,
+                                       shifted=state is not None, scaled=True)
 
     (found,) = _assert_emits_rime(read, values, query, starts, known, valid, *extra,
                                   expected_names={"mixed_sources"})
@@ -186,14 +192,14 @@ def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(a
         # instead of silently emitting a composite XLA would inline, while `declined(...)` still
         # reports the refusal cleanly without raising.
         def declined_call(x):
-            return composites.block_quantize(x, format="nvfp4", tensor_scale=1.0)
+            return rime_rows.block_quantize(x, format="nvfp4", tensor_scale=1.0)
 
         with monkeypatch.context() as patched:
             patched.setattr(rows_dispatch, "target_sm", lambda: "sm_80")
             probe_x = jnp.zeros((16, 64), jnp.bfloat16)
-            reason = composites.declined("sm_80", declined_call, probe_x)
+            reason = rime_common.declined("sm_80", declined_call, probe_x)
             assert reason is not None and "rime.block_quantize" in reason, repr(reason)
-            with pytest.raises(composites.CompositeDeclined) as declined_err:
+            with pytest.raises(rime_common.CompositeDeclined) as declined_err:
                 jax.jit(declined_call).lower(probe_x)
             assert declined_err.value.name == "rime.block_quantize"
             assert declined_err.value.target_sm == "sm_80"
@@ -206,8 +212,8 @@ def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(a
                      scaled=1e-2 if anchored else 1e-4)
     if not anchored:
         (two,) = _assert_emits_rime(
-            lambda v, q, s: composites.mixed_sources(v, jnp.eye(1, dtype=jnp.float32), q, s, kind="mixture",
-                                                     sources=2, table_rows=1, scaled=False),
+            lambda v, q, s: rime_rows.mixed_sources(v, jnp.eye(1, dtype=jnp.float32), q, s, kind="mixture",
+                                                    sources=2, table_rows=1, scaled=False),
             jnp.asarray([[1.0, 3.0]], jnp.float32), jnp.zeros((1, 1), jnp.float32),
             jnp.asarray([1.0, 0.0], jnp.float32), expected_names={"mixed_sources"})
         assert_rows_near(np.asarray(two), np.ones((1, 1)), "mixed_sources_two", scaled=1e-6)
@@ -223,13 +229,13 @@ def _check_rows_and_quantization(rng: np.random.Generator) -> None:
     scan_b = jnp.asarray(rng.standard_normal((4, 128)), jnp.float32)
 
     def run_misc(xq, lr, t, rw_, sa, sb, xi):
-        mc, ms = composites.block_quantize(xq, format="mxfp8")
-        fc, fs = composites.block_quantize(xq, format="nvfp4", tensor_scale=0.25)
+        mc, ms = rime_rows.block_quantize(xq, format="mxfp8")
+        fc, fs = rime_rows.block_quantize(xq, format="nvfp4", tensor_scale=0.25)
         r_w, r_i, r_s, r_c = router.routed(lr, form=router.RouterForm(4), counted=True)
-        gs = composites.gather_row(xi, t, kind="gather_sum", weights=rw_)
-        gd = composites.gather_row(xi, t, kind="gather_dot", against=gs)
-        tm = composites.top_k_mask(xi, top_k=4)
-        oa, ob = composites.chunked_prefix_scan(sa, sb, op="affine")
+        gs = rime_rows.gather_row(xi, t, kind="gather_sum", weights=rw_)
+        gd = rime_rows.gather_row(xi, t, kind="gather_dot", against=gs)
+        tm = rime_rows.top_k_mask(xi, top_k=4)
+        oa, ob = rime_rows.chunked_prefix_scan(sa, sb, op="affine")
         return mc, ms, fc, fs, r_w, r_i, r_s, r_c, gs, gd, tm, oa, ob
 
     misc_outs = _assert_emits_rime(
@@ -239,8 +245,8 @@ def _check_rows_and_quantization(rng: np.random.Generator) -> None:
     # A routed sum of bf16 rows from an f32 initial into f32: its terms summed in f32 and rounded once.
     initial = jnp.asarray(rng.standard_normal((8, 64)), jnp.float32)
     (wide,) = _assert_emits_rime(
-        lambda xi, t, w_, i0: (composites.gather_row(xi, t, kind="gather_sum", weights=w_, initial=i0,
-                                                     dtype=jnp.float32),),
+        lambda xi, t, w_, i0: (rime_rows.gather_row(xi, t, kind="gather_sum", weights=w_, initial=i0,
+                                                    dtype=jnp.float32),),
         x, tbl, rw, initial, expected_names={"gather_row"})
     assert wide.dtype == jnp.float32
     summed = np.asarray(initial, np.float64) + np.einsum(
@@ -248,18 +254,18 @@ def _check_rows_and_quantization(rng: np.random.Generator) -> None:
     assert_rows_near(np.asarray(wide), summed.astype(np.float32), "gather_sum_bf16_to_f32", scaled=1e-5)
     assert misc_outs[7].shape == (16,) and int(jnp.sum(misc_outs[7])) == 4
     neg_sub = jnp.full((1, 32), jnp.float32(-1e-45), dtype=jnp.float32)
-    neg_codes, neg_scales = jax.jit(lambda a: composites.block_quantize(a, format="mxfp8"))(neg_sub)
+    neg_codes, neg_scales = jax.jit(lambda a: rime_rows.block_quantize(a, format="mxfp8"))(neg_sub)
     assert np.all(np.asarray(neg_codes).view(np.uint8) == 0x80)
     assert np.all(np.asarray(neg_scales) == 0)
-    qa, sa = composites.block_quantize(x_q, format="mxfp8")
-    qb, sb = composites.block_quantize(x_q, format="mxfp8")
-    y_mx = jax.jit(lambda a, b, s0, s1: composites.gemm(
+    qa, sa = rime_rows.block_quantize(x_q, format="mxfp8")
+    qb, sb = rime_rows.block_quantize(x_q, format="mxfp8")
+    y_mx = jax.jit(lambda a, b, s0, s1: rime_gemm.gemm(
         a, b, s0, s1, scale_mode="block_scaled_mxfp8", output_dtype=jnp.float32))(qa, qb, sa, sb)
     ref_mx = np.asarray(x_q, np.float32) @ np.asarray(x_q, np.float32).T
     assert_rows_near(np.asarray(y_mx), ref_mx, "gemm_mxfp8", scaled=0.15)
-    fa, sfa = composites.block_quantize(x_q, format="nvfp4", tensor_scale=0.5)
-    fb, sfb = composites.block_quantize(x_q, format="nvfp4", tensor_scale=0.5)
-    y_fp4 = jax.jit(lambda a, b, s0, s1: composites.gemm(
+    fa, sfa = rime_rows.block_quantize(x_q, format="nvfp4", tensor_scale=0.5)
+    fb, sfb = rime_rows.block_quantize(x_q, format="nvfp4", tensor_scale=0.5)
+    y_fp4 = jax.jit(lambda a, b, s0, s1: rime_gemm.gemm(
         a, b, s0, s1, scale_mode="block_scaled_nvfp4", output_dtype=jnp.float32))(fa, fb, sfa, sfb) * 0.25
     assert_rows_near(np.asarray(y_fp4), ref_mx, "gemm_nvfp4", scaled=0.35)
 
@@ -287,12 +293,12 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
     a_tg = jnp.asarray(rng.standard_normal((16, 24)), jnp.bfloat16)
 
     def run_gemm(ai, bi, wg, off, xmv, wce, tg, atg):
-        g0 = composites.gemm(ai, bi)
-        gg = composites.grouped_gmm(ai, wg, off)
-        gt = composites.grouped_tgmm(atg, ai, off)
-        mv_o = composites.splitk_gemv(xmv, bi)
-        m_t, l_t, t_t, r_t = composites.linear_ce(ai, wce, tg, requested_tile_n=32)
-        loss, pk, ms, rs = composites.linear_ce_merge(m_t, l_t, t_t, r_t, tg, vocab_size=48)
+        g0 = rime_gemm.gemm(ai, bi)
+        gg = rime_gemm.grouped_gmm(ai, wg, off)
+        gt = rime_gemm.grouped_tgmm(atg, ai, off)
+        mv_o = rime_gemm.splitk_gemv(xmv, bi)
+        m_t, l_t, t_t, r_t = rime_gemm.linear_ce(ai, wce, tg, requested_tile_n=32)
+        loss, pk, ms, rs = rime_gemm.linear_ce_merge(m_t, l_t, t_t, r_t, tg, vocab_size=48)
         return g0, gg, gt, mv_o, loss, pk, ms, rs, m_t
 
     gemm_outs = _assert_emits_rime(
@@ -321,18 +327,20 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
     sinks = jnp.zeros((4,), jnp.float32)
 
     def run_attn(q3i, k3i, v3i, q4i, k4i, v4i, lens, snk):
-        o3, lse3, t3 = composites.attention_surface(q3i, k3i, v3i, layout="bhsd", mask="causal",
-                                                    scale=0.125, softcap=30.0)
+        o3, lse3, t3 = rime_attention.attention_surface(q3i, k3i, v3i, layout="bhsd", mask="causal",
+                                                        scale=0.125, softcap=30.0)
         given3 = {"layout": "bhsd", "mask": "causal", "scale": 0.125, "softcap": 30.0}
         rounded = o3.astype(q3i.dtype)
-        (d3,) = composites.attention_surface_delta(q3i, k3i, v3i, rounded, o3, lse3, t3, **given3)
-        dq3, dk3, dv3 = composites.attention_surface_backward(q3i, k3i, v3i, rounded, lse3, t3, d3,
-                                                              **given3)
-        cache = composites.DecodeCache(k4i, v4i)
-        od, lsed = composites.attention_decode_direct(q4i, cache, lens, sinks=snk, scale=0.125, softcap=50.0)
+        (d3,) = rime_attention.attention_surface_delta(q3i, k3i, v3i, rounded, o3, lse3, t3, **given3)
+        dq3, dk3, dv3 = rime_attention.attention_surface_backward(q3i, k3i, v3i, rounded, lse3, t3, d3,
+                                                                  **given3)
+        cache = rime_attention.DecodeCache(k4i, v4i)
+        od, lsed = rime_attention.attention_decode_direct(q4i, cache, lens, sinks=snk, scale=0.125,
+                                                          softcap=50.0)
         # The sinks are the merge's alone: a split takes the keys, its merge folds the sinks after them.
-        po, plse = composites.attention_decode_split_kv(q4i, cache, lens, scale=0.125, splits=2, softcap=50.0)
-        om, lsem = composites.attention_decode_merge(po, plse, out_dtype=jnp.bfloat16, sinks=snk)
+        po, plse = rime_attention.attention_decode_split_kv(q4i, cache, lens, scale=0.125, splits=2,
+                                                            softcap=50.0)
+        om, lsem = rime_attention.attention_decode_merge(po, plse, out_dtype=jnp.bfloat16, sinks=snk)
         return o3, lse3, dq3, dk3, dv3, od, lsed, om, lsem
 
     attn_outs = _assert_emits_rime(
@@ -353,22 +361,22 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
 def test_a_quantized_decode_reads_both_cache_scales_before_its_sink():
     def decode(q, keys, values, k_scale, v_scale, lengths, pages, sinks, *, split=False, band=None):
         if band is None:
-            cache = composites.DecodeCache(keys, values, table=pages, scales=(k_scale, v_scale))
+            cache = rime_attention.DecodeCache(keys, values, table=pages, scales=(k_scale, v_scale))
             bias = None
         else:
-            cache = composites.DecodeCache(keys, table=pages, scales=(k_scale,), value_dim=q.shape[-1])
-            bias = composites.Bias("band", (band,), jnp.zeros(q.shape[:2], jnp.int32))
+            cache = rime_attention.DecodeCache(keys, table=pages, scales=(k_scale,), value_dim=q.shape[-1])
+            bias = rime_attention.Bias("band", (band,), jnp.zeros(q.shape[:2], jnp.int32))
         if split:
-            return composites.attention_decode_split(q, cache, lengths, scale=128 ** -0.5, sinks=sinks,
-                                                     splits=2, bias=bias)
-        return composites.attention_decode_direct(q, cache, lengths, scale=128 ** -0.5, sinks=sinks,
-                                                  bias=bias)[0]
+            return rime_attention.attention_decode_split(q, cache, lengths, scale=128 ** -0.5, sinks=sinks,
+                                                         splits=2, bias=bias)
+        return rime_attention.attention_decode_direct(q, cache, lengths, scale=128 ** -0.5, sinks=sinks,
+                                                      bias=bias)[0]
 
     shape = jax.ShapeDtypeStruct
     pool, scale = shape((4, 2, 16, 128), jnp.int8), shape((4, 2, 16), jnp.float32)
     args = (shape((1, 1, 16, 128), jnp.bfloat16), pool, pool, scale, scale,
             shape((1,), jnp.int32), shape((1, 2), jnp.int32), shape((16,), jnp.float32))
-    assert composites.declined("sm_90a", decode, *args) is None
+    assert rime_common.declined("sm_90a", decode, *args) is None
     # One live value at 1/2 competes with a zero sink at equal logits.
     values = [jnp.full(x.shape, v, x.dtype)
               for x, v in zip(args, (0, 1, 1, 1, 0.5, 1, 1, 0), strict=True)]
@@ -392,8 +400,8 @@ def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
     bc = jnp.asarray(rng.standard_normal((32,)), jnp.float32)
 
     def run_conv(xci, wci, bci):
-        yc = composites.depthwise_conv1d_fwd(xci, wci, bias=bci, has_silu=True)
-        dxc, dwc, dbc = composites.depthwise_conv1d_bwd(xci, wci, yc, bias=bci, has_silu=True)
+        yc = rime_recurrence.depthwise_conv1d_fwd(xci, wci, bias=bci, has_silu=True)
+        dxc, dwc, dbc = rime_recurrence.depthwise_conv1d_bwd(xci, wci, yc, bias=bci, has_silu=True)
         return yc, dxc, dwc, dbc
 
     conv_outs = _assert_emits_rime(run_conv, xc, wc, bc,
@@ -413,21 +421,21 @@ def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
     tgts = jnp.asarray([5, -1], jnp.int32)
 
     def run_ext(xbi, lvi, tsi, sct, kpt, qp, kpm, vpm, khm, vhm, pti, lni, mi, li, ti, ri, tgi):
-        cr, sr, cc, sc = composites.block_quantize(
+        cr, sr, cc, sc = rime_rows.block_quantize(
             xbi, format="mxfp8", dual_orientation=True, tiled_scales=True, tiled_scales_col=True,
             live=lvi, rounded_to=jnp.bfloat16)
-        cr1, sr1 = composites.block_quantize(
+        cr1, sr1 = rime_rows.block_quantize(
             xbi, format="mxfp8", transpose=False, tiled_scales=True, live=lvi, rounded_to=jnp.bfloat16)
-        cc1, sc1 = composites.block_quantize(
+        cc1, sc1 = rime_rows.block_quantize(
             xbi, format="mxfp8", transpose=True, tiled_scales=True, live=lvi, rounded_to=jnp.bfloat16)
-        c4, s4 = composites.block_quantize(
+        c4, s4 = rime_rows.block_quantize(
             xbi.astype(jnp.bfloat16), format="nvfp4", tiled_scales=True, live=lvi, tensor_scale_buf=tsi)
-        m_u8 = composites.top_k_mask(sct, kpt, top_k=12, mask_output=True)
-        opm, lpm = composites.attention_decode_direct(
-            qp, composites.DecodeCache(kpm, vpm, table=pti, head_major=False), lni, scale=0.125)
-        ohm, lhm = composites.attention_decode_direct(
-            qp, composites.DecodeCache(khm, vhm, table=pti), lni, scale=0.125)
-        l_oob, *_ = composites.linear_ce_merge(mi, li, ti, ri, tgi, vocab_size=64, keep_oob_logsumexp=True)
+        m_u8 = rime_rows.top_k_mask(sct, kpt, top_k=12, mask_output=True)
+        opm, lpm = rime_attention.attention_decode_direct(
+            qp, rime_attention.DecodeCache(kpm, vpm, table=pti, head_major=False), lni, scale=0.125)
+        ohm, lhm = rime_attention.attention_decode_direct(
+            qp, rime_attention.DecodeCache(khm, vhm, table=pti), lni, scale=0.125)
+        l_oob, *_ = rime_gemm.linear_ce_merge(mi, li, ti, ri, tgi, vocab_size=64, keep_oob_logsumexp=True)
         return cr, sr, cc, sc, cr1, sr1, cc1, sc1, c4, s4, m_u8, opm, lpm, ohm, lhm, l_oob
 
     ext_outs = _assert_emits_rime(
@@ -447,13 +455,13 @@ def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
     # linear_ce_merge `(peak - target) + log(mass)`, and MXFP8 inf-block 0xFF scale.
     a_tail = jnp.concatenate([jnp.ones((6, 4), jnp.float32), jnp.full((4, 4), 100.0, jnp.float32)])
     b_tail = jnp.ones((10, 4), jnp.float32)
-    dw_tail = composites.grouped_tgmm(a_tail, b_tail, jnp.asarray([0, 3, 3, 6], jnp.int32))
+    dw_tail = rime_gemm.grouped_tgmm(a_tail, b_tail, jnp.asarray([0, 3, 3, 6], jnp.int32))
     assert_rows_near(np.asarray(dw_tail[0]), np.full((4, 4), 3.0), "grouped_tgmm_group0", scaled=1e-5)
     np.testing.assert_array_equal(np.asarray(dw_tail[1]), np.zeros((4, 4), np.float32))
     assert_rows_near(np.asarray(dw_tail[2]), np.full((4, 4), 3.0), "grouped_tgmm_group2", scaled=1e-5)
-    dw_zero = composites.grouped_tgmm(a_tail, b_tail, jnp.asarray([0, 0, 0, 0], jnp.int32))
+    dw_zero = rime_gemm.grouped_tgmm(a_tail, b_tail, jnp.asarray([0, 0, 0, 0], jnp.int32))
     np.testing.assert_array_equal(np.asarray(dw_zero), np.zeros((3, 4, 4), np.float32))
-    loss_cancel, *_ = composites.linear_ce_merge(
+    loss_cancel, *_ = rime_gemm.linear_ce_merge(
         jnp.asarray([[16.0]], jnp.float32),
         jnp.asarray([[1.0 + float(np.exp(-16.0))]], jnp.float32),
         jnp.asarray([[16.0]], jnp.float32),
@@ -464,7 +472,7 @@ def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
     assert_rows_near(
         np.asarray(loss_cancel)[None, :], np.asarray([[float(np.log1p(np.exp(-16.0)))]]),
         "linear_ce_merge_cancel", scaled=1e-3)
-    _, inf_scales = composites.block_quantize(jnp.full((1, 32), jnp.inf, jnp.float32), format="mxfp8")
+    _, inf_scales = rime_rows.block_quantize(jnp.full((1, 32), jnp.inf, jnp.float32), format="mxfp8")
     assert int(inf_scales[0, 0]) == 0xFF
 
 
@@ -483,7 +491,7 @@ def _check_seam_numerical_parity(rng: np.random.Generator, x: jax.Array, g: jax.
     x_inj = jnp.full((1, 64), -1.0, jnp.bfloat16)
     br_inj = jnp.full((1, 64), 1.5, jnp.bfloat16)
     sc_inj = jnp.full((1,), 0.666, jnp.float32)
-    y_inj, st_inj, _ = composites.row_norm_fwd(
+    y_inj, st_inj, _ = rime_rows.row_norm_fwd(
         x_inj, weight=jnp.ones((64,), jnp.bfloat16), branch=br_inj, inject=sc_inj,
         kind="rmsnorm", residual="injected", eps=1e-6)
     np.testing.assert_array_equal(np.asarray(st_inj), np.zeros((1, 64), np.float32))
@@ -511,10 +519,10 @@ def _check_seam_numerical_parity(rng: np.random.Generator, x: jax.Array, g: jax.
     # 3. `gather_row(kind="gather_sum")` sums routes in 0..routes FP32 order, then adds `initial` post-sum.
     r_ord = jnp.asarray([[1.0, 1.0], [-1.0, -1.0], [float(np.float32(2.0 ** -25))] * 2], jnp.float32)
     i_ord = jnp.full((1, 2), np.float32(2.0 ** -25), jnp.float32)
-    got_post = composites.gather_row(r_ord[:2], jnp.asarray([[0, 1]], jnp.int32),
-                                     kind="gather_sum", initial=i_ord)
+    got_post = rime_rows.gather_row(r_ord[:2], jnp.asarray([[0, 1]], jnp.int32),
+                                    kind="gather_sum", initial=i_ord)
     np.testing.assert_array_equal(np.asarray(got_post), np.asarray(i_ord))
-    got_seq = composites.gather_row(r_ord, jnp.asarray([[0, 2, 1]], jnp.int32), kind="gather_sum")
+    got_seq = rime_rows.gather_row(r_ord, jnp.asarray([[0, 2, 1]], jnp.int32), kind="gather_sum")
     np.testing.assert_array_equal(np.asarray(got_seq), np.zeros((1, 2), np.float32))
 
 
@@ -578,7 +586,7 @@ def test_a_gemm_stores_a_float8_output_under_rimes_own_tag():
     `f8e4m3fn`), so it emits, and its output is the exact product of small integers rounded once to e4m3."""
     rng = np.random.default_rng(20818)
     a, b = (jnp.asarray(rng.integers(-3, 4, (16, 32)), jnp.bfloat16) for _ in range(2))
-    out = jax.jit(lambda a, b: composites.gemm(a, b, output_dtype=jnp.float8_e4m3fn))(a, b)
+    out = jax.jit(lambda a, b: rime_gemm.gemm(a, b, output_dtype=jnp.float8_e4m3fn))(a, b)
     want = (a.astype(jnp.float32) @ b.astype(jnp.float32).T).astype(jnp.float8_e4m3fn)
     np.testing.assert_array_equal(out, want, strict=True)
 
@@ -587,8 +595,8 @@ def test_a_scan_of_threads_unstated_or_zero_takes_rimes_default_tile():
     """`threads_per_block=0`, as Rime's plan reads it, is Rime's default count, as an unstated one is: the
     scan tiles alike either way (`chunked_prefix_scan`)."""
     x = jnp.asarray(np.random.default_rng(20819).integers(-3, 4, (2, 3000)), jnp.float32)
-    np.testing.assert_array_equal(composites.chunked_prefix_scan(x, threads_per_block=0),
-                                  composites.chunked_prefix_scan(x), strict=True)
+    np.testing.assert_array_equal(rime_rows.chunked_prefix_scan(x, threads_per_block=0),
+                                  rime_rows.chunked_prefix_scan(x), strict=True)
 
 
 def test_rimes_gemms_keep_their_composites_under_checkify():
@@ -602,10 +610,10 @@ def test_rimes_gemms_keep_their_composites_under_checkify():
     offsets = jnp.asarray([0, 5, 12], jnp.int32)
 
     def products(rows, matrices, offsets):
-        dense = composites.gemm(rows, matrices[0], output_dtype=jnp.float32)
-        grouped = composites.grouped_gmm(rows, matrices, offsets, output_dtype=jnp.float32)
-        gradient = composites.grouped_tgmm(rows, grouped[:, :8].astype(jnp.bfloat16), offsets)
-        decode = composites.splitk_gemv(rows[:2], matrices[0])
+        dense = rime_gemm.gemm(rows, matrices[0], output_dtype=jnp.float32)
+        grouped = rime_gemm.grouped_gmm(rows, matrices, offsets, output_dtype=jnp.float32)
+        gradient = rime_gemm.grouped_tgmm(rows, grouped[:, :8].astype(jnp.bfloat16), offsets)
+        decode = rime_gemm.splitk_gemv(rows[:2], matrices[0])
         return dense, grouped, gradient, decode
 
     lowered = jax.jit(checkify.checkify(products)).lower(rows, matrices, offsets)
@@ -622,8 +630,8 @@ def test_a_grouped_gemm_reads_its_matrices_where_they_lie_either_way():
     offsets = jnp.asarray([0, 5, 12], jnp.int32)
     want = np.concatenate([np.asarray(rows[:5], np.float64) @ np.asarray(matrices[0], np.float64),
                            np.asarray(rows[5:], np.float64) @ np.asarray(matrices[1], np.float64)])
-    laid_kn = composites.grouped_gmm(rows, matrices, offsets, b_layout="kn", output_dtype=jnp.float32)
-    laid_nk = composites.grouped_gmm(rows, jnp.swapaxes(matrices, 1, 2), offsets, output_dtype=jnp.float32)
+    laid_kn = rime_gemm.grouped_gmm(rows, matrices, offsets, b_layout="kn", output_dtype=jnp.float32)
+    laid_nk = rime_gemm.grouped_gmm(rows, jnp.swapaxes(matrices, 1, 2), offsets, output_dtype=jnp.float32)
     np.testing.assert_array_equal(np.asarray(laid_kn, np.float64), want)
     np.testing.assert_array_equal(np.asarray(laid_nk, np.float64), want)
 
@@ -658,7 +666,7 @@ def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_bac
                             jnp.bfloat16, (jnp.bfloat16,)).text
 
     def project(x, inv_rms, weight, w):
-        return composites.gemm(x, w, inv_rms, weight, prologue_a=program, output_dtype=jnp.float32)
+        return rime_gemm.gemm(x, w, inv_rms, weight, prologue_a=program, output_dtype=jnp.float32)
 
     reference = functools.partial(_seam_reference, span=span)
 
@@ -815,7 +823,7 @@ def test_a_grouped_epilogue_scatters_records_and_their_partial_sums():
     parts = jnp.arange(20, dtype=jnp.float32)
     bank = jnp.broadcast_to(jnp.eye(10, dtype=values.dtype), (2, 10, 10))
     offsets = jnp.array([0, 1, 3], jnp.int32)
-    made, sums = composites.grouped_gmm(values, bank, offsets, records, parts,
+    made, sums = rime_gemm.grouped_gmm(values, bank, offsets, records, parts,
                                        hook=builder.finish(), scatter=jnp.array([2, 0, 1]))
     expected = (values * jnp.repeat(records[..., 1], 4, axis=1)[:, :10] + 10)[jnp.array([1, 2, 0])]
     np.testing.assert_array_equal(made, expected, strict=True)
@@ -894,31 +902,31 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
         return launched.count("attention") == 3
 
     def attended(q, k, v, cotangent):
-        out, lse, tail = composites.attention_surface(q, k, v, **given)
-        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, **given)
-        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
+        out, lse, tail = rime_attention.attention_surface(q, k, v, **given)
+        (delta,) = rime_attention.attention_surface_delta(q, k, v, cotangent, out, lse, tail, **given)
+        return out, *rime_attention.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
 
     pairs = 2.0 * batch * (length * (length + 1) // 2)
     forward = pairs * (head + head)
     counted(attended, operands, three, (3 * forward, 3 * forward + pairs * head, 0, 0))
 
     def sunk(q, k, v, cotangent, sinks):
-        out, lse, tail = composites.attention_surface(q, k, v, sinks=sinks, **given)
-        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, products=True,
-                                                      **given)
-        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
+        out, lse, tail = rime_attention.attention_surface(q, k, v, sinks=sinks, **given)
+        (delta,) = rime_attention.attention_surface_delta(q, k, v, cotangent, out, lse, tail, products=True,
+                                                          **given)
+        return out, *rime_attention.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
 
     counted(sunk, [*operands, ((1,), jnp.float32)], three, (3 * forward, 4 * forward + pairs * head, 0, 0))
 
     reads = 32
 
     def selected(q, k, v, cotangent, start, end, *, fill=None):
-        bounds = dict(given, spans=composites.Spans(start, end), reads=reads, reached=(reads - 1, 0),
+        bounds = dict(given, spans=rime_attention.Spans(start, end), reads=reads, reached=(reads - 1, 0),
                       fill=fill)
-        out, lse, tail = composites.attention_surface(q, k, v, **bounds)
-        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail,
-                                                      products=fill is not None, **bounds)
-        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **bounds)
+        out, lse, tail = rime_attention.attention_surface(q, k, v, **bounds)
+        (delta,) = rime_attention.attention_surface_delta(q, k, v, cotangent, out, lse, tail,
+                                                          products=fill is not None, **bounds)
+        return out, *rime_attention.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **bounds)
 
     chosen = 2.0 * batch * sum(min(query + 1, reads) for query in range(length))
     hardware = 3 * chosen * (head + head) + chosen * head
@@ -931,7 +939,7 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
 
     tokens, columns, groups = 512, 128, 4
     product = 2.0 * tokens * depth * columns
-    counted(lambda a, b, offsets: composites.grouped_tgmm(a, b, offsets),
+    counted(lambda a, b, offsets: rime_gemm.grouped_tgmm(a, b, offsets),
             (((tokens, depth), jnp.bfloat16), ((tokens, columns), jnp.bfloat16), ((groups + 1,), jnp.int32)),
             lambda launched: launched == ["grouped_tgmm"], (product, product, 0, product))
 
@@ -1024,8 +1032,8 @@ def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
     from dew.nn.kernels import assembled
 
     def dense_mx(a_c, b_c, a_s, b_s):
-        return composites.gemm(a_c, b_c, a_s, b_s, scale_mode="block_scaled_mxfp8",
-                               output_dtype=jnp.bfloat16)
+        return rime_gemm.gemm(a_c, b_c, a_s, b_s, scale_mode="block_scaled_mxfp8",
+                              output_dtype=jnp.bfloat16)
 
     rng = np.random.default_rng(19447)
     a_c = jnp.asarray(rng.standard_normal((32, 64)) * 0.5, jnp.float8_e4m3fn)
@@ -1062,7 +1070,7 @@ def test_rime_composites_survive_checkify_and_a_gated_product_reads_its_matrix_e
     logits = jnp.asarray(rng.standard_normal((4, 16)), jnp.float32)
 
     def checked_step(xi, wi, lgi):
-        y_n, _ = composites.row_norm_fwd(xi, weight=wi, kind="rmsnorm", eps=1e-6)
+        y_n, _ = rime_rows.row_norm_fwd(xi, weight=wi, kind="rmsnorm", eps=1e-6)
         rw, ri, rs = router.routed(lgi, form=router.RouterForm(4))
         return y_n, rw, ri, rs
 
@@ -1078,10 +1086,10 @@ def test_rime_composites_survive_checkify_and_a_gated_product_reads_its_matrix_e
     a_r = jnp.zeros((16, 32), jnp.bfloat16).at[:, 0].set(1.0)
     b_r = jnp.zeros((16, 32), jnp.bfloat16).at[:8, 0].set(0.5).at[8:, 0].set(1.5)
     offsets, gated = jnp.asarray([0, 16], jnp.int32), {"epilogue": "swiglu", "output_dtype": jnp.bfloat16}
-    products = (composites.gemm(a_r, b_r, **gated), composites.grouped_gmm(a_r, b_r[None], offsets, **gated),
-                composites.gemm(a_r, b_r.T, b_layout="kn", **gated),
-                composites.grouped_gmm(a_r, b_r.T[None], offsets, b_layout="kn", **gated),
-                composites.splitk_gemv(a_r, b_r, **gated))
+    products = (rime_gemm.gemm(a_r, b_r, **gated), rime_gemm.grouped_gmm(a_r, b_r[None], offsets, **gated),
+                rime_gemm.gemm(a_r, b_r.T, b_layout="kn", **gated),
+                rime_gemm.grouped_gmm(a_r, b_r.T[None], offsets, b_layout="kn", **gated),
+                rime_gemm.splitk_gemv(a_r, b_r, **gated))
     for product in products:
         np.testing.assert_array_equal(np.asarray(product, np.float32), np.full((16, 8), 0.466796875))
 
@@ -1125,7 +1133,7 @@ def _check_sm103_post35_native_contracts() -> None:
     ep_in_specs = (P("fsdp", None), P("fsdp", None), *(P("fsdp"),) * 4, P())
     ep_bins = [b for b in assembled.binaries(jax.jit(
         lambda x, o, io_, ss_, oo_, rs_, w: jax.shard_map(
-            lambda xl, ol, a, b_, c, d, wl: composites.gemm(
+            lambda xl, ol, a, b_, c, d, wl: rime_gemm.gemm(
                 jax.lax.ragged_all_to_all(xl, ol, a, b_, c, d, axis_name="fsdp"),
                 wl, b_layout="kn", output_dtype=jnp.bfloat16, explicit=True),
             mesh=mesh2, in_specs=ep_in_specs, out_specs=P("fsdp", None),
@@ -1410,10 +1418,10 @@ def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_i
 def test_a_narrow_kernel_gradient_in_parts_takes_its_fp32_sums_and_rounds_them_once():
     """A bf16 kernel gradient of few output tiles (`gemm.gemm_t`: two groups of 1024 rows, 128 by 64
     features), named on Rime's GEMMs (a B300 compile-only): Rime's plan of its FP32 sums splits their rows
-    into parts (`composites.tgmm_parts`), which Rime adds up in FP32 alone, so its `rime.grouped_tgmm`
+    into parts (`rime_gemm.tgmm_parts`), which Rime adds up in FP32 alone, so its `rime.grouped_tgmm`
     returns them FP32, rounded to bf16 once after, and its value is the product's of each group's rows
     rounded once."""
-    from dew._rime import composites
+    from dew._rime.composites import gemm as rime_gemm
     from dew.nn.kernels import gemm, generation
 
     sizes = np.asarray([400, 624], np.int32)
@@ -1422,7 +1430,7 @@ def test_a_narrow_kernel_gradient_in_parts_takes_its_fp32_sums_and_rounds_them_o
         return gemm.gemm_t(x, cotangent, jnp.asarray(sizes), out_dtype=jnp.bfloat16)
 
     specs = (jax.ShapeDtypeStruct((1024, 128), jnp.bfloat16), jax.ShapeDtypeStruct((1024, 64), jnp.bfloat16))
-    assert composites.tgmm_parts("sm_103a", *specs, len(sizes), gather_mode="none") > 1
+    assert rime_gemm.tgmm_parts("sm_103a", *specs, len(sizes), gather_mode="none") > 1
     named = (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"))
     with named[0], jax.default_device(generation.compile_only_gpus("sm103")[0]), named[1]:
         lowered = jax.jit(gradient).lower(*specs)
@@ -1557,7 +1565,7 @@ def test_routes_sum_in_fp32_and_store_the_token_dtype_directly():
 
 
 def test_a_verdict_is_taken_again_only_where_the_facts_its_trace_read_answer_alike():
-    """Rime's planner's verdict on a call's launches (`composites.verdict`) is one trace a key in a process,
+    """Rime's planner's verdict on a call's launches (`rime_common.verdict`) is one trace a key in a process,
     held beside the facts its trace read (`_facts.traced_fact`, a quantized model's rule at the layer among
     them): a second call alike takes it, its launches traced no more; a call whose fact answers otherwise
     asks the planner afresh and holds its own; the first answer again takes the first (row 20275)."""
@@ -1584,7 +1592,7 @@ def test_a_verdict_is_taken_again_only_where_the_facts_its_trace_read_answer_ali
     with generation.assumed("sm90"):
         for each in (False, False, True, True, False):
             stated.quantized = each
-            verdicts.append(composites.verdict("sm_90a", launch, launch, logits))
+            verdicts.append(rime_common.verdict("sm_90a", launch, launch, logits))
     assert verdicts == [None] * 5 and log.traced == [False, True], (verdicts, log.traced)
 
 
@@ -1610,9 +1618,9 @@ def test_a_marked_span_planned_again_is_taken_with_the_verdicts_its_trace_collec
             first = {}
             for sm, value in (("sm_90a", 0), ("sm_90a", 1), ("sm_80", -1), ("sm_90a", -1)):
                 query = jnp.full((1, 1, 4, 128), value, jnp.bfloat16)
-                with composites.planned(sm) as verdicts:
-                    result = jax.jit(lambda q: composites.attention_decode_split(
-                        q, composites.DecodeCache(pool, pool), lengths, scale=math.log(3) / 128,
+                with rime_common.planned(sm) as verdicts:
+                    result = jax.jit(lambda q: rime_attention.attention_decode_split(
+                        q, rime_attention.DecodeCache(pool, pool), lengths, scale=math.log(3) / 128,
                         splits=2, sinks=sinks))(query)
                 # At one live key and a zero sink the weight is sigmoid(value * log(3)).
                 np.testing.assert_array_equal(result, jnp.full_like(query, 0.5 + value / 4), strict=True)
@@ -1646,9 +1654,9 @@ def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
     aval = ShapedArray(logits.shape, logits.dtype)
     with generation.assumed("sm90"):
         first = launch_of(4)
-        verdicts = [composites.verdict("sm_90a", first, first, logits)]
+        verdicts = [rime_common.verdict("sm_90a", first, first, logits)]
         with sharding.scanned_run(("layers",), 0), kv_cache.reaching(64), kv_cache.staged(stages=True):
-            verdicts.extend(composites.verdict("sm_90a", launch, launch, operand)
+            verdicts.extend(rime_common.verdict("sm_90a", launch, launch, operand)
                             for launch, operand in ((launch_of(4), logits), (launch_of(4), aval),
                                                     (launch_of(8), logits)))
     assert verdicts == [None] * 4 and log.traced == [4, 8], (verdicts, log.traced)
@@ -1674,8 +1682,8 @@ def test_deterministic_ops_ask_rimes_products_to_sum_their_depth_in_one_part(mon
               "rime.grouped_tgmm": {"m": tokens, "n": width, "k": width, "kind": "tgmm"}}
 
     def products(x, w, a, b, starts):
-        return (composites.gemm(x, w, output_dtype=jnp.float32),
-                composites.grouped_tgmm(a, b, starts, output_dtype=jnp.float32))
+        return (rime_gemm.gemm(x, w, output_dtype=jnp.float32),
+                rime_gemm.grouped_tgmm(a, b, starts, output_dtype=jnp.float32))
 
     def asked(operation):
         name = rime_launch(operation)
@@ -1699,10 +1707,10 @@ def test_deterministic_ops_ask_rimes_products_to_sum_their_depth_in_one_part(mon
     free = planned("")
     assert free.keys() == shapes.keys(), free
     assert all(asked == 0 and parts > 1 for asked, parts in free.values()), free
-    assert composites.tgmm_parts("sm_100a", a, b, 1, gather_mode="none") > 1
+    assert rime_gemm.tgmm_parts("sm_100a", a, b, 1, gather_mode="none") > 1
     pinned = planned("--xla_gpu_deterministic_ops=true")
     assert pinned == {"rime.gemm": (1, 1), "rime.grouped_tgmm": (1, 1)}, pinned
-    assert composites.tgmm_parts("sm_100a", a, b, 1, gather_mode="none") == 1
+    assert rime_gemm.tgmm_parts("sm_100a", a, b, 1, gather_mode="none") == 1
     first, again = (jax.jit(products)(x, w, a, b, offsets) for _ in range(2))
     for made, remade in zip(first, again, strict=True):
         np.testing.assert_array_equal(np.asarray(made), np.asarray(remade))
@@ -2210,7 +2218,7 @@ def _assert_tgmm_ragged_decomp(rng):
     b_t = jnp.asarray(rng.standard_normal((12, 24)) / 4, jnp.bfloat16)
     offs = jnp.asarray([2, 5, 5, 9], jnp.int32)
     got_tgmm = np.asarray(jax.jit(
-        lambda a, b, o: composites.grouped_tgmm(a, b, o, output_dtype=jnp.float32)
+        lambda a, b, o: rime_gemm.grouped_tgmm(a, b, o, output_dtype=jnp.float32)
     )(a_t, b_t, offs), np.float64)
     a64, b64 = np.asarray(a_t, np.float64), np.asarray(b_t, np.float64)
     want_tgmm = np.stack([a64[2:5].T @ b64[2:5], np.zeros((16, 24)), a64[5:9].T @ b64[5:9]])
@@ -2355,7 +2363,7 @@ def test_gemm_family_and_linear_ce_carry_accurate_policy_and_overrides():
                     lambda ai, bi: gemm.gemm(ai, bi, transpose_rhs=True, out_dtype=jnp.bfloat16)
                 )(a, b)).lower(bx, bw),
                  [("rime.batched_gemm", want_acc)]),
-                ("gemv", jax.jit(lambda a, b: composites.splitk_gemv(
+                ("gemv", jax.jit(lambda a, b: rime_gemm.splitk_gemv(
                     a, b, output_dtype=jnp.bfloat16)).lower(dec_x, dec_w),
                  [("rime.splitk_gemv", want_acc)]),
                 ("scaled_dense", jax.jit(lambda a, b, bl: gemm.scaled_plan(
@@ -2376,8 +2384,8 @@ def test_gemm_family_and_linear_ce_carry_accurate_policy_and_overrides():
                 ).lower(x, w, targets),
                  [("rime.linear_ce", want_acc), ("rime.linear_ce_merge", want_acc)]),
                 ("overrides", jax.jit(lambda a, b: (
-                    composites.gemm(a, b, accurate=not want_acc, output_dtype=jnp.bfloat16),
-                    composites.splitk_gemv(a[:4], b, requested_splits=4, output_dtype=jnp.float32),
+                    rime_gemm.gemm(a, b, accurate=not want_acc, output_dtype=jnp.bfloat16),
+                    rime_gemm.splitk_gemv(a[:4], b, requested_splits=4, output_dtype=jnp.float32),
                 )).lower(x, w),
                  [("rime.gemm", not want_acc), ("rime.splitk_gemv", False)]),
             )
@@ -2438,8 +2446,8 @@ def test_every_rime_family_takes_the_runs_forms_unless_its_call_states_its_own()
                 rows_dispatch.rime_sinkhorn_bwd(scores, pulled, 4, 4, 1e-6))
 
     def stated(gate, up, query, want):
-        return (composites.swiglu(gate, up, accurate=not want),
-                composites.attention_surface(query, query, query, scale=0.125, accurate=not want)[0])
+        return (rime_rows.swiglu(gate, up, accurate=not want),
+                rime_attention.attention_surface(query, query, query, scale=0.125, accurate=not want)[0])
 
     for forms, want in (("fast", False), ("accurate", True)):
         with generation.run_precision(Numerics(forms=forms)):
