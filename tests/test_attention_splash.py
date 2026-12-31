@@ -181,6 +181,43 @@ def test_the_flash_fallback_reads_the_one_key_its_mask_leaves_under_a_constant_b
     np.testing.assert_array_equal(np.asarray(out, np.float32), np.asarray(value, np.float32))
 
 
+@pytest.mark.parametrize("read", ["its own call", "a call of nan padding"])
+def test_the_flash_fallback_reads_nothing_of_document_zero_and_lends_it_nothing(read):
+    """Row 21531: document 0 is padding, read by nothing and reading nothing. The flash fallback called on
+    its own (`attention_tpu.pallas_flash_attention`, interpreted off a TPU) over packed documents beside a
+    bias gives a padding query zeros; and a public call whose padding tokens hold NaN in their queries, keys
+    and values gives every other token the value and gradients it gives finite padding, all finite."""
+    from dew.nn.attention_tpu import pallas_flash_attention
+
+    length = 300
+    ids = packed_ids((100, 150), length=length)
+    padding = jnp.asarray(ids == 0)[:, :, None, None]
+    bias = SeparableBias(*(0.5 * jax.random.normal(key, (1, 4, length), jnp.float32)
+                           for key in jax.random.split(jax.random.key(21531), 2)))
+    operands = qkv((1, length, 4, 128), jnp.float32, seed=5)
+    if read == "its own call":
+        out = pallas_flash_attention(*operands, dense_bias(bias, length), None, causal=True,
+                                     sliding_window=None, segment_ids=jnp.asarray(ids), interpret=True)
+        assert not np.asarray(out[:, ids[0] == 0]).any()
+        return
+    cotangent = jax.random.normal(jax.random.key(4), (1, length, 4, 128), jnp.float32)
+
+    def pulled(*given):
+        def run(query, key, value):
+            return scaled_dot_product_attention(query, key, value, implementation="tpu", bias=bias,
+                                                causal=True, segment_ids=jnp.asarray(ids))
+
+        out, pull = jax.vjp(run, *given)
+        return [out, *pull(cotangent)]
+
+    finite = pulled(*operands)
+    spoiled = pulled(*(jnp.where(padding, jnp.nan, x) for x in operands))
+    live = ids[0] != 0
+    for clean, nan in zip(finite, spoiled, strict=True):
+        assert np.isfinite(np.asarray(nan)[:, live]).all()
+        np.testing.assert_array_equal(np.asarray(nan)[:, live], np.asarray(clean)[:, live])
+
+
 @on_tpu
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 @pytest.mark.parametrize("case", ORACLE_CASES)
