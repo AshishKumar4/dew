@@ -72,7 +72,7 @@ from dew import _coordination, _records
 from dew._cleanup import attempted
 from dew._coordination import Admitted, agreed, agreed_values, broadcast_from_process_zero, from_every_process
 from dew._files import is_uri, write_atomically
-from dew._interrupts import interrupts_held, interrupts_let
+from dew._interrupts import interrupts_held, interrupts_let, interrupts_let_within
 from dew._records import JSON, duration, json_value, record, share, strings
 from dew.batch import PARAMETER_ROOTS, Variables
 from dew.checkpoints import _commits, _host, _local, _planes
@@ -1241,8 +1241,14 @@ class Checkpoints:
     def path(self, step: int) -> str:
         return str(epath.Path(self.directory) / str(step))
 
-    def standing(self) -> contextlib.AbstractContextManager[None]:
-        """A scope in which this process's local saves stand as this handle lists them (`_local.kept`)."""
+    def standing[T](self, work: Callable[[], T]) -> T:
+        """`work` within a scope in which this process's local saves stand as this handle lists them
+        (`_local.kept`), the scope entered and left held and `work` alone let in (`interrupts_let_within`), so
+        no interrupt leaves its listing standing past it (the review of the swept reads' fix)."""
+        return work() if self.local_directory is None else interrupts_let_within(_local.kept(), work)
+
+    def _kept(self) -> contextlib.AbstractContextManager[None]:
+        """`standing`'s scope, for an owner that holds it so (`_step_records.chose`)."""
         return contextlib.nullcontext() if self.local_directory is None else _local.kept()
 
     def source(self, step: int) -> str:

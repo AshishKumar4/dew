@@ -145,8 +145,8 @@ def kept() -> Iterator[None]:
     (`latest`). It takes no lock itself: the first is taken where the pool lists its local saves together
     (`held`), inside that agreement, so a process refused it fails there with its peers told.
 
-    Entered and left within its owner's hold, the owner's work alone let in (`interrupts_let_within`:
-    `_standing_read`; a resume's choice, `dew.checkpoints._step_records.chose`, whose owners hold it so): an
+    Entered and left within its owner's hold, the owner's work alone let in (`Checkpoints.standing`, which
+    the read methods take; a resume's choice, `dew.checkpoints._step_records.chose`, whose owners hold it): an
     interrupt landing as a block's exit began left its count taken and its listing standing, and the
     process's next read of a handle at the same address took that listing for its own, entering no agreement
     of the pool's listing where its peers did (the review of the swept reads)."""
@@ -492,14 +492,17 @@ def made_room(checkpoints: Checkpoints, step: int) -> int:
     as a step is written each disk holds one whole step at most beside it, and the pool one it resumes from
     where the run ends before the write commits.
 
-    It lets go every listing this thread's kept reads took (`latest`), every process alike, before it moves
-    a save: its moves, and another's in the wait for them, change what they listed (the review of the swept
-    reads' fix: a move inside a kept read gave up the read's shared lock as it waited for the exclusive one,
-    and a writer that moved a save meanwhile left the listing naming it), so a read after them lists the
-    pool's saves again, with the pool."""
-    _HOLDS.listed.clear()
+    Past the pool's listing, before it moves a save, it lets go every listing this thread's kept reads took
+    (`latest`): its moves, and another's in the wait for them, change what they listed (the review of the
+    swept reads' fix: a move inside a kept read gave up the read's shared lock as it waited for the exclusive
+    one, and a writer that moved a save meanwhile left the listing naming it), so a read after them lists
+    the pool's saves again, with the pool. Let go under one hold with the listing's round, on every process
+    or on none: a process the round failed on, as one an interrupt reached before it, and its peers, keep
+    theirs, none having moved a save."""
     landed(checkpoints)
-    inventory = held(checkpoints)
+    with interrupts_held():
+        inventory = held(checkpoints)
+        _HOLDS.listed.clear()
     found = readable(checkpoints, inventory, lambda copy: copy.step <= step)
     kept = None if found is None else found.copy
 
@@ -537,7 +540,6 @@ def _standing_read[**P, T](read: Callable[Concatenate[Checkpoints, P], T]
                            ) -> Callable[Concatenate[Checkpoints, P], T]:
     @functools.wraps(read)
     def standing_read(checkpoints: Checkpoints, /, *args: P.args, **kwargs: P.kwargs) -> T:
-        return interrupts_let_within(checkpoints.standing(),
-                                     functools.partial(read, checkpoints, *args, **kwargs))
+        return checkpoints.standing(functools.partial(read, checkpoints, *args, **kwargs))
 
     return standing_read

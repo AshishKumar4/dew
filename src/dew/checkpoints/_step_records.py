@@ -130,7 +130,8 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
           ) -> Iterator[tuple[contextlib.ExitStack, Selected]]:
     """One lifetime from choosing a step (`Selected.of`, checking again the generation a build `prepared`)
     through placing its arrays, and the choice: its local saves stand as they were chosen
-    (`Checkpoints.standing`) until the scope closes, as a fit closes it once placed (`Trainer._started_fit`).
+    (`Checkpoints.standing`'s scope) until the scope closes, as a fit closes it once placed
+    (`Trainer._started_fit`).
     Nested readers borrow that scope and its choice. Entered and left within its owner's hold, the owner's
     work alone let in (`selecting`: `Trainer._fit`, `Trainer.place`; `TrainerConfig._read`; a fit closes it
     as it starts within one, `closed`), so the scope is taken, published with what lets it go, and let go
@@ -143,7 +144,7 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
         checkpoints._reading_resume = None
 
     with contextlib.ExitStack() as scope:
-        scope.enter_context(checkpoints.standing())
+        scope.enter_context(checkpoints._kept())
         selected = Selected.of(checkpoints, prepared)
         scope.callback(released)
         checkpoints._reading_resume = (selected, scope)

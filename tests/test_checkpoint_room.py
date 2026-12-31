@@ -46,7 +46,6 @@ from test_multiprocess import (
     local_flags,
 )
 
-from dew._interrupts import interrupts_let_within
 from dew.checkpoints import Checkpoints, Keep
 from dew.checkpoints._local import ASIDE
 from dew.checkpoints._room import MARGIN, need
@@ -455,10 +454,10 @@ def test_a_local_save_a_second_handle_chose_stands_whole_until_its_read_ends(tmp
 
 
 def test_a_local_save_inside_a_kept_read_lets_its_listing_go_so_the_read_after_it_lists_again(tmp_path):
-    """A kept read of a run's local saves (`Checkpoints.standing`, held as its owners hold it) names where
-    step 2's save stands, then writes step 2 again, which sets that save aside: the read after it names the
-    set-aside copy, the pool's saves listed again (the review of the swept reads' fix: a move inside a kept
-    read left its listing naming the save's old place, as a writer's move in the wait for it did)."""
+    """A kept read of a run's local saves (`Checkpoints.standing`) names where step 2's save stands, then
+    writes step 2 again, which sets that save aside: the read after it names the set-aside copy, the pool's
+    saves listed again (the review of the swept reads' fix: a move inside a kept read left its listing naming
+    the save's old place, as a writer's move in the wait for it did)."""
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
         Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
     writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "local"), local_every=1)
@@ -470,7 +469,7 @@ def test_a_local_save_inside_a_kept_read_lets_its_listing_go_so_the_read_after_i
         writer.save_local(2, dataclasses.replace(state, step=state.step + 5), None)
         return before, writer.source(2)
 
-    sources = interrupts_let_within(writer.standing(), read_around_a_save)
+    sources = writer.standing(read_around_a_save)
     writer.wait()
     assert sources == (writer.local_path, str(Path(writer.local_path) / ASIDE)), sources
 
