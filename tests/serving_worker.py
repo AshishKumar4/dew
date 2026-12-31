@@ -220,9 +220,9 @@ def mode_pooled_server(args) -> dict:
 
 
 class SlowService:
-    """The client Dew's agreements go through (`dew._coordination.coordinating_through`), a process's word
-    that it is ready to go on held until `free` is set, at most a minute, or refused once, and never
-    deleted; `waiting` while this process waits for any one's."""
+    """The client a pool's wait for its first ready process goes through (`dew._coordination.ready_through`),
+    a process's word that it is ready to go on held until `free` is set, at most a minute, or refused once,
+    and never deleted; `waiting` while this process waits for any one's."""
 
     def __init__(self, client) -> None:
         self.client, self.free = client, threading.Event()
@@ -331,10 +331,11 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     late.daemon = True
     late.start()
     submitting.start()
-    # Dew's agreements go through the slow service; JAX's client stays the session's, which its cache votes
-    # number their rounds by (`jax._src.compiler._Occurrences`): swapped on this process alone, its next vote
-    # on a program would count from one here and on from the last at its peers, each waiting for the other's.
-    with _coordination.coordinating_through(service):
+    # The server's waits for a ready process go through the slow service, every other agreement and JAX's
+    # client as they are: JAX's cache votes number their rounds by its client
+    # (`jax._src.compiler._Occurrences`), which, swapped on this process alone, would count its next vote on a
+    # program from one here and on from the last at its peers, each waiting for the other's.
+    with _coordination.ready_through(service):
         try:
             server.run()
         except RuntimeError as failure:
