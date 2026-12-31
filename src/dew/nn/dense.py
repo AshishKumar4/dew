@@ -59,7 +59,7 @@ from .kernels.formats import (
 )
 from .numerics import LowPrecision, refuse_recipe
 from .parameters import drawn_types, stored_param
-from .precision import accumulated, biased, exact_products, float32_dot_general
+from .precision import accumulated, biased, exact_products, float32_dot_general, plainly_summed
 from .sharding import contracted_alike, declared
 
 QWIX = importlib.util.find_spec("qwix") is not None
@@ -288,6 +288,20 @@ def refuse_rule(what: str, op: str) -> None:
     if _ruled(op):
         raise RuleRefused(f"{what}'s kernel is packed (a checkpoint's codes, served as they are), and a "
                           "quantization rule owns its product: load it without packed_weights")
+
+
+def trained_rule(op: str) -> bool:
+    """Whether a Qwix rule that quantizes training matches `op` at the module calling (`_ruled`), whose
+    provider then forms the product: a serving one's forms only the products it names, and none of a mixture's
+    (`ragged_dot`)."""
+    if not QWIX:
+        return False
+    from qwix import QtRule
+
+    from dew.nn.qwix_rules import qwix_rule
+
+    rule = qwix_rule(op)
+    return isinstance(rule, QtRule) and rule.weight_qtype is not None
 
 
 def _ruled(op: str = "dot_general") -> bool:
@@ -761,9 +775,11 @@ class Dense(_LinearEnvelope, nn.Dense):
             # admits its window (`Bf16Window.admitted`, as every reader of it asks), decoded for this product
             # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
             kernel = _tied_decoded(kernel, inputs)
-        if INPUT_ROWS.value is not None and isinstance(kernel, Fp8Bank):
+        if (INPUT_ROWS.value is not None and isinstance(kernel, Fp8Bank)
+                and plainly_summed(self.dot_general)):
             return self._over_codes(self._coded, inputs, kernel, INPUT_ROWS.value, fetched(bias))
-        # Else a product of FP8 rows takes a matrix (`coded_rows.rows_dot_general`).
+        # Else a product of FP8 rows takes a matrix (`coded_rows.rows_dot_general`), as a caller's own does,
+        # which may make anything of its sums.
         rounds = INPUT_ROWS.value is not None and isinstance(kernel, WORD_PACKED_FORMATS)
         if rounds or isinstance(kernel, (MxFp8Bank, Fp8Bank)):
             kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)

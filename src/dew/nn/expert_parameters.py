@@ -74,7 +74,7 @@ def expert_kernel(path: tuple[str, ...]) -> bool:
 def recipe_takes_experts(matrix: jax.Array | WideCopy | formats.PackedBank) -> bool:
     """Whether the run's low-precision recipe takes experts of `matrix`'s widths (`recipe_refusal`), in the
     experts' role `expert_projection` multiplies them in, whatever role its caller traces in: never a packed
-    bank's, its checkpoint's own codes, frozen, its product the packed one under any recipe."""
+    bank's, its checkpoint's own codes, frozen, whose product refuses the recipe (`expert_rules.ruled`)."""
     if isinstance(matrix, formats.PACKED_BANKS):
         return False
     with projection_role("experts"):

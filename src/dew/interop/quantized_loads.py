@@ -447,14 +447,10 @@ def _kernel_of(layout: WeightLayout, bank: PackedBank) -> bool:
 
 
 def _selected_columns(bank: PackedBank, columns: np.ndarray) -> PackedBank:
-    """`bank`'s output columns `columns` (indices along its width), read off each plane its width lies on
-    (`leaf_axes`), any other as it is; of a bank of shapes alone (`weights=False`), its shapes."""
-    laid = bank.leaf_axes((*(None,) * (len(bank.shape) - 1), "width"))
-
+    """`bank`'s output columns `columns` (indices along its width, `along_width`); of a bank of shapes alone
+    (`weights=False`), its shapes."""
     def selected(held: PackedBank) -> PackedBank:
-        return dataclasses.replace(held, **{
-            name: getattr(held, name)[(*(slice(None),) * axes.index("width"), columns)]
-            for name, axes in laid.items() if "width" in axes})
+        return held.along_width(lambda leaf, axis: leaf[(..., columns, *(slice(None),) * (-axis - 1))])
 
     abstract = any(isinstance(plane, jax.ShapeDtypeStruct) for plane in jax.tree.leaves(bank))
     return jax.eval_shape(selected, bank) if abstract else selected(bank)

@@ -2194,6 +2194,15 @@ class _HeadDotGeneral:
         return dataclasses.replace(self, dtype=wide), as_summed
 
 
+def plainly_summed(product: Callable[..., jax.Array] | None) -> bool:
+    """Whether a Linear's `product` (its `dot_general`, None for the layer's plain one) makes no more of its
+    operands' sums than its precision and its rounding say, so a launch over a release's codes may form them
+    in its place: Dew's own, and JAX's. A caller's own `SumsWide` states its sums, and may make anything of
+    them."""
+    return product in (None, jax.lax.dot_general, float32_dot_general) or isinstance(
+        product, (_Fp32Result, _HeadDotGeneral))
+
+
 def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None) -> _HeadDotGeneral:
     """Flax adapter for `head_product`. Use the model's compute dtype to decide bf16 rounding
     before the layer promotes operands. Otherwise use the layer's dtype at the requested precision,
