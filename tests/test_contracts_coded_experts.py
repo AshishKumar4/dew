@@ -1256,6 +1256,30 @@ def test_a_coded_layer_declaring_a_dot_algorithm_computes_it(form):
     assert len(stated) >= 3, [each.params.get('precision') for each in dots]
 
 
+def test_a_coded_layer_declaring_a_dot_algorithm_multiplies_its_rows_values_whole():
+    """A layer rounding its inputs to NVFP4 over packed banks, declaring a dot algorithm (F32_F32_F32, which
+    no launch computes), multiplies its rows' values whole, each row's scale in them (`_realized`), as it
+    does its banks' (row 21602): what its codes' products, each row's scale after its sums, compute, to
+    bfloat16's rounding of its rows."""
+    experts, width, inner, tokens = 4, 256, 256, 24
+    x, *kernels = normal_drawn(0xDEC1, (tokens, width), (experts, width, inner), (experts, width, inner),
+                               (experts, inner, width), dtype=jnp.bfloat16)(0)
+    choice = np.random.default_rng(5)
+    indices = jnp.asarray(np.stack([choice.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+    routed = jnp.asarray(choice.dirichlet(np.ones(2), tokens), jnp.float32)
+    banks = {name: {'kernel': formats.NvFp4.quantized(kernel)}
+             for name, kernel in zip(('gate_proj', 'up_proj', 'down_proj'), kernels, strict=True)}
+
+    def out(precision):
+        layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width,
+                          input_format='nvfp4', activation=Situ(GATE_CAP, UP_CAP), dtype=jnp.bfloat16,
+                          precision=precision)
+        with nn.logical_axis_rules(DEFAULT_RULES):
+            return np.asarray(layer.apply({QUANTIZATION: banks}, x, routed, indices), np.float32)
+
+    assert_rows_near(out(jax.lax.DotAlgorithmPreset.F32_F32_F32), out(None), 'declared rows', scaled=2.0**-6)
+
+
 @pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])
 def test_an_expert_layer_that_names_xla_runs_no_launch_over_its_packed_banks(form, target):
     """`implementation='xla'` names every product of an expert layer, whichever choice decides its banks'

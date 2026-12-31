@@ -19,6 +19,7 @@ from reference_error import assert_as_exact
 from dew.nn import precision, sharding
 from dew.nn.dense import QUANTIZATION, Dense
 from dew.nn.kernels import formats, gemm, generation
+from dew.nn.kernels.selection import KernelRefused
 
 
 @pytest.mark.parametrize("devices", [2, 4], ids=["whole groups a device", "groups cut by the devices"])
@@ -305,6 +306,28 @@ def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as
     grad = jax.jit(jax.shard_map(each_device, mesh=checked, in_specs=specs, out_specs=PartitionSpec(),
                                  check_vma=True))(rows, cotangent, scale, local)
     np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
+
+
+def test_a_ternary_product_declaring_half_sums_takes_them_and_its_named_launch_refuses_them():
+    """A ternary product declaring half sums (F16_F16_F16), which BitNet's integer products are not, sums the
+    operands' values as halves (row 21603): rows of 2^12 through codes of one over 256 depths pass FP16's
+    largest, by a Dense's BitNet product (its activations' int8 codes times their peak) and by `gemm`'s,
+    where their default sums are finite; a launch named for the declaration refuses it."""
+    half = jax.lax.DotAlgorithmPreset.F16_F16_F16
+    weights = formats.TernaryWeights.of(jnp.ones((256, 64), jnp.float32), scale=1.0)
+    rows = jnp.full((4, 256), 2.0 ** 12, jnp.float32)
+    for declared, finite in ((None, True), (half, False)):
+        layer = Dense(64, dtype=jnp.float32, use_bias=False, precision=declared)
+        bitnet = layer.apply({QUANTIZATION: {"kernel": weights}}, rows)
+        product = gemm.gemm(rows, weights, out_dtype=jnp.float32, precision=declared)
+        for out in (bitnet, product):
+            held = np.isfinite(np.asarray(out))
+            assert held.all() if finite else not held.any(), (declared, out)
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"),
+          pytest.raises(KernelRefused) as refused):
+        jax.eval_shape(lambda x: gemm.ternary_weight_product(x, weights, precision=half), rows)
+    assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
+        "grouped_matmul", "rime", "precision")
 
 
 @pytest.mark.parametrize("use_bias", [False, True], ids=["no bias", "bias"])

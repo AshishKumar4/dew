@@ -11,13 +11,15 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax.typing import PrecisionLike
 
 from dew._rime.composites import packing
-from dew.nn import precision
+from dew.nn import precision as arithmetic
 from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
 from dew.nn.kernels import gemm, gemm_words
 from dew.nn.kernels._gemm.factored import factored
 from dew.nn.kernels.formats import TERNARY_GROUP, TernaryWeights, scale_factor, ternary_code_value
+from dew.nn.kernels.product import packed_declared
 from dew.nn.sharding import launched_whole
 
 TERNARY_WEIGHT_ROW = "ledger 1464"
@@ -51,19 +53,24 @@ def _quantize_activations_peak(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     peak = jnp.max(jnp.abs(x_f32), axis=-1, initial=0.0)
     safe_peak = jnp.where(peak > 0, peak, jnp.float32(1.0))
     # IEEE quotients, as BitNet divides each row by its peak: a code on a rounding boundary is its own.
-    normalized = precision.correctly_rounded_divide(x_f32, safe_peak[..., None])
+    normalized = arithmetic.correctly_rounded_divide(x_f32, safe_peak[..., None])
     quantized = jnp.clip(jnp.round(normalized * jnp.float32(127.0)), jnp.float32(-128.0), jnp.float32(127.0))
     return quantized.astype(jnp.bfloat16), peak
 
 
 def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes: jax.Array | None = None, *,
-                           quantize_activations: bool = True, out_dtype=None,
+                           quantize_activations: bool = True, out_dtype=None, precision: PrecisionLike = None,
                            interpret_on_cpu: bool = False) -> jax.Array:
     """BitNet b1.58 `lhs @ weights` for 2-bit packed ternary `weights` (`formats.TernaryWeights`, row 1464):
     optionally quantizes `lhs` per token to int8 (`quantize_activations=True`, STE gradient w.r.t. `lhs`),
     reads the uint32 ternary words where they lie on Rime's GEMM into exact bf16 `{-1, 0, +1}` where it takes
     the call (`TERNARY_WEIGHT`), accumulates exact integer products in fp32, applies `(peak / 127) *
-    weights.scale` via `precision.twice_scaled`, and rounds once to `out_dtype`."""
+    weights.scale` via `dew.nn.precision.twice_scaled`, and rounds once to `out_dtype`. A `precision`
+    declaring another arithmetic than the codes' (a dot algorithm stated, `product.packed_declared`)
+    multiplies the operands' values under it (`_declared_product`), which Rime's read, named for it,
+    refuses."""
+    out_dtype = lhs.dtype if out_dtype is None else out_dtype
+    declared = packed_declared(precision, out_dtype)
     # Whole as its launch reads its operands, the rows and the words: the scale multiplies its product
     # after it (`factored`), placed as it is. The words held as given across the product's derivative, grouped
     # in it (`gemm_words.word_packed_rules`): a scan over layers forwards them, where it stacked each step's
@@ -71,7 +78,11 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     dense, words, sizes, bank, rime = gemm_words.word_packed(
         TERNARY_WEIGHT, TERNARY_READ, weights, lhs, group_sizes,
         jax.ShapeDtypeStruct((), jnp.float32), lambda words, sizes: launched_whole(lhs, words, sizes),
-        name="ternary_weight_product", interpret_on_cpu=interpret_on_cpu)
+        name="ternary_weight_product", interpret_on_cpu=interpret_on_cpu, declared=declared)
+    if declared is not None:
+        return _declared_product(lhs, weights, None if dense else sizes,
+                                 quantize_activations=quantize_activations, out_dtype=out_dtype,
+                                 precision=precision)
     if rime:
         # The bank's scale a host constant, one, its product unscaled: its rules close over no array a trace
         # makes (a closure's arrays key its bound spans, `derivatives.bind`).
@@ -94,14 +105,14 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     scale_f32 = jnp.asarray(weights.scale, jnp.float32)
     if not quantize_activations:
         scaled = factored(run, operands, factor_of(scale_f32), lhs)
-        return scaled.astype(lhs.dtype if out_dtype is None else out_dtype)
+        return scaled.astype(out_dtype)
 
     def ste_value(a: jax.Array, s: jax.Array) -> tuple[jax.Array, jax.Array]:
         x_q, peak = _quantize_activations_peak(a)
         # IEEE quotients by 127, as BitNet divides, where XLA multiplies by the constant's rounded reciprocal.
-        prod = precision.correctly_rounded_divide(run(x_q, *operands), jnp.float32(127.0))
+        prod = arithmetic.correctly_rounded_divide(run(x_q, *operands), jnp.float32(127.0))
         factor = jnp.broadcast_to(factor_of(s), prod.shape)
-        return precision.twice_scaled(prod, peak[:, None], factor), prod
+        return arithmetic.twice_scaled(prod, peak[:, None], factor), prod
 
     def ste_derivative(primals, tangents, value):
         a, s = primals
@@ -114,4 +125,22 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
 
     ste_scaled = contracted("test_a_ternary_weight_product_holds_every_order")(
         surrogate(ste_value, ste_derivative))
-    return ste_scaled(lhs, scale_f32)[0].astype(lhs.dtype if out_dtype is None else out_dtype)
+    return ste_scaled(lhs, scale_f32)[0].astype(out_dtype)
+
+
+def _declared_product(lhs: jax.Array, weights: TernaryWeights, group_sizes: jax.Array | None, *,
+                      quantize_activations: bool, out_dtype, precision: PrecisionLike) -> jax.Array:
+    """`ternary_weight_product` under a declared arithmetic: the rows' values (each token's int8 codes times
+    its peak over 127 where its activations are quantized, the rounding passed straight through) times the
+    matrix's (`quantization.packed_values`: each code times its scale), the ordinary product under the
+    declaration, its transpose too."""
+    from dew.quantization import packed_values
+
+    rows = lhs.astype(jnp.float32)
+    if quantize_activations:
+        codes, peak = _quantize_activations_peak(lhs)
+        held = codes.astype(jnp.float32) * arithmetic.correctly_rounded_divide(
+            peak, jnp.float32(127.0))[:, None]
+        rows = rows + jax.lax.stop_gradient(held - rows)
+    return gemm.gemm(rows, packed_values(weights), group_sizes, compute=jnp.float32, out_dtype=out_dtype,
+                     precision=precision)

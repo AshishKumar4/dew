@@ -629,8 +629,8 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
     """`gemm` of a word-packed weight matrix (`NvFp4`, `TernaryWeights`: its fp32 sums times its scale,
     frozen; `Bf16Window`: decoded fp32 sums), its epilogue on them in XLA before the one rounding, its rows
     scattered as any, one output; none of `refused` (a transposed matrix, a prologue, its side operands, a
-    pair, several outputs) given. An NVFP4 matrix's product is the one the call's `precision` declares
-    (`nvfp4_product`)."""
+    pair, several outputs) given. Each product is the one the call's `precision` declares
+    (`product.packed_declared`)."""
     if not _packed_takes(refused):
         raise ValueError("a packed matrix's product takes no prologue, pair, transposed matrix or several "
                          "outputs")
@@ -639,13 +639,14 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
                                precision=precision, interpret_on_cpu=interpret_on_cpu)
     elif isinstance(matrix, Bf16Window):
         # A window reaches here only where it takes the call, gather and layer none (`_window_served`).
-        summed = window_product(lhs, matrix, group_sizes, out_dtype=jnp.float32,
+        summed = window_product(lhs, matrix, group_sizes, out_dtype=jnp.float32, precision=precision,
                                 interpret_on_cpu=interpret_on_cpu)
     elif isinstance(matrix, TernaryWeights):
         if gather is not None or layer is not None:
             raise ValueError(f"{type(matrix).__name__} product in gemm does not take gather or layer")
         summed = ternary_weight_product(lhs, matrix, group_sizes, quantize_activations=False,
-                                        out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
+                                        out_dtype=jnp.float32, precision=precision,
+                                        interpret_on_cpu=interpret_on_cpu)
     else:
         raise TypeError(f"unsupported packed format in _packed_gemm: {type(matrix).__name__}")
     if epilogue.fn is not None:
@@ -698,15 +699,13 @@ def _decoded_for(matrix, rows: jax.Array) -> jax.Array:
 
 
 def decoded_product(rows: jax.Array, matrix, group_sizes: jax.Array | None,
-                    gather: jax.Array | None = None, *, interpret_on_cpu: bool,
-                    precision: PrecisionLike = jax.lax.Precision.DEFAULT) -> jax.Array:
+                    gather: jax.Array | None = None, *, interpret_on_cpu: bool) -> jax.Array:
     """A packed matrix's portable product: bf16 `rows` (`gather`'s where given, read where they lie) times
     the packed `matrix` decoded here, so a derivative holds it packed (row 14220; grouped by `group_sizes`,
-    or dense), each product exact and summed in fp32, or as a declared `precision` states. The product reads
-    its values K-major, as they are decoded: decoded depth-major, every call past a decode's rows wrote its
-    whole bank turned."""
+    or dense), each product exact and summed in fp32. The product reads its values K-major, as they are
+    decoded: decoded depth-major, every call past a decode's rows wrote its whole bank turned."""
     summed = gemm(rows, _decoded_for(matrix, rows), group_sizes, transpose_rhs=True, out_dtype=jnp.float32,
-                  precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather)
+                  precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=interpret_on_cpu, gather=gather)
     assert isinstance(summed, jax.Array), "an unpaired product has one output"
     return summed
 
@@ -1136,8 +1135,9 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     4861) read at that layer in place, as `gemm` reads a stacked matrix's (`gemm`'s `layer`): the packed
     kernel's groups read the layer's matrices from its first where they lie in the stack, no slice of it made,
     and elsewhere the layer's bank alone is decoded. A product `precision` declares otherwise (a dot
-    algorithm stated, `packed_declared`) is the decoded matrix's under that declaration, the same factor
-    applied to its sums; the packed kernel, which does not compute it, refuses it."""
+    algorithm stated, `packed_declared`) is the ordinary product of the rows and the matrix's values, its
+    tensor scale in them, under that declaration; the packed kernel, which does not compute it, refuses
+    it."""
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
     matrix, group_sizes, layer = _packed_groups(matrix, group_sizes, layer)
@@ -1155,13 +1155,20 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
             _packed, interpret=interpret_on_cpu, dense=case.dense, launch=case.packed[0])
         operands = (words, scales, sizes, gather, first)
         held = lhs if not past else jnp.pad(lhs, ((0, 0), (0, past)))
+    elif case.declared is not None:
+        # The declared arithmetic's operands are the rows as given and the matrix's values, its tensor scale
+        # and the decode's owed 2^8 in them (`quantization.packed_values`), frozen: the ordinary product under
+        # the declaration, its transpose too, no factor after its sums.
+        from dew.quantization import packed_values
+
+        return gemm(lhs, jax.lax.stop_gradient(packed_values(bank)), _packed_sizes(group_sizes, gather),
+                    compute=jnp.float32, out_dtype=out_dtype, precision=precision, gather=gather,
+                    interpret_on_cpu=interpret_on_cpu)
     else:
         held = lhs
         # Each product of two bfloat16 values is exact in fp32, so the default precision is the exact
-        # product's, whatever precision the program defaults to (`decoded_product`, the bank decoded in it);
-        # a declared algorithm the call's own.
-        product = functools.partial(decoded_product, interpret_on_cpu=interpret_on_cpu, precision=(
-            jax.lax.Precision.DEFAULT if case.declared is None else precision))
+        # product's, whatever precision the program defaults to (`decoded_product`, the bank decoded in it).
+        product = functools.partial(decoded_product, interpret_on_cpu=interpret_on_cpu)
         operands = (bank, _packed_sizes(group_sizes, gather), gather)
     # The frozen tensor scale (a matrix's, its columns', a group's: each row its group's, in `factored`) and
     # the owed 2^8.
