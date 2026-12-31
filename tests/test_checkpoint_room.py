@@ -790,13 +790,26 @@ def test_an_interrupt_in_a_local_save_leaves_each_write_in_flight_for_the_next_w
         tmp_path, mode):
     """Two processes saving a local step, an interrupt arriving on process 0 as the save settles the step
     before it, still in flight (`write_settling`), or past its room's agreement (`write_submitting`): the
-    save ends in that agreement on both, the write in flight (the step before, or the save's own, begun on
-    process 1 alone) stays registered on both, and a wait then drains it on both, the pool reading the first
-    step (the review of the swept reads' fix: each was let go unregistered, and no wait drained it)."""
+    save ends in that agreement on both, the write before it stays registered on both, and a wait drains it
+    on both; the save's own begins on neither, its admission cancelled; the pool reads the first step (the
+    review of the swept reads' fix: the step before was let go as its settling began, and the save's own
+    began on process 1 alone as process 0 cancelled)."""
+    settling = mode == "write_settling"
     reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
     assert reports == [
-        {"raised": "KeyboardInterrupt", "registered": True, "drained": True, "first": True},
-        {"raised": "PeerCancelled", "registered": True, "drained": True, "first": True}], reports
+        {"raised": "KeyboardInterrupt", "registered": settling, "drained": True, "first": True},
+        {"raised": "PeerCancelled", "registered": settling, "drained": True, "first": True}], reports
+
+
+@pytest.mark.distributed
+def test_an_interrupt_arriving_as_a_waits_settling_round_passes_lands_past_its_write_let_go(tmp_path):
+    """Two processes waiting for a local step, an interrupt arriving on process 0 at the round that settles
+    it, which passes: it lands past the round, the write let go on both, so both wait again together and read
+    the step (the review of the swept reads' fix: it landed before process 0 let its write go, which process
+    1 had, and process 0's next wait met no peer)."""
+    settled = run_pool("settled_interrupt", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert settled == [{"raised": "KeyboardInterrupt", "in_flight": False, "first": True},
+                       {"raised": None, "in_flight": False, "first": True}], settled
 
 
 @pytest.mark.distributed

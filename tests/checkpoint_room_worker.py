@@ -602,10 +602,10 @@ def write_interrupt(args) -> dict:
     """Two processes, each with a local directory of its own, copying a step and, with that write still in
     flight, the next, an interrupt arriving on process 0 as the second save settles the first (`landed`), or,
     the first waited for, as the second's room is agreed: it lands in that save's next agreement. Reports what
-    each process's save raised, whether the write in flight then (the first's, or the second's own) stands
-    registered for a wait, and, once a wait drained it on every process, whether the pool reads the first
-    step (the review of the swept reads' fix: the first was let go as its settling began, and the second
-    begun on one process as the other cancelled its round, each unregistered, so no wait drained it)."""
+    each process's save raised, whether a write stands registered in flight then (the first's; none of the
+    second, which no process began, its admission cancelled), and, once a wait drained it on every process,
+    whether the pool reads the first step (the review of the swept reads' fix: the first was let go as its
+    settling began, and the second began on one process as the other cancelled its round)."""
     import dataclasses
     import signal
 
@@ -651,10 +651,65 @@ def write_interrupt(args) -> dict:
     finally:
         _local.agreed_values, _local.agreed = agreed_values, agreed
     unlanded = checkpoints._local_unlanded
-    registered = unlanded is not None and unlanded.step == (first if settling else first + 1)
+    registered = unlanded is not None and unlanded.step == first
     checkpoints.wait()
     report = {"raised": raised, "registered": registered, "drained": checkpoints._local_unlanded is None,
               "first": checkpoints.latest == first}
+    checkpoints.close()
+    return report
+
+
+def settled_interrupt(args) -> dict:
+    """Two processes, each with a local directory of its own, copying a step and waiting for it, process 1
+    three seconds late: an interrupt arrives on process 0 as it waits at the round that settles the write,
+    which goes on to pass, and lands past it. Reports what each first wait raised, whether a write stands in
+    flight after it, and whether a second wait on both then reads the step (the review of the swept reads'
+    fix: it landed before process 0 let its write go, which process 1 had, and process 0's next wait met no
+    peer)."""
+    import os
+    import signal
+    import sys
+    import time
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.checkpoints import Checkpoints
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    def settling() -> bool:
+        frame = sys._current_frames().get(threading.main_thread().ident)
+        while frame is not None:
+            if frame.f_code.co_name == "_round" and frame.f_locals.get("phase") == "the local save in flight":
+                return True
+            frame = frame.f_back
+        return False
+
+    def interrupting() -> None:
+        while not settling():
+            time.sleep(0.01)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints = Checkpoints(str(args.out.parent / "run"), local_every=1,
+                              local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+    first = int(state.step)
+    checkpoints.save_local(first, state, None)
+    if jax.process_index() == 0:
+        threading.Thread(target=interrupting, daemon=True).start()
+    else:
+        time.sleep(3)
+    raised = None
+    try:
+        checkpoints.wait()
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    in_flight = checkpoints._local_unlanded is not None
+    checkpoints.wait()
+    report = {"raised": raised, "in_flight": in_flight, "first": checkpoints.latest == first}
     checkpoints.close()
     return report
 
@@ -876,6 +931,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "interrupted_deletion": interrupted_deletion, "replica_local": replica_local,
          "late_interrupt": late_interrupt, "cut_commit": cut_commit, "room_interrupt": room_interrupt,
          "write_settling": write_interrupt, "write_submitting": write_interrupt,
+         "settled_interrupt": settled_interrupt,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 
