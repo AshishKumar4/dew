@@ -503,6 +503,7 @@ def products_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct,
     convolution's, a recurrence's chunks', a rows composite's none)."""
     from dew.nn.flops import traced_flops
 
+    jax.monitoring.record_event("/dew/composite/products_work")
     flops = traced_flops(functools.partial(decomposition, **attrs), *operands)
     return Work(flops, flops, bounded=False)
 

@@ -92,11 +92,11 @@ import dew
 from dew._devices import APPLIED, run_flag, xla_flag
 
 print(json.dumps([os.environ.get(APPLIED, ""), run_flag("xla_cpu_experimental_ynn_fusion_type"),
-                  xla_flag("xla_gpu_enable_command_buffer"), run_flag("xla_gpu_enable_libnvjitlink"),
-                  xla_flag("xla_gpu_enable_libnvjitlink")]))
+                  xla_flag("xla_gpu_enable_command_buffer"), run_flag("xla_gpu_enable_command_buffer"),
+                  run_flag("xla_gpu_enable_libnvjitlink"), xla_flag("xla_gpu_enable_libnvjitlink")]))
 """
 """A fresh process importing Dew under the XLA_FLAGS it is given, then telling which policy flags its import
-appended and what the run itself named for YNNPACK's routes."""
+appended and what the run itself named for YNNPACK's routes and CUDA graph loops."""
 
 
 YNN_DEFAULT = "--xla_cpu_experimental_ynn_fusion_type=-individual_dot"
@@ -106,34 +106,63 @@ YNN_DEFAULT = "--xla_cpu_experimental_ynn_fusion_type=-individual_dot"
 @pytest.mark.parametrize(("given", "applied", "named"), [
     ("", "xla_allow_excess_precision xla_cpu_experimental_ynn_fusion_type xla_gpu_enable_libnvjitlink", None),
     (YNN_DEFAULT, "xla_allow_excess_precision", "-individual_dot")])
-def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, applied, named):
+def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, applied, named, tmp_path):
     """`import dew` names in the environment the policy flags it appended to XLA_FLAGS itself
     (`dew._devices.APPLIED`), which a program's compiler options may take over (`run_flag`); a run that named
     one before importing Dew, Dew's own value though it is, keeps it its own (the pin's confirm review: an
     identical flag a caller exported read as Dew's, and a program's options turned every YNNPACK fusion
-    off)."""
-    # Enable CUDA graph loop capture by default when a CUDA plugin is present (and not opening a TPU),
-    # while preserving any explicit caller command-buffer setting (row 21577).
+    off). CUDA graph loop capture (`+WHILE`) applies only when opening XLA CUDA (`opens_cuda`), records its
+    provenance in `APPLIED` so child processes distinguish it from an explicit pin, and stays off under
+    `JAX_PLATFORMS=cpu`, `rime_cuda,cpu`, or `tpu` (rows 21577, 21637)."""
     from dew._devices import cuda_plugin
 
-    loops = "-WHILE" if given else ("+WHILE" if cuda_plugin() else None)
+    py_paths = [str(ROOT / "src")]
+    if not cuda_plugin():
+        stub = tmp_path / "jax_plugins" / "xla_cuda12"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text("")
+        py_paths.append(str(tmp_path))
+    if existing := os.environ.get("PYTHONPATH"):
+        py_paths.append(existing)
+    loops = "+WHILE"
+    loops_run = "+WHILE" if given else None
+    want_applied = (
+        " ".join(sorted({*applied.split(), "xla_gpu_enable_command_buffer"})) if not given else applied)
     flags = (f"{given} --xla_gpu_enable_command_buffer={loops} --xla_gpu_enable_libnvjitlink=true"
              if given else given)
-    env = {**os.environ, "XLA_FLAGS": flags,
-           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
+    env = {**os.environ, "XLA_FLAGS": flags, "PYTHONPATH": os.pathsep.join(py_paths)}
     env.pop("DEW_XLA_POLICY_APPLIED", None)
     env.pop("JAX_PLATFORMS", None)
+    env.pop("CUDA_VISIBLE_DEVICES", None)
     done = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True, env=env,
                           cwd=ROOT, check=False)
     assert done.returncode == 0, done.stderr
     provider = ("true", "true") if given else (None, "false")
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == [applied, named, loops, *provider]
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == [
+        want_applied, named, loops, loops_run, *provider]
     if not given:
-        tpu_env = {**env, "JAX_PLATFORMS": "tpu"}
-        tpu_done = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True,
-                                  env=tpu_env, cwd=ROOT, check=False)
-        assert tpu_done.returncode == 0, tpu_done.stderr
-        assert json.loads(tpu_done.stdout.strip().splitlines()[-1])[2] is None
+        for override in (
+            {"JAX_PLATFORMS": "cpu"},
+            {"JAX_PLATFORMS": "rime_cuda,cpu"},
+            {"JAX_PLATFORMS": "tpu"},
+            {"CUDA_VISIBLE_DEVICES": ""},
+            {"CUDA_VISIBLE_DEVICES": "-1"},
+        ):
+            child = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True,
+                                   env={**env, **override}, cwd=ROOT, check=False)
+            assert child.returncode == 0, (override, child.stderr)
+            got = json.loads(child.stdout.strip().splitlines()[-1])
+            assert got[0] == applied and got[2] is None and got[3] is None, (override, got)
+        # Inheriting Dew's own `+WHILE` + `APPLIED` into a TPU child still reads `run_flag(...) is None`.
+        inherited = {
+            **env, "JAX_PLATFORMS": "tpu",
+            "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE",
+            "DEW_XLA_POLICY_APPLIED": "xla_gpu_enable_command_buffer",
+        }
+        child = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True,
+                               env=inherited, cwd=ROOT, check=False)
+        assert child.returncode == 0, child.stderr
+        assert json.loads(child.stdout.strip().splitlines()[-1])[3] is None
 
 
 DISPATCH = """

@@ -113,7 +113,7 @@ REVIEWED = {
         "dew._annotations:_followed:sys.modules", "dew._annotations:_imports:sys.modules",
         "dew._cache:qwix_module:sys.modules", "dew._devices:_seen:sys.modules",
         "dew._devices:backend_open:sys.modules", "dew._devices:flags_hold:sys.modules",
-        "dew._devices:opens_tpu:sys.modules", "dew._code:_tied:sys.modules",
+        "dew._devices:_platform_env:sys.modules", "dew._code:_tied:sys.modules",
         "dew._sources:file_of:sys.modules", "dew._sources:function_reads:sys.modules",
         "dew._imported:_found:sys.modules", "dew._imported:folders:sys.modules",
         "dew._imported:imported_code:sys.modules", "dew._imported:proves:sys.modules",

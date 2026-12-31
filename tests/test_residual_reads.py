@@ -368,6 +368,37 @@ def _check_explicit_sequence_lane_dots():
             max_f32 = max((math.prod(iv.shape) * 4 for iv in intervals if iv.dtype == "f32"), default=0)
             assert 0 < max_f32 <= budget, (n_lanes, max_f32, budget)
 
+    # Mixed Auto-FSDP + Explicit-sequence mesh: `manual_map(..., over=tuple(sorted(lead_axes)))` must map
+    # only Explicit `sequence` so Auto `fsdp` batch sharding stays partitioned rather than replicated (21636).
+    mixed_devices = np.array(generation.compile_only_gpus("sm103", 4, 268 << 30)).reshape(2, 2)
+    mixed_mesh = Mesh(mixed_devices, ("fsdp", "sequence"), axis_types=(AxisType.Auto, AxisType.Explicit))
+    lanes_mix = jax.ShapeDtypeStruct(
+        (1, 2, 16384, 2048), jnp.bfloat16,
+        sharding=NamedSharding(mixed_mesh, PartitionSpec(None, "fsdp", "sequence", None)))
+    queries_mix = jax.ShapeDtypeStruct(
+        (1, 5, 2048), jnp.float32, sharding=NamedSharding(mixed_mesh, PartitionSpec()))
+    with jax.set_mesh(mixed_mesh), generation.assumed("sm103"):
+        def _mixed_loss(l_in, q_in):
+            return jnp.sum(pass_rules._lane_dots(l_in, q_in, 1e-6))
+
+        mix_fwd = jax.make_jaxpr(lambda l_in, q_in: pass_rules._lane_dots(l_in, q_in, 1e-6))(
+            lanes_mix, queries_mix)
+        mix_bwd = jax.make_jaxpr(jax.value_and_grad(_mixed_loss, argnums=(0, 1)))(lanes_mix, queries_mix)
+        for kind, jaxpr in (("fwd", mix_fwd.jaxpr), ("bwd", mix_bwd.jaxpr)):
+            smaps = [eq for eq in programs.equations(jaxpr) if eq.primitive.name == "shard_map"]
+            assert smaps and all(eq.params["newly_manual_axes"] == frozenset({"sequence"})
+                                 for eq in smaps), (
+                kind, [eq.params["newly_manual_axes"] for eq in smaps])
+        mix_comp = jax.jit(jax.value_and_grad(_mixed_loss, argnums=(0, 1))).lower(
+            lanes_mix, queries_mix).compile()
+        # Local `lanes` shard per device is `[1, 1, 8192, 2048]` (16,777,216 elems), never `[1, 2, ...]`.
+        mix_ivs = assignment_of(mix_comp).intervals()
+        assert mix_ivs
+        bf16_max = max((math.prod(iv.shape) for iv in mix_ivs if iv.dtype == "bf16"), default=0)
+        assert bf16_max <= 1 * 1 * 8192 * 2048, (bf16_max, 1 * 1 * 8192 * 2048)
+        f32_max = max((math.prod(iv.shape) * 4 for iv in mix_ivs if iv.dtype == "f32"), default=0)
+        assert 0 < f32_max <= budget, (f32_max, budget)
+
     cpu_mesh = Mesh(np.array(jax.devices()[:2]), ("sequence",), axis_types=(AxisType.Explicit,))
     rng = np.random.default_rng(16710)
     for n_lanes in (1, 2):

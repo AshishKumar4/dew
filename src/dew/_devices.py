@@ -232,10 +232,18 @@ def run_flag(name: str) -> str | None:
     (`dew.nn.kernels.options.compiler_options`), where a flag the run named wins, though it is Dew's own
     value."""
     value = xla_flag(name)
-    policy = _POLICY.get(name)
+    policy = _POLICY.get(name) or _CUDA_POLICY.get(name)
     applied = (name in (_environment.read(APPLIED) or "").split() and policy is not None
                and _xla_flags.flag(policy, name) == value)
     return None if value is None or applied else value
+
+
+def _apply_policy(policy: Mapping[str, str]) -> None:
+    """Append each unset flag in `policy` to `XLA_FLAGS` and record its provenance in `APPLIED`."""
+    for name, setting in policy.items():
+        if xla_flag(name) is None:
+            apply_xla_flags(setting)
+            os.environ[APPLIED] = " ".join(sorted({*(_environment.read(APPLIED) or "").split(), name}))
 
 
 def keep_roundings() -> None:
@@ -252,10 +260,7 @@ def keep_roundings() -> None:
                 "Dew was imported after the JAX backend opened; its compiler defaults cannot take effect. "
                 "Restart with XLA_FLAGS='%s' set before importing JAX.", " ".join(_POLICY.values()))
         return
-    for name, setting in _POLICY.items():
-        if xla_flag(name) is None:
-            apply_xla_flags(setting)
-            os.environ[APPLIED] = " ".join(sorted({*(_environment.read(APPLIED) or "").split(), name}))
+    _apply_policy(_POLICY)
 
 
 # Dew's departures from XLA's defaults, each applied by `keep_roundings` only where
@@ -270,10 +275,13 @@ _POLICY = {
     # The producer and consumers then spill despite fitting in the block's register pool.
     "xla_gpu_enable_libnvjitlink": "--xla_gpu_enable_libnvjitlink=false",
 }
+_CUDA_POLICY = {
+    "xla_gpu_enable_command_buffer": "--xla_gpu_enable_command_buffer=+WHILE",
+}
 APPLIED = "DEW_XLA_POLICY_APPLIED"
-"""The names of the `_POLICY` flags `keep_roundings` appended to XLA_FLAGS itself, in the environment its
-process's children inherit with them: which of XLA_FLAGS' settings are Dew's defaults (`run_flag`), and which
-the run named, a caller's though it names Dew's value."""
+"""The names of the `_POLICY` / `_CUDA_POLICY` flags `keep_roundings` or `graph_loops` appended to XLA_FLAGS
+itself, in the environment its process's children inherit with them: which of XLA_FLAGS' settings are Dew's
+defaults (`run_flag`), and which the run named, a caller's though it names Dew's value."""
 
 
 def backend_open() -> bool:
@@ -284,25 +292,39 @@ def backend_open() -> bool:
     return bridge is not None and bridge.backends_are_initialized()
 
 
+def _platform_env() -> Mapping[str, str]:
+    """Process environment with `JAX_PLATFORMS` overlaid by JAX's live `jax_platforms` when imported."""
+    jax = sys.modules.get("jax")
+    if jax is None or jax.config.jax_platforms == os.environ.get("JAX_PLATFORMS"):
+        return os.environ
+    return {**os.environ, "JAX_PLATFORMS": jax.config.jax_platforms or ""}
+
+
 def opens_tpu() -> bool:
-    """Whether this process's JAX backend will be a TPU's: its platforms name `tpu` (JAX's live
-    `jax_platforms` where JAX is imported, else `JAX_PLATFORMS`), or name none on a Cloud TPU VM
-    (`cloud_tpu_vm`), where JAX opens the TPU. A CPU process compiling for compile-only GPUs opens none."""
+    """Whether this process's JAX backend will be a TPU's: its platforms name `tpu` (`_platform_env`),
+    or name none on a Cloud TPU VM (`cloud_tpu_vm`), where JAX opens the TPU. A CPU process compiling for
+    compile-only GPUs opens none."""
     from dew.clusters import cloud_tpu_vm
 
-    jax = sys.modules.get("jax")
-    named = named_platforms(jax.config.jax_platforms if jax is not None else os.environ.get("JAX_PLATFORMS"))
+    named = named_platforms(_platform_env().get("JAX_PLATFORMS"))
     return "tpu" in named if named else cloud_tpu_vm(os.environ)
+
+
+def opens_cuda() -> bool:
+    """Whether this process's JAX backend will open XLA's CUDA plugin: the CUDA plugin is installed, the
+    process is not opening a TPU (`opens_tpu`), and the live platform and visibility policy leaves XLA's CUDA
+    backend open (`runs_on_gpu(..., XLA_GPU_PLATFORMS)`)."""
+    return cuda_plugin() and not opens_tpu() and runs_on_gpu(_platform_env(), XLA_GPU_PLATFORMS)
 
 
 def graph_loops() -> None:
     """Have XLA's GPU compiler run a while loop as a CUDA command buffer's node (`WHILE` beside XLA's default
-    kinds), unless the run named the kinds or a TPU opens (`opens_tpu`): outside one, each trip's predicate is
-    read back to the host before the next trip launches, the GPU idle meanwhile (row 15421, row 21577).
-    `import dew` applies it before the backend opens, as `keep_roundings`."""
-    name = "xla_gpu_enable_command_buffer"
-    if not backend_open() and cuda_plugin() and not opens_tpu() and xla_flag(name) is None:
-        apply_xla_flags(f"--{name}=+WHILE")
+    kinds) when opening XLA's CUDA backend (`opens_cuda`), unless the run named the kinds: outside one, each
+    trip's predicate is read back to the host before the next trip launches, the GPU idle meanwhile
+    (row 15421, row 21577). Records provenance in `APPLIED` so child processes distinguish Dew's default from
+    an explicit user pin."""
+    if not backend_open() and opens_cuda():
+        _apply_policy(_CUDA_POLICY)
 
 
 ASYNC_DISPATCH = "PJRT_GPU_ENABLE_ASYNC_DISPATCH"

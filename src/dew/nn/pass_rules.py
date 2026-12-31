@@ -1312,12 +1312,15 @@ def _lane_dots(lanes: jax.Array, queries: jax.Array, eps: float, *,
         q_placed = explicit_placement(jax.typeof(queries))
         q_axes = set() if q_placed is None else set(spec_axes(q_placed.spec))
         if lead_axes and parts[0] is None and parts[-1] is None and lead_axes.isdisjoint(q_axes):
-            q_spec = jax.sharding.PartitionSpec() if q_placed is None else q_placed.spec
+            from .sharding import mapped_part
+
+            q_spec = (jax.sharding.PartitionSpec() if q_placed is None
+                      else mapped_part(q_placed.spec, lead_axes))
             lane_spec = jax.sharding.PartitionSpec(None, *lead_parts, None)
             out_spec = jax.sharding.PartitionSpec(*lead_parts, None, None)
             return manual_map(
                 lambda l_loc, q_loc: _local_lane_dots(l_loc, q_loc, eps, chunk_bytes=chunk_bytes),
-                (lane_spec, q_spec), out_spec,
+                (lane_spec, q_spec), out_spec, over=tuple(sorted(lead_axes)),
             )(lanes, queries)
     return _local_lane_dots(lanes, queries, eps, chunk_bytes=chunk_bytes)
 
