@@ -167,11 +167,11 @@ def _attend_pulled(saved: tuple, operands: tuple, dout: jax.Array, live: tuple[i
 
 
 _attend = bind(Statement("test_a_quantized_attention_holds_every_order", meaning=_straight_through),
-               Realization(_attending, kind=KernelGlue(), pulled=_attend_pulled, intercepted=False))
+               Realization(_attending, kind=KernelGlue(), pulled=_attend_pulled))
 """Rime's quantized forward (`_attending`), its derivatives, every order, Qwix's straight-through rule's
 (`_straight_through`), its first-order reverse that rule's pullback (`_attend_pulled`), each traced with
-Qwix's dispatch suspended wherever JAX traces it (`Realization.intercepted`): its products are no model's
-for a rule to quantize."""
+Qwix's dispatch suspended as its call was (`attend`'s `unintercepted`, which every rule of the call carries
+wherever JAX traces it, `dew.nn.derivatives._InContext`)."""
 
 
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, *,
