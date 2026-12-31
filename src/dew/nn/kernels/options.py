@@ -1487,9 +1487,9 @@ class OuterProgram:
         owning its reservation (`_reserved`), reserved with interrupts held: its compile let in, a failure
         there letting the reservation go, and its settling held whole (row 20854's review)."""
         while True:
-            # Its facts' answers now beside them, so a variant traced under other answers is kept beside it.
+            # Beside its facts' answers now (refusals' the snapshot's): one traced under others is kept too.
             held = self._kept.get(key, ())
-            reserved = key, snapshot, _facts.answered(held[0].reads) if held else None
+            reserved = key, snapshot, _facts.answered(held[0].checked[1]) if held else None
             with interrupts_held():
                 pending, owner = self._reserved(reserved)
                 if owner:
