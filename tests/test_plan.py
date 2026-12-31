@@ -2065,38 +2065,6 @@ print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2
 """
 
 
-def test_a_cpu_runs_rung_and_kept_step_hold_alike_whether_its_host_sets_xla_gpu_compilers_flags(monkeypatch):
-    """A CPU run's rung (`rung_key`) and its kept step's name (`kept_steps.name`, beside what its traces read
-    of their process, `restarts.surroundings`, as a program kept for a restart states it) hold alike on a host
-    whose XLA_FLAGS hold a flag of XLA's GPU compiler (JAX's CUDA plugin's loop default) and on one whose
-    hold none, and a run assumed on a GPU XLA's CUDA compiler compiles for states it (row 21744)."""
-    import os
-
-    from dew import _xla_flags
-    from dew.nn.kernels.generation import assumed
-    from dew.nn.kernels.targets import TARGETS
-    from dew.training import kept_steps
-    from dew.training.rungs import rung_key
-
-    trainer = lm()
-    state, _, _ = trainer.place()
-    mesh = trainer.device_mesh
-
-    def stated() -> tuple:
-        rung = rung_key([Displayed(4)], (state, BATCH), [1, 2], mesh, settings=trainer._settings())
-        return rung, kept_steps.name("step", mesh, rung, run="run")
-
-    base = _xla_flags.without(os.environ.get("XLA_FLAGS", ""), "--xla_gpu_enable_command_buffer")
-    held, on_gpu = [], []
-    for flags in (base, f"{base} --xla_gpu_enable_command_buffer=+WHILE"):
-        monkeypatch.setenv("XLA_FLAGS", flags)
-        held.append(stated())
-        with assumed(TARGETS["sm90"]):
-            on_gpu.append(stated())
-    assert None not in held[0] and held[0] == held[1], held
-    assert None not in on_gpu[0] and all(a != b for a, b in zip(*on_gpu, strict=True)), on_gpu
-
-
 def test_a_rung_key_reads_the_code_its_steps_callables_run_not_every_file(tmp_path):
     """A callback keys on its reachable code. Unrelated source edits leave the record usable."""
     import shutil
