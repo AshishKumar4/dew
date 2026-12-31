@@ -148,7 +148,8 @@ def providing() -> bool:
     """Whether a direct Qwix provider's interception is on in this thread (`qwix.quantize_model`, its
     interception manager, qwix/_src/interception.py, as `dew._cache.unintercepted` reads it): read by turning
     it off and on again, no rule queried, so none counted as matched (`get_unused_rules`). False where Qwix is
-    not loaded (`dew._cache.qwix_module`, which waits for an import another thread began, rows 11804, 21482)."""
+    not loaded (`dew._cache.qwix_module`, which waits for an import another thread began, rows 11804,
+    21482)."""
     interception = qwix_module()
     if interception is None:
         return False

@@ -1186,10 +1186,13 @@ class Carried:
     also per thread: a value equal to another holding equal ones, entered again by calling it (a context
     manager) in another thread or in a later trace of the same program (a derivative's reverse, which JAX
     traces at transposition, outside the blocks its call stood in and under the settings then:
-    `dew.nn.derivatives.declared_derivative`, `dew.nn.kernels.generation.linear_map`)."""
+    `dew.nn.derivatives.declared_derivative`, `dew.nn.kernels.generation.linear_map`). Where a rule taken past
+    its call captured them (`captured`), whether Qwix's dispatch stood suspended there (`suspending`), which
+    the rule's entry restates for the providers it begins within (`entered_rule`)."""
 
     states: tuple[tuple[str, Hashable], ...]
     axes: tuple
+    suspended: bool = False
 
     def restored(self) -> contextlib.AbstractContextManager[None]:
         """These states entered again in a later trace on this thread (a rule JAX traces past the block its
@@ -1217,7 +1220,8 @@ class Carried:
         key holds of them (a linear map's, `dew.nn.kernels.generation.linear_map`), plain data every
         process states alike, no cache's location or logging setting; nor the contexts `apart`."""
         names = _traced_names(*apart)
-        return Carried(tuple((name, value) for name, value in self.states if name in names), self.axes)
+        return Carried(tuple((name, value) for name, value in self.states if name in names), self.axes,
+                       self.suspended)
 
 
 def _traced_names(*apart) -> frozenset[str]:
@@ -1250,7 +1254,8 @@ def captured() -> Carried:
             context_value(STATE_LABELS[at])
     whole = carried()
     admitted = {STATE_LABELS[at] for at in ADMITTED_STATES}
-    return Carried(tuple((name, value) for name, value in whole.states if name not in admitted), whole.axes)
+    return Carried(tuple((name, value) for name, value in whole.states if name not in admitted), whole.axes,
+                   suspending())
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
@@ -1496,8 +1501,8 @@ def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) ->
 
 
 def suspending() -> bool:
-    """Whether Qwix's dispatch is suspended where a trace stands (`unintercepted`): the providers this thread is
-    within those whose dispatch was suspended (`QWIX_SUSPENDED`), none entered or left since; a provider
+    """Whether Qwix's dispatch is suspended where a trace stands (`unintercepted`): the providers this thread
+    is within those whose dispatch was suspended (`QWIX_SUSPENDED`), none entered or left since; a provider
     entered within (a separately quantized model's, called in a declared backward) intercepts its own
     products, its token another (row 21483)."""
     from dew.nn.qwix_rules import interception_token
@@ -1517,19 +1522,19 @@ def as_carried[**Arguments, Result](function: Callable[Arguments, Result], *,
 
 
 @contextlib.contextmanager
-def entered_rule(carried: Carried, suspended: bool) -> Iterator[None]:
+def entered_rule(carried: Carried) -> Iterator[None]:
     """A rule JAX traces past its call, in the context the call stood in (`carried`, `Carried.restored`): a
     declared derivative's (`dew.nn.derivatives._InContext`) and a linear map's expansion, transposition and
     tangent (`dew.nn.kernels.generation.linear_map`), alike. The rules its call held (`QWIX_RULES`) answer, at
     the call's module, while the providers this thread is within as it begins stand (`QWIX_AROUND`, rows
-    20894, 21484), and their dispatch is suspended where the call's was (`suspended`, the call's
-    `suspending`; `QWIX_SUSPENDED`), a provider entered within the rule intercepting its own (row 21483).
-    Neither is carried itself: the providers a token names are this process's, which a linear map's key
-    holds none of (`Carried.traced`)."""
+    20894, 21484), and their dispatch is suspended where the call's was (`Carried.suspended`;
+    `QWIX_SUSPENDED`), a provider entered within the rule intercepting its own (row 21483). Neither token is
+    carried itself: the providers it names are this process's, which a linear map's key holds none of
+    (`Carried.traced`)."""
     from dew.nn.qwix_rules import interception_token
 
     token = interception_token()
-    with carried.restored(), QWIX_AROUND(token), QWIX_SUSPENDED((token or ()) if suspended else None):
+    with carried.restored(), QWIX_AROUND(token), QWIX_SUSPENDED((token or ()) if carried.suspended else None):
         yield
 
 

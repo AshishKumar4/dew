@@ -954,12 +954,10 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
 @jax.tree_util.register_static
 @dataclasses.dataclass(frozen=True, eq=False)
 class _Context:
-    """The trace context a declared derivative's call stood in (`_cache.captured`) and whether Qwix's dispatch
-    stood suspended there (`_cache.suspending`), its custom rule's first argument, a static one, no array,
-    held by its identity (a setting's value need not hash)."""
+    """The trace context a declared derivative's call stood in (`_cache.captured`), its custom rule's first
+    argument, a static one, no array, held by its identity (a setting's value need not hash)."""
 
     carried: _cache.Carried
-    suspended: bool
 
 
 @jax_util.weakref_lru_cache
@@ -1007,7 +1005,7 @@ class _Calling:
     def __call__(self, *args, **kwargs):
         # Qwix's rules at the call, for the parts of its rule JAX traces past it (`_cache.QWIX_RULES`).
         with _cache.QWIX_RULES(held_rules()):
-            context = _Context(_cache.captured(), _cache.suspending())
+            context = _Context(_cache.captured())
         calling = _CALLING.set(context)
         try:
             if (not kwargs and (arity := _fast_arity(self.primal)) is not None
@@ -1057,7 +1055,7 @@ class _InContext:
             return _cache.as_carried(self.function, suspended=self.suspended)(*args)
         # Entered as its call stood (`_cache.entered_rule`): its held rules answering while the providers it
         # begins within stand, their dispatch suspended where the call's was.
-        with _cache.entered_rule(context.carried, context.suspended):
+        with _cache.entered_rule(context.carried):
             return _cache.as_carried(self.function, suspended=self.suspended)(*args)
 
 

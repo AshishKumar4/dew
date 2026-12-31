@@ -999,8 +999,8 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
         out_aval = jax.tree.unflatten(jax.tree.structure(shapes), traced.out_avals)
     in_avals = jax.tree.map(jax.typeof, (residuals, moving))
     carried = None if refusals.launch_tracing() else _cache.captured().traced()
-    primitive = _linear_primitive()(apply, pullback, in_avals, out_aval, carried, _cache.suspending(),
-                                    zero_cotangents, traced_tangent, summed_first, residual_tangent)
+    primitive = _linear_primitive()(apply, pullback, in_avals, out_aval, carried, zero_cotangents,
+                                    traced_tangent, summed_first, residual_tangent)
     return primitive(residuals, moving)
 
 
@@ -1152,29 +1152,24 @@ def _linear_primitive() -> type:
         summed_first: bool
         residual_tangent: Callable | None
         carried: Carried | None
-        suspended: bool
         """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`), its
-        tangent in its residuals (`residual_tangent`), the context it was called in (`carried`, entered as
-        each rule traces; None within a launch's body) and whether Qwix's dispatch stood suspended there
-        (`suspended`, `_cache.suspending`), `params` that `HiPrim` makes attributes."""
+        tangent in its residuals (`residual_tangent`) and the context it was called in (`carried`, entered as
+        each rule traces; None within a launch's body), `params` that `HiPrim` makes attributes."""
 
-        def __init__(self, apply, pullback, in_avals, out_aval, carried, suspended, zero_cotangents=False,
+        def __init__(self, apply, pullback, in_avals, out_aval, carried, zero_cotangents=False,
                      traced_tangent=False, summed_first=False, residual_tangent=None):
             self.in_avals, self.out_aval = in_avals, out_aval
             self.params = {"apply": apply, "pullback": pullback, "zero_cotangents": zero_cotangents,
                            "traced_tangent": traced_tangent, "summed_first": summed_first,
-                           "residual_tangent": residual_tangent, "carried": carried, "suspended": suspended}
+                           "residual_tangent": residual_tangent, "carried": carried}
             super().__init__()
 
         stated = staticmethod(_stated_function)
 
         def entered(self) -> contextlib.AbstractContextManager[None]:
-            """The trace context the map was called in (`carried`), entered as a declared derivative's rule
-            past its call is (`_cache.entered_rule`: its held Qwix rules answering while the providers it
-            begins within stand, their dispatch suspended where the map's call's was), each rule run as its
-            call ran (`_cache.as_carried`); none within a launch's body."""
-            return (contextlib.nullcontext() if self.carried is None
-                    else _cache.entered_rule(self.carried, self.suspended))
+            """The context the map was called in (`carried`), entered as a declared rule's past its call
+            (`_cache.entered_rule`), each rule run as its call ran; none within a launch's body."""
+            return contextlib.nullcontext() if self.carried is None else _cache.entered_rule(self.carried)
 
         def expand(self, *args):
             residuals, moving = args
