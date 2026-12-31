@@ -108,7 +108,8 @@ class Unlanded(NamedTuple):
     withdrawn: bool = False
     directory: tuple[int, int] | None = None
     """This process's local directory's device and inode as its submission found it, by which its landing
-    lets go a kept read's hold of it under any name (`_unkept`); None where none stood."""
+    lets go a kept read's hold of it under any name (`_unkept`); None where no writer was handed the save,
+    its disk short of room to open one there (`_set_aside`)."""
     drained: bool = False
     """Whether its writer was waited for (`_drained`), what that found kept here (`lacking`, `broke`), so
     a landing a round cancelled replays it rather than waiting again: a writer raises its failure once."""
@@ -538,10 +539,10 @@ def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[],
     process's write past another's failed submission stood whole, a save the pool could recover from it)."""
     def submitting() -> Exception | None:
         lacking = _lacking(checkpoints, lambda: _set_aside(checkpoints, step), 0)
-        # The directory identified before its writer is handed the save, which a kept read of it would hold
-        # from publishing were its landing to let go of nothing (the review of row 21616's fix).
-        checkpoints._local_unlanded = Unlanded(step, size, lacking, identity,
-                                               directory=_identified(checkpoints.local_path))
+        # The directory the writer opened in identified before it is handed the save, which a kept read of
+        # it would hold from publishing were its landing to let go of nothing (the review of row 21616's fix).
+        directory = None if lacking is not None else _identified(checkpoints.local_path)
+        checkpoints._local_unlanded = Unlanded(step, size, lacking, identity, directory=directory)
         lacking = lacking or _lacking(checkpoints, save, size)
         checkpoints._local_unlanded = checkpoints._local_unlanded._replace(lacking=lacking)
         return lacking
@@ -652,13 +653,10 @@ def _drained(checkpoints: Checkpoints) -> Unlanded:
     return checkpoints._local_unlanded
 
 
-def _identified(directory: str) -> tuple[int, int] | None:
-    """`directory`'s device and inode, None where none stands: a save's submission reads them once, inside
-    its agreement (`Unlanded.directory`)."""
-    try:
-        stat = os.stat(directory)
-    except FileNotFoundError:
-        return None
+def _identified(directory: str) -> tuple[int, int]:
+    """`directory`'s device and inode: a save's submission reads them once, inside its agreement, of the
+    directory its writer opened in, which stands from then on (`Unlanded.directory`)."""
+    stat = os.stat(directory)
     return stat.st_dev, stat.st_ino
 
 

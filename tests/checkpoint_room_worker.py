@@ -804,10 +804,9 @@ def failed_write(args) -> dict:
 
     import jax
     import optax
+    import orbax.checkpoint as ocp
     from affine_run import BATCH, Counting, Regression
     from etils import epath
-
-    import orbax.checkpoint as ocp
 
     from dew.data.dataset import Loader
     from dew.training import Trainer

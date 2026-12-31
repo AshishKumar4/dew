@@ -484,17 +484,18 @@ def test_a_kept_read_that_saves_and_waits_lets_its_writers_publication_take_the_
 
 
 def test_a_kept_read_of_one_run_keeps_its_lock_through_another_runs_save_and_wait(tmp_path):
-    """A kept read of one run's local saves (`Checkpoints.standing`) reads its step 2, then saves another
-    run's step to that run's own local directory and waits for it: the read's directory stays locked shared
-    past the other's landing, so no move takes it whole while the read stands, and is let go as the read
-    ends (row 21616: the other run's landing let go every directory's lock the thread's kept reads held, the
-    read's among them)."""
+    """A kept read of one run's local saves (`Checkpoints.standing`) lists its step 2, which another handle
+    wrote, locking its directory shared, then saves another run's step to that run's own local directory and
+    waits for it: the read's directory stays locked past the other's landing, so no move takes it whole
+    while the read stands, and is let go as the read ends (row 21616: the other run's landing let go every
+    directory's lock the thread's kept reads held, the read's among them)."""
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
         Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    writer = Checkpoints(str(tmp_path / "a"), local_directory=str(tmp_path / "a-local"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
     read = Checkpoints(str(tmp_path / "a"), local_directory=str(tmp_path / "a-local"), local_every=1)
     other = Checkpoints(str(tmp_path / "b"), local_directory=str(tmp_path / "b-local"), local_every=1)
-    read.save_local(2, state, None)
-    read.wait()
     seen = []
 
     def exclusive_refused() -> bool:
@@ -509,15 +510,15 @@ def test_a_kept_read_of_one_run_keeps_its_lock_through_another_runs_save_and_wai
         return False
 
     def around_another_runs_save() -> None:
-        seen.append(read.local_save(2) is not None)
+        seen.extend([read.latest, exclusive_refused()])
         other.save_local(2, state, None)
         other.wait()
         seen.append(exclusive_refused())
 
     read.standing(around_another_runs_save)
-    assert seen == [True, True] and not exclusive_refused(), seen
-    other.close()
-    read.close()
+    assert seen == [2, True, True] and not exclusive_refused(), seen
+    for checkpoints in (other, read, writer):
+        checkpoints.close()
 
 
 def test_a_kept_read_lets_its_lock_go_to_a_save_landed_through_another_name_of_its_directory(tmp_path):
