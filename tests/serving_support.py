@@ -204,13 +204,21 @@ def drawn_alone(kind: str, prompt: tuple[int, ...], budget: int, key: int, width
         return task(padded(prompt, width), budget, key=key).host()
 
 
-def drew(generation, budget: int, drawn: int | None = None) -> tuple[list[int], int, bool]:
+def drew(generation, budget: int) -> tuple[list[int], int, bool]:
     """A generation of one row's drawn tokens, how many of its `budget` it drew, and whether a stop ended
-    them; of one that drew up to `drawn`, its first `budget` as a call of that budget returns them
-    (`tasks._cut`)."""
+    them, each as it states it: a server's result that miscounts its draws reads so."""
     held = generation.host()
-    tokens, length = held.tokens[0, -(drawn or budget):], int(held.lengths[0])
-    return tokens[:budget].tolist(), min(length, budget), bool(held.terminated[0]) and length <= budget
+    return held.tokens[0, -budget:].tolist(), int(held.lengths[0]), bool(held.terminated[0])
+
+
+def drew_first(alone, budget: int, drawn: int) -> tuple[list[int], int, bool]:
+    """What a lone draw of up to `drawn` tokens (`lone_shape`) holds of a request of `budget`: past it, cut
+    back as a call cuts the budget it rounds up (`tasks._cut`); at it, as `drew` reads it. The reference's
+    alone: a server's result is never cut."""
+    tokens, length, stopped = drew(alone, drawn)
+    if drawn == budget:
+        return tokens, length, stopped
+    return tokens[:budget], min(length, budget), stopped and length <= budget
 
 
 def kernels_of(target: str | None):
@@ -354,7 +362,7 @@ def assert_draws_alone(tickets: Sequence, flow: Flow, requests: Sequence[tuple],
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True), first):
         width, drawn = shape or (own, budget)
         alone = drawn_alone(flow.kind, tuple(prompt), drawn, key, width, flow.impl, flow.target)
-        assert drew(ticket.result(), budget) == drew(alone, budget, drawn), (key, prompt)
+        assert drew(ticket.result(), budget) == drew_first(alone, budget, drawn), (key, prompt)
 
 
 def assert_flows(flow: Flow) -> Server:
@@ -491,7 +499,7 @@ def assert_drawn_alone(tickets: Sequence, lone: TextGeneration, requests: Sequen
     for key, (ticket, ids, (_, budget)) in enumerate(zip(tickets, prompts, requests, strict=True), first):
         width, drawn = shape or (8, budget)
         alone = lone(padded(ids, width), drawn, key=key)
-        assert drew(ticket.result(), budget) == drew(alone, budget, drawn), (key, ids)
+        assert drew(ticket.result(), budget) == drew_first(alone, budget, drawn), (key, ids)
 
 
 def stacked_runs(model: nn.Module, variables: Variables, rows: int, *, held: Variables | None = None
