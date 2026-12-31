@@ -655,9 +655,11 @@ def _across_processes(devices: Sequence) -> None:
     import numpy as np
 
     mesh = Mesh(np.array(devices).reshape(jax.process_count(), -1), ("processes", "local"))
-    each = NamedSharding(mesh, PartitionSpec("processes", "local"))
-    ones = jax.make_array_from_callback(mesh.devices.shape, each, lambda _: np.ones((1, 1), np.int32))
-    summed = jax.jit(lambda rows: rows.sum(axis=0), out_shardings=NamedSharding(mesh, PartitionSpec("local")))
+    each = PartitionSpec("processes", "local")
+    ones = jax.make_array_from_callback(mesh.devices.shape, NamedSharding(mesh, each),
+                                        lambda _: np.ones((1, 1), np.int32))
+    summed = jax.shard_map(lambda part: jax.lax.psum(part, "processes"), mesh=mesh, in_specs=each,
+                           out_specs=each)
     jax.block_until_ready(summed(ones))
 
 
