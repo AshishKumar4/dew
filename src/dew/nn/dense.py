@@ -282,23 +282,23 @@ class RuleRefused(ValueError):
     (`refuse_rule`)."""
 
 
-def refuse_rule(what: str) -> None:
-    """Refuse a quantization rule over the module calling (Qwix's, `_ruled`), whose product, `what`'s,
-    multiplies a checkpoint's packed codes: a rule quantizes a kernel, which they are not, and the product
-    would pass it by."""
-    if _ruled():
+def refuse_rule(what: str, op: str) -> None:
+    """Refuse a quantization rule over the module calling (Qwix's, `_ruled`) that matches `op`, the product
+    of JAX's that `what`'s stands for, where it multiplies a checkpoint's packed codes: a rule quantizes a
+    kernel, which they are not, and the product would pass it by."""
+    if _ruled(op):
         raise RuleRefused(f"{what}'s kernel is packed (a checkpoint's codes, served as they are), and a "
                           "quantization rule owns its product: load it without packed_weights")
 
 
-def _ruled() -> bool:
-    """Whether a Qwix rule matches the op at this module under a direct `qwix.quantize_model` call, read
+def _ruled(op: str = "dot_general") -> bool:
+    """Whether a Qwix rule matches `op` at this module under a direct `qwix.quantize_model` call, read
     through the rule's fact where Qwix intercepts the products (`dew.nn.qwix_rules.qwix_rule`)."""
     if not QWIX:
         return False
     from dew.nn.qwix_rules import qwix_rule
 
-    return qwix_rule() is not None
+    return qwix_rule(op) is not None
 
 
 def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dimensions,
@@ -787,7 +787,7 @@ class Dense(_LinearEnvelope, nn.Dense):
         operations are none for a provider over other layers to take (`unintercepted`): Qwix's own
         `ragged_dot` takes no output sharding, which a launch's meaning states. A packed kernel its layer
         decodes is multiplied as any kernel, by its owner's product."""
-        refuse_rule(str(self.name))
+        refuse_rule(str(self.name), "dot_general")
         refuse_recipe(PACKED_OWNER, jnp.shape(inputs)[-1], self.features)
         return unintercepted(product)(inputs, *operands)
 

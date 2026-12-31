@@ -70,7 +70,7 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
     whole (`fp8_bank_product`). A quantization rule over the layer is refused (`dense.refuse_rule`)."""
     from dew.nn.dense import refuse_rule
 
-    refuse_rule("an expert layer")
+    refuse_rule("an expert layer", "ragged_dot")
     compute = rounded.compute
 
     def matrices(held, groups: int) -> tuple[formats.Fp8Bank, jax.Array | None]:
