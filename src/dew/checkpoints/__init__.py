@@ -1247,10 +1247,6 @@ class Checkpoints:
         no interrupt leaves its listing standing past it (the review of the swept reads' fix)."""
         return work() if self.local_directory is None else interrupts_let_within(_local.kept(), work)
 
-    def _kept(self) -> contextlib.AbstractContextManager[None]:
-        """`standing`'s scope, for an owner that holds it so (`_step_records.chose`)."""
-        return contextlib.nullcontext() if self.local_directory is None else _local.kept()
-
     def source(self, step: int) -> str:
         """The selected tier's directory: a local save's where it stands (`_local.root`), or its replica's."""
         return self._local_source(step) if step == self._local_latest() else self.directory

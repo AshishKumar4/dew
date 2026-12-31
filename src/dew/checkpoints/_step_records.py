@@ -136,6 +136,8 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
     `TrainerConfig.read_resume`; a fit closes it as it starts within one, `scope_closed`), so the scope is
     taken, published with what lets it go, and let go whole however its owner ends (the review of the swept
     reads' fix)."""
+    from dew.checkpoints import _local  # Which reads this module's step headers.
+
     if (reading := checkpoints._reading_resume) is not None:
         yield reading[1], reading[0]
         return
@@ -144,7 +146,7 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
         checkpoints._reading_resume = None
 
     with contextlib.ExitStack() as scope:
-        scope.enter_context(checkpoints._kept())
+        scope.enter_context(contextlib.nullcontext() if checkpoints.local_directory is None else _local.kept())
         selected = Selected.of(checkpoints, prepared)
         scope.callback(released)
         checkpoints._reading_resume = (selected, scope)
