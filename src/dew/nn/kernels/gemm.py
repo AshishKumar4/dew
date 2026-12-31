@@ -55,6 +55,7 @@ from dew.nn.derivatives import Realization, Statement, bind, marked, with_gradie
 from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
 from dew.nn.kernels._gemm import epilogue_vjp, quantized, sides as hook_sides
 from dew.nn.kernels._gemm.factored import factored
+from dew.nn.kernels._gemm.scaled import ScaledCase, rime_declined, scaled_op
 from dew.nn.kernels._gemm.hooks import (
     ColumnLocal,
     Hooks,
@@ -109,6 +110,7 @@ from dew.nn.kernels.grouped_rows import (
 )
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Prepared, Side
 from dew.nn.kernels.product import (
+    DECLARED,
     MXFP8 as MXFP8_BLOCKS,
     NVFP4 as NVFP4_BLOCKS,
     SCALE_DEPTH,
@@ -116,6 +118,7 @@ from dew.nn.kernels.product import (
     block_format,
     declared,
     formed,
+    packed_declared,
 )
 from dew.nn.kernels.routed import tokens_summed
 from dew.nn.precision import at_least_fp32, rounded_operand, stated_algorithm
@@ -167,9 +170,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | PackedBank | TernaryWeights
             return mx_out
         group_sizes = _packed_sizes(group_sizes, gather)
     if isinstance(rhs, WORD_PACKED_FORMATS):
-        return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
-                            layer=layer, gather=gather, scatter=scatter, precision=precision,
-                            interpret_on_cpu=interpret_on_cpu)
+        return _packed_gemm(lhs, rhs, group_sizes, refused, precision, epilogue=epilogue, out_dtype=out_dtype,
+                            layer=layer, gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu)
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
     before, after = prologue.fn, epilogue.fn
@@ -621,8 +623,8 @@ def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, 
     return launches.tied(selected, lhs).decoded(compute_dt), None, None
 
 
-def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, refused: tuple, *,
-                 epilogue: Hook, out_dtype, layer, gather, scatter, precision: PrecisionLike,
+def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, refused: tuple,
+                 precision: PrecisionLike, *, epilogue: Hook, out_dtype, layer, gather, scatter,
                  interpret_on_cpu: bool) -> jax.Array:
     """`gemm` of a word-packed weight matrix (`NvFp4`, `TernaryWeights`: its fp32 sums times its scale,
     frozen; `Bf16Window`: decoded fp32 sums), its epilogue on them in XLA before the one rounding, its rows
@@ -1087,17 +1089,11 @@ class PackedCase:
         return PACKED.name
 
 
-_DECLARED = selection.Requirement(
-    'precision', lambda case: case.declared is None, lambda case: str(case.declared), generation.INHERENT)
-"""A packed or scaled product's own launch computes the product its call declares (`packed_declared`), the
-case's `declared` why not: a launch named for it refuses it, and its selector's other kernels take it."""
-
-
 PACKED = selection.Kernel[PackedCase]('packed', (
     selection.Requirement(
         'placement', lambda case: case.whole, "a mesh axis splits the product's operands, and the packed "
         "launch sees whole arrays (row 11642)", 'ledger 1306'),
-    _DECLARED,
+    DECLARED,
     selection.Requirement('rime', lambda case: case.packed[1].reason is None,
                           lambda case: str(case.packed[1].reason), 'ledger 3621'),
 ), rime=True)
@@ -1115,19 +1111,6 @@ MXFP8_BANK: selection.Op[PackedCase] = selection.Op(generation.Choice.GROUPED_MA
 """An `MxFp8Bank`'s product's selector (`_mxfp8_served`), the grouped products' choice (`grouped_matmul`, an
 `ExpertMLP`'s `implementation`): Rime's GEMM reading the bank's codes and scales where they lie
 (`PackedCase.packed`) where admitted, else the layer decoded for the ordinary product (`gemm`)."""
-
-
-def packed_declared(precision: PrecisionLike, out_dtype) -> str | None:
-    """Why a packed bank's own product (its rows times its values, each product exact and summed in fp32:
-    an NVFP4 matrix's, an FP8 release's codes', a coded expert layer's launches') computes no product a call
-    declaring `precision` asks (`product.declared`), None where it does: the declaration's refusal, or the
-    dot algorithm it states."""
-    asked = declared(jnp.bfloat16, precision, outputs=(jnp.dtype(out_dtype),))
-    if asked.refusal is not None:
-        return str(asked.refusal)
-    if (algorithm := stated_algorithm(precision)) is not None:
-        return f"the call states the dot algorithm {algorithm}, which the packed product does not compute"
-    return None
 
 
 def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None = None,
@@ -1272,91 +1255,7 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
     return differentiable(rows, words, scales, sizes, gather, first)
 
 
-@dataclasses.dataclass(frozen=True)
-class ScaledCase:
-    """A scaled product as its selector reads it (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`): why Rime's
-    planner on an SM declines its launch (`declined`, its epilogue's program in it), and the refusal Rime's
-    GEMMs give it where it is traced (`refusal`, asked once and only where its selector weighs them: no Rime
-    lowering, no target naming Rime's GPU, or the planner's decline, `rows_dispatch.plan_refused`), None
-    where they take it; why Rime's element programs do not say its epilogue (`untranslated`,
-    `_scaled_program`), None where they do or it has none; why the planner declines the launch storing
-    its fp32 sums for XLA's epilogue (`summed`, `STEP_SCALED_SUMS`'s, its refusal `summed_refusal`), None
-    where that launch is `declined`'s, no program in it; whether a launch sees its operands `whole`; and why
-    Rime's launches compute no product the call declares (`declared`, `packed_declared`), None where they
-    do."""
-
-    declined: Callable[[str], str | None]
-    untranslated: str | None = None
-    summed: Callable[[str], str | None] | None = None
-    whole: bool = True
-    declared: str | None = None
-
-    @functools.cached_property
-    def refusal(self) -> selection.Refusal | None:
-        from dew._rime import rows_dispatch
-
-        return rows_dispatch.plan_refused(self.declined, "GEMM")
-
-    @functools.cached_property
-    def summed_refusal(self) -> selection.Refusal | None:
-        from dew._rime import rows_dispatch
-
-        return self.refusal if self.summed is None else rows_dispatch.plan_refused(self.summed, "GEMM")
-
-
-def _rime_declined(launch: Callable, *operands) -> Callable[[str], str | None]:
-    """Why Rime's planner on an SM declines `launch` at `operands` (abstract, `_abstract`), asked when called
-    (`ScaledCase.declined`, `composites.verdict`, keyed by the launch itself: every layer's call alike asks
-    once); None where it takes it."""
-    from dew._rime import composites as rime
-
-    return lambda sm: rime.verdict(sm, launch, launch, *operands)
-
-
-def _rime_takes(product: str, kind: str = 'capability', *, summed: bool = False
-                ) -> selection.Requirement[ScaledCase]:
-    """A scaled selector's Rime kernel's one requirement: Rime's GEMMs take its launch, or the launch storing
-    the fp32 sums where `summed`, its refusal Rime's (`ScaledCase.refusal`, `ScaledCase.summed_refusal`: its
-    row the GEMM plan's where the planner declines) naming the `product`; `kind`, `selection.Requirement`'s
-    (a 'handoff' passes a call naming Rime on to the op's next kernel, a 'capability' refuses it)."""
-    def refused(case: ScaledCase) -> selection.Refusal | None:
-        if not case.whole:
-            return selection.Refusal('placement', f"a mesh axis splits {product}'s operands", 'ledger 1306')
-        found = case.summed_refusal if summed else case.refusal
-        return None if found is None else dataclasses.replace(
-            found, detail=f"Rime's GEMMs do not take {product} here: {found.detail}")
-
-    return selection.analysed('rime', refused, generation.INHERENT, kind)
-
-
-_PROGRAM_SAID = selection.Requirement[ScaledCase](
-    'program', lambda case: case.untranslated is None,
-    lambda case: f"an epilogue Rime's element programs do not say, taken in XLA on the launch's fp32 sums: "
-                 f"{case.untranslated}", 'ledger 19967', kind='handoff')
-"""A scaled product's epilogue is Rime's element program in its launch (`ScaledCase.untranslated`), else
-the launch stores its fp32 sums for XLA's epilogue (`STEP_SCALED_SUMS`, a handoff)."""
-
-
-def _scaled_op(choice: generation.Choice, product: str, kind: str = 'capability') -> selection.Op[ScaledCase]:
-    """A scaled selector: its kernels, in order, Rime's launch, its epilogue in it (`STEP_SCALED`); Rime's
-    launch storing its fp32 sums, XLA's epilogue on them (`STEP_SCALED_SUMS`); XLA's product. `product` and
-    `kind` are its launches' requirement's (`_rime_takes`). It prefers the first, so a call its epilogue hands
-    to the second, or that XLA takes, reports why in its route (`_launch_first`)."""
-    kernels = (
-        selection.Kernel[ScaledCase]('rime', (_DECLARED, _rime_takes(product, kind), _PROGRAM_SAID),
-                                     rime=True),
-        selection.Kernel[ScaledCase]('rime_sums', (_DECLARED, _rime_takes(product, kind, summed=True)),
-                                     rime=True),
-        selection.Kernel('xla', (), generic=True, portable=True))
-    return selection.Op(choice, kernels, _launch_first)
-
-
-def _launch_first(_: ScaledCase) -> str:
-    """A scaled selector's preference (`_scaled_op`), whose refusal another kernel's route then states."""
-    return STEP_SCALED.name
-
-
-BLOCKWISE_FP8: selection.Op[ScaledCase] = _scaled_op(generation.Choice.BLOCKWISE_FP8,
+BLOCKWISE_FP8: selection.Op[ScaledCase] = scaled_op(generation.Choice.BLOCKWISE_FP8,
                                                      "a blockwise FP8 product")
 """A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`, its kernel gradient, an epilogue's
 several outputs): Rime's step-scaled grouped GEMMs (`STEP_SCALED`: `rime.grouped_gmm`'s and
@@ -1369,7 +1268,7 @@ STEP_SCALED, STEP_SCALED_SUMS = BLOCKWISE_FP8.kernels[:2]
 
 def _abstract(*arrays) -> tuple:
     """Each of `arrays` (None for none) as its shape and dtype, as a planner traces a launch at them
-    (`_rime_declined`)."""
+    (`rime_declined`)."""
     return tuple(None if array is None else jax.ShapeDtypeStruct(array.shape, array.dtype)
                  for array in arrays)
 
@@ -1400,8 +1299,8 @@ def _scaled_route(op: selection.Op, launched: Callable, formed: tuple, abstract:
     launches compute no product the call declares (`ScaledCase.declared`)."""
     program, read, untranslated = formed
     route = choose(op, ScaledCase(
-        _rime_declined(launched(program, read), *abstract), untranslated,
-        None if program is None else _rime_declined(launched(*NO_PROGRAM), *abstract), whole, declared))
+        rime_declined(launched(program, read), *abstract), untranslated,
+        None if program is None else rime_declined(launched(*NO_PROGRAM), *abstract), whole, declared))
     return route, NO_PROGRAM if route.kernel == STEP_SCALED_SUMS.name else (program, read)
 
 
@@ -1522,20 +1421,13 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         if first is not None:
             kernel, column_scales = (jax.lax.dynamic_slice_in_dim(each, first, sizes.shape[0])
                                      for each in (kernel, column_scales))
-        if declared is not None:
-            # Another declared arithmetic: the operands' values, each code times its scale, multiplied under
-            # it, as the declared product of them is (the codes' products, unscaled, are not its operands).
-            wide = jnp.float32
-            rows = lhs.astype(wide) * jnp.repeat(row_scales.T.astype(wide), SCALE_DEPTH, axis=-1)
-            scales = jnp.repeat(jnp.repeat(column_scales.astype(wide), SCALE_DEPTH, axis=-2), per, axis=-1)
-            matrices = jnp.swapaxes(kernel, 1, 2).astype(wide) * scales
-            summed = xla_products.xla_ragged_dot(rows, matrices, sizes, precision=precision,
-                                                 preferred_element_type=jnp.float32)
-            return _finished(summed, sides, epilogue, dtypes, out_forms)
-        # Each product of two FP8 values is exact in bfloat16's range and in fp32.
-        matrices = jnp.swapaxes(kernel, 1, 2).astype(jnp.bfloat16)
-        summed = xla_products.step_scaled(lhs.astype(jnp.bfloat16), matrices, sizes, row_scales,
-                                          column_scales, precision=jax.lax.Precision.DEFAULT)
+        matrices = jnp.swapaxes(kernel, 1, 2)
+        # Each product of two FP8 values is exact in bfloat16's range and in fp32; another declared arithmetic
+        # multiplies their values (`blockwise_values`).
+        summed = (xla_products.step_scaled(lhs.astype(jnp.bfloat16), matrices.astype(jnp.bfloat16), sizes,
+                                           row_scales, column_scales, precision=jax.lax.Precision.DEFAULT)
+                  if declared is None else xla_products.blockwise_values(
+                      lhs, matrices, sizes, row_scales, column_scales, precision=precision))
         return _finished(summed, sides, epilogue, dtypes, out_forms)
 
     operands = (lhs, kernel, group_sizes, row_scales, column_scales, gather, first, *sides)
@@ -1579,7 +1471,7 @@ def blockwise_fp8_kernel_gradient(lhs_t: jax.Array, rhs_t: jax.Array, group_bloc
         return _blocks_summed(*operands).astype(stored)
 
     operands = (lhs_t, rhs_t, group_blocks, row_scales, column_scales)
-    case = ScaledCase(_rime_declined(launch, *_abstract(*operands)))
+    case = ScaledCase(rime_declined(launch, *_abstract(*operands)))
     return _scaled_run(selection.select(BLOCKWISE_FP8, case), launch, portable, *operands)
 
 
@@ -1619,12 +1511,12 @@ def _blocks_summed(lhs_t, rhs_t, group_blocks, row_scales, column_scales) -> jax
     )
 
 
-MXFP8 = _scaled_op(generation.Choice.MXFP8, "an MX product")
-"""An MX product's selector (`mxfp8_product`, `ScaledPlan`, `_scaled_op`): Rime's GEMMs scaling each block in
+MXFP8 = scaled_op(generation.Choice.MXFP8, "an MX product")
+"""An MX product's selector (`mxfp8_product`, `ScaledPlan`, `scaled_op`): Rime's GEMMs scaling each block in
 the instruction (`block_scaled_mxfp8`: Blackwell's block-scaled tensor cores) wherever their planner takes the
 launch; else the decoded operands' product in XLA."""
 
-BLOCKWISE_MX = _scaled_op(generation.Choice.BLOCKWISE_FP8, "a blockwise FP8 product's MX form",
+BLOCKWISE_MX = scaled_op(generation.Choice.BLOCKWISE_FP8, "a blockwise FP8 product's MX form",
                           kind='handoff')
 """The blockwise FP8 recipe's products on Blackwell's block-scaled tensor cores (`projections.as_mx`: each
 power-of-two block scale its 32-deep blocks' E8M0), its choice and routes the recipe's own (`BLOCKWISE_FP8`):
@@ -1888,8 +1780,8 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
     return ScaledPlan(route, (lhs, matrices, group_blocks, *tiles), run)
 
 
-NVFP4_BLOCK_OP = _scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product")
-"""An NVFP4 block product's selector (`nvfp4_block_product`, `_scaled_op`), as `MXFP8`'s
+NVFP4_BLOCK_OP = scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product")
+"""An NVFP4 block product's selector (`nvfp4_block_product`, `scaled_op`), as `MXFP8`'s
 (`block_scaled_nvfp4`)."""
 
 

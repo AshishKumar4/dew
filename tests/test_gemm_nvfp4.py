@@ -17,7 +17,6 @@ from generation_support import COMPILES_ON_CPU
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
 from low_precision_support import grouped_truth, nvfp4, routed
-from reference_error import equations
 
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
@@ -235,7 +234,8 @@ def test_an_nvfp4_product_declaring_a_dot_algorithm_computes_it_over_its_values(
     """A product declaring a dot algorithm, which the packed kernel's arithmetic is not: XLA's product of the
     bank decoded under that algorithm, each expert's tensor scale (one an expert, or one a column of each)
     and the decode's owed 2^8 applied to its sums, the product and the rows' gradient its values' (row
-    21582); the packed kernel named for it refuses it, its declared arithmetic no packed read's."""
+    21582); the packed kernel named for it refuses it, its declared arithmetic no packed read's. Declared
+    half sums are the product's: sums past FP16's largest, finite by default, are not under them."""
     algorithm = jax.lax.DotAlgorithmPreset.F32_F32_F32
     bank, values = nvfp4_bank(16, 4, 512, 128)
     if columned:
@@ -248,15 +248,20 @@ def test_an_nvfp4_product_declaring_a_dot_algorithm_computes_it_over_its_values(
     product = functools.partial(gemm.nvfp4_product, matrix=bank, group_sizes=jnp.asarray(sizes, jnp.int32),
                                 out_dtype=jnp.float32, precision=algorithm, interpret_on_cpu=True)
     with generation.assumed("sm90"), generation.routes() as routes:
-        graph = jax.make_jaxpr(product)(rows)
+        jax.eval_shape(product, rows)
     assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"xla"}, routes
-    assert any(algorithm in jax.tree.leaves(each.params.get("precision")) for each in equations(graph)
-               if each.primitive.name in ("dot_general", "ragged_dot_general"))
     with (generation.assumed("sm90"), generation.chosen(nvfp4="packed"),
           pytest.raises(KernelRefused) as refused):
         jax.eval_shape(product, rows)
     assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
         "nvfp4", "packed", "precision")
+    # Half sums declared are the product's own: sums past FP16's largest are no finite ones under them.
+    widest = formats.NvFp4.of(jnp.full((512, 128), 6.0), jnp.ones((32, 128), jnp.float8_e4m3fn), 1.0)
+    large = jnp.full((8, 512), 2.0 ** 14, jnp.bfloat16)
+    assert np.isfinite(gemm.nvfp4_product(large, widest, out_dtype=jnp.float32)).all()
+    half = gemm.nvfp4_product(large, widest, out_dtype=jnp.float32,
+                              precision=jax.lax.DotAlgorithmPreset.F16_F16_F16)
+    assert not np.isfinite(half).any()
 
 
 @pytest.mark.parametrize("columned", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
