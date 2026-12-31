@@ -1215,8 +1215,8 @@ class CausalSelfAttention(nn.Module):
             states = self._tuned(states, places)
         bank = self.relative_bank
         if decode and shared is None:
-            # A cached row's keys lie within its slots: no query reads the bank as far back as their count.
-            bank = bank[:, :spec.band_width(keys)]
+            # A row's keys lie within its slots, a listed read's within its window of them (`_spanned`).
+            bank = bank[:, :spec.band_width(keys, self.ctx.sliding_window if masking.listed else None)]
         if bias is None and shared is None and (masking.listed or (
                 (in_turn or decode) and not self._sows and spec.extent < keys)):
             return RelativeTerms(states, bank, query_slots, key_slots)
@@ -1776,11 +1776,9 @@ class CausalSelfAttention(nn.Module):
         return self._ordinary(masking) and queries * self.qsa.kept_keys <= masking.key.shape[-3]
 
     def _lists(self, masking: _Masking, store: KVStore, metadata: AttentionMetadata | None) -> bool:
-        """Read a single-document cache by spans when planning admits the work list.
-
-        A relative band scores each query near its slot, including a single-token decode.
-        Otherwise the list is for speculative verification or a prompt that fits a tile.
-        """
+        """Read a single-document cache by spans when planning admits the work list: a relative band's every
+        call (its band as wide as a query reads, `band_width`), else speculative verification or a prompt that
+        fits a tile."""
         queries = masking.query.shape[1]
         sinks = self.sinks if not self.projected_sinks else jax.ShapeDtypeStruct(
             masking.query.shape[:3], jnp.float32)
@@ -1789,7 +1787,8 @@ class CausalSelfAttention(nn.Module):
                 and store.tile(masking.query, self.ctx.attn_logit_softcap, sinks) == queries))):
             return False
         ordinary = self._ordinary(masking) and not any(field is not None for field in masking.groups)
-        width = None if self.relative_bias is None else self.relative_bias.band_width(store.keys_read)
+        width = (None if self.relative_bias is None
+                 else self.relative_bias.band_width(store.keys_read, self.ctx.sliding_window))
         return (ordinary and masking.kept is None and not self._sows
                 and (metadata is None or metadata.position_bias is None)
                 and not (self._reads_places or self.ctx.kv_cache.documents)
