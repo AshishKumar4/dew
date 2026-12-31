@@ -181,38 +181,41 @@ def test_the_flash_fallback_reads_the_one_key_its_mask_leaves_under_a_constant_b
     np.testing.assert_array_equal(np.asarray(out, np.float32), np.asarray(value, np.float32))
 
 
-@pytest.mark.parametrize("read", ["its own call", "a call of nan padding"])
-def test_the_flash_fallback_reads_nothing_of_document_zero_and_lends_it_nothing(read):
-    """Row 21531: document 0 is padding, read by nothing and reading nothing. The flash fallback called on
-    its own (`attention_tpu.pallas_flash_attention`, interpreted off a TPU) over packed documents beside a
-    bias gives a padding query zeros; and a public call whose padding tokens hold NaN in their queries, keys
-    and values gives every other token the value and gradients it gives finite padding, all finite."""
-    from dew.nn.attention_tpu import pallas_flash_attention
+@pytest.mark.parametrize("kernel", ["flash", "splash"])
+def test_a_tpu_call_reads_nothing_of_document_zero_and_lends_it_nothing(kernel):
+    """Rows 21531 and 21580: document 0 is padding, read by nothing and reading nothing, on either of the
+    TPU's kernels (`attention_tpu.tpu_attention`, interpreted off a TPU): Splash over lane-aligned bf16
+    packed documents, the flash fallback beside a bias. A public call whose padding tokens hold NaN in their
+    queries, keys and values gives a padding query zeros and every other token the value and gradients it
+    gives finite padding, all finite."""
+    from dew.nn.programs import equations
 
-    length = 300
-    ids = packed_ids((100, 150), length=length)
-    padding = jnp.asarray(ids == 0)[:, :, None, None]
-    bias = SeparableBias(*(0.5 * jax.random.normal(key, (1, 4, length), jnp.float32)
-                           for key in jax.random.split(jax.random.key(21531), 2)))
-    operands = qkv((1, length, 4, 128), jnp.float32, seed=5)
-    if read == "its own call":
-        out = pallas_flash_attention(*operands, dense_bias(bias, length), None, causal=True,
-                                     sliding_window=None, segment_ids=jnp.asarray(ids), interpret=True)
-        assert not np.asarray(out[:, ids[0] == 0]).any()
-        return
-    cotangent = jax.random.normal(jax.random.key(4), (1, length, 4, 128), jnp.float32)
+    splash = kernel == "splash"
+    length, dtype = (384, jnp.bfloat16) if splash else (300, jnp.float32)
+    ids = jnp.asarray(packed_ids((100, 150), length=length))
+    padding = (ids == 0)[:, :, None, None]
+    bias = None if splash else SeparableBias(*(0.5 * jax.random.normal(key, (1, 4, length), jnp.float32)
+                                               for key in jax.random.split(jax.random.key(21531), 2)))
+    operands = qkv((1, length, 4, 128), dtype, seed=5)
+    cotangent = jax.random.normal(jax.random.key(4), (1, length, 4, 128), dtype)
+
+    def run(query, key, value):
+        return scaled_dot_product_attention(query, key, value, implementation="tpu", bias=bias, causal=True,
+                                            segment_ids=ids)
+
+    program = jax.make_jaxpr(run)(*operands)
+    launched = {str(each.params.get("name_and_src_info", each.params.get("name")))
+                for each in equations(program.jaxpr) if each.primitive.name == "pallas_call"}
+    assert any(name.startswith("splash_mha_fwd") for name in launched) == splash, launched
 
     def pulled(*given):
-        def run(query, key, value):
-            return scaled_dot_product_attention(query, key, value, implementation="tpu", bias=bias,
-                                                causal=True, segment_ids=jnp.asarray(ids))
-
         out, pull = jax.vjp(run, *given)
         return [out, *pull(cotangent)]
 
     finite = pulled(*operands)
     spoiled = pulled(*(jnp.where(padding, jnp.nan, x) for x in operands))
-    live = ids[0] != 0
+    live = np.asarray(ids[0] != 0)
+    assert not np.asarray(spoiled[0])[:, ~live].any()
     for clean, nan in zip(finite, spoiled, strict=True):
         assert np.isfinite(np.asarray(nan)[:, live]).all()
         np.testing.assert_array_equal(np.asarray(nan)[:, live], np.asarray(clean)[:, live])
