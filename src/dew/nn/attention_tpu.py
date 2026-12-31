@@ -2,7 +2,6 @@
 older pallas flash kernel behind it for the masks splash cannot carry (`tpu_attention`).
 """
 
-import contextlib
 import dataclasses
 import functools
 import math
@@ -420,16 +419,10 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
     return jnp.where(jnp.moveaxis(seen, 1, 2)[..., None], out, jnp.zeros((), out.dtype))
 
 
-@contextlib.contextmanager
-def _interpreted():
+def _interpreted() -> jax_config.UserContext:
     """Pallas's interpreter for the TPU kernels traced inside: upstream's `flash_attention` takes no
     `interpret` of its own, so it is the TPU interpret mode its `pallas_call`s read."""
-    mode = jax_config.pallas_tpu_interpret_mode_context_manager
-    previous = mode.swap_local(True)
-    try:
-        yield
-    finally:
-        mode.set_local(previous)
+    return jax_config.UserContext(jax_config.pallas_tpu_interpret_mode_context_manager, new_value=True)
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
