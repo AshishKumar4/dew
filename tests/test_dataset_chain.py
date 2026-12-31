@@ -904,9 +904,10 @@ def _drawn_rows(batches) -> list[tuple[int, int]]:
 def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repeat_does():
     """Two rows given a draw each (`random_map`), repeated, read as a stream and by index, the repeat written
     or the read's own: each read draws each pass anew, every one alike, the rows' places counted on through
-    the passes, and the stream's written repeat restored to a position it saved in its first pass reads on
-    through the next pass as though it never stopped (row 21652: a written repeat of a stream drew every
-    pass's rows as its first pass drew them)."""
+    the passes, and the stream, its repeat written or the read's own, restored to a position it saved in its
+    first pass reads on through the next pass as though it never stopped (row 21652: a written repeat of a
+    stream drew every pass's rows as its first pass drew them; its review: the read's own repeat refused the
+    draws' rule its position named)."""
     def chain(written: bool) -> Pipeline:
         drawn = Memory([{"i": np.int64(index)} for index in range(2)]).random_map(_drawn, identity="drawn@1")
         return (drawn.repeat() if written else drawn).batch(1)
@@ -919,12 +920,13 @@ def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repe
     streamed = read(True, "streamed")
     assert streamed[2:4] != streamed[:2], streamed
     assert streamed == read(False, "streamed") == read(True, "indexed"), streamed
-    data = compile(chain(True), read="streamed", seed=0, loading=READ)
-    with positioned(data.train) as stream:
-        next(stream)
-        saved = stream.get_state()
-    with positioned(data.train, state=saved) as resumed:
-        assert _drawn_rows(itertools.islice(resumed, 5)) == streamed[1:]
+    for written in (True, False):
+        data = compile(chain(written), read="streamed", seed=0, loading=READ)
+        with positioned(data.train) as stream:
+            next(stream)
+            saved = stream.get_state()
+        with positioned(data.train, state=saved) as resumed:
+            assert _drawn_rows(itertools.islice(resumed, 5)) == streamed[1:], written
 
 
 def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_anew():

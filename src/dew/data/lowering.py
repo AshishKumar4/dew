@@ -1680,8 +1680,9 @@ class _Build:
 
     def counts_draws(self) -> bool:
         """Whether a draw over a stream counts on past a repeat's pass (`STREAM_DRAWS`), which it then names:
-        not where the position it reads on from names no such rule, whose passes drew as the first did."""
-        counts = self.advancing and "stream_draws" not in self.unnamed
+        not where the position it reads on from names no such rule, whose passes drew as the first did; a
+        read's own repeat names it too (`advancing` is a written repeat's; the review of row 21652's fix)."""
+        counts = "stream_draws" not in self.unnamed
         self.noted.update({"stream_draws": STREAM_DRAWS} if counts else {})
         return counts
 
