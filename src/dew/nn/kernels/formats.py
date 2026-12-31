@@ -1639,47 +1639,108 @@ class Fp8Bank(_Packed):
         """Itself checked as it lies whole (`unlaid`): what a product reading the whole bank reads."""
         return self.unlaid().checked()
 
+    def lays(self, shares: int) -> bool:
+        """Whether `shares` devices splitting its depth evenly read it laid (`laid_over`): each one's share
+        no whole number of 128-deep steps, the bank lying whole."""
+        return self.laid is None and shares > 1 and bool(self.shape[-2] // shares % STEP)
+
     def laid_over(self, shares: int) -> "Fp8Bank":
         """Itself laid launch-ready for `shares` devices splitting its depth evenly (`laid`), where each one's
-        share is no whole number of 128-deep steps; else, or laid already, itself. Static slices and zeros,
-        on the host's arrays or the devices'."""
-        depth = self.shape[-2]
-        share = depth // shares
-        if self.laid is not None or shares == 1 or not share % STEP:
+        share is no whole number of 128-deep steps (`lays`); else, or laid already, itself. Static slices and
+        zeros, on the host's arrays or the devices', of a bank checked whole first (`checked`): each share's
+        steps' scales its own, a step past the last its depth holds the last share's launch positions
+        alone, zero codes under a zero scale, never a step whose scale a bank short of its scales lacks
+        (row 21777)."""
+        if not self.lays(shares):
             return self
+        depth = self.shape[-2]
         if depth % shares:
             raise ValueError(f"an Fp8Bank {depth} deep splits into no {shares} even shares")
-        steps, xp = fp8_share_steps(share), np if isinstance(self.codes, np.ndarray) else jnp
-        whole, codes, scales = self._depth_whole(), [], []
-        for start in range(0, depth, share):
-            first, offset = divmod(start, STEP)
-            plane = whole.codes[..., start:start + share]
-            past = steps * STEP - offset - share
-            codes.append(xp.pad(plane, [(0, 0)] * (plane.ndim - 1) + [(offset, past)]))
-            held = whole.scales[..., first:first + steps, :]
+        steps, xp = fp8_share_steps(depth // shares), np if isinstance(self.codes, np.ndarray) else jnp
+        whole, scales = self.checked()._depth_whole(), []
+        for start in range(0, depth, depth // shares):
+            held = whole.scales[..., start // STEP:start // STEP + steps, :]
             scales.append(xp.pad(held, [(0, 0)] * (held.ndim - 2) + [(0, steps - held.shape[-2]), (0, 0)]))
-        return dataclasses.replace(self, codes=xp.concatenate(codes, -1), scales=xp.concatenate(scales, -2),
-                                   laid=(shares, depth))
+        return dataclasses.replace(self, codes=_fp8_laid_depth(whole.codes, shares, depth),
+                                   scales=xp.concatenate(scales, -2), laid=(shares, depth))
+
+    def laid_where(self, shares: int, wheres: tuple[jax.sharding.Sharding, jax.sharding.Sharding] | None
+                   ) -> "Fp8Bank":
+        """Itself laid for `shares` (`laid_over`), its codes and scales placed by `wheres` where given (a
+        placement's, or a served bank's that a reload or a restore reproduces, `placements`), in one program;
+        laid where it lies else: the one laying of every bank a placement lays
+        (`coded_rows.laid_fp8_shares`)."""
+        if not self.lays(shares) or wheres is None or isinstance(self.codes, np.ndarray):
+            return self.laid_over(shares)
+        from dew.nn.kernels.options import program
+
+        codes, scales = program(_fp8_laid_planes, static_argnums=(1,), out_shardings=wheres)(self, shares)
+        return dataclasses.replace(self, codes=codes, scales=scales, laid=(shares, self.shape[-2]))
+
+    def placements(self) -> tuple[jax.sharding.Sharding, jax.sharding.Sharding] | None:
+        """Where its codes and its scales lie, each as its own placement states it (a device array's, a
+        restore's asked shape's); None where either states none (a host array, a shape placed nowhere)."""
+        codes, scales = (getattr(plane, "sharding", None) for plane in (self.codes, self.scales))
+        if isinstance(codes, jax.sharding.Sharding) and isinstance(scales, jax.sharding.Sharding):
+            return codes, scales
+        return None
+
+    def laid_rows(self, x: jax.Array) -> jax.Array:
+        """`x` `[..., depth]`, the rows of a product of this bank, laid as its codes lie (`laid`): each
+        share's inputs where its codes lie, zeros beside them, so the product of the rows laid and its planes
+        as they lie (`as_planes`) is the product of `x` and the bank, a split of them into whole steps reading
+        them where they lie (row 21776); `x` itself for a bank lying whole."""
+        return x if self.laid is None else jnp.asarray(_fp8_laid_depth(x, *self.laid))
+
+    def as_planes(self) -> "Fp8Bank":
+        """Its planes as they lie, a bank as deep as its codes (`laid` none), of whole 128-deep steps where it
+        is laid: whose product with rows laid alike (`laid_rows`) is its own."""
+        return self if self.laid is None else dataclasses.replace(self, laid=None)
+
+    def whole_shapes(self) -> "Fp8Bank":
+        """Itself as it lies whole (`unlaid`), its planes' shapes alone (`jax.ShapeDtypeStruct`), read off its
+        statics and its planes' shapes and placements, never traced or moved, of the format's dtypes a laid
+        bank holds (`checked`) however each plane is held (a row read only as it is read, a run's rows still
+        to stack): its codes placed where the laid ones lie and its scales whole along the depth. What a
+        reload's preflight checks a tree against (row 21774) and a restore asks a checkpoint for (row 21775);
+        a bank lying whole as it is."""
+        if self.laid is None:
+            return self
+        from dew.mesh import spec_partitions
+
+        (*leading, width, _), depth = jnp.shape(self.codes), self.laid[1]
+        placed, wheres = getattr(self.codes, "sharding", None), (None, None)
+        if isinstance(placed, jax.sharding.NamedSharding):
+            spec = spec_partitions(placed.spec, len(leading) + 2)
+            wheres = (placed, jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
+                *spec[:-2], None, spec[-2]), memory_kind=placed.memory_kind))
+        shapes = ((*leading, width, depth), (*leading, -(-depth // STEP), width))
+        codes, scales = (jax.ShapeDtypeStruct(shape, dtype, sharding=where) for shape, dtype, where in zip(
+            shapes, (jnp.float8_e4m3fn, jnp.float32), wheres, strict=True))
+        return dataclasses.replace(self, codes=codes, scales=scales, laid=None)
 
     def _depth_whole(self) -> "Fp8Bank":
         """Itself with its planes' depth whole on every device where an Explicit axis splits it
-        (`mesh.whole_along`), so a static slice or a gather along it reads its own values; as it lies else."""
+        (`mesh.whole_along`), so a static slice or a gather along it reads its own values, a plane read
+        only as it is read (`layer_names.StoredRow`, a reload's row of a run's bank) read first; as it lies
+        else."""
         from dew.mesh import whole_along
 
         if isinstance(self.codes, np.ndarray) or isinstance(self.scales, np.ndarray):
             return self
-        return dataclasses.replace(self, codes=whole_along(self.codes, -1),
-                                   scales=whole_along(self.scales, -2))
+        return dataclasses.replace(self, codes=whole_along(jnp.asarray(self.codes), -1),
+                                   scales=whole_along(jnp.asarray(self.scales), -2))
 
     def unlaid(self) -> "Fp8Bank":
         """Itself as it lies whole: a laid bank's (`laid`) codes of each share where its share lies, and each
-        step's scales of the share holding its first input; any other itself."""
+        step's scales of the share holding its first input, its planes checked as laid first (`checked`, row
+        21777); any other itself."""
         if self.laid is None:
             return self
         shares, depth = self.laid
         share = depth // shares
         steps, xp = fp8_share_steps(share), np if isinstance(self.codes, np.ndarray) else jnp
-        whole = self._depth_whole()
+        whole = self.checked()._depth_whole()
         codes = xp.concatenate([whole.codes[..., at * steps * STEP + at * share % STEP:][..., :share]
                                 for at in range(shares)], -1)
         # Step `s`'s scale lies in the share `at` holding its first input, `s - first` steps into its own.
@@ -1710,6 +1771,28 @@ class Fp8Bank(_Packed):
         codes, scales = (jax.lax.dynamic_index_in_dim(jnp.asarray(plane), index, keepdims=False)[:groups]
                          for plane in (self.codes, self.scales))
         return dataclasses.replace(self, codes=codes, scales=scales)
+
+
+def _fp8_laid_depth(plane, shares: int, depth: int):
+    """`plane` `[..., depth]` as an FP8 bank `depth` deep laid for `shares` devices lays its codes
+    (`Fp8Bank.laid`): each share of `depth / shares` entries where it lies in the 128-deep steps it spans
+    (`fp8_share_steps`), zeros beside it, share after share; a bank's codes, and the rows a product of its
+    planes as they lie reads (`Fp8Bank.laid_rows`). Static slices and zeros, on the host's arrays or the
+    devices'."""
+    share, xp = depth // shares, np if isinstance(plane, np.ndarray) else jnp
+    steps, laid = fp8_share_steps(share), []
+    for start in range(0, depth, share):
+        offset = start % STEP
+        laid.append(xp.pad(plane[..., start:start + share],
+                           [(0, 0)] * (plane.ndim - 1) + [(offset, steps * STEP - offset - share)]))
+    return xp.concatenate(laid, -1)
+
+
+def _fp8_laid_planes(bank: Fp8Bank, shares: int) -> tuple:
+    """`bank`'s codes and scales laid for `shares` devices splitting its depth (`Fp8Bank.laid_over`): the
+    program `Fp8Bank.laid_where` places them by."""
+    held = bank.laid_over(shares)
+    return held.codes, held.scales
 
 
 type PackedBank = NvFp4 | MxFp8Bank | Fp8Bank
@@ -1774,7 +1857,11 @@ def placement_leaf(node) -> jax.Array | np.ndarray:
 
 def record_of(matrix, form):
     """Packed `matrix`'s record (`RECORDS`) holding `form` as its digest leaf (an array, or a restore's asked
-    one), `matrix`'s other leaves and static fields its own (`matrix` a restore's template too)."""
+    one), `matrix`'s other leaves and static fields its own (`matrix` a restore's template too): a bank its
+    placement laid as it lies whole, its arrays unlaid (`Fp8Bank.unlaid`), a template's shapes whole
+    (`Fp8Bank.whole_shapes`), as a checkpoint holds every bank (row 21775)."""
+    if isinstance(matrix, Fp8Bank) and matrix.laid is not None:
+        matrix = matrix.whole_shapes() if isinstance(matrix.codes, jax.ShapeDtypeStruct) else matrix.unlaid()
     record = RECORDS[type(matrix)]
     held = {name: getattr(matrix, name) for name in (*record.leaves, *record.static)}
     return record.type(**held, form=form)
@@ -1797,8 +1884,7 @@ def digest_placement(words) -> jax.sharding.Sharding | None:
 def stored(matrix):
     """The record a checkpoint holds of packed `matrix` (`record_of`): its form's bytes its digest leaf, a
     uint8 array placed beside its primary leaf (`digest_placement`; a checkpoint's local tier writes device
-    arrays alone); a bank laid for a placement's devices whole (`Fp8Bank.unlaid`)."""
-    matrix = matrix.unlaid() if isinstance(matrix, Fp8Bank) else matrix
+    arrays alone); a bank laid for a placement's devices whole, as every record holds it."""
     digest = np.frombuffer(matrix.form, np.uint8).copy()
     placed = digest_placement(placement_leaf(matrix))
     if isinstance(placed, jax.sharding.NamedSharding):
@@ -1815,7 +1901,9 @@ def restored(template, record):
     layer; none where its words lie on other processes' devices alone) is not this Dew's form, or the matrix
     fails its own check (`checked`), before any product reads its words; an NVFP4 matrix an earlier Dew
     packed in its staged form (`STAGED_FORM`, a pre-cutover checkpoint with no source weights beside it) its
-    words repacked in this Dew's natural order (`natural_words`), its scales as stored."""
+    words repacked in this Dew's natural order (`natural_words`), its scales as stored; an FP8 release's bank
+    a template holds laid checked whole as the record holds it, then laid as the template lies and placed
+    where its planes are (`Fp8Bank.laid_where`, row 21775)."""
     name = type(template).__name__
     leaves = {name: getattr(record, name) for name in RECORDS[type(template)].leaves}
     if found := _digests(record.form, len(template.form)):
@@ -1824,6 +1912,9 @@ def restored(template, record):
             leaves["words"] = natural_words(leaves["words"])
         else:
             _checked_form(found, template.FORM_OF, name, template.FACTORY)
+    if isinstance(template, Fp8Bank) and template.laid is not None:
+        whole = dataclasses.replace(template, laid=None, **leaves).checked()
+        return whole.laid_where(template.laid[0], template.placements())
     return dataclasses.replace(template, **leaves).checked()
 
 

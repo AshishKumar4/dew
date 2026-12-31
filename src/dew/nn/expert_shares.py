@@ -43,6 +43,9 @@ class Shares(NamedTuple):
     cut: bool = False
     """Whether a device's share of the depth ends within one of the bank's blocks, whose scales each device
     then reads whole along it (`block_shares`)."""
+    blocks: bool = False
+    """Whether the product reads the bank's blocks itself (`block_shares`: rows rounded in the bank's blocks,
+    `coded_rows.fp8_share`), so a share's rows and planes are its to lay (`laid_depth`)."""
 
     def placed(self, bank: Bank) -> P | Layered | formats.PackedBank | WideCopy:
         """`bank` as the map takes it, a stack's at its layer where it is one: a packed bank's each leaf split
@@ -104,7 +107,8 @@ def bank_shares(bank: Bank, axes: LogicalAxes, *, blocks: bool = False,
     else:
         experts, depth, width = _split(stack if not isinstance(bank, Layered) else bank, axes, automatic,
                                        explicit)
-    return None if experts is None or experts else Shares(depth if sums_apart(precision) else (), width)
+    return (None if experts is None or experts else
+            Shares(depth if sums_apart(precision) else (), width, blocks=blocks))
 
 
 def block_shares(bank: Bank, axes: LogicalAxes, block: int, *, precision: PrecisionLike = None
@@ -150,8 +154,11 @@ def gated_shares(gate: Bank, up: Bank, down: Bank, *, precision: PrecisionLike =
     gates, ups, downs = shares
     hidden = not gates.depth and not ups.depth and gates.width == ups.width == downs.depth
     # Each device's hidden features are its share of the gates' width, which a down bank split along a depth
-    # its codes hold past its own (`_laid_depth`) does not lay alike: each projection then maps on its own.
-    return shares if hidden and not (downs.depth and _padded(down)) else None
+    # its codes hold past its own (`laid_depth`), or laid for its devices (an FP8 release's, `Fp8Bank.laid`),
+    # does not lay alike: each projection then maps on its own.
+    stack = down.stack if isinstance(down, Layered) else down
+    laid = _padded(down) is not None or (isinstance(stack, formats.Fp8Bank) and stack.laid is not None)
+    return shares if hidden and not (downs.depth and laid) else None
 
 
 def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gathered, banks: tuple[Bank, ...],
@@ -179,7 +186,7 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
         with with_row_axes((*entered.varying, *depth), replicated=(*entered.replicated, *newly)):
             return product(*args)
 
-    x, banks = _laid_depth(x, banks, shares[0])
+    x, banks = laid_depth(x, banks, shares[0])
     x_wide = _widened(x)
     tokens = dataclasses.replace(whole(x_wide), tokens=rows) if isinstance(x_wide, Gathered) else rows
     landed = (dataclasses.replace(whole(scatter), initial=None if scatter.initial is None else columns)
@@ -201,12 +208,16 @@ def _padded(bank: Bank) -> tuple[formats.NvFp4, int] | None:
     return stack, 8 * stack.words.shape[-1] - stack.depth
 
 
-def _laid_depth(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares) -> tuple:
+def laid_depth(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares) -> tuple:
     """The rows and banks as a split of the first bank's depth lays them: a bank whose codes hold depths past
     its own (`_padded`) is split along their whole depth, the rows zero past their own, so each device's share
     of the rows meets its share of the codes, the zero codes past the depth adding zeros to its partial sum;
-    as given where nothing splits the depth or the bank holds none past its own."""
+    an FP8 release's bank its placement laid (`formats.Fp8Bank.laid`) as `_fp8_laid` reads it; as given where
+    nothing splits the depth or the bank holds none past its own."""
     bank = banks[0]
+    stack = bank.stack if isinstance(bank, Layered) else bank
+    if first.depth and isinstance(stack, formats.Fp8Bank) and stack.laid is not None:
+        return _fp8_laid(x, banks, first, stack, stack.laid[0])
     if not first.depth or (padded := _padded(bank)) is None:
         return x, banks
     stack, past = padded
@@ -216,6 +227,29 @@ def _laid_depth(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares)
     laid = bank.replace(stack=whole) if isinstance(bank, Layered) else whole
     return ((dataclasses.replace(x, tokens=padded) if isinstance(x, Gathered) else padded),
             (laid, *banks[1:]))
+
+
+def _fp8_laid(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares, stack: formats.Fp8Bank,
+              shares: int) -> tuple:
+    """The rows and banks as a split of the first bank's depth (`first`) reads an FP8 release's bank `stack`
+    its placement laid for `shares` devices (`formats.Fp8Bank.laid`, a stack's at its layer where `banks[0]`
+    is one): a product reading its blocks itself (`Shares.blocks`, `coded_rows.fp8_share`) takes it as it
+    lies where the split's are as many, and whole (`unlaid`) where they are another count, laid anew in each
+    call (row 21772); any other product reads its planes as they lie (`as_planes`), a bank of their whole
+    steps, and its rows laid alike (`laid_rows`), so each device's rows meet its planes, however many whole
+    steps each holds (row 21776)."""
+    if first.blocks:
+        mesh = jax.sharding.get_abstract_mesh().shape
+        if shares == math.prod(mesh[axis] for axis in first.depth):
+            return x, banks
+        held = stack.unlaid()
+    else:
+        tokens = x.tokens if isinstance(x, Gathered) else x
+        x = (dataclasses.replace(x, tokens=stack.laid_rows(tokens)) if isinstance(x, Gathered)
+             else stack.laid_rows(tokens))
+        held = stack.as_planes()
+    bank = banks[0]
+    return x, (bank.replace(stack=held) if isinstance(bank, Layered) else held, *banks[1:])
 
 
 def _widened(x: jax.Array | Gathered) -> jax.Array | Gathered:
