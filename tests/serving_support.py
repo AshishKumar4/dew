@@ -277,11 +277,21 @@ class Flow:
                                              **options})
 
 
+@dataclasses.dataclass
 class _Clocked(Padding):
-    """A server's ledger that keeps the seconds it was given of its steps, or none, and no others."""
+    """A server's ledger that keeps the seconds it was given of its steps, or none, and no others, and each
+    step whose draws the server read, in turn (`stepped`)."""
+
+    stepped: list = dataclasses.field(default_factory=list)
+    """Each step the server ran, as it read its draws (`Padding.ran`): what a submission ran, where a
+    server's `Programs.calls` keeps each kind of call once."""
 
     def timed(self, step, seconds):
         pass
+
+    def ran(self, step, launched, now, *, waited):
+        self.stepped.append(step)
+        super().ran(step, launched, now, waited=waited)
 
 
 class _Free(_Clocked):
@@ -290,6 +300,14 @@ class _Free(_Clocked):
 
     def paid(self, ran, smaller):
         return next(iter(smaller), None)
+
+
+def steps_run(server: Server) -> list:
+    """Each step a clocked server ran (`clocked`, `narrowing`), in turn, as its ledger read their draws
+    (`_Clocked.stepped`)."""
+    ledger = server.programs.padding
+    assert isinstance(ledger, _Clocked), type(ledger)
+    return ledger.stepped
 
 
 def narrowing(server: Server) -> Server:
