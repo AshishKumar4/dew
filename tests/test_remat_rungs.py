@@ -684,3 +684,59 @@ def test_an_auto_loop_unsearched_keeps_its_passes_whole_and_recomputed_replays_i
     off, auto, whole = (dots(Loop(steps=2, remat=remat, planned_remat=planned))
                         for remat, planned in ((False, None), ("auto", None), ("auto", "whole")))
     assert auto == off < whole, (off, auto, whole)
+
+
+@attending("reference")
+def test_delta_out_proj_split_and_no_conv_policy_cut_saved_bytes_and_preserve_gradients():
+    """Splitting `Residual.DELTA_IN_PROJ` / `Residual.DELTA_OUT_PROJ` preserves legacy `delta_proj`
+    aggregate semantics in `RematPolicy` records (`save`/`offload`), reduces saved device residual bytes on
+    a real hybrid GDN+attention model (`qwen35-tiny`), keeps offloading/recurrent registries aligned, and
+    preserves gradients against float64 truth (check 1)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, RematPolicy, remat_policy
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.nn.residuals import Residual
+    from dew.training.keeping import RECURRENT
+
+    assert {Residual.DELTA_IN_PROJ, Residual.DELTA_OUT_PROJ} <= RECURRENT
+    assert {Residual.DELTA_IN_PROJ, Residual.DELTA_OUT_PROJ} <= set(GatedDeltaNetMixer.residuals)
+    offload_all = REMAT_POLICIES["minimal_with_context_mixer_normed_delta_proj_scan_conv_memory_offload"]
+    assert {Residual.DELTA_IN_PROJ, Residual.DELTA_OUT_PROJ} <= set(offload_all.offload)
+    assert not ({Residual.DELTA_IN_PROJ, Residual.DELTA_OUT_PROJ} & set(offload_all.save))
+    # Legacy explicit `delta_proj` save/offload records normalize to both input and output GDN projections.
+    legacy_save = remat_policy({"save": ["delta_proj"]})
+    legacy_offload = remat_policy({"offload": ["delta_proj"]})
+    assert legacy_save == RematPolicy(save=(Residual.DELTA_IN_PROJ, Residual.DELTA_OUT_PROJ))
+    assert legacy_offload == RematPolicy(offload=(Residual.DELTA_IN_PROJ, Residual.DELTA_OUT_PROJ))
+
+    source = loaded("qwen35-tiny")
+    rows = tokens("qwen35-tiny")
+    variables = _zeros_drawn(source.variables)
+
+    p_ctx = REMAT_POLICIES["save_dot_with_context_except_mlpwi"]
+    p_no_conv = REMAT_POLICIES["save_dot_with_context_delta_in_proj_scan_except_mlpwi"]
+    p_plus_out = remat_policy({"save": [*p_ctx.save, "delta_proj", "scan"]})
+    p_with_conv = REMAT_POLICIES["save_dot_with_context_delta_proj_scan_conv_except_mlpwi"]
+    p_min = REMAT_POLICIES["minimal"]
+    p_min_scan = REMAT_POLICIES["minimal_with_scan"]
+    p_min_scan_conv = REMAT_POLICIES["minimal_with_scan_and_conv"]
+
+    with stacked(scanned=False):
+        b_ctx, b_no_conv, b_plus_out, b_with_conv, b_min, b_min_scan, b_min_scan_conv = (
+            _saved(source.model.clone(remat=p), variables, (rows,), method="logits")
+            for p in (p_ctx, p_no_conv, p_plus_out, p_with_conv, p_min, p_min_scan, p_min_scan_conv)
+        )
+    assert b_ctx < b_no_conv < b_plus_out < b_with_conv, (b_ctx, b_no_conv, b_plus_out, b_with_conv)
+    assert b_min < b_min_scan < b_min_scan_conv, (b_min, b_min_scan, b_min_scan_conv)
+
+    target = source.model.clone(remat=p_no_conv)
+    with jax.enable_x64(new_val=True):
+        wide = float64_held(variables)
+        twin = float64_twin(source.model)
+    assert_as_exact(
+        lambda *drawn: _stepped(judged(target), variables, drawn, method="logits"),
+        dew_path(lambda *drawn: _stepped(judged(source.model), variables, drawn, method="logits")),
+        lambda seed: _redrawn((rows,), seed),
+        "qwen35-tiny save_dot_with_context_delta_in_proj_scan_except_mlpwi gradient",
+        seeds=GRADIENT_SEEDS["qwen35-tiny"],
+        truth_fn=lambda *drawn: _stepped(judged(twin), wide, drawn, method="logits"),
+    )
