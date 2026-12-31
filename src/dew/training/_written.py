@@ -18,7 +18,6 @@ from dew._coordination import agree_process_phase, agreed, by_rank, from_every_p
 from dew.checkpoints import Checkpoints, Envelope, Ranking, _Laid
 from dew.checkpoints._laid import stored_form
 from dew.checkpoints._published import generation
-from dew.checkpoints._room import Unsaved
 from dew.data.dataset import DataPartition
 from dew.state import TrainState
 from dew.telemetry.profile import region
@@ -96,20 +95,17 @@ def saved_checkpoint[L, E](
             saved: list[bool] = []
             # A save its storage fails recovers (`Checkpoints.written`): a run's last save, its stream closed
             # (`Trainer._wind_down`), is tried again, its trained state held, where a step mid-run is skipped,
-            # as a save in flight before it that failed is. One its wait ended unsaved writes the run's local
-            # copy first, where it keeps one, so the weights it trained stand on each host's disk as the
-            # failure is raised (row 21655).
-            try:
-                trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
-                    checkpoints.written(step, write, final=run.train is None, say=trainer._display.note)))
-            except Unsaved as unsaved:
-                if checkpoints.local_directory is not None:
-                    try:
-                        saved_local()
-                        checkpoints.wait()
-                    except Exception as also:
-                        unsaved.add_note(f"its local copy failed too: {also!r}")
-                raise
+            # as a save in flight before it that failed is. One its wait ended unsaved writes the run's
+            # local copy first, where it keeps one, so the weights it trained stand on each host's disk
+            # as the storage's failure is raised (row 21655).
+            def copied() -> None:
+                saved_local()
+                checkpoints.wait()
+
+            local = copied if checkpoints.local_directory is not None else None
+            trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
+                checkpoints.written(step, write, final=run.train is None, say=trainer._display.note,
+                                    local=local)))
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
             if saved == [True] and linked is not None and scores:

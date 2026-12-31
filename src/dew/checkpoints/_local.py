@@ -12,7 +12,6 @@ the disk of a process killed before it deleted it."""
 from __future__ import annotations
 
 import contextlib
-import errno
 import functools
 import hashlib
 import logging
@@ -117,6 +116,9 @@ class Unlanded(NamedTuple):
     broke: Exception | None = None
     """Its failure, other than a disk short of room, its writer's as its drain found it or this process's
     submission's (`submitted`)."""
+    seam: bool = False
+    """Whether `broke` is its writer's, raised by its wait, a storage seam no code of the program's runs in
+    (`_room.faulted`), and not its submission's."""
 
 
 def grids_recorded(written: Mapping[str, JSON]) -> JSON:
@@ -138,11 +140,15 @@ Orbax's temporary suffix, which no listing of committed steps reads (`is_checkpo
 writer opening there and the clearing of what failed (`cleared`) delete, its step's own temporary name
 (the suffix alone) left to the step's next write."""
 
-REFUSED = ".dew-refused-"
-"""What names a file in a process's local directory, before a save's id, that marks that save refused where
-its withdrawal failed (`_withdrawn_together`): every listing of the directory, any handle's, reads no copy
-of it (`held`) until a withdrawal deletes the copy and the mark (the review of row 21655's fix: a withdrawal
-that failed left a whole copy of the refused save for a fresh handle to read)."""
+AGREED = "dew-agreed"
+"""The file a process writes into its copy of a local save once every process agreed the copy stands
+(`landed`, `_published`). A copy is a save to any listing, any handle's (`held`), only on positive evidence
+the pool published it: this mark, or every process of the pool that wrote it holding its own committed copy
+of the very save, each its writer's own success (a save a hard stop ended before its wait); so no copy of a
+save the pool refused reads as one, the process that refused it holding none, whatever its withdrawal did or
+failed to do (the review of row 21655's fix: a copy whose withdrawal failed stood whole for a fresh handle to
+read, and a mark of its refusal needed a write on the storage that had failed). A copy an earlier Dew wrote
+asks for no mark (its record's `agreed`) and reads as it did."""
 
 
 class _Hold:
@@ -336,11 +342,17 @@ def _unstood(key: tuple[int, int], hold: _Hold, moving: bool) -> None:
 def _copy_at(path: epath.Path) -> Copy | None:
     """The committed local save at `path`, a step's place or a copy set aside, named by its step; None where
     none is committed there (a step still being written has no header yet)."""
+    committed = _committed_at(path)
+    return None if committed is None else committed[0]
+
+
+def _committed_at(path: epath.Path) -> tuple[Copy, Mapping[str, object]] | None:
+    """`_copy_at`'s copy, with the record its header holds."""
     header = step_header(path)
     if header is None:
         return None
     custom = header.custom_metadata or {}
-    return Copy(int(path.name), custom.get("order", 0), custom.get("save"))
+    return Copy(int(path.name), custom.get("order", 0), custom.get("save")), custom
 
 
 class Held(NamedTuple):
@@ -353,27 +365,40 @@ class Held(NamedTuple):
     aside: dict[int, frozenset[Copy]]
     places: dict[Copy, str]
     roots: dict[int, str]
+    strays: tuple[str, ...]
+    """This process's committed copies no evidence publishes (`AGREED`), which its next save's room deletes
+    (`_room_made`): of a save the pool refused, or one it never agreed."""
 
 
 def held(checkpoints: Checkpoints) -> Held:
     """The local saves each process holds committed, in their steps' places or set aside, each listed as
     Orbax names a committed step, read without opening a manager there, which clears what a live write
-    holds as it opens (`cleanup_tmp_directories`, the writer's own alone). A save the pool refused
-    (`Unlanded.withdrawn`) is no process's from its refusal on, every process holding the same refusal,
-    until a wait withdraws it (the review of the swept reads' fix: one process's whole copy of a refused
-    save was read as the latest before any wait)."""
+    holds as it opens (`cleanup_tmp_directories`, the writer's own alone). A copy is a save only on positive
+    evidence the pool published it (`AGREED`): none of a save the pool refused, whatever its withdrawal did
+    (the review of the swept reads' fix: one process's whole copy of a refused save was read as the latest
+    before any wait; the review of row 21655's fix: so it was where its withdrawal failed)."""
     root = epath.Path(checkpoints.local_path)
     places: dict[Copy, str] = {}
+    marked: set[Copy] = set()
+    strays: list[str] = []
     unlanded = checkpoints._local_unlanded
-    held_refused = {unlanded.save} if unlanded is not None and unlanded.withdrawn else set()
+    refused = unlanded.save if unlanded is not None and unlanded.withdrawn else None
 
     def found() -> None:
-        # The saves refused by this handle's own save in flight, and by any whose withdrawal failed.
-        refused = held_refused | {mark.name.removeprefix(REFUSED) for mark in root.glob(f"{REFUSED}*")}
+        # Each copy the pool agreed stands, or one its pool, as large as this one, may each hold whole of
+        # (`AGREED`); none of this handle's save it refused, its withdrawal still to settle.
         for directory in (root, root / ASIDE):
             for step in ocp.step.standard_name_format().find_all(directory):
-                if (copy := _copy_at(step.path)) is not None and copy.save not in refused:
+                if (committed := _committed_at(step.path)) is None:
+                    continue
+                copy, custom = committed
+                agreed = not custom.get("agreed") or (step.path / AGREED).exists()
+                if copy.save != refused and (agreed or custom.get("processes") == jax.process_count()):
                     places[copy] = str(directory)
+                    if agreed:
+                        marked.add(copy)
+                else:
+                    strays.append(str(step.path))
 
     def own() -> JSON:
         # Listed only where the directory stood as its read took the lock: one made after, by a first
@@ -383,7 +408,8 @@ def held(checkpoints: Checkpoints) -> Held:
             if stands:
                 let(found)
         saves = {name: [json_value([*copy], "a local save") for copy, place in places.items()
-                        if name == "held" or place != str(root)] for name in ("held", "aside")}
+                        if name == "held" or (name == "aside" and place != str(root))
+                        or (name == "agreed" and copy in marked)] for name in ("held", "aside", "agreed")}
         return {"root": str(root), **saves}
 
     _, told = agreed_values("this process's local steps", own, lambda copies: copies)
@@ -395,7 +421,14 @@ def held(checkpoints: Checkpoints) -> Held:
 
     roots = by_rank([text(record(copies, "a process's local saves").get("root"),
                           "a process's local directory") for copies in told])
-    return Held(saves("held"), saves("aside"), places, roots)
+    listed, agreed = saves("held"), saves("agreed")
+    whole = frozenset.intersection(*listed.values())
+    copies = {rank: frozenset(copy for copy in own if copy in agreed[rank] or copy in whole)
+              for rank, own in listed.items()}
+    unpublished = [copy for copy in places if copy not in copies[jax.process_index()]]
+    strays.extend(str(epath.Path(places.pop(copy)) / str(copy.step)) for copy in unpublished)
+    aside = {rank: own & copies[rank] for rank, own in saves("aside").items()}
+    return Held(copies, aside, places, roots, tuple(strays))
 
 
 def latest(checkpoints: Checkpoints, pinned: tuple[int, object] | None = None) -> Listed:
@@ -609,8 +642,8 @@ def landed(checkpoints: Checkpoints) -> None:
         interrupts_landed()  # What a held save or wait kept lands in its agreement.
         drained = _drained(checkpoints)
         if (broke := drained.broke) is not None:
-            goes_on = faulted(broke, True, probed(lambda: checkpoints._room.held(checkpoints.local_path),
-                                                  checkpoints.local_path), drained.size) is not None
+            room = probed(lambda: checkpoints._room.held(checkpoints.local_path), checkpoints.local_path)
+            goes_on = faulted(broke, drained.seam, room, drained.size) is not None
             return ["broke", f"{type(broke).__name__}: {broke}"[:2000], remedy(broke), goes_on]
         return ["landed"] if drained.lacking is None else ["room", drained.size]
 
@@ -630,8 +663,17 @@ def landed(checkpoints: Checkpoints) -> None:
             record = checkpoints._local_unlanded = record._replace(withdrawn=True)
         needed = max(integers([outcome[1] for outcome in said.values() if outcome[0] == "room"] or [0],
                               "the bytes each local save lacked"))
-        if record.withdrawn and not _withdrawn_together(checkpoints, record, failed):
-            return
+        if record.withdrawn:
+            _withdrawn_together(checkpoints, record, failed)
+        else:
+            # The pool agreed each whole copy stands, one short of room's process holding none (its
+            # peers' copies the pool reads where they hold every shard, `readable`): each marks its own
+            # so (`AGREED`); a mark its storage fails is said, that copy read only where every process
+            # holds its own.
+            try:
+                agreed("a local save published", lambda: _published(checkpoints, record))
+            except Exception as marking:
+                maintained(checkpoints, "a local save's agreement marked", marking)
         checkpoints._local_unlanded = None
         if needed or record.withdrawn:
             checkpoints._local_written = None
@@ -651,8 +693,10 @@ def landed(checkpoints: Checkpoints) -> None:
             raise PeerFailure(f"the local save of step {record.step} failed on rank {ended[0]}: "
                               f"{failed[ended[0]][1]}", phase="the local save in flight", rank=ended[0])
         assert checkpoints.local_directory is not None
-        if needed and not failed:
-            checkpoints.skips.append(CheckpointSkipped(checkpoints.local_directory, record.step, needed))
+        if needed and not failed:  # Read from its peers' copies where they hold every shard (`readable`).
+            short = tuple(sorted(rank for rank, outcome in said.items() if outcome[0] == "room"))
+            checkpoints.skips.append(CheckpointSkipped(checkpoints.local_directory, record.step, needed,
+                                                       ranks=short))
         if failed:  # One record of the save, its storage's failure, a want of room beside it or not.
             rank = min(failed)
             _, cause, fix, _ = failed[rank]
@@ -663,23 +707,18 @@ def landed(checkpoints: Checkpoints) -> None:
                          cause, fix)
 
 
-def _withdrawn_together(checkpoints: Checkpoints, record: Unlanded, failed: Mapping[int, list]) -> bool:
-    """`record`'s save withdrawn from every process (`_withdrawn`), agreed; whether it was. A withdrawal its
-    storage fails, where every failing process's save failed on its storage, is said (`maintained`) and left
-    for the next wait, the save refused meanwhile to every read (`held`), the run training on; any other
-    failure of it raised on every process, as is the run's own."""
+def _withdrawn_together(checkpoints: Checkpoints, record: Unlanded, failed: Mapping[int, list]) -> None:
+    """`record`'s save withdrawn from every process (`_withdrawn`), agreed. A withdrawal its storage fails,
+    where every failing process's save failed on its storage, is said (`maintained`), the run training on,
+    the copies it left read by no handle all the same, no evidence publishing them (`AGREED`), and deleted as
+    the next save makes its room (`Held.strays`); any other failure of it raised on every process, as is the
+    run's own."""
     try:
         agreed("a local save withdrawn", lambda: _withdrawn(checkpoints, record))
     except Exception as withdrawing:
         if not all(outcome[3] for outcome in failed.values()):
             raise
-        # Marked refused on every process first, so no handle reads a copy of it meanwhile (`REFUSED`): a mark
-        # that cannot be written either ends the run, no refused save left to be read.
-        agreed("a refused local save marked", lambda: (epath.Path(checkpoints.local_path)
-                                                        / f"{REFUSED}{record.save}").touch())
         maintained(checkpoints, "a local save's withdrawal", withdrawing)
-        return False
-    return True
 
 
 def _drained(checkpoints: Checkpoints) -> Unlanded:
@@ -702,7 +741,8 @@ def _drained(checkpoints: Checkpoints) -> Unlanded:
             failure = waited
     # The writer's outcome kept before its disk's room is read for it, so nothing that read does loses it (the
     # review of row 21655's fix: a probe that failed lost the failure, and the retry read the write landed).
-    drained = unlanded._replace(drained=True, broke=unlanded.broke or failure)
+    drained = unlanded._replace(drained=True, broke=unlanded.broke or failure,
+                                seam=unlanded.seam or (unlanded.broke is None and failure is not None))
     checkpoints._local_unlanded = drained
     if failure is not None and drained.broke is failure and lacks_room(checkpoints, failure, unlanded.size):
         checkpoints._local_unlanded = drained._replace(lacking=failure, broke=None)
@@ -711,6 +751,14 @@ def _drained(checkpoints: Checkpoints) -> Unlanded:
         _log.warning("the local checkpoint of step %d finds %s full: skipped, the steps before it as they "
                      "were (%s: %s)", unlanded.step, checkpoints.local_path, type(lacking).__name__, lacking)
     return checkpoints._local_unlanded
+
+
+def _published(checkpoints: Checkpoints, record: Unlanded) -> None:
+    """This process's copy of `record`'s save, where it holds one in its step's place, marked as one the pool
+    agreed stands (`AGREED`)."""
+    place = epath.Path(checkpoints.local_path) / str(record.step)
+    if (copy := _copy_at(place)) is not None and copy.save == record.save:
+        (place / AGREED).touch()
 
 
 def _identified(directory: str) -> tuple[int, int]:
@@ -741,7 +789,6 @@ def _withdrawn(checkpoints: Checkpoints, unlanded: Unlanded) -> None:
             place.rename(gone)
         if gone.exists():
             gone.rmtree()
-        (root / f"{REFUSED}{unlanded.save}").unlink(missing_ok=True)  # Its mark, the copy gone.
 
     interrupts_let_within(standing(checkpoints, moving=True), withdrawing)
     if checkpoints._local_manager is not None:
@@ -782,13 +829,9 @@ def made_room(checkpoints: Checkpoints, step: int) -> int | None:
 
 
 def _room_made(checkpoints: Checkpoints, step: int) -> int:
-    """`made_room`'s room made, and the save's place in the order of the pool's local saves: none while a
-    refused save still waits for its withdrawal (`_withdrawn_together`), whose slot no save takes before it
-    is withdrawn (the review of row 21655's fix: the next save took it, and the refusal was lost)."""
+    """`made_room`'s room made, and the save's place in the order of the pool's local saves, every copy here
+    no evidence publishes deleted with the rest (`Held.strays`)."""
     landed(checkpoints)
-    if (pending := checkpoints._local_unlanded) is not None:
-        raise OSError(errno.EBUSY, f"the refused local save of step {pending.step} is still to be withdrawn "
-                                   f"from {checkpoints.local_path}")
     inventory = held(checkpoints)
     _unlisted(_held_key(checkpoints.local_path), checkpoints.local_path)
     found = readable(checkpoints, inventory, lambda copy: copy.step <= step)
@@ -796,8 +839,8 @@ def _room_made(checkpoints: Checkpoints, step: int) -> int:
 
     def room() -> None:
         interrupts_landed()  # What the save kept lands in its agreement (`Checkpoints.save_local`).
-        doomed = [epath.Path(directory) / str(copy.step) for copy, directory in inventory.places.items()
-                  if copy != kept]
+        doomed = [*(epath.Path(directory) / str(copy.step) for copy, directory in inventory.places.items()
+                    if copy != kept), *map(epath.Path, inventory.strays)]
 
         def deleted() -> None:
             for path in doomed:

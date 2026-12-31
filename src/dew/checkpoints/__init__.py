@@ -702,11 +702,14 @@ class _RankedSteps(preservation.PreservationPolicy):
                 roles[checkpoint.step].add(kept_whole)
                 previous = checkpoint.time
             if keep.where:
+                # The program's own predicate: what it raises is its, no storage write's (`_room.faulted`).
+                storing, owner._storing = owner._storing, False
                 try:
                     selected = keep.where(_kept(checkpoint.step, checkpoint.metrics or {},
                                                 custom(checkpoint.step), owner._payloads(checkpoint.step)))
                 except KeyError:
                     selected = False
+                owner._storing = storing
                 if selected:
                     roles[checkpoint.step].add(kept_whole)
             if checkpoint.step in owner._profile_snapshots:
@@ -799,7 +802,7 @@ class Checkpoints:
         # The persistent save in flight, its step and bytes, until a wait settles it (`_room.settled`), and
         # the bytes the save being made still writes: its payloads' and the frozen collections it stores anew.
         self._unlanded: tuple[int, int] | None = None
-        self._writing, self._storing = 0, False
+        self._writing, self._storing, self._seam = 0, False, False
         # The step an owner's attempt saves (`_room.attempted`), which meets each failure of the save's and
         # recovers from it itself: a save of none, a direct one, settles its own as every wait does (`save`).
         self._attempting: int | None = None
@@ -1320,7 +1323,7 @@ class Checkpoints:
         """
         # The bytes it writes, counted before its first write (`_frozen`; `_room.written` sizes room by them),
         # and whether a failure came from a write to storage (`_storage`).
-        self._writing, self._storing = 0, False
+        self._writing, self._storing, self._seam = 0, False, False
         if isinstance(state, Mapping):
             if (saved is not None or share is not None or weights_only or _laid != NOT_LAID
                     or artifact is not None or rollout is not None or tokenizer is not None):
@@ -1394,7 +1397,7 @@ class Checkpoints:
         landed."""
         with region("checkpoint.write_in_place"):
             if self._attempting == step:
-                with self._storage():
+                with self._storage(seam=True):
                     interrupts_let(persistent.wait_until_finished)
             else:
                 landed(self)
@@ -1408,13 +1411,14 @@ class Checkpoints:
             for name, tree in payloads.items()}), metrics=scores, force=True, custom_metadata=dict(custom))
 
     @contextlib.contextmanager
-    def _storage(self) -> Iterator[None]:
+    def _storage(self, seam: bool = False) -> Iterator[None]:
         """The span of a save's writes to storage, past every check of its own: a failure raised in it is a
         storage write's (`_storing`, which `_room.attempted` reads), one raised before it, a save's own
-        refusal (a ranking's direction, a leaf it cannot hold), never reads as a full disk."""
-        self._storing = True
+        refusal (a ranking's direction, a leaf it cannot hold), never reads as a full disk; and one a writer's
+        wait raised (`seam`, `_room.faulted`), no code of the program's run in it, a storage fault."""
+        self._storing, self._seam = True, seam
         yield
-        self._storing = False
+        self._storing = self._seam = False
 
     def scored(self, step: int, metrics: Mapping[str, float], ranking: Sequence[Ranking] = (),
                control: Mapping[str, object] | None = None) -> None:
@@ -1560,7 +1564,7 @@ class Checkpoints:
         apart = sum(need(value) for values in held.values() for value in values.values())
         self._writing = need(state_tree) - apart + sum(need(value) for value in anew.values())
         for digest, value in anew.items():
-            with self._storage():
+            with self._storage(seam=True):
                 self._store(root / digest, value, held_apart)
             self._writing -= need(value)
         kept_tree: Mapping[str, object] = state_tree
@@ -1810,7 +1814,7 @@ class Checkpoints:
                                     profile_deltas=profile_deltas, delta_encoding=enc,
                                     full_tree=snapshot.tree, tables=rows),
                       "order": order, "profiles": profile_metadata, "processes": jax.process_count(),
-                      "placement": written,
+                      "placement": written, "agreed": True,
                       "grids": None if grids is None else [to_record(grid, Grid) for grid in grids]}
             with region("checkpoint.submit_local"):
                 # Its writer opened, its directory made on a first save, inside the submission's agreement.
@@ -2466,12 +2470,12 @@ class Checkpoints:
             self._pending = None
             self._project()
 
-    def written(self, step: int, write: Callable[[], None], *, final: bool,
-                say: Callable[[str], None]) -> bool:
+    def written(self, step: int, write: Callable[[], None], *, final: bool, say: Callable[[str], None],
+                local: Callable[[], None] | None = None) -> bool:
         """`write`, the save of step `step`, whether it saved, recovered where its storage fails it
         (`dew.checkpoints._room.written`): a step mid-run skipped, a run's last (`final`) tried again, its
-        trained state held, the save in flight before it settled first."""
-        return written(self, step, write, final=final, say=say)
+        trained state held, its `local` copy written where it never lands, the save in flight before it."""
+        return written(self, step, write, final=final, say=say, local=local)
 
     @property
     def skipped(self) -> list[int]:

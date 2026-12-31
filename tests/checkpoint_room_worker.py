@@ -15,9 +15,10 @@ import numpy as np
 from process_support import serve_mode, worker_parser
 
 
-def fitted(checkpoints, objective, steps=6) -> tuple[int, list[int]]:
+def fitted(checkpoints, objective, steps=6, handed=False) -> tuple[int, list[int]]:
     """Two processes' fit of `objective`, an affine regression, for `steps` steps, saving every step to
-    `checkpoints`: the step it ended at and the skips this process's tracker received."""
+    `checkpoints`, from the trainer's initial state handed it where `handed`: the step it ended at and the
+    skips this process's tracker received."""
     import jax
     import optax
     from recording import RecordingTracker
@@ -35,7 +36,8 @@ def fitted(checkpoints, objective, steps=6) -> tuple[int, list[int]]:
     tracker = RecordingTracker()
     trainer = Trainer(objective, optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
                       tracker=tracker)
-    state = trainer.fit(Loader(lambda partition: rows(), None, None, 8), steps=steps, checkpoint_every=1)
+    state = trainer.fit(Loader(lambda partition: rows(), None, None, 8), steps=steps, checkpoint_every=1,
+                        state=trainer.initial_state() if handed else None)
     return int(state.step), [record.step for _, record in tracker.artifacts
                              if isinstance(record, CheckpointSkipped)]
 
@@ -52,8 +54,6 @@ def full_disk(args) -> dict:
     from affine_run import Regression
     from room_support import Quota, Quoted, nospace, scheduled, wrapped
 
-    from dew.checkpoints._room import Unsaved
-
     timeout = args.mode == "full_disk_timeout"
     # The last step's save refused past any wait (`--mode full_disk_timeout`), else steps 3 and 5 refused.
     refuses = scheduled({6: 1 << 30} if timeout else {3: 1, 5: 1 << 30})
@@ -61,12 +61,11 @@ def full_disk(args) -> dict:
     checkpoints = Quoted(str(args.out.parent / "run"), refuses, failure, room=Quota(0), keep=10, wait=2.0)
     try:
         steps, reported = fitted(checkpoints, Regression())
-    except Unsaved as failure:
+    except (OSError, ValueError) as failure:
         if not timeout:
             raise
-        # Each process raises the save unsaved past the wait process 0 timed for the pool, its own failure the
-        # cause.
-        return {"raised": type(failure.__cause__).__name__, "refused": checkpoints.refused}
+        # Each process raises its own save's failure past the wait process 0 timed for the pool.
+        return {"raised": type(failure).__name__, "refused": checkpoints.refused}
     return {"refused": checkpoints.refused, "skipped": checkpoints.skipped,
             "committed": checkpoints.committed(), "steps": steps, "reported": reported}
 
@@ -729,9 +728,10 @@ def refused_write(args) -> dict:
     next, process 0's writer refusing it past the save's admission as process 1 writes its whole copy, a
     replica of every shard: reports what each save raised, whether a second handle on the run's directories
     then reads the first step as the latest, before any wait, and whether the pool does once a wait settled
-    the write. As `refused_withdrawal`, process 1's withdrawal of its whole copy fails with an I/O error as it
-    renames the copy out of its step's place, the refused save ending, and the wait withdraws it; the report
-    says too whether any withdrawn copy's directory is left on a process once the wait settled it (the review
+    the write, then whether the next step's save lands and leaves no copy of the refused one. As
+    `refused_withdrawal`, process 1's withdrawal of its whole copy fails with an I/O error as it renames the
+    copy out of its step's place, the refused save ending; the report says too whether any withdrawn copy's
+    directory is left on a process once the wait settled it (the review
     of the swept reads' fix: that copy stood, and a handle read the refused save from it; a withdrawal failing
     on one process left the write in flight there alone; row 21511: a deletion failing on one process left
     its whole replica for a fresh handle to read; the review of row 21655's fix: a rename failing left the
@@ -785,6 +785,9 @@ def refused_write(args) -> dict:
     left = sorted(entry.name for entry in root.iterdir() if "withdrawn" in entry.name)
     report = {"raised": raised, "before": before, "first": checkpoints.latest == first, "left": left,
               "skipped": [skip.step for skip in checkpoints.skips]}
+    checkpoints.save_local(first + 2, dataclasses.replace(state, step=state.step + 2), None)
+    checkpoints.wait()
+    report.update(next=checkpoints.latest == first + 2, stray=(root / str(first + 1)).exists())
     checkpoints.close()
     return report
 
@@ -917,10 +920,11 @@ def three_failures(args) -> dict:
 
 def blind_rank(args) -> dict:
     """Two processes sharing a checkpoint directory, rank 1 reading the mark process 0 writes there as absent
-    (`os.path.exists`, as an NFS client caching its lookup reads it) until the fit's third save: the
-    directory's check as the fit starts (`_room.preflight`), then a four-step fit saving every step. Reports
-    whether the check said the directory was unshared, the steps committed, the steps this process's tracker
-    heard skipped, what each skip failed on and the step the run ended at."""
+    (`os.path.exists`, as an NFS client caching its lookup reads it) until the fit's third save: a four-step
+    fit saving every step, from the trainer's initial state handed it, which checks the directory as it starts
+    (`_room.preflight`). Reports whether the fit's display said the directory was unshared, the steps
+    committed, the steps this process's tracker heard skipped, what each skip failed on and the step the run
+    ended at."""
     import os
     from unittest import mock
 
@@ -928,7 +932,7 @@ def blind_rank(args) -> dict:
     from affine_run import Regression
 
     from dew.checkpoints import Checkpoints
-    from dew.checkpoints._room import preflight
+    from dew.training.display import TrainingDisplay
 
     exists, seeing = os.path.exists, [False]
 
@@ -943,9 +947,9 @@ def blind_rank(args) -> dict:
             super().save(step, *options, **named)
 
     checkpoints, said = Seeing(str(args.out.parent / "run"), keep=10), []
-    with mock.patch.object(os.path, "exists", looked):
-        preflight(checkpoints, said.append)
-        steps, reported = fitted(checkpoints, Regression(), steps=4)
+    with mock.patch.object(os.path, "exists", looked), \
+            mock.patch.object(TrainingDisplay, "note", lambda display, text, **style: said.append(text)):
+        steps, reported = fitted(checkpoints, Regression(), steps=4, handed=True)
     return {"warned": any("UnsharedDirectory" in note for note in said), "committed": checkpoints.committed(),
             "reported": reported, "causes": [skip.cause.split(":")[0] for skip in checkpoints.skips],
             "steps": steps}

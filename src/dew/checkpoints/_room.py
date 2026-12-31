@@ -41,7 +41,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
 import jax
 import numpy as np
@@ -163,19 +163,21 @@ def probed(room: Callable[[], tuple[int, int, int] | None], where: str
     return held
 
 
-def faulted(error: BaseException, stored: bool, room: Callable[[], tuple[int, int, int] | None],
+def faulted(error: BaseException, seam: bool, room: Callable[[], tuple[int, int, int] | None],
             size: int) -> str | None:
     """What kind of storage fault a save's `error` is: "room", for want of room (`short`, `size` the bytes the
     save had still to write); "storage", any other failure of storage, an `OSError` among its causes (a
     directory some processes do not see, `UnsharedDirectory`; a stale NFS handle, a permission, a read-only
-    filesystem, a deadline's `TimeoutError`) or a failure raised within its writes to storage (`stored`:
-    TensorStore's and Orbax's wrappings of a write's status) that no bug raises (`BUGS`); None for any other,
-    a save's own refusal or its code's failure."""
+    filesystem, a deadline's `TimeoutError`), or a failure a storage seam raised (`seam`: a writer's wait for
+    its write, TensorStore's and Orbax's wrappings of its status; an upkeep's deletion or listing, a bucket's
+    transport), where no code of the program's runs, that no bug raises (`BUGS`); None for any other, the
+    save's own refusal or its code's failure, the program's own run within the save among them (a retention
+    predicate, `Keep.where`; the review of row 21655's fix: one raising was skipped as a storage fault)."""
     if short(error, room, size):
         return "room"
     if any(isinstance(cause, OSError) for cause in _causes(error)):
         return "storage"
-    return "storage" if stored and not isinstance(error, BUGS) else None
+    return "storage" if seam and not isinstance(error, BUGS) else None
 
 
 def remedy(error: BaseException) -> str:
@@ -215,31 +217,20 @@ class Fault(NamedTuple):
         return f"on process(es) {sorted(self.told)}, {cause}: {fix}"
 
 
-class Unsaved(Exception):
-    """A run's last save its storage's `fault` failed past the run's wait (`waited`; at once with none), every
-    process alike: the run ends on it, its cause the fault's own failure, its local copy written first where
-    it keeps one (`dew.training._written`), the one outcome that copy is written for (row 21655)."""
-
-    def __init__(self, step: int, directory: str, fault: Fault):
-        super().__init__(f"The run's last checkpoint, step {step}, could not be written to {directory} "
-                         f"{fault.said()}")
-        self.fault = fault
-
-
-def agreed_fault(checkpoints: Checkpoints, error: BaseException | None, size: int, stored: bool = True,
+def agreed_fault(checkpoints: Checkpoints, error: BaseException | None, size: int, seam: bool = True,
                  directory: str | None = None) -> Fault | None:
     """The storage fault (`faulted`) of a save of `size` bytes in `directory` (the checkpoints' own where
     none is named) where any process's save failed on one, every process told alike, with what each failed
     on (`Fault`); None where every process saved. An error of any other kind, this process's or a peer's, is
     raised on every process, a peer's as `PeerFailure`. A peer's failure this process's commit ended on
-    (`_commits`) is the peer's to say. `stored` is whether this process's failure came from a write to
-    storage."""
+    (`_commits`) is the peer's to say. `seam` is whether this process's failure came from a storage seam
+    (`faulted`)."""
     where = directory or checkpoints.directory
     if error is None or isinstance(error, PeerFailure):
         verdict = None
     else:
         room = probed(lambda: checkpoints._room.held(where), where)
-        verdict = faulted(error, stored, room, size) or "other"
+        verdict = faulted(error, seam, room, size) or "other"
     said = None if error is None or verdict is None else [f"{type(error).__name__}: {error}"[:2000],
                                                           remedy(error)]
     told = by_rank(from_every_process([verdict, said]))
@@ -439,7 +430,7 @@ def skip(checkpoints: Checkpoints, step: int, size: int, fault: Fault, say: Call
 
 
 def written(checkpoints: Checkpoints, step: int, write: Callable[[], None], *, final: bool,
-            say: Callable[[str], None]) -> bool:
+            say: Callable[[str], None], local: Callable[[], None] | None = None) -> bool:
     """`write`, step `step`'s save, whether it saved, the save in flight before it settled first
     (`settled`): where a process's storage failed what the save writes (`attempted`), every process alike,
     for want of room the steps strictly older than the last known-good one deleted for room one at a time,
@@ -449,7 +440,9 @@ def written(checkpoints: Checkpoints, step: int, write: Callable[[], None], *, f
     no wait. A disk that fills under the write itself is known once the
     save lands, past this call: the next save, the newest one short of room and older steps there to delete,
     lands here too. The store opens within the save (`Checkpoints.save`), its directory's check a fault of it
-    (row 21655: opened before the save, an unshared directory ended the run)."""
+    (row 21655: opened before the save, an unshared directory ended the run). A run's last save its storage
+    never takes writes the run's `local` copy, where it keeps one, before its storage's own failure is raised
+    (`unsaved`)."""
     landed(checkpoints, say)
     fault = attempted(checkpoints, step, write, landed=final or (
         fell_short(checkpoints) and bool(older_steps(checkpoints))))
@@ -464,8 +457,21 @@ def written(checkpoints: Checkpoints, step: int, write: Callable[[], None], *, f
         skip(checkpoints, step, checkpoints._writing, fault, say)
         return False
     if checkpoints.wait_seconds <= 0:
-        raise Unsaved(step, checkpoints.directory, fault) from fault.failure
-    return waited(checkpoints, step, write, fault, say)
+        unsaved(fault, local)
+    return waited(checkpoints, step, write, fault, say, local)
+
+
+def unsaved(fault: Fault, local: Callable[[], None] | None) -> NoReturn:
+    """A run's last save its storage's `fault` failed past the run's wait, every process alike: the run's
+    `local` copy written first, where it keeps one (`dew.training._written`; one that fails noted on the
+    failure), then the storage's own failure raised, as callers catch it (an `OSError` with its errno where it
+    names one; the review of row 21655's fix: a type of Dew's own replaced it)."""
+    if local is not None:
+        try:
+            local()
+        except Exception as also:
+            fault.failure.add_note(f"its local copy failed too: {also!r}")
+    raise fault.failure
 
 
 def _deleted(checkpoints: Checkpoints, deleting: Iterator[int]) -> bool:
@@ -484,7 +490,7 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     where any process's storage failed it (`agreed_fault`; `Checkpoints._writing`, which the save counts as
     it writes, the bytes a want of room is judged by), the attempt then forgotten and what it left cleared
     (`recovered`); any other failure raised."""
-    failed, stored = None, True
+    failed, stored, seam = None, True, False
     # This attempt meets the save's failures, a pinned-host save's landing in place among them (`save`).
     checkpoints._attempting = step
     try:
@@ -492,16 +498,16 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     except Exception as failure:
         # A storage write's failure (`Checkpoints._storage`) where the save had reached one, else the save's
         # own refusal, a fault of storage only where an `OSError` says so (`faulted`).
-        failed, stored = failure, checkpoints._storing
+        failed, stored, seam = failure, checkpoints._storing, checkpoints._seam
     else:
         if landed:
             try:
                 checkpoints._open().wait_until_finished()
             except Exception as failure:
-                failed = failure
+                failed, seam = failure, True
     finally:
         checkpoints._attempting = None
-    fault = agreed_fault(checkpoints, failed, checkpoints._writing if stored else 0, stored)
+    fault = agreed_fault(checkpoints, failed, checkpoints._writing if stored else 0, seam)
     if fault is not None:
         checkpoints._unlanded = None
         checkpoints._staged.pop(step, None)
@@ -557,7 +563,7 @@ fails it (`waited`): read by process 0 before its first wait."""
 
 
 def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None], fault: Fault,
-           say: Callable[[str], None]) -> bool:
+           say: Callable[[str], None], local: Callable[[], None] | None = None) -> bool:
     """A run's last save, which its storage's `fault` failed, tried again until it lands, its trained state
     held meanwhile, up to the checkpoints' `wait_seconds`, past which its failure is raised (row 21655: a run
     ended on a fault its operator could have fixed, its trained state lost). Its waits double from 15 s to 10
@@ -565,7 +571,8 @@ def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None], fault
     grows past what it held at the last failed attempt where the fault was for room (a quota's failure leaves
     a filesystem's room as it was), on SIGUSR1 to process 0 or on Enter at its terminal, where a directory
     typed before Enter takes the save in place of the run's (`rescued`), as one `RESCUE` names does before the
-    first wait; every process tries again or stops as it says (`waking`), stopping on `Unsaved`."""
+    first wait; every process tries again or stops as it says (`waking`), its `local` copy written before its
+    failure is raised (`unsaved`)."""
     ends, delay = time.monotonic() + checkpoints.wait_seconds, 15.0
     rescue = (os.environ.get(RESCUE) or None) if jax.process_index() == 0 else None
     with waking(checkpoints) as waiting:
@@ -582,7 +589,7 @@ def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None], fault
             if again is None:
                 return True
             fault, delay = again, min(delay * 2, 600.0)
-    raise Unsaved(step, checkpoints.directory, fault) from fault.failure
+    unsaved(fault, local)
 
 
 def _waiting(checkpoints: Checkpoints, step: int, fault: Fault, seconds: float) -> str:
@@ -652,7 +659,7 @@ def preflight(checkpoints: Checkpoints, say: Callable[[str], None]) -> None:
         warnings = _check_shared(checkpoints.directory)
     except Exception as failure:
         failed = failure
-    fault = agreed_fault(checkpoints, failed, 0, stored=False)
+    fault = agreed_fault(checkpoints, failed, 0, seam=False)
     if fault is not None:
         say(f"WARNING: the checkpoint directory {checkpoints.directory} fails its check {fault.said()}. The "
             "run trains on, and each checkpoint it cannot write is skipped until that is fixed")

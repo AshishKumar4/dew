@@ -193,7 +193,7 @@ from dew.training.rollout import PassDrawing, Rollout, _reported, _rollout_metri
 from dew.training.runtime import PreemptionNotice, signal_wake, waited
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal, ema_fields
-from dew.training.startup import Startup, resumed_step, run_data
+from dew.training.startup import Startup, preflighted, resumed_step, run_data
 from dew.training.tracker import Tracker
 from dew.training.transaction import loss_scale, numerics_read, traced_loss
 
@@ -1272,6 +1272,7 @@ class Trainer(Generic[Loss, Effects]):
         def fitting(scope: contextlib.ExitStack, admitted: Resumed | None) -> TrainState:
             if resume == "require" and (self.checkpoints is None or state is not None):
                 raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
+            preflighted(self)
             plan = None
             if admitted is None:
                 self._admitted_training = None

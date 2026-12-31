@@ -279,18 +279,23 @@ def resume_admitted[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", loader
     return agreed_same("run data", admission, lambda settled: list(settled.differs))
 
 
+def preflighted[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]") -> None:
+    """The run's checkpoint directory checked as its fit starts, before its first step, whatever it starts
+    from, a state handed it or a resume (`dew.checkpoints._room.preflight`): every fault of it said, never the
+    run's end (row 21655: an unshared directory was found at the first save, two hours in, and ended the
+    run). A fit's alone: a resume's choice of step, which a compile ahead makes too, writes nothing."""
+    if trainer.checkpoints is not None:
+        preflight(trainer.checkpoints, trainer._display.note)
+
+
 def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "Resume") -> int | None:
     """The step `trainer`'s run continues under `resume` (`Checkpoints.resumed`), as every process agrees it,
     or None where it starts afresh: refused, under "auto" too, where its directory holds steps none of which
     resumes and the newest trained another computation (`computation_differs`): another run's model alone,
-    beside which a fresh run would write (row 9019). The one check of it, every site's (row 9632). Its
-    directory is checked first, before the run's first step, every fault of it said, never the run's end
-    (`dew.checkpoints._room.preflight`; row 21655: an unshared directory was found at the first save, two
-    hours in, and ended the run)."""
+    beside which a fresh run would write (row 9019). The one check of it, every site's (row 9632)."""
     checkpoints = trainer.checkpoints
     if checkpoints is None:
         return None
-    preflight(checkpoints, trainer._display.note)
 
     def continued() -> int | None:
         step = checkpoints.resumed(resume)

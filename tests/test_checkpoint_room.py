@@ -49,7 +49,7 @@ from test_multiprocess import (
 
 from dew.checkpoints import Checkpoints, Keep
 from dew.checkpoints._local import ASIDE
-from dew.checkpoints._room import MARGIN, Unsaved, need
+from dew.checkpoints._room import MARGIN, need
 from dew.checkpoints._step_records import UnsharedDirectory, selecting, step_header
 from dew.config import RunConfig, TrainerConfig
 from dew.data.dataset import Loader
@@ -885,6 +885,24 @@ def test_a_save_its_storage_fails_mid_run_is_skipped_said_and_the_run_saves_on_p
     assert copies == [1, 2, 3, 4], copies
 
 
+def test_a_save_its_retention_predicate_fails_ends_the_run_on_a_disk_with_room_or_none(tmp_path):
+    """A retention predicate (`Keep.where`) that raises as Orbax plans a save's retention, within the save,
+    is the program's own code: its failure ends the run, on a disk with room or one stating none, no save
+    skipped nor any step deleted for room (the review of row 21655's fix: it was skipped as a storage
+    fault)."""
+    def where(kept) -> bool:
+        if kept.step >= 3:
+            raise ValueError("the retention predicate's own failure")
+        return False
+
+    for name, room in (("room", Stated(1 << 60)), ("full", Stated(0))):
+        checkpoints = Roomed(str(tmp_path / name), room=room, keep=Keep(latest=10, where=where))
+        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+        with pytest.raises(ValueError, match="retention predicate's own"):
+            trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=1)
+        assert (checkpoints.skipped, checkpoints.committed()[:2]) == ([], [1, 2]), name
+
+
 def test_a_save_its_code_fails_on_a_full_disk_ends_the_run_untouched(tmp_path):
     """A save that fails on a leaf it cannot serialize (a `TypeError` within its storage writes), on a disk
     stating no room at all, is no fault of its storage (`_room.BUGS`): the run ends with its own error, no
@@ -927,9 +945,9 @@ def test_a_quota_failure_its_filesystem_states_room_for_waits_out_its_backoff(tm
     directory = str(tmp_path / "run")
     checkpoints = Quoted(directory, scheduled({2: 1 << 30}), quota, room=Stated(1 << 60), keep=10, wait=3.0)
     trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
-    with pytest.raises(Unsaved) as raised:
+    with pytest.raises(OSError) as raised:
         trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=2, checkpoint_every=1)
-    assert raised.value.__cause__.errno == errno.EDQUOT
+    assert raised.value.errno == errno.EDQUOT
     assert checkpoints.refused == [2, 2] and checkpoints.committed() == [1]
 
 
@@ -978,16 +996,16 @@ def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1
 
 def test_a_runs_last_save_its_storage_never_takes_writes_its_local_copy_then_raises(tmp_path):
     """A run's last save its storage fails past the run's wait (none, here): the run writes its local copy of
-    the last step, so the weights it trained stand on its host's disk, and then raises it unsaved (`Unsaved`,
-    its storage's failure the cause; row 21655). An interrupt in that save ends the run at once, no wait
-    held for it, nor any local copy written."""
+    the last step, so the weights it trained stand on its host's disk, and then raises its storage's own
+    failure (row 21655). An interrupt in that save ends the run at once, no wait held for it, nor any local
+    copy written."""
     directory, local = str(tmp_path / "run"), str(tmp_path / "local")
     checkpoints = Quoted(directory, lambda step, size: step == 4, _io_error, room=Stated(1 << 60), keep=10,
                          wait=0.0, local_directory=local, local_every=3)
     trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
-    with pytest.raises(Unsaved) as raised:
+    with pytest.raises(OSError) as raised:
         trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=2)
-    assert raised.value.__cause__.errno == errno.EIO and checkpoints.committed() == [2]
+    assert raised.value.errno == errno.EIO and checkpoints.committed() == [2]
     reader = Checkpoints(directory, local_directory=local, local_every=3)
     assert reader.latest == 4 and reader.local_save(4) is not None
 
@@ -1026,9 +1044,9 @@ def test_a_pool_whose_rank_misses_its_shared_directory_says_so_at_its_start_and_
         tmp_path):
     """Two processes sharing a checkpoint directory, rank 1 reading the mark process 0 writes there as absent,
     as an NFS client caching its lookup reads it, until the fit's third save: the directory's check as the fit
-    starts says so on both, each save until then is skipped on both, its cause the unshared directory, and
-    the saves from then on land, the run trained to its end (row 21655: the first save, two hours in, ended
-    the run)."""
+    starts, from a state handed it, says so on both, each save until then is skipped on both, its cause the
+    unshared directory, and the saves from then on land, the run trained to its end (row 21655: the first
+    save, two hours in, ended the run; the review of its fix: a fit handed its state skipped the check)."""
     reports = run_pool("blind_rank", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
     for report in reports:
         assert report["warned"] and report["steps"] == 4, reports
@@ -1213,15 +1231,17 @@ def test_a_local_save_one_process_refuses_past_its_admission_is_withdrawn_from_e
     """Two processes saving a local step, process 0's writer refusing it past the save's admission as process
     1 writes its whole copy: the save is withdrawn from both once the write is drained, process 1's copy by
     its id, and skipped on both, the run going on (row 21655), so a second handle on the run reads the step
-    before it, before any wait, as the pool does after one; where process 1's rename of its whole copy out of
-    its step's place fails with an I/O error as the save ends (`refused_withdrawal`), the save is marked
-    refused on both (`_local.REFUSED`), that is said, and the wait withdraws the copy, the second handle still
-    reading the step before it meanwhile; no withdrawn copy's directory stands past it on either process (the
-    review of the swept reads' fix: that copy stood and a handle read it as the latest, and a withdrawal
-    failing on one process left the write in flight there alone; row 21511: the failed deletion left the
-    whole replica for a fresh handle to read; the review of row 21655's fix: so did a failed rename)."""
+    before it, before any wait, as the pool does after one, and the next step's save lands, no copy of the
+    refused one left; where process 1's rename of its whole copy out of its step's place fails with an I/O
+    error as the save ends (`refused_withdrawal`), that is said and the run trains on, the copy left read by
+    no handle, the pool never having published it (`_local.AGREED`), and the next save's room deletes it; no
+    withdrawn copy's directory stands past it on either process (the review of the swept reads' fix: that copy
+    stood and a handle read it as the latest, and a withdrawal failing on one process left the write in flight
+    there alone; row 21511: the failed deletion left the whole replica for a fresh handle to read; the review
+    of row 21655's fix: so did a failed rename)."""
     reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    skipped = {"raised": None, "before": True, "first": True, "left": [], "skipped": [2]}
+    skipped = {"raised": None, "before": True, "first": True, "left": [], "skipped": [2], "next": True,
+               "stray": False}
     assert reports == [skipped, skipped], reports
 
 
