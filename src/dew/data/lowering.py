@@ -172,7 +172,7 @@ from dew.data.pipeline import (
     members_held,
     namespaced,
 )
-from dew.data.plan import PASSES, STREAM_PASSES, Manifest
+from dew.data.plan import PASSES, STREAM_DRAWS, STREAM_PASSES, Manifest
 from dew.data.readers import WorkerMirrors
 from dew.data.shards import _Sequential, bounded as shards_bounded, bounded_places, cut, fills, streamed
 from dew.data.sources import base
@@ -1678,6 +1678,13 @@ class _Build:
         (`unnamed`), whose passes replay the first, as the Dew that saved it read them."""
         return "stream_passes" not in self.unnamed
 
+    def counts_draws(self) -> bool:
+        """Whether a draw over a stream counts on past a repeat's pass (`STREAM_DRAWS`), which it then names:
+        not where the position it reads on from names no such rule, whose passes drew as the first did."""
+        counts = self.advancing and "stream_draws" not in self.unnamed
+        self.noted.update({"stream_draws": STREAM_DRAWS} if counts else {})
+        return counts
+
     def repeated(self, rows: Rows, epochs: int | None, name: str, *, certain: bool = True,
                  barren: bool = False, varying: tuple[str, ...] = ()) -> Rows:
         """`rows` repeated (`_repeated`): a stream's passes each its own pass of the indexed rows under it
@@ -2159,6 +2166,8 @@ class _Build:
         seed = None if drawn is None else self.stage_seed(pipeline, at + drawn, partition)
         rows = _through(rows, run, _name(pipeline), _label(pipeline), self.loading, seed=seed,
                         unplaced=unplaced)
+        if seed is not None and isinstance(rows, pygrain.IterDataset) and self.counts_draws():
+            rows = passes.Drawn(rows)  # Its draws over a stream counted on past a repeat's pass.
         if not marked and any(_drops(stage) for stage in run):
             rows = self.accepted(_as_iter(rows, self.loading), _name(pipeline), _label(pipeline),
                             streak=streak, rows=_counts_rows(pipeline, at + len(run)),

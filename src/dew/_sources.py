@@ -268,27 +268,38 @@ made of the class body's annotations, or any callable a user set in its place (`
 setter, a `functools.partial` among them)."""
 
 
-def _compiled_annotations(member, own: Callable[[str | None], bool]) -> bool:
+def _compiled_annotations(member, own: Callable[[str | None], bool], seen: set[int] | None = None) -> bool:
     """Whether `member`, in a class's annotation slot (`_ANNOTATION_SLOTS`), is the scope Python 3.14's
     compiler made of a class body's annotations, machinery as Python 3.12's `__annotations__` was (`members`),
-    which a generated field's description states (`generated_fields`), or a library's wrapper of that scope:
-    one naming it (`__wrapped__`) whose own code no file of the user's wrote (`_written`; Flax's
+    which a generated field's description states (`generated_fields`), or a library's provider made around
+    that scope: one naming it (`__wrapped__`) whose own code no file of the user's wrote (`_written`; Flax's
     `wrap_method_once` wraps each callable a module's class holds, its annotations' provider among them, so a
     3.14 Flax module's annotations read as the user's provider, its class's namespace walked, and no step of
-    it kept a rung record). It is known by its own code: the compiler refuses a format the scope does not
-    answer by a constant of its own, where a user's `raise NotImplementedError` reads a global. Any other
-    provider, whatever it is, is named or its closure reads, is the user's code, which a step reading the
-    class's annotations reaches (row 20957: skipped by name, a user's provider was dropped). What its closure
-    holds says nothing: that is the namespace of the class it was compiled in, which for a class a generator
-    made again (`slots=True`) is garbage, emptied as it is collected, so one step was stated apart before a
-    collection and after it. `own` is which modules' code counts as the user's (`hand_written`)."""
-    seen: set[int] = set()
+    it kept a rung record), or a function no file of the user's wrote whose every function it closed over is
+    such a provider in turn, the annotations it was handed held beside them (`typing.NamedTuple`'s and
+    `TypedDict`'s, which check the scope's annotations, or the dict a class body named, as they hand them
+    on; row 21653: a named tuple's provider read as the user's, the scope's namespace was walked and its cell
+    refused, so a step reading the class resumed on Python 3.12 alone). The scope is known by its own code:
+    the compiler refuses a format the scope does not answer by a constant of its own, where a user's `raise
+    NotImplementedError` reads a global. Any other provider, whatever it is, is named or its closure reads, is
+    the user's code, which a step reading the class's annotations reaches (row 20957: skipped by name, a
+    user's provider was dropped). What the scope's closure holds says nothing: that is the namespace of the
+    class it was compiled in, which for a class a generator made again (`slots=True`) is garbage, emptied as
+    it is collected, so one step was stated apart before a collection and after it. `own` is which modules'
+    code counts as the user's (`hand_written`); `seen`, the providers this walk is already within."""
+    seen = set() if seen is None else seen
     while isinstance(member, Wrapping) and id(member) not in seen and not _written(member, own):
         seen.add(id(member))
         member = member.__wrapped__
-    return isinstance(member, types.FunctionType) and any(
-        each.opname == "LOAD_COMMON_CONSTANT" and each.argrepr == NotImplementedError.__name__
-        for each in dis.get_instructions(member))
+    if not isinstance(member, types.FunctionType):
+        return False
+    if any(each.opname == "LOAD_COMMON_CONSTANT" and each.argrepr == NotImplementedError.__name__
+           for each in dis.get_instructions(member)):
+        return True
+    seen.add(id(member))
+    return not _written(member, own) and all(
+        id(held) in seen or _compiled_annotations(held, own, seen) for held in closed_over(member).values()
+        if callable(held) and not isinstance(held, type))
 
 
 def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]:

@@ -15,7 +15,7 @@ import grain.python as pygrain
 from dew._records import integer
 from dew.data.analysis import _drops, _identity, _volatile
 from dew.data.handoff import _Barren
-from dew.data.mixing import CUT, PASS, Streak, passed, rewound, sliced
+from dew.data.mixing import CUT, DRAWN, PASS, Streak, passed, rewound, sliced
 from dew.data.ordering import PassRows
 from dew.data.pipeline import (
     Artifact,
@@ -253,6 +253,37 @@ class CutIterator(pygrain.DatasetIterator):
 
     def set_state(self, state) -> None:
         self._limited.set_state(state)
+
+
+class Drawn(pygrain.IterDataset):
+    """A random map's draws over a stream (Grain's), its position marked so beside Grain's (`DRAWN`): a repeat
+    that reads each pass as its own goes on counting the rows it drew for (`dew.data.mixing.rewound`,
+    `dew.data.mixing.opened`), so each pass draws anew, as the read's own repeat draws
+    (`dew.data.plan.STREAM_DRAWS`)."""
+
+    def __init__(self, rows: pygrain.IterDataset):
+        super().__init__(rows)
+        self._rows = rows
+
+    def __iter__(self) -> pygrain.DatasetIterator:
+        return DrawnIterator(self._rows.__iter__())
+
+
+class DrawnIterator(pygrain.DatasetIterator):
+    """Grain's random map's read (`Drawn`) and its position, which names it drawn."""
+
+    def __init__(self, rows: pygrain.DatasetIterator):
+        super().__init__(rows)
+        self._rows = rows
+
+    def __next__(self):
+        return next(self._rows)
+
+    def get_state(self):
+        return {**self._rows.get_state(), DRAWN: True}
+
+    def set_state(self, state) -> None:
+        self._rows.set_state(state)
 
 
 class Passes(pygrain.IterDataset):
