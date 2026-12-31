@@ -4,11 +4,10 @@ no row refused where that is certain to repeat."""
 
 from __future__ import annotations
 
-import contextvars
 import copy
 import logging
 import sys
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from typing import NamedTuple
 
 import grain.experimental as gx
@@ -273,24 +272,41 @@ class CutIterator(pygrain.DatasetIterator):
         self._limited.set_state(state)
 
 
+class Carrier:
+    """The counts a rewind hands a program's Grain step's input (`INPUT_DRAWS`), held by the one read of the
+    step's stream that holds the input's own copy (`DrawnIterator`, `owned`), which takes them as it opens on
+    whatever thread opens it, none past that read's next row (the review of row 21691's fix: a read's
+    context reached no input a thread of the step's own opened)."""
+
+    def __init__(self):
+        self.handed: Mapping[str, object] | None = None
+
+
 class Drawn(pygrain.IterDataset):
     """A stream whose position is marked (`mark`) beside Grain's: Dew's own random step's draws over it
     (`COUNTS_DRAWS`), a program's Grain step's, however deep among its datasets (`COUNTS_NATIVE_DRAWS`), or
     that step's input, where those end (`DRAWN_INPUT`). A repeat that reads each pass as its own goes on
     counting the rows each drew for (`dew.data.mixing.rewound`, `dew.data.mixing.opened`), so each pass draws
-    anew, as the read's own repeat draws (`dew.data.plan.STREAM_DRAWS`, `NATIVE_DRAWS`)."""
+    anew, as the read's own repeat draws (`dew.data.plan.STREAM_DRAWS`, `NATIVE_DRAWS`). A Grain step's stream
+    whose input opens afresh within it (`input`) reads each pass through datasets of its own read's
+    (`owned`), its input's copy taking the counts that read hands it (`carrier`)."""
 
     def __init__(self, rows: pygrain.IterDataset, mark: str = COUNTS_DRAWS, *,
-                 input: Drawn | None = None, name: str = "a program's Grain step"):
+                 input: Drawn | None = None, name: str = "a program's Grain step",
+                 carrier: Carrier | None = None):
         super().__init__(rows)
-        self._rows, self.mark, self.input, self.name = rows, mark, input, name
+        self._rows, self.mark, self.input, self.name, self.carrier = rows, mark, input, name, carrier
 
     def __iter__(self) -> pygrain.DatasetIterator:
-        drawn = DrawnIterator(self._rows.__iter__(), self)
-        # Opened as its Grain step's stream reads the row a rewind handed this input its counts for.
-        if (opening := _OPENING.get()) is not None and opening[0] is self:
-            drawn.set_state(drawn_onto(drawn.get_state(), opening[1]))
-        return drawn
+        if self.input is None:
+            drawn = DrawnIterator(self._rows.__iter__(), self)
+            if self.carrier is not None and self.carrier.handed is not None:
+                drawn.set_state(drawn_onto(drawn.get_state(), self.carrier.handed))
+            return drawn
+        carrier = Carrier()
+        own = Drawn(self.input._rows, self.input.mark, name=self.input.name, carrier=carrier)
+        rows = owned(self._rows, self.input, own, self.name)
+        return DrawnIterator(rows.__iter__(), self, carrier if rows is not self._rows else None)
 
 
 def drawn_native(rows: pygrain.MapDataset | pygrain.IterDataset,
@@ -312,68 +328,96 @@ def drawn_native(rows: pygrain.MapDataset | pygrain.IterDataset,
         given = Drawn(rows, DRAWN_INPUT)
     made = function(given.seed(seed))
     if isinstance(made, pygrain.IterDataset) and ruled("native_passes"):
-        made = passing(made, given)
+        made = passing(made, given, name)
     if not isinstance(made, pygrain.IterDataset) or not ruled("native_draws"):
         return made
     opened = given if isinstance(given, Drawn) and ruled("native_passes") else None
     return Drawn(made, COUNTS_NATIVE_DRAWS, input=opened, name=name)
 
 
-def passing(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset
+def passing(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset, name: str
             ) -> pygrain.IterDataset:
     """`made`, a program's Grain step's stream over `given`, each of Grain's conversions of indexed rows
     within it (`MapDataset.to_iter_dataset`) read a pass at a time as Dew's own are (`IndexedStream`, with the
     conversion's read options), so a random map over those rows draws each pass anew, as Grain's repeat of
     them draws (row 21695: Grain keys such a draw by the row's place, which each pass of its conversion read
-    from 0 again); every dataset above one copied onto the new one, the rest as the step made them, its input
-    `given` among them."""
-    parents = list(made.parents)
-    if (isinstance(made, PrefetchIterDataset) and len(parents) == 1
-            and isinstance(parents[0], pygrain.MapDataset)):
-        return IndexedStream(parents[0], made._read_options, allow_nones=made._allow_nones)
-    rebuilt = [passing(parent, given) if isinstance(parent, pygrain.IterDataset) and parent is not given
-               else parent for parent in parents]
-    if all(new is old for new, old in zip(rebuilt, parents, strict=True)):
+    from 0 again), rebuilt as `owned` rebuilds a step's datasets."""
+    held = {id(node): IndexedStream(node.parents[0], node._read_options, allow_nones=node._allow_nones)
+            for node in _graph(made, given) if isinstance(node, PrefetchIterDataset)
+            and len(node.parents) == 1 and isinstance(node.parents[0], pygrain.MapDataset)}
+    return _rebuilt(made, given, given, held, name) if held else made
+
+
+def owned(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset,
+          own: pygrain.MapDataset | pygrain.IterDataset, name: str) -> pygrain.IterDataset:
+    """`made`, a program's Grain step's stream over `given`, its datasets above `given` copied for one read of
+    it, with `own` in place of `given` wherever they hold it, their own references to it among them
+    (`copy.deepcopy`), indexed rows and everything beneath `given` shared."""
+    return _rebuilt(made, given, own, {}, name)
+
+
+def _rebuilt(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset,
+             own: pygrain.MapDataset | pygrain.IterDataset, held: dict[int, object], name: str
+             ) -> pygrain.IterDataset:
+    """`made`'s datasets above `given` copied (`copy.deepcopy`), `own` in place of `given` and each of `held`
+    in place of the one its key names, indexed rows shared as they are; `made` itself, said once, where a
+    dataset of the program's own holds what no copy takes (a lock, an open file)."""
+    memo: dict[int, object] = {id(given): own, **held}
+    memo.update((id(node), node) for node in _graph(made, given)
+                if isinstance(node, pygrain.MapDataset) and id(node) not in memo)
+    try:
+        return copy.deepcopy(made, memo)
+    except (TypeError, copy.Error) as refused:
+        if not _REFUSED.get(name):
+            _REFUSED[name] = True
+            _log.warning("%s holds datasets no copy takes (%s), so each of its passes reads its input and "
+                         "its indexed rows as the first did", name, repr(refused))
         return made
-    copied = copy.copy(made)
-    # Grain's datasets hold their parents as `_parents`, which their `parents` and `_parent` read.
-    vars(copied)["_parents"] = tuple(rebuilt)
-    return copied
 
 
-_OPENING: contextvars.ContextVar[tuple[Drawn, Mapping[str, object]] | None] = contextvars.ContextVar(
-    "dew_drawn_opening", default=None)
-"""A program's Grain step's input and the counts its stream's iterator hands it, while that iterator reads
-the row that may open the input afresh (`DrawnIterator.__next__`), which only that read sees."""
+_REFUSED: dict[str, bool] = {}
+"""The Grain steps said to hold datasets no copy takes (`_rebuilt`), each said once."""
+
+
+def _graph(made: pygrain.MapDataset | pygrain.IterDataset, given: object
+           ) -> Iterator[pygrain.MapDataset | pygrain.IterDataset]:
+    """Every dataset of `made`'s graph above `given`, through each one's parents."""
+    seen: set[int] = set()
+    pending = [made]
+    while pending:
+        node = pending.pop()
+        if node is given or id(node) in seen:
+            continue
+        seen.add(id(node))
+        yield node
+        pending.extend(node.parents)
 
 
 class DrawnIterator(pygrain.DatasetIterator):
     """A marked stream's read (`Drawn`) and its position, which names its mark: a program's Grain step's
-    stream, rewound with its input unopened, holds the counts that input held (`INPUT_DRAWS`), which its
-    position names, until its next row is read, the one read that hands them to the input should it open
-    then (`_OPENING`), each restore replacing them; and says a count it holds above the input, which the pass
-    replays (`DRAWS_HIDDEN`), once (the review of row 21691's fix: held by the shared dataset, a second read
-    of it took them, and a restore left them armed)."""
+    stream, rewound with its input unopened, holds the counts that input held in its own `carrier`
+    (`INPUT_DRAWS`), which its position names until its next row is read and its input's copy takes as it
+    opens, on whatever thread opens it, each restore replacing them; and says a count it holds above the
+    input, which the pass replays (`DRAWS_HIDDEN`), once (the review of row 21691's fix: held by the shared
+    dataset, a second read of it took them, a restore left them armed, and a thread of the step's own opened
+    the input past the read's own context)."""
 
-    def __init__(self, rows: pygrain.DatasetIterator, drawn: Drawn):
+    def __init__(self, rows: pygrain.DatasetIterator, drawn: Drawn, carrier: Carrier | None = None):
         super().__init__(rows)
-        self._rows, self._drawn, self._mark = rows, drawn, drawn.mark
-        self._handed: Mapping[str, object] | None = None
+        self._rows, self._drawn, self._mark, self._carrier = rows, drawn, drawn.mark, carrier
         self._said = False
 
     def __next__(self):
-        if self._handed is None or self._drawn.input is None:
-            return next(self._rows)
-        opening = _OPENING.set((self._drawn.input, self._handed))
-        try:
-            return next(self._rows)
-        finally:
-            _OPENING.reset(opening)
-            self._handed = None
+        value = next(self._rows)
+        if self._carrier is not None:
+            # The input, opened afresh for this row or open before it, holds its counts either way.
+            self._carrier.handed = None
+        return value
 
     def get_state(self):
-        handed = {} if self._handed is None else {INPUT_DRAWS: self._handed}
-        return {**self._rows.get_state(), self._mark: True, **handed}
+        handed = None if self._carrier is None else self._carrier.handed
+        return {**self._rows.get_state(), self._mark: True,
+                **({} if handed is None else {INPUT_DRAWS: handed})}
 
     def set_state(self, state) -> None:
         # Its own mark taken off, the stream it wraps given its own position, a mark of a stream beneath it
@@ -383,8 +427,9 @@ class DrawnIterator(pygrain.DatasetIterator):
             _log.warning("%s holds a random map's draws within a part of its position that opens afresh "
                          "each pass, past any step of Dew's, so each pass draws as the first did",
                          self._drawn.name)
-        handed = state.get(INPUT_DRAWS)
-        self._handed = handed if isinstance(handed, Mapping) else None
+        if self._carrier is not None:
+            handed = state.get(INPUT_DRAWS)
+            self._carrier.handed = handed if isinstance(handed, Mapping) else None
         self._rows.set_state({key: part for key, part in state.items()
                               if key not in (self._mark, INPUT_DRAWS, DRAWS_HIDDEN)})
 

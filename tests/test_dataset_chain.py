@@ -1081,26 +1081,35 @@ def test_a_programs_lazy_iterator_over_a_grain_steps_draws_is_handed_its_own_pos
         assert _drawn_rows(itertools.islice(resumed, 5)) == read[1:]
 
 
-def _lazily_drawn(mode: str):
+def _lazily_drawn(mode: str, threaded: bool):
     """Two rows a Grain step gives a draw each, as a stream (`_streamed_draws`) or indexed rows drawn then
-    made one (`_converted_draws`), read through a second Grain step's lazy iterator (`_LazyRows`), repeated as
+    made one (`_converted_draws`), read through a second Grain step's lazy iterator (`_LazyRows`), behind
+    Grain's thread prefetch where `threaded`, whose worker opens the lazy iterator's input, repeated as
     written, in batches of one, compiled to read as `mode`."""
+    import grain.experimental as gx
+
+    def lazily(rows):
+        return gx.ThreadPrefetchIterDataset(_LazyRows(rows), prefetch_buffer_size=2) if threaded else (
+            _LazyRows(rows))
+
     rows = Memory([{"i": np.int64(index)} for index in range(2)])
     step = _streamed_draws if mode == "streamed" else _converted_draws
     drawn = rows.grain(step, identity=f"drawn-native-{mode}@1")
-    return compile(drawn.grain(_LazyRows, identity=f"drawn-lazy-{mode}@1").repeat().batch(1), read=mode,
-                   seed=0, loading=READ)
+    lazy = drawn.grain(lazily, identity=f"drawn-lazy-{mode}-{threaded}@1")
+    return compile(lazy.repeat().batch(1), read=mode, seed=0, loading=READ)
 
 
+@pytest.mark.parametrize("threaded", [False, True], ids=["inline", "threaded"])
 @pytest.mark.parametrize("mode", ["streamed", "indexed"])
-def test_reads_of_a_lazy_grain_step_interleaved_or_restored_each_draw_as_one_read_alone(mode):
+def test_reads_of_a_lazy_grain_step_interleaved_or_restored_each_draw_as_one_read_alone(mode, threaded):
     """A Grain step's draws, over a stream or over indexed rows it drew then made a stream (Grain's draw keyed
     by each row's place, its pass Dew's to carry), read through a second Grain step's lazy iterator, repeated
     as written: two reads interleaved row by row each draw as one read alone, each pass anew, and a read
-    restored to a position saved in its second pass reads on as that read did (the review of row 21691's
-    fix: the counts a rewind handed the input were held by the dataset both reads share, one read took the
-    other's, and the indexed rows' pass reopened at the first)."""
-    data = _lazily_drawn(mode)
+    restored to a position saved in its second pass reads on as that read did, the lazy iterator read inline
+    or behind Grain's thread prefetch (the review of row 21691's fix: the counts a rewind handed the input
+    were held by the dataset both reads share, one read took the other's, the indexed rows' pass reopened at
+    the first, and an input the prefetch's thread opened took none)."""
+    data = _lazily_drawn(mode, threaded)
     with positioned(data.train) as stream:
         alone = _drawn_rows(itertools.islice(stream, 6))
     assert alone[2:4] != alone[:2] and alone[4:6] != alone[2:4], alone
