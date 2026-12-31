@@ -198,12 +198,13 @@ CODED: selection.Op[Case] = selection.Op(generation.Choice.GROUPED_MATMUL, (
                               "whole blocks of the hidden features alone", 'ledger 1306', kind='handoff'),
         selection.analysed('rime', lambda case: case.refused(), generation.INHERENT, 'handoff')), rime=True),
     selection.Kernel[Case]('xla', (), generic=True, portable=True),
-    selection.Kernel[Case](grouped_matmul.APART.name, (), portable=True)))
+    selection.Kernel[Case](grouped_matmul.APART.name, (), portable=True)), lambda _: 'rime')
 """An expert layer's products over its rows' codes, the grouped products' choice (an `ExpertMLP`'s
 `implementation`): Rime's launches wherever its planner takes all of them, else each product over the same
 rows' values by its own selector (`coded_experts.coded_experts`), as every other name the choice admits
 (`grouped_matmul.GROUPED`'s) has them: XLA's program, the one taking what the others turn down, and its
-products apart, which a layer's products always are, by that name alone (`grouped_matmul.APART`)."""
+products apart, which a layer's products always are, by that name alone (`grouped_matmul.APART`). It prefers
+Rime's launches, so a layer they refuse reports why in its route to XLA's."""
 
 
 def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes | None,
