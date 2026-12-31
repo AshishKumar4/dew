@@ -226,3 +226,71 @@ def test_paired_grouped_backward_joins_depth_to_avoid_fp32_prior_on_sm103():
     np.testing.assert_allclose(float(dx_f16[0, 0]), 2.0**-12, rtol=0.0, atol=0.0)
 
 
+@pytest.mark.mesh(devices=2)
+def test_paired_grouped_backward_joins_depth_on_explicit_fsdp_sm103():
+    """On a 2-device Explicit FSDP mesh with row-sharded cotangents and replicated expert banks,
+    `joined_input_cotangent` reuses `_local_rime_row_programs` to emit one joined-depth `rime.grouped_gmm`
+    per device (zero FP32 prior) and matches float64 gradients (rows 21605, 21606)."""
+    from reference_error import assert_rows_near
+
+    from dew.distributed.placement import MeshSpec
+    from dew.nn.kernels.lowered import kernel_calls
+
+    rows, groups, depth, hidden = 2048, 4, 256, 64
+    counts = np.full((groups,), rows // groups, np.int32)
+    sizes = jnp.asarray(counts, jnp.int32)
+    p_rows = jax.sharding.PartitionSpec("fsdp", None)
+    p_rep = jax.sharding.PartitionSpec()
+
+    def step(x, gate, up, d_gate, d_up, sz):
+        _, pull = jax.vjp(
+            lambda x_in, g_in, u_in: gemm.gemm(
+                x_in, g_in, sz, paired=u_in, out_dtype=jnp.bfloat16,
+                out_dtypes=(jnp.bfloat16, jnp.bfloat16)),
+            x, gate, up,
+        )
+        return pull((d_gate, d_up))
+
+    gpu_mesh = MeshSpec(fsdp=2).build(generation.compile_only_gpus("sm103", 2, 268 << 30))
+    explicit_gpu = jax.sharding.Mesh(
+        gpu_mesh.devices, gpu_mesh.axis_names,
+        axis_types=(jax.sharding.AxisType.Explicit,) * len(gpu_mesh.axis_names))
+    s_rows = jax.sharding.NamedSharding(explicit_gpu, p_rows)
+    s_rep = jax.sharding.NamedSharding(explicit_gpu, p_rep)
+    x_s = jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16, sharding=s_rows)
+    w_s = jax.ShapeDtypeStruct((groups, depth, hidden), jnp.bfloat16, sharding=s_rep)
+    d_s = jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16, sharding=s_rows)
+    sz_s = jax.ShapeDtypeStruct((groups,), jnp.int32, sharding=s_rep)
+    with jax.set_mesh(explicit_gpu), generation.assumed("sm103"):
+        low = jax.jit(step).lower(x_s, w_s, w_s, d_s, d_s, sz_s)
+    gmm_calls = [c for c in kernel_calls(low, unrun=True)
+                 if c.kind == "rime" and c.name == "grouped_gmm"]
+    assert len(gmm_calls) == 1, gmm_calls
+    assert 'epilogue = "plain"' in gmm_calls[0].config, gmm_calls[0]
+    assert any(shape[-1] == 2 * hidden for shape, _ in gmm_calls[0].signature[0]), gmm_calls[0]
+
+    cpu_mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    explicit_cpu = jax.sharding.Mesh(
+        cpu_mesh.devices, cpu_mesh.axis_names,
+        axis_types=(jax.sharding.AxisType.Explicit,) * len(cpu_mesh.axis_names))
+    rng = np.random.default_rng(21605)
+    c_rows = jax.sharding.NamedSharding(explicit_cpu, p_rows)
+    c_rep = jax.sharding.NamedSharding(explicit_cpu, p_rep)
+    x_a = jax.device_put(jnp.asarray(rng.normal(size=(rows, depth)) * 0.2, jnp.bfloat16), c_rows)
+    g_a = jax.device_put(jnp.asarray(rng.normal(size=(groups, depth, hidden)) * 0.2, jnp.bfloat16), c_rep)
+    u_a = jax.device_put(jnp.asarray(rng.normal(size=(groups, depth, hidden)) * 0.2, jnp.bfloat16), c_rep)
+    dg_a = jax.device_put(jnp.asarray(rng.normal(size=(rows, hidden)) * 0.2, jnp.bfloat16), c_rows)
+    du_a = jax.device_put(jnp.asarray(rng.normal(size=(rows, hidden)) * 0.2, jnp.bfloat16), c_rows)
+    sz_a = jax.device_put(sizes, c_rep)
+    with jax.set_mesh(explicit_cpu), generation.chosen(grouped_matmul="xla"):
+        dx_got = np.asarray(jax.jit(step)(x_a, g_a, u_a, dg_a, du_a, sz_a)[0], np.float32)
+    dx_ref = np.zeros((rows, depth), np.float64)
+    offs = np.concatenate([[0], np.cumsum(counts)])
+    g_np, u_np = np.asarray(g_a, np.float64), np.asarray(u_a, np.float64)
+    dg_np, du_np = np.asarray(dg_a, np.float64), np.asarray(du_a, np.float64)
+    for e in range(groups):
+        sl = slice(offs[e], offs[e + 1])
+        dx_ref[sl] = dg_np[sl] @ g_np[e].T + du_np[sl] @ u_np[e].T
+    assert_rows_near(dx_got, dx_ref, "explicit fsdp joined paired backward dx", scaled=5e-2)
+
+

@@ -28,7 +28,6 @@ from dew.batch import FROZEN, merge, part, thaw, unboxed
 from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, kept_axes, logical_spec, mesh_axes, spec_axes
 
 from .. import programs
-from ..copies import gathered_over_many, handed_over_many
 from ..cross_pass import MERGE_PREFIX
 from ..moe import pass_weighed
 from ..pass_rules import read_scope, residual_reads
@@ -44,7 +43,9 @@ from ..sharding import (
     constrained,
     device_copies,
     explicit_over,
+    gathered_over_many,
     handed_aligned_spec,
+    handed_over_many,
     handed_spec,
     manual_map,
     parameter_path,
