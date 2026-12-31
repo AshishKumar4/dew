@@ -1471,10 +1471,20 @@ def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) ->
     def held(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
         from dew.nn.qwix_rules import held_rules, interception_token
 
-        with QWIX_RULES(held_rules()), QWIX_AROUND(interception_token()):
+        with (QWIX_RULES(held_rules()), QWIX_AROUND(interception_token()),
+              QWIX_SUSPENDED(new_value=True)):
             return disabled(*args, **kwargs)
 
     return held
+
+
+def as_carried[**Arguments, Result](function: Callable[Arguments, Result], *,
+                                     suspended: bool = False) -> Callable[Arguments, Result]:
+    """`function` as the states it runs in stood (`Carried.restored`): with Qwix's dispatch suspended
+    (`unintercepted`) where they stood suspended (`QWIX_SUSPENDED`), a rule JAX traces past a call made so,
+    whose products are no model's for a rule to quantize, as the call's own were not; or wherever it runs,
+    `suspended` (a declared derivative's backward, `dew.nn.derivatives._InContext`)."""
+    return unintercepted(function) if suspended or QWIX_SUSPENDED.value else function
 
 
 INTERCEPTED = _context(default_value=False)
@@ -1612,6 +1622,12 @@ its held rules (`QWIX_RULES`) answer while this thread's still are these, a prov
 the rule its own; its providers' activations this process's alone (neither priced nor portable), read only
 as the scope Qwix's facts answer within (`SCOPE_STATES`); registered after `QWIX_RULES` so existing labels
 never shift."""
+
+QWIX_SUSPENDED = _context(default_value=False, priced=False)
+"""Whether Qwix's dispatch is suspended where a trace stands (`unintercepted`): carried with a declared call
+(`captured`) to a rule JAX traces past it (its forward or tangent at a later linearization, a linear map's
+transposition), which runs suspended as its call did (`as_carried`), never intercepted where the call was
+not; registered after `QWIX_AROUND` so existing labels never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX

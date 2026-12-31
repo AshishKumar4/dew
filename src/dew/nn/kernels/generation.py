@@ -1167,14 +1167,14 @@ def _linear_primitive() -> type:
         stated = staticmethod(_stated_function)
 
         def entered(self) -> contextlib.AbstractContextManager[None]:
-            """The trace context the map was called in (`carried`), restored as its own
-            (`_cache.Carried.restored`); none within a launch's body."""
+            """The trace context the map was called in (`carried`), restored as its own, each rule run as its
+            call ran (`_cache.Carried.restored`, `_cache.as_carried`); none within a launch's body."""
             return contextlib.nullcontext() if self.carried is None else self.carried.restored()
 
         def expand(self, *args):
             residuals, moving = args
             with self.entered():
-                return self.apply(residuals, moving)
+                return _cache.as_carried(self.apply)(residuals, moving)
 
         def transpose(self, out_ct, *maybe_accums):
             from dew.nn.sharding import summed_to
@@ -1184,7 +1184,7 @@ def _linear_primitive() -> type:
                 return
             held = _provided(out_ct) if self.zero_cotangents else _instantiated(out_ct)
             with self.entered():
-                pulled = self.pullback(residuals, held)
+                pulled = _cache.as_carried(self.pullback)(residuals, held)
             accums = jax.tree.leaves(moving, is_leaf=lambda leaf: isinstance(leaf, hijax.GradAccum))
             # Each cotangent summed to its accumulator's type, which JAX's own check reads, once, here: a
             # pullback reading residuals a checked map splits gives each device its partial of a replicated
@@ -1195,7 +1195,7 @@ def _linear_primitive() -> type:
 
         def jvp(self, primals, tangents):
             with self.entered():
-                return self._tangent(primals, tangents)
+                return _cache.as_carried(self._tangent)(primals, tangents)
 
         def _tangent(self, primals, tangents):
             residuals, moving = primals
