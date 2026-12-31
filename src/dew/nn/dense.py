@@ -686,20 +686,25 @@ class Dense(_LinearEnvelope, nn.Dense):
                     return None
                 kept = None if bias is None else columns_of(bias, spans, -1)
                 return self._over_codes(self._coded, inputs, matrix.columns(spans), form, kept)
+            read = functools.partial(Dense._columns, spans=spans)
             if isinstance(matrix, (MxFp8Bank, Fp8Bank)):
-                kernel = _tied_decoded(matrix, inputs, self.dtype or jnp.bfloat16)
-            elif not isinstance(matrix, Bf16Window) or _windowed(self, depth, bias):
-                # The packed product of the columns' codes and scales (`columns`), each column's its own.
-                kept = None if bias is None else columns_of(bias, spans, -1)
-                return self._over_codes(self._packed, inputs, matrix.columns(spans), kept,
-                                        sum(end - start for start, end in spans))
-            else:
+                return self._over_values(read, inputs, matrix, bias, self.dtype or jnp.bfloat16)
+            if isinstance(matrix, Bf16Window) and not _windowed(self, depth, bias):
                 # A window multiplied as its kernel (`_windowed`), decoded, as its whole call decodes it.
-                kernel = _tied_decoded(matrix, inputs)
-        elif form is not None:
+                return self._over_values(read, inputs, matrix, bias)
+            # The packed product of the columns' codes and scales (`columns`), each column's its own.
+            kept = None if bias is None else columns_of(bias, spans, -1)
+            return self._over_codes(self._packed, inputs, matrix.columns(spans), kept,
+                                    sum(end - start for start, end in spans))
+        if form is not None:
             return None
-        else:
-            kernel = nn.meta.unbox(self.get_variable("params", "kernel"))
+        return self._columns(inputs, nn.meta.unbox(self.get_variable("params", "kernel")), bias, spans)
+
+    @nn.nowrap
+    def _columns(self, inputs: Array, kernel, bias: Array | None,
+                 spans: Sequence[tuple[int, int]]) -> jax.Array | None:
+        """`read_columns`' product of `kernel`'s columns in `spans`: a wrapper's where one owns the layer's
+        product (`intercepted`), else the layer's own."""
         if intercepted():
             return self._wrapped_columns(inputs, kernel, bias, spans)
         return self._own_columns(inputs, kernel, bias, spans)
@@ -781,29 +786,38 @@ class Dense(_LinearEnvelope, nn.Dense):
             # multiplies them as its kernel, promoted as any (its dtype not bfloat16, its own
             # `dot_general`'s: a float32 result, the run's recipe's, its bias stored fp32), once the format
             # admits its window (`Bf16Window.admitted`, as every reader of it asks), decoded for this product
-            # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
-            kernel = _tied_decoded(kernel, inputs)
+            # alone (`_over_values`), as every decoded matrix is (`declared.held_values`).
+            return self._over_values(Dense._multiplied, inputs, kernel, bias)
         if INPUT_ROWS.value is not None and isinstance(kernel, Fp8Bank):
             # A release's codes own the layer's product whichever arithmetic forms its sums, a rule or the
             # run's recipe over it refused first (row 21635): a launch over the codes where the layer's
-            # product states no sums of its own (`plainly_summed`); else the codes decoded for that product,
-            # a product of FP8 rows taking a matrix (`coded_rows.rows_dot_general`), which may make anything
-            # of its sums.
+            # product states no sums of its own (`plainly_summed`); else the codes decoded in its dtype for
+            # that product, a product of FP8 rows taking a matrix (`coded_rows.rows_dot_general`), which may
+            # make anything of its sums, run as the codes' owner's.
             if plainly_summed(self.dot_general):
                 return self._over_codes(self._coded, inputs, kernel, INPUT_ROWS.value, fetched(bias))
-            return self._over_codes(self._decoded, inputs, kernel, bias)
+            return self._over_codes(functools.partial(self._over_values, Dense._multiplied), inputs, kernel,
+                                    bias, self.dtype or jnp.bfloat16)
         rounds = INPUT_ROWS.value is not None and isinstance(kernel, WORD_PACKED_FORMATS)
         if rounds or isinstance(kernel, (MxFp8Bank, Fp8Bank)):
-            kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
+            return self._over_values(Dense._multiplied, inputs, kernel, bias, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
             return self._over_codes(self._packed, inputs, kernel, fetched(bias))
         return self._multiplied(inputs, kernel, bias)
 
     @nn.nowrap
-    def _decoded(self, inputs: Array, matrix: Fp8Bank, bias: Array | None) -> jax.Array:
-        """The layer's own product (`_multiplied`) over an FP8 release's codes decoded in its dtype, which its
-        caller runs as the codes' owner's (`_over_codes`)."""
-        return self._multiplied(inputs, _tied_decoded(matrix, inputs, self.dtype or jnp.bfloat16), bias)
+    def _over_values[Out](self, product: Callable[..., Out], inputs: Array, matrix, bias: Array | None,
+                          *dtype) -> Out:
+        """The layer's own `product(layer, inputs, kernel, bias)` (`_multiplied`, or `_columns` of some of its
+        columns) of a packed kernel `matrix` decoded (in `dtype`, its own where none) for that product alone
+        (`_tied_decoded`), inside it and again inside its derivative (`nn.checkpoint`, as
+        `declared.held_values` holds a `gemm`'s): its derivative holds the matrix as it is packed, never its
+        values, which a scanned run training adapters over a frozen packed layer stacked every layer's of
+        (row 21651). Run forward alone, its own program."""
+        def made(layer: Dense, inputs: Array, matrix, bias: Array | None) -> Out:
+            return product(layer, inputs, _tied_decoded(matrix, inputs, *dtype), bias)
+
+        return nn.checkpoint(made)(self, inputs, matrix, bias)
 
     @nn.nowrap
     def _multiplied(self, inputs: Array, kernel, bias: Array | None) -> jax.Array:
