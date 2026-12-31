@@ -906,8 +906,8 @@ def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target
     """On a Hopper and on a Blackwell every product of an expert layer over an FP8 release's codes is Rime's
     launch over the codes and their fp32 scales, each device's over its share where a tensor axis splits
     the banks, and none is decoded for XLA's, its gradient taken too: alike in a model Qwix quantizes by a
-    rule over another layer, whose products' interception passes them by. A rule over the layer itself, whose
-    quantized kernel a launch over codes would ignore, is refused."""
+    rule over another layer, whose products' interception passes them by. A rule over the layer's own grouped
+    products, whose quantized kernel a launch over codes would ignore, is refused."""
     experts, width, inner, tokens, shape = 8, 1024, 2048, 16, jax.ShapeDtypeStruct
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format='fp8_128',
                       dtype=jnp.bfloat16)
@@ -919,7 +919,7 @@ def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target
     if rule is not None:
         qwix = pytest.importorskip('qwix')
         layer = qwix.quantize_model(layer, qwix.QtProvider([
-            qwix.QtRule(module_path=rule, weight_qtype=jnp.int8)]))
+            qwix.QtRule(module_path=rule, op_names=('ragged_dot',), weight_qtype=jnp.int8)]))
 
     def run(banks, x, weights, ids):
         def call(x):
