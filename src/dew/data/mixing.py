@@ -503,8 +503,8 @@ def reached(state: Parts) -> Parts | None:
         held = {key: part for key, part in kept.items() if part is not None}
         if COUNTS_DRAWS in state:  # The draws it counted, which a part opened afresh counts on from.
             held[COUNTS_DRAWS] = state[DRAWS]
-        if COUNTS_NATIVE_DRAWS in state:
-            held[COUNTS_NATIVE_DRAWS] = _draws(state)
+        if COUNTS_NATIVE_DRAWS in state:  # Its conversions' next passes among them, which `_following` keeps.
+            held[COUNTS_NATIVE_DRAWS] = _draws(state, passes=True)
         return held or None
     parts = [reached(part) if isinstance(part, Mapping | list | tuple) else None for part in state]
     return parts if any(part is not None for part in parts) else None
@@ -518,7 +518,8 @@ def _draws(state: Parts, *, scoped: bool = False, passes: bool = False) -> Parts
     step's input and at a stream Dew's own mark covers (`_ENDS`; the review of row 21676's fix: they claimed
     the counts of the datasets before the step). With `passes`, the pass after the one each conversion of
     indexed rows among the step's datasets read (`PASS`, `dew.data.passes.passing`) too, which a stream
-    opened at its start reads on to (row 21695)."""
+    opened at its start reads on to (row 21695). A step's input holding some is marked so (`DRAWN_INPUT`):
+    where the step stands with it unopened, the counts it hands the input are those (`_handed`)."""
     if isinstance(state, Mapping):
         scoped = COUNTS_NATIVE_DRAWS in state or (scoped and not any(mark in state for mark in _ENDS))
         held: dict[str, object] = {}
@@ -530,72 +531,55 @@ def _draws(state: Parts, *, scoped: bool = False, passes: bool = False) -> Parts
             elif isinstance(part, Mapping | list | tuple) and (
                     found := _draws(part, scoped=scoped, passes=passes)) is not None:
                 held[key] = found
+        if held and DRAWN_INPUT in state:
+            held[DRAWN_INPUT] = True
         return held or None
     parts = [_draws(part, scoped=scoped, passes=passes) if isinstance(part, Mapping | list | tuple) else None
              for part in state]
     return parts if any(part is not None for part in parts) else None
 
 
-def _unopened(kept: Mapping[str, object], current: Mapping[str, object], found: Mapping[str, object]
-              ) -> Mapping[str, object]:
-    """For a program's Grain step's stream `current`, rewound to `kept`, whose draws' counts are `found`
-    (`_draws`): where a part holding some of them stands unopened in `kept` (`_gaps`), the counts the step's
-    input held (`INPUT_DRAWS`), where it lies within that part, and whether a count above the input stood
-    there (`DRAWS_HIDDEN`)."""
-    gaps = list(_gaps(kept, found, ()))
-    if not gaps:
-        return {}
-    entry = _input_at(current, ())
+def _handed(state: Mapping[str, object], draws: Mapping[str, object]) -> Mapping[str, object]:
+    """For a program's Grain step's stream at `state`, onto which `draws` carries counts (`drawn_onto`): where
+    a part holding some of them stands unopened in `state` (`_gaps`), the counts the step's input holds there
+    (`INPUT_DRAWS`, those `_draws` marks as the input's), which the input takes as it opens, and whether a
+    count above the input stood there (`DRAWS_HIDDEN`). One transfer, at the step that opens its input, of
+    counts projected once (the review of row 21691's fix: a repeat's rewind handed them where a
+    concatenation's reopened part handed none, and each lazy step held its input's counts beside them
+    again)."""
     held: dict[str, object] = {}
-    within = [gap for gap in gaps if entry is not None and entry[0][:len(gap)] == gap]
-    if within and entry is not None and (counts := _draws(entry[1], passes=True)) is not None:
-        held[INPUT_DRAWS] = _handing(entry[1], counts)
-    if any(gap not in within or (entry is not None and _above(_at(found, gap), entry[0][len(gap):]))
-           for gap in gaps):
-        held[DRAWS_HIDDEN] = True
+    for gap in _gaps(state, draws, ()):
+        counted = _at(draws, gap)
+        entry = None if counted is None else _input_at(counted, gap)
+        if entry is not None:
+            held[INPUT_DRAWS] = entry[1]
+        if entry is None or _above(counted, entry[0][len(gap):]):
+            held[DRAWS_HIDDEN] = True
     return held
 
 
-def _handing(state: Parts | None, found: Parts) -> Parts:
-    """`found`, the counts `state`'s marks carry (`_draws`), with each program's Grain step's stream's
-    input's beside its own (`INPUT_DRAWS`), which that stream, opened at its start (an elastic order's
-    restart, `drawn_start`), hands its input as the input opens (the review of row 21691's fix: a lazy
-    iterator's input under an elastic order opened at its first pass each pass)."""
-    if isinstance(state, Mapping) and isinstance(found, Mapping):
-        held: dict[str, object] = {
-            key: _handing(part, counted) if isinstance(part := state.get(key), Mapping | list | tuple)
-            and isinstance(counted, Mapping | list | tuple) else counted for key, counted in found.items()}
-        entry = _input_at(state, ()) if COUNTS_NATIVE_DRAWS in state else None
-        if entry is not None and (counts := _draws(entry[1], passes=True)) is not None:
-            held[INPUT_DRAWS] = _handing(entry[1], counts)
-        return held
-    if isinstance(state, list | tuple) and not isinstance(found, Mapping) and len(state) == len(found):
-        return [_handing(each, counted) if isinstance(each, Mapping | list | tuple)
-                and isinstance(counted, Mapping | list | tuple) else counted
-                for each, counted in zip(state, found, strict=True)]
-    return found
-
-
 def _gaps(kept: Parts | None, found: Parts, path: tuple[str | int, ...]) -> Iterator[tuple[str | int, ...]]:
-    """The places in `kept` that hold no part where `found` holds counts beneath them."""
+    """The places in `kept` that hold no part where `found` holds counts beneath them, short of a program's
+    Grain step's stream within, which hands its own input its counts (`drawn_onto`)."""
     if isinstance(found, Mapping):
         for key, part in found.items():
             if isinstance(part, Mapping | list | tuple):
                 held = kept.get(key) if isinstance(kept, Mapping) else None
-                if isinstance(held, Mapping | list | tuple):
-                    yield from _gaps(held, part, (*path, key))
-                else:
+                if not isinstance(held, Mapping | list | tuple):
                     yield (*path, key)
+                elif not (isinstance(held, Mapping) and COUNTS_NATIVE_DRAWS in held):
+                    yield from _gaps(held, part, (*path, key))
     elif isinstance(kept, list | tuple) and len(found) == len(kept):
         for index, (held, part) in enumerate(zip(kept, found, strict=True)):
-            if isinstance(part, Mapping | list | tuple):
+            if isinstance(part, Mapping | list | tuple) and not (
+                    isinstance(held, Mapping) and COUNTS_NATIVE_DRAWS in held):
                 within = held if isinstance(held, Mapping | list | tuple) else None
                 yield from _gaps(within, part, (*path, index))
 
 
 def _input_at(state: Parts, path: tuple[str | int, ...]) -> tuple[tuple[str | int, ...], Parts] | None:
-    """The place and position of the first stream beneath `state` marked as a Grain step's input
-    (`DRAWN_INPUT`)."""
+    """The place and counts of the first part beneath `state`, counts `_draws` projects, marked as a Grain
+    step's input (`DRAWN_INPUT`); `state` itself where `path`, its place, is not the root."""
     if isinstance(state, Mapping) and path and DRAWN_INPUT in state:
         return path, state
     parts = state.items() if isinstance(state, Mapping) else enumerate(state)
@@ -636,14 +620,17 @@ def drawn_onto(state: Mapping[str, object], draws: Mapping[str, object]) -> Mapp
     """`state` with each count `draws` holds (`_draws`) where it holds one, an elastic order's stream at its
     start in place the counts beneath it, which the stream takes as it opens (`DRAWN_START`, as `rewound`
     leaves them; the review of row 21691's fix: a Grain step's input reading its rows through such an order
-    opened them at their first pass each pass), every other part as it is."""
+    opened them at their first pass each pass), a program's Grain step's stream whose input stands unopened
+    the counts it hands it (`_handed`), every other part as it is: the one carry of counts onto a position,
+    a repeat's rewind's (`rewound`), a reopened part's (`_placed`), an opened input's (`dew.data.passes`)."""
     held = {key: _drawn_on(part, found) if isinstance(part, Mapping | list | tuple)
             and isinstance(found := draws.get(key), Mapping | list | tuple) else part
             for key, part in state.items()}
     if DRAWN_STREAM in state and state.get(STREAM_AT) is None and isinstance(
             found := draws.get(STREAM_AT), Mapping):
         held[STREAM_AT] = {DRAWN_START: found}
-    return {**held, **{key: draws[key] for key in (DRAWS, PASS, INPUT_DRAWS) if key in draws}}
+    handed = _handed(state, draws) if COUNTS_NATIVE_DRAWS in state else {}
+    return {**held, **{key: draws[key] for key in (DRAWS, PASS) if key in draws}, **handed}
 
 
 def _drawn_on(part: Parts, draws: Parts) -> Parts:
@@ -666,7 +653,8 @@ def _following(passes: Parts) -> Parts:
         return passes
     if isinstance(passes, Mapping):
         return {key: integer(part, "a pass of indexed rows") + 1 if key == PASS
-                else _following(part) if isinstance(part, Mapping | list | tuple) else part
+                else _following(part)
+                if isinstance(part, Mapping | list | tuple) and key != COUNTS_NATIVE_DRAWS else part
                 for key, part in passes.items()}
     return [_following(part) if isinstance(part, Mapping | list | tuple) else part for part in passes]
 
@@ -1632,11 +1620,10 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object], *,
         kept[DRAWS] = current[DRAWS]
     if (advancing and COUNTS_NATIVE_DRAWS in start and COUNTS_NATIVE_DRAWS in current
             and isinstance(found := _draws(current, passes=True), Mapping)):
-        kept = {**drawn_onto(kept, found), **_unopened(kept, current, found)}
+        kept = drawn_onto(kept, found)
     if (advancing and DRAWN_STREAM in start and start.get(STREAM_AT) is None
             and isinstance(stream := current.get(STREAM_AT), Mapping)
             and (found := _draws(stream, passes=True)) is not None):
-        found = _handing(stream, found)
         # An elastic order's stream at its start, which opens afresh: its draws' counts carried to it.
         kept[STREAM_AT] = {DRAWN_START: found}
     return kept
