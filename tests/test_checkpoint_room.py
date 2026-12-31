@@ -3,6 +3,7 @@ recover as `Checkpoints.faults` says, its last known-good step untouched, on one
 and a pool's save that commits on every process or on none, whatever each process's clock says
 (`_commits`)."""
 
+import contextlib
 import dataclasses
 import errno
 import fcntl
@@ -12,6 +13,7 @@ import shutil
 import signal
 import threading
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import jax
@@ -60,6 +62,47 @@ from dew.training import Layout, Trainer, TrainerAdvanced
 ROOM_WORKER = Path(__file__).with_name("checkpoint_room_worker.py")
 
 
+@contextlib.contextmanager
+def lifted(refused: Callable[[], bool], fixed: Callable[[], None],
+           late: threading.Event) -> Iterator[None]:
+    """Within the block, a thread that waits until a save is `refused`, then has its storage `fixed`, sets
+    `late` ten seconds on and sends this process SIGUSR1 until the block ends: a run's last save, held, tried
+    again at once on the signal where its storage takes it, `late` saying whether it waited past the signal."""
+    done, timer = threading.Event(), threading.Timer(10.0, late.set)
+
+    def lift() -> None:
+        while not refused() and not done.is_set():
+            done.wait(0.05)
+        fixed()
+        timer.start()
+        while not done.is_set():
+            os.kill(os.getpid(), signal.SIGUSR1)
+            done.wait(0.2)
+
+    previous = signal.signal(signal.SIGUSR1, lambda number, frame: None)
+    lifter = threading.Thread(target=lift, name="storage lifter")
+    lifter.start()
+    try:
+        yield
+    finally:
+        done.set()
+        lifter.join()
+        timer.cancel()
+        signal.signal(signal.SIGUSR1, previous)
+
+
+def saved_locally(tmp_path: Path) -> tuple[TrainState, str, Checkpoints, str | None]:
+    """A two-step run's state copied as local step 2 under `tmp_path` and waited for: the state, the local
+    directory, the checkpoints that wrote it and the save's id."""
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    local = str(tmp_path / "local")
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    return state, local, writer, writer.local_save(2)
+
+
 def digest(directory: Path) -> dict[str, str]:
     """Each file under `directory` by its path, as its bytes hash."""
     return {str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -104,27 +147,8 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
 
     quota.limit = MARGIN + 2 * quota.unit - 1
     full = checkpointer(wrapped, wait=60.0)
-    done, timer = threading.Event(), threading.Timer(10.0, late.set)
-
-    def lift() -> None:
-        while 6 not in full.refused and not done.is_set():
-            done.wait(0.05)
-        refusing[0] = False
-        timer.start()
-        while not done.is_set():
-            os.kill(os.getpid(), signal.SIGUSR1)
-            done.wait(0.2)
-
-    previous = signal.signal(signal.SIGUSR1, lambda number, frame: None)
-    lifter = threading.Thread(target=lift, name="room lifter")
-    lifter.start()
-    try:
+    with lifted(lambda: 6 in full.refused, lambda: refusing.__setitem__(0, False), late):
         _, last = run(full, 6)
-    finally:
-        done.set()
-        lifter.join()
-        timer.cancel()
-        signal.signal(signal.SIGUSR1, previous)
     # The last save's wait (15 s before its first retry) was ended by the signal once the disk took the save.
     assert taken == [(6, False)]
     assert full.refused == [5, 5, 6] and full.skipped == [5]
@@ -398,13 +422,7 @@ def test_a_local_save_a_second_handle_chose_stands_whole_until_its_read_ends(tmp
     after, its metadata gone, or the new save; row 21407: a read listing the saves twice found a step Orbax
     published between). Its waiting move is told by the lock the run asks of the step's directory, then the
     move goes on."""
-    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
-        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
-    local = str(tmp_path / "local")
-    writer = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1)
-    writer.save_local(2, state, None)
-    writer.wait()
-    first = writer.local_save(2)
+    state, local, writer, first = saved_locally(tmp_path)
     reader = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1)
     chosen, asked, outcome = threading.Event(), threading.Event(), []
     flock = fcntl.flock
@@ -770,13 +788,7 @@ def test_a_local_step_written_again_keeps_its_earlier_copy_until_the_new_one_lan
     """A step whose copy a host's disk holds, written there again, the new write failing with no space as it
     commits: the earlier copy stays the step's, the failed write skipped, read by the next run's
     checkpoints."""
-    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
-        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
-    local = str(tmp_path / "local")
-    writer = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1)
-    writer.save_local(2, state, None)
-    writer.wait()
-    first = writer.local_save(2)
+    state, local, writer, first = saved_locally(tmp_path)
 
     def full() -> None:
         raise nospace(2)
@@ -968,28 +980,9 @@ def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1
         return failing[0] and step == 4
 
     checkpoints = Quoted(directory, refuses, _io_error, room=Stated(1 << 60), keep=10, wait=120.0)
-    done, timer = threading.Event(), threading.Timer(10.0, late.set)
-
-    def lift() -> None:
-        while 4 not in checkpoints.refused and not done.is_set():
-            done.wait(0.05)
-        failing[0] = False
-        timer.start()
-        while not done.is_set():
-            os.kill(os.getpid(), signal.SIGUSR1)
-            done.wait(0.2)
-
-    previous = signal.signal(signal.SIGUSR1, lambda number, frame: None)
-    lifter = threading.Thread(target=lift, name="storage lifter")
-    lifter.start()
-    try:
+    with lifted(lambda: 4 in checkpoints.refused, lambda: failing.__setitem__(0, False), late):
         state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
             Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=2)
-    finally:
-        done.set()
-        lifter.join()
-        timer.cancel()
-        signal.signal(signal.SIGUSR1, previous)
     assert int(state.step) == 4 and checkpoints.refused == [4] and taken == [(4, False)], taken
     assert checkpoints.committed() == [2, 4] and checkpoints.skipped == []
 

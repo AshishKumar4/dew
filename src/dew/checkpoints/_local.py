@@ -403,10 +403,19 @@ def held(checkpoints: Checkpoints) -> Held:
     def own() -> JSON:
         # Listed only where the directory stood as its read took the lock: one made after, by a first
         # publication, the read lists as empty, never unlocked (row 21556: a save published there was listed
-        # with no lock held, and moved before its read).
-        with interrupts_held_but() as let, standing(checkpoints) as stands:
-            if stands:
-                let(found)
+        # with no lock held, and moved before its read). One its storage fails to list (a file where the
+        # directory goes, an I/O error) holds no save the pool reads, said, each local save there failing
+        # in turn and skipped (row 21655: the listing's failure ended the pool at its resume).
+        try:
+            with interrupts_held_but() as let, standing(checkpoints) as stands:
+                if stands:
+                    let(found)
+        except OSError as unread:
+            _log.warning("the local checkpoints in %s could not be listed (%s), and none there is read", root,
+                         repr(unread))
+            places.clear()
+            marked.clear()
+            strays.clear()
         saves = {name: [json_value([*copy], "a local save") for copy, place in places.items()
                         if name == "held" or (name == "aside" and place != str(root))
                         or (name == "agreed" and copy in marked)] for name in ("held", "aside", "agreed")}
@@ -656,7 +665,7 @@ def landed(checkpoints: Checkpoints) -> None:
         # writer's, raises from the round, the write in flight for the next wait, its drain's outcome kept for
         # it, as a cancellation leaves it.
         said = dict(zip(participants(), told, strict=True))
-        failed = {rank: outcome for rank, outcome in said.items() if outcome[0] == "broke"}
+        failed: dict[int, list] = {rank: outcome for rank, outcome in said.items() if outcome[0] == "broke"}
         record = checkpoints._local_unlanded
         assert record is not None, "a save in flight stands till its landing's round passes"
         if failed:
@@ -683,8 +692,8 @@ def landed(checkpoints: Checkpoints) -> None:
             try:
                 cleared(checkpoints.local_path)
             except Exception as clearing:
-                _log.warning("the local checkpoint of step %d left a partial write in %s, not cleared: %r",
-                             record.step, checkpoints.local_path, clearing)
+                _log.warning("the local checkpoint of step %d left a partial write in %s, not cleared: %s",
+                             record.step, checkpoints.local_path, repr(clearing))
         ended = [rank for rank, outcome in failed.items() if not outcome[3]]
         if ended:  # Every process told in the round: its own failure, else its first peer's.
             if record.broke is not None and jax.process_index() in ended:

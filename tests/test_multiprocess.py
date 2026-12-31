@@ -1547,8 +1547,8 @@ def test_a_local_save_its_directory_fails_on_one_process_is_skipped_by_the_pool_
                   **local_flags(directory), fail_local_save=LOCAL_EVERY * 2, failure_grace=3600)
             for index, out in enumerate(outs)]
     outputs = pool_outputs(pool, outs)
-    for process, output in zip(pool, outputs, strict=True):
-        assert process.returncode == 0 and "NotADirectoryError" in output, output[-4000:]
+    for process, printed in zip(pool, outputs, strict=True):
+        assert process.returncode == 0 and "NotADirectoryError" in printed, printed[-4000:]
 
 
 @pytest.mark.distributed

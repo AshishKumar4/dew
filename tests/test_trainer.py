@@ -329,6 +329,15 @@ def test_a_run_whose_validation_fails_and_is_halted_closing_its_read_stops_on_th
     assert 1 in logged and max(logged) <= 2, tracker.scalars
 
 
+class InterruptedWarm(Regression):
+    """A regression whose validation programs' compile over shapes (a warm's) an interrupt ends."""
+
+    def _validation_report(self, variables, batch, step, *, loss, evaluate):
+        if any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables)):
+            raise KeyboardInterrupt
+        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+
+
 class FailingWarm(Regression):
     """A regression whose validation programs fail to compile over shapes (a warm's), as a device refusing a
     program would, and score as any do over the live weights."""
@@ -466,21 +475,15 @@ def test_a_run_trains_past_an_evaluation_or_the_save_before_it_failing(tmp_path,
 
 @pytest.mark.parametrize("local", [False, True], ids=["persistent", "local"])
 def test_a_cooldown_pending_at_a_checkpoint_an_interrupt_landed_runs_first_on_resume(tmp_path, local):
-    """A run an interrupt ends as its cooldown branch begins, at a step whose checkpoint falls due: the
-    checkpoint lands before the branch (row 17837), and a resume from it runs the pending branch first, only
-    clearing its persisted marker on completion (row 18747)."""
+    """A run an interrupt ends in its warm, at a step whose checkpoint and cooldown branch fall due: the
+    checkpoint lands before the branch and the interrupt (row 17837), and a resume from it runs the pending
+    branch first, only clearing its persisted marker on completion (row 18747)."""
     writes: list[object] = []
 
     class RecordingCheckpoints(Checkpoints):
         def cooling(self, pending):
             writes.append(pending)
             return super().cooling(pending)
-
-    class Interrupted(Checkpoints):
-        def cooling(self, pending):
-            super().cooling(pending)
-            if pending is not None:
-                raise KeyboardInterrupt
 
     def fitted(objective, kind=Checkpoints, tracker=None, **advanced):
         return Trainer(objective, rated(), key=jax.random.key(0), tracker=tracker,
@@ -490,7 +493,7 @@ def test_a_cooldown_pending_at_a_checkpoint_an_interrupt_landed_runs_first_on_re
             cooldowns=Cooldowns(at=(2,), length=2), checkpoint_every=None if local else 2)
 
     with pytest.raises(KeyboardInterrupt):
-        fitted(Regression(), Interrupted)
+        fitted(InterruptedWarm())
     landed = list(saves(tmp_path).committed()), local_steps(tmp_path) if local else []
     assert landed == (([], [2]) if local else ([2], [])), landed
     tracker = RecordingTracker()

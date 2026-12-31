@@ -157,8 +157,8 @@ def probed(room: Callable[[], tuple[int, int, int] | None], where: str
         try:
             return room()
         except OSError as unread:
-            _log.warning("the room of %s could not be read (%r), and a failure there is judged without it",
-                         where, unread)
+            _log.warning("the room of %s could not be read (%s), and a failure there is judged without it",
+                         where, repr(unread))
             return None
     return held
 
@@ -370,16 +370,16 @@ def reopened(checkpoints: Checkpoints) -> None:
     """The persistent store's manager closed, best-effort, and let go, with what it listed, so the next save
     opens it again, its directory checked anew (`Checkpoints._opened`, `_check_shared`): a mount, permission
     or credential its operator fixes while the run trains on is read as fixed."""
-    manager, checkpoints._manager = checkpoints._manager, None
+    store, checkpoints._manager = checkpoints._manager, None
     checkpoints._committed.clear()
     checkpoints._metadata = None
-    if manager is None:
+    if store is None:
         return
     try:
-        manager.close()
+        store.close()
     except Exception as closing:
-        _log.warning("the checkpoint store's manager in %s did not close cleanly, and is let go: %r",
-                     checkpoints.directory, closing)
+        _log.warning("the checkpoint store's manager in %s did not close cleanly, and is let go: %s",
+                     checkpoints.directory, repr(closing))
 
 
 def landed(checkpoints: Checkpoints, say: Callable[[str], None] = _log.warning) -> None:

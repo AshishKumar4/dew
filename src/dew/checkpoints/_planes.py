@@ -442,8 +442,11 @@ async def _open_plane_stores(
         # none, as Orbax's own write does: the writer may not have committed it yet, and an OCDBT process's
         # store holds its own writes alone until the step's stores merge. Stated as `ts.open`'s arguments,
         # which replace every open mode the spec itself states.
-        mode = {"create": True} if entry.write_meta else {"assume_metadata": True}
-        return await ts.open(spec, open=True, **mode, context=entry.param.ts_context, transaction=transaction)
+        if entry.write_meta:
+            return await ts.open(spec, open=True, create=True, context=entry.param.ts_context,
+                                 transaction=transaction)
+        return await ts.open(spec, open=True, assume_metadata=True, context=entry.param.ts_context,
+                             transaction=transaction)
 
     return dict(zip(pnames, await asyncio.gather(*(open_plane(p) for p in pnames)), strict=True))
 

@@ -146,8 +146,14 @@ def owned_capture(window: ProfileWindow | None) -> "Profiler | None":
         # The window's shared directory made by process 0 inside the setup's agreement, before any process
         # makes its own beneath it, so none races another making it over NFS, whose clients can read one
         # another's fresh directory as absent and then as existing (row 21655).
+        # One it cannot make (a file in its place) is its capture's failure to start, on no process
+        # (`start_capture`), which never ends the run.
         if jax.process_index() == 0:
-            Path(window.directory).expanduser().resolve().mkdir(parents=True, exist_ok=True)
+            try:
+                Path(window.directory).expanduser().resolve().mkdir(parents=True, exist_ok=True)
+            except OSError as unmade:
+                _log.warning("the profile window's directory %s could not be made (%s), and its capture "
+                             "starts on no process", window.directory, repr(unmade))
         # A window written without reports reads its trace alone: no live executable's HLO beside it.
         return telemetry_profile.Profiler(window.directory, options=window.capture.profile_options(
             hlo=window.reports), reports=window.reports)

@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import errno
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
 
@@ -23,8 +24,8 @@ from dew._coordination import (
     agreed_same,
     by_rank,
     from_every_process,
-    pool_size,
     looked_by_every_process,
+    pool_size,
 )
 from dew._files import is_uri
 from dew._interrupts import interrupts_held_but
@@ -284,7 +285,11 @@ def read_position(table: dict, where: str, share: DataPartition) -> bytes:
 class UnsharedDirectory(OSError):
     """A checkpoint directory some processes of a pool do not see as process 0 writes it (`_check_shared`):
     a storage fault, which a run skips its save for, the run training on, and the next save tries again (row
-    21655: refused as a misuse of the directory, it ended a run two hours in)."""
+    21655: refused as a misuse of the directory, it ended a run two hours in). Its errno is the file those
+    processes miss (`ENOENT`), so no judgment of its room reads it as a full disk's (`_room.short`)."""
+
+    def __init__(self, message: str):
+        super().__init__(errno.ENOENT, message)
 
 
 def _check_shared(directory: str) -> list[str]:
