@@ -35,6 +35,7 @@ from serving_support import (
     placed,
     served,
     stepped,
+    steps_run,
     submitted,
 )
 
@@ -1170,9 +1171,13 @@ def test_a_server_that_prepared_nothing_comes_to_run_lone_prompts_alone(unkept):
     server = clocked(Server.from_task(dataclasses.replace(lone, model=model), slots=8, capacity=128,
                                       cache=DenseKV()), drawing, {64: 100, 128: 101, 256: 103})
     tickets, ran, saved = [], [], []
+    steps = steps_run(server)
     model.traced.clear()
     for key in range(6):
+        before = len(steps)
         tickets += served(server, [request], first=key)
+        # The admitting steps this prompt's submission ran, each whether its pieces ran alone.
+        ran.append({size.alone for size, _ in steps[before:] if size is not None})
         # What a lone step would have saved so far of the steps that ran in its place (`Padding.paid`): none
         # before its first, and none once its savings come to a compile's seconds, paid for and compiled.
         saved.append(sum(seconds for (size, _), seconds in server.programs.padding.spent.items()
@@ -1183,14 +1188,13 @@ def test_a_server_that_prepared_nothing_comes_to_run_lone_prompts_alone(unkept):
             assert (8, 1) in model.traced, model.traced
             model.traced.clear()
         server.programs.padding.compile_s = compile_s
-        ran.append({size.alone for size in sizes_run(server)})
     paid = next((at for at in range(1, len(saved)) if saved[at - 1] and not saved[at]), None)
     # Each prompt after the first saves the rows' own seconds by the clock, until the first whose savings come
     # to a compile's: paid there, neither sooner nor later, its step compiled behind it and run at the next
     # prompt and every one after, none padded in its place.
     assert paid == math.ceil(compile_s / drawing), saved
     assert saved[:paid] == [at * drawing for at in range(paid)], saved
-    assert [True in sizes for sizes in ran] == [at > paid for at in range(len(ran))], (saved, ran)
+    assert ran == [{at > paid} for at in range(len(ran))], (saved, ran)
     # What compiled after the first step, the lone prompts' step that ran: its forwards the pieces' alone,
     # none feeding the rows.
     assert model.traced and (8, 1) not in model.traced, model.traced
