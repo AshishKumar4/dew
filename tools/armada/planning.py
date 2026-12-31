@@ -145,8 +145,7 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
             signal.pthread_sigmask(signal.SIG_BLOCK, {*stops, signal.SIGCHLD})
             for at, answer in enumerate(answers):
                 if (child := os.fork()) == 0:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, before)
-                    _answered(work, rows[at::count], answer)
+                    _answered(work, rows[at::count], answer, stops, before)
                 running.append(child)
             # Ended and not reaped: its number is no other process's until all are, at once.
             ended = os.WEXITED | os.WNOWAIT | os.WNOHANG
@@ -167,10 +166,15 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
 
 
 def _answered(work: Callable[[list[tuple[str, str]]], tuple], some: list[tuple[str, str]],
-              answer: Path) -> NoReturn:
-    """A forked process's whole life: `work` over `some`, pickled at `answer`; its error told where it raised."""
+              answer: Path, stops: set[signal.Signals], mask: set[int | signal.Signals]) -> NoReturn:
+    """A forked process's whole life: `work` over `some`, pickled at `answer`; its error told where it raised.
+    It ends at one of `stops` where it stands, `mask` its signals' again: an interrupt raised here, as in the
+    plan, would come out in the plan's own code, which ends the other processes and takes their answers."""
     code = 1
     try:
+        for each in stops:
+            signal.signal(each, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         answer.write_bytes(pickle.dumps(work(some)))
         code = 0
     finally:

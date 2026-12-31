@@ -362,6 +362,29 @@ except KeyboardInterrupt:
     assert ran.returncode == REFUSED, ran.stderr
 
 
+def test_a_plans_process_interrupted_as_it_begins_ends_there_and_never_as_the_plan():
+    """An interrupt of the whole process group finds a new process before it runs its own code: raised in it,
+    it came out in the plan's, which killed the others and took their answers' directory away."""
+    script = f"""import os, signal, sys
+sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
+import ci
+ci.digests.host().cgroups().usable_cpus = lambda **_: 4
+forked, plan, made = os.fork, os.getpid(), []
+def interrupted():
+    made.append(child := forked())
+    if child == 0 and len(made) == 1:
+        os.kill(os.getpid(), signal.SIGINT)
+    return child
+os.fork = interrupted
+try:
+    ci.planning._over_processes(lambda some: (len(some),), [(str(row), "") for row in range(16)])
+except BaseException as error:
+    print(type(error).__name__, os.getpid() == plan, flush=True)
+"""
+    ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+    assert ran.stdout.split() == ["RuntimeError", "True"], ran.stdout + ran.stderr
+
+
 @pytest.mark.parametrize(("store", "width"), [("file:///nowhere", 16), ("http://127.0.0.1:9", 4)],
                          ids=["files", "the Worker"])
 def test_a_plan_looks_as_many_rows_up_at_once_as_its_store_answers_best(ci, monkeypatch, store, width):
