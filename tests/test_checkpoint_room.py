@@ -453,6 +453,36 @@ def test_a_local_save_a_second_handle_chose_stands_whole_until_its_read_ends(tmp
             else writer.latest == (4 if moved == "deleted" else 3))
 
 
+@pytest.mark.parametrize("written", ["waited", "pinned"])
+def test_a_kept_read_that_saves_and_waits_lets_its_writers_publication_take_the_directory(tmp_path, written):
+    """A kept read of a run's local saves (`Checkpoints.standing`) reads step 2's save, then saves step 3 and
+    waits for it (`waited`), or saves a state whose optimizer state lies in the host's own memory, which lands
+    as it is written (`pinned`): the save is published and the read after it finds it, the kept read's lock
+    let go before the thread waits on its writer (row 21535: the read kept its shared lock while it waited for
+    the writer's publication, which asks the lock whole on Orbax's writer's thread, and neither went on)."""
+    host = ("opt_state",) if written == "pinned" else ()
+    state = Trainer(Regression(), optax.sgd(0.01, momentum=0.9), key=jax.random.key(0),
+                    advanced=TrainerAdvanced(layout=Layout(host=host))).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "local"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    found = []
+
+    def read_around_a_save() -> None:
+        found.append(writer.local_save(2) is not None)
+        writer.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+        if written == "waited":
+            writer.wait()
+        found.append(writer.local_save(3) is not None)
+
+    thread = threading.Thread(target=lambda: writer.standing(read_around_a_save), daemon=True)
+    thread.start()
+    thread.join(120)
+    assert not thread.is_alive() and found == [True, True], found
+    writer.wait()
+
+
 def test_a_local_save_inside_a_kept_read_lets_its_listing_go_so_the_read_after_it_lists_again(tmp_path):
     """A kept read of a run's local saves (`Checkpoints.standing`) names where step 2's save stands, then
     writes step 2 again, which sets that save aside: the read after it names the set-aside copy, the pool's
@@ -808,14 +838,17 @@ def test_a_local_save_one_process_refuses_past_its_admission_is_withdrawn_from_e
     """Two processes saving a local step, process 0's writer refusing it past the save's admission as process
     1 writes its whole copy: both saves raise once the write is drained and process 1's copy withdrawn by its
     id, so a second handle on the run reads the step before it, before any wait, as the pool does after one;
-    where process 1's withdrawal fails as the save ends (`refused_withdrawal`), the save raises that on both
-    and the wait withdraws it (the review of the swept reads' fix: that copy stood and a handle read it as
-    the latest, and a withdrawal failing on one process left the write in flight there alone)."""
+    where process 1's deletion of its copy fails with an I/O error as the save ends (`refused_withdrawal`),
+    the save raises that on both, the second handle still reads the step before it, and the wait deletes
+    what is left; no withdrawn copy's directory stands past it on either process (the review of the swept
+    reads' fix: that copy stood and a handle read it as the latest, and a withdrawal failing on one process
+    left the write in flight there alone; row 21511: the failed deletion left the whole replica for a fresh
+    handle to read)."""
     reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    raised = (["PeerFailure", "RuntimeError"] if mode == "refused_withdrawal"
+    raised = (["PeerFailure", "OSError"] if mode == "refused_withdrawal"
               else ["RuntimeError", "PeerFailure"])
-    assert reports == [{"raised": raised[0], "before": True, "first": True},
-                       {"raised": raised[1], "before": True, "first": True}], reports
+    assert reports == [{"raised": raised[0], "before": True, "first": True, "left": []},
+                       {"raised": raised[1], "before": True, "first": True, "left": []}], reports
 
 
 @pytest.mark.distributed

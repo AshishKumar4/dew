@@ -115,6 +115,12 @@ ASIDE = "replaced"
 written in its place (`submitted`): a save the pool lists and reads where it stands (`held`), out of the
 steps' manager's sight and `cleared`'s, which read a step's name alone."""
 
+WITHDRAWN = f"{ocp.path.atomicity_types.TMP_DIR_SUFFIX}-withdrawn-"
+"""What a withdrawn copy's directory is renamed with, past its step and before its save's id (`_withdrawn`):
+Orbax's temporary suffix, which no listing of committed steps reads (`is_checkpoint_finalized`), and which a
+writer opening there and the clearing of what failed (`cleared`) delete, its step's own temporary name
+(the suffix alone) left to the step's next write."""
+
 
 class _Hold:
     """A thread's hold of one local process directory (`standing`): the directory open, and how many of the
@@ -162,10 +168,30 @@ def kept() -> Iterator[None]:
     finally:
         _HOLDS.keeping = depth
         if not depth:
-            _HOLDS.listed.clear()
-            for key, hold in list(_HOLDS.held.items()):
-                if not (hold.reads or hold.moves):
-                    _let_go(key, hold)
+            _unkept(list(_HOLDS.held))
+
+
+def _unkept(keys: list[tuple[int, int]]) -> None:
+    """This thread's holds of the directories `keys` names that only its kept reads keep (`kept`), none of
+    its reads or moves standing in them, let go, with every listing its kept reads took: a read after it
+    lists the pool's saves again and takes the lock again, as one after the thread's own move does
+    (`made_room`)."""
+    _HOLDS.listed.clear()
+    for key in keys:
+        if (hold := _HOLDS.held.get(key)) is not None and not (hold.reads or hold.moves):
+            _let_go(key, hold)
+
+
+def _unkept_before_writing(checkpoints: Checkpoints) -> None:
+    """`_unkept` of this process's local directory, before the thread waits on its local writer, whose
+    publication takes the directory whole (`Published`): a lock the thread kept for its kept read left the
+    publication, on Orbax's writer's thread, waiting on the thread waiting on it (row 21535: a save and its
+    wait, or a pinned-host save landing as it is written, inside `Checkpoints.standing`)."""
+    try:
+        stat = os.stat(checkpoints.local_path)
+    except FileNotFoundError:  # A directory its writer never made holds no lock of this thread's.
+        return
+    _unkept([(stat.st_dev, stat.st_ino)])
 
 
 class Published(ocp.path.atomicity.AtomicRenameTemporaryPath):
@@ -498,6 +524,7 @@ def landed(checkpoints: Checkpoints) -> None:
         """The bytes this process's disk had no room for, none where its copy landed, or where its writer
         never opened (`_set_aside`: its submission refused first), none in flight there."""
         interrupts_landed()  # What a held save or wait kept lands in its agreement.
+        _unkept_before_writing(checkpoints)
         local = checkpoints._local_manager
         failed = unlanded.lacking or (None if local is None else _lacking(
             checkpoints, lambda: interrupts_let(local.wait_until_finished), unlanded.size))
@@ -526,19 +553,26 @@ def landed(checkpoints: Checkpoints) -> None:
 
 
 def _withdrawn(checkpoints: Checkpoints, unlanded: Unlanded) -> None:
-    """This process's copy of a save whose submission some process refused (`Unlanded.withdrawn`), deleted
-    where it stands in its step's place by its exact id, the earlier copy of its step set aside for it left
-    to stand (`ASIDE`): no process keeps a save that raised for the pool to read (the review of the swept
-    reads' fix: one whole replica of a refused save was read as the latest)."""
+    """This process's copy of a save whose submission some process refused (`Unlanded.withdrawn`), taken out
+    of its step's place by its exact id, the earlier copy of its step set aside for it left to stand
+    (`ASIDE`): no process keeps a save that raised for the pool to read (the review of the swept reads' fix:
+    one whole replica of a refused save was read as the latest). Renamed first, in one call, to a temporary
+    name of Orbax's (`WITHDRAWN`), which no listing reads as a save, Orbax's nor a fresh handle's, then
+    deleted: a deletion that fails leaves no save there to read, only what the next withdrawal, the writer's
+    clearing of what failed (`cleared`) or Orbax's opening of a writer there deletes (row 21511: a deletion
+    failing on one process left its whole replica for a fresh handle to read before the retry)."""
     root = epath.Path(checkpoints.local_path)
     if not root.exists():  # A process whose directory its writer never made holds no copy.
         return
     place = root / str(unlanded.step)
+    gone = root / f"{unlanded.step}{WITHDRAWN}{unlanded.save}"
 
     def withdrawing() -> None:
-        # Read and deleted under the move's one hold: no writer puts another save there between.
+        # Read, renamed and deleted under the move's one hold: no writer puts another save there between.
         if (copy := _copy_at(place)) is not None and copy.save == unlanded.save:
-            place.rmtree()
+            place.rename(gone)
+        if gone.exists():
+            gone.rmtree()
 
     interrupts_let_within(standing(checkpoints, moving=True), withdrawing)
     if checkpoints._local_manager is not None:
