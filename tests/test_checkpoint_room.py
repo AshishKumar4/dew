@@ -1060,24 +1060,21 @@ def test_a_ranked_evaluation_whose_store_will_not_open_past_a_skipped_save_ranks
     assert (checkpoints.skipped, checkpoints.committed()) == ([2], [4, 5])
 
 
-@pytest.mark.parametrize("rescue", ["empty", "foreign", "claimed"])
+@pytest.mark.parametrize("rescue", ["empty", "foreign"])
 def test_a_configured_runs_rescued_last_save_carries_its_record_and_never_enters_another_runs(
         tmp_path, monkeypatch, rescue):
     """A configured run whose directory's storage fails every save, its last save rescued into the directory
-    `DEW_CHECKPOINT_RESCUE_DIR` names: an empty one, which the run claims, takes the save under the run's own
-    record, which rebuilds the run; one another run's record stands in, or another run's rescue claimed, is
-    refused and left as it was, and the run's last save, never taken, raises its storage's failure past the
-    run's wait (row 21683: the rescue wrote a record of a run defined in Python, which no load rebuilds, or
-    wrote the step into the other run; its review: two runs both read one empty directory as theirs)."""
+    `DEW_CHECKPOINT_RESCUE_DIR` names: an empty one, which the run claims by creating its own record there,
+    takes the save under that record, which rebuilds the run; one another run's record stands in is refused
+    and left as it was, and the run's last save, never taken, raises its storage's failure past the run's
+    wait (row 21683: the rescue wrote a record of a run defined in Python, which no load rebuilds, or wrote
+    the step into the other run)."""
     runs, moved = tmp_path / "runs", tmp_path / rescue
     config = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=2, checkpoint_every=2,
                                              log_every=1, eval_every=None, checkpoint_wait=1.0))
     other = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=7))
     if rescue == "foreign":
         other.save(str(moved))
-    elif rescue == "claimed":
-        moved.mkdir()
-        (moved / ".dew-rescue").write_text("another run")
     saving = ocp.CheckpointManager.save
 
     def failing(manager, step, *given, **asked):

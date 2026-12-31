@@ -59,12 +59,12 @@ from dew._coordination import (
     from_every_process,
     participants,
 )
-from dew._files import is_uri, written_once
+from dew._files import written_once
 from dew._interrupts import HEARD, interrupts_firm, interrupts_held, interrupts_let
 from dew._records import JSON, integer, listed
 from dew._waits import Notice
 from dew.checkpoints._payloads import RESUME
-from dew.checkpoints._run_record import RUN_FILE, identified, run_record
+from dew.checkpoints._run_record import RUN_FILE, identified, record_text, run_record
 from dew.checkpoints._step_files import FROZEN_STORE
 from dew.checkpoints._step_records import UnsharedDirectory, _check_shared
 from dew.checkpoints.submesh import unique_shards
@@ -365,13 +365,13 @@ def maintained(checkpoints: Checkpoints, phase: str, failed: Exception, *, seam:
     _log.warning("%s in %s failed %s, and the run goes on", phase, checkpoints.directory, fault.said())
 
 
-def ranked(checkpoints: Checkpoints, rankings: Sequence[Ranking]) -> tuple[Ranking, ...]:
+def ranked_candidates(checkpoints: Checkpoints, rankings: Sequence[Ranking]) -> tuple[Ranking, ...]:
     """The `rankings` an evaluation of a run scored whose scores enter their best-K sets
     (`Checkpoints._candidates`), as process 0 reads the steps kept, every process told its one verdict, the
     store opened by every process first; a read its storage fails said (`maintained`), each that ranks then a
     candidate, which the save's own retention ranks (row 21681: the run read the steps outside every
     recovery, a store a skip had let go opened there; its review: each process ranked by its own read)."""
-    def verdict() -> list[int] | None:
+    def verdict() -> JSON:
         checkpoints._open()
         if jax.process_index() != 0:
             return None
@@ -693,34 +693,28 @@ def rescued(checkpoints: Checkpoints, directory: str, say: Callable[[str], None]
     checkpoints.directory = moved
 
 
-RESCUE_CLAIM = ".dew-rescue"
-"""The file in a directory a run's last save is rescued to (`rescued`) that claims it for that run alone: the
-claim process 0's checkpoints made (`Checkpoints._claim`)."""
-
-
 def _claimed(checkpoints: Checkpoints, directory: str) -> str | None:
-    """Why `directory` is not this run's to rescue its last save to (`rescued`); None where the run claims it,
-    written once where no claim stands (`RESCUE_CLAIM`, `dew._files.written_once`, a link the directory's
-    filesystem makes or refuses at once), or its own claim stands there: never where another run's claim,
-    another run's record (`RUN_FILE`, `run_record`) or committed steps no configured record of this run's
-    stands beside are there, nor in a bucket, which makes no write that refuses another at once (the review
-    of row 21683's fix: two runs read one empty directory as theirs, and wrote their steps into it)."""
-    if is_uri(directory):
-        return "is a bucket, where no run claims a directory alone"
+    """Why `directory` is not this run's to rescue its last save to (`rescued`); None where the run holds it:
+    its record (`RUN_FILE`, `run_record`) created there where none stands, by a write the directory's storage
+    refuses where one stands (`dew._files.written_once`), or standing there as this run's, one this run
+    created (`Checkpoints._claimed`) or a configured run's own; never where another run's record stands, nor
+    committed steps no run's record owns (the review of row 21683's fix: two runs read one empty directory as
+    theirs, and wrote their steps into it)."""
     root = epath.Path(directory)
-    path, claim = root / RUN_FILE, root / RESCUE_CLAIM
-    record = json.loads(path.read_text()) if path.exists() else None
-    if record is not None and record != run_record(checkpoints):
-        return f"holds another run's record ({RUN_FILE})"
+    path = root / RUN_FILE
     steps = sorted(int(entry.name) for entry in (root.iterdir() if root.exists() else ())
                    if entry.name.isdigit() and ocp.utils.is_checkpoint_finalized(entry))
-    if steps and (record is None or checkpoints._run_record is None):
-        return f"holds the checkpoints of steps {steps}, which no record of this run's owns"
+    if steps and not path.exists():
+        return f"holds the checkpoints of steps {steps}, which no run's record owns"
     root.mkdir(parents=True, exist_ok=True)
-    if not written_once(str(claim), checkpoints._claim) and claim.read_text() != checkpoints._claim:
-        return "is claimed by another run's rescue"
-    return None
-
+    if written_once(str(path), record_text(checkpoints)):
+        checkpoints._claimed = directory
+        return None
+    if checkpoints._claimed == directory:
+        return None
+    configured = checkpoints._run_record is not None
+    return None if configured and json.loads(path.read_text()) == run_record(checkpoints) else (
+        f"holds another run's record ({RUN_FILE})")
 
 @contextlib.contextmanager
 def waking(checkpoints: Checkpoints) -> Iterator[Callable[[float, bool], str | None]]:

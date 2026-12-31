@@ -57,7 +57,6 @@ import datetime
 import functools
 import json
 import math
-import secrets
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
@@ -810,11 +809,11 @@ class Checkpoints:
         self.local_every = local_every
         # Why the run these checkpoints keep has no record that rebuilds it (`python_run`); a configured run's
         # own record, held, and the directory process 0 last wrote it in since the store opened (`hold_run`);
-        # the claim process 0 makes of a directory its last save is rescued to (`_room.rescued`).
+        # the directory process 0 created the run's record in to rescue its last save to (`_room.rescued`).
         self._reasons: tuple[str, ...] = ()
         self._run_record: dict[str, JSON] | None = None
         self._recorded: str | None = None
-        self._claim = secrets.token_hex(16)
+        self._claimed: str | None = None
         self._manager = None
         self._local_manager = None
         self._profile_snapshots: set[int] = set()
@@ -845,7 +844,7 @@ class Checkpoints:
     def _candidates(self, rankings: Sequence[Ranking]) -> tuple[Ranking, ...]:
         """The `rankings` whose scores enter their best-K sets against the retained steps and the save in
         flight their ranking ranks alike (`_rank_active`, retention's and `best`'s rule too; row 19331), as
-        this process reads them; a run's evaluation agrees them (`_room.ranked`)."""
+        this process reads them; a run's evaluation agrees them (`_room.ranked_candidates`)."""
         eligible = self._eligible(rankings)
         if not eligible:
             return ()

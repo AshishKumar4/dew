@@ -42,6 +42,11 @@ def run_record(checkpoints: Checkpoints) -> dict[str, JSON]:
     return {**PYTHON_RUN, "reasons": list(checkpoints._reasons)}
 
 
+def record_text(checkpoints: Checkpoints) -> str:
+    """The run's record (`run_record`) as its root's file holds it (`RUN_FILE`)."""
+    return json.dumps(run_record(checkpoints), indent=2, sort_keys=True)
+
+
 def identified(checkpoints: Checkpoints) -> None:
     """The run's record (`run_record`) written at the root of `checkpoints`'s directory by process 0: a
     configured run's once in each directory the run saves to, in place of any there; `PYTHON_RUN` unless a
@@ -53,6 +58,6 @@ def identified(checkpoints: Checkpoints) -> None:
     if not held and (root / RUN_FILE).exists():
         return
     root.mkdir(parents=True, exist_ok=True)
-    write_atomically(root / RUN_FILE, json.dumps(run_record(checkpoints), indent=2, sort_keys=True))
+    write_atomically(root / RUN_FILE, record_text(checkpoints))
     if held:
         checkpoints._recorded = checkpoints.directory

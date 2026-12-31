@@ -36,7 +36,7 @@ from dew._process import pooled, ready_process
 from dew._records import JSON
 from dew.batch import TOKENS, TRAINING_FLOPS, Batch, Variables, at_path, owned_dicts, placed_at, unboxed
 from dew.checkpoints import Checkpoints, Resume
-from dew.checkpoints._room import ranked
+from dew.checkpoints._room import ranked_candidates
 from dew.checkpoints._step_records import scope_closed, selecting
 from dew.data.dataset import (
     Checkpointable,
@@ -2200,7 +2200,7 @@ class Trainer(Generic[Loss, Effects]):
                            declared=plan.declared, objective=self.objective, implicit=ranked)
         if plan.held_best and evaluation_due:
             run.best.offer(ranking, dataclasses.replace(state, compute=None))
-        winners = ranked(checkpoints, ranking) if (
+        winners = ranked_candidates(checkpoints, ranking) if (
             evaluation_due and checkpoints is not None and (plan.checkpoint_every or plan.best)) else ()
         if not run.stopped and scores and scoring.stops and plan.plateaued(run, scores):
             self._take(plan, run, interval, state, unlogged=True)
