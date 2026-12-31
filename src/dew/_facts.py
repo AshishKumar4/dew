@@ -297,9 +297,9 @@ def typed(answer: Hashable) -> Hashable:
     program reading it computes otherwise with, is another answer. The identity a fact's answer is compared
     (`alike`) and keyed (`still_or_answered`, `answered`, `recorded`) by (row 21717)."""
     kind = type(answer)
-    if kind is tuple:
+    if isinstance(answer, tuple) and kind is tuple:
         return tuple, tuple(map(typed, answer))
-    if kind is frozenset:
+    if isinstance(answer, frozenset) and kind is frozenset:
         return frozenset, frozenset(map(typed, answer))
     return kind, answer
 

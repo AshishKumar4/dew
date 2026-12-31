@@ -126,22 +126,13 @@ def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_app
         ({"CUDA_VISIBLE_DEVICES": ""}, True),
         ({"CUDA_VISIBLE_DEVICES": "-1"}, True),
     ):
-        child = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True,
-                               env={**env, **override}, cwd=ROOT, check=False)
-        assert child.returncode == 0, (override, child.stderr)
-        got = json.loads(child.stdout.strip().splitlines()[-1])
+        got = _printed(APPLIED_BY_IMPORT, {**env, **override})
         held = (want_applied, "+WHILE", None) if compiles else (applied, None, None)
         assert (got[0], got[2], got[3]) == held, (override, got)
-    computed = subprocess.run([sys.executable, "-c", COMPUTED_ON_THE_CPU], capture_output=True, text=True,
-                              env={**env, "JAX_PLATFORMS": "cpu"}, cwd=ROOT, check=False)
-    assert computed.returncode == 0, computed.stderr
-    assert json.loads(computed.stdout.strip().splitlines()[-1]) == ["+WHILE", 6.0, "cpu"]
+    assert _printed(COMPUTED_ON_THE_CPU, {**env, "JAX_PLATFORMS": "cpu"}) == ["+WHILE", 6.0, "cpu"]
 
     def _run_hold(extra: dict[str, str]) -> list:
-        child = subprocess.run([sys.executable, "-c", _CHECK_LOOP_POLICY_HOLD], capture_output=True,
-                               text=True, env={**env, **extra}, cwd=ROOT, check=False)
-        assert child.returncode == 0, (extra, child.stderr)
-        return json.loads(child.stdout.strip().splitlines()[-1])
+        return _printed(_CHECK_LOOP_POLICY_HOLD, {**env, **extra})
 
     for override, compiles in (
         ({"JAX_PLATFORMS": "tpu"}, False),
@@ -191,6 +182,14 @@ COMPUTED_ON_THE_CPU = (
     "jax.default_backend()]))"
 )
 """A fresh process importing Dew, computing on its backend, and telling the CUDA loop flag it holds."""
+
+
+def _printed(code: str, env: dict[str, str]):
+    """What a fresh process running `code` under `env` printed last, read as JSON."""
+    child = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, cwd=ROOT,
+                           check=False)
+    assert child.returncode == 0, (code, child.stderr)
+    return json.loads(child.stdout.strip().splitlines()[-1])
 
 
 def _inherited(written: str) -> dict[str, str]:
@@ -275,13 +274,8 @@ def test_a_step_compiled_ahead_on_a_cpu_host_states_the_flags_its_gpu_run_holds(
            and not key.startswith("DEW_XLA_POLICY_")}
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (*py_paths, os.environ.get("PYTHONPATH"))))
 
-    def built(**selection: str) -> list[str]:
-        child = subprocess.run([sys.executable, "-c", BUILT_FOR_AN_H100], capture_output=True, text=True,
-                               env={**env, **selection}, cwd=ROOT, check=False)
-        assert child.returncode == 0, (selection, child.stderr)
-        return json.loads(child.stdout.strip().splitlines()[-1])
-
-    on_the_cpu, on_the_gpu = built(JAX_PLATFORMS="cpu"), built()
+    on_the_cpu, on_the_gpu = _printed(BUILT_FOR_AN_H100, {**env, "JAX_PLATFORMS": "cpu"}), _printed(
+        BUILT_FOR_AN_H100, env)
     assert on_the_cpu == on_the_gpu and "--xla_gpu_enable_command_buffer=+WHILE" in on_the_gpu, (
         on_the_cpu, on_the_gpu)
     precision = "--xla_allow_excess_precision=false"
