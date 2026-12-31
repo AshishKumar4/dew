@@ -49,7 +49,6 @@ import io
 import itertools
 import json
 import logging
-import os
 import pickle
 import platform
 import threading
@@ -68,7 +67,7 @@ from jax.experimental import serialize_executable
 from jax.extend.backend import backends
 from jaxlib import xla_client
 
-from dew import _xla_flags, communicators
+from dew import communicators
 from dew._builds import tpu_compiler_identity
 from dew._cache import cuda_libraries, outside_pricing, plugin_builds, rime_build, topology_digest
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu, xla_flag
@@ -86,6 +85,7 @@ from dew.nn.kernels.generation import (
     device_target,
     gpu_target,
     positive_memory,
+    target_flags,
 )
 from dew.nn.kernels.options import (
     OuterProgram,
@@ -104,7 +104,7 @@ from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
 from dew.nn.sharding import Link, measured_links
 from dew.runtime_calls import Libraries, handing, libraries, probes_compiled
-from dew.telemetry.compiles import DUMP_FLAGS, Ledger, measured
+from dew.telemetry.compiles import Ledger, measured
 from dew.telemetry.hlo import modules_held
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory
 from dew.training.memory import unlimited
@@ -478,16 +478,8 @@ class AheadOfTime:
         xla_flags = (
             [] if self.built is None else [span for span in self.built.flags if span.startswith("-")]
         )
-        return _rime.derive_ahead_artifact_key(
-            self.generation,
-            int(self.devices),
-            mesh_shape,
-            build_digest,
-            program_hex,
-            bundle_digest,
-            topology,
-            xla_flags,
-        )
+        return _rime.derive_ahead_artifact_key(self.generation, int(self.devices), mesh_shape, build_digest,
+                                               program_hex, bundle_digest, topology, xla_flags)
 
     def taking(self, devices: Sequence | None = None) -> contextlib.AbstractContextManager[None]:
         """A fit's startup programs on its mesh in mesh order. Verify the shared target once on first use."""
@@ -722,7 +714,7 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
     return {
         "version": 1,
         "program": digest,
-        "xla_flags": " ".join(computation_flags(gpu=xla_cuda(target, found[0] if found else None))),
+        "xla_flags": " ".join(target_flags(target, found[0] if found else None)),
         "topology": topology_record,
         "autotune": autotune_digest(found),
         "links": link_records,
@@ -736,43 +728,13 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
     }
 
 
-PHASE_FLAGS = (*DUMP_FLAGS, "--xla_gpu_load_autotune_results",
-               "--xla_gpu_require_complete_aot_autotune_results", "--xla_gpu_per_fusion_autotune_cache_dir")
-"""XLA_FLAGS of one phase's own (where a run dumps, what a build loads), which compute nothing a program
-does."""
-HOST_FLAGS = ("--xla_force_host_platform_device_count",)
-"""XLA_FLAGS of a process's own host, which size its CPU client and compute nothing a program compiled in it
-does, its own devices compared apart (`BuildTarget`): JAX's compilation cache leaves them out of its key
-too (jax/_src/cache_key.py, `xla_flags_to_exclude_from_cache_key`). A GPU tier part's prepare sees no GPU
-and its run the GPUs it holds, each its host devices (tests/lane_environment.py)."""
-
-
-def xla_cuda(target: GpuTarget, device=None) -> bool:
-    """Whether XLA's CUDA compiler compiles `target`'s programs on `device` (its attested compiler: no Rime
-    plugin's, `rime_build`; XLA's where none is given), the one reader of XLA's GPU flags a build and its
-    pretrace key state (`computation_flags`): a Rime build's hold alike under any loop default (row 21720)."""
-    return capability(target.generation) is not None and (device is None or rime_build(device) is None)
-
-
-def computation_flags(flags: str | None = None, *, gpu: bool = True) -> tuple[str, ...]:
-    """The XLA flags, `XLA_FLAGS` by default, that decide what a program of a GPU (`gpu`) or of another
-    device computes (Dew's rounding and division, dew/__init__.py, among them): every one but a phase's own
-    (`PHASE_FLAGS`), its host's (`HOST_FLAGS`) and for another device's XLA's GPU compiler's (`--xla_gpu_`, so
-    its build holds alike on a host with JAX's CUDA plugin and one without; row 21720), in their order, as
-    XLA reads a flag given twice by its last value; text XLA reads past them (a flags file's comment) none."""
-    given = os.environ.get("XLA_FLAGS", "") if flags is None else flags
-    apart = (*PHASE_FLAGS, *HOST_FLAGS) if gpu else (*PHASE_FLAGS, *HOST_FLAGS, "--xla_gpu_")
-    # Each flag read whole as XLA reads it (`dew._xla_flags`): a quoted dump path naming a flag is no flag.
-    return tuple(span for name, span in _xla_flags.spans(given) if name and not name.startswith(apart))
-
-
 @dataclasses.dataclass(frozen=True)
 class BuildTarget:
     """What programs compiled ahead (a step, `compile_ahead`, or named programs, `compile_programs`) were
     built for and with, which a process loading them must be (`held`), the one rule of every loader: the
     generation whose facts XLA compiled for and their launches derived for (`target_config`), its
     multiprocessors among them, which a launch's grid and XLA's fusions read, and how many devices; the
-    JAX and jaxlib that compiled them, the XLA flags that decide what they compute (`computation_flags`),
+    JAX and jaxlib that compiled them, the XLA flags that decide what they compute (`target_flags`),
     and the host architecture their host code was built for (a Mosaic kernel carries host code beside its
     cubin). A GPU of the generation (its compute capability) with as many multiprocessors runs them: an
     A100 of 40 GB as one of 80 (2026-11-02, GS-compile-programs3-a100 was refused on the kind's name
@@ -858,7 +820,7 @@ class BuildTarget:
                              "a verifiable libtpu library on disk")
         return BuildTarget(target.generation, target.multiprocessors, devices,
                            importlib.metadata.version("jax"), importlib.metadata.version("jaxlib"),
-                           computation_flags(gpu=xla_cuda(target, compiled_on)), platform.machine(), memory,
+                           target_flags(target, compiled_on), platform.machine(), memory,
                            plugin=rime if rime is not None else plugin_builds() if cuda else "",
                            libraries=cuda_libraries() if cuda and rime is None else (),
                            topology=None if topology is None else topology_digest(topology), chips=chips,
@@ -898,7 +860,7 @@ class BuildTarget:
                                        "tpu_compiler")]
         found = [f"{name} {getattr(self, name)!r}, not {getattr(other, name)!r}" for name in named
                  if getattr(self, name) != getattr(other, name)]
-        # The flags that decide what a program computes (`computation_flags`), in their order: text XLA reads
+        # The flags that decide what a program computes (`target_flags`), in their order: text XLA reads
         # past them (a flags file's comment, its span beginning with no flag's `-`, `_xla_flags.spans`), which
         # a build an earlier Dew saved holds, decides nothing (row 14299).
         mine, given = (tuple(span for span in target.flags if span.startswith("-"))
