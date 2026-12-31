@@ -50,8 +50,7 @@ from test_multiprocess import (
     local_flags,
 )
 
-from dew.checkpoints import Checkpoints, Keep
-from dew.checkpoints import _step_records
+from dew.checkpoints import Checkpoints, Keep, _step_records
 from dew.checkpoints._local import ASIDE
 from dew.checkpoints._room import MARGIN, need
 from dew.checkpoints._step_records import selecting, step_header
