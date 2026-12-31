@@ -195,6 +195,7 @@ def test_a_residual_read_pass_holds_every_order_through_its_span(case):
     context they read reaching its derivative: its output as a function of its token table (and its
     context), at its case's orders, against the plain formula, the same passes with every sub-block traced
     apart (an inference call's)."""
+    from model_support import initialized
     from test_loop import tiny
 
     from dew.nn.cross_attention import CrossAttention
@@ -214,7 +215,7 @@ def test_a_residual_read_pass_holds_every_order_through_its_span(case):
     (context,) = normal_draw(16806, (2, 3, 8))
     conditioning = ({"conditioning": {CONTEXT: context, CONTEXT_LENGTHS: jnp.asarray([3, 2], jnp.int32)}}
                     if crossed else {})
-    variables = nn.unbox(model.init(jax.random.key(0), ids, **conditioning))
+    variables = initialized(model, ids, **conditioning)
     held = variables["params"]["embed_tokens"]
 
     def output(table, *given, train: bool):
@@ -308,8 +309,10 @@ def test_a_cut_window_keeping_its_passes_on_the_host_computes_what_it_does_on_th
     idle, and at six."""
     device, host = _hosted(hosting, wrap)
     draw = _drawn(device)(0)
+    # A program a model, which both counts run: a step made again a count was traced and loaded again.
+    kept, offloaded = (jax.jit(_step(model)) for model in (device, host))
     for passes in (2, 6):
-        want, got = (jax.jit(_step(model))(*draw, jnp.int32(passes)) for model in (device, host))
+        want, got = (step(*draw, jnp.int32(passes)) for step in (kept, offloaded))
         for mine, theirs in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
             np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 

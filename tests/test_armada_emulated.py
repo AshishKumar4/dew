@@ -295,7 +295,7 @@ def test_a_lane_records_each_unit_on_the_inputs_it_ran_before_the_next_one_runs(
     assert [row["result_pointer"]["class"] for row in json.loads(out.read_text())["rows"]] == [HELD] * 2
     ci.kept_records("3.12", [], [], tmp_path / "none.json", (tmp_path / "l", tmp_path / "u"), "common",
                     network=False, began_in=None, recording=False, reads=(set(), set(), None), reds={},
-                    held_class=None)
+                    ended=0.0, held_class=None)
     assert asked == [False]
 
 

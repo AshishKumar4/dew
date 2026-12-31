@@ -42,7 +42,7 @@ from dew._interrupts import (
     interrupts_let,
 )
 from dew._records import JSON, scoped
-from dew._waits import Notice
+from dew._waits import Notice, condition_told, condition_waited
 
 if TYPE_CHECKING:
     from jax._src.distributed import State
@@ -516,9 +516,7 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
     with interrupts_held():
         while True:
             published = error is not None and publish_failure(error, f"phase {phase}")
-            words = _round(word, phase)
-            if published:
-                withdraw_failure()
+            words = _round(word, phase, published=published)
             if error is None or all(said.endswith(tag) for said in words):
                 break
         failed = {rank: said for rank, said in zip(participants(), words, strict=True)
@@ -560,19 +558,17 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
     `Exception`), every rank not cancelled itself raises `PeerCancelled`
     naming the first that was, its own failure the cause. The published
     failure (`publish_failure`) is withdrawn once every rank has met the
-    agreement.
+    agreement, before any goes on (`_round`).
     """
     cancelled = error is not None and not isinstance(error, Exception)
     word = f"= {word}" if error is None else (
         f"{CANCELLED if cancelled else '! '}{_shown(f'{type(error).__name__}: {error}')}")
     with interrupts_held():
         published = error is not None and publish_failure(error, f"phase {phase}")
-        words = _round(word, phase)
+        words = _round(word, phase, published=published)
         failed = [rank for rank, said in enumerate(words) if said.startswith("!")]
         if not failed:
             return [said[2:] for said in words]
-        if published:
-            withdraw_failure()
         stopped = [rank for rank in failed if words[rank].startswith(CANCELLED)]
         if stopped and not cancelled:
             raise PeerCancelled.told(words[stopped[0]].removeprefix(CANCELLED), phase=phase,
@@ -586,16 +582,21 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
         raise PeerFailure(context, phase=phase, rank=first)
 
 
-def _round(word: str, phase: str) -> list[str]:
+def _round(word: str, phase: str, *, published: bool = False) -> list[str]:
     """Every rank's `word` for one agreement at `phase`, in rank order.
 
     The ranks meet on the host, at the coordination service: each writes its
     word, meets the service's barrier, reads every rank's and meets a second
-    barrier once it has. Process 0 hosts the service, and a process 0 that
-    raised at once after reading, as a refusal does, would take the service
-    down under a peer still reading. A rank still busy on its host keeps the
-    others waiting there rather than inside an execution, which the pool's
-    bound (`dew.training.runtime.EXECUTION_TIMEOUT`) would end, and no device
+    barrier once it has. A rank that `published` its failure for the wait
+    (`publish_failure`) withdraws it between the two, once every rank has met
+    the agreement, so none goes on past it while the failure stands, where a
+    check of its own or a peer's next failure would read it (row 21382: a
+    rank past the round read its peer's failure still published). Process 0
+    hosts the service, and a process 0 that raised at once after reading, as a
+    refusal does, would take the service down under a peer still reading. A
+    rank still busy on its host keeps the others waiting there rather than
+    inside an execution, which the pool's bound
+    (`dew.training.runtime.EXECUTION_TIMEOUT`) would end, and no device
     computation runs, so a round costs a few round trips to process 0 at any
     pool size (`docs/performance.md`). A round is the next of the thread's
     stream (`agreeing_apart`), its number and its place in the service the
@@ -614,6 +615,8 @@ def _round(word: str, phase: str) -> list[str]:
     with _watched(directory, phase):
         client.wait_at_barrier(directory, patience, ranks)
     said = dict(client.key_value_dir_get(directory))
+    if published:
+        withdraw_failure()
     client.wait_at_barrier(f"{directory}/read", patience, ranks)
     _forgotten(directory)
     return [said[f"{directory}/{index}"] for index in ranks]
@@ -1133,59 +1136,78 @@ class Produced[T](concurrent.futures.Future[T]):
         return made
 
 
+def _held_call[T](work: Callable[[], T]) -> T:
+    """Run `work()` without releasing an enclosing `interrupts_held()` hold."""
+    return work()
+
+
 class _End:
-    """Whether a future has ended (`Produced`), and the gate of each wait for it, let go as it ends."""
+    """Whether a future has ended (`Produced`), waited on via `dew._waits.condition_waited` so a signal
+    landing on the main thread wakes the wait cleanly without a lock-acquisition race."""
 
     def __init__(self) -> None:
-        self.lock = threading.Lock()
+        self._changed = threading.Condition(threading.Lock())
         self.done = False
-        self.gates: list[threading.Lock] = []
 
     def ended(self, _: concurrent.futures.Future) -> None:
-        with interrupts_held(), self.lock:
+        with interrupts_held(), self._changed:
             self.done = True
-            gates, self.gates = self.gates, []
-        for gate in gates:
-            gate.release()
+            condition_told(self._changed)
 
     def waited(self, timeout: float | None) -> bool:
-        """Wait on a gate of this wait's own until the future ends, or `timeout` seconds; whether it ended. A
-        wait an interrupt or the time ends leaves its gate to the end, which lets it go unread."""
-        gate = threading.Lock()
-        gate.acquire()
-        with interrupts_held(), self.lock:
-            if self.done:
-                return True
-            self.gates.append(gate)
-        return gate.acquire(timeout=-1 if timeout is None else timeout)
+        """Wait until the future ends, or `timeout` seconds; whether it ended."""
+        kept = interrupts_keep()
+        with interrupts_held(), self._changed:
+            return condition_waited(
+                self._changed, lambda: self.done, timeout,
+                let=_held_call if kept else interrupts_let,
+            )
 
 
-def produced[T](pool: concurrent.futures.Executor, work: Callable[[], T]) -> Produced[T]:
-    """`work()` run by `pool`, its outcome its future's (`Produced`), which a reader on the main thread waits
-    on as an interrupt lands, a cancel before it runs never running it; submitted with interrupts held, as
-    the pool takes its lock by a `with` statement, so none leaves it taken. A submission the pool refuses
-    ends the future with its refusal, then raises it; one it took is its worker's alone to end."""
-    made: Produced[T] = Produced()
+def produced[T](
+    pool: concurrent.futures.Executor,
+    work: Callable[[], T],
+    *,
+    future: Produced[T] | None = None,
+    on_accept: Callable[[Produced[T]], None] | None = None,
+) -> Produced[T]:
+    """`work()` run by `pool`, its outcome its future's (`future` where given, else a fresh `Produced`),
+    which a reader on the main thread waits on as an interrupt lands, a cancel before it runs never running
+    it; submitted with interrupts held, as the pool takes its lock by a `with` statement, so none leaves it
+    taken. `on_accept(made)`, where given, runs under `interrupts_held()` after `pool.submit` succeeds and
+    before the worker is released, registering ownership atomically with handoff. A submission the pool
+    refuses ends the future with its refusal, then raises it, synchronizing with any worker that popped the
+    queued item before `pool.submit` failed so `work()` never runs on a refused submission."""
+    made: Produced[T] = Produced() if future is None else future
+    gate = threading.Lock()
+    gate.acquire()
+    accepted = False
 
     def run() -> None:
+        with gate:
+            if not accepted:
+                return
         if not made.set_running_or_notify_cancel():
             return
         try:
-            outcome = work()
+            made.set_result(work())
         except BaseException as error:
             made.set_exception(error)
-        else:
-            made.set_result(outcome)
 
     with interrupts_held():
         # Within the hold, what the except takes is the pool's refusal alone: an interrupt arriving meanwhile
         # is handed on past it, the work submitted then the pool's to end.
         try:
             pool.submit(run)
+            if on_accept is not None:
+                on_accept(made)
+            accepted = True
         except BaseException as refused:
             made.set_running_or_notify_cancel()
             made.set_exception(refused)
             raise
+        finally:
+            gate.release()
     return made
 
 

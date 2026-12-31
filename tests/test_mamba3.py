@@ -179,8 +179,8 @@ def _launched(target: str, program, operands) -> set[str]:
 def test_a_bf16_layers_forward_runs_on_rimes_launches_and_its_training_on_none():
     """A bf16 layer's call (`chunk_mamba3`) on an H100: its forward on Rime's launches (`generation.routes`),
     its op's output in bf16 as mamba_ssm's `y`; its differentiated program, read as it runs, on none of them,
-    Rime's linear rule refusing a head's written decay's training until its launches give each step's decay
-    gradient its own (ledger 21335, `recurrence_chunk._trains_written`)."""
+    Rime's linear rule refusing the training of a decay a head until its launches give each step's decay
+    gradient its own (ledger 21335, `recurrence_chunk._trains_decay`)."""
     from dew.nn import programs
     from dew.nn.kernels import generation
 

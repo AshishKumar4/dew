@@ -161,6 +161,8 @@ def test_a_sized_read_runs_no_main_module_again(main_module, tmp_path, memory, b
 
 
 QUICKSTART = """
+import sys
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -188,15 +190,17 @@ class Regression(Objective):
 
 
 Trainer(Regression(nn.Dense(1)), optax.sgd(0.1), key=jax.random.key(0)).fit(data, steps=20, log_every=10)
+open("loaded", "w").write("\\n".join(sys.modules))
 """
 """A training script of no main guard over 32 points in memory, as a quickstart's is, noting each run of its
-top level in `ran`."""
+top level in `ran` and the modules its fit left loaded in `loaded`."""
 
 
 def test_a_script_of_no_main_guard_training_over_memory_runs_its_top_level_once(tmp_path):
     """`QUICKSTART` run as a script runs its top level once: automatic loading reads its few cheap batches in
     its process, timing no worker's whole start by running the script again (it trained twice, its second
-    run inside that measure)."""
+    run inside that measure). Its fit, which launches no kernel and tunes none, loads neither a launch's base
+    nor the opt-in tuner."""
     from process_support import fresh_environment
 
     (tmp_path / "train.py").write_text(QUICKSTART)
@@ -205,6 +209,9 @@ def test_a_script_of_no_main_guard_training_over_memory_runs_its_top_level_once(
     subprocess.run([sys.executable, "train.py"], cwd=tmp_path, env=fresh_environment(), check=True,
                    capture_output=True)
     assert (tmp_path / "ran").read_text() == "ran\n"
+    loaded = (tmp_path / "loaded").read_text().split()
+    assert "dew.training.trainer" in loaded
+    assert not {"dew.nn.kernels.tuning", "dew.nn.kernels.tuning_run"} & {*loaded}
 
 
 def test_a_host_where_no_process_may_start_reads_in_its_process(main_module, monkeypatch):

@@ -19,7 +19,7 @@ from flax.typing import PrecisionLike
 
 from dew import _cache
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
+from dew.nn.kernels import generation, grouped_matmul, selection, xla_products
 from dew.nn.kernels._gemm import sides as hook_sides
 from dew.nn.kernels._gemm.hooks import (
     NO_HOOKS,
@@ -29,6 +29,7 @@ from dew.nn.kernels._gemm.hooks import (
     column_local,
     launch_parts,
 )
+from dew.nn.kernels.call_scope import one_call
 from dew.nn.kernels.gemm import _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
 from dew.nn.kernels.grouped_rows import Gather, routed_rows
 from dew.nn.kernels.product import bf16_part_count, declared
@@ -620,7 +621,7 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
     # constants it closes over (`custom_vmap` lifts none batched).
     @jax.custom_batching.custom_vmap
     def dispatched(lhs, sizes, table, *cotangents):
-        return xla_products.dispatched(tuning.one_call(together), apart, interpret_on_cpu, lhs, sizes, table,
+        return xla_products.dispatched(one_call(together), apart, interpret_on_cpu, lhs, sizes, table,
                                        *cotangents)
 
     @dispatched.def_vmap

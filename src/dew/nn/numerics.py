@@ -16,7 +16,10 @@ import jax.numpy as jnp
 from flax.typing import Dtype
 from jax.typing import DTypeLike
 
+from dew._cache import cached_hash
 
+
+@cached_hash
 @dataclasses.dataclass(frozen=True)
 class Dtypes:
     """A run's dtypes, three as Flax casts them: the parameters' (its layers' `param_dtype`, and the
@@ -61,6 +64,7 @@ token mixer's (attention's queries, keys, values and output, a linear mixer's), 
 routed experts', a router's scores, a shared expert's gate. A projection that plays none of them, a head's
 or an embedding's, keeps the run's dtypes under every recipe."""
 
+@cached_hash
 @dataclasses.dataclass(frozen=True)
 class LowPrecision:
     """A low-precision training recipe for a run's projections by role (row 2513): `recipe`, one of
@@ -141,6 +145,7 @@ def refuse_recipe(owner: str, depth: int, width: int) -> None:
                             "wrapper, not both")
 
 
+@cached_hash
 @dataclasses.dataclass(frozen=True)
 class Numerics:
     """A run's numerics, set once and recorded with it, which its model, optimizer and trainer read: its

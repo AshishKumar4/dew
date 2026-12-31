@@ -516,6 +516,18 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     for other in ({"common": "0" * 64}, {"stated": {}}, {"beside": {"dist": "0" * 64}}):
         assert keep({**left, **other}, planned_at)[1]["kept"] == 0
     assert keep(left, planned_at) == ([], {"kept": 1}) and reusable_now(ci, tests) == [True, False]
+    # The record tells when the run ended, not when it was kept.
+    record = ci.recorded(ci.record_key("3.12", left["row"]["name"], left["class"]), "token")
+    assert record["at"] == left["at"] < planned_at
+    # One kept after another run of the row that ended later leaves that one's record the last: a judge kept
+    # late took the place of one that ended after it, whose stop no plan then found.
+    second, first, third = (left["at"] + (planned_at - left["at"]) * part for part in (0.5, 0.25, 0.75))
+    for ended, last in ((second, second), (first, second), (third, third)):
+        assert keep({**left, "at": ended}, time.time())[1] == {"kept": 1}
+        for inputs in (None, left["common"]):
+            place = ci.record_key("3.12", left["row"]["name"], left["class"], inputs)
+            assert ci.recorded(place, "token")["at"] == last
+    assert reusable_now(ci, tests) == [True, False]
     # A red of it ends its green's epoch, whatever class either ran on; and no green planned before that red
     # is kept in the epoch it begins, though one planned after is.
     red = {"python": "3.12", "row": {"name": left["row"]["name"], "exitCode": 1}}
@@ -532,7 +544,10 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     monkeypatch.delenv(ci.run_keys.RAN)
     monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "b" * 40)
     (tmp_path / "src/m.py").write_text(module.replace("return 1", "return two() - 1"))
+    began = time.time()
     ci.task("3.12", tests[:1], "", tmp_path / "verdict.json", 600.0)
+    record = ci.recorded(ci.record_key("3.12", left["row"]["name"], left["class"]), "token")
+    assert began < record["at"] < time.time()
     (tmp_path / "src/m.py").write_text(module)
     for mainline, reused in (("b" * 40, False), ("a" * 40, True)):
         monkeypatch.setenv("DEW_MAINLINE", mainline)

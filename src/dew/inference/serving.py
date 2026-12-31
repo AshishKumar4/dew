@@ -510,7 +510,7 @@ class Server:
         prompt share a forward only where each layer reads the tokens before a piece from the keys the forward
         writes first, or hands its row's state on from one piece to the next (`LaneStates`), its `cache`
         holding nothing else of a row's, and each query reads its keys where they lie (a work list of Rime's
-        decode, `KVStore.attends_rows`): another kernel reads a copy of the row's cache a piece. Prediction
+        decode, `KVStore.list_refusal`): another kernel reads a copy of the row's cache a piece. Prediction
         depths seed their own layers after them, in a call of a row a piece (`_drafting_admitted`), so they
         read the pieces before from the pool alone, whose pages they name alike; a block drafter keeps states
         of a prompt's last tokens besides, which no piece hands on."""

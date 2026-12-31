@@ -266,12 +266,12 @@ def _providers() -> Hashable:
     return stack
 
 
-@_facts.entry_fact
 @_facts.scoped_fact(_entry)
 def qwix_entry() -> tuple:
     """Where a program begins as Qwix decides its products (`_entry`): a fact each program's trace reads as
-    it begins (`dew._facts.entry_fact`), so a program made under one provider stack, at one module, holds
-    there alone, though its rule reads within a child's or another provider's scope never reach it; held by
+    it begins, by name (an outer program's, `dew.nn.kernels.options._read_by`; a held span's,
+    `dew.nn.derivatives.recorded`), so a program made under one provider stack, at one module, holds there
+    alone, though its rule reads within a child's or another provider's scope never reach it; held by
     the recordings opened where it answers alike (its own scope), never by one enclosing it elsewhere. Under
     a provider stating none of what decides its ops, what the trace makes is held for no later call."""
     entry = _entry()

@@ -224,7 +224,7 @@ def test_a_checked_maps_call_trains_on_its_kernel_natively(route):
 def test_a_checked_maps_rated_scan_runs_its_forward_on_rime_and_is_refused_its_training(call):
     """The rated scan inside a checked `shard_map` naming Rime's linear rule, lowered for a compile-only H100
     (`RATED`, its rate and skip replicated): its forward on Rime's launches natively, their results typed
-    as its operands vary, and a training step refused its gradient (`recurrence_chunk._trains_written`,
+    as its operands vary, and a training step refused its gradient (`recurrence_chunk._trains_decay`,
     ledger 21335), never handed Rime's known-wrong one."""
     shapes, specs = RATED
     mesh = _device("sm90")

@@ -328,7 +328,10 @@ def _native_held(source: _Source) -> hlo.NativeModule | None:
 
 
 def _walked(source: _Source) -> hlo.Module | None:
-    """The module `source` holds (`_held_module`), read (`hlo.walk`)."""
+    """The module `source` holds (`_held_module`), read (`hlo.walk`, or `hlo.walked_module` for a compiled
+    executable so `modules_held` reuses the single active decoded module)."""
+    if isinstance(source, jax.stages.Compiled):
+        return hlo.walked_module(source)
     held = _held_module(source)
     return None if held is None else hlo.walk(held)
 
@@ -494,14 +497,12 @@ def _counted(source: _Source) -> tuple[dict[str, _Computation], str | None]:
         computation.elements, computation.constants = elements, _Held(whole)
         root = native.root_instruction().name
         counted = []
-        for proto, operands in hlo.working(native):
-            if proto.opcode not in _COUNTED_OPS and not proto.called_computation_ids:
-                continue
+        for proto, operands in hlo.working(native, counted_opcodes=_COUNTED_OPS, seen=shapes.held):
             _held(computation, _instruction(native.name, root, proto, tuple(name for name, _ in operands),
                                             names), {}, described=False)
             # An operand's facts as an eager read holds them, where no kept instruction set them itself.
             for name, shape in operands:
-                if name not in shapes.held:
+                if shape is not None and name not in shapes.held:
                     shapes[name] = _first_dims(shape)
                     elements[name] = element_type(shape)
             counted.append(proto.name)

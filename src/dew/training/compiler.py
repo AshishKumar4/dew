@@ -3,6 +3,7 @@ shape, and the links of its mesh's axes, and the compile of its step from what t
 (`StepSettings`) and reads (`Stepping`), its result one value (`Compiled`)."""
 from __future__ import annotations
 
+import collections
 import contextlib
 import contextvars
 import dataclasses
@@ -28,7 +29,6 @@ from dew._interrupts import interrupts_held
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
 from dew.data.dataset import rows_of
-from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature, prefetched_bytes
 from dew.distributed.host import released
 from dew.distributed.placement import Validation, allocation, link_topology, placed_shapes
@@ -69,15 +69,14 @@ from dew.training._candidates import (
     Stepping,
     _arguments,
     _rows_share,
-    _shaped,
     as_placed,
     candidate_for,
     copies_narrow,
     forget,
     forget_program,
     head_templated,
+    loss_shaped_stepping,
     lowered_for,
-    objective_rung,
     split_preparation,
 )
 from dew.training._lowering import KernelReport, Lowered, routed
@@ -963,6 +962,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         # The loss's shape-only traces (`loss_shaped`), until the next plan is made: the run's fit check's
         # (`Trainer._whole_validated`) and its plan's candidates' read one trace.
         self._loss_shapes: dict[Hashable, tuple[tuple, bool]] = {}
+        self._loss_trunks: collections.OrderedDict[Hashable, tuple] = collections.OrderedDict()
         self._plan_traces: PlanTraces = {}
         # Pre-trace cache metadata, recorded where a build packages its step or a run keeps its own
         # (`recording_pretrace`, row 18880), and any pre-trace AOT plan admitted during `Trainer._opened`
@@ -1611,6 +1611,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         finally:
             # Neither loss shapes nor option-only replays outlive a search.
             self._loss_shapes.clear()
+            self._loss_trunks.clear()
             self._plan_traces.clear()
         if (name is not None and self._last_pretrace is not None
                 and time.perf_counter() - began >= jax.config.jax_persistent_cache_min_compile_time_secs):
@@ -1856,31 +1857,10 @@ class StepCompiler[L, E](Ladder[L, E]):
         return run
 
     def loss_shaped(self, stepping: Stepping, schedule: Schedule) -> Stepping:
-        """`stepping` whose loss's shape-only trace (`Trainer._loss_shape`) is made once for what decides
-        it: the window and split, the objective's rung, the device steps its batch runs (`Stepping.device`,
-        by their objects), the trace's context (`options.trace_context`) and the state's and batch's types;
-        read again by the run's fit check and its plan's candidates (a
-        candidate lowered again past a spilled kernel, `Relowered`, or at its narrow copies). Kept until the
-        next plan is made (`_planned`). Row 6320: nine identical traces of one start (LF-PROMO3); the fit
-        check's and the plan's were two of a CPU start's. Each trace is kept with
-        what it told the `schedule` it ran under, whether a pipeline ran (`Schedule.pipelined`), which a read
-        of it tells the schedule it is read under: a stage axis is refused where no pipeline ran
-        (`StageLocal.refuse_unpipelined`), and a kept trace runs nothing."""
-        traced = self._loss_shapes
-
-        def loss_shape(view, rows, window: int, split: int, *, held=stepping.loss_shape) -> tuple:
-            key = (window, split, objective_rung(self.objective), DeviceStep.identity_of(stepping.device),
-                   trace_context(), _shaped(view), _shaped(rows))
-            if key not in traced:
-                before, schedule.pipelined = schedule.pipelined, False
-                shapes = held(view, rows, window, split)
-                traced[key] = shapes, schedule.pipelined
-                schedule.pipelined = before or schedule.pipelined
-            shapes, pipelined = traced[key]
-            schedule.pipelined = schedule.pipelined or pipelined
-            return shapes
-
-        return dataclasses.replace(stepping, loss_shape=loss_shape)
+        """`stepping` whose loss's shape-only trace (`Trainer._loss_shape`) is cached by `forward_loss_key`
+        and replays `LMObjective._trunk` across `head_tile` changes (`loss_shaped_stepping`). Kept until the
+        next plan is made (`_planned`)."""
+        return loss_shaped_stepping(self.objective, stepping, schedule, self._loss_shapes, self._loss_trunks)
 
     def _plan_policy(self, policy: tuple, mesh: Mesh) -> tuple:
         return policy, tuple(sorted(placed_figures(mesh, self._calibrated[mesh]).items()))

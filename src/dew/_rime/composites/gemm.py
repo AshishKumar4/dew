@@ -290,6 +290,17 @@ def _row_groups(offsets: jax.Array, rows: int) -> jax.Array:
     return jnp.minimum(found, offsets.shape[0] - 2)
 
 
+def _halves_joined(operands: tuple[jax.Array, ...], scale_mode: str, *, axis: int) -> tuple[jax.Array, ...]:
+    """A grouped product's operands over one bank for the two halves of `b_parts=2`: `(a, w, w1, offsets)`,
+    A's block scales where its mode codes it, then each half's own scales, which lie as its rows do, in
+    blocks of rows or tiles of 128."""
+    a, w, w1, offsets, *rest = operands
+    if scale_mode != "none":
+        at = 0 if scale_mode in _WEIGHT_ONLY else 1
+        rest[at:at + 2] = [jnp.concatenate(rest[at:at + 2], axis=1)]
+    return a, jnp.concatenate([w, w1], axis=axis), offsets, *rest
+
+
 def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
                         accumulate: bool, uses_pdl: bool, accurate: bool, b_layout: str = "nk",
                         b_parts: int = 1, output_dtype: str | None = None,
@@ -300,14 +311,13 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     from dew.nn.kernels.xla_products import ragged_placement
 
     del accumulate, uses_pdl, accurate
-    past = b_parts - 1
-    offsets = operands[2 + past]
-    w_in = (jnp.concatenate([operands[1], operands[2]], axis=2 if b_layout == "kn" else 1)
-            if b_parts == 2 else operands[1])
+    if b_parts == 2:
+        operands = _halves_joined(operands, scale_mode, axis=2 if b_layout == "kn" else 1)
+    offsets = operands[2]
     e_sides, a_sides, b_sides, bank_first, rows_at = _programs_operands(
         operands, hook, prologue_a, prologue_b, first, scatter)
     a_eff, w, tensor_scales, out_dt = _prepare_gemm_inputs(
-        operands[0], w_in, operands, 3 + past, scale_mode=scale_mode, output_dtype=output_dtype,
+        operands[0], operands[1], operands, 3, scale_mode=scale_mode, output_dtype=output_dtype,
         has_a_tensor_scale=has_a_tensor_scale, has_b_tensor_scale=has_b_tensor_scale,
         gathered=gather_mode == "gathered_rows")
     groups = offsets.shape[0] - 1
@@ -360,7 +370,8 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
                 first: jax.Array | None = None, scatter: jax.Array | None = None) -> CompositeOut:
     """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`; `[G, N, words]` packed as
     `prologue_b_packing` states) or `W[G, K, N]` (`'kn'`): when `w1` is given (`b_parts=2`), `w` and `w1`
-    are the two halves of a gated weight bank side by side; its element programs as `gemm`'s; where `first`
+    are the two halves of a gated weight bank side by side, the block scales of a coded one a half each,
+    `w`'s then `w1`'s, after A's; its element programs as `gemm`'s; where `first`
     (an `int32[1]`) is given, `W` a bank whose matrix `first + g` group `g` multiplies; where `scatter` (an
     `int32[rows]` permutation) is given, the product's row `r` at the output's row `scatter[r]`, every output
     alike; both after every other operand, in that order."""

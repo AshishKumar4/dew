@@ -11,10 +11,12 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import decimal
 import enum
 import functools
 import importlib
 import logging
+import os
 import secrets
 import threading
 import types
@@ -25,7 +27,7 @@ from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unp
 import jax
 import numpy as np
 import rime as _rime
-from jax._src import api_util, config as jax_config, core as jax_core, xla_metadata_lib
+from jax._src import api_util, config as jax_config, core as jax_core, mesh as mesh_lib, xla_metadata_lib
 from jax._src.array import ArrayImpl
 from jax._src.interpreters import pxla
 from jax._src.layout import AutoLayoutSingleton
@@ -41,7 +43,7 @@ from jax.sharding import (
 
 from dew import _cache, _environment, _facts, _records, _stated, communicators
 from dew._coordination import Produced
-from dew._devices import deviceless, run_flag, xla_flag
+from dew._devices import deterministic_ops_requested, deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._interrupts import interrupts_held, interrupts_let_compiling
 from dew._rime import facts as _rime_facts
@@ -50,6 +52,7 @@ from dew.nn.kernels import refusals
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged
 from dew.nn.programs import pruned, returning, traced_as
+from dew.nn.qwix_rules import qwix_entry
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
 from dew.telemetry.compiles import Span, made, measured, spanned, spanning, tracing
 
@@ -700,6 +703,8 @@ class _Lowering:
     restart: Restart | None = None
     """Where the call is kept for the next process (`OuterProgram._restart`)."""
     ahead: Callable[[], jax.stages.Compiled] | None = None
+    collectors: dict[int, _Collection] = dataclasses.field(default_factory=dict)
+    outputs: object = None
 
     @contextlib.contextmanager
     def within(self) -> Iterator[None]:
@@ -708,7 +713,15 @@ class _Lowering:
             yield
 
 
-type _Batch = dict[tuple[int, Hashable], list[_Lowering]]
+@dataclasses.dataclass
+class _Batch:
+    """Staged lowerings and post-settle hooks of one `compiled_together` batch."""
+
+    lowerings: dict[tuple[int, Hashable], list[_Lowering]] = dataclasses.field(default_factory=dict)
+    waiters: list[Callable[[], None]] = dataclasses.field(default_factory=list)
+    callbacks: list[Callable[[], None]] = dataclasses.field(default_factory=list)
+
+
 type _Trace = tuple[jax.stages.Traced, tuple, Facts]
 
 type _Whole = tuple[jax.stages.Lowered, tuple, Facts, Restart | None]
@@ -764,59 +777,88 @@ def compiled_together() -> Iterator[None]:
         yield
 
 
+def on_compiled_together(callback: Callable[[], None]) -> None:
+    """Run `callback` once the enclosing `compiled_together` batch settles, or immediately outside one."""
+    if (batch := _TOGETHER.get()) is not None:
+        batch.callbacks.append(callback)
+    else:
+        callback()
+
+
+def _defer_untuned(called: str, untuned) -> None:
+    """Record an `Untuned` program on the active `picks_read` deferral list, or re-raise when none is open."""
+    from dew.nn.kernels import compiling
+
+    if (deferred := compiling.deferred_picks()) is None:
+        raise untuned
+    deferred.append(called)
+
+
 @contextlib.contextmanager
 def _batched(publishing: Callable) -> Iterator[None]:
     """Keep all owned reservations pending until compilation, loads and any pool vote succeed.
     Foreign reservations stay with their owners, and are only read once our own are published."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission, compiling
 
-    lowerings: _Batch = {}
+    batch = _Batch()
 
     def staged_calls() -> Iterator[_Lowering]:
-        for variants in lowerings.values():
+        for variants in batch.lowerings.values():
             yield from variants
 
     try:
-        with _records.scoped(_TOGETHER, lowerings), publishing():
+        with _records.scoped(_TOGETHER, batch), publishing():
             yield
+        untuned: dict[int, compiling.Untuned] = {}
+        deferred = compiling.deferred_picks()
         with publishing():
             held = [call for call in staged_calls() if call.ahead is None]
-            executables = compiling.compiled_at_once([
+            executables: list[jax.stages.Compiled | None] = compiling.compiled_batch([
                 (call.lowered, None, functools.partial(call.program._relowered, call.args, call.kwargs,
                                                        call.relowered, call.restart))
-                for call in held], [call.kept_from for call in held], contexts=[call.within for call in held])
+                for call in held], [call.kept_from for call in held], contexts=[call.within for call in held],
+                on_untuned=None if deferred is None else untuned.__setitem__)
             for call in staged_calls():
                 if call.ahead is not None:
                     with call.enter():
                         executables.append(call.ahead())
                     held.append(call)
         # Every staged call settled with interrupts held, within the abort, which lets go what none
-        # settled: one landing between two settlings left the later call's reservation for every later call
-        # to wait on (row 20854's review).
-        settled = []
+        # settled (row 20854's review).
+        settled: list[tuple[_Lowering, jax.stages.Compiled, _Accepted]] = []
         with interrupts_held():
-            for call, executable in zip(held, executables, strict=True):
+            for index, (call, executable) in enumerate(zip(held, executables, strict=True)):
+                if executable is None:
+                    call.program._released(call.key, call.pending, untuned[index])
+                    _defer_untuned(call.program.called, untuned[index])
+                    continue
                 with call.enter():
-                    settled.append(_accepted(call.kept_from, call.lowered, call.relowered, call.refused,
-                                             call.reads))
-                    call.program._settle(call.key, call.pending, executable, settled[-1], call.args,
-                                         call.kwargs)
+                    lowered = call.kept_from[-1] if call.kept_from else call.lowered
+                    digest = (None if call.ahead is not None or not call.collectors
+                              else stated_digest(lowered, None))
+                    accepted = _accepted(call.kept_from, call.lowered, call.relowered, call.refused,
+                                         call.reads)
+                    call.program._settle(call.key, call.pending, executable, accepted, call.args,
+                                         call.kwargs, digest)
+                for collector in call.collectors.values():
+                    collector.add(digest, executable)
+                settled.append((call, executable, accepted))
     except BaseException as failure:
         with interrupts_held():
             for call in staged_calls():
                 call.program._released(call.key, call.pending, failure)
         raise
-    # Heard and kept once every compile is settled, so a listener that raises, or a cache that fails, leaves
-    # no call waiting.
-    took = made([(call.span, None if call.restart is None else call.restart.made) for call in held],
-                compiling.compile_threads())
-    for call, executable, accepted, seconds in zip(held, executables, settled, took, strict=True):
+    took = made([(call.span, None if call.restart is None else call.restart.made) for call, _, _ in settled],
+                admission.compile_slots().slot_limit())
+    for (call, executable, accepted), seconds in zip(settled, took, strict=True):
         lowered = call.kept_from[-1] if call.kept_from else call.lowered
         with call.enter():
             if call.ahead is None:
                 _heard(call.program, lowered, executable)
             if call.restart is not None:
                 call.restart.keep(lowered, accepted.refused, accepted.reads, seconds)
+    for hook in (*batch.waiters, *batch.callbacks):
+        hook()
 
 
 def compiling_together() -> bool:
@@ -894,16 +936,21 @@ class _Accepted(NamedTuple):
     outputs: object
 
 
-def _visible_outputs(stage: jax.stages.Lowered | jax.stages.Compiled):
+def _visible_outputs(stage: jax.stages.Lowered | jax.stages.Compiled, *,
+                     laid: Sequence[Sharding | UnspecifiedValue] | None = None):
     """Keep tokens as abstract tokens and exclude buffers written back to references.
     JAX's stage.out_info assumes that every result, including a token, has an array shape."""
     if isinstance(stage, jax.stages.Lowered):
         args, device = stage._lowering.compile_args, _committed_to(stage)
         avals, mutation = args["global_out_avals"], args.get("mut")
+        shardings = args["out_shardings"]
+        if laid is not None:
+            laid_iter = iter(laid)
+            shardings = [sharding if mutation is not None and mutation.out_mut[at] is not None
+                         else next(laid_iter) for at, sharding in enumerate(shardings)]
         formats = (Format(None if isinstance(layout, AutoLayoutSingleton) else layout,
                           _laid_on(device, aval) if isinstance(sharding, UnspecifiedValue) else sharding)
-                   for aval, layout, sharding in zip(avals, args["out_layouts"], args["out_shardings"],
-                                                     strict=True))
+                   for aval, layout, sharding in zip(avals, args["out_layouts"], shardings, strict=True))
     else:
         executable = stage._executable
         if not isinstance(executable, pxla.MeshExecutable):
@@ -1230,58 +1277,77 @@ class OuterProgram:
             return returned
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
         snapshot = refusals._snapshot()
+        if (together := _TOGETHER.get()) is not None:
+            collected, requested = _COLLECTED.get(), _REQUESTED.get()
+            abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
+            if collected is not None and (kept := _holding(
+                    self._kept.get(_Shapes(abstract, collected=True), ()), snapshot)) is not None:
+                _facts.replay(kept.reads)
+                collected.add(kept.digest, kept.executable)
+                return shapes_of(_visible_outputs(kept.executable))
+            shapes = _Shapes(abstract, collected=collected is not None)
+            enter = _carried_context()
+            outputs, pending, joined = self._together(
+                together, (shapes, snapshot), args, kwargs, enter, collected)
+            values = shapes_of(outputs)
+            if requested is not None or (collected is not None and joined is not None):
+                context = contextvars.copy_context()
+                context.run(_TOGETHER.set, None)
+                context.run(_REQUESTED.set, None)
+                if collected is not None and joined is not None:
+                    def collect_foreign() -> None:
+                        from dew.nn.kernels import compiling
+
+                        try:
+                            answer = pending.result()
+                            with enter():
+                                context.run(self._joined, shapes, answer, joined, args, kwargs, collected)
+                        except compiling.Untuned as untuned:
+                            context.run(_defer_untuned, self.called, untuned)
+                    together.waiters.append(collect_foreign)
+                if requested is not None:
+                    def resolved():
+                        answer = pending.result()
+                        if joined is None and answer is not None:
+                            executable = answer.executable
+                        else:
+                            with enter():
+                                executable = (context.run(self.resolved, *args, **kwargs)[0] if joined is None
+                                              else context.run(self._joined, shapes, answer, joined, args,
+                                                               kwargs))
+                        return CompiledCall(executable, (dynamic, named), values, self)
+                    requested.append(resolved)
+            return values
         if (collected := _COLLECTED.get()) is not None:
             from dew.nn.kernels import compiling
 
             shapes = _Shapes(self.abstract_of(args, kwargs), collected=True)
-            # Compiled once over these shapes: a later pass over them takes the one kept where its trace's
-            # facts hold (`_holding`), and its collection records it as the compile recorded it in the first.
             try:
                 kept = (_holding(self._kept.get(shapes, ()), snapshot)
                         or self._kept_for(shapes, args, kwargs, snapshot))
             except compiling.Untuned as untuned:
-                if (deferred := compiling.deferred_picks()) is None:
-                    raise
-                # A choice no compile measured yet, which a compile reading the run's picks alone may not make
-                # (`compiling.picks_read`): the program compiles where it first runs, which measures it.
-                deferred.append(self.called)
+                _defer_untuned(self.called, untuned)
                 return shapes_of(_visible_outputs(untuned.lowered))
             _facts.replay(kept.reads)
             collected.add(kept.digest, kept.executable)
             return shapes_of(_visible_outputs(kept.executable))
-        if (together := _TOGETHER.get()) is not None:
-            abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
-            shapes = _Shapes(abstract)
-            enter = _carried_context()
-            outputs, pending, joined = self._together(together, (shapes, snapshot), args, kwargs, enter)
-            values = shapes_of(outputs)
-            if (requested := _REQUESTED.get()) is not None:
-                context = contextvars.copy_context()
-                context.run(_TOGETHER.set, None)
-                context.run(_REQUESTED.set, None)
-
-                def resolved():
-                    answer = pending.result()
-                    if joined is None and answer is not None:
-                        executable = answer.executable
-                    else:
-                        with enter():
-                            if joined is None:
-                                executable = context.run(self.resolved, *args, **kwargs)[0]
-                            else:
-                                executable = context.run(self._joined, shapes, answer, joined, args, kwargs)
-                    return CompiledCall(executable, (dynamic, named), values, self)
-
-                requested.append(resolved)
-            return values
         key, dynamic, named = self.key_of(args, kwargs)
         return self.invoked(self._resolved(key, args, kwargs, snapshot), args, kwargs, *dynamic, **named)
 
-    def _joined(self, shapes: _Shapes, answer: _Kept | None, joined: _Whole, args: tuple, kwargs: dict):
+    def _joined(self, shapes: _Shapes, answer: _Kept | None, joined: _Whole, args: tuple, kwargs: dict,
+                collected: _Collection | None = None):
         """A foreign owner may have staged several variants in one slot. Use the one matching the
         joining trace, or compile that trace itself. A fresh trace could read different facts."""
+        def publish(digest: str | None, executable: jax.stages.Compiled) -> jax.stages.Compiled:
+            if collected is not None:
+                collected.add(digest, executable)
+            return executable
+
         _, refused, reads, _ = joined
         if refused != refusals._snapshot() and not _facts.still(_apart(reads)[0]):
+            if collected is not None:
+                kept = self._kept_for(shapes, args, kwargs, refusals._snapshot())
+                return publish(kept.digest, kept.executable)
             return self.resolved(*args, **kwargs)[0]
         captured = _facts.copied(reads)
         for kept in (answer, *self._kept.get(shapes, ())):
@@ -1291,8 +1357,10 @@ class OuterProgram:
             if not _facts.reusable(kept_reads) or kept_reads.keys() != captured.keys():
                 continue
             if all(kept_reads[key][1] == value for key, (_, value) in captured.items()):
-                return kept.executable
-        return self._compiled_digested(args, kwargs, joined)[0]
+                return publish(kept.digest, kept.executable)
+        executable, digest, accepted = self._compiled_digested(args, kwargs, joined)
+        _facts.replay(accepted.reads)
+        return publish(digest, executable)
 
     def resolved(self, *args, **kwargs) -> tuple[jax.stages.Compiled, tuple, dict]:
         """The executable a call with these arguments runs and its operands, its dynamic arguments
@@ -1395,14 +1463,14 @@ class OuterProgram:
 
     def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Produced[_Kept | None], bool]:
         """Reserve a compile once. Existing callers share its future until release or invalidation, and one
-        that waits on it waits on the work behind the steps that owns it (`compiling.Behind`). Called with
+        that waits on it waits on the work behind the steps that owns it (`admission.Behind`). Called with
         interrupts held, by an owner whose release of it is armed (`_kept_for`, `_together`)."""
-        from dew.nn.kernels import compiling
+        from dew.nn.kernels import admission
 
         while True:
             with self._compiling:
                 if (pending := self._compiles.get(key)) is None:
-                    pending = self._compiles[key] = compiling.reserved()
+                    pending = self._compiles[key] = admission.reserved()
                     self._bounded()  # One bound over every compile it keeps, never letting this one go.
                     return pending, True
                 self._compiles.move_to_end(key)
@@ -1466,13 +1534,19 @@ class OuterProgram:
         relowered.append((fresh, relowering, refused, reads))
         return relowering
 
-    def _together(self, together: _Batch, key: tuple[Hashable, tuple], args: tuple, kwargs: dict, enter):
+    def _together(self, together: _Batch, key: tuple[Hashable, tuple], args: tuple, kwargs: dict, enter,
+                  collected: _Collection | None = None):
         """Warm one executable per signature and set of trace facts. An earlier invocation still
         needs its own result if a later one observes different facts under the same signature."""
-        variants = together.setdefault((id(self), key), [])
+        from dew.nn.kernels.lowered import laid_results
+
+        variants = together.lowerings.setdefault((id(self), key), [])
+
+        def visible(low: jax.stages.Lowered):
+            laid = None if collected is None else interrupts_let_compiling(lambda: laid_results(low))
+            return _visible_outputs(low, laid=laid)
 
         def traced() -> tuple[jax.stages.Lowered, tuple, Facts, Restart | None]:
-            # The owner's: a restart's program found where its last process kept it (`Restart.found`).
             restart = self._restart(args, kwargs)
             if (found := None if restart is None else restart.found()) is not None:
                 lowered, refused, reads = found
@@ -1481,20 +1555,18 @@ class OuterProgram:
             trace, refused, reads = self._snapshot_trace(args, kwargs)
             return _lowered_for(restart, trace), refused, reads, restart
 
-        # Reserved and staged with interrupts held, its trace let in: a reservation this batch made, or a
-        # variant's it published, is let go by any failure until it is staged with the batch (`_batched`),
-        # which settles or lets go what it stages (row 20854's review).
         made = None
         with interrupts_held():
             try:
                 if not variants:
                     pending, owner = self._reserved(key)
                     if not owner:
-                        # A foreign owner may be waiting on our batch. Infer outputs without waiting.
                         if pending.done() and pending.exception() is None:
                             kept = pending.result()
                             if kept is not None and _current(kept.checked, key[1]):
                                 _facts.replay(kept.reads)
+                                if collected is not None:
+                                    collected.add(kept.digest, kept.executable)
                                 return kept.outputs, pending, None
                         # Traced and lowered here, no restart's cross-process lookup taken for a compile
                         # this batch does not own.
@@ -1502,27 +1574,29 @@ class OuterProgram:
                             lambda: self._snapshot_trace(args, kwargs))
                         restart = self._restart(args, kwargs)
                         lowered = interrupts_let_compiling(lambda: _lowered_for(restart, trace))
-                        return _visible_outputs(lowered), pending, (lowered, refused, reads, restart)
+                        return visible(lowered), pending, (lowered, refused, reads, restart)
                     made = pending
                 else:
                     held = next((call for call in reversed(variants) if _holds(call.reads, key[1])), None)
                     pending = held.pending if held is not None else Produced()
                     made = None if held is not None else pending
-                    # Keep the last requested variant for live dispatch. Neither a release nor another
-                    # owner's reservation can be undone by this batch.
                     if held is None or len(variants) > 1:
                         with self._compiling:
                             if any(self._compiles.get(key) is call.pending for call in variants):
                                 self._compiles[key] = pending
                     if held is not None:
+                        if collected is not None:
+                            held.collectors[id(collected)] = collected
                         _facts.replay(held.reads)
-                        return _visible_outputs(held.lowered), pending, None
+                        return held.outputs, pending, None
                 with spanned(Span(self.called)) as span:
                     lowered, refused, reads, restart = interrupts_let_compiling(traced)
-                    outputs = _visible_outputs(lowered)
+                    outputs = visible(lowered)
                     ahead = taken(lowered, None)
                 variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, enter,
-                                          span, restart=restart, ahead=ahead))
+                                          span, restart=restart, ahead=ahead,
+                                          collectors={} if collected is None else {id(collected): collected},
+                                          outputs=outputs))
             except BaseException as failure:
                 if made is not None:
                     self._released(key, made, failure)
@@ -1870,65 +1944,43 @@ def _given_tuple(given) -> tuple:
 type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
 
 
-def _at_default(variable: contextvars.ContextVar, held: Hashable) -> bool:
-    """Whether `variable`, holding `held` (`stated`), is one of Dew's read only with no fallback
-    (`_cache.elided_at_default`) holding its default, which no reader tells from its being unset: a trace
-    under a block that sets it so (`compiling.read_offline`) is the trace under none (a frontier's ladder of
-    plans, some read offline, traced its 41 written regions 119 times). Any other variable is keyed as it
-    holds."""
-    return variable in _cache.DEFAULTED and stated(_cache.DEFAULTED[variable]) == held
+_KEYED_ENV = tuple(sorted(_environment.KEYED))
 
 
-def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceContext:
+def trace_context(*, facts_apart: bool = False, launch: bool = False,
+                  collecting_stated: bool = False) -> TraceContext:
     """This thread's context a trace reads beside its function and argument types: the key of a trace kept
     outside the compile point. What JAX keys a trace on (its configuration's traced states, meshes and
     contexts, and Dew's contexts but the launches and routes a trace records, `_cache.unrecorded`); the
     concrete mesh in place, read even in a trace, unlike `jax.sharding.get_mesh`; what a model reads from the
     step's own entry, by value (`dew.nn.sharding.trace_context`, not what the entry sets anew,
-    `sharding.STATED`); every
-    other context variable set but those no trace reads (`_cache.untraced`), one of Dew's read with no
-    fallback holding its default as one unset (`_at_default`); Flax's logical axis rules; Dew's
-    environment variables that may change a computation, each by its contents (`dew._environment.KEYED`, no
-    store's location); whether XLA's flags ask for deterministic
-    operations (`_devices.deterministic_ops_requested`), which no `DEW_` variable holds and kernel selection
-    reads outside the trace's target. The process's facts (`_facts.traced_fact`) are no part of it: each is
-    answered under the asking trace's target, maybe none outside one; a caller whose trace reads one names it
-    beside this key. A value it leaves out costs a trace, never a program traced under other state. With
-    `facts_apart`, the key of a trace held with the facts it read (`_cache.holding`: a marked span's), the
-    contexts it reads only as facts leave it too (`_cache.READ_AS_FACTS`: the traced values a model's layers
-    read from its own call, `_cache.traced_ambient`, among them; and of JAX's trace context, Dew's contexts so
-    read, `_cache.FACT_STATES`, and those read only as the scope facts answer within, `_cache.SCOPE_STATES`):
-    its holding asks each fact again where it is taken. A Rime
-    launch verdict excludes outer parameter storage, serving reach and staging (`OUTSIDE_LAUNCH`)."""
-    import decimal
-    import os
-
-    from flax import linen as nn
-    from jax._src import mesh as mesh_lib
-
-    from dew._devices import deterministic_ops_requested
+    `sharding.STATED`); every other context variable set but those no trace reads (`_cache.untraced`), one of
+    Dew's read with no fallback holding its default as one unset (`_cache.elided_at_default`); Flax's logical
+    axis rules; Dew's environment variables that may change a computation (`dew._environment.KEYED`); whether
+    XLA's flags ask for deterministic operations (`_devices.deterministic_ops_requested`). With `facts_apart`,
+    contexts read only as facts or fact scopes leave it (`_cache.READ_AS_FACTS`, `_cache.FACT_STATES`,
+    `_cache.SCOPE_STATES`). With `collecting_stated`, active `_cache.COLLECTING` contexts state as
+    `_cache.COLLECTS` directly. A Rime launch verdict excludes `OUTSIDE_LAUNCH`."""
     from dew.nn import sharding
 
-    # Read as no trace records launches or routes into (`_cache.unrecorded`), so the key holds alike under
-    # any enclosing recording; a weighing's collection in it, which no held trace replays.
-    with _cache.unrecorded():
-        traced = jax_config.trace_context()
-    if facts_apart:
-        # Dew's contexts read only as facts (`_cache.FactContext`) or as their scope, which the holding asks
-        # where it is taken.
-        apart_states = _cache.FACT_STATES | _cache.SCOPE_STATES
-        traced = tuple(None if at in apart_states else value for at, value in enumerate(traced))
-    apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
-             | (_cache.OUTSIDE_LAUNCH if launch else set()))
-    # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).
-    variables = sorted(((variable, held) for variable, value in contextvars.copy_context().items()
-                        if variable not in apart and not isinstance(value, decimal.Context)
-                        and not _at_default(variable, held := stated(value))),
-                       key=lambda pair: (pair[0].name, id(pair[0])))
+    traced = _cache.unrecorded_trace_context(facts_apart=facts_apart, collecting_stated=collecting_stated)
+    apart = _cache.apart_contexts(sharding.STATED, facts_apart=facts_apart, launch=launch)
+    collecting = _cache.COLLECTING if collecting_stated else ()
+    defaulted = _cache.DEFAULTED_STATED
+    variables = []
+    for variable, value in contextvars.copy_context().items():
+        if variable in apart or isinstance(value, decimal.Context):
+            continue
+        held = (_cache.COLLECTS if (collecting_stated and value is not None and variable in collecting)
+                else stated(value))
+        if variable not in defaulted or defaulted[variable] != held:
+            variables.append((variable, held))
+    if len(variables) > 1:
+        variables.sort(key=lambda pair: (pair[0].name, id(pair[0])))
+    env_get = os.environ.get
     return (traced, mesh_lib.get_concrete_mesh(), sharding.trace_context(), tuple(variables),
-            tuple(map(stated, nn.get_logical_axis_rules())),
-            tuple((name, value) for name in sorted(_environment.KEYED)
-                  if (value := os.getenv(name)) is not None),
+            _facts.stated_rules(_cache._flax_nn().get_logical_axis_rules()),
+            tuple((name, value) for name in _KEYED_ENV if (value := env_get(name)) is not None),
             deterministic_ops_requested())
 
 
@@ -2050,8 +2102,7 @@ def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hasha
 
     # Whether a block around it collects what its traces select or price, never which collection: a held
     # decision collects again where taken (`_cache.collecting`), each weighing a collection apart.
-    with _cache.collecting_as_stated():
-        return setting.context(), trace_context(facts_apart=True)
+    return setting.context(), trace_context(facts_apart=True, collecting_stated=True)
 
 
 def price_context(*, _trace: TraceContext | None = None, provenance: bool = True) -> PriceContext | None:
@@ -2356,7 +2407,7 @@ def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
     caller replays those its cached trace read (`_facts.replay`)."""
     ran: list[bool] = []
     with _records.scoped(_RAN, ran), _facts.recording() as reads:
-        _facts.entered()
+        qwix_entry()
         returned = call()
     return returned, reads if ran else None
 

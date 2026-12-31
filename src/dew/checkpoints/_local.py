@@ -3,24 +3,34 @@ own disk and commits alone, so a disk that fills, a process killed as it writes 
 pool's disks holding unlike steps. One rule says which step the pool can read (`readable`): the newest save
 every process holds, or one whose holders hold a copy of every shard, which the others recover from them. A
 resume reads that step, and the next local save leaves it, on whichever processes hold it, until it has landed
-itself (`made_room`), so the pool holds one at every moment. A save is known by its step, its place in the
-order of the pool's local saves and its id, never its step alone: a run that went back and wrote a step anew
-leaves the save before on the disk of a process killed before it deleted it."""
+itself (`made_room`), so the pool holds one at every moment; a save of a step a process holds a copy of sets
+that copy aside (`ASIDE`), where the pool reads it in place until it can read the new one, and the next save
+deletes what the pool reads no more. A save is known by its step, its place in the order of the pool's local
+saves and its id, never its step alone: a run that went back and wrote a step anew leaves the save before on
+the disk of a process killed before it deleted it."""
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
-from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, NamedTuple
+import os
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from typing import TYPE_CHECKING, Concatenate, NamedTuple
 
 import jax
+import orbax.checkpoint as ocp
 from etils import epath
+from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
 from dew._coordination import agreed, agreed_values, by_rank
+from dew._files import locked, unlocked
 from dew._interrupts import interrupts_let
-from dew._records import JSON, integer, integers, json_value, listed
+from dew._records import JSON, integer, integers, json_value, listed, record
+from dew.checkpoints._handlers import ORDERED_DIRECTORIES, _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
-from dew.checkpoints._room import cleared, says_full
+from dew.checkpoints._room import cleared, short
 from dew.checkpoints._step_records import step_header
 from dew.registry import from_record
 from dew.telemetry.records import CheckpointSkipped
@@ -32,11 +42,13 @@ _log = logging.getLogger(__name__)
 
 
 class Recovery(NamedTuple):
-    """The holders that can supply the local checkpoint a rank lost."""
+    """The holders that can supply the local checkpoint a rank lost, and the directory the first of them holds
+    it in (`place`: its local directory, or the copies set aside there, `ASIDE`)."""
 
     step: int
     holders: frozenset[int]
     grids: tuple[Grid, ...]
+    place: str
 
     @property
     def lost(self) -> bool:
@@ -85,31 +97,160 @@ def grids_recorded(written: Mapping[str, JSON]) -> JSON:
     return None if written.get("grid") is None else [written["grid"]]
 
 
-def held(checkpoints: Checkpoints) -> dict[int, frozenset[Copy]]:
-    """The local saves each process holds committed, by its rank."""
-    root = epath.Path(checkpoints.local_path)
+ASIDE = "replaced"
+"""The directory beside a process's local steps where its copy of a step waits while a save of that step is
+written in its place (`submitted`): a save the pool lists and reads where it stands (`held`), out of the
+steps' manager's sight and `cleared`'s, which read a step's name alone."""
 
-    def own() -> list[JSON]:
-        if checkpoints._local_manager is None and not root.is_dir():
-            return []
-        # A step still being written has no header yet.
-        headers = {step: step_header(root / str(step)) for step in checkpoints._open_local().all_steps()}
-        records = {step: header.custom_metadata or {}
-                   for step, header in headers.items() if header is not None}
-        return [json_value([step, custom.get("order", 0), custom.get("save")], "a local save")
-                for step, custom in records.items()]
+
+class _Hold:
+    """A thread's hold of one local process directory (`standing`): the directory open, and how many of the
+    thread's reads and moves stand in it."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd, self.reads, self.moves = fd, 0, 0
+
+
+class _Holds(threading.local):
+    """Each thread's holds (`_Hold`), by the directory's device and inode, and how many of its kept reads
+    (`kept`) stand open: a thread's every scope there shares one descriptor, so a move inside its own read
+    takes the lock whole and hands it back; another thread's, another process's, holds its own, which the
+    lock keeps apart."""
+
+    def __init__(self) -> None:
+        self.held: dict[tuple[int, int], _Hold] = {}
+        self.keeping = 0
+
+
+_HOLDS = _Holds()
+
+
+@contextlib.contextmanager
+def kept() -> Iterator[None]:
+    """Within the block, every lock this thread takes of a local directory to read it (`standing`) is kept
+    until the block ends, its last if nested (`Checkpoints.standing`): a call, or a resume from its choice of
+    step through the chosen step's last read, reads the saves it listed as it listed them. It takes no lock
+    itself: the first is taken where the pool lists its local saves together (`held`), inside that
+    agreement, so a process refused it fails there with its peers told."""
+    _HOLDS.keeping += 1
+    try:
+        yield
+    finally:
+        _HOLDS.keeping -= 1
+        if not _HOLDS.keeping:
+            for key, hold in list(_HOLDS.held.items()):
+                if not (hold.reads or hold.moves):
+                    _let_go(key, hold)
+
+
+def _let_go(key: tuple[int, int], hold: _Hold) -> None:
+    unlocked(hold.fd)
+    os.close(hold.fd)
+    del _HOLDS.held[key]
+
+
+@contextlib.contextmanager
+def standing(checkpoints: Checkpoints, *, moving: bool = False) -> Iterator[None]:
+    """Within the block, this process's local saves stand as they are for `checkpoints`' reads: an `flock` of
+    its local directory, shared by every read there, kept for a kept read's whole span (`kept`), whole for a
+    move, a rename or a deletion of a save (`moving`: `_set_aside`, `made_room`), so no read lists a save,
+    then opens it moved or gone (Code-12's review of the set-aside: a second handle listing a step's save
+    opened the step's place after the writer set that save aside). Each is taken inside the agreement of
+    the pool's work it is part of, on this process alone. A read where no directory stands takes no lock
+    and makes none."""
+    held = _HOLDS.held
+    try:
+        fd: int | None = os.open(checkpoints.local_path, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        if moving:
+            raise
+        fd = None
+    if fd is None:
+        yield
+        return
+    stat = os.fstat(fd)
+    key = (stat.st_dev, stat.st_ino)
+    if (hold := held.get(key)) is None:
+        hold = held[key] = _Hold(fd)
+        unheld = True
+    else:
+        os.close(fd)
+        unheld = False
+    if moving or unheld:
+        try:
+            locked(hold.fd, shared=not moving)
+        except BaseException:
+            if unheld:  # This scope's descriptor, held by none.
+                os.close(hold.fd)
+                del held[key]
+            raise
+    hold.moves += moving
+    hold.reads += not moving
+    try:
+        yield
+    finally:
+        hold.moves -= moving
+        hold.reads -= not moving
+        if not hold.moves and (hold.reads or _HOLDS.keeping):
+            if moving:
+                locked(hold.fd, shared=True)  # The reads it was taken inside hold it shared again.
+        elif not hold.moves:
+            _let_go(key, hold)
+
+
+def _copy_at(path: epath.Path) -> Copy | None:
+    """The committed local save at `path`, a step's place or a copy set aside, named by its step; None where
+    none is committed there (a step still being written has no header yet)."""
+    header = step_header(path)
+    if header is None:
+        return None
+    custom = header.custom_metadata or {}
+    return Copy(int(path.name), custom.get("order", 0), custom.get("save"))
+
+
+class Held(NamedTuple):
+    """The local saves each process holds committed, by its rank (`held`), those of them each holds set aside
+    (`ASIDE`), and the directory this process holds each of its own in, its step's directory named by its
+    step there: its local directory, or the copies set aside in it."""
+
+    copies: dict[int, frozenset[Copy]]
+    aside: dict[int, frozenset[Copy]]
+    places: dict[Copy, str]
+
+
+def held(checkpoints: Checkpoints) -> Held:
+    """The local saves each process holds committed, in their steps' places or set aside, each listed as
+    Orbax names a committed step, read without opening a manager there, which clears what a live write
+    holds as it opens (`cleanup_tmp_directories`, the writer's own alone)."""
+    root = epath.Path(checkpoints.local_path)
+    places: dict[Copy, str] = {}
+
+    def own() -> JSON:
+        with standing(checkpoints):
+            for directory in (root, root / ASIDE):
+                for found in ocp.step.standard_name_format().find_all(directory):
+                    if (copy := _copy_at(found.path)) is not None:
+                        places[copy] = str(directory)
+        return {name: [json_value([*copy], "a local save") for copy, place in places.items()
+                       if name == "held" or place != str(root)] for name in ("held", "aside")}
 
     _, told = agreed_values("this process's local steps", own, lambda copies: copies)
-    return by_rank([frozenset(listed(copies, "a process's local saves", read=Copy.told,
-                                     what="a list of saves")) for copies in told])
+
+    def saves(name: str) -> dict[int, frozenset[Copy]]:
+        return by_rank([frozenset(listed(record(copies, "a process's local saves").get(name),
+                                         f"a process's local saves {name}", read=Copy.told,
+                                         what="a list of saves")) for copies in told])
+
+    return Held(saves("held"), saves("aside"), places)
 
 
-def readable(checkpoints: Checkpoints, copies: Mapping[int, frozenset[Copy]],
+def readable(checkpoints: Checkpoints, inventory: Held,
              wanted: Callable[[Copy], bool] = lambda _: True) -> Readable | None:
-    """The newest `wanted` save of `copies` (`held`) the pool can read: one every process holds, or one whose
+    """The newest `wanted` save the pool holds (`held`) it can read: one every process holds, or one whose
     holders hold a copy of every shard (`_covered`), which the others recover from them. Of a step's two
     saves the later by the pool's order; two of one place, both an earlier Dew's, say nothing of which came
     later, so neither is read."""
+    copies = inventory.copies
     saves = sorted({copy for own in copies.values() for copy in own if wanted(copy)},
                    key=lambda copy: copy[:2], reverse=True)
     for copy in saves:
@@ -118,32 +259,97 @@ def readable(checkpoints: Checkpoints, copies: Mapping[int, frozenset[Copy]],
         holders = frozenset(rank for rank, own in copies.items() if copy in own)
         if len(holders) == len(copies):
             return Readable(copy, None)
-        recorded = checkpoints._from_holder(holders, lambda step=copy.step: grids_recorded(
-            checkpoints._header(step, local=True).custom_metadata or {}))
+        recorded = checkpoints._from_holder(holders, lambda copy=copy: grids_recorded(checkpoints._header(
+            copy.step, local=True, root=inventory.places[copy]).custom_metadata or {}))
         grids = [from_record(Grid, grid) for grid in recorded] if isinstance(recorded, list) else None
         if grids is not None and _covered(grids, holders):
-            return Readable(copy, Recovery(copy.step, holders, tuple(grids)))
+            first = min(holders)
+            place = epath.Path(checkpoints.local_directory or "") / f"process{first}"
+            if copy in inventory.aside[first]:
+                place = place / ASIDE
+            return Readable(copy, Recovery(copy.step, holders, tuple(grids), str(place)))
     return None
 
 
-def lacks_room(checkpoints: Checkpoints, failed: Exception) -> bool:
-    """Whether a local save failed for want of room on this process's disk, by an errno among its causes
-    (`says_full`), and the checkpoints' `faults` lets the run go on past it."""
-    return checkpoints.faults != "raise" and bool(says_full(failed))
+def steps(checkpoints: Checkpoints, directory: str, *, writes: bool) -> ocp.CheckpointManager:
+    """A manager of this process's local steps in `directory`: the writer's (`writes`), which clears what its
+    own writes left as it opens, or a reader's, which leaves every directory there as it stands, a write
+    another handle has in flight among them."""
+    # Independent local managers write every local shard and wait only for their own rank.
+    # This keeps a failed background write from stranding peers at Orbax's finalize barrier.
+    # Host arrays are written by rank zero alone, so the position table is replicated on device.
+    me = jax.process_index()
+    multiprocessing = MultiprocessingOptions(primary_host=me, active_processes={me},
+                                             barrier_sync_key_prefix=f'local{me}')
+    options = ocp.CheckpointManagerOptions(
+        create=False, cleanup_tmp_directories=writes, enable_async_checkpointing=writes,
+        multiprocessing_options=multiprocessing, async_options=ORDERED_DIRECTORIES)
+    return ocp.CheckpointManager(directory, options=options, item_handlers=_handler(
+        checkpoints.codec, use_ocdbt=True, use_zarr3=True, multiprocessing_options=multiprocessing,
+        type_handler_registry=_local_types(checkpoints.codec)))
+
+
+def root(checkpoints: Checkpoints, step: int) -> str:
+    """The directory this process holds the local save of `step` the pool reads in
+    (`Checkpoints._local_latest`): its local directory, or the copies set aside there (`ASIDE`)."""
+    place = checkpoints._local_place
+    return place[1] if place is not None and place[0] == step else checkpoints.local_path
+
+
+@contextlib.contextmanager
+def reading(checkpoints: Checkpoints, step: int) -> Iterator[ocp.CheckpointManager]:
+    """A reader of this process's local save of `step` where it stands (`root`), opened for the read alone
+    (`steps`)."""
+    with steps(checkpoints, root(checkpoints, step), writes=False) as reader:
+        yield reader
+
+
+def lacks_room(checkpoints: Checkpoints, failed: Exception, size: int) -> bool:
+    """Whether a local save of `size` bytes failed for want of room on this process's disk, by the rule the
+    persistent tier's saves are judged by (`short`): an errno among its causes, or, of its storage writes
+    alone (`size` the bytes they wrote), a failure with the disk short of the save, as TensorStore's native
+    writes raise one, naming no errno; and the checkpoints' `faults` lets the run go on past it. Its writer's
+    opening, reload or setting aside writes no save: a failure there with no errno of room (row 21350: a
+    `ValueError` opening it) is no want of room whatever the disk holds, so is read with `size` 0."""
+    room = checkpoints.room
+    return checkpoints.faults != "raise" and short(failed, lambda: room.held(checkpoints.local_path), size)
+
+
+def _lacking[T](checkpoints: Checkpoints, part: Callable[[], T], size: int) -> Exception | None:
+    """`part` run: None where it ends, its failure where that is for want of room (`lacks_room`, `size` the
+    bytes of a save it writes, 0 for its writer's opening or setting aside), any other raised."""
+    try:
+        part()
+    except Exception as failed:
+        if not lacks_room(checkpoints, failed, size):
+            raise
+        return failed
+    return None
+
+
+def _set_aside(checkpoints: Checkpoints, step: int) -> None:
+    """This process's copy of `step`, where it holds one, set aside (`ASIDE`) for a save of the step, which
+    Orbax writes only where no step stands: read where it stands until the pool can read the new save, then
+    deleted as the next save makes room (`made_room`). The writer opens here, on a first save, making its
+    directory, inside the submission's agreement (`submitted`), as is every failure of it."""
+    local = checkpoints._open_local()
+    if step not in local.all_steps():
+        return
+    root = epath.Path(checkpoints.local_path)
+    with standing(checkpoints, moving=True):
+        (root / ASIDE).mkdir(exist_ok=True)
+        (root / str(step)).rename(root / ASIDE / str(step))
+    local.reload()
 
 
 def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[], bool]) -> None:
-    """`save`, this process's local save of `step`, `size` bytes, handed to its writer, on every process or on
-    none: a disk already short of room is settled where the save is waited for (`landed`), any other failure
-    raised on each, before one waits for a save another never began."""
+    """`save`, this process's local save of `step`, `size` bytes, handed to its writer past its copy of the
+    step set aside (`_set_aside`), on every process or on none: a disk already short of room is settled where
+    the save is waited for (`landed`), any other failure raised on each, before one waits for a save another
+    never began."""
     def submitting() -> Exception | None:
-        try:
-            save()
-        except Exception as failed:
-            if not lacks_room(checkpoints, failed):
-                raise
-            return failed
-        return None
+        return (_lacking(checkpoints, lambda: _set_aside(checkpoints, step), 0)
+                or _lacking(checkpoints, save, size))
 
     lacking = agreed("a local save's submission", submitting)
     checkpoints._local_unlanded = Unlanded(step, size, lacking)
@@ -160,15 +366,10 @@ def landed(checkpoints: Checkpoints) -> None:
 
     def landing() -> int:
         """The bytes this process's disk had no room for, none where its copy landed."""
-        failed = unlanded.lacking
+        failed = unlanded.lacking or _lacking(checkpoints, checkpoints._open_local, 0) or _lacking(
+            checkpoints, lambda: interrupts_let(checkpoints._open_local().wait_until_finished), unlanded.size)
         if failed is None:
-            try:
-                interrupts_let(checkpoints._open_local().wait_until_finished)
-                return 0
-            except Exception as met:
-                if not lacks_room(checkpoints, met):
-                    raise
-                failed = met
+            return 0
         cleared(checkpoints.local_path)
         _log.warning("the local checkpoint of step %d finds %s full: skipped, the steps before it as they "
                      "were (%s: %s)", unlanded.step, checkpoints.local_path, type(failed).__name__, failed)
@@ -183,15 +384,48 @@ def landed(checkpoints: Checkpoints) -> None:
 
 def made_room(checkpoints: Checkpoints, step: int) -> int:
     """Room made for a local save of `step`, and its place in the order of the pool's local saves (`Copy`),
-    past every one a process holds: the save before it landed and settled, every local step deleted but the
-    newest before `step` that the pool can read (`readable`), on whichever processes hold it. So as a step is
-    written each disk holds one whole step at most beside it, and the pool one it resumes from where the run
-    ends before the write commits."""
+    past every one a process holds: the save before it landed and settled, every local save deleted but the
+    newest up to `step` that the pool can read (`readable`), on whichever processes hold it, in its step's
+    place or set aside, agreed, so no process submits the save where another failed to make its room; that
+    save, where it stands in `step`'s place, set aside in turn as the new one is submitted (`submitted`). So
+    as a step is written each disk holds one whole step at most beside it, and the pool one it resumes from
+    where the run ends before the write commits."""
     landed(checkpoints)
-    copies = held(checkpoints)
-    kept = readable(checkpoints, copies, lambda copy: copy.step < step)
-    own, local = {copy.step: copy for copy in copies[jax.process_index()]}, checkpoints._open_local()
-    for at in local.all_steps():
-        if kept is None or own.get(at) != kept.copy:
-            local.delete(at)
-    return 1 + max((copy.order for every in copies.values() for copy in every), default=0)
+    inventory = held(checkpoints)
+    found = readable(checkpoints, inventory, lambda copy: copy.step <= step)
+    kept = None if found is None else found.copy
+
+    def room() -> None:
+        if doomed := [epath.Path(directory) / str(copy.step) for copy, directory in inventory.places.items()
+                      if copy != kept]:
+            with standing(checkpoints, moving=True):
+                for path in doomed:
+                    path.rmtree()
+        # The writer, where it is open, lists what stands; a first save opens it as it is submitted.
+        if checkpoints._local_manager is not None:
+            checkpoints._local_manager.reload()
+
+    agreed("a local save's room made", room)
+    return 1 + max((copy.order for every in inventory.copies.values() for copy in every), default=0)
+
+
+READS = ("_read_step", "_custom_of", "_step_metadata", "_local_latest", "artifact", "training",
+         "memory_timing", "local_save", "stored", "boxed_axes", "source")
+"""The methods of `Checkpoints` that list this process's local saves and read one, each whole within one read
+of the directory (`standing`), from its listing through its last read."""
+
+
+def stand_reads(cls: type) -> None:
+    """Each of `cls`'s `READS` run within a read of its local directory (`standing`)."""
+    for name in READS:
+        setattr(cls, name, _standing_read(getattr(cls, name)))
+
+
+def _standing_read[**P, T](read: Callable[Concatenate[Checkpoints, P], T]
+                           ) -> Callable[Concatenate[Checkpoints, P], T]:
+    @functools.wraps(read)
+    def standing_read(checkpoints: Checkpoints, /, *args: P.args, **kwargs: P.kwargs) -> T:
+        with checkpoints.standing():
+            return read(checkpoints, *args, **kwargs)
+
+    return standing_read

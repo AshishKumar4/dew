@@ -595,7 +595,8 @@ def _yielding() -> Iterator[None]:
 
 
 def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager], compiling: Callable[[], T],
-                       *, name: str, stream: str | None = None) -> tuple[threading.Thread, Future[T]]:
+                       *, name: str, stream: str | None = None, collective: bool = False
+                       ) -> tuple[threading.Thread, Future[T]]:
     """Run `compiling`, a server's compile of programs its steps do not wait for, on a thread `name`d so, in
     the caller's context, its trace-affecting states and logical axes among it
     (`_cache.carried`, as a startup task's, `dew.training.startup.Startup.beside`), and in the server's own
@@ -608,9 +609,11 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     (`agreed`), so none serves by what its peers lack. The process's exit waits for work still running
     (`begun_behind`), as for any program's compile begun beside its caller (`begun.compiling`). The thread
     and the future its outcome settles."""
-    from dew.nn.kernels.compiling import Behind, behind
+    from dew.nn.kernels.admission import Admission, Behind, admitting_behind, behind
 
-    settled_by: Future[T] = Behind()
+    settled_by: Behind[T] = Behind()
+    admission = (Admission(force_collective=collective, order_key=(1, stream or name))
+                 if (collective or stream is not None) else None)
     carried, enter = contextvars.copy_context(), _cache.carried()
 
     def said() -> None:
@@ -618,15 +621,35 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
 
     def compiled() -> None:
         try:
-            with (_yielding(), enter(), context(), behind(settled_by),
+            with (contextlib.nullcontext() if admission is None else admitting_behind(admission),
+                  _yielding(),
                   contextlib.nullcontext() if stream is None else agreeing_apart(stream)):
-                outcome = compiling() if stream is None else agreed(f"the work of {name}", compiling)
+                if stream is None:
+                    with enter(), context(), behind(settled_by):
+                        outcome = compiling()
+                else:
+                    # Establish stream agreement on worker setup before any rank enters `compiling()` so a
+                    # one-rank context failure aborts peers cleanly instead of hanging in admission votes.
+                    with contextlib.ExitStack() as stack:
+                        def setup() -> None:
+                            stack.enter_context(enter())
+                            stack.enter_context(context())
+                            stack.enter_context(behind(settled_by))
+
+                        agreed(f"entering {name}", setup)
+                        outcome = agreed(f"the work of {name}", compiling)
         except BaseException as failure:
             settled_by.set_exception(failure)
         else:
             settled_by.set_result(outcome)
 
-    return begun_behind(functools.partial(carried.run, compiled), name=name, waiting=said), settled_by
+    thread = begun_behind(functools.partial(carried.run, compiled), name=name, waiting=said)
+    if admission is not None:
+        # Wait only for the worker's staged collective SlotTicket handoff (or early finish/failure), not
+        # for XLA compilation to finish, so pooled call_ahead and lazy scoring overlap when slots and RAM
+        # fit while preserving rank-agreed admission order.
+        admission.ready.ended()
+    return thread, settled_by
 
 
 _STREAMS: defaultdict[tuple[str, tuple[int, ...]], Iterator[int]] = defaultdict(itertools.count)

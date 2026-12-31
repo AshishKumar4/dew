@@ -282,7 +282,7 @@ def documents_on_the_kernel(x, b, c, a, given, key, value, weight, added: bool =
     at its first token, where `added` its `ADDS` slot's too (`Chunk.adds`), with its entry write added
     (`ssd.tpu_documents`), launched per shard of rows and heads as the rated scan launches it
     (`ssd.ssd_specs`), so it runs under any mesh: the output and the row's last memory."""
-    from dew.nn.kernels.chunked_launch import Forked
+    from dew.nn.kernels.forked_documents import Forked
     from dew.nn.kernels.ssd import ssd_specs, tpu_documents
     from dew.nn.sharding import manual_map
 
@@ -502,7 +502,7 @@ def test_an_entry_writes_gradient_lowers_for_a_tpu(forms):
     """A forked call's gradient with its documents' entry writes (`documents_on_the_kernel`), traced for an
     assumed v5p on its mesh under both default x32 and x64 (row 8807) and under each of the run's `forms`
     (the entry write one product under the fast forms, aligned sums under the accurate forms,
-    `chunked_launch.entry_write`): it lowers on any host to Mosaic kernels (`ssd_forward` and
+    `forked_documents.entry_write`): it lowers on any host to Mosaic kernels (`ssd_forward` and
     `ssd_backward`, row 8741), where the entry write's aligned sums over its 16 keys summed each halving with
     an empty tail, a slice Mosaic refuses, a vector of no rows."""
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType

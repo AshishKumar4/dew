@@ -30,6 +30,7 @@ from .attention import (
     attention_surface_backward,
     attention_surface_delta,
     band_dense,
+    gate_applied,
     initial_gradients,
 )
 from .chunked import (
@@ -138,6 +139,7 @@ __all__ = [
     "depthwise_conv1d_fwd",
     "diagonal_scan",
     "diagonal_scan_bwd",
+    "gate_applied",
     "gated_read",
     "gather_row",
     "gemm",

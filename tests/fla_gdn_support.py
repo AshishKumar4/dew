@@ -18,11 +18,11 @@ if TYPE_CHECKING:
     from kernel_compile import Expected
 
 COMPILED_SHAPES = {**{name: CASES[name] for name in ("0.8b", "9b", "27b")},
-                   "wide keys": {**CASES["wide keys"], "width": fla_gdn.WIDEST_KEYS,
-                                 "columns": fla_gdn.WIDEST}}
+                   "wide keys": {**CASES["wide keys"], "width": recurrence.PORT_WIDEST_KEYS,
+                                 "columns": recurrence.PORT_WIDEST}}
 """The shapes every declared config compiles at (`gdn_cases`): the training shapes, and the widest keys and
-values the port declares it takes (`fla_gdn.WIDEST_KEYS`, `fla_gdn.WIDEST`), so the compile boundary moves
-with the declared support."""
+values the port declares it takes (`recurrence.PORT_WIDEST_KEYS`, `recurrence.PORT_WIDEST`), so the
+compile boundary moves with the declared support."""
 
 
 def port_training(module, dtype=jnp.bfloat16, *, interpret: bool = True) -> tuple[Callable, tuple]:
@@ -50,9 +50,9 @@ def port_training(module, dtype=jnp.bfloat16, *, interpret: bool = True) -> tupl
 
 def rule_launches(module) -> list:
     """The launches the port of `module` (`port_training`'s) makes forward and backward, as its trace records
-    them (`tuning.seen`)."""
+    them (`generation.seen`)."""
     both, operands = port_training(module)
-    with tuning.seen() as found:
+    with generation.seen() as found:
         jax.make_jaxpr(both)(*operands)
     return [observed.keyed for observed in found]
 
@@ -139,10 +139,10 @@ def kernel_cases(target: str, dtypes: tuple[str, ...] = ("bfloat16", "float32"))
         launches = [*vars(fla_gdn).values(), *vars(chunked_launch).values()]
         for launch in (x for x in launches if isinstance(x, chunked_launch._Launch)):
             for shape_name, shape in COMPILED_SHAPES.items():
-                if shape["width"] > fla_gdn.WIDEST and dtype == "float32":
+                if shape["width"] > recurrence.PORT_WIDEST and dtype == "float32":
                     continue
                 kernel, tiles = launch.NAME, launch.PICKS[dtype, wide]
-                if shape["width"] > fla_gdn.WIDEST and isinstance(launch, fla_gdn.ChunkBwdDhu):
+                if shape["width"] > recurrence.PORT_WIDEST and isinstance(launch, fla_gdn.ChunkBwdDhu):
                     tiles = launch.WIDE_KEYS_PICK
                 config = {field: value for field, value in dataclasses.asdict(tiles).items() if value}
                 flags = "-".join(f"{key}{value}" for key, value in sorted(config.items()))
@@ -515,7 +515,7 @@ KDA_TRAINING = (1, 4096, 32, 128)
 
 def kda_training_cases() -> Iterator[KernelCase]:
     """The port's forward and backward in bf16 through the rule's VJP: at the training shape, and with
-    keys of 256, the widest 16-bit keys the port takes (`fla_gdn.WIDEST_KEYS`)."""
+    keys of 256, the widest 16-bit keys the port takes (`recurrence.PORT_WIDEST_KEYS`)."""
     batch, length, heads, width = KDA_TRAINING
 
     def case(name, width, columns, heads):
@@ -537,7 +537,7 @@ def kda_training_cases() -> Iterator[KernelCase]:
         return KernelCase(name, call)
 
     yield case("kda", width, width, heads)
-    yield case("kda/keys of 256", fla_gdn.WIDEST_KEYS, width, 4)
+    yield case("kda/keys of 256", recurrence.PORT_WIDEST_KEYS, width, 4)
 
 
 CONV_SHAPES = {

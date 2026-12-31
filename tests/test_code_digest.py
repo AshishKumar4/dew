@@ -398,6 +398,7 @@ def test_closures_of_two_trees_kept_in_one_directory_each_serve_their_own(tmp_pa
         return fresh(SHARED, mode, source=tree, platforms="cpu", cache_dir=tmp_path / mode, variables=shared)
 
     first = run("walk")
+    first_file = next((tmp_path / "shared").iterdir())
     communicators.write_text(written + "\n# another commit's edit\n")
     other = run("walk")
     communicators.write_text(written)
@@ -410,8 +411,19 @@ def test_closures_of_two_trees_kept_in_one_directory_each_serve_their_own(tmp_pa
         record.write_text(json.dumps({"roots": ["dew.communicators"]}))
     published = {path.name: path.stat().st_mtime_ns for path in (tmp_path / "shared").iterdir()}
     again = run("seeded")
-    assert again["digest"] == first["digest"] and again["opened"] <= 2, again
+    assert again["digest"] == first["digest"] and again["opened"] <= 3, again
     assert {path.name: path.stat().st_mtime_ns for path in (tmp_path / "shared").iterdir()} == published
+    # Damage the older tree's canonical file while preserving its older mtime so the other tree and newer
+    # records stay newest: a start of the first tree must still validate and atomically replace it.
+    import os
+
+    first_mtime = first_file.stat().st_mtime_ns
+    first_file.write_text("{damaged")
+    os.utime(first_file, ns=(first_mtime, first_mtime))
+    assert max((tmp_path / "shared").iterdir(), key=lambda p: p.stat().st_mtime_ns) != first_file
+    healed = run("seeded")
+    assert healed["digest"] == first["digest"]
+    assert json.loads(first_file.read_text())["roots"] == ["dew.communicators"]
 
 
 def test_a_closure_kept_in_the_shared_directory_serves_a_process_of_another_cache(tmp_path):
@@ -1000,3 +1012,188 @@ def test_an_edited_closure_reuses_unchanged_modules_and_rewalks_what_changed(tmp
     (pkg / "_seed_shim" / "child.py").write_text("CHILD = 2\n")
     shim_after = run("dew._seed_shim_user")
     assert shim_after["digest"] != shim_before["digest"]
+
+
+SCOPED_REUSE = """
+import ast, json, os, sys
+from dew import _code
+
+opened_cache = []
+opened_writes = []
+parsed_count = [0]
+orig_parse = ast.parse
+
+
+def counted_parse(*args, **kwargs):
+    parsed_count[0] += 1
+    return orig_parse(*args, **kwargs)
+
+
+ast.parse = counted_parse
+
+
+def heard(event, arguments):
+    shared = os.environ.get("DEW_CODE_DIR")
+    active = os.path.realpath(shared or os.path.join(os.environ["JAX_COMPILATION_CACHE_DIR"], "dew-code"))
+    if (event == "open" and shared and isinstance(arguments[0], str)
+            and arguments[0].startswith(shared) and "r" in (arguments[1] or "")):
+        opened_cache.append(arguments[0])
+    if event == "open" and isinstance(arguments[0], str):
+        path_real = os.path.realpath(arguments[0])
+        if path_real == active or path_real.startswith(active + os.sep):
+            mode_arg, flags = arguments[1], arguments[2]
+            writing = (
+                (isinstance(mode_arg, str) and any(ch in mode_arg for ch in ("w", "a", "x", "+")))
+                or (isinstance(flags, int)
+                    and bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)))
+            )
+            if writing:
+                opened_writes.append(arguments[0])
+
+
+sys.addaudithook(heard)
+mode = sys.argv[1]
+if mode == "multi":
+    outer = _code.code_digest(sys.argv[2], sys.argv[3])
+    subset = _code.scoped_digest(sys.argv[2])
+    print(json.dumps({"outer": outer, "subset": subset, "opened_cache": len(opened_cache),
+                      "parsed": parsed_count[0], "writes": len(opened_writes)}))
+elif mode == "repair":
+    root, subset, target, payload = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+    outer = _code.code_digest(root)
+    with open(target, "w", encoding="utf-8") as handle:
+        handle.write(payload)
+    repaired = _code.scoped_digest(subset)
+    print(json.dumps({"outer": outer, "subset": repaired, "parsed": parsed_count[0],
+                      "writes": len(opened_writes)}))
+else:
+    root = sys.argv[2]
+    subsets = sys.argv[3:]
+    digests = _code.scoped_code(root, subsets) if subsets else [_code.scoped_digest(root)]
+    parsed_scoped = parsed_count[0]
+    apart_digest = _code.code_digest(root, apart=(subsets[0],)) if subsets else None
+    print(json.dumps({"digests": digests, "apart": apart_digest, "opened_cache": len(opened_cache),
+                      "parsed": parsed_count[0], "parsed_scoped": parsed_scoped,
+                      "writes": len(opened_writes)}))
+"""
+
+
+def test_scoped_code_reuses_superset_closure_in_memory_cold_and_warm(tmp_path):
+    """`scoped_code` reuses in-process parsed summaries from the first root's closure for all subset
+    modules on cold start without re-parsing ASTs, publishes every subset closure record so a resumed
+    process (with `DEW_CODE_DIR` unset) parses zero ASTs and performs zero writes/atomic overwrites,
+    matches independent `scoped_digest` runs bit-for-bit, keeps `apart` exclusions distinct, and never
+    hydrates unverified entries into `_WALK` from a `_sound` disk hit."""
+    root, subsets = "dew.communicators", ("dew._coordination", "dew._waits")
+    run_cache = tmp_path / "run-cache"
+    cold = fresh(SCOPED_REUSE, "scoped", root, *subsets, platforms="cpu", cache_dir=run_cache,
+                 variables={"DEW_CODE_DIR": ""})
+    root_only = fresh(SCOPED_REUSE, "scoped", root, platforms="cpu", cache_dir=tmp_path / "root-only",
+                      variables={"DEW_CODE_DIR": ""})
+    assert cold["parsed_scoped"] == root_only["parsed_scoped"], (
+        cold["parsed_scoped"], root_only["parsed_scoped"])
+    assert cold["apart"] != cold["digests"][0]
+    code_dir = run_cache / "dew-code"
+    snap_after_run1 = sorted(
+        (path.name, path.stat().st_ino, path.stat().st_mtime_ns) for path in code_dir.iterdir()
+    )
+    assert len(snap_after_run1) == 1 + len(subsets) + 1, snap_after_run1
+
+    # Resumed process against the same per-run cache directory (`DEW_CODE_DIR` unset): hits every
+    # closure record on disk, parses zero ASTs, and performs zero writes or atomic overwrites.
+    resumed = fresh(SCOPED_REUSE, "scoped", root, *subsets, platforms="cpu", cache_dir=run_cache,
+                    variables={"DEW_CODE_DIR": ""})
+    assert resumed["digests"] == cold["digests"]
+    assert resumed["apart"] == cold["apart"]
+    assert resumed["parsed"] == 0 and resumed["writes"] == 0, resumed
+    assert sorted(
+        (path.name, path.stat().st_ino, path.stat().st_mtime_ns) for path in code_dir.iterdir()
+    ) == snap_after_run1
+
+    for index, subset in enumerate(subsets, start=1):
+        solo = fresh(SCOPED_REUSE, "scoped", subset, platforms="cpu", cache_dir=tmp_path / f"solo-{index}",
+                     variables={"DEW_CODE_DIR": str(tmp_path / f"solo-code-{index}")})
+        assert cold["digests"][index] == solo["digests"][0]
+    _check_masked_and_incomplete_records(tmp_path, root, cold, run_cache)
+
+
+def _check_masked_and_incomplete_records(tmp_path, root: str, cold: dict, run_cache) -> None:
+    """Verify masked-edge cross-root shared records (with no exact solo file, both in-place tampered and
+    renamed to match `_record_own`) and an incomplete exact disk record beside a verified in-process walk."""
+    import hashlib
+
+    # 1. Masked-edge cross-root shared record WITHOUT an exact solo `_coordination` file:
+    # drop `_coordination -> _waits` from `pair_file["entries"]["dew._coordination"][0]` while the second
+    # root still reaches `_waits` in `pair_file`.
+    masked_dir = tmp_path / "masked"
+    fresh(SCOPED_REUSE, "multi", "dew._coordination", "dew._waits", platforms="cpu",
+          cache_dir=tmp_path / "pair-cold", variables={"DEW_CODE_DIR": str(masked_dir)})
+    pair_file = next(path for path in masked_dir.iterdir()
+                     if json.loads(path.read_text()).get("roots") == ["dew._coordination", "dew._waits"])
+    for path in list(masked_dir.iterdir()):
+        if path != pair_file:
+            path.unlink()
+    tampered = json.loads(pair_file.read_text())
+    tampered["entries"]["dew._coordination"][0] = [
+        dep for dep in tampered["entries"]["dew._coordination"][0] if dep != "dew._waits"
+    ]
+    pair_file.write_text(json.dumps(tampered))
+    # 1a. In-place tampered shared file is rejected by `_record_own` and rewalked.
+    checked_inplace = fresh(SCOPED_REUSE, "scoped", "dew._coordination", platforms="cpu",
+                            cache_dir=tmp_path / "pair-inplace", variables={"DEW_CODE_DIR": str(masked_dir)})
+    assert checked_inplace["digests"] == [cold["digests"][1]]
+    assert checked_inplace["parsed"] > 0, checked_inplace
+
+    # 1b. Even if renamed to match `_record_own`, `_seed_from` catches `dew._waits` in `looked_names`
+    # missing from `imported` and rewalks `dew._coordination` from AST.
+    masked_renamed = tmp_path / "masked-renamed"
+    masked_renamed.mkdir()
+    own = hashlib.sha256(json.dumps([
+        tampered.get("roots"), tampered.get("apart", []), tampered.get("policy"),
+        tampered.get("modules"), tampered.get("sites"),
+        tampered.get("digests"), tampered.get("looked"), tampered.get("entries"),
+    ], sort_keys=True).encode()).hexdigest()[:16]
+    renamed_pair = masked_renamed / f"{pair_file.name.rsplit('-', 1)[0]}-{own}"
+    renamed_pair.write_text(json.dumps(tampered))
+    checked_renamed = fresh(SCOPED_REUSE, "scoped", "dew._coordination", platforms="cpu",
+                            cache_dir=tmp_path / "pair-renamed",
+                            variables={"DEW_CODE_DIR": str(masked_renamed)})
+    assert checked_renamed["digests"] == [cold["digests"][1]]
+    assert checked_renamed["parsed"] > 0, checked_renamed
+
+    # 2. Exact-root shared damaged file: a tampered/corrupted shared file at its canonical filename is
+    # rejected, rewalked once, and atomically replaced so the next fresh start hits disk with 0 parses/writes.
+    damaged_shared = tmp_path / "damaged-shared"
+    shutil.copytree(tmp_path / "solo-code-1", damaged_shared)
+    solo_file = next(damaged_shared.iterdir())
+    solo_file.write_text("{corrupt")
+    healed = fresh(SCOPED_REUSE, "scoped", "dew._coordination", platforms="cpu",
+                   cache_dir=tmp_path / "heal-1", variables={"DEW_CODE_DIR": str(damaged_shared)})
+    assert healed["digests"] == [cold["digests"][1]] and healed["parsed"] > 0 and healed["writes"] > 0, healed
+    healed_warm = fresh(SCOPED_REUSE, "scoped", "dew._coordination", platforms="cpu",
+                        cache_dir=tmp_path / "heal-2", variables={"DEW_CODE_DIR": str(damaged_shared)})
+    assert healed_warm["digests"] == [cold["digests"][1]]
+    assert healed_warm["parsed"] == 0 and healed_warm["writes"] == 0, healed_warm
+
+    # 3. Verified in-process walk (from a clean empty cache with zero disk seeds) beats an incomplete
+    # `_sound`-shaped exact disk record planted before the subset lookup, and repairs it on disk.
+    coord_orig = next(path for path in (run_cache / "dew-code").iterdir()
+                      if json.loads(path.read_text()).get("roots") == ["dew._coordination"])
+    orig = json.loads(coord_orig.read_text())
+    incomplete = {
+        "roots": ["dew._coordination"],
+        "policy": orig["policy"],
+        "modules": ["dew._coordination"],
+        "sites": [],
+        "digests": {"dew._coordination": orig["digests"]["dew._coordination"]},
+        "looked": {"dew._coordination": orig["looked"]["dew._coordination"]},
+    }
+    repair_cache = tmp_path / "repair-cache"
+    target = repair_cache / "dew-code" / coord_orig.name
+    repaired = fresh(SCOPED_REUSE, "repair", root, "dew._coordination", str(target), json.dumps(incomplete),
+                     platforms="cpu", cache_dir=repair_cache, variables={"DEW_CODE_DIR": ""})
+    assert repaired["subset"] == cold["digests"][1], repaired
+    after_repair = fresh(SCOPED_REUSE, "scoped", "dew._coordination", platforms="cpu",
+                         cache_dir=repair_cache, variables={"DEW_CODE_DIR": ""})
+    assert after_repair["digests"] == [cold["digests"][1]]
+    assert after_repair["parsed"] == 0 and after_repair["writes"] == 0, after_repair

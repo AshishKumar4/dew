@@ -26,8 +26,8 @@ STEPPED = 24
 RELEASE = json.loads((TINY / 'config.json').read_text())
 
 
-def load(fixture):
-    return Pretrained.load(FIXTURES / fixture, dtype='float32')
+def load(fixture, **options):
+    return Pretrained.load(FIXTURES / fixture, dtype='float32', **options)
 
 
 def draw(seed):
@@ -52,8 +52,9 @@ def decoded(model, variables, ids, places=None):
 @pytest.mark.parametrize('fixture', ['inkling2-tiny', 'inkling2-tiny-nvfp4', 'inkling2-small-tiny'])
 def test_its_logits_are_on_par_with_transformers(fixture, leaf):
     """Compare unpadded logits to the recorded reference for the whole sequence and cached steps.
-    Both use the wide forward as truth, checked against each recorded sketch."""
-    loaded = load(fixture)
+    Both use the wide forward as truth, checked against each recorded sketch. transformers dequantizes a
+    release's experts and rounds none of their inputs (tests/test_contracts_coded_experts.py holds them)."""
+    loaded = load(fixture, unrounded_inputs=True)
     wide = loaded.model.clone(dtype=jnp.float64)
     path = FIXTURES / fixture / 'recorded_logits.npz'
     seeds = declared_seeds(path)['logits']

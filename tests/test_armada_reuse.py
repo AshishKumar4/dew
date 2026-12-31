@@ -293,11 +293,11 @@ def test_a_plan_reads_and_parses_each_python_file_once_and_none_its_commits_or_m
         log.write_text("")
         entries = planned()
         done = Counter(log.read_text().splitlines())
-        parsed_shared.append(done[f"parsed {shared}"])
+        of_shared.append((done[f"read {shared}"], done[f"parsed {shared}"]))
         return entries, Counter({line: count for line, count in done.items()
                                  if re.fullmatch(r"\w+ (tests/test_\w|src/m\d+)\.py", line)})
 
-    parsed_shared: list[int] = []
+    of_shared: list[tuple[int, int]] = []
     head, tip = "a" * 40, "b" * 40
     names = [*(f"tests/test_{name}.py" for name in "abc"), *(f"src/m{at}.py" for at in range(16))]
     assert plan(head, head) == ([f"tests/test_{name}.py" for name in "abc"],
@@ -308,7 +308,81 @@ def test_a_plan_reads_and_parses_each_python_file_once_and_none_its_commits_or_m
     reused = ["tests/test_a.py tests/test_b.py", "tests/test_c.py"]
     assert plan(tip, head) == (reused, {**reads, "parsed tests/test_c.py": 1})
     assert plan(tip, head) == (reused, reads)
-    assert parsed_shared == [1, 0, 0]
+    assert of_shared == [(1, 1), (1, 0), (1, 0)]
+
+
+REFUSED = 7
+"""The exit status of a plan's stand-in whose failed process failed it."""
+
+
+def test_a_plans_processes_need_no_descriptor_each_and_one_that_fails_fails_the_plan():
+    """A machine has 360 CPUs, and a process may open 1,024 files: three each were past that."""
+    script = f"""import resource, sys
+sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
+import ci
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+ci.digests.host().cgroups().usable_cpus = lambda **_: 360
+rows = [(str(row), "") for row in range(1440)]
+assert sum(len(some) for some, in ci.planning._over_processes(lambda some: (some,), rows)) == len(rows)
+def failing(some):
+    assert ("7", "") not in some
+    return (some,)
+try:
+    ci.planning._over_processes(failing, rows)
+except RuntimeError:
+    sys.exit({REFUSED})
+"""
+    ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+    assert ran.returncode == REFUSED, ran.stderr
+
+
+@pytest.mark.parametrize("call", ["fork", "waitid"])
+def test_a_plan_interrupted_as_a_process_begins_or_ends_ends_them_all_and_as_an_interrupt(call):
+    """The interrupt comes as `call`, of a process made or of one found ended, returns to the plan."""
+    script = f"""import os, signal, sys, time
+sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
+import ci
+ci.digests.host().cgroups().usable_cpus = lambda **_: 8
+called, plan = os.{call}, os.getpid()
+def interrupted(*given):
+    if (found := called(*given)) and os.getpid() == plan:
+        os.kill(plan, signal.SIGINT)
+    return found
+os.{call} = interrupted
+try:
+    ci.planning._over_processes(lambda some: (time.sleep(0 if some[0][0] == "0" else 600),),
+                                [(str(row), "") for row in range(32)])
+except KeyboardInterrupt:
+    try:
+        os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        sys.exit({REFUSED})
+"""
+    ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+    assert ran.returncode == REFUSED, ran.stderr
+
+
+def test_a_plans_process_interrupted_as_it_begins_ends_there_and_never_as_the_plan():
+    """An interrupt of the whole process group finds a new process before it runs its own code: raised in it,
+    it came out in the plan's, which killed the others and took their answers' directory away."""
+    script = f"""import os, signal, sys
+sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
+import ci
+ci.digests.host().cgroups().usable_cpus = lambda **_: 4
+forked, plan, made = os.fork, os.getpid(), []
+def interrupted():
+    made.append(child := forked())
+    if child == 0 and len(made) == 1:
+        os.kill(os.getpid(), signal.SIGINT)
+    return child
+os.fork = interrupted
+try:
+    ci.planning._over_processes(lambda some: (len(some),), [(str(row), "") for row in range(16)])
+except BaseException as error:
+    print(type(error).__name__, os.getpid() == plan, flush=True)
+"""
+    ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+    assert ran.stdout.split() == ["RuntimeError", "True"], ran.stdout + ran.stderr
 
 
 @pytest.mark.parametrize(("store", "width"), [("file:///nowhere", 16), ("http://127.0.0.1:9", 4)],

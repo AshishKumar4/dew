@@ -566,7 +566,7 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
            reach: jax.Array | None = None, sinks: jax.Array | None = None, softcap: float | None = None,
            scale: float | None = None, precision: jax.lax.PrecisionLike = None,
            bias: composites.Bias | None = None, walks: int | None = None,
-           carried: composites.Carried | None = None) -> jax.Array:
+           carried: composites.Carried | None = None, gate: composites.Gate | None = None) -> jax.Array:
     """A decode step on Rime's launches: `query` `[B, T, H, D]` over each batch row's keys of `cache`
     (`composites.DecodeCache`, read where they lie, codes dequantized in the walk) under `spans` (`KeySpans`,
     each query's interval as the step aligns it), from the layer's `sinks` (a head's `[H]`, or each query's
@@ -582,18 +582,22 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
     and its planner's probe alike. A `carried` state (`composites.Carried`: `[B, H, T]` natural statistics,
     `[B, T, H, Dv]` values) is the softmax's before the cache's first key, the output rounded once after both:
     keys read elsewhere, as a loop's later pass reads its own window's beside its first pass's store
-    (`pass_keys.carried`) and a block drafter its block's beside its context (`block_draft.block_state`)."""
+    (`pass_keys.carried`) and a block drafter its block's beside its context (`block_draft.block_state`). An
+    output `gate` (`composites.Gate`, a model's `activations.Gated` hook as `attention._rime_gate` takes it)
+    gates the output in f32: in the merge's epilogue where the step splits, its output rounded once, and on
+    the direct launch's output where it does not."""
     from dew.nn.attention import products_precision
 
     return _decoded(target_sm(), query, cache, spans, reach=reach, sinks=sinks, bias=bias, softcap=softcap,
                     scale=scale, precision=products_precision(query.dtype, precision), walks=walks,
-                    carried=carried)
+                    carried=carried, gate=gate)
 
 
 def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
              sinks: jax.Array | None, softcap: float | None, scale: float | None, precision: str,
              reach: jax.Array | None = None, bias: composites.Bias | None = None,
-             walks: int | None = None, carried: composites.Carried | None = None) -> jax.Array:
+             walks: int | None = None, carried: composites.Carried | None = None,
+             gate: composites.Gate | None = None) -> jax.Array:
     """`decode`'s launches for `sm` (none for a host targeting no GPU), in the run's forms, their products at
     `precision`."""
     held = spans.per_query()
@@ -614,6 +618,7 @@ def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, sp
     given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "precision": precision,
              "sinks": sinks, "carried": carried}
     if splits == 1:
-        return composites.attention_decode_direct(query, cache, lengths, **given)[0]
-    return composites.attention_decode_split(query, cache, lengths, splits=splits, **given)
+        out = composites.attention_decode_direct(query, cache, lengths, **given)[0]
+        return out if gate is None else composites.gate_applied(out, gate).astype(query.dtype)
+    return composites.attention_decode_split(query, cache, lengths, splits=splits, gate=gate, **given)
 

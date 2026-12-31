@@ -757,6 +757,24 @@ def test_a_thread_that_serves_is_given_pythons_lock_soon_while_programs_compile_
         assert max(held) <= 1e-4 and sys.getswitchinterval() == 0.003
         with pytest.raises(ValueError):
             works[1][1].result()
+        # A collective `compiled_behind` whose entry context raises before `admitting_behind` must still
+        # settle `admission.ready` cleanly without hanging the caller and propagate the setup failure.
+        class _SetupBoom(RuntimeError):
+            pass
+
+        class _FailEntry:
+            def __enter__(self):
+                raise _SetupBoom("entry setup failed")
+
+            def __exit__(self, *_exc) -> bool:
+                return False
+
+        fail_thread, fail_future = compiled_behind(
+            _FailEntry, lambda: "never", name="behind-entry-fail", collective=True)
+        fail_thread.join(10)
+        assert not fail_thread.is_alive() and fail_future.done()
+        with pytest.raises(_SetupBoom):
+            fail_future.result()
     finally:
         sys.setswitchinterval(own)
 

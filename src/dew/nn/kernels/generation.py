@@ -24,7 +24,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from dew import _keys
+from dew import _cache, _keys
 from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
 from dew._records import scoped
 from dew.nn.kernels.targets import (
@@ -45,9 +45,11 @@ if TYPE_CHECKING:
     from dew.nn.numerics import Numerics
 
     from .selection import Refusal
+    from .tuning import Observed
 
 _log = logging.getLogger(__name__)
 
+@_cache.cached_hash
 @dataclasses.dataclass(frozen=True)
 class Assumption:
     """The device `assumed` stands in for the default device's: its generation, its facts (`target`)
@@ -863,7 +865,7 @@ def routes(*, alone: bool = False) -> Iterator[list[Route]]:
                 _diagnose(found)
     finally:
         # Its collection, which a cached trace's key keeps past the block, holds none of its routes
-        # (`tuning.seen`'s).
+        # (`seen`'s).
         collected.found = []
 
 
@@ -900,6 +902,44 @@ def reported(found: Sequence[Route]) -> None:
     took where its program is written."""
     for each in found:
         published(each)
+
+
+class Seen(list["Observed"]):
+    """The launches traced under `seen`, each as it was observed (`tuning.Observed`), in the order they
+    traced."""
+
+
+class _Seen:
+    """The launches a lowering traced under `seen` (`Seen`); hashed by identity, as
+    `dew._cache.KERNEL_SEEN` keys on it."""
+
+    def __init__(self) -> None:
+        self.found = Seen()
+
+
+@contextlib.contextmanager
+def seen() -> Iterator[Seen]:
+    """Each kernel launch traced within whose config is read from picks, as `tuning.Observed` (its op, keyed
+    arguments, the config it took and where), recorded as it traces: a fresh collection each time, so a
+    trace cached before traces again."""
+    collected = _Seen()
+    try:
+        with _cache.KERNEL_SEEN(collected):
+            yield collected.found
+    finally:
+        # The collection a cached trace's key keeps past the block (JAX's, which keys every trace under it,
+        # a library function's too, for as long as that function lives) holds none of its launches: their
+        # ops and bound arguments, held otherwise for the process.
+        collected.found = Seen()
+
+
+def noted(found: Seen) -> None:
+    """Record `found`, the launches a trace took under `seen` and their configs (`tuning.Observed`), into the
+    collection open in this context, as its launches did as they traced: a held, reused trace
+    (a marked span's jit) records the launches it holds where its program is written.
+    None where no collection is open."""
+    if (collected := _cache.KERNEL_SEEN.value) is not None:
+        collected.found.extend(found)
 
 
 def _site() -> str:
@@ -1166,14 +1206,14 @@ def _linear_primitive() -> type:
         stated = staticmethod(_stated_function)
 
         def entered(self) -> contextlib.AbstractContextManager[None]:
-            """The trace context the map was called in (`carried`), restored as its own
-            (`_cache.Carried.restored`); none within a launch's body."""
+            """The trace context the map was called in (`carried`), restored as its own, each rule run as its
+            call ran (`_cache.Carried.restored`, `_cache.as_carried`); none within a launch's body."""
             return contextlib.nullcontext() if self.carried is None else self.carried.restored()
 
         def expand(self, *args):
             residuals, moving = args
             with self.entered():
-                return self.apply(residuals, moving)
+                return _cache.as_carried(self.apply)(residuals, moving)
 
         def transpose(self, out_ct, *maybe_accums):
             from dew.nn.sharding import summed_to
@@ -1183,7 +1223,7 @@ def _linear_primitive() -> type:
                 return
             held = _provided(out_ct) if self.zero_cotangents else _instantiated(out_ct)
             with self.entered():
-                pulled = self.pullback(residuals, held)
+                pulled = _cache.as_carried(self.pullback)(residuals, held)
             accums = jax.tree.leaves(moving, is_leaf=lambda leaf: isinstance(leaf, hijax.GradAccum))
             # Each cotangent summed to its accumulator's type, which JAX's own check reads, once, here: a
             # pullback reading residuals a checked map splits gives each device its partial of a replicated
@@ -1194,7 +1234,7 @@ def _linear_primitive() -> type:
 
         def jvp(self, primals, tangents):
             with self.entered():
-                return self._tangent(primals, tangents)
+                return _cache.as_carried(self._tangent)(primals, tangents)
 
         def _tangent(self, primals, tangents):
             residuals, moving = primals

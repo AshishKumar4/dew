@@ -159,10 +159,10 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
     import dataclasses
 
     from dew._rime import hooks as rime_hooks
-    from dew.nn.kernels import tuning
     from dew.nn.kernels._gemm.hooks import ColumnLocal, Formed, Parted, Residualized, StatedEpilogue
+    from dew.nn.kernels.hooks import Prepared
 
-    if fn is None or isinstance(fn, Parted | Formed | Residualized | tuning.Prepared):
+    if fn is None or isinstance(fn, Parted | Formed | Residualized | Prepared):
         return fn, arrays, axes_of
     if isinstance(fn, ColumnLocal):
         inner = fn.hook

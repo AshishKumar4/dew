@@ -136,7 +136,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    pass
+    from run_keys import Reading
 
 
 HERE = Path(__file__).resolve().parent
@@ -310,16 +310,17 @@ def environment_files() -> list[str]:
     return [name for name in digests.environment_files() if name not in UNKEYED_ENVIRONMENT]
 
 
-def shared(python: str, locks: tuple[str, ...] = ()) -> str:
+def shared(python: str, locks: tuple[str, ...] = (), reading: "Reading | None" = None) -> str:
     """The hash of what every test file's run shares (`shared_parts`), its parts' digests kept by it
     (`run_keys.SHARED_PARTS`) for the records its tasks write."""
-    parts = shared_parts(python, locks)
+    parts = shared_parts(python, locks, reading)
     common = run_keys.hashed("", parts)
     run_keys.SHARED_PARTS[common] = run_keys.part_digests(parts)
     return common
 
 
-def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, bytes]]:
+def shared_parts(python: str, locks: tuple[str, ...] = (),
+                 reading: "Reading | None" = None) -> list[tuple[str, bytes]]:
     """What every test file's run shares, each part named: `python`, the `SHARED` files, `locks` beside the
     environment's own (a GPU lane's every lock, `lane_inputs`; a CPU task's lock is its environment's),
     .armada.json's parts a test process sees (`armada_seen`), and the names of tests/'s conftest.py and
@@ -357,7 +358,9 @@ def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, by
     built = digests.environment_locks()
     for name in sorted({*SHARED, *locks, *environment_files(), "src"}):
         shaped = Path(name).is_file() and (name in built or not name.startswith("locks/"))
-        parts.append((name, name.encode() + (digests.shared_part(name, Path(name).read_bytes()) if shaped
+        read = None if reading is None else reading.parts.get(f"{name}{followed.CODE}{followed.WHOLE}")
+        parts.append((name, name.encode() + (read if read is not None else
+                                             digests.shared_part(name, Path(name).read_bytes()) if shaped
                                              else digests.contents(name))))
     return parts
 

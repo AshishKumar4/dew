@@ -66,6 +66,7 @@ from dew.nn.kernels._gemm.hooks import (
     stated_forms,
 )
 from dew.nn.kernels.axes import GROUPS
+from dew.nn.kernels.call_scope import one_call
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
     WORD_PACKED_FORMATS,
@@ -104,7 +105,7 @@ from dew.nn.kernels.grouped_rows import (
     rows_gathered_wide,
     scattered,
 )
-from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
+from dew.nn.kernels.hooks import NO_HOOK, Hook, Prepared, Side
 from dew.nn.kernels.product import (
     MXFP8 as MXFP8_BLOCKS,
     NVFP4 as NVFP4_BLOCKS,
@@ -785,7 +786,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             stages: tuple[generation.Choice, ...] = (),
             unreduced: frozenset[str] = frozenset()) -> jax.Array:
     """Multiply in the joint operand dtype and apply the store after the complete gradient sum."""
-    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels.gemm_route import cells_mapped, product_dtype, transposed_hooks
 
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
@@ -835,7 +836,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     from ._gemm import batched
 
     call = batched.batched_gemm_t(
-        lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
+        lambda *a: xla_products.dispatched(one_call(kernel), portable, interpret_on_cpu, *a),
         lambda lf, rf, s, pa, ep, *, dense, prologue=prologue, prologue_axes=prologue_axes: _gemm_t(
             lf, rf, None if dense else s, prologue, pa, prologue_axes,
             out_dtype=out_dtype, precision=precision, interpret_on_cpu=interpret_on_cpu,
@@ -1517,23 +1518,36 @@ def _blocks_summed(lhs_t, rhs_t, group_blocks, row_scales, column_scales) -> jax
     """`blockwise_fp8_kernel_gradient`'s portable arm: each 128-row block's scaled partial as the blockwise
     product's portable arm forms one (`xla_products.step_scaled`: the block's FP8 values' products,
     exact in bfloat16, summed into fp32 by the ragged dot XLA folds into no FP8 GEMM, then its depth rows'
-    and columns' scales), added in order into its group's fp32 sum. A dot of the widened codes was folded
-    by XLA into cuBLASLt's narrower-summing FP8 GEMM under deterministic ops, far further from float64 on
-    a GH200."""
-    depth, width, blocks = lhs_t.shape[0], rhs_t.shape[0], row_scales.shape[0]
-    groups = group_blocks.shape[0]
-    owner = jnp.repeat(jnp.arange(groups), group_blocks, total_repeat_length=blocks)
-    every_row = jnp.asarray([depth], jnp.int32)
+    and columns' scales), added in order into its group's fp32 sum."""
+    groups, total_blocks = group_blocks.shape[0], row_scales.shape[0]
+    owner = jnp.repeat(jnp.arange(groups), group_blocks, total_repeat_length=total_blocks)
 
-    def block(index, total):
-        rows = jax.lax.dynamic_slice_in_dim(lhs_t, index * SCALE_DEPTH, SCALE_DEPTH, axis=1)
-        columns = jax.lax.dynamic_slice_in_dim(rhs_t, index * SCALE_DEPTH, SCALE_DEPTH, axis=1)
-        # The block as a one-block product: the depth's rows its rows, the block's columns its one matrix.
-        scaled = xla_products.step_scaled(rows, columns.T[None], every_row, row_scales[index][None],
-                                            column_scales[index][None, None])
-        return total.at[owner[index]].add(scaled)
+    def run(local_operands: tuple[jax.Array, ...]) -> jax.Array:
+        local_lhs, local_rhs, local_owner, local_rows, local_cols = local_operands
+        depth, width, blocks = local_lhs.shape[0], local_rhs.shape[0], local_rows.shape[0]
+        every_row = jnp.asarray([depth], jnp.int32)
+        if groups == 1 and blocks == 1:
+            return xla_products.step_scaled(local_lhs, local_rhs.T[None], every_row, local_rows[0][None],
+                                            local_cols[0][None, None])[None]
+        placed = xla_products.ragged_placement((None, (local_lhs, 0), (local_rhs, 0)), local_owner)
+        zeros = placed_zeros((groups, depth, width), jnp.float32, placed, local_lhs, local_rhs)
 
-    return jax.lax.fori_loop(0, blocks, block, jnp.zeros((groups, depth, width), jnp.float32))
+        def block(index, total):
+            rows = jax.lax.dynamic_slice_in_dim(local_lhs, index * SCALE_DEPTH, SCALE_DEPTH, axis=1)
+            columns = jax.lax.dynamic_slice_in_dim(local_rhs, index * SCALE_DEPTH, SCALE_DEPTH, axis=1)
+            scaled = xla_products.step_scaled(rows, columns.T[None], every_row, local_rows[index][None],
+                                              local_cols[index][None, None])
+            return total.at[local_owner[index]].add(scaled)
+
+        return jax.lax.fori_loop(0, blocks, block, zeros)
+
+    return xla_products.explicit_block_sum(
+        (lhs_t, rhs_t, owner, row_scales, column_scales),
+        (1, 1, 0, 0, 0),
+        ((lhs_t, 0), (rhs_t, 0)),
+        total_blocks,
+        run,
+    )
 
 
 MXFP8 = _scaled_op(generation.Choice.MXFP8, "an MX product")
@@ -1905,7 +1919,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     matrices side by side with `rhs`, an output each (`gemm`'s); `selected`, the route a caller's selection of
     the call found (`joined.side_by_side`'s), run and reported as it is (`grouped_matmul.launched`'s);
     `derived`, whether a reverse pass asks for it (an input gradient's dispatch, `GroupedCase.derived`)."""
-    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels import grouped_matmul
 
     held = _held(group_sizes)
 
@@ -1998,7 +2012,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             dense=dense, paired=paired, summed_as=summed_as, selected=selected, stages=stages,
             derived=derived, unreduced=unreduced)
 
-    scoped_kernel = tuning.one_call(kernel)
+    scoped_kernel = one_call(kernel)
     native_batched = functools.partial(
         _native_batched_gemm, dtypes=dtypes, several=several, transpose_rhs=transpose_rhs,
         interpret_on_cpu=interpret_on_cpu, precision=precision, summed_as=summed_as)
@@ -2270,11 +2284,9 @@ def _added(acc, prior):
 
 
 def _kernel_gradient(*args, **kwargs):
-    """`_made_kernel_gradient` within one kernel call's making (`tuning.one_call`): its preview of the
+    """`_made_kernel_gradient` within one kernel call's making (`call_scope.one_call`): its preview of the
     launch its prologue keeps and the launch it emits read one binding of the hook (row 15067)."""
-    from dew.nn.kernels import tuning
-
-    return tuning.one_call(_made_kernel_gradient)(*args, **kwargs)
+    return one_call(_made_kernel_gradient)(*args, **kwargs)
 
 
 def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologue_arrays, prologue_axes,
@@ -2370,10 +2382,8 @@ def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologu
 
 
 def _meaning_of(prologue: Callable) -> Callable:
-    """The function `prologue` is however a launch wraps it (`tuning.Prepared`, `ColumnLocal`): the
+    """The function `prologue` is however a launch wraps it (`Prepared`, `ColumnLocal`): the
     prologue as written, which a reverse pass differentiates whole."""
-    from dew.nn.kernels.tuning import Prepared
-
     while isinstance(prologue, Prepared | ColumnLocal):
         prologue = prologue.source if isinstance(prologue, Prepared) else prologue.hook
     return prologue

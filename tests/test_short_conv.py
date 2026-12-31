@@ -15,9 +15,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_arithmetic import products_held
+from flax import linen as nn
 from forks_support import LAYOUTS, assert_forks_as_own_rows
 from generation_support import interprets
-from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
+from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, equations, with_gradients
 
 from dew.nn.kernels import generation, short_conv
 from dew.nn.kernels.short_conv import xla_conv1d
@@ -329,3 +330,125 @@ def test_a_16_bit_convs_weight_gradients_round_once_with_its_rows_split():
         split, whole = (jax.jit(run(conv, jnp.bfloat16)) for conv in (causal_conv1d, xla_conv1d))
         assert_as_exact(split, whole, draw, "a bf16 conv, its rows split over two devices", seeds=16,
                         truth_fn=jax.jit(run(xla_conv1d, jnp.float64)))
+
+
+SITE_CALLS = (
+    (((0, 0, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1), (1, 0, 1, 0, 0, 0)), None),
+    (((1,), (0,), (1,)), None),
+    (((1,) * 5,) * 3, (0, 2, 5)),
+    (((1,),) * 3, None),
+    (((1, 1),) * 3, None),
+    (((1,) * 5, (0, 0, 1, 0, 0), (1, 0, 1, 1, 1)), (5, 1, 3)),
+    (((1,),) * 3, None),
+    (((1,),) * 3, None))
+"""A cached site's calls over three rows: each one's real slots, and of a staged one the tokens each row keeps
+of those it fed. They fill the rows to 15, 14 and 16 tokens."""
+DOCUMENTS = ((2, 10), (3, 7), (1, 5, 12))
+"""Where each of those rows' packed documents past its first begin: each within a call, a staged one's kept
+tokens among them, the last of them a row's last kept token."""
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["alone", "packed"])
+@pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
+def test_a_convolution_sites_ring_continues_each_row_as_its_whole_sequence(heads, packed):
+    """A site's cached calls on par with each row's tokens convolved whole (check 1), one document or several
+    packed apart: a prompt's piece with padding before and among its tokens, lone tokens a row may sit out, a
+    short piece, and blocks, padded among their tokens, of which each row keeps none, some or all, whose
+    dropped tokens no later one reads."""
+    from dew.layout import coordinates
+    from dew.nn.inputs import PLAIN_CALL, AttentionMetadata, MixerCall
+    from dew.nn.kv_cache import STAGED, staged
+    from dew.nn.short_conv_site import ShortConvSite
+    from dew.nn.staged_steps import committed
+
+    rows, total, width = 3, 16, 8
+    site = ShortConvSite(width, 4, heads, dtype=jnp.float32)
+
+    def fed_side(side, *at):
+        return None if heads is None else side[at] if at else side
+
+    shapes = jax.eval_shape(lambda x: site.init(jax.random.key(0), x, PLAIN_CALL, fed_side(x)),
+                            jax.ShapeDtypeStruct((rows, total, width), jnp.float32))["params"]
+    shapes = nn.unbox(shapes)
+
+    def draw(seed):
+        rng = np.random.default_rng([0x51C3, seed])
+        x, side = (rng.standard_normal((rows, total, width), np.float32) for _ in range(2))
+        return jax.tree.map(lambda leaf: rng.standard_normal(leaf.shape, np.float32), shapes), x, side
+
+    documents = np.stack([1 + np.sum(np.arange(total)[:, None] >= starts, axis=1) for starts in DOCUMENTS])
+    counts = np.zeros(rows, int)
+    steps = []
+    for real, kept in SITE_CALLS:
+        real = np.array(real, bool)
+        rank = np.cumsum(real, axis=1) - 1
+        taken = real.sum(axis=1) if kept is None else np.array(kept)
+        steps.append((real, np.where(real, counts[:, None] + rank, 0), real & (rank < taken[:, None]),
+                      None if kept is None else jnp.asarray(taken, jnp.int32)))
+        counts = counts + taken
+    filled = np.arange(total) < counts[:, None]
+
+    def cached(net):
+        def run(params, x, side):
+            by_row, out = np.arange(rows)[:, None], jnp.zeros_like(x)
+            held = net.init(jax.random.key(0), x[:, :1], MixerCall(decode=True),
+                            fed_side(side, slice(None), slice(1)))["cache"]
+            for real, places, keeps, kept in steps:
+                # A padding slot holds a value no token does.
+                fed = jnp.where(real[..., None], x[by_row, places], 7)
+                segments = jnp.asarray(np.where(real, documents[by_row, places], 0)) if packed else None
+                call = MixerCall(AttentionMetadata(coordinates=coordinates(
+                    valid=jnp.asarray(real), segments=segments)), decode=True)
+                with staged(stages=kept is not None):
+                    got, left = net.apply({"params": params, "cache": held}, fed, call,
+                                          fed_side(side, by_row, places), mutable=["cache", STAGED])
+                held = left["cache"] if kept is None else committed(held, left["cache"], left[STAGED], kept)
+                row, slot = np.nonzero(keeps)
+                out = out.at[row, places[row, slot]].set(got[row, slot])
+            return out
+        return jax.jit(run)
+
+    def whole(net):
+        call = PLAIN_CALL if not packed else MixerCall(AttentionMetadata(
+            coordinates=coordinates(segments=jnp.asarray(documents))))
+        return jax.jit(lambda params, x, side: jnp.where(
+            filled[..., None], net.apply({"params": params}, x, call, fed_side(side)), 0))
+
+    label = f"a convolution site's cached calls{', packed' if packed else ''}"
+    assert_as_exact(cached(site), whole(site), draw, label, seeds=SHARDED_SEEDS,
+                    truth_fn=whole(site.clone(dtype=jnp.float64)))
+
+
+def test_a_scanned_runs_layer_steps_its_convolution_ring_in_the_runs_bank():
+    """A layer whose run holds its cache stacked steps a token over the bank itself: it computes and leaves
+    what it does over a cache of its own, the run's other layers keep theirs, and the step slices no layer's
+    ring out of the bank and writes none back, as it copied each history a step."""
+    from dew.nn.inputs import MixerCall
+    from dew.nn.kv_cache import CURSOR, RING, cache_at_layer, cache_from_layer
+    from dew.nn.short_conv_site import ShortConvSite
+
+    layers, rows, width = 3, 2, 8
+    site, call = ShortConvSite(width, 4, dtype=jnp.float32), MixerCall(decode=True)
+    rng = np.random.default_rng(0x51C4)
+    x = jnp.asarray(rng.standard_normal((rows, 1, width)), jnp.float32)
+    params = site.init(jax.random.key(0), x, call)["params"]
+    bank = {RING: jnp.asarray(rng.standard_normal((layers, rows, 4, width)), jnp.float32),
+            CURSOR: jnp.broadcast_to(jnp.asarray([9, 2], jnp.int32), (layers, rows))}
+
+    def stepped(cache, x):
+        return site.apply({"params": params, "cache": cache}, x, call, mutable=["cache"])
+
+    def in_bank(bank, x):
+        out, left = stepped(cache_at_layer(bank, jnp.int32(1)), x)
+        return out, cache_from_layer(bank, left["cache"], 1, alike=True)
+
+    out, left = jax.jit(in_bank)(bank, x)
+    alone, own = jax.jit(stepped)(jax.tree.map(lambda leaf: leaf[1], bank), x)
+    np.testing.assert_array_equal(out, alone)
+    np.testing.assert_array_equal(left[RING][1], own["cache"][RING])
+    np.testing.assert_array_equal(left[RING][np.array([0, 2])], bank[RING][np.array([0, 2])])
+    np.testing.assert_array_equal(left[CURSOR], bank[CURSOR] + 1)
+    moved = [each for each in equations(jax.make_jaxpr(in_bank)(bank, x))
+             if each.primitive.name in ("dynamic_slice", "dynamic_update_slice")
+             and max(var.aval.size for var in each.outvars) >= bank[RING][0].size]
+    assert not moved, moved

@@ -957,9 +957,19 @@ MEMORY_BLEND: Op[BlendCase] = Op(
 call Rime's planner declines XLA's with that refusal on its route."""
 
 
-def _blend_plan(lanes, mixing, rate, total, axes):
-    """Per-shard `(typed_total, specs, joint_total, feat_split)` for `memory_blend` keeping feature shards
-    local (pure metadata, zero reshard during selection); `mixing`/`rate` align only on leading token axes."""
+class BlendPlan(NamedTuple):
+    """Per-shard placement plan priced once in `blend_kernel` and consumed directly by `memory_blend`
+    without re-deriving mesh sharding (row 21293)."""
+
+    typed_total: jax.Array | jax.ShapeDtypeStruct
+    specs: tuple[jax.sharding.PartitionSpec, ...]
+    joint_total: jax.sharding.NamedSharding | None
+    feat_split: bool
+
+
+def _blend_plan(lanes, mixing, rate, total, axes) -> BlendPlan | None:
+    """Per-shard `BlendPlan` for `memory_blend` keeping feature shards local (pure metadata, zero reshard
+    during selection); `mixing`/`rate` align only on leading token axes."""
     with typed_mesh(mesh_anchor(total, lanes, mixing, rate)):
         if not split_axes(lanes, mixing, rate, total):
             return None
@@ -971,15 +981,17 @@ def _blend_plan(lanes, mixing, rate, total, axes):
         leading, feat = parts[:-1], parts[-1]
         P = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(lanes, mixing, rate, total))
         specs = (P(None, *leading, feat), P(*leading, None, None), P(*leading, None), P(*leading, feat))
-        return typed_total, specs, joint_total, bool(mesh_axes(feat))
+        return BlendPlan(typed_total, specs, joint_total, bool(mesh_axes(feat)))
 
 
-def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) -> str:
-    """Resolve cross-pass memory blend (`rime` or `xla`)."""
+def blend_kernel(implementation: str, lanes, mixing, rate, total, *,
+                 axes=None) -> tuple[str, BlendPlan | None]:
+    """Resolve cross-pass memory blend (`rime` or `xla`) alongside its priced placement plan (row 21293)."""
     size, rows = (lanes.shape[0], lanes.shape[1:-1]) if lanes.ndim >= 2 else (0, ())
     shape_fits = (size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
                   and rate.shape == (*rows, size) and total.shape == lanes.shape[1:])
     launch = None
+    plan: BlendPlan | None = None
     if shape_fits:
         with typed_mesh(mesh_anchor(total, lanes, mixing, rate)):
             split = bool(split_axes(lanes, mixing, rate, total))
@@ -987,17 +999,18 @@ def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) 
             placed = not split or plan is not None
             if placed:
                 probed = ((lanes, mixing, rate, total) if plan is None
-                          else shard_shapes((lanes, mixing, rate, total), plan[1]))
+                          else shard_shapes((lanes, mixing, rate, total), plan.specs))
                 launch = composites.launch(_blend_launches, *probed)
     else:
         placed = True
     case = BlendCase(dtypes=tuple(jnp.dtype(each.dtype) for each in (lanes, mixing, rate, total)),
                      shape_fits=shape_fits, placed=placed, size=size, launch=launch)
-    return _selected(MEMORY_BLEND, case, implementation)
+    return _selected(MEMORY_BLEND, case, implementation), plan
 
 
-def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
-    """Cross-pass memory blend, Rime's launches (`rime.mhc_stream_mix`)."""
+def memory_blend(lanes, mixing, rate, total, portable, *, plan: BlendPlan | None):
+    """Cross-pass memory blend, Rime's launches (`rime.mhc_stream_mix`), consuming the `BlendPlan` priced by
+    `blend_kernel` directly without rebuilding placement (row 21293)."""
     size = lanes.shape[0]
 
     def forward(lanes, mixing, rate, total):
@@ -1034,7 +1047,6 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
     with typed_mesh(mesh_anchor(total, lanes, mixing, rate)):
-        plan = _blend_plan(lanes, mixing, rate, total, axes)
         if plan is None:
             return local(lanes, mixing, rate, total)
         typed_total, specs, joint_total, feat_split = plan
@@ -1114,10 +1126,21 @@ def _stream_mix_output_peer(output):
         sharding=jax.sharding.NamedSharding(placed.mesh, spec))
 
 
-def _stream_mix_plan(streams, comb, post, output, axes):
-    """Per-shard `(typed, in_specs, out_spec, placed, feat_split)` for `mhc_stream_mix`, keeping the
-    stream axis `-2` whole while keeping feature shards `-1` local across forward and backward; `comb`/`post`
-    align only on leading token axes so `H == D` never misreads stream splits as feature splits."""
+class StreamMixPlan(NamedTuple):
+    """Per-shard placement plan priced once in `stream_mix_kernel` and consumed directly by `mhc_stream_mix`
+    without re-deriving mesh sharding (row 21293)."""
+
+    typed: jax.Array | jax.ShapeDtypeStruct
+    in_specs: tuple[jax.sharding.PartitionSpec, ...]
+    out_spec: jax.sharding.PartitionSpec
+    placed: jax.sharding.NamedSharding | None
+    feat_split: bool
+
+
+def _stream_mix_plan(streams, comb, post, output, axes) -> StreamMixPlan | None:
+    """Per-shard `StreamMixPlan` for `mhc_stream_mix`, keeping the stream axis `-2` whole while keeping
+    feature shards `-1` local across forward and backward; `comb`/`post` align only on leading token axes so
+    `H == D` never misreads stream splits as feature splits."""
     with typed_mesh(mesh_anchor(streams, comb, post, output)):
         if not split_axes(streams, comb, post, output):
             return None
@@ -1131,18 +1154,20 @@ def _stream_mix_plan(streams, comb, post, output, axes):
         entries, feat = kept[:-1], kept[-1]
         P = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(streams, comb, post, output))
         in_specs = (P(*entries, None, feat), P(*entries, None, None), P(*entries, None), P(*entries, feat))
-        return typed, in_specs, in_specs[0], placed, bool(mesh_axes(feat))
+        return StreamMixPlan(typed, in_specs, in_specs[0], placed, bool(mesh_axes(feat)))
 
 
-def stream_mix_kernel(implementation: str, streams, comb, post, output, *, axes=None) -> str:
-    """Resolve mHC residual stream mix (`rime` or `xla`) through `STREAM_MIX`: declines when `output`
-    promotes past `streams`' dtype so mixed-dtype promotion stays portable."""
+def stream_mix_kernel(implementation: str, streams, comb, post, output, *,
+                      axes=None) -> tuple[str, StreamMixPlan | None]:
+    """Resolve mHC residual stream mix (`rime` or `xla`) alongside its priced placement plan (row 21293):
+    declines when `output` promotes past `streams`' dtype so mixed-dtype promotion stays portable."""
     size, rows = (streams.shape[-2], streams.shape[:-2]) if streams.ndim >= 2 else (0, ())
     promotes_to_streams = jnp.result_type(streams.dtype, output.dtype) == jnp.dtype(streams.dtype)
     shape_fits = (size > 0 and streams.size > 0 and promotes_to_streams
                   and comb.shape == (*rows, size, size) and post.shape == (*rows, size)
                   and output.shape == (*rows, streams.shape[-1]))
     launch = None
+    plan: StreamMixPlan | None = None
     if shape_fits:
         with typed_mesh(mesh_anchor(streams, comb, post, output)):
             split = bool(split_axes(streams, comb, post, output))
@@ -1150,23 +1175,24 @@ def stream_mix_kernel(implementation: str, streams, comb, post, output, *, axes=
             placed = not split or plan is not None
             if placed:
                 probed = ((streams, comb, post, output) if plan is None
-                          else shard_shapes((streams, comb, post, output), plan[1]))
+                          else shard_shapes((streams, comb, post, output), plan.in_specs))
                 launch = composites.launch(_stream_mix_launches, *probed)
     else:
         placed = True
     case = StreamMixCase(
         dtypes=tuple(jnp.dtype(each.dtype) for each in (streams, comb, post, output)),
         shape_fits=shape_fits, placed=placed, size=size, launch=launch)
-    return _selected(STREAM_MIX, case, implementation)
+    return _selected(STREAM_MIX, case, implementation), plan
 
 
-def mhc_stream_mix(streams, comb, post, output, portable, *, axes=None):
+def mhc_stream_mix(streams, comb, post, output, portable, *, plan: StreamMixPlan | None):
     """mHC residual stream write (`hyper_connections.mix_streams`), Rime's launches (`rime.mhc_stream_mix`,
     `kind='mhc_residual_mix'`), reading and writing `streams` `[..., H, D]` in place: accumulates `comb^T @
     streams + post * output` in fp32 with one final cast to `streams.dtype` (and fp32 intermediate gradients
     in backward under Liger's contract), qualified against portable arithmetic from float64 truth. Feature
     shards stay local in forward, `dstreams`, and `doutput`; only the small `dcomb`/`dpost` contractions
-    reduce across feature shards via `manual_map`'s transpose."""
+    reduce across feature shards via `manual_map`'s transpose. Consumes the `StreamMixPlan` priced by
+    `stream_mix_kernel` directly without rebuilding placement (row 21293)."""
     size = streams.shape[-2]
 
     def forward(streams, comb, post, output):
@@ -1199,7 +1225,6 @@ def mhc_stream_mix(streams, comb, post, output, portable, *, axes=None):
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
     with typed_mesh(mesh_anchor(streams, comb, post, output)):
-        plan = _stream_mix_plan(streams, comb, post, output, axes)
         if plan is None:
             return local(streams, comb, post, output)
         typed, in_specs, out_spec, placed, feat_split = plan

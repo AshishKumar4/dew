@@ -483,7 +483,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         """Run `compiling` behind the passes (`compiled_behind`), the server's until it has ended (`_joined`),
         its votes over several processes beside the passes' own."""
         self._behind = compiled_behind(self._context, compiling, name="scoring-compiles-behind",
-                                       stream=self._stream)
+                                       stream=self._stream, collective=self.pooled)
 
     def _compiled(self, pairs: Sequence[tuple[_Served, Sequence[Sequence[Row]]]]) -> list:
         """Compile each pair's passes' programs (`Scoring.compile_passes`) under the server's context: their
