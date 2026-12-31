@@ -3,14 +3,15 @@ stacks, each run of layers a bank, its student sharing frozen rows with its teac
 fetched stack reading a leaf a row an iteration where each row lies (`decoder_stack.LAYER_ROWS`), a row of
 another bank among them (`host_memory.BankRow`)."""
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
-from model_support import float64_twin
+from model_support import float64_twin, initialized
 from reference_error import assert_as_exact, assert_rows_near
 from selection_margins import MARGIN, top_margin
 from test_host_placement import HOST_SCAN_SEEDS, VOCAB, pair, stores
@@ -57,11 +58,18 @@ STEP_ROUNDING = 2.0 ** -14
 place against its own bank: a teacher reading another row moves its update by 1e-2 and more."""
 
 
+@functools.cache
+def _parameters(model) -> dict[tuple[str, ...], np.ndarray]:
+    """`model`'s own parameters by path, drawn once and held on the host, where no run donates them."""
+    own = initialized(model, jnp.ones((1, 8), jnp.int32), key=3)
+    return {path: np.asarray(leaf) for path, leaf in flatten_dict(own).items()}
+
+
 def drawn(model=MODEL):
-    """`model`'s parameters, `MODEL`'s of one draw whatever else it holds."""
-    own, base = (flatten_dict(nn.unbox(built.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32))))
-                 for built in (model, MODEL))
-    return unflatten_dict({path: base.get(path, leaf) for path, leaf in own.items()})
+    """`model`'s parameters, `MODEL`'s of one draw whatever else it holds: arrays of the caller's own."""
+    base = _parameters(MODEL)
+    return unflatten_dict({path: jnp.array(base.get(path, leaf))
+                           for path, leaf in _parameters(model).items()})
 
 
 def trainer(objective, **options) -> Trainer:
