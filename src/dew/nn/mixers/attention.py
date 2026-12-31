@@ -18,6 +18,7 @@ from jax.typing import DTypeLike
 from dew._rime import composites
 from dew.layout import Coordinates
 from dew.mesh import logical_spec
+from dew.nn import attention_rime
 from dew.nn.activations import Gated, logistic
 from dew.nn.attention import (
     AttentionImpl,
@@ -1212,10 +1213,14 @@ class CausalSelfAttention(nn.Module):
                   else (states.astype(jnp.float32) * self.relative_scale).astype(states.dtype))
         if spec.temperature:
             states = self._tuned(states, places)
+        bank = self.relative_bank
+        if decode and shared is None:
+            # A cached row's keys lie within its slots: no query reads the bank as far back as their count.
+            bank = bank[:, :spec.band_width(keys)]
         if bias is None and shared is None and (masking.listed or (
                 (in_turn or decode) and not self._sows and spec.extent < keys)):
-            return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
-        relative = relative_logits(states, self.relative_bank, query_slots, key_slots)
+            return RelativeTerms(states, bank, query_slots, key_slots)
+        relative = relative_logits(states, bank, query_slots, key_slots)
         return relative if bias is None else bias + relative
 
     @property
@@ -1784,7 +1789,7 @@ class CausalSelfAttention(nn.Module):
                 and store.tile(masking.query, self.ctx.attn_logit_softcap, sinks) == queries))):
             return False
         ordinary = self._ordinary(masking) and not any(field is not None for field in masking.groups)
-        width = None if self.relative_bias is None else self.relative_bias.extent
+        width = None if self.relative_bias is None else self.relative_bias.band_width(store.keys_read)
         return (ordinary and masking.kept is None and not self._sows
                 and (metadata is None or metadata.position_bias is None)
                 and not (self._reads_places or self.ctx.kv_cache.documents)
@@ -1937,7 +1942,9 @@ class CausalSelfAttention(nn.Module):
         if kept is not None:
             return self._kept_read(append.store, query, kept, reads, sinks, gate)
         if listed:
-            band_bias = None if bias is None else bias.band()
+            # A decode step's band in the dtype Rime's launch reads it in, rounded once where it is made.
+            formed = attention_rime.band_dtype(query.dtype, accurate=generation.numerics().accurate)
+            band_bias = None if bias is None else bias.band(formed)
             attention = self._spanned(append.store, query, append.positions, None, self.ctx.sliding_window,
                                       sinks, bias=band_bias)
             if gate is not None:

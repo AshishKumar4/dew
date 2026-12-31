@@ -75,6 +75,11 @@ class RelativeBias:
         if self.rank < 1 or self.extent < 1 or (self.clip is not None and not self.clip > 0):
             raise ValueError(f"a relative bias holds a positive rank, extent and clip, got {self}")
 
+    def band_width(self, keys: int) -> int:
+        """The columns its band holds over a cached row of `keys` slots: its extent, or every slot where the
+        row has fewer, whose keys lie within them."""
+        return min(self.extent, keys)
+
 
 def relative_logits(states: jax.Array, bank: jax.Array, query_places: jax.Array, key_places: jax.Array,
                     ) -> jax.Array:
@@ -100,11 +105,13 @@ def _relative_read(states: jax.Array, bank: jax.Array, distance: jax.Array) -> j
     return jnp.where(((distance >= 0) & (distance < extent))[:, None], read, jnp.zeros((), profile.dtype))
 
 
-def _profile(states: jax.Array, bank: jax.Array) -> jax.Array:
+def _profile(states: jax.Array, bank: jax.Array, dtype: DTypeLike | None = None) -> jax.Array:
     """Each query's relative states `states` `[B, Q, H, rank]` against each column of `bank` `[rank, C]` in
-    at least fp32, `[B, H, Q, C]`: the one projection every form of the bias takes."""
-    return computed_einsum("bqhr,re->bhqe", states, bank,
-                           dtype=at_least_fp32(jnp.result_type(states, bank)))
+    at least fp32, `[B, H, Q, C]`, rounded once to `dtype` where given (a bf16 decode step's band,
+    `attention_rime.band_dtype`): the one projection every form of the bias takes."""
+    summed = computed_einsum("bqhr,re->bhqe", states, bank,
+                             dtype=at_least_fp32(jnp.result_type(states, bank)))
+    return summed if dtype is None else summed.astype(dtype)
 
 
 @jax.tree_util.register_dataclass
@@ -132,9 +139,9 @@ class RelativeTerms:
         """Its band's dtype: at least fp32 (`relative_band`)."""
         return at_least_fp32(jnp.result_type(self.states, self.bank))
 
-    def band(self):
-        """The band about each query (`relative_band`)."""
-        return relative_band(self.states, self.bank, jnp.atleast_2d(self.query_slots))
+    def band(self, dtype: DTypeLike | None = None):
+        """The band about each query (`relative_band`), rounded to `dtype` where given."""
+        return relative_band(self.states, self.bank, jnp.atleast_2d(self.query_slots), dtype)
 
     def placed(self, queries, keys) -> RelativeTerms:
         """Its queries' states and slots placed by `queries` and its keys' slots by `keys`
@@ -151,15 +158,16 @@ class RelativeTerms:
         return relative_logits(self.states, self.bank, self.query_slots, self.key_slots)
 
 
-def relative_band(states: jax.Array, bank: jax.Array, slots: jax.Array):
+def relative_band(states: jax.Array, bank: jax.Array, slots: jax.Array, dtype: DTypeLike | None = None):
     """`relative_logits`' bias as a band (`attention.BandBias`): each query's relative states `states` `[B, Q,
     H, rank]` against `bank` `[rank, extent]` over the `extent` keys through its own, the keys at their
     indices and the queries at `slots` of them (`[B or 1, Q]` int32, -1 for padding). A query's band starts
     `extent - 1` keys before its slot, so its column `c` is the key `extent - 1 - c` before it: the band is
     the products against the bank read backwards, `[B, H, Q, extent]`, and holds nothing beside them. A
     padding query's band, at slot -1, ends before key 0: it holds no key. A caller whose places are not its
-    keys' indices in turn (counted places, `attention_key_positions`) takes `relative_logits`."""
+    keys' indices in turn (counted places, `attention_key_positions`) takes `relative_logits`. Its values in
+    at least fp32, or rounded to `dtype` where given."""
     from .attention import BandBias
 
     origins = jnp.asarray(slots, jnp.int32) - (bank.shape[-1] - 1)
-    return BandBias(_profile(states, jnp.flip(bank, axis=-1)), origins)
+    return BandBias(_profile(states, jnp.flip(bank, axis=-1), dtype), origins)
