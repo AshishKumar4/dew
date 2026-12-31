@@ -379,15 +379,8 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     if devices is not None and (build := _cache.rime_build(next(iter(devices)))) is not None:
         compiler_opts.append(("rime_pjrt", build))
     const_digests = _constant_fingerprints(lowered) if constants(lowered) else ()
-    return _rime.derive_program_binding_key(
-        text_digest(lowered),
-        in_tree_digest,
-        out_tree_digest,
-        arg_types,
-        untold_attrs,
-        compiler_opts,
-        const_digests,
-    )
+    return _rime.derive_program_binding_key(text_digest(lowered), in_tree_digest, out_tree_digest, arg_types,
+                                            untold_attrs, compiler_opts, const_digests)
 
 
 def _constant_fingerprints(lowered: jax.stages.Lowered) -> tuple[str, ...]:
@@ -685,7 +678,7 @@ class _Lowering:
     (`OuterProgram._kept`'s future), its lowering, its arguments, and the relowerings a spill made of it."""
 
     program: OuterProgram
-    key: tuple[Hashable, tuple]
+    key: tuple
     pending: Produced[_Kept | None]
     lowered: jax.stages.Lowered
     args: tuple
@@ -873,7 +866,7 @@ class _Kept:
     executable: jax.stages.Compiled
     reads: Facts
     under: tuple
-    reserved: tuple[Hashable, tuple]
+    reserved: tuple
     outputs: object
     """The lowering's output tree before partitioning. A compiled executable states even an
     uncommitted output's physical device, which would change the next call's input signature."""
@@ -1059,20 +1052,21 @@ class OuterProgram:
         # answered by a program whose facts are not held (another thread's, between JAX's cache taking it and
         # its trace returning) is no program a call takes.
         self._programs: weakref.WeakKeyDictionary[jax_core.Jaxpr, Facts] = weakref.WeakKeyDictionary()
-        # Its jits within another trace and under an eager transformation, one each (`_held_call`), which
-        # every layer calling it shares: one program, lowered once.
-        self._nested_jits: dict[Hashable, jax.stages.Wrapped] = {}
+        # Its jits within another trace and under an eager transformation, one for each answer of the facts
+        # their traces read, the latest first (`_held_call`), which every layer calling it shares.
+        self._nested_jits: dict[Hashable, tuple[jax.stages.Wrapped, ...]] = {}
         # The static positions and names as jit resolves them, the ones given and those it infers.
         numbers, names = arguments.get("static_argnums"), arguments.get("static_argnames")
         signature = api_util.fun_signature(function)
         if signature is not None:
             numbers, names = api_util.infer_argnums_and_argnames(signature, numbers, names)
         self.numbers, self.names = _given_tuple(numbers), frozenset(_given_tuple(names))
-        # Every compile, in flight or settled, by its call's key and the refusals it began under
-        # (`_reserved`), its future answering with what it kept (`_Kept`), the least recently used first and
-        # at most `CACHED` (`_bounded`).
-        self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Produced[_Kept | None]] = (
-            collections.OrderedDict())
+        # Every compile in flight by its call's key and the refusals it began under (`_reserved`), and every
+        # one settled by the variant it kept (`_Kept.reserved`: its key, refusals and other facts' answers),
+        # its future answering with it, the least recently used first and at most `CACHED` (`_bounded`).
+        self._compiles: collections.OrderedDict[tuple, Produced[_Kept | None]] = collections.OrderedDict()
+        # The compiles in flight a settle publishes (`_settle`), none a release or the bound let go since.
+        self._flying: set[Produced[_Kept | None]] = set()
         # What each call's key runs, read without the lock: a call of a signature compiled before costs its
         # key and a lookup (row 3326) and, where a refusal moved the registry since, the refusals its trace
         # read (`_holding`). Live and warmed calls share one reservation per abstract signature. Each
@@ -1085,6 +1079,7 @@ class OuterProgram:
         """Drop every executable it keeps (`release`), each compiled again at its next call."""
         with interrupts_held(), self._compiling:
             self._compiles.clear()
+            self._flying.clear()
             self._kept.clear()
 
     def _targets_gpu(self, args: tuple, kwargs: dict) -> bool:
@@ -1204,10 +1199,8 @@ class OuterProgram:
     def _eager(self, ambient: Mapping[str, Option] | None = None) -> jax.stages.Wrapped:
         """A jit of it called under an eager transformation, which traces it where no trace of it can be read
         first, one program as its compiles'."""
-        if not ambient:
-            return jax.jit(_fresh(self.function), **self.arguments)
-        arguments = {**self.arguments, "compiler_options": merged(self.options, ambient)}
-        return jax.jit(_fresh(self.function), **arguments)
+        options = {"compiler_options": merged(self.options, ambient)} if ambient else {}
+        return jax.jit(_fresh(self.function), **{**self.arguments, **options})
 
     def _nested(self) -> jax.stages.Wrapped:
         """A jit of it within another trace, compiling under the enclosing program's options (JAX takes
@@ -1230,21 +1223,25 @@ class OuterProgram:
         return found
 
     def _held_call(self, mode: Hashable, made: Callable[[], jax.stages.Wrapped], args: tuple, kwargs: dict):
-        """Bind the exact nested trace whose facts held. Looking up the jit again could bind a
-        concurrent trace of another signature, or a stale program after a refusal."""
+        """Bind the exact nested trace whose facts held: the first of `mode`'s jits whose trace's facts answer
+        as they did, else a new one, traced before it is kept first (the latest `JITS_HELD`). Looking up the
+        jit again could bind a concurrent trace of another signature, or a stale program after a refusal."""
         from dew.nn.sharding import link_context
 
+        def traced_by(jit: jax.stages.Wrapped) -> tuple[jax.stages.Traced, bool]:
+            traced, reads = _read_by(lambda: jit.trace(*args, **kwargs))
+            return traced, self._trace_facts(traced.jaxpr, reads) is not None
+
         mode = mode, link_context()
-        with interrupts_held(), self._compiling:
-            held = self._nested_jits.get(mode)
-            if held is None:
-                held = self._nested_jits[mode] = made()
-        traced, reads = _read_by(lambda: held.trace(*args, **kwargs))
-        if self._trace_facts(traced.jaxpr, reads) is None:
+        for jit in self._nested_jits.get(mode, ()):
+            traced, holds = traced_by(jit)
+            if holds:
+                break
+        else:
+            jit = made()
+            traced, _ = traced_by(jit)
             with interrupts_held(), self._compiling:
-                if self._nested_jits.get(mode) is held:
-                    del self._nested_jits[mode]
-            return made()(*args, **kwargs)
+                self._nested_jits[mode] = (jit, *self._nested_jits.get(mode, ()))[:self.JITS_HELD]
         _, dynamic, named = self._arguments(args, kwargs)
         return traced.call(*dynamic, **named)
 
@@ -1323,8 +1320,7 @@ class OuterProgram:
 
             shapes = _Shapes(self.abstract_of(args, kwargs), collected=True)
             try:
-                kept = (_holding(self._kept.get(shapes, ()), snapshot)
-                        or self._kept_for(shapes, args, kwargs, snapshot))
+                kept = self._kept_for(shapes, args, kwargs, snapshot)
             except compiling.Untuned as untuned:
                 _defer_untuned(self.called, untuned)
                 return shapes_of(_visible_outputs(untuned.lowered))
@@ -1356,7 +1352,7 @@ class OuterProgram:
             kept_reads = _facts.copied(kept.reads)
             if not _facts.reusable(kept_reads) or kept_reads.keys() != captured.keys():
                 continue
-            if all(kept_reads[key][1] == value for key, (_, value) in captured.items()):
+            if all(_facts.alike(kept_reads[key][1], value) for key, (_, value) in captured.items()):
                 return publish(kept.digest, kept.executable)
         executable, digest, accepted = self._compiled_digested(args, kwargs, joined)
         _facts.replay(accepted.reads)
@@ -1379,7 +1375,6 @@ class OuterProgram:
             abstract = self.abstract_of(args, kwargs)
             shapes = _Shapes(abstract)
             kept = (_holding(self._kept.get(_Shapes(abstract, collected=True), ()), snapshot)
-                    or _holding(self._kept.get(shapes, ()), snapshot)
                     or self._kept_for(shapes, args, kwargs, snapshot))
             with interrupts_held(), self._compiling:
                 if kept in self._kept.get(kept.reserved[0], ()):
@@ -1394,11 +1389,13 @@ class OuterProgram:
         (`_let_go`), and no more than twice as many keys reaching them: a handed program reached under many
         keys holds no index without bound. Called with `_compiling` held."""
         while len(self._compiles) > self.CACHED:
-            self._let_go(self._compiles.popitem(last=False)[0])
+            reserved, produced = self._compiles.popitem(last=False)
+            self._flying.discard(produced)
+            self._let_go(reserved)
         while len(self._kept) > 2 * self.CACHED:
             self._kept.pop(next(iter(self._kept)))
 
-    def _let_go(self, reserved: tuple[Hashable, tuple]) -> None:
+    def _let_go(self, reserved: tuple) -> None:
         """Let go of what the compile `reserved` kept (`_Kept.reserved`), under every key reaching it. Called
         with `_compiling` held."""
         for key in [key for key, kept in self._kept.items()
@@ -1461,16 +1458,20 @@ class OuterProgram:
         with _ran(self, executable, args, kwargs):
             return communicators.called(executable, call)
 
-    def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Produced[_Kept | None], bool]:
+    def _reserved(self, key: tuple, seen: tuple[_Kept, ...]) -> tuple[Produced[_Kept | None], bool]:
         """Reserve a compile once. Existing callers share its future until release or invalidation, and one
-        that waits on it waits on the work behind the steps that owns it (`admission.Behind`). Called with
-        interrupts held, by an owner whose release of it is armed (`_kept_for`, `_together`)."""
+        that waits on it waits on the work behind the steps that owns it (`admission.Behind`); a miss where
+        the variants its caller found none holding in (`seen`) moved since. Called with interrupts held, by
+        an owner whose release of it is armed (`_kept_for`, `_together`)."""
         from dew.nn.kernels import admission
 
         while True:
             with self._compiling:
                 if (pending := self._compiles.get(key)) is None:
+                    if self._kept.get(key[0], ()) is not seen:
+                        return Produced.settled(None), False
                     pending = self._compiles[key] = admission.reserved()
+                    self._flying.add(pending)
                     self._bounded()  # One bound over every compile it keeps, never letting this one go.
                     return pending, True
                 self._compiles.move_to_end(key)
@@ -1480,16 +1481,17 @@ class OuterProgram:
             with self._compiling:
                 if self._compiles.get(key) is pending:
                     self._compiles.pop(key)
-                    self._let_go(key)
 
     def _kept_for(self, key: Hashable, args: tuple, kwargs: dict, snapshot: tuple) -> _Kept:
         """What a call of `key` under `snapshot` runs, compiled where nothing is (`compiled`) by the caller
         owning its reservation (`_reserved`), reserved with interrupts held: its compile let in, a failure
         there letting the reservation go, and its settling held whole (row 20854's review)."""
         while True:
+            if (kept := _holding(seen := self._kept.get(key, ()), snapshot)) is not None:
+                return kept
             reserved = key, snapshot
             with interrupts_held():
-                pending, owner = self._reserved(reserved)
+                pending, owner = self._reserved(reserved, seen)
                 if owner:
                     try:
                         executable, digest, settled = interrupts_let_compiling(
@@ -1534,7 +1536,7 @@ class OuterProgram:
         relowered.append((fresh, relowering, refused, reads))
         return relowering
 
-    def _together(self, together: _Batch, key: tuple[Hashable, tuple], args: tuple, kwargs: dict, enter,
+    def _together(self, together: _Batch, key: tuple, args: tuple, kwargs: dict, enter,
                   collected: _Collection | None = None):
         """Warm one executable per signature and set of trace facts. An earlier invocation still
         needs its own result if a later one observes different facts under the same signature."""
@@ -1559,7 +1561,9 @@ class OuterProgram:
         with interrupts_held():
             try:
                 if not variants:
-                    pending, owner = self._reserved(key)
+                    found = _holding(seen := self._kept.get(key[0], ()), key[1])
+                    pending, owner = (self._reserved(key, seen) if found is None
+                                      else (Produced.settled(found), False))
                     if not owner:
                         if pending.done() and pending.exception() is None:
                             kept = pending.result()
@@ -1584,6 +1588,7 @@ class OuterProgram:
                         with self._compiling:
                             if any(self._compiles.get(key) is call.pending for call in variants):
                                 self._compiles[key] = pending
+                                self._flying.add(pending)
                     if held is not None:
                         if collected is not None:
                             held.collectors[id(collected)] = collected
@@ -1603,33 +1608,28 @@ class OuterProgram:
                 raise
             return outputs, pending, None
 
-    def _settle(self, reserved: tuple[Hashable, tuple], pending: Produced[_Kept | None],
-                executable: jax.stages.Compiled, settled: _Accepted,
-                args: tuple, kwargs: dict, digest: str | None = None) -> _Kept:
-        """Publish only under the refusal snapshot and facts of the lowering the compiler accepted.
-        If its snapshot changed, tell waiters to resolve in their own context. Later calls replay
-        the accepted trace's facts."""
+    def _settle(self, reserved: tuple, pending: Produced[_Kept | None], executable: jax.stages.Compiled,
+                settled: _Accepted, args: tuple, kwargs: dict, digest: str | None = None) -> _Kept:
+        """Publish only under the refusal snapshot and facts of the lowering the compiler accepted, as the
+        variant it is: beside one traced under other answers (`_kept_under`), not over it. If its snapshot
+        changed, tell waiters to resolve in their own context. Later calls replay its trace's facts."""
         fresh, refused, reads, outputs = settled
         if fresh is not None and (held := self._held_key(args, kwargs)) is not None:
             self._validated(held, fresh)
         key = reserved[0]
-        accepted = (key, refused)
+        accepted = (key, refused, _facts.recorded(_apart(reads)[1]))
         kept = _Kept(executable, reads, refused, accepted, outputs, digest)
         with interrupts_held(), self._compiling:
-            # Release can retire this reservation while XLA is running. Finish for its waiters
-            # without publishing over a subsequent compile of the same signature.
-            owns = self._compiles.get(reserved) is pending
-            if owns and accepted != reserved:
+            # Release can retire this compile while XLA is running (`_flying`). Finish for its waiters
+            # without publishing, nor over a variant settled alike.
+            if self._compiles.get(reserved) is pending:
                 del self._compiles[reserved]
-                owns = accepted not in self._compiles
-                if owns:
-                    self._compiles[accepted] = Produced.settled(kept)
-            if owns:
+            if pending in self._flying and accepted not in self._compiles:
+                self._compiles[accepted] = Produced.settled(kept)
                 self._kept_under(key, kept)
                 self._bounded()
-        # A moved reservation completed normally, but only matches the new key. Wake
-        # its waiters with a miss so each looks up the snapshot in its own scope.
-        pending.set_result(kept if accepted == reserved else None)
+            self._flying.discard(pending)
+        pending.set_result(kept if accepted[:2] == reserved else None)
         return kept
 
     def keeps(self) -> bool:
@@ -1667,8 +1667,7 @@ class OuterProgram:
                 if kept.executable is executable:
                     kept.executable = replacement
 
-    def _released(self, key: tuple[Hashable, tuple], pending: Produced[_Kept | None],
-                  failure: BaseException) -> None:
+    def _released(self, key: tuple, pending: Produced[_Kept | None], failure: BaseException) -> None:
         """Fail the compile reserved under `key` (`_reserved`: a call's key and the refusals it began under),
         the program keeping none; one settled (`_settle`, done) is committed, and left as it is."""
         with interrupts_held():
@@ -1677,6 +1676,7 @@ class OuterProgram:
             with self._compiling:
                 if self._compiles.get(key) is pending:
                     del self._compiles[key]
+                self._flying.discard(pending)
             pending.set_exception(failure)
 
     def compiled(self, *args, **kwargs) -> jax.stages.Compiled:

@@ -392,7 +392,8 @@ def compiles_cuda() -> bool:
     process opens no TPU (`opens_tpu`, whose libtpu reads no flag of XLA's GPU compiler), whatever else it
     opens: XLA's CUDA backend, the CPU alone, or Rime's PJRT plugin, each of which compiles for compile-only
     CUDA GPUs (a step compiled ahead on a CPU host, `compile_programs`, for the GPU a run loads it on;
-    row 21720). A Rime build's keys state none of XLA's GPU flags (`dew.training.ahead.xla_cuda`)."""
+    row 21720). A Rime build's keys state none of XLA's GPU flags
+    (`dew.nn.kernels.generation.target_flags`)."""
     return cuda_plugin() and not opens_tpu()
 
 

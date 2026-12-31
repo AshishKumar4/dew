@@ -348,7 +348,8 @@ def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | No
 
 def answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]]:
     """Each fact of `reads` (a `recording`'s) by its question with what it answers now: where a value made
-    under other answers is held apart (`dew._cache.holding`), and held still where these are `recorded`'s."""
+    under other answers is held apart (`dew._cache.holding`, a program's compiles), and held still where these
+    are `recorded`'s."""
     return frozenset((question, typed(asked())) for question, (asked, _) in copied(reads).items())
 
 

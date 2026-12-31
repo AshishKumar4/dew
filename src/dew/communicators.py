@@ -640,10 +640,12 @@ def joined(barrier: Callable[[], None]) -> None:
     if sizing is None:
         barrier()
         return
-    devices = jax.local_devices()
+    # CUDA's, the devices its NCCL communicators join, not the default backend's (a CPU selected first).
+    devices = jax.local_devices(backend="cuda")
     before = _free(devices)
     barrier()
-    hold(_RESIDENT.joined(sizing, _assignment(jax.devices()), jax.process_count(), before, _free(devices)))
+    hold(_RESIDENT.joined(sizing, _assignment(jax.devices("cuda")), jax.process_count(), before,
+                          _free(devices)))
 
 
 def collectives_kept(fingerprint: bytes, gpus: tuple[int, ...],
@@ -852,7 +854,8 @@ def measure(selected: str) -> dict:
     # The GPUs its parent's JAX selects (`_child`), selected before the backend opens.
     jax.config.update("jax_cuda_visible_devices", selected or _pool.ALL_GPUS)
     before = {index: gpu_free_bytes(index) or 0 for index in local_gpus() or ()}
-    devices = jax.local_devices()
+    # CUDA's, whatever backend its parent's selection opens first (`jax_platforms="cpu,cuda"`; row 21742).
+    devices = jax.local_devices(backend="cuda")
 
     def held_now() -> dict[int, tuple[int, int]]:
         return {device.local_hardware_id: (gpu_free_bytes(device.local_hardware_id) or 0,
