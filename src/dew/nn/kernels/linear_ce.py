@@ -287,7 +287,7 @@ def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array
     cotangent = gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=stored, epilogue=epilogue)
     d_logits = cotangent.astype(jnp.bfloat16)
     d_states = gemm.gemm(d_logits, matrix, None, out_dtype=jnp.float32)
-    d_matrix = gemm.gemm_t(d_logits, states, None, out_dtype=jnp.float32)[0]
+    d_matrix = gemm.gemm_t(d_logits, states, None, out_dtype=jnp.float32, derived=True)[0]
     d_bias = None if bias is None else jnp.sum(cotangent, axis=0)
     return d_states, d_matrix, d_bias
 

@@ -91,8 +91,10 @@ class GroupedCase:
     required: tuple[generation.Choice, ...] = ()
     """The stages its launch must run (`required`)."""
     derived: bool = False
-    """Whether a reverse pass asks for the product (`gemm`'s input gradients, every kernel gradient): a role
-    its dispatch carries, which a primal's product of the same orientation does not (`_rime_direction`)."""
+    """Whether a reverse pass asks for the product (`gemm`'s input gradients and kernel gradients, a stated
+    reverse's `gemm_t`): a role its dispatch carries, which a primal's product of the same orientation or kind
+    does not, a transposed product a caller asks for of its own (`gemm_t`'s `derived`) among them
+    (`_rime_direction`)."""
     explicit: bool = False
     """Whether the call or a reused `Route.forced` explicitly named Rime's GEMMs (`explicit=true` on
     `rime.gemm`, keeping plain BF16 products on Rime where auto defers to XLA)."""
@@ -127,7 +129,7 @@ class GroupedCase:
 _Need = selection.Requirement[GroupedCase]
 """A requirement of a `GroupedCase`."""
 
-SUPPORTS = (
+ADMITTED = (
     _Need('capability', lambda case: case.placed, "the kernels need a CUDA GPU of sm80 or later",
           row=INHERENT),
     _Need('placement', lambda case: case.whole,
@@ -136,15 +138,20 @@ SUPPORTS = (
     _Need('declaration', lambda case: case.explicit or not case.product.declared_alone,
           lambda case: f"{case.product.refusal}: the portable product computes the declaration",
           row='ledger 1295', kind='handoff'),
+)
+"""What every launch needs of a grouped product before it is any role's: a GPU that runs it, whole operands,
+and a declaration the call states for the kernels, one they refuse for the declaration alone
+(`Product.declared_alone`) a hand-off to the portable product where no call names them."""
+
+COMPUTED = (
     _Need('product', lambda case: case.product.refusal is None, lambda case: case.product.refusal or '',
           row='ledger 1295'),
     _Need('extents', lambda case: 0 not in case.extents, "the call has no rows, depth or width",
           row=INHERENT),
 )
-"""What every launch needs of a grouped product: a GPU that runs it, whole operands, a product the kernels
-compute exactly on the target (its declaration's refusal; one of the declaration alone,
-`Product.declared_alone`, a hand-off to the portable product where no call names the kernels), and some
-extent on each axis (a product of no rows, depth or width is XLA's program, its sum of nothing)."""
+"""What every launch needs of the product it computes: one the kernels compute exactly on the target (its
+declaration's refusal, a named call's raised), and some extent on each axis (a product of no rows, depth or
+width is XLA's program, its sum of nothing)."""
 
 
 def _drawn(case: GroupedCase) -> bool:
@@ -494,7 +501,10 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
 def _rime_direction(case: GroupedCase) -> bool:
     """A primal's product, or a derivative's Rime's GEMMs take (`GroupedCase.rime`): a reverse pass's other
     products (`GroupedCase.derived`, its dispatch's role) are the ordinary products' where a call names Rime,
-    as a vector's transpose is (`_drawn`); a primal's product Rime does not take still refuses."""
+    as a vector's transpose is (`_drawn`); a primal's product Rime does not take still refuses. Asked after
+    `ADMITTED` and before `COMPUTED` (`RIME`): an unnamed call's declaration hands it to the portable product
+    as that, whatever its role, and a named primal's refuses, a transposed product asked for of its own among
+    them (`gemm_t`'s `derived`)."""
     return not case.derived or isinstance(case.rime, RimeLaunch)
 
 
@@ -510,13 +520,15 @@ def product_cases(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_
     held = matrix.shape if matrix.ndim == 3 else (1, *matrix.shape)
     matrices = abstract(held)
     sizes = jax.ShapeDtypeStruct((matrices.shape[0],), jnp.int32)
+    # Each gradient a reverse pass's, as `gemm`'s reverse asks for it (`GroupedCase.derived`).
     calls = (gmm_call(rows, matrices, sizes, out_dtype=out_dtype, trans_rhs=False, interpret=False,
                       promoted=product.promoted, dense=dense),
              gmm_call(abstract((rows.shape[0], width)), matrices, sizes, out_dtype=rows.dtype,
                       trans_rhs=True, interpret=False, promoted=product.promoted, dense=dense),
              tgmm_call(rows, abstract((rows.shape[0], width)), sizes, out_dtype=matrix.dtype, interpret=False,
                        promoted=product.promoted, dense=dense))
-    forward, gradient, kernel = (grouped_case(*call, product=product, whole=whole) for call in calls)
+    forward, gradient, kernel = (grouped_case(*call, product=product, whole=whole, derived=derived)
+                                 for call, derived in zip(calls, (False, True, True), strict=True))
     return forward, gradient, kernel
 
 
@@ -563,10 +575,11 @@ APART = Apart()
 XLA = selection.Kernel[GroupedCase]('xla', (), generic=True, portable=True)
 
 RIME = selection.Kernel[GroupedCase]('rime', (
+    *ADMITTED,
     _Need('direction', _rime_direction,
           "a derivative Rime's GEMMs do not take (an input gradient reading its matrix the other way, a "
           "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
-    *SUPPORTS,
+    *COMPUTED,
     _Need('program', lambda case: not isinstance(case.programs, str),
           lambda case: f"a hook Rime's element programs do not say: {case.programs}", row='ledger 19967'),
     selection.analysed('rime', lambda case: None if isinstance(case.rime, RimeLaunch) else case.rime,
@@ -618,7 +631,8 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
                  explicit: bool | None = None) -> GroupedCase:
     """The `GroupedCase` of `launches` called with `arguments` and `options` (`gmm_call`, `tgmm_call`), its
     kind of call as they state it: a kernel gradient (exactly summed or not) from `tgmm_call`'s, an input
-    gradient or a forward from `gmm_call`'s, dense or grouped; and whether a GPU kernel runs on its target
+    gradient or a forward from `gmm_call`'s, dense or grouped, a reverse pass's where `derived` whatever its
+    kind (`GroupedCase.derived`); and whether a GPU kernel runs on its target
     (`placed`: a CUDA GPU's from compute capability 8.0, never a CPU's, which interprets a GPU's only as the
     GPU it states, `generation.assumed`)."""
     gradient = launches is _TGMMS
@@ -647,7 +661,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
     named = selection.forced(generation.Choice.GROUPED_MATMUL) == RIME.name if explicit is None else explicit
     return GroupedCase(placed, whole, product, target, kind, (rows, depth, width), paired=paired or beside,
                        groups=arguments[2].shape[0], stated=(arguments, options), required=required(stages),
-                       derived=derived or gradient, explicit=named)
+                       derived=derived, explicit=named)
 
 
 def route_scope(selected: generation.Route | None):

@@ -278,7 +278,7 @@ def _gradients_refusal(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct,
         call = grouped_matmul.tgmm_call(lhs, jax.ShapeDtypeStruct((lhs.shape[0], width), dtype), sizes,
                                         out_dtype=dtype, interpret=False, promoted=product.promoted,
                                         dense=True)
-        case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
+        case = grouped_matmul.grouped_case(*call, product=product, whole=whole, derived=True)
         if (refused := _untaken(_route(case), what)) is not None:
             return refused
     return None
