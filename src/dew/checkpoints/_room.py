@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import json
 import logging
 import os
 import select
@@ -61,6 +62,7 @@ from dew._interrupts import HEARD, interrupts_firm, interrupts_held, interrupts_
 from dew._records import JSON, integer, listed
 from dew._waits import Notice
 from dew.checkpoints._payloads import RESUME
+from dew.checkpoints._run_record import RUN_FILE, identified, run_record
 from dew.checkpoints._step_files import FROZEN_STORE
 from dew.checkpoints._step_records import UnsharedDirectory, _check_shared
 from dew.checkpoints.submesh import unique_shards
@@ -641,13 +643,45 @@ def _waiting(checkpoints: Checkpoints, step: int, fault: Fault, seconds: float) 
 
 def rescued(checkpoints: Checkpoints, directory: str, say: Callable[[str], None]) -> None:
     """The run's checkpoints moved to `directory` for its last save (`waited`), the store's manager let go
-    (`reopened`), so the save opens the store there, the directory checked as every store's is."""
+    (`reopened`), so the save opens the store there, the directory checked as every store's is, and writes
+    the run's own record there (`_run_record.identified`, a configured run's carried); none where the
+    directory stands as another run's (`_foreign`), which process 0 reads and tells every process, or its
+    read fails (`maintained`): said, and the save tried where it was (row 21683: a configured run's last step
+    went under a record of a run defined in Python, or beside another run's steps)."""
     from dew.checkpoints import location
 
     moved = str(location(directory))
+    try:
+        foreign = agreed_from_process_zero("a rescue's directory read", lambda: _foreign(checkpoints, moved))
+    except Exception as unread:
+        maintained(checkpoints, f"a read of the rescue directory {moved}", unread)
+        return
+    if foreign is not None:
+        say(f"The run's last checkpoint does not go to {moved}, which {foreign}: it stays for "
+            f"{checkpoints.directory}; name an empty directory, or one of this run's own")
+        return
     say(f"The run's last checkpoint goes to {moved} in place of {checkpoints.directory}")
     reopened(checkpoints)
     checkpoints.directory = moved
+
+
+def _foreign(checkpoints: Checkpoints, directory: str) -> str | None:
+    """What makes `directory` another run's, which a rescue never writes into (`rescued`): a run record
+    (`RUN_FILE`) other than the one this run writes (`run_record`), or committed steps no
+    configured run's record of this run's stands beside; None where it holds neither, absent, empty or this
+    run's own."""
+    root = epath.Path(directory)
+    if not root.exists():
+        return None
+    path = root / RUN_FILE
+    record = json.loads(path.read_text()) if path.exists() else None
+    if record is not None and record != run_record(checkpoints):
+        return f"holds another run's record ({RUN_FILE})"
+    steps = sorted(int(entry.name) for entry in root.iterdir()
+                   if entry.name.isdigit() and ocp.utils.is_checkpoint_finalized(entry))
+    if steps and (record is None or checkpoints._run_record is None):
+        return f"holds the checkpoints of steps {steps}, which no record of this run's owns"
+    return None
 
 
 @contextlib.contextmanager
@@ -690,7 +724,7 @@ def preflight(checkpoints: Checkpoints) -> None:
     check otherwise, warned on every process with what fixes it, as every fault of the checkpoints' upkeep
     is (`maintained`), and the run trains on, each save skipped until the directory is fixed; each process
     reading it through an NFS mount that caches lookups warned of (row 21655: found at the first save, two
-    hours in)."""
+    hours in). A configured run's record is written then (`Checkpoints.hold_run`)."""
     failed, warnings = None, []
     try:
         warnings = _check_shared(checkpoints.directory)
@@ -702,6 +736,13 @@ def preflight(checkpoints: Checkpoints) -> None:
                      "it cannot write is skipped until that is fixed", checkpoints.directory, fault.said())
     for warning in warnings:
         _log.warning("%s", warning)
+    if checkpoints._run_record is not None:
+        # A configured run's record, past the check, as every upkeep's write: one its storage fails is said,
+        # and the run's first save there writes it (`Checkpoints.hold_run`; row 21680).
+        try:
+            by_owner("the run's record written", lambda: identified(checkpoints))
+        except Exception as unwritten:
+            maintained(checkpoints, "the run's record", unwritten)
 
 
 def holds(checkpoints: Checkpoints, size: int) -> bool:

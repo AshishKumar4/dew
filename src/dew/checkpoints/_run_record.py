@@ -1,0 +1,58 @@
+"""The record at the root of every run directory that makes it a run (`RUN_FILE`), and its write: a configured
+run's own (`Checkpoints.hold_run`), else `PYTHON_RUN` for a run defined in Python."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
+import jax
+from etils import epath
+
+from dew._files import write_atomically
+from dew._records import JSON
+
+if TYPE_CHECKING:
+    from dew.checkpoints import Checkpoints
+
+RUN_FILE = "run.json"
+"""The one file at the root of every run directory, beside its steps, that
+makes it a run: what `dew.pipeline` looks for, locally and on the Hub, and
+what `dew.io.publish` ships with a step. A run built from a config holds the
+class record `RunConfig.save` writes, which rebuilds it; a run defined in
+Python holds `PYTHON_RUN`, which its first checkpoint writes."""
+
+PYTHON_RUN: dict[str, JSON] = {
+    "rebuildable": False,
+    "defined": "in Python, without a recorded RunConfig: each checkpoint records the inference "
+               "declaration it loads by, and no record rebuilds the run. A run built as a "
+               "dew.config.RunConfig in Python, and trained by its run(), writes a run.json that rebuilds it "
+               "(docs/recipes.md, Python experiments)",
+}
+"""The root record of a run defined in Python (`RUN_FILE`), beside which the trainer's checkpoints say
+why its record cannot rebuild it (`Checkpoints.python_run`)."""
+
+
+def run_record(checkpoints: Checkpoints) -> dict[str, JSON]:
+    """The record the run `checkpoints` keep writes at its root (`RUN_FILE`): a configured run's own
+    (`Checkpoints.hold_run`), else `PYTHON_RUN`, with why the run is not rebuildable
+    (`Checkpoints.python_run`)."""
+    if checkpoints._run_record is not None:
+        return checkpoints._run_record
+    return {**PYTHON_RUN, "reasons": list(checkpoints._reasons)}
+
+
+def identified(checkpoints: Checkpoints) -> None:
+    """The run's record (`run_record`) written at the root of `checkpoints`'s directory by process 0: a
+    configured run's once in each directory the run saves to, in place of any there; `PYTHON_RUN` unless a
+    run record is already there."""
+    root = epath.Path(checkpoints.directory)
+    if jax.process_index() != 0 or checkpoints._recorded == checkpoints.directory:
+        return
+    held = checkpoints._run_record is not None
+    if not held and (root / RUN_FILE).exists():
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    write_atomically(root / RUN_FILE, json.dumps(run_record(checkpoints), indent=2, sort_keys=True))
+    if held:
+        checkpoints._recorded = checkpoints.directory

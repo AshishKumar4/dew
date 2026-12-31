@@ -140,6 +140,7 @@ from dew.checkpoints._replicas import (
     _zeros,
 )
 from dew.checkpoints._room import Deletion, Room, cleared, deletion_settled, landed, maintained, need, written
+from dew.checkpoints._run_record import PYTHON_RUN as PYTHON_RUN, RUN_FILE as RUN_FILE, identified
 from dew.checkpoints._state_trees import (
     DELTA_ENCODING,
     TreePath,
@@ -227,25 +228,9 @@ type StateLeaf = (jax.Array | np.ndarray | Variables | optax.OptState
 Resume = Literal["auto", "require", "never"]
 """Whether a run continues its directory's latest checkpoint (`Checkpoints.resumed`)."""
 
-RUN_FILE = "run.json"
 COOLDOWN_FILE = "cooldown.json"
 """The cooldown branch a run began at a step and has not finished (`Checkpoints.cooldown`), kept beside
 the step's checkpoint, which it outlives: a resume from that step runs it first."""
-"""The one file at the root of every run directory, beside its steps, that
-makes it a run: what `dew.pipeline` looks for, locally and on the Hub, and
-what `dew.io.publish` ships with a step. A run built from a config holds the
-class record `RunConfig.save` writes, which rebuilds it; a run defined in
-Python holds `PYTHON_RUN`, which its first checkpoint writes."""
-
-PYTHON_RUN: dict[str, JSON] = {
-    "rebuildable": False,
-    "defined": "in Python, without a recorded RunConfig: each checkpoint records the inference "
-               "declaration it loads by, and no record rebuilds the run. A run built as a "
-               "dew.config.RunConfig in Python, and trained by its run(), writes a run.json that rebuilds it "
-               "(docs/recipes.md, Python experiments)",
-}
-"""The root record of a run defined in Python (`RUN_FILE`), beside which the trainer's checkpoints say
-why its record cannot rebuild it (`Checkpoints.python_run`)."""
 
 
 def location(directory: str) -> epath.Path:
@@ -822,8 +807,11 @@ class Checkpoints:
         self._deleting: tuple[Deletion | None, frozenset[int]] | None = None
         self.local_directory = None if local_directory is None else str(location(local_directory))
         self.local_every = local_every
-        # Why the run these checkpoints keep has no record that rebuilds it (`python_run`).
+        # Why the run these checkpoints keep has no record that rebuilds it (`python_run`); a configured run's
+        # own record, held, and the directory process 0 last wrote it in (`hold_run`).
         self._reasons: tuple[str, ...] = ()
+        self._run_record: dict[str, JSON] | None = None
+        self._recorded: str | None = None
         self._manager = None
         self._local_manager = None
         self._profile_snapshots: set[int] = set()
@@ -853,13 +841,14 @@ class Checkpoints:
                     if rank.score is not None and self._rank_active(dataclasses.asdict(rank))]
         if not eligible:
             return ()
-        store = self._open()
-        if self._pending is not None and not store.is_saving_in_progress():
-            self._pending = None
-        retained = {checkpoint.step: checkpoint for checkpoint in self.kept()}
-        if self._pending is not None and (entry := self._known(self._pending)) is not None:
-            retained.setdefault(self._pending,
-                                _kept(self._pending, entry.metrics, entry.custom, entry.payloads))
+        try:
+            retained = agreed("the steps a ranking ranks against read", self._ranked_against)
+        except Exception as unread:
+            # Its storage failing, each score a candidate, ranked by the save's own retention once the store
+            # reads again (row 21681: a store a skip had let go was opened here, past every recovery, and a
+            # storage still down ended the run).
+            maintained(self, "a ranking's read of the steps kept", unread)
+            return tuple(eligible)
         candidates = []
         for rank in eligible:
             assert rank.score is not None
@@ -870,6 +859,17 @@ class Checkpoints:
             if len(held) < rank.top or rank.score < held[rank.top - 1]:
                 candidates.append(rank)
         return tuple(candidates)
+
+    def _ranked_against(self) -> dict[int, Kept]:
+        """The retained steps a score ranks against (`_candidates`), the save in flight among them."""
+        store = self._open()
+        if self._pending is not None and not store.is_saving_in_progress():
+            self._pending = None
+        retained = {checkpoint.step: checkpoint for checkpoint in self.kept()}
+        if self._pending is not None and (entry := self._known(self._pending)) is not None:
+            retained.setdefault(self._pending,
+                                _kept(self._pending, entry.metrics, entry.custom, entry.payloads))
+        return retained
 
     def would_keep(self, ranking: Ranking | Sequence[Ranking]) -> bool:
         """Return whether an evaluation would enter the best-K set of any of its trackers."""
@@ -928,14 +928,12 @@ class Checkpoints:
         names them from its own fields) and `RunConfig.read` shows."""
         self._reasons = tuple(reasons)
 
-    def _identify_run(self) -> None:
-        """Write `PYTHON_RUN`, with why the run is not rebuildable (`python_run`), at the run's root unless a
-        run record is already there (`RUN_FILE`), as a config's run writes its own before it trains."""
-        root = epath.Path(self.directory)
-        if jax.process_index() == 0 and not (root / RUN_FILE).exists():
-            root.mkdir(parents=True, exist_ok=True)
-            record = {**PYTHON_RUN, "reasons": list(self._reasons)}
-            write_atomically(root / RUN_FILE, json.dumps(record, indent=2, sort_keys=True))
+    def hold_run(self, record: Mapping[str, JSON]) -> None:
+        """Hold `record`, a configured run's (`dew.config.RunConfig.record`), as the record at the run's root
+        (`RUN_FILE`) in place of any there: written as its fit starts, past its directory's check
+        (`_room.preflight`), else at its first save in each directory it saves to, a fault of that save
+        (`_run_record.identified`; row 21680: written before that check, it ended a fresh run)."""
+        self._run_record, self._recorded = json.loads(json.dumps(record)), None
 
     def cooldown(self, step: int) -> Mapping[str, object] | None:
         """The cooldown branch the run began at `step` and has not finished, as it was resolved there
@@ -1337,18 +1335,26 @@ class Checkpoints:
             snapshot = self._stage_item(step, state, saved, share, rollout, _laid, weights_only=weights_only)
             # The form the state is held in, its own (`TrainState.form`), however its save was reached.
             rows, apart = laid_out(state)
-        persistent = self._open()
         # The save in flight before it settled first (`_room.landed`), as Orbax's own save would raise its
-        # failure where it waits for it.
+        # failure where it waits for it, and the store opened past it: a settle that skips it lets the store's
+        # manager go (`_room.reopened`), which this save opens anew (row 21682: the manager opened first was
+        # closed under the save, which then wrote to it).
         landed(self)
+        persistent = self._open()
         self._project()
         if isinstance(state, Mapping):
             profiles, state_tree, frozen, paths, deltas, profile_deltas = None, snapshot.tree, {}, {}, {}, {}
             payloads = {ONE_ITEM: state_tree}
         else:
-            self._identify_run()
-            # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
-            self._hold(artifact, tokenizer)
+            def beside() -> None:
+                identified(self)
+                # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
+                self._hold(artifact, tokenizer)
+
+            # Process 0's writes beside the step, agreed before the frozen store's sweep, so one its storage
+            # fails meets every process at one agreement, a fault of the save (row 21679: process 0 failed
+            # them alone, met its peers' sweep with its fault, and the pool's rounds crossed).
+            agreed("the run's record and held sources written", beside)
             profiles = None if weights_only else _profiles_at(snapshot.tree)
             held, frozen, paths = self._frozen(snapshot.tree, apart, frozen_ema=_laid.frozen_ema, rows=rows)
             state_tree, deltas, profile_deltas = (

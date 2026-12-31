@@ -21,6 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import orbax.checkpoint as ocp
 import pytest
 from affine_run import BATCH, Counting, Regression
 from etils import epath
@@ -37,6 +38,7 @@ from room_support import (
     local_commits,
     nospace,
     quota,
+    Unreachable,
     scheduled,
     uncommitted,
     wrapped,
@@ -194,7 +196,7 @@ def test_a_full_disk_deletes_only_the_older_steps_its_stored_save_needs(tmp_path
     assert making.committed() == [2, 3, 4]
 
 
-@pytest.mark.parametrize("after", ["wait", "close", "save", "scored", "retried", "pinned"])
+@pytest.mark.parametrize("after", ["wait", "close", "save", "scored", "retried", "pinned", "reopened"])
 def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits_for_it(tmp_path, after):
     """A save whose asynchronous write lands short of room (`Landing`), its checkpointer's `faults`
     "continue": whichever wait meets it, the run's, a close's, the next save's or that of a score published
@@ -203,8 +205,11 @@ def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits
     last outcome says (row 17194: a close, a projection and a next save met it in Orbax's own wait and
     raised; row 17178: a score named the absent step). A save of pinned-host arrays, which lands before it
     returns, meets it in its own wait and skips it alike (row 17295: it raised, and the next wait read the
-    write Orbax had failed as landed)."""
-    checkpoints = Landing(str(tmp_path / "run"), {2}, keep=10)
+    write Orbax had failed as landed). One landing with an I/O error, met by the next save, lets the store's
+    manager go, and that save lands through the one it opens anew (row 21682: the save had opened the store
+    before it met the landing, and wrote to the manager the landing closed)."""
+    failure = _io_error if after == "reopened" else nospace
+    checkpoints = Landing(str(tmp_path / "run"), {2}, failure=failure, keep=10)
     tree = {"x": np.arange(4.0, dtype=np.float32)}
     checkpoints.save(1, tree)
     checkpoints.wait()
@@ -219,7 +224,7 @@ def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits
         checkpoints.wait()
     elif after == "close":
         checkpoints.close()
-    elif after == "save":
+    elif after in ("save", "reopened"):
         checkpoints.save(3, tree)
         checkpoints.wait()
     elif after == "scored":
@@ -231,7 +236,8 @@ def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits
         checkpoints.scored(2, {"loss": 1.0})
         assert {kept.step: dict(kept.metrics) for kept in checkpoints.kept()}[2]["loss"] == 1.0
     assert checkpoints.skipped == [2]
-    assert checkpoints.committed() == ([1, 3] if after == "save" else [1, 2] if after == "retried" else [1])
+    saved_again = [1, 3] if after in ("save", "reopened") else [1, 2] if after == "retried" else [1]
+    assert checkpoints.committed() == saved_again
 
 
 def test_a_preempted_run_writes_its_stop_step_again_where_its_save_landed_short_of_room(tmp_path):
@@ -1034,6 +1040,81 @@ def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1
     assert checkpoints.committed() == [2, 4] and checkpoints.skipped == []
 
 
+def test_a_ranked_evaluation_whose_store_will_not_open_past_a_skipped_save_ranks_by_the_next_save(tmp_path):
+    """A run ranking its saves by a validation split, step 2's save failing with an I/O error, which lets the
+    store's manager go (`_room.reopened`), and the store failing to open again as step 4's evaluation ranks
+    its score: that read is said, the score a candidate its save's own retention ranks, and the run saves
+    steps 4 and 5 and ends (row 21681: the ranking opened the store past every recovery, and ended the
+    run)."""
+    from test_checkpoint_ranking import trained
+
+    made: list[Unreachable] = []
+
+    def store(directory: str, keep: int) -> Unreachable:
+        made.append(Unreachable(directory, scheduled({2: 1}), _io_error, keep=keep))
+        return made[-1]
+
+    ran = trained(tmp_path / "run", 10, store=store, checkpoint_every=2, best="far/loss")
+    (checkpoints,) = made
+    assert (int(ran.state.step), checkpoints.refused, checkpoints.unopened) == (5, [2], [2])
+    assert (checkpoints.skipped, checkpoints.committed()) == ([2], [4, 5])
+
+
+@pytest.mark.parametrize("rescue", ["empty", "foreign"])
+def test_a_configured_runs_rescued_last_save_carries_its_record_and_never_enters_another_runs(
+        tmp_path, monkeypatch, rescue):
+    """A configured run whose directory's storage fails every save, its last save rescued into the directory
+    `DEW_CHECKPOINT_RESCUE_DIR` names: an empty one takes the save under the run's own record, which rebuilds
+    the run; one another run's record stands in is refused and left as it was, and the run's last save,
+    never taken, raises its storage's failure past the run's wait (row 21683: the rescue wrote a record of a
+    run defined in Python, which no load rebuilds, or wrote the step into the other run)."""
+    runs, moved = tmp_path / "runs", tmp_path / rescue
+    config = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=2, checkpoint_every=2,
+                                             log_every=1, eval_every=None, checkpoint_wait=1.0))
+    other = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=7))
+    if rescue == "foreign":
+        other.save(str(moved))
+    saving = ocp.CheckpointManager.save
+
+    def failing(manager, step, *given, **asked):
+        if Path(str(manager.directory)).parent == runs:
+            raise OSError(errno.EIO, f"Input/output error writing step {step}")
+        return saving(manager, step, *given, **asked)
+
+    monkeypatch.setattr(ocp.CheckpointManager, "save", failing)
+    monkeypatch.setenv("DEW_CHECKPOINT_RESCUE_DIR", str(moved))
+    if rescue == "foreign":
+        with pytest.raises(OSError):
+            config.train(Regression(), Loader(lambda partition: Counting(), None, None, BATCH), name="run")
+        assert RunConfig.load(str(moved)).trainer.steps == 7 and sorted(os.listdir(moved)) == ["run.json"]
+        return
+    state = config.train(Regression(), Loader(lambda partition: Counting(), None, None, BATCH), name="run")
+    assert int(state.step) == 2 and committed_steps(moved) == [2]
+    assert RunConfig.load(str(moved)).trainer.steps == 2
+
+
+def test_a_configured_run_whose_record_its_storage_fails_at_its_start_trains_and_writes_it_at_its_save(
+        tmp_path, monkeypatch):
+    """A fresh configured run whose directory's storage fails the write of its record as the run starts, once:
+    the run's start says it and trains on, and its first save writes the record and lands, the record one
+    that rebuilds the run (row 21680: the record was written before the fit's check of its directory, and its
+    failure ended the run before that check said anything)."""
+    runs, replace, failed = tmp_path / "runs", os.replace, []
+
+    def replacing(source, target, *given, **asked):
+        if Path(target).name == "run.json" and not failed:
+            failed.append(target)
+            raise OSError(errno.EIO, f"Input/output error writing {target}")
+        return replace(source, target, *given, **asked)
+
+    monkeypatch.setattr(os, "replace", replacing)
+    config = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=2, checkpoint_every=1,
+                                             log_every=1, eval_every=None))
+    state = config.train(Regression(), Loader(lambda partition: Counting(), None, None, BATCH), name="run")
+    assert int(state.step) == 2 and len(failed) == 1 and committed_steps(runs / "run") == [1, 2]
+    assert RunConfig.load(str(runs / "run")).trainer.steps == 2
+
+
 def test_a_runs_last_save_its_storage_never_takes_writes_its_local_copy_then_raises(tmp_path):
     """A run's last save its storage fails past the run's wait (none, here): the run writes its local copy of
     the last step, so the weights it trained stand on its host's disk, and then raises its storage's own
@@ -1185,6 +1266,17 @@ def test_a_pool_commits_a_save_each_process_wrote_in_time_by_its_own_clock(tmp_p
                              ("late_commit_write", tmp_path / "late", 2, flags), timeout=240)
     assert all((report["committed"], report["steps"]) == ([1, 2, 3, 4, 5, 6], 6) for report in skewed), skewed
     assert all((report["committed"], report["steps"]) == ([1, 2, 4, 5, 6], 6) for report in late), late
+
+
+@pytest.mark.distributed
+def test_a_pool_whose_storage_owner_cannot_write_the_runs_record_skips_that_save_and_saves_on(tmp_path):
+    """Two processes on one shared directory where process 0's write of the run's record beside its first save
+    fails with an I/O error: both skip that save alike, its cause said, write the record at the next save,
+    which lands, and train to the run's end (row 21679: process 0 failed alone before the frozen store's
+    sweep, met its peer's sweep with its fault, and the pool's rounds crossed)."""
+    reports = run_pool("unrecorded_run", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    expected = {"skipped": [1], "committed": [2, 3, 4], "steps": 4, "causes": ["OSError"], "recorded": True}
+    assert reports == [expected] * 2, reports
 
 
 @pytest.mark.distributed

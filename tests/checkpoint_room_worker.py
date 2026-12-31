@@ -420,6 +420,34 @@ def unswept(args) -> dict:
             "causes": [skip.cause.split(":")[0] for skip in checkpoints.skips]}
 
 
+def unrecorded(args) -> dict:
+    """Two processes' fit saving every step into one shared directory, where process 0's write of the run's
+    record beside its first save fails with an I/O error. Reports the steps each process skipped and what
+    each failed on, those the directory holds, the step the run ended at and whether the record stands."""
+    import os
+    from unittest import mock
+
+    import jax
+    from affine_run import Regression
+
+    from dew.checkpoints import RUN_FILE, Checkpoints
+
+    run, replace, failed = str(args.out.parent / "run"), os.replace, []
+
+    def replacing(source, target, *given, **asked):
+        if jax.process_index() == 0 and Path(target).name == RUN_FILE and not failed:
+            failed.append(str(target))
+            raise OSError(errno.EIO, f"Input/output error writing {target}")
+        return replace(source, target, *given, **asked)
+
+    checkpoints = Checkpoints(run, keep=10)
+    with mock.patch.object(os, "replace", replacing):
+        steps, _ = fitted(checkpoints, Regression(), steps=4)
+    return {"skipped": checkpoints.skipped, "committed": checkpoints.committed(), "steps": steps,
+            "causes": [skip.cause.split(":")[0] for skip in checkpoints.skips],
+            "recorded": (Path(run) / RUN_FILE).is_file()}
+
+
 def unclearable(args) -> dict:
     """Two processes saving every step of a fit into one shared directory where process 0 cannot delete
     what a save left: as its first projection clears what a killed save left (`unclearable_projection`), as
@@ -1305,7 +1333,8 @@ def reread_local(args) -> dict:
 
 
 MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_full": one_process_full,
-         "unswept_store": unswept, "undeleted_orphan": unswept, "late_plan": late_plan,
+         "unswept_store": unswept, "undeleted_orphan": unswept, "unrecorded_run": unrecorded,
+         "late_plan": late_plan,
          "late_plan_interrupted": late_plan, "late_read": late_plan,
          "replace_local": replace_local, "reread_local": reread_local,
          "first_local_full": first_local_full, "only_local_full": first_local_full,

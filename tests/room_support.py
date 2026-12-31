@@ -94,17 +94,19 @@ class Roomed(Checkpoints):
 
 
 class Landing(Roomed):
-    """Checkpoints whose persistent saves of the steps in `failing` write nothing and fail for room as they
-    land, once each: the failure Orbax raises from the wait that meets an asynchronous write short of room."""
+    """Checkpoints whose persistent saves of the steps in `failing` write nothing and fail as they land, once
+    each, for room or with `failure(step)`: the failure Orbax raises from the wait that meets an asynchronous
+    write its storage failed."""
 
-    def __init__(self, directory: str, failing: set[int], **options):
+    def __init__(self, directory: str, failing: set[int], *,
+                 failure: Callable[[int], BaseException] = nospace, **options):
         super().__init__(directory, **options)
-        self.failing, self._landing, self._waiting = set(failing), None, None
+        self.failing, self.failure, self._landing, self._waiting = set(failing), failure, None, None
 
     def _submit(self, persistent, step, payloads, scores, custom, held_apart):
         if step in self.failing:
             self.failing.discard(step)
-            self._landing = nospace(step)
+            self._landing = self.failure(step)
             return
         super()._submit(persistent, step, payloads, scores, custom, held_apart)
 
@@ -188,6 +190,23 @@ class Quoted(Roomed):
             self.refused.append(self._saving)
             raise self.failure(self._saving)
         super()._submit(persistent, step, payloads, scores, custom, held_apart)
+
+
+class Unreachable(Quoted):
+    """`Quoted` checkpoints whose store, let go by a save its storage refused, does not open the first time
+    it is opened again: a storage still down past the skip. Each step whose refusal it failed past is kept
+    in `unopened`."""
+
+    def __init__(self, directory: str, refuses: Callable[[int, int], bool],
+                 failure: Callable[[int], BaseException], **options):
+        super().__init__(directory, refuses, failure, **options)
+        self.unopened: list[int] = []
+
+    def _opened(self):
+        if self.refused and self.unopened[-1:] != self.refused[-1:]:
+            self.unopened.append(self.refused[-1])
+            raise self.failure(self.refused[-1])
+        return super()._opened()
 
 
 @contextlib.contextmanager
