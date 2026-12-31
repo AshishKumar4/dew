@@ -59,7 +59,7 @@ class LinearCECase:
     vocabulary), why Rime's planner on an SM declines that launch (`declined(sm, *local)`), the refusal Rime
     gives it where it is traced (`refusal`, `rows_dispatch.plan_refused`, asked once and only where the
     selector weighs it), None where it runs it, and the terms the head computes that Rime's loss does not
-    (`beyond`: an excluded column, a temperature, a column scale or a soft cap)."""
+    (`beyond`: an excluded column, a temperature, a column scale, a soft cap, or fp32 logits to store)."""
 
     dtype_ok: bool
     exact: bool
@@ -179,10 +179,13 @@ def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool, pla
                 and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype))
     launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best,
                                picked=form.picked)
+    # A launch stores its logits in its operands' dtype: a head's own only where they round to it (a bf16
+    # head's), never a wide head's fp32 sums (`OutputTable.wide`, row 21692).
+    stored = ("stored fp32 logits",) if logits and precision is not BF16_HEAD else ()
     case = LinearCECase(dtype_ok, dtype_ok and exact_products(precision, x.dtype),
                         None if plan is None else plan.local,
                         lambda sm, *local: rime.verdict(sm, launch, launch, *_abstract(*local)),
-                        form.beyond(bias_taken=bias is not None))
+                        form.beyond(bias_taken=bias is not None) + stored)
     return selection.decided(LINEAR_CE_OP, case)
 
 

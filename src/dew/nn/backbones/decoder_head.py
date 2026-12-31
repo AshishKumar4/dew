@@ -106,11 +106,13 @@ def bounds(decoder: CausalTransformer, states) -> HeadTerms:
 
 def head_logits(decoder: CausalTransformer, x):
     """The fp32 head over states past the continuum levels (`continuum_states`), or final states: its
-    scores (`head_scores`) under the final logit cap, in the run's output dtype."""
+    scores (`head_scores`) under the final logit cap, in the run's output dtype, a wide head's
+    (`CausalTransformer.wide_logits`) in at least fp32 whatever the run outputs (row 21693)."""
     logits, computed = _scored_logits(decoder, x)
     # Returned in the run's output dtype (`output_dtype`), past the fp32 gains, bias and cap.
+    dtype = output_dtype(computed if decoder.dtype is None else decoder.dtype)
     return capped_logits(logits, decoder.final_logit_softcap).astype(
-        output_dtype(computed if decoder.dtype is None else decoder.dtype))
+        jnp.promote_types(dtype, jnp.float32) if decoder.wide_logits else dtype)
 
 
 def head_scores(decoder: CausalTransformer, x) -> jax.Array:

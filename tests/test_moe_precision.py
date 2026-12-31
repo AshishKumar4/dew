@@ -332,6 +332,7 @@ def test_a_wide_head_reads_its_bf16_products_fp32_sums_wherever_it_is_read(tied)
     from flax import linen as nn
 
     from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.numerics import DTYPE_PRESETS, Numerics
     from dew.nn.protocols import OutputTable
     from dew.objectives.lm import chunked
 
@@ -368,6 +369,15 @@ def test_a_wide_head_reads_its_bf16_products_fp32_sums_wherever_it_is_read(tied)
                                  for given, head in heads)
         np.testing.assert_array_equal(losses, whole)
         assert jnp.any(narrow != losses)
+    # A run whose outputs are bf16 (`bf16-true`) reads a wide head's logits as their fp32 sums still, a narrow
+    # head's rounded (row 21693).
+    bf16_true = generation.run_precision(Numerics(DTYPE_PRESETS["bf16-true"]))
+    with jax.default_matmul_precision("default"), bf16_true:
+        wide, narrowed = (decoder.apply({"params": params}, states, method="head_logits")
+                          for decoder in (model, model.clone(wide_logits=False)))
+    assert isinstance(wide, jax.Array) and isinstance(narrowed, jax.Array)
+    assert (wide.dtype, narrowed.dtype) == (jnp.float32, jnp.bfloat16)
+    np.testing.assert_array_equal(wide, capped)
 
 
 def test_an_expert_layer_over_no_tokens_steps_to_no_rows():

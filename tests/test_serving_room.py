@@ -1103,6 +1103,12 @@ def test_prompts_in_a_forward_of_their_own_go_together_by_width_and_draw_at_once
     assert (2, 64, True) in {(size.rows, size.piece.width, size.alone) for size in sizes_run(odd)}
     assert_drawn_alone(tickets, lone, pair)
 
+    # A pool of pages too few for every row at capacity replays a preempted prompt wider than it began: a
+    # short prompt is whole at its own width as at its replay's, every count of it prepared at both.
+    paged = Server.from_task(lone, slots=8, capacity=128, cache=PagedKV(page_size=16, pages=32))
+    paged.prepare([60])
+    assert {size.rows for size in paged.programs.over.admits if size.piece.width == 64} == {1, 2, 4, 8}
+
     named = Server.from_task(lone, slots=8, capacity=128, admission=8, cache=DenseKV())
     tickets = submitted(named, requests)
     named.step()
