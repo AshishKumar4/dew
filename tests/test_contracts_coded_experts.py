@@ -866,13 +866,15 @@ def test_a_block_two_devices_hold_rounds_at_the_scale_its_largest_sets(owner, fo
         assert_rows_near(np.asarray(shared), np.asarray(whole), f'{owner}, {form} rows, {name}', scaled=1e-6)
 
 
-@pytest.mark.parametrize('scoped', [False, True], ids=['model', 'scope'])
-def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(scoped):
+@pytest.mark.parametrize('stated', ['model', 'scope', 'scope around a model rounding another'])
+def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(stated):
     """A parent reading some columns of a biased Linear held as FP8 codes gets those of its whole call, its
-    rows rounded, whether a model or a caller's scope states the rounding, by a launch over those columns
-    alone; and a recipe that takes the Linear is refused by that read as by the call."""
+    rows rounded, whether a model, a caller's scope or a scope around a model that rounds another Linear's
+    states the rounding, by a launch over those columns alone; and a recipe that takes the Linear is refused
+    by that read as by the call."""
     bank = _fp8_bank(np.random.default_rng(0xC01), 256, 256)
-    record = InputQuantization(sites=(('packed', 'fp8_rows'),), rows='fp8_128')
+    site, scoped = 'packed' if stated == 'model' else 'another', stated != 'model'
+    record = InputQuantization(sites=((site, 'fp8_rows'),), rows='fp8_128')
 
     class Reader(nn.Module):
         whole: bool = False
@@ -888,7 +890,8 @@ def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(scoped):
     variables = {QUANTIZATION: {'packed': {**marks, 'kernel': bank}},
                  'params': {'packed': {'bias': jnp.arange(256, dtype=jnp.bfloat16)}}}
 
-    apart, called = (each if scoped else record.apply(each) for each in (Reader(), Reader(whole=True)))
+    apart, called = (each if stated == 'scope' else record.apply(each)
+                     for each in (Reader(), Reader(whole=True)))
 
     def run(x, model, *roles):
         recipe = LowPrecision(recipe='nvfp4', roles=roles)

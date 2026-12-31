@@ -182,11 +182,13 @@ def intercepting(module: nn.Module | None = None) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class RowsInterceptor:
-    """A Flax method interceptor that tells what it makes of a Linear's call: `rounds(layer)`, the format it
-    rounds the layer's input rows to (`rounding_rows`) where that is all it does there, else None."""
+    """A Flax method interceptor that tells what it makes of a Linear's call: `reads(layer, form)`, whether a
+    read past the call may stand in for it, and the format the layer's rows then round to where they round to
+    `form` around the call: the interceptor's own where rounding them is all it does there (`rounding_rows`),
+    `form` where it leaves the call alone."""
 
     intercept: Callable
-    rounds: Callable[[nn.Module], str | None]
+    reads: Callable[[nn.Module, str | None], tuple[bool, str | None]]
 
     def __call__(self, next_fun, args, kwargs, context):
         return self.intercept(next_fun, args, kwargs, context)
@@ -200,13 +202,12 @@ def _read_apart(layer: nn.Module) -> tuple[bool, str | None]:
 
     from dew.nn import inspection
 
-    form = INPUT_ROWS.value
+    apart, form = True, INPUT_ROWS.value
     for interceptor in flax_module._global_interceptor_stack:
-        if inspection.watched_by(interceptor, layer):
-            form = interceptor.rounds(layer) if isinstance(interceptor, RowsInterceptor) else None
-            if form is None:
-                return False, None
-    return True, form
+        if apart and inspection.watched_by(interceptor, layer):
+            apart, form = (interceptor.reads(layer, form) if isinstance(interceptor, RowsInterceptor)
+                           else (False, None))
+    return apart, form
 
 
 STORED_COLUMNS: list[Callable] = []
