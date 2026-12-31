@@ -198,7 +198,11 @@ class Walk:
             imported, found = resolved_mod
             sites.update(found)
             pending.extend(name for name in imported - seen if not beneath(name, apart))
-            if release_ast:
+            # A package's tree is held until its lazy table is read (`table`), which a module the walk reaches
+            # after it may ask: let go before, it was parsed again, so the walk's parses hung on the order it
+            # reached its modules, which a set's iteration (the process's hash seed) set (row 21654).
+            table_unread = module not in self._tables and self.files.get(module, "").endswith("__init__.py")
+            if release_ast and not table_unread:
                 self._parsed.pop(module, None)
                 self._trees.pop(module, None)
                 self._sources.pop(module, None)
@@ -304,9 +308,10 @@ class Walk:
         """The modules `roots` name and their code can import, and the dynamic import sites among them, the
         walk passing through no module `apart` names nor one of a package it names: a module reached only
         through one is no part of it, nor are its sites. A root the tree holds no module of is refused. Each
-        module's syntax tree is let go as soon as its imports are read (and any remaining trees on exit),
-        keeping the imports and tables alone: holding every module's tree past the walk left 1.1M AST nodes
-        live (3.9 s GC, 18 s exit, row 8420) and thrashed cyclic GC during the walk itself."""
+        module's syntax tree is let go as soon as its imports are read, a package's once its lazy table is
+        too, so each is parsed once whatever order the walk reaches them in (and any remaining trees on
+        exit), keeping the imports and tables alone: holding every module's tree past the walk left 1.1M AST
+        nodes live (3.9 s GC, 18 s exit, row 8420) and thrashed cyclic GC during the walk itself."""
         with self._walking:
             absent = [root for root in roots if not self.holds(root)]
             if absent:
