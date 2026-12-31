@@ -271,43 +271,23 @@ def test_attention_benchmark_filters_vendor_support(with_deterministic_ops, monk
         assert not vendor["served"] and "forward_reference" not in ours
 
 
-def test_bidirectional_timing_keeps_future_keys_and_the_target(monkeypatch):
+def test_an_upstream_cudnn_row_runs_at_one_head_width_and_its_output_cut_back(monkeypatch):
+    """jax.nn's cuDNN row (`jax_cudnn`) runs at Dew's one head width (`one_head_width`), its narrower values
+    padded to the query's, and its output cut back to the values' width."""
     import jax
     import jax.numpy as jnp
 
     tool = load("benchmark_attention")
-    config = tool.BenchmarkConfig(sequence_lengths=(8,), head_dims=(8, 16), batch_size=1, heads=1,
-                                  implementations=("tokamax_triton",), causal=(False,), sliding_window=3,
-                                  triton_device_kind="NVIDIA GeForce RTX 4090", steps=2)
-
-    traces = []
-
-    def call(q, k, v, *, local_window_size, **options):
-        assert q.shape[-1] == v.shape[-1]
-        traces.append(jax.sharding.get_abstract_mesh().abstract_device)
-        left, right = local_window_size
-        return v[:, right:right + 1] - v[:, :1] + q + k * left
-
-    monkeypatch.setattr(tool.tokamax, "dot_product_attention", call)
-    q = jnp.zeros((1, 8, 1, 16))
-    value = q[..., :8].at[:, 2].set(1)
-    y = tool.attention_fn("tokamax_triton", config, causal=False)(q, q, value)
-    assert y.shape == value.shape and jnp.all(y == 1)
-    traces.clear()
-    with tool.generation.assumed("sm89"):
-        narrow, row = tool.measure(tool.cases(config), config)
-    assert not narrow["served"] and row["forward_backward_ms"] > 0 and traces
-    assert all(device is not None and device.device_kind == config.triton_device_kind
-               and device.compute_capability == "8.9" for device in traces)
+    config = tool.BenchmarkConfig(sequence_lengths=(8,), head_dims=(16,), batch_size=1, heads=1,
+                                  implementations=("jax_cudnn",), causal=(True,), steps=2)
 
     def cudnn(q, k, v, **options):
         return jnp.mean(v.reshape(q.shape), axis=1, keepdims=True) + q
 
-    with monkeypatch.context() as direct:
-        direct.setattr(jax.nn, "dot_product_attention", cudnn)
-        value = jnp.ones((1, 8, 1, 4))
-        y = tool.attention_fn("jax_cudnn", config, causal=True)(q, q, value)
-        assert y.shape == value.shape and jnp.all(y == 1)
+    monkeypatch.setattr(jax.nn, "dot_product_attention", cudnn)
+    q, value = jnp.zeros((1, 8, 1, 16)), jnp.ones((1, 8, 1, 4))
+    y = tool.attention_fn("jax_cudnn", config, causal=True)(q, q, value)
+    assert y.shape == value.shape and jnp.all(y == 1)
 
 
 def test_ungated_reference_unavailability_does_not_change_the_exit_status(gate, tmp_path):

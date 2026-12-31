@@ -1740,7 +1740,7 @@ def test_a_mixer_under_a_callers_mask_of_wider_values_takes_a_route_keeping_them
     with generation.routes() as routes:
         lowered_for(attended, (variables, inputs), "sm80")
     taken = {route.kernel for route in routes if route.choice == generation.Choice.ATTENTION}
-    assert taken and not taken & {"flash", "cudnn", "triton", "xla"}, routes
+    assert taken and not taken & {"flash", "cudnn", "xla"}, routes
 
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
@@ -2020,7 +2020,7 @@ def test_a_call_of_wider_values_than_its_queries_keeps_its_output_and_value_grad
 
 def test_every_kernel_of_one_dtype_refuses_wider_values_than_its_queries():
     """bf16 queries and keys over fp32 values: each kernel taking one dtype on all three, which would round
-    the values to the queries' (FlashAttention's, tokamax's, cuDNN's, the TPU's, jax.nn's), refuses the call
+    the values to the queries' (FlashAttention's, cuDNN's, the TPU's, jax.nn's), refuses the call
     (`attention_kernels._one_dtype`), so the selector falls past them to a route keeping the values."""
     from dew.nn import attention_kernels
 
@@ -2029,7 +2029,7 @@ def test_every_kernel_of_one_dtype_refuses_wider_values_than_its_queries():
                                     causal=True, planned=False)
     refused = {kernel.name: {each.code for each in kernel.refusals(case)}
                for kernel in attention_kernels.ATTENTION.kernels}
-    assert all("one_dtype" in refused[name] for name in ("flash", "triton", "cudnn", "tpu", "xla")), refused
+    assert all("one_dtype" in refused[name] for name in ("flash", "cudnn", "tpu", "xla")), refused
     assert not any("one_dtype" in refused[name] for name in ("rime", "blockwise", "reference")), refused
 
 

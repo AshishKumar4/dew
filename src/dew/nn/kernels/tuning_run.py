@@ -606,7 +606,7 @@ def _clock_reader(device, *, nvml=None,
 
 def _timed(op: KernelOp, fill: Callable, config: Hashable) -> Callable:
     """The program priced and timed for this config on the call's actual operands."""
-    configured = op.replace(config=config)
+    configured = dataclasses.replace(op, config=config)
 
     def run(*arrays):
         args, kwargs = fill(list(arrays))

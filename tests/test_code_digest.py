@@ -71,8 +71,8 @@ class Witnessed(tuning.KernelOp):
     name = "witnessed"
     config_cls = int
 
-    def _fwd(self, x, *, config, return_residuals=False):
-        return x, None
+    def _fwd(self, x, *, config):
+        return x
 
     def _get_heuristics_config(self, ba):
         return 1

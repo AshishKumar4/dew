@@ -242,15 +242,3 @@ def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):
     assert any(isinstance(op, fla_gdn.ChunkFwdH) and pick.timings for (op, _), pick in picks.items())
 
 
-def an_lm_run_whose_launches_are_tokamaxs_refuses_to_tune(tmp_path):
-    """A foreign Triton launch alone gives the tuner nothing it can measure."""
-    import subprocess
-    import sys
-
-    from process_support import raised
-
-    run, environment, _ = _tuning_run(tmp_path, "untuned", {"attention": "triton"}, head_dim=16)
-    done = subprocess.run([sys.executable, "-m", "dew._cli.main", "train", run], cwd=tmp_path,
-                          env=environment, capture_output=True, text=True, timeout=900)
-    assert done.returncode != 0
-    assert any(error.endswith("Untunable") for error in raised(done)), done.stderr[-2000:]
