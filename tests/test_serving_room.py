@@ -1711,10 +1711,33 @@ def _check_rank_local_anchor_failure(admission) -> None:
     _check_replace_rss_failure_unwinds_and_wakes(admission, peers)
 
 
+def _check_clean_pooled_release_nonfallible(admission, slots, fail_once: list[bool]) -> None:
+    """Clean pooled `compiled_behind(..., collective=True)` completion followed by `Admission.close()`
+    release under a failing `_process_memory` sampler succeeds cleanly without failing the future (21622)."""
+    from dew.inference.engine import compiled_behind
+    from dew.nn.kernels import compiling
+
+    def clean_work() -> str:
+        compiling._ordered_attempts(
+            ["p"], (contextlib.nullcontext,), [0], [], lambda _t: compiling.Attempt(None),
+            collective_bytes=20)
+        fail_once[0] = True
+        return "compiled"
+
+    with admission.using_slots(slots):
+        t_clean, f_clean = compiled_behind(
+            contextlib.nullcontext, clean_work, name="pooled-clean-release", collective=True)
+        assert f_clean.result(timeout=10) == "compiled"
+        t_clean.join(10)
+    assert fail_once[0], "Admission.close() release must not invoke _process_memory()"
+    fail_once[0] = False
+
+
 def _check_replace_rss_failure_unwinds_and_wakes(admission, peers: tuple[int, int]) -> None:
-    """A transient `_process_memory()` failure during `replace._release_locked()` unwinds peers via
-    `_coordination.agreed_values`, wakes blocked waiters before `acquire_collective` exits, and clears the
-    stale RSS baseline so retired pages are never credited against a live sibling (row 21613)."""
+    """Release invalidates `_rss_baseline` without calling `_process_memory()` (keeping release non-fallible
+    across pooled `Admission.close()`), wakes blocked waiters, and refreshes the baseline on the next agreed
+    admission while unwinding peers via `_coordination.agreed_values` if that admission's sample fails
+    (rows 21613, 21622)."""
     from dew import _coordination
     avail, rss, fail_once = [100], [0], [False]
 
@@ -1728,15 +1751,12 @@ def _check_replace_rss_failure_unwinds_and_wakes(admission, peers: tuple[int, in
     r1 = admission.CompileSlots(lambda: 2, available_memory=lambda: 100)
     sibling = r0.acquire(reserved=20)
     retired = r0.acquire(reserved=20)
-    # 1. Direct `release()` on transient RSS failure clears stale baseline (0 -> None) so 20 B retained
-    # pages are never credited against sibling's 20 B (avail=28 must reject 20 B instead of admitting).
     rss[0], avail[0], fail_once[0] = 20, 28, True
-    with pytest.raises(OSError):
-        retired.release()
+    retired.release()
+    assert fail_once[0], "release() must not call _process_memory()"
+    fail_once[0] = False
     with admission._CHANGED:
         assert r0._rss_baseline is None and not r0._fits_memory(20) and r0._rss_baseline == 20
-
-    # 2. Direct `release()` wakes a blocked CPU-slot waiter even when the RSS sample throws.
     avail[0] = 100
     extra = r0.acquire(reserved=0)
     direct_in = threading.Event()
@@ -1745,13 +1765,14 @@ def _check_replace_rss_failure_unwinds_and_wakes(admission, peers: tuple[int, in
     _wait_enrolled(r0)
     assert not direct_in.is_set()
     fail_once[0] = True
-    with pytest.raises(OSError):
-        extra.release()
-    assert direct_in.wait(5), "direct release() must wake waiter even when RSS sample fails"
+    extra.release()
+    assert direct_in.wait(5) and fail_once[0]
+    fail_once[0] = False
     t_dir.join(5)
+    _check_clean_pooled_release_nonfallible(admission, r0, fail_once)
 
-    # 3. Two-peer `replace` with transient RSS failure wakes waiter before rank 0 exits `vote()` and unwinds
-    # the healthy peer with `PeerFailure` preserving noncontiguous `peers` IDs.
+    # 4. Two-peer `replace` where release wakes waiter immediately (non-fallibly) and the subsequent
+    # agreed `_fits_budget_locked()` RSS sample fails unwinds peer with `PeerFailure(rank=peers[0])`.
     replaced = r0.acquire(reserved=20)
     waiter_in, hold_vote, vote_seen = threading.Event(), threading.Event(), threading.Event()
     exchange, r1_in_vote = _two_peer_barrier()
