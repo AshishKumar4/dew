@@ -720,12 +720,14 @@ def test_a_head_transform_bounds_the_gain_its_normalized_states_read():
 def test_the_fused_norms_and_products_hold_every_order():
     """`norm_swiglu`'s fused pre-norm seam, a hyper-connection's injected grouped seam, RMS norm, RMS norm
     with an activation after it (its tangent on the tile declared), gated norm, SiLU product and packed SiLU
-    product (each through `derivatives.linear_tangent`), interpreted on a CPU as the norm tests call them,
+    product, and a hyper-connection site's normed mixes of its bf16 streams (`stream_mixes`, its stated
+    reverse; each through `derivatives.linear_tangent`), interpreted on a CPU as the norm tests call them,
     each launched as its selector's choice launches it, on the logical axes production names (`RESIDUAL` a
     norm's rows, `MLP_HIDDEN` a product's), so a mesh runs it per shard: every order finite wherever float64
     is a normal float32 and the plain formula, the norm and the product as written, is."""
     import test_norm_swiglu as norms
 
+    from dew.nn.hyper_connections import stream_mixes
     from dew.nn.kernels import gated_read, norm_swiglu
     from dew.nn.norms import _rms_body
     from dew.nn.sharding import MLP_HIDDEN, RESIDUAL
@@ -757,6 +759,9 @@ def test_the_fused_norms_and_products_hold_every_order():
     rate, drate = normal_draw(2701, (2, 3, 4), (2, 3, 4))
     total, dtotal = normal_draw(2702, (2, 3, 16), (2, 3, 16))
     (blended,) = normal_draw(2703, (4, 2, 3, 16))
+    # A site's map of a token's four streams to its twenty-four mixes, and the mixes' cotangent.
+    hc_fn, dhc_fn = normal_draw(2704, (24, 64), (24, 64))
+    (mixes,) = normal_draw(2705, (2, 3, 24))
 
     def gated_mean(up, normed):
         return (jax.nn.sigmoid(up) * normed).reshape(*up.shape[:-1], 4, 4).mean(-2)
@@ -784,6 +789,9 @@ def test_the_fused_norms_and_products_hold_every_order():
                                           plain_sinkhorn, (mixing,), (dmixing,), mixed),
         "a memory's blend": (norms.fused_blend(axes=RESIDUAL), plain_blend, (lanes, blend, rate, total),
                              (dlanes, dblend, drate, dtotal), blended),
+        "a hyper-connection site's mixes": (
+            lambda streams, fn: stream_mixes(streams.astype(jnp.bfloat16), fn, 1e-6), plain_mixes,
+            (streams, hc_fn), (dstreams, dhc_fn), mixes),
         "a projection's RMS norm": (projected, lambda x, w: plain_rms(x) * w, (x, scale), (dx, dscale),
                                     cotangent),
         "an unweighted RMS norm": (norms.fused_unweighted(1e-6, axes=RESIDUAL), plain_rms, (x,), (dx,),
@@ -818,6 +826,13 @@ def plain_collapsed(streams, pre, scale):
     over its root mean square times `1 + w`."""
     read = jnp.sum(pre[..., None] * streams, axis=-2)
     return read, plain_rms(read) * (1 + scale)
+
+
+def plain_mixes(streams, fn):
+    """A hyper-connection site's mixes as written: its streams rounded to bf16, each token's flattened and
+    over their root mean square, times the map."""
+    rounded = streams.astype(jnp.bfloat16).astype(streams.dtype)
+    return plain_rms(rounded.reshape(*rounded.shape[:-2], -1)) @ fn.T
 
 
 def plain_blend(lanes, mixing, rate, total):

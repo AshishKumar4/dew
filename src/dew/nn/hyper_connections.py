@@ -72,20 +72,24 @@ from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.activations import logistic, silu
 from dew.nn.dense import Dense
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.joined import concatenated_dense, concatenates, mapped_with
 from dew.nn.protocols import ProjectionGroup
 
 from .flops import projection_flops
+from .kernels import norm_swiglu
+from .kernels.gemm import gemm
+from .kernels.hooks import Hook, Side
 from .norms import Injected, RMSNorm
 from .precision import (
     at_least_fp32,
     float32_dot_general,
     float32_einsum,
     float32_matmul,
-    rms_statistics,
+    rms_of_total,
     widened,
 )
-from .sharding import RESIDUAL, residual_axes, sums_first
+from .sharding import RESIDUAL, STREAMS, residual_axes, sums_first
 
 __all__ = ["HyperConnections"]
 
@@ -180,8 +184,12 @@ class Carried(NamedTuple):
 
 def enter_streams(x: jax.Array, spec: HyperConnections) -> jax.Array | Carried:
     """The residual `[B, S, D]` entering the streams: copied into every one, `[B, S, H, D]`, with
-    Single-Pass's first collapse, the first stream's (`Carried`)."""
-    streams = expand_streams(x, spec.hc_mult)
+    Single-Pass's first collapse, the first stream's (`Carried`). An mHC site's streams are stored as such:
+    its mixes (`stream_mixes`), reading the broadcast itself, would widen it once for both their norm and
+    their product, an fp32 copy of every stream, where stored streams are widened inside each. A gated
+    site's reads (`GatedResidual`) take no mixes and fuse the broadcast where they read it."""
+    streams = jnp.broadcast_to(x[:, :, None, :], (*x.shape[:2], spec.hc_mult, x.shape[-1]))
+    streams = streams if spec.gated else jax.lax.optimization_barrier(streams)
     return Carried(streams, first_stream(streams)) if spec.single_pass else streams
 
 
@@ -202,11 +210,6 @@ def leave_streams(residual, spec: HyperConnections, head: HyperHead | GatedResid
         assert pre is not None
         return collapse_by(pre, streams)
     return collapse_streams(streams, head)
-
-
-def expand_streams(x, hc_mult: int):
-    """Copy the embeddings into every stream: `[B, S, D]` -> `[B, S, H, D]`."""
-    return jnp.broadcast_to(x[:, :, None, :], (*x.shape[:2], hc_mult, x.shape[-1]))
 
 
 def sinkhorn(comb, iters: int, eps: float):
@@ -234,8 +237,6 @@ def softmax_sinkhorn(logits, iters: int, eps: float, *, axes=None):
     partial ones (`sharding.sums_first`). `axes`, the logits' logical axes, their tokens' and each matrix's
     whole (`(..., None, None)`), place the kernel on a mesh of automatic axes, as the selector asks and the
     launch runs on each shard. No alternation normalizes the columns once, as one does (`sinkhorn`)."""
-    from .kernels import norm_swiglu
-
     iters = max(iters, 1)
 
     def portable(logits):
@@ -255,8 +256,6 @@ def mix_streams(post, comb, output, streams, *, axes=None):
     (`norm_swiglu.STREAM_MIX`, accumulating in fp32 with one final cast to `streams.dtype` and fp32
     intermediate gradients in backward), XLA's portable arithmetic otherwise.
     """
-    from .kernels import norm_swiglu
-
     def portable(streams, comb, post, output):
         dtype = streams.dtype
         mixed = float32_einsum('...jk,...jd->...kd', comb.astype(dtype), streams)
@@ -342,16 +341,81 @@ class HyperConnection(nn.Module):
 
 
 def stream_mixes(streams, fn, norm_eps: float):
-    """The learned map `fn` `[mixes, hc * width]` of the streams `[B, S, hc, width]`, flattened per
-    token in at least fp32 and normalized without a weight (`unweighted_rmsnorm`'s rows): the mixes a
-    hyper-connection site and its head read (modeling_glm5_next.py's `hc_fn` product). A token's norm is one
-    scale of its row, so it scales the product's `mixes` sums, not the row's `hc * width` entries: the
-    row's inverse deviation of its mean square in fp32 (the 16-bit streams exact there), and no normalized
-    `[B, S, hc * width]` rows, nor their cotangent's terms of the norm, made in fp32."""
-    hc = streams.shape[2]
-    flat = streams.reshape(*streams.shape[:2], hc * streams.shape[-1]).astype(at_least_fp32(streams.dtype))
-    inverse = rms_statistics(flat, norm_eps)[1]
-    return float32_matmul(flat, fn.T) * inverse
+    """The learned map `fn` `[mixes, hc * width]` of the streams `[..., hc, width]`, flattened per token and
+    normalized without a weight (`unweighted_rmsnorm`'s rows): the mixes a hyper-connection site and its head
+    read (modeling_glm5_next.py's `hc_fn` product), as `_mixes_as_written` writes them. A token's norm is
+    one scale of its row, so it scales the product's `mixes` sums, not the row's `hc * width` entries: the
+    row's inverse deviation of its mean square in fp32 (the 16-bit streams exact there). Its reverse, from
+    each row's sum of squares and the mixes, forms the streams' cotangent in one product of the cotangent and
+    `fn`, each row's cotangent scaled by its inverse deviation as the product reads it and the norm's share
+    subtracted as it stores it, rounded once to the streams' dtype (`kernels.gemm.gemm`'s hooks, Rime's
+    launch on a GPU), and `fn`'s gradient from the scaled cotangent against the rows: no fp32
+    `[rows, hc * width]` value either way, on each device's whole rows (`norm_swiglu._per_shard`). Its
+    forward mode and every order past the first are `_mixes_as_written`'s."""
+    def forward(streams, fn):
+        mixed, total = _written_with_total(streams, fn, norm_eps)
+        return mixed, (total, mixed)
+
+    def pulled(saved, operands, cotangent, live):
+        total, mixed = saved
+        streams, fn = operands
+        width = streams.shape[-2] * streams.shape[-1]
+        rows = streams.reshape(-1, width)
+        cotangent, total = cotangent.reshape(-1, fn.shape[0]), total.reshape(-1, 1)
+        scaled = functools.partial(_inverse_scaled, width=width, norm_eps=norm_eps)
+
+        def of(side: int) -> jax.Array:
+            if side == 0:
+                # The norm's share of a row's cotangent, inverse^3 sum(g raw) / width, raw mixed / inverse.
+                inverse = rms_of_total(total, width, norm_eps)[1]
+                normed = inverse ** 2 * jnp.sum(cotangent * mixed.reshape(cotangent.shape), axis=-1,
+                                                keepdims=True) / width
+                return gemm(cotangent, fn, prologue=Hook(scaled, (Side(total, ('rows', None)),)),
+                            epilogue=Hook(_less_normed, (Side(rows, ('rows', 'columns')),
+                                                         Side(normed, ('rows', None)))),
+                            out_dtype=streams.dtype).reshape(streams.shape)
+            gradient = float32_dot_general(scaled(cotangent, total),
+                                           rows.astype(at_least_fp32(rows.dtype)), (((0,), (0,)), ((), ())))
+            return gradient.astype(fn.dtype)
+
+        return tuple(of(side) for side in live)
+
+    def value(streams, fn):
+        return _written_with_total(streams, fn, norm_eps)[0]
+
+    def local(streams, fn):
+        meaning = functools.partial(_mixes_as_written, norm_eps=norm_eps)
+        return bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=meaning),
+                    Realization(value, forward=forward, pulled=pulled))(streams, fn)
+
+    # The mixes keep none of the streams' whole dimensions: each shard's are its rows' alone, the mixes whole.
+    return norm_swiglu._per_shard(local, STREAMS, (streams, fn), (False, True), whole=2, kept=0)
+
+
+def _written_with_total(streams, fn, norm_eps: float) -> tuple[jax.Array, jax.Array]:
+    """`_mixes_as_written` beside each row's sum of squares `[..., 1]`, the statistic its reverse reads: the
+    reduction's own result, its inverse deviation formed where it is read (`rms_of_total`)."""
+    flat = streams.reshape(*streams.shape[:-2], -1).astype(at_least_fp32(streams.dtype))
+    total = jnp.sum(jnp.square(flat), axis=-1, keepdims=True)
+    return float32_matmul(flat, fn.T) * rms_of_total(total, flat.shape[-1], norm_eps)[1], total
+
+
+def _mixes_as_written(streams, fn, norm_eps: float):
+    """`stream_mixes` as its formula reads, every derivative JAX's: the streams' rows in at least fp32, each
+    row's inverse deviation of its mean square times its product with `fn`."""
+    return _written_with_total(streams, fn, norm_eps)[0]
+
+
+def _inverse_scaled(cotangent, total, *, width: int, norm_eps: float):
+    """A row of the mixes' cotangent as the streams' product and `fn`'s gradient read it (`stream_mixes`):
+    times the row's inverse deviation, from its sum of squares over `width` (`rms_of_total`)."""
+    return cotangent * rms_of_total(total, width, norm_eps)[1]
+
+
+def _less_normed(product, rows, normed):
+    """The streams' cotangent from a site's mixes (`stream_mixes`): the scaled cotangent's product with `fn`,
+    less each row times its share of the norm's derivative."""
+    return product - widened(rows) * normed
 
 
 def pre_weights(mixes, scale, base, eps: float):
