@@ -189,6 +189,14 @@ def _two_part(case: GroupedCase) -> bool:
             and args[5].shape == args[1].shape and args[5].dtype == args[1].dtype)
 
 
+def _needs_routed_prologue_a(gathered: bool, prologue_a: str | None) -> bool:
+    """Whether a gathered grouped GEMM's translated A-prologue reads row coordinates or row-addressed sides,
+    requiring `routed_prologue_a=True` so Rime indexes routed slots `[0, M_out)` rather than source rows."""
+    from dew._rime import hooks as rime_hooks
+
+    return gathered and prologue_a is not None and rime_hooks.reads_rows(prologue_a)
+
+
 def _rime_unfit(case: GroupedCase) -> str | None:
     """What `case` carries that Rime's launch does not take, None where nothing: on a GPU, every operand
     whole, no beside matrices (two-part gated pairs run via `b_parts=2`), no FP8 scales or promoted sum,
@@ -235,6 +243,9 @@ def _rime_unfit(case: GroupedCase) -> str | None:
         return "epilogue operands without an epilogue hook"
     if case.kind.dense and (banked or case.gathered or case.scattered):
         return "a dense product of a bank's matrix, or gathered or scattered rows"
+    if (_needs_routed_prologue_a(case.gathered, None if prologue is None else prologue.text)
+            and not _rime_composites.ROUTED_PROLOGUE_A):
+        return "a row-addressed routed prologue on gathered rows without Rime routed_prologue_a support"
     return None
 
 
@@ -491,7 +502,8 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
         made = plan(tokens, other, group_offsets(sizes), *gathered, *sides, w1=paired_w, epilogue=ep_mode,
                     output_dtype=out_dtype, b_layout=b_layout,
                     gather_mode='gathered_rows' if gathered else 'none', first=first, scatter=scatter,
-                    hook=hook, prologue_a=prologue_a)
+                    hook=hook, prologue_a=prologue_a,
+                    routed_prologue_a=_needs_routed_prologue_a(bool(gathered), prologue_a))
         return as_stated(made)
 
     return grouped, (tokens, other, paired, args[2], gather, sides, first, scatter)

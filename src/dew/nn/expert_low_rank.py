@@ -405,7 +405,7 @@ def _project_a(rows: Rows, a: Factor, counts: jax.Array, product: Product, *,
         return product(rows, a, counts, **extra)
     if isinstance(rows, Gathered):
         if rows.scales is None:
-            return gathered(rows._replace(tokens=product(rows.tokens, _first(a), None, **extra)))
+            return gathered(dataclasses.replace(rows, tokens=product(rows.tokens, _first(a), None, **extra)))
         return product(rows, a, counts, **extra)
     return product(rows, _first(a), None, **extra)
 

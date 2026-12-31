@@ -131,7 +131,15 @@ from .loop_stopping import (
 )
 from .loop_window import counted_branch, counted_passes, cut_window, window_taken
 from .pass_published import rows_held
-from .spanned import grouped_pass, offloads, recomputed_pass, recorded_reads, span_reads, sub_block_runs
+from .spanned import (
+    first_pass_runs,
+    grouped_pass,
+    offloads,
+    recomputed_pass,
+    recorded_reads,
+    span_reads,
+    sub_block_runs,
+)
 
 
 def _preamble(model, loop: Loop, x, injected, *, stop: bool, normed=None, theta=None):
@@ -360,15 +368,6 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
     return (*passed, block_left(left))
 
 
-def _forms_offsets(module) -> bool:
-    """Whether a residual-read loop's first pass records its sub-blocks' offsets: where a later evaluation
-    reads them, or a caller collects the walk's ends (`REFINEMENT`); a call of one pass forms none."""
-    collecting = (answers_refined(module.loop) and module.is_mutable_collection(REFINEMENT)
-                  and not module.is_initializing())
-    reads = residual_reads(module.loop)
-    return module.loop.steps > 1 or collecting or (reads is not None and reads.core_read)
-
-
 def _stream_dtype(module, x) -> jnp.dtype:
     """The dtype a looped block's stream holds inside it: at least float32 under the looped model's
     `residual_in_fp32`, which its stack widens to, else the block's input's."""
@@ -424,23 +423,23 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
                span_exchange: Literal["capture"] | SpannedRecord | None = None, **inputs):
     """One pass of a residual-read loop's block (`ResidualReads`) over its input `x`: its first (`bank` None),
     the block as the decoder runs it, its sub-blocks' offsets recorded in at least float32 where a later
-    evaluation or a caller reads them (`_forms_offsets`; none else); a later one, the evaluation of the point
-    `bank` holds with its weights over the reads' rows (`_evaluated`). Its state, its offsets
+    evaluation or a caller reads them (`spanned.forms_offsets`; none else); a later one, the evaluation of
+    the point `bank` holds with its weights over the reads' rows (`_evaluated`). Its state, its offsets
     `[blocks, B, S, D]`, and the publications its layers left in `store`, one store across its layers."""
     reads = residual_reads(module.loop)
     assert reads is not None
     span = block or (0, module.num_layers)
     stack = functools.partial(module.stack, train=train, decode=decode, kv_store=store, **inputs)
     if bank is None:
-        if not _forms_offsets(module):
+        plan = first_pass_runs(module, reads, span, train=train, decode=decode)
+        if plan is None:
             return stack(x, span=span), None, store
-        grouped = grouped_pass(module, train, decode)
-        runs = sub_block_runs(module, reads, span, grouped=grouped)
+        runs, scan_sub_block = plan
         # A training step's sub-blocks each one scan of their layers, as its later evaluations' read banks
         # run theirs (`_evaluated`), the decoder storing them a layer a run (`loop_spans`).
         from .decoder_stages import SCANNED_SPAN
 
-        spanned = {"prior_bank": SCANNED_SPAN} if grouped and reads.block_size > 1 else {}
+        spanned = {"prior_bank": SCANNED_SPAN} if scan_sub_block else {}
         spans = len(runs) < len(reads.sub_blocks(span))
         state, offsets, pass_writes = x, [], []
         for start, end in runs:

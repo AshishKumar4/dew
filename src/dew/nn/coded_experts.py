@@ -71,12 +71,14 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
     def scaled(x, coded, table, kernel, sizes, landed) -> jax.Array:
         del x
         by = coded.scales if coded.scales is None or table is None else coded.scales[table.rows]
-        return project(coded.values if table is None else table._replace(tokens=coded.values), kernel, sizes,
+        return project(coded.values if table is None else dataclasses.replace(table, tokens=coded.values),
+                       kernel, sizes,
                        scatter=landed, row_scales=by, partial=partial)
 
     def plain(x, coded, table, kernel, sizes, landed) -> jax.Array:
         del coded
-        return project(x if table is None else table._replace(tokens=x), kernel, sizes, scatter=landed,
+        return project(x if table is None else dataclasses.replace(table, tokens=x), kernel, sizes,
+                       scatter=landed,
                        partial=partial)
 
     if packed_declared(precision, compute) is not None:
@@ -85,7 +87,8 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
         # after: a live bank's gradient reads the values the product multiplied, and the rows' passes their
         # rounding straight through whole, the coded values holding none.
         values = straight_through(rounded.x.astype(jnp.float32), _realized(coded))
-        out = expert_projection(values if table is None else table._replace(tokens=values), kernel,
+        out = expert_projection(
+            values if table is None else dataclasses.replace(table, tokens=values), kernel,
                                 group_sizes, dtype=at_least_fp32(compute), precision=precision,
                                 implementation=implementation, weight_axes=EXPERT_AXES[name], wide=True,
                                 partial=partial)
@@ -156,7 +159,7 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
                                out_dtype=at_least_fp32(compute) if depth else compute, precision=precision)
         return summed_shares(out, depth, compute)
 
-    x = rounded.x if table is None else table._replace(tokens=rounded.x)
+    x = rounded.x if table is None else dataclasses.replace(table, tokens=rounded.x)
     return on_shares(shared, (shares,), x, (kernel,), group_sizes)
 
 
@@ -262,7 +265,7 @@ def _valued_experts(source: jax.Array, table: Gathered | None, by: jax.Array | N
     def opened(name: str, kernel) -> jax.Array:
         form = projection_form(forms, name)
         if form is None:
-            read = source if table is None else table._replace(tokens=source)
+            read = source if table is None else dataclasses.replace(table, tokens=source)
             return expert_projection(read, kernel, group_sizes, compute, implementation, precision,
                                      weight_axes=EXPERT_AXES[name])
         return project(tokens[form], table, kernel, name)

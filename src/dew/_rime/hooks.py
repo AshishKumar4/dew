@@ -787,6 +787,13 @@ def output_dtypes(text: str) -> tuple[jnp.dtype, ...]:
     return tuple(_JNP_TYPES[dtype] for _, dtype, _ in info(text)["outputs"])
 
 
+def reads_rows(text: str) -> bool:
+    """Whether `text`'s canonical element program addresses any side or coordinate by row."""
+    program = info(text)
+    return (any(row[0] != "broadcast" for _, _, row, _ in program["sides"])
+            or any(op != "round" and tag_name == "row" for op, _, tag_name in program["nodes"]))
+
+
 def extent(text: str, sides: Sequence[jax.Array]) -> tuple[int, int]:
     """Rows and columns of a lane-free row map, from its sides that cover those axes."""
     def covers(axis: Axis, length: int) -> int | None:

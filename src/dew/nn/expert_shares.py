@@ -171,7 +171,7 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
 
     x, banks = _laid_depth(x, banks, shares[0])
     x_wide = _widened(x)
-    tokens = whole(x_wide)._replace(tokens=rows) if isinstance(x_wide, Gathered) else rows
+    tokens = dataclasses.replace(whole(x_wide), tokens=rows) if isinstance(x_wide, Gathered) else rows
     landed = (dataclasses.replace(whole(scatter), initial=None if scatter.initial is None else columns)
               if isinstance(scatter, Combined) else whole(scatter))
     extra_vals, extra_specs = extra
@@ -204,7 +204,8 @@ def _laid_depth(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares)
     tokens = x.tokens if isinstance(x, Gathered) else x
     padded = jnp.pad(tokens, ((0, 0), (0, past)))
     laid = bank.replace(stack=whole) if isinstance(bank, Layered) else whole
-    return (x._replace(tokens=padded) if isinstance(x, Gathered) else padded), (laid, *banks[1:])
+    return ((dataclasses.replace(x, tokens=padded) if isinstance(x, Gathered) else padded),
+            (laid, *banks[1:]))
 
 
 def _widened(x: jax.Array | Gathered) -> jax.Array | Gathered:
@@ -219,8 +220,8 @@ def _widened(x: jax.Array | Gathered) -> jax.Array | Gathered:
                    rounded_operand(widened(x.scales), token_dt)
                    if not jnp.can_cast(widened(x.scales).dtype, token_dt)
                    else widened(x.scales))
-    return x._replace(tokens=wide_tokens, scales=wide_scales,
-                      token_dtype=None if wide_tokens.dtype == token_dt else token_dt)
+    return dataclasses.replace(x, tokens=wide_tokens, scales=wide_scales,
+                               token_dtype=None if wide_tokens.dtype == token_dt else token_dt)
 
 
 def summed_shares(partial: jax.Array, axes: tuple[str, ...], dtype: Dtype) -> jax.Array:

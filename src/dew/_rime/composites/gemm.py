@@ -15,6 +15,7 @@ from dew._devices import deterministic_ops_requested
 from dew.nn.sharding import rows_taken
 
 from .common import (
+    SCHEMA,
     AttrInput,
     CompositeOut,
     Work,
@@ -27,6 +28,11 @@ from .common import (
     _take_optional,
     zero_work,
 )
+
+ROUTED_PROLOGUE_A: bool = any(
+    attr["name"] == "routed_prologue_a" for attr in SCHEMA["composites"]["rime.grouped_gmm"]["attrs"])
+"""Whether the installed Rime wheel supports `routed_prologue_a` on `rime.grouped_gmm`, indexing
+`prologue_a` side operands by routed slot `[0, M_out)` rather than source row `[0, M_src)`."""
 
 
 def _lanes(acc: jax.Array, epilogue: str) -> list[jax.Array]:
@@ -100,9 +106,9 @@ _WEIGHT_ONLY = {"mxfp8_w": "block_scaled_mxfp8", "nvfp4_w": "block_scaled_nvfp4"
 def _prepare_gemm_inputs(
     a: jax.Array, b: jax.Array, operands: tuple[jax.Array, ...], extra_start: int, *, scale_mode: str,
     output_dtype: str | None, has_a_tensor_scale: bool, has_b_tensor_scale: bool, gathered: bool = False,
-) -> tuple[jax.Array, jax.Array, list[jax.Array], jnp.dtype]:
-    """A product's operands decoded (`scale_mode`) and gathered, the tensor scales its sums take, and its
-    output's dtype."""
+) -> tuple[jax.Array, jax.Array, list[jax.Array], jnp.dtype, jax.Array | None]:
+    """A product's operands decoded (`scale_mode`) and gathered, the tensor scales its sums take, its
+    output's dtype, and its gather table (if any)."""
     out_dt = (_dtype_from_tag(output_dtype) if output_dtype is not None
               else (jnp.dtype(jnp.float32) if a.dtype in (jnp.uint8, jnp.float4_e2m1fn) else a.dtype))
     weight_mode = _WEIGHT_ONLY.get(scale_mode)
@@ -114,7 +120,7 @@ def _prepare_gemm_inputs(
     if b_scales is not None:
         b = _dequantize_gemm_operand(b, b_scales, weight_mode or scale_mode)
     a_eff = rows_taken(a, gather_idx) if gather_idx is not None else a
-    return a_eff, b, [scale for scale in tensor_scales if scale is not None], out_dt
+    return a_eff, b, [scale for scale in tensor_scales if scale is not None], out_dt, gather_idx
 
 
 def _tensor_scaled(acc: jax.Array, scales: list[jax.Array]) -> jax.Array:
@@ -174,10 +180,13 @@ def _unpacked(words: jax.Array, packed: str) -> list[jax.Array]:
 
 
 def _read_through(matrix: jax.Array, program: str | None, sides: tuple[jax.Array, ...],
-                  groups: jax.Array | None = None, packed: str | None = None) -> jax.Array:
+                  groups: jax.Array | None = None, packed: str | None = None,
+                  row_indices: jax.Array | None = None) -> jax.Array:
     """`matrix` (`[rows, K]`) read through its operand's program at each element (`dew._rime.hooks.apply`),
     as the product multiplies it: of the program's output type, zero past K never arises here. A packed
-    matrix (`packed`, `packing`'s) is its words, each stream's codes the program's lanes."""
+    matrix (`packed`, `packing`'s) is its words, each stream's codes the program's lanes. `row_indices`,
+    when given (gathered source-row indexing, `routed_prologue_a=False`), supplies the row coordinates
+    addressed by row-dependent sides."""
     if program is None:
         return matrix
     from dew._rime import hooks
@@ -185,7 +194,8 @@ def _read_through(matrix: jax.Array, program: str | None, sides: tuple[jax.Array
     lanes = [matrix] if packed is None else _unpacked(matrix, packed)
     # A grouped matrix `[G, rows, K]` reads each group's at its group's place.
     lead = (1,) * (lanes[0].ndim - 2)
-    rows = jnp.arange(lanes[0].shape[-2], dtype=jnp.int32).reshape(*lead, -1, 1)
+    rows = (jnp.arange(lanes[0].shape[-2], dtype=jnp.int32).reshape(*lead, -1, 1)
+            if row_indices is None else row_indices.astype(jnp.int32).reshape(*lead, -1, 1))
     cols = jnp.arange(lanes[0].shape[-1], dtype=jnp.int32).reshape(*lead, 1, -1)
     if lanes[0].ndim == 3 and groups is None:
         groups = jnp.arange(lanes[0].shape[0], dtype=jnp.int32)[:, None, None]
@@ -217,7 +227,7 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, accumulat
     b_in = (jnp.concatenate([operands[1], operands[2]], axis=1 if b_layout == "kn" else 0)
             if b_parts == 2 else operands[1])
     e_sides, a_sides, b_sides, _, _ = _programs_operands(operands, hook, prologue_a, prologue_b, first=False)
-    a_eff, b, tensor_scales, out_dt = _prepare_gemm_inputs(
+    a_eff, b, tensor_scales, out_dt, _ = _prepare_gemm_inputs(
         operands[0], b_in, operands, 2 + past, scale_mode=scale_mode, output_dtype=output_dtype,
         has_a_tensor_scale=has_a_tensor_scale, has_b_tensor_scale=has_b_tensor_scale)
     a_eff = _read_through(a_eff, prologue_a, a_sides)
@@ -327,7 +337,8 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
                         has_a_tensor_scale: bool = False, has_b_tensor_scale: bool = False,
                         hook: str | None = None, prologue_a: str | None = None,
                         prologue_b: str | None = None, prologue_b_packing: str | None = None,
-                        first: bool = False, scatter: bool = False) -> CompositeOut:
+                        first: bool = False, scatter: bool = False,
+                        routed_prologue_a: bool = False) -> CompositeOut:
     from dew.nn.kernels.xla_products import ragged_placement
 
     del accumulate, uses_pdl, accurate
@@ -336,7 +347,7 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     offsets = operands[2]
     e_sides, a_sides, b_sides, bank_first, rows_at = _programs_operands(
         operands, hook, prologue_a, prologue_b, first, scatter)
-    a_eff, w, tensor_scales, out_dt = _prepare_gemm_inputs(
+    a_eff, w, tensor_scales, out_dt, gather_idx = _prepare_gemm_inputs(
         operands[0], operands[1], operands, 3, scale_mode=scale_mode, output_dtype=output_dtype,
         has_a_tensor_scale=has_a_tensor_scale, has_b_tensor_scale=has_b_tensor_scale,
         gathered=gather_mode == "gathered_rows")
@@ -345,7 +356,8 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
         # A bank's matrices from `first` on: group `g` multiplies matrix `first + g`.
         w = lax.dynamic_slice_in_dim(w, bank_first[0], groups, axis=0)
     group_ids = _row_groups(offsets, a_eff.shape[0])
-    a_eff = _read_through(a_eff, prologue_a, a_sides, group_ids[:, None])
+    row_indices = None if routed_prologue_a else gather_idx
+    a_eff = _read_through(a_eff, prologue_a, a_sides, group_ids[:, None], row_indices=row_indices)
     # Each group's matrix as `[N, K]` rows, as a program reads them (`_read_through`), whichever way it lies.
     # Grouped `prologue_b` sides are laid over the full bank (`W`'s dim 0) and indexed at `first + g`.
     b_groups = (None if bank_first is None
@@ -412,7 +424,8 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
                 has_a_tensor_scale: bool = False, has_b_tensor_scale: bool = False,
                 hook: str | None = None, prologue_a: str | None = None,
                 prologue_b: str | None = None, prologue_b_packing: str | None = None,
-                first: jax.Array | None = None, scatter: jax.Array | None = None) -> CompositeOut:
+                first: jax.Array | None = None, scatter: jax.Array | None = None,
+                routed_prologue_a: bool = False) -> CompositeOut:
     """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`; `[G, N, words]` packed as
     `prologue_b_packing` states) or `W[G, K, N]` (`'kn'`), or a single matrix `W[1, ...]` shared across
     `G > 1` logical groups (`first is None`, `shared_matrix`, row 20922): when `w1` is given (`b_parts=2`),
@@ -438,7 +451,8 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
         has_a_tensor_scale=(True if has_a_tensor_scale else None),
         has_b_tensor_scale=(True if has_b_tensor_scale else None),
         hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, prologue_b_packing=prologue_b_packing,
-        first=True if first is not None else None, scatter=True if scatter is not None else None)
+        first=True if first is not None else None, scatter=True if scatter is not None else None,
+        routed_prologue_a=True if routed_prologue_a else None)
 
 
 def _batched_gemm_decomp(a: jax.Array, b: jax.Array, *, uses_pdl: bool, accurate: bool,

@@ -303,6 +303,33 @@ def _gradients_refusal(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct,
     return None
 
 
+@dataclasses.dataclass(frozen=True)
+class DownPlan:
+    """Single derived down-projection plan shared across admission (`_paired_refusal`), pricing
+    (`adapted_plan`), and execution (`moe.gated_experts`): forward always runs a plain down GEMM over
+    `hidden_fwd` (`gemm.py` when `applied is not None`); backward retains `applied_name` or recomputes via
+    down's prologue only when `uses_down_gemm` and `not retained_hidden`."""
+
+    applied_name: str | None
+    uses_down_gemm: bool
+
+    @property
+    def retained_hidden(self) -> bool:
+        return self.applied_name is not None
+
+    @property
+    def backward_prologue(self) -> bool:
+        return self.uses_down_gemm and not self.retained_hidden
+
+
+def down_plan(*, dense: bool, down_adapted: bool, explicit_scatter: bool) -> DownPlan:
+    """Derive the shared forward-plain / remat-dependent backward down plan from active remat policy."""
+    return DownPlan(
+        applied_name=kept_gated_product(explicit=explicit_scatter),
+        uses_down_gemm=not dense and not down_adapted,
+    )
+
+
 def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down: jax.ShapeDtypeStruct | None,
                     dtype: jnp.dtype, precision: PrecisionLike,
                     hook: Callable[[jax.Array, jax.Array], jax.Array], *, whole: bool, dense: bool,
@@ -375,10 +402,10 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
         return grouped_matmul.grouped_case(*call, product=product, whole=whole)
 
     def down_case(table: jax.ShapeDtypeStruct | None):
-        prologue, operands, axes = ((None, (), ()) if (dense or down_adapted)
-                                    else (hook, (hidden,), (('rows', 'depth'),)))
+        # Forward down always runs plain over `applied=hidden_fwd` (`gemm.py:205-207`) regardless of
+        # whether backward remat recomputes the hook (`down_plan`, row 21647).
         call, product = gemm._gemm_call(
-            hidden, down_3d, sizes, prologue, operands, axes, down_bias.fn, *down_sides, (dtype,),
+            hidden, down_3d, sizes, None, (), (), down_bias.fn, *down_sides, (dtype,),
             several=False, transpose_rhs=False, interpret=False, precision=precision, dense=dense,
             paired=None, first=first, gather=None, scatter=table, summed_as=())
         return grouped_matmul.grouped_case(*call, product=product, whole=whole)
@@ -490,11 +517,11 @@ def adapted_plan(case: GatedCase) -> AdaptedPlan | None:
     b_rank = b_spec.shape[-2]
     b_groups = 1 if counts_spec is None else b_spec.shape[0]
     down_width = None if case.kernels is None or case.kernels[1] is None else case.kernels[1].shape[-1]
-    retained_hidden = kept_gated_product(explicit=case.scatter is not None) is not None
+    plan = down_plan(dense=not case.grouped, down_adapted=case.down_adapted,
+                     explicit_scatter=case.scatter is not None)
     fused_s, unfused_s, wins = _adapted_price(
-        gated, retained_hidden, rows, b_rank, hidden, b_groups, down_width, groups or 1, dtype,
-        precision, case.down_adapted, target)
-    return AdaptedPlan(retained_hidden, case.down_adapted, fused_s, unfused_s, wins)
+        gated, plan, rows, b_rank, hidden, b_groups, down_width, groups or 1, dtype, precision, target)
+    return AdaptedPlan(plan.retained_hidden, not plan.uses_down_gemm, fused_s, unfused_s, wins)
 
 
 def priced(case: GatedCase) -> str:
@@ -513,14 +540,14 @@ def priced(case: GatedCase) -> str:
 
 
 @functools.lru_cache(maxsize=256)
-def _adapted_price(gated: tuple[activations.GatedActivation, float | None], retained_hidden: bool,
+def _adapted_price(gated: tuple[activations.GatedActivation, float | None], plan: DownPlan,
                    rows: int, b_rank: int, hidden: int, b_groups: int, down_width: int | None, groups: int,
-                   dtype: jnp.dtype, precision: jax.lax.PrecisionLike, down_adapted: bool,
+                   dtype: jnp.dtype, precision: jax.lax.PrecisionLike,
                    target: GpuTarget) -> tuple[float | None, float | None, bool]:
-    """Seconds on `target` for `adapted_fused` (`PriorGated` adapter `b` + actual down plan) versus `apart`
-    (`prior_product` + standalone gated activation + plain down): `retained_hidden` derives from
-    `kept_gated_product`; when `down_adapted` is True, `_down_apart(hidden)` reads materialized `hidden` for
-    both base down and the down adapter and loses down-prologue fusion when `not retained_hidden`."""
+    """Seconds on `target` for `adapted_fused` (`PriorGated` adapter `b` + shared `DownPlan`) versus `apart`
+    (`prior_product` + standalone gated activation + plain down): when `not plan.uses_down_gemm`,
+    `_down_apart(hidden)` reads materialized `hidden` for base down and the down adapter; when
+    `plan.backward_prologue`, recomputed down fuses the activation into down's prologue."""
     from dew._rime import facts as cost, op_work, pricing
 
     if cost.rates(target, device=True).tensor is None:
@@ -549,12 +576,12 @@ def _adapted_price(gated: tuple[activations.GatedActivation, float | None], reta
         # When `down_adapted`, `_down_apart(hidden)` reads materialized `hidden` for base down and the down
         # adapter and cannot fuse `hook` into down's prologue; without a down adapter, recomputed down fuses
         # the activation into down's prologue instead of launching a standalone activation on recompute.
-        down_read = 2.0 * h_bytes if down_adapted else h_bytes
+        down_read = h_bytes if plan.uses_down_gemm else 2.0 * h_bytes
         down_plain = down_prod + cost.Work(device_bytes=down_common + down_read)
         fused_s += cost.seconds(down_plain, target)
         unfused_s += cost.seconds(down_plain, target)
-        if not retained_hidden:
-            if down_adapted:
+        if not plan.retained_hidden:
+            if not plan.backward_prologue:
                 extra = max(cost.Fused(target)(act_apart), floor)
                 fused_s += extra
                 unfused_s += extra

@@ -272,6 +272,26 @@ class PulledPrologue:
         return outputs if live is None else tuple(jnp.where(live, each, 0) for each in outputs)
 
 
+@dataclasses.dataclass(frozen=True)
+class ScaledRows:
+    """Row-scaling GEMM prologue rounding tokens, scales, and their product to `token_dtype` while keeping
+    derivatives (JVP, VJP, higher-order) wide in the incoming operands' dtype via `rounded_operand`."""
+
+    token_dtype: jnp.dtype
+
+    def __call__(self, rows: jax.Array, scales: jax.Array) -> jax.Array:
+        return (rows.astype(self.token_dtype) * scales[:, None].astype(self.token_dtype)).astype(rows.dtype)
+
+    def wide(self, rows: jax.Array, scales: jax.Array) -> jax.Array:
+        from dew.nn.precision import rounded_operand
+
+        dt = self.token_dtype
+        wide_dt = jnp.promote_types(rows.dtype, scales.dtype)
+        r = rounded_operand(rows.astype(wide_dt), dt)
+        s = rounded_operand(scales.astype(wide_dt)[:, None], dt)
+        return rounded_operand(r * s, dt)
+
+
 def local_unit(hook) -> int | None:
     """The columns `hook` computes its own slices of in whole multiples of (`ColumnLocal.unit`: declared, or
     proven via `locality.local_hook`), None where it is not

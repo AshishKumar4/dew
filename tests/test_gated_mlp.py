@@ -1053,20 +1053,24 @@ def _check_tp_scale_inputs_wide_cancellation(tp_cpu):
 
 
 def _check_tp_scale_inputs_preserves_gathered_prologue():
-    """Unadapted BF16 `ExpertMLP(scale_inputs=True)` on `MeshSpec(tensor=2)` keeps `Gathered` unmaterialized
-    across `on_shares` (no `[routed_slots, input_width]` entering `shard_map` on `top_k=2`) and keeps every
-    paired and down grouped GEMM on native `rime.grouped_gmm` on `sm103` (row 21611)."""
+    """BF16 `ExpertMLP(scale_inputs=True)` on `MeshSpec(tensor=2)` keeps `Gathered` unmaterialized across
+    `on_shares` AND inside `shard_map` (passing `gather` + `ScaledRows` prologue into GEMM with zero dense
+    `[routed_slots, input_width]` `gathered(x)` buffer inside `shard_map`, row 21646), and removes
+    `Gathered._replace` (row 21650)."""
     from flax import linen as nn
     from jax.core import ShapedArray
     from jax.sharding import NamedSharding, PartitionSpec as P
 
+    from dew._rime import composites
     from dew.mesh import DEFAULT_RULES
     from dew.nn import programs
+    from dew.nn.expert_routes import Gathered
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.moe import ExpertMLP
     from dew.nn.sharding import boxed, boxed_axes, placing
     from dew.training import Layout, MeshSpec
 
+    assert not hasattr(Gathered, "_replace")
     layer = ExpertMLP(num_experts=4, hidden_features=HIDDEN, out_features=FEATURES,
                       scale_inputs=True, dtype=jnp.bfloat16)
     x_s = jax.ShapeDtypeStruct((32, FEATURES), jnp.bfloat16)
@@ -1083,10 +1087,13 @@ def _check_tp_scale_inputs_preserves_gathered_prologue():
     x_sh = jax.ShapeDtypeStruct(x_s.shape, x_s.dtype, sharding=rep)
     w_sh = jax.ShapeDtypeStruct(w_s.shape, w_s.dtype, sharding=rep)
     idx_sh = jax.ShapeDtypeStruct(idx_s.shape, idx_s.dtype, sharding=rep)
+    w1_sh = jax.ShapeDtypeStruct((32, 1), jnp.float32, sharding=rep)
+    idx1_sh = jax.ShapeDtypeStruct((32, 1), jnp.int32, sharding=rep)
     with (jax.set_mesh(tp_gpu), nn.logical_axis_rules(DEFAULT_RULES), placing(layout), boxed(axes),
           generation.assumed("sm103")):
         traced = jax.make_jaxpr(layer.apply)(v_sh, x_sh, w_sh, idx_sh)
         low2 = jax.jit(layer.apply).lower(v_sh, x_sh, w_sh, idx_sh)
+        low1 = jax.jit(layer.apply).lower(v_sh, x_sh, w1_sh, idx1_sh)
     shard_eqns = [e for e in programs.equations(traced.jaxpr) if e.primitive.name == "shard_map"]
     assert shard_eqns, traced.jaxpr.eqns
     all_shapes = [
@@ -1095,9 +1102,78 @@ def _check_tp_scale_inputs_preserves_gathered_prologue():
     ]
     assert any((32, FEATURES) in shapes for shapes in all_shapes), all_shapes
     assert all((64, FEATURES) not in shapes for shapes in all_shapes), all_shapes
-    gmm_calls = [c for c in kernel_calls(low2, unrun=True)
+    # Inside `shard_map`, `_streamed` hands `x.tokens, x.rows` + `ScaledRows` directly to `gemm` without
+    # pre-materializing `[64, FEATURES]`. When Rime exposes `routed_prologue_a` (rc19+), `top_k=2` lowers
+    # natively with zero nested `[64, FEATURES]` gather anywhere; on older Rime wheels, `gathered_rows` +
+    # `prologue_a` is declined rather than silently misindexing `weights[gather[slot]]` on `top_k=1`.
+    for e in shard_eqns:
+        inner = e.params["jaxpr"]
+        eqs = programs.equations(inner) if composites.ROUTED_PROLOGUE_A else inner.eqns
+        bad = [eq for eq in eqs if eq.primitive.name == "gather"
+               and any(isinstance(v.aval, ShapedArray) and v.aval.shape == (64, FEATURES)
+                       for v in eq.outvars)]
+        assert not bad, bad
+    gmm2 = [c for c in kernel_calls(low2, unrun=True) if c.kind == "rime" and c.name == "grouped_gmm"]
+    if composites.ROUTED_PROLOGUE_A:
+        assert any('gather_mode = "gathered_rows"' in c.config and 'prologue_a =' in c.config
+                   and 'routed_prologue_a = true' in c.config for c in gmm2), gmm2
+    else:
+        gmm1 = [c for c in kernel_calls(low1, unrun=True) if c.kind == "rime" and c.name == "grouped_gmm"]
+        assert not any('gather_mode = "gathered_rows"' in c.config and 'prologue_a =' in c.config
+                       for c in (*gmm1, *gmm2)), (gmm1, gmm2)
+    _check_routed_prologue_a_addressing(tp_gpu)
+
+
+def _check_routed_prologue_a_addressing(tp_gpu):
+    """Row-independent gathered prologues (e.g. depth-only scales) stay on native `rime.grouped_gmm`
+    without `routed_prologue_a` even on Rime wheels lacking `routed_prologue_a`, and `_grouped_gmm_decomp`
+    honors `routed_prologue_a=False` (source-row `gather[slot]`) vs `True` (routed-slot `slot`)."""
+    from dew._rime import hooks as rime_hooks
+    from dew._rime.composites.gemm import _grouped_gmm_decomp
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.hooks import Hook, Side
+    from dew.nn.kernels.lowered import kernel_calls
+
+    gpu1 = tp_gpu.devices.flat[0]
+    mesh1 = jax.sharding.Mesh([gpu1], ("data",))
+    sh1 = jax.sharding.NamedSharding(mesh1, jax.sharding.PartitionSpec())
+    x_g = jax.ShapeDtypeStruct((32, FEATURES), jnp.bfloat16, sharding=sh1)
+    w_g = jax.ShapeDtypeStruct((4, FEATURES, HIDDEN), jnp.bfloat16, sharding=sh1)
+    sz_g = jax.ShapeDtypeStruct((4,), jnp.int32, sharding=sh1)
+    idx_g = jax.ShapeDtypeStruct((64,), jnp.int32, sharding=sh1)
+    col_s = jax.ShapeDtypeStruct((FEATURES,), jnp.bfloat16, sharding=sh1)
+    with jax.set_mesh(mesh1), generation.assumed("sm103"):
+        low_col = jax.jit(lambda x_, w_, sz_, ix_, s_: gemm.gemm(
+            x_, w_, sz_, gather=ix_, out_dtype=jnp.bfloat16,
+            prologue=Hook(lambda v, c: v * c, (Side(s_, ("depth",)),)),
+        )).lower(x_g, w_g, sz_g, idx_g, col_s)
+    col_calls = [c for c in kernel_calls(low_col, unrun=True)
                  if c.kind == "rime" and c.name == "grouped_gmm"]
-    assert any(len(c.signature[1]) == 3 for c in gmm_calls), gmm_calls
+    assert any('gather_mode = "gathered_rows"' in c.config and 'prologue_a =' in c.config
+               and 'routed_prologue_a = true' not in c.config for c in col_calls), col_calls
+
+    # Decomposition honors source-row (`routed_prologue_a=False`) vs routed-slot (`True`) addressing.
+    a_v = jnp.asarray([[1.0, 0.0], [3.0, 0.0]], jnp.float32)
+    w_v = jnp.asarray([[[1.0, 0.0], [0.0, 1.0]]], jnp.float32)
+    off_v = jnp.asarray([0, 2], jnp.int32)
+    perm_v = jnp.asarray([1, 0], jnp.int32)
+    row_s = jnp.asarray([2.0, 5.0], jnp.float32)
+    prog = rime_hooks.program(
+        lambda v, s: v * s[:, None], 1, [(jax.ShapeDtypeStruct((2,), jnp.float32), ("rows",))],
+        ("rows", "depth"), jnp.float32, (jnp.float32,), tile=(2, 2),
+    ).text
+    assert rime_hooks.reads_rows(prog)
+    out_src = _grouped_gmm_decomp(
+        a_v, w_v, off_v, perm_v, row_s, epilogue="plain", scale_mode="none",
+        gather_mode="gathered_rows", accumulate=False, uses_pdl=False, accurate=False,
+        b_layout="nk", prologue_a=prog, routed_prologue_a=False)
+    out_rtd = _grouped_gmm_decomp(
+        a_v, w_v, off_v, perm_v, row_s, epilogue="plain", scale_mode="none",
+        gather_mode="gathered_rows", accumulate=False, uses_pdl=False, accurate=False,
+        b_layout="nk", prologue_a=prog, routed_prologue_a=True)
+    # perm=[1, 0]: gathered rows [3, 0] & [1, 0]; source scales [5, 2] -> [15, 2], routed [2, 5] -> [6, 5].
+    assert np.array_equal(np.asarray(out_src)[:, 0], np.asarray([15.0, 2.0], np.float32)), out_src
+    assert np.array_equal(np.asarray(out_rtd)[:, 0], np.asarray([6.0, 5.0], np.float32)), out_rtd
 
 
 def _check_tp_scale_inputs_rounding(tp_cpu):
@@ -1328,9 +1404,10 @@ def _check_adapted_down_pricing():
                 and rec_da.fused_seconds > rec_plain.fused_seconds > ret_plain.fused_seconds)
 
 
-def _check_low_rank_f16_precision(linear_cls):
-    """`Dense(dtype=float32, precision=F16_F16_F16)` and BF16 input-adjoint under `F16_F16_F16` keep single
-    F16 accumulation (`1 + 2^-12 == 1`) in forward, meaning/JVP, and backward (row 21609)."""
+def _check_low_rank_f16_precision(linear_cls, tp_cpu, c_rep, c_col):
+    """`Dense(dtype=float32, precision=F16_F16_F16)` and BF16 input-adjoint under `F16_F16_F16` (1-device and
+    Explicit `tensor=2` column-sharded) keep single F16 accumulation (`1 + 2^-12 == 1`) in forward,
+    meaning/JVP, and backward (row 21609)."""
     from dew.lora import LoRA
     from dew.nn.kernels import low_rank
 
@@ -1350,13 +1427,13 @@ def _check_low_rank_f16_precision(linear_cls):
     assert any(r.choice == "low_rank" and r.kernel == "fused" for r in rts_f16), rts_f16
     assert float(y_fused[0, 0]) == 1.0, float(y_fused[0, 0])
     assert float(y_jvp[0, 0]) == 1.0 and float(dy_jvp[0, 0]) == 1.0, (float(y_jvp[0, 0]), float(dy_jvp[0, 0]))
-    # Base=1, adapter=2^-8+2^-12: single F16 sum rounds to BF16 midpoint (1+2^-8 -> even 1.0), whereas split
-    # wide FP32 sum rounds above midpoint to 1+2^-7 (1.0078125).
+    # Base=1 in col 0, adapter=2^-8+2^-12 via col 2 (different TP shards on tensor=2): single F16 sum
+    # rounds to BF16 midpoint (1+2^-8 -> even 1.0), whereas split per-shard FP32 psum rounds to 1+2^-7.
     k_b = jnp.zeros((4, 4), jnp.bfloat16).at[0, 0].set(1.0)
     a_b = jnp.zeros((4, 1), jnp.bfloat16).at[0, 0].set(2.0**-8 + 2.0**-12)
-    b_b = jnp.zeros((1, 4), jnp.bfloat16).at[0, 1].set(1.0)
+    b_b = jnp.zeros((1, 4), jnp.bfloat16).at[0, 2].set(1.0)
     x_b = jnp.zeros((1, 4), jnp.bfloat16)
-    ct_b = jnp.asarray([[1.0, 1.0, 0.0, 0.0]], jnp.bfloat16)
+    ct_b = jnp.asarray([[1.0, 0.0, 1.0, 0.0]], jnp.bfloat16)
     with generation.assumed("sm103"), generation.chosen(low_rank="fused"):
         _, pull_b = jax.vjp(
             lambda z: low_rank.low_rank(
@@ -1365,6 +1442,103 @@ def _check_low_rank_f16_precision(linear_cls):
             x_b)
         (dx_b,) = jax.jit(pull_b)(ct_b)
     assert float(dx_b[0, 0]) == 1.0, float(dx_b[0, 0])
+    with jax.set_mesh(tp_cpu), generation.chosen(low_rank="fused"):
+        _, pull_tp = jax.vjp(
+            lambda z: low_rank.low_rank(
+                z, jax.device_put(k_b, c_col), jax.device_put(a_b, c_rep),
+                jax.device_put(b_b, c_col), 1.0, out_dtype=jnp.bfloat16,
+                precision=jax.lax.DotAlgorithmPreset.F16_F16_F16),
+            jax.device_put(x_b, c_rep))
+        (dx_tp,) = jax.jit(pull_tp)(jax.device_put(ct_b, c_col))
+    assert float(dx_tp[0, 0]) == 1.0, float(dx_tp[0, 0])
+
+
+def _check_train_2710_lora_and_scaled_contracts(ad_bf):
+    """Witness Train 2710 contracts: 2D Explicit `(fsdp=2, tensor=2)` `reduced={'fsdp'}` in `low_rank`
+    (21649), forward-plain `down_case` + fused-hook `down_adapted` without `rime.swiglu` (21647/21648), and
+    genuine FP32 tokens -> BF16 compute multiply-before-narrowing in forward and `dW` (21646)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.distributed.placement import MeshSpec
+    from dew.lora import LoRA
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.moe import ExpertMLP
+
+    mesh_2d = MeshSpec(fsdp=2, tensor=2).build(generation.compile_only_gpus("sm103", 4, 268 << 30))
+    exp_2d = Mesh(mesh_2d.devices, mesh_2d.axis_names,
+                  axis_types=(AxisType.Explicit,) * len(mesh_2d.axis_names))
+    g2_x = NamedSharding(exp_2d, P("fsdp", None))
+    g2_col_red = NamedSharding(exp_2d, P(None, "tensor", reduced=frozenset({"fsdp"})))
+    g2_a_red = NamedSharding(exp_2d, P(None, None, reduced=frozenset({"fsdp"})))
+    v_2d = {
+        "frozen": {"proj": {"kernel": jax.ShapeDtypeStruct((128, 256), jnp.bfloat16, sharding=g2_col_red)}},
+        "params": {"proj": {
+            "lora_A": jax.ShapeDtypeStruct((128, 16), jnp.bfloat16, sharding=g2_a_red),
+            "lora_B": jax.ShapeDtypeStruct((16, 256), jnp.bfloat16, sharding=g2_col_red),
+        }},
+    }
+    x_2d = jax.ShapeDtypeStruct((32, 128), jnp.bfloat16, sharding=g2_x)
+    def _loss_2d(v, x_):
+        return jnp.sum(jnp.asarray(ad_bf.model.apply(v, x_)).astype(jnp.float32))
+
+    with (jax.set_mesh(exp_2d), generation.assumed("sm103"), generation.chosen(low_rank="fused"),
+          generation.routes() as routes_2d):
+        out_2d = jax.eval_shape(ad_bf.model.apply, v_2d, x_2d)
+        low_2d = jax.jit(ad_bf.model.apply).lower(v_2d, x_2d)
+        (_, (gv_2d, gx_2d)) = jax.eval_shape(jax.value_and_grad(_loss_2d, argnums=(0, 1)), v_2d, x_2d)
+        low_2d_vg = jax.jit(jax.value_and_grad(_loss_2d, argnums=(0, 1))).lower(v_2d, x_2d)
+    assert out_2d.sharding.spec == P("fsdp", "tensor"), out_2d.sharding
+    assert gx_2d.sharding.spec == P("fsdp", None), gx_2d.sharding
+    assert gv_2d["frozen"]["proj"]["kernel"].sharding.spec == P(None, "tensor", unreduced=frozenset({"fsdp"}))
+    assert gv_2d["params"]["proj"]["lora_A"].sharding.spec == P(None, None, unreduced=frozenset({"fsdp"}))
+    assert gv_2d["params"]["proj"]["lora_B"].sharding.spec == P(None, "tensor", unreduced=frozenset({"fsdp"}))
+    assert any(r.choice == "low_rank" and r.kernel == "fused" for r in routes_2d), routes_2d
+    g2_calls = [c for c in kernel_calls(low_2d, unrun=True) if c.kind == "rime" and c.name == "gemm"]
+    assert len(g2_calls) >= 2 and all(shape[-1] == 128 for c in g2_calls for shape, _ in c.signature[1])
+    g2_vg_calls = [c for c in kernel_calls(low_2d_vg, unrun=True) if c.kind == "rime" and c.name == "gemm"]
+    assert len(g2_vg_calls) > len(g2_calls) and any("hook" in c.config for c in g2_vg_calls), g2_vg_calls
+
+    class _DownAdapted(nn.Module):
+        @nn.compact
+        def __call__(self, x_v, w_v, idx_v):
+            return ExpertMLP(num_experts=4, hidden_features=HIDDEN, out_features=FEATURES,
+                             dtype=jnp.bfloat16, name="experts")(x_v, w_v, idx_v)
+
+    em = _DownAdapted()
+    xm = jax.ShapeDtypeStruct((32, FEATURES), jnp.bfloat16)
+    wm = jax.ShapeDtypeStruct((32, 2), jnp.float32)
+    im = jax.ShapeDtypeStruct((32, 2), jnp.int32)
+    vm = nn.unbox(jax.eval_shape(em.init, jax.random.key(0), xm, wm, im))
+    ad_down = LoRA(rank=16, modules=("experts.gate_proj", "experts.down_proj")).apply(em, vm, key=5)
+    v_down = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), ad_down.variables)
+    with (generation.assumed("sm103"), generation.chosen(gated_mlp="adapted_fused"),
+          generation.routes() as routes_da):
+        low_da = jax.jit(jax.value_and_grad(
+            lambda v, x_, w_, i_: jnp.sum(
+                jnp.asarray(ad_down.model.apply(v, x_, w_, i_)).astype(jnp.float32))
+        )).lower(v_down, xm, wm, im)
+    assert any(r.choice == "gated_mlp" and r.kernel == "adapted_fused" for r in routes_da), routes_da
+    assert not any(c.kind == "rime" and c.name == "swiglu" for c in kernel_calls(low_da, unrun=True))
+
+    sc_bf = ExpertMLP(num_experts=1, hidden_features=4, out_features=2, scale_inputs=True,
+                      dtype=jnp.bfloat16)
+    x_f32 = jnp.full((1, 2), 1.0 + 2.0**-9, jnp.float32)
+    w_f32 = jnp.full((1, 1), 1.0 + 2.0**-9, jnp.float32)
+    i_one = jnp.zeros((1, 1), jnp.int32)
+    eye_g = jnp.zeros((1, 2, 4), jnp.bfloat16).at[0, 0, 0].set(32.0)
+    eye_u = jnp.zeros((1, 2, 4), jnp.bfloat16).at[0, 0, 0].set(1.0)
+    eye_d = jnp.zeros((1, 4, 2), jnp.bfloat16).at[0, 0, 0].set(2.0**-5)
+    v_sc = {"params": {"gate_proj": {"kernel": eye_g}, "up_proj": {"kernel": eye_u},
+                       "down_proj": {"kernel": eye_d}}}
+    (_, out_sc), grad_sc = jax.jit(jax.value_and_grad(
+        lambda v: (jnp.sum(o := jnp.asarray(sc_bf.apply(v, x_f32, w_f32, i_one)).astype(jnp.float32)), o),
+        has_aux=True))(v_sc)
+    expected_scaled = float(jnp.asarray((1.0 + 2.0**-9) ** 2, jnp.bfloat16))
+    expected_out = float(jnp.asarray(expected_scaled * expected_scaled, jnp.bfloat16))
+    assert expected_scaled == 1.0 + 2.0**-7 and float(out_sc[0, 0]) == expected_out, (
+        float(out_sc[0, 0]), expected_out)
+    assert float(grad_sc["params"]["up_proj"]["kernel"][0, 0, 0]) == expected_out, grad_sc
 
 
 @pytest.mark.mesh(devices=2)
@@ -1392,7 +1566,11 @@ def test_low_rank_f16_precision_and_explicit_tp_column_sharding():
             return Dense(self.features, use_bias=False, dtype=self.dtype,
                          precision=self.precision, name="proj")(x_in)
 
-    _check_low_rank_f16_precision(_Linear)
+    cpu_raw = MeshSpec(tensor=2).build(jax.devices()[:2])
+    tp_cpu = Mesh(cpu_raw.devices, cpu_raw.axis_names,
+                  axis_types=(AxisType.Explicit,) * len(cpu_raw.axis_names))
+    c_rep, c_col = NamedSharding(tp_cpu, P()), NamedSharding(tp_cpu, P(None, "tensor"))
+    _check_low_rank_f16_precision(_Linear, tp_cpu, c_rep, c_col)
 
     # Row 21610: BF16 LoRA Dense with column-sharded base+B on Explicit `MeshSpec(tensor=2)` runs fused
     # per-shard on `sm103` (zero `KernelRefused`, zero all-gather) and matches 1-device forward + backward.
@@ -1425,11 +1603,7 @@ def test_low_rank_f16_precision_and_explicit_tp_column_sharding():
     gemm_calls = [c for c in kernel_calls(low_tp, unrun=True) if c.kind == "rime" and c.name == "gemm"]
     assert len(gemm_calls) >= 2 and any("hook" in c.config for c in gemm_calls), gemm_calls
     assert all(shape[-1] == 128 for c in gemm_calls for shape, _ in c.signature[1]), gemm_calls
-
-    cpu_raw = MeshSpec(tensor=2).build(jax.devices()[:2])
-    tp_cpu = Mesh(cpu_raw.devices, cpu_raw.axis_names,
-                  axis_types=(AxisType.Explicit,) * len(cpu_raw.axis_names))
-    c_rep, c_col = NamedSharding(tp_cpu, P()), NamedSharding(tp_cpu, P(None, "tensor"))
+    _check_train_2710_lora_and_scaled_contracts(ad_bf)
 
     def loss_fn(p_in, k_in, x_in):
         y = low_rank.low_rank(x_in, k_in, p_in["a"], p_in["b"], 1.0, out_dtype=jnp.bfloat16)

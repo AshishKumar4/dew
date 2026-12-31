@@ -247,6 +247,14 @@ def captures_any_method(module: nn.Module) -> bool:
                 or any(method is each for each in PRE_CALL_CAPTURES))
 
 
+def uncached_flax_hooks(module: nn.Module) -> bool:
+    """Whether active Flax interception (`nn.intercept_methods`), caller-owned capture filtering
+    (`captures_any_method`), or a callable `mutable` filter prevents reusing cached trace-time
+    shape/read probes (`CausalTransformer.residual_dtype`, `loop_gathering.read_dtypes`)."""
+    return (intercepting() or captures_any_method(module)
+            or (module.scope is not None and callable(module.scope.mutable)))
+
+
 def observed(module: nn.Module) -> bool:
     """Whether a caller keeps `module`'s own calls' outputs as Flax captures a module's (its
     `intermediates` collection open and the capture's filter, `capture_intermediates`', taking its call;

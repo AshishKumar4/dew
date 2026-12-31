@@ -262,14 +262,40 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
                          frozenset(path for path, (_, raw) in zip(paths, summed, strict=True)
                                    if raw.ndim == 1 and path not in mixed))
 
-    return made() if module_key is None else _cache.holding(_READS, key, made, 64)
+    from ..dense import uncached_flax_hooks
+
+    if module_key is None or uncached_flax_hooks(model):
+        return made()
+    return _cache.holding(_READS, key, made, 64)
 
 
 def _one_pass(module, x, *, span: tuple[int, int], train: bool, inputs: Mapping, store: dict | None):
-    """One pass of the gathered span `[first, end)` over its input `x` (`read_dtypes`), its layers reading the
-    publications `store` holds: the block as its first pass runs it, the coda after it where every pass
-    exits through it."""
-    return module.stack(x, span=span, train=train, decode=False, kv_store=store, **inputs)
+    """One pass of the gathered span `[first, end)` over its input `x` (`read_dtypes`), its layers reading
+    the publications `store` holds: the block as its first pass runs it (`spanned.first_pass_runs`), then the
+    coda after it where every pass exits through it."""
+    from ..dense import captures_any_method
+    from . import decoder_stages, spanned
+
+    reads = None if module.loop is None else residual_reads(module.loop)
+    block_end = span[1] if reads is None else min(span[1], module.loop.span(module.num_layers)[1])
+    block = (span[0], block_end)
+    stack = functools.partial(module.stack, train=train, decode=False, kv_store=store, **inputs)
+    with decoder_stages.walking_a_loop():
+        plan = (None if reads is None or captures_any_method(module)
+                else spanned.first_pass_runs(module, reads, block, train=train, decode=False))
+        if plan is None or reads is None:
+            state = stack(x, span=block)
+        else:
+            runs, scan_sub_block = plan
+            spanned_kw = {'prior_bank': decoder_stages.SCANNED_SPAN} if scan_sub_block else {}
+            state = x
+            for start, end in runs:
+                if end - start > reads.block_size:
+                    state = stack(state, span=(start, end),
+                                  prior_bank=spanned.recorded_reads(state, reads, (start, end))).stream
+                else:
+                    state = stack(state, span=(start, end), **spanned_kw)
+    return stack(state, span=(block_end, span[1])) if block_end < span[1] else state
 
 
 def handed_copy(leaf: jax.Array, axes: Collection[str],
