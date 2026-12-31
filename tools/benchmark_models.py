@@ -64,7 +64,7 @@ from dew.optim import OptimConfig
 from dew.registry import models, optimizers, projectors, read_arguments, resolve_dtype, towers
 from dew.state import TrainState
 from dew.telemetry.benchmark import carried
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 from dew.training.ahead import AheadOfTime, compile_ahead, step_batch
 from dew.training.guided import Trials
 
@@ -361,7 +361,7 @@ def build_trainer(case: Case, optimizer: optax.GradientTransformation | None = N
                    key=0, accumulation=case.accumulation, split=fields["split"],
                    microbatches=fields["microbatches"],
                    mesh=fields["mesh"] if devices is None else fields["mesh"].build(devices),
-                   advanced=TrainerAdvanced(layout=Layout(min_shard=case.fsdp_min_param_size), ahead=ahead),
+                   layout=Layout(min_shard=case.fsdp_min_param_size), ahead=ahead,
                    checkpoints=None, tracker=None)
 
 

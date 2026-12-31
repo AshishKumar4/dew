@@ -38,7 +38,6 @@ from dew.nn.hyper_connections import HyperConnections
 from dew.nn.pass_rules import TimeReads
 from dew.optim import AdamW
 from dew.registry import mixers
-from dew.training import TrainerAdvanced
 
 VOCAB = 37
 
@@ -412,7 +411,7 @@ def test_a_loop_passing_messages_trains_sampled_counts_exits_and_narrow_copies()
                                         remat=True, messages=CrossPass(block_size=1, rank=4)))
     batch = token_batch()
     with chosen(narrow_copies="on"):
-        trainer = phased_trainer(model, 0, None, advanced=TrainerAdvanced(sampled_passes=TRAINED),
+        trainer = phased_trainer(model, 0, None, sampled_passes=TRAINED,
                                  accumulation=2)
         state, _, _ = trainer.place()
         step = trainer.compile(state, batch)
@@ -460,7 +459,7 @@ def _live_past_args(steps: int, messages: CrossPass | None) -> tuple[int, ...]:
                       OptimConfig(optimizer=AdamW(), lr=1e-3).build(None), key=jax.random.key(0),
                       mesh=MeshSpec(fsdp=_STEP_DEVICES).build(
                           compile_only_gpus("sm90", _STEP_DEVICES, 2**36)),
-                      advanced=TrainerAdvanced(layout=STEP_LAYOUT, inspection=inspection), split=1)
+                      layout=STEP_LAYOUT, inspection=inspection, split=1)
     ahead = compile_ahead(trainer, token_rows(512, MIXER_ROWS, MIXER_LENGTH + 1))
     ordinary = ahead.live_bytes - ahead.argument_bytes
     if inspection is None:

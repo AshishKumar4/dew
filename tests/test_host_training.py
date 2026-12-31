@@ -29,7 +29,7 @@ from dew.nn.inputs import ModelInputs
 from dew.objectives.base import Aux, EMASpec, Objective
 from dew.objectives.distillation import DistillationObjective
 from dew.objectives.lm import LMObjective
-from dew.training import Layout, Trainer, TrainerAdvanced
+from dew.training import Layout, Trainer
 
 HOST = Layout(host=("variables",), min_shard=1, tolerance=1.)
 DEVICE = Layout(min_shard=1, tolerance=1.)
@@ -75,7 +75,7 @@ def assert_banked_as_resident(objective, draw, label: str, optimizer: optax.Grad
 
     def run(layout, batch):
         trainer = Trainer(objective(), optimizer, key=jax.random.key(5),
-                          advanced=TrainerAdvanced(layout=layout))
+                          layout=layout)
         state = widened_start(trainer)
         if (key := (layout, x64())) not in steps:
             steps[key] = trainer.compile(state, batch)
@@ -128,7 +128,7 @@ def crossed(optimizer, label: str, devices=None):
 
     mesh = {} if devices is None else {"mesh": MeshSpec().build(devices)}
     placed = compiled_for(lambda layout: Trainer(Coupled(), optimizer, key=jax.random.key(4),
-                                                 advanced=TrainerAdvanced(layout=layout),
+                                                 layout=layout,
                                                  **mesh))
 
     def run(layout, small, large):
@@ -167,7 +167,7 @@ def updated(objective, batch, layout, *, optimizer=None, checkpoints=None, steps
     """`steps` compiled updates of one objective under one placement, the state on its stored layers
     (`Trainer.stored`: a device layout's one-stage scan holds its runs stacked)."""
     trainer = Trainer(objective, optax.adam(.01) if optimizer is None else optimizer,
-                      key=jax.random.key(5), advanced=TrainerAdvanced(layout=layout), checkpoints=checkpoints)
+                      key=jax.random.key(5), layout=layout, checkpoints=checkpoints)
     state, _, _ = trainer.place()
     step = trainer.compile(state, batch)
     for _ in range(steps):
@@ -213,7 +213,7 @@ def test_a_warm_host_run_traces_nothing():
     pullback a new static function every realization, which traced again."""
     objective = LMObjective(decoder(), 8, head_chunks=1)
     trainer = Trainer(objective, optax.adam(.01), key=jax.random.key(5),
-                      advanced=TrainerAdvanced(layout=HOST),
+                      layout=HOST,
                       accumulation=2)
     state, _, _ = trainer.place()
     batch = tokens()
@@ -237,7 +237,7 @@ def test_a_host_optimizer_expands_each_moment_before_its_steady_steps():
         return updates, (updates["first"], *state[:-1])
 
     trainer = Trainer(Coupled(), optax.GradientTransformation(init, update), key=0,
-                      advanced=TrainerAdvanced(layout=HOST))
+                      layout=HOST)
     state, _, _ = trainer.place()
     data = dict(zip(("small", "large"), gradients(1), strict=True))
     step = trainer.compile(state, data)
@@ -259,7 +259,7 @@ def _frozen_base_run() -> Trainer:
     start = freeze(nn.unbox(LMObjective(model, 8).init(jax.random.key(0))),
                    lambda path: path[-2:] != ("gate_proj", "kernel"))
     objective = LMObjective(model, 8, head_chunks=1, variables=jax.tree.map(np.asarray, start))
-    return Trainer(objective, optax.adam(.01), key=jax.random.key(5), advanced=TrainerAdvanced(layout=HOST))
+    return Trainer(objective, optax.adam(.01), key=jax.random.key(5), layout=HOST)
 
 
 def test_a_host_run_banks_its_frozen_run_scanned_where_nothing_names_a_layer_scan():
@@ -310,7 +310,7 @@ def test_streamed_banks_train_a_mixed_frozen_root_decoder_like_the_resident_stac
     batch = tokens()
     host = updated(objective(), batch, HOST, optimizer=adam)
     initial = frozen_leaves(Trainer(objective(), adam, key=jax.random.key(5),
-                                    advanced=TrainerAdvanced(layout=HOST)).place()[0])
+                                    layout=HOST).place()[0])
     assert initial and frozen_leaves(host).keys() == initial.keys()
     for name, value in frozen_leaves(host).items():
         np.testing.assert_array_equal(value, initial[name], err_msg=name)
@@ -330,7 +330,7 @@ def test_streamed_banks_train_a_mixed_frozen_root_decoder_like_the_resident_stac
     checkpoints.save(int(prefix.step), prefix, None)
     checkpoints.wait()
     # The restore holds the state in its trainer's form (`TrainState.form`); the saved one is stored.
-    restoring = Trainer(objective(), adam, key=jax.random.key(5), advanced=TrainerAdvanced(layout=HOST),
+    restoring = Trainer(objective(), adam, key=jax.random.key(5), layout=HOST,
                         checkpoints=Checkpoints(str(tmp_path / "mixed")))
     equal(prefix, restoring.stored(restoring.place()[0]))
     resumed = updated(objective(), batch, HOST, optimizer=adam,
@@ -381,7 +381,7 @@ def test_a_cpu_owned_lora_run_loads_through_the_pipeline_in_a_fresh_process(tmp_
     checkpoints = Checkpoints(str(tmp_path / "run"))
     rows = [{"text": np.arange(1, 10, dtype=np.int32)} for _ in range(8)]
     trainer = Trainer(objective, optax.adam(.01), key=jax.random.key(5),
-                      advanced=TrainerAdvanced(layout=HOST), checkpoints=checkpoints)
+                      layout=HOST, checkpoints=checkpoints)
     data = Memory(rows).shuffle().repeat().batch(jax.device_count()).read("memory").loading(
         Loading(workers=0))
     state = trainer.fit(data, steps=1, checkpoint_every=1, log_every=100)
@@ -489,7 +489,7 @@ def test_a_nested_decoder_bank_trains_beside_frozen_media_entries():
 
     # One Adam for every trainer here: each layout's step compiles once (`Trainer._step_key`).
     adam = optax.adam(.01)
-    trainer = Trainer(objective(), adam, key=jax.random.key(5), advanced=TrainerAdvanced(layout=DEVICE))
+    trainer = Trainer(objective(), adam, key=jax.random.key(5), layout=DEVICE)
     start, _, _ = trainer.place()
     step = trainer.compile(start, batch)
     _, loss, *_ = step(start, batch)
@@ -508,7 +508,7 @@ def test_a_nested_decoder_bank_trains_beside_frozen_media_entries():
     media = {name: value for name, value in frozen_leaves(host).items()
              if "tower" in name or "projector" in name}
     initial = frozen_leaves(Trainer(objective(), adam, key=jax.random.key(5),
-                                    advanced=TrainerAdvanced(layout=HOST)).place()[0])
+                                    layout=HOST).place()[0])
     assert media
     for name, value in media.items():
         np.testing.assert_array_equal(value, initial[name], err_msg=name)
@@ -536,7 +536,7 @@ def test_place_streams_the_held_tree_and_releases_each_source():
                   lambda path: path[-2:] == ("q_proj", "kernel"))
     objective = LMObjective(model, 8, head_chunks=1, variables=held)
     trainer = Trainer(objective, optax.adam(.01), key=jax.random.key(5),
-                      advanced=TrainerAdvanced(layout=HOST))
+                      layout=HOST)
     state, _, _ = trainer.place()
     for path, leaf in _named_leaves(held):
         assert isinstance(leaf, jax.Array | StoredRow), path
@@ -578,7 +578,7 @@ def test_a_tree_of_frozen_dicts_is_placed_as_a_tree_of_dicts_is():
         lambda path: path[-2:] == ("q_proj", "kernel")))
     objective = LMObjective(model, 8, head_chunks=1, variables=given)
     state, _, _ = Trainer(objective, optax.adam(.01), key=jax.random.key(5),
-                          advanced=TrainerAdvanced(layout=HOST)).place()
+                          layout=HOST).place()
     held = objective.held_variables()
     assert held is not None
     for path, leaf in _named_leaves(held):
@@ -617,7 +617,7 @@ def streaming_decoder(layout: Layout | None = None, checkpoints: Checkpoints | N
     first traced."""
     return Trainer(LMObjective(streaming_model(dtype), 8, head_chunks=1, ema_decay=None),
                    optax.adam(.001) if optimizer is None else optimizer, key=jax.random.key(6),
-                   checkpoints=checkpoints, advanced=TrainerAdvanced(layout=layout, rollout=rollout),
+                   checkpoints=checkpoints, layout=layout, rollout=rollout,
                    split=split, remat=remat)
 
 
@@ -970,7 +970,7 @@ def test_a_phased_runs_two_prices_are_at_its_first_phases_pass_count():
     for steps, phases in ((3, (1, 3)), (1, None)):
         model = looped(steps=steps).clone(dtype=jnp.bfloat16)
         trainer = Trainer(LMObjective(model, 16), optax.sgd(0.1), key=jax.random.key(0),
-                          advanced=TrainerAdvanced(phase_passes=phases))
+                          phase_passes=phases)
         streamed = streamed_priced(trainer, phased_loader(tokens))
         prices.append((trainer.layout_choice.device, streamed.compute, streamed.link))
     phased, single = prices
@@ -1084,7 +1084,7 @@ def test_a_host_step_under_autopgle_runs_its_programs_guided_by_a_trials_profile
             return trainer.compile(start, data, Handed(start, data))
 
     placed = compiled_for(lambda arm: Trainer(Coupled(), optax.adam(.01), key=jax.random.key(4),
-                                              advanced=TrainerAdvanced(layout=HOST)),
+                                              layout=HOST),
                           compile)
 
     def run(arm, small, large):
@@ -1111,7 +1111,7 @@ def test_a_host_step_under_autopgle_runs_its_programs_guided_by_a_trials_profile
         yield
 
     accumulating = Trainer(Coupled(), optax.adam(.01), key=jax.random.key(4),
-                           advanced=TrainerAdvanced(layout=HOST),
+                           layout=HOST,
                            accumulation=2)
     data = {"small": jnp.asarray(np.float32(.5)), "large": jnp.asarray(np.float32(40.))}
     trial = Handed(widened_start(accumulating), data)
@@ -1231,7 +1231,7 @@ def test_a_frozen_embeddings_host_steps_run_on_its_startups_programs_alone():
         return "embed_tokens" not in path
 
     trainer = Trainer(LMObjective(model, 8, head_chunks=1, ema_decay=None, variables=freeze(fresh, trained)),
-                      optax.adam(.01), key=jax.random.key(3), advanced=TrainerAdvanced(layout=HOST))
+                      optax.adam(.01), key=jax.random.key(3), layout=HOST)
     state = three_steps(trainer, 16)
     assert "embed_tokens" in state.variables[FROZEN] and int(state.updates) == 3
 
@@ -1258,7 +1258,7 @@ def test_a_frozen_embeddings_host_steps_run_on_its_startups_programs_alone():
     aug_step = _NoopAug()
     # (a) Inline LM + DeviceStep + split=2: `_pre_transformed=False` and zero `host_prepare` compile.
     inline_tr = Trainer(LMObjective(model, 8, head_chunks=1, ema_decay=None), optax.adam(0.01),
-                        key=jax.random.key(4), split=2, advanced=TrainerAdvanced(layout=HOST))
+                        key=jax.random.key(4), split=2, layout=HOST)
     inline_state = inline_tr.fit(Pipeline(Memory({"text": tok_rows})).repeat().batch(n_rows).map(aug_step),
                                  steps=1, log_every=10)
     assert int(inline_state.updates) == 1
@@ -1267,7 +1267,7 @@ def test_a_frozen_embeddings_host_steps_run_on_its_startups_programs_alone():
     # (b) Admitted LM + DeviceStep + split=2: `streaming.streamed` and `HostRun` share one `HostExecution`
     # and keep prepared microbatches on accelerator without re-uploading in `HostExecution.inputs`.
     adm_tr = Trainer(_AdmittedLM(model, 8, head_chunks=1, ema_decay=None), optax.adam(0.01),
-                     key=jax.random.key(5), split=2, advanced=TrainerAdvanced(layout=HOST))
+                     key=jax.random.key(5), split=2, layout=HOST)
     adm_tr._laid_out(HOST)
     adm_start = adm_tr._started("never")
     adm_abs = placed_abstract(adm_tr.device_mesh, {"text": tok_rows})
@@ -1295,7 +1295,7 @@ def test_an_evaluation_of_a_host_kept_average_holds_one_copy_of_its_weights_on_t
     from affine_run import Regression, dataset, val_batches
     from recording import RecordingTracker
 
-    from dew.training import Layout, Trainer, TrainerAdvanced
+    from dew.training import Layout, Trainer
 
     class Averaged(Regression):
         """A regression whose validation reads its average off the step (`Step.ema`), as an objective
@@ -1322,7 +1322,7 @@ def test_an_evaluation_of_a_host_kept_average_holds_one_copy_of_its_weights_on_t
 
     def trained(layout: Layout, tracker: RecordingTracker) -> np.ndarray:
         trainer = Trainer(Averaged(), optax.sgd(0.1), key=jax.random.key(0), tracker=tracker,
-                          advanced=TrainerAdvanced(layout=layout))
+                          layout=layout)
         state = trainer.fit(dataset(val=val_batches(2)), steps=4, log_every=100, eval_every=2)
         assert not [step for step, scalars in tracker.scalars if "evaluation/failures" in scalars], layout
         return np.asarray(state.variables["params"]["Dense_0"]["kernel"])

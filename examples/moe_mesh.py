@@ -54,7 +54,7 @@ from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance
 from dew.optim import Adam, OptimConfig
 from dew.sampling import Sampling
-from dew.training import TrainerAdvanced, prepare_process
+from dew.training import prepare_process
 
 
 @dataclass
@@ -225,7 +225,7 @@ def main(config: Config) -> None:
     optimizer = OptimConfig(optimizer=Adam(), lr=config.learning_rate).build(config.steps)
     trainer = Trainer(objective, optimizer, key=jax.random.key(config.seed),
                       mesh=MeshSpec(fsdp=config.fsdp, expert=config.expert),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                      layout=Layout(min_shard=1))
     mesh = trainer.device_mesh
     print(f"Mesh {dict(mesh.shape)} over {mesh.devices.size} {jax.devices()[0].device_kind} device(s)")
 

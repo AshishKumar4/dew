@@ -49,6 +49,7 @@ from dew.nn.engram import Engram
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.inspection import QK
 from dew.nn.kernels import generation
+from dew.nn.numerics import Dtypes, Numerics
 from dew.nn.pass_rules import Matrix, ResidualReads, TimeReads, later_times, theta_moved
 from dew.nn.programs import equations, scan_body, scan_counts, shape_of
 from dew.nn.protocols import EXITS, GATHERED_COPY
@@ -58,7 +59,7 @@ from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
 from dew.optim import QKClipState, scale_by_qk_clip
 from dew.telemetry.instrumentation import hlo_instructions
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 
 VOCAB = 37
 
@@ -1170,12 +1171,12 @@ def _fsdp_reductions(case: str | None, gathered: bool = False, split: int = 1,
     stated = {} if rule is None else {"step_norm": False, "rule": rule}
     loop = None if case is None else Loop(3, layers=(1, 3), gathered=gathered, **stated)
     mesh = MeshSpec(fsdp=4 // tensor, tensor=tensor)
-    advanced = TrainerAdvanced(layout=Layout(min_shard=1))
     term = RefinementLoss(0.5, target="best") if refined else None
     objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=term,
                             pass_weights="mean" if term else None)
     trainer = Trainer(objective, optax.adam(1e-3), split=split,
-                      key=jax.random.key(0), mesh=mesh, advanced=advanced, checkpoints=None, tracker=None)
+                      key=jax.random.key(0), mesh=mesh, layout=Layout(min_shard=1), checkpoints=None,
+                      tracker=None)
     trainer.device_mesh = mesh.build(jax.devices()[:4])
     state, _, _ = trainer.place()
     trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
@@ -1230,7 +1231,7 @@ def test_a_refined_gathered_loops_query_reads_its_blocks_copies_stacked_as_its_m
                             refinement=RefinementLoss(0.5, target="best"), pass_weights="mean")
     mesh = MeshSpec(fsdp=4)
     trainer = Trainer(objective, optax.adam(1e-3), split=1, key=jax.random.key(0), mesh=mesh,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1_000_000, tolerance=1.0)),
+                      layout=Layout(min_shard=1_000_000, tolerance=1.0),
                       checkpoints=None, tracker=None)
     trainer.device_mesh = mesh.build(jax.devices()[:4])
     with chosen(narrow_copies="on"):
@@ -1797,7 +1798,7 @@ def test_a_residual_read_loop_steps_the_layers_that_follow_its_scanned_exits():
     model = tiny(num_layers=8, loop=loop, dtype="bfloat16")
     task = LMObjective(model, 8, pass_weights="mean")
     trainer = Trainer(task, optax.adamw(1e-3), key=3, remat="full", split=1,
-                      mesh=MeshSpec().build(jax.devices()[:1]), advanced=TrainerAdvanced(layout=Layout()))
+                      mesh=MeshSpec().build(jax.devices()[:1]), layout=Layout())
     before = trainer.initial_state().variables["params"]["layers_7"]
     trained = trainer.fit(token_rows(VOCAB, 2, 9), steps=1)
     after = trainer.stored(trained).variables["params"]["layers_7"]
@@ -1998,9 +1999,9 @@ def test_a_restored_gathered_read_is_the_plans_only_where_the_loop_leaves_it_the
     # Holding every layer separately isolates the gather decision from the storage choice.
     for fsdp, steps, stated, kept in ((2, 2, False, True), (2, 2, "sharded", False), (2, 2, True, False),
                                        (1, 2, False, False), (2, 1, False, False)):
-        whole = TrainerAdvanced(layout=Layout(stage_local=False, min_shard=1))
+        whole = Layout(stage_local=False, min_shard=1)
         model = tiny(num_layers=3, loop=Loop(steps, layers=(1, 3), gathered=stated))
-        trainer = Trainer(LMObjective(model, 16), optax.sgd(0.1), mesh=MeshSpec(fsdp=fsdp), advanced=whole)
+        trainer = Trainer(LMObjective(model, 16), optax.sgd(0.1), mesh=MeshSpec(fsdp=fsdp), layout=whole)
         compiler = trainer._compiler
         compiler.loop_gathered = True
         assert compiler.stated_gathering(trainer._stepping(), trainer.objective.drawn_shapes()) is kept
@@ -2011,7 +2012,7 @@ def test_a_restored_gathered_read_is_the_plans_only_where_the_loop_leaves_it_the
     for local in (False, True):
         layout = Layout(stage_local=local, min_shard=1_000_000, tolerance=1., host=("opt_state",))
         trainer = Trainer(LMObjective(model, 16), optax.adamw(1e-3), mesh=MeshSpec(fsdp=2),
-                          advanced=TrainerAdvanced(layout=layout))
+                          layout=layout)
         state = trainer.place()[0]
         trainer._compiler.loop_gathered = True
         assert not trainer._compiler.stated_gathering(trainer._stepping(), state.variables)
@@ -2022,7 +2023,7 @@ def test_a_restored_gathered_read_is_the_plans_only_where_the_loop_leaves_it_the
     # the supplied state must also place its embedding and both Adam moments at that width.
     layout = Layout(min_shard=1, tolerance=1., host_parameters=("params/embed_tokens/embedding",))
     receiving = Trainer(LMObjective(model, 16), optax.adamw(1e-3), mesh=MeshSpec(fsdp=2),
-                        advanced=TrainerAdvanced(layout=layout))
+                        layout=layout)
     converted = receiving._as_step(state)
     for tree in (converted.variables["params"], *converted.opt_state[0][1:]):
         table = tree["embed_tokens"]["embedding"]
@@ -2031,7 +2032,7 @@ def test_a_restored_gathered_read_is_the_plans_only_where_the_loop_leaves_it_the
     # The same physical width can hold one more real token. That row must not disappear
     # when a smaller model is handed the state on a layout without padding.
     larger = Trainer(LMObjective(model.clone(vocab_size=VOCAB + 1), 16), optax.adamw(1e-3),
-                     mesh=MeshSpec(fsdp=2), advanced=TrainerAdvanced(layout=layout))
+                     mesh=MeshSpec(fsdp=2), layout=layout)
     full, _, _ = larger.place()
     with pytest.raises(ValueError):
         trainer._as_step(full)
@@ -2052,8 +2053,8 @@ def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, i
     def trainer(spec: tuple, count: int, *, wide: bool) -> Trainer:
         return Trainer(LMObjective(model(wide), 16), optax.sgd(0.1), key=0,
                        mesh=MeshSpec(**dict(spec)).build(jax.devices()[:count]), checkpoints=None,
-                       tracker=None, advanced=TrainerAdvanced(layout=Layout(min_shard=1),
-                                                              param_dtype="float64" if wide else None))
+                       tracker=None, layout=Layout(min_shard=1),
+                       numerics=Numerics(Dtypes(params="float64")) if wide else None)
 
     steps = {}
 
@@ -2127,7 +2128,7 @@ def test_a_window_hands_no_copy_of_a_matrix_its_passes_read_beside_their_rows(mo
                  loop=Loop(2, layers=(0, 2), gathered=True))
     mesh = MeshSpec(fsdp=2)
     trainer = Trainer(LMObjective(model, 16), optax.adam(1e-3), split=2, key=jax.random.key(0), mesh=mesh,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1)), checkpoints=None, tracker=None)
+                      layout=Layout(min_shard=1), checkpoints=None, tracker=None)
     trainer.device_mesh = mesh.build(jax.devices()[:2])
     with generation.chosen(selective_scan="xla"):
         state = trainer.place()[0]
@@ -2161,7 +2162,7 @@ def test_an_update_one_layout_opened_commits_under_another_whose_sums_lie_otherw
     def trainer(*, gathered: bool | str) -> Trainer:
         model = tiny(num_layers=2, loop=Loop(2, layers=(0, 2), gathered=gathered))
         made = Trainer(LMObjective(model, 16), optax.sgd(0.1), accumulation=2, key=jax.random.key(0),
-                       mesh=mesh, advanced=TrainerAdvanced(layout=Layout(min_shard=1)), checkpoints=None,
+                       mesh=mesh, layout=Layout(min_shard=1), checkpoints=None,
                        tracker=None)
         made.device_mesh = mesh.build(jax.devices()[:2])
         return made

@@ -58,7 +58,7 @@ from dew.nn.kv_cache import (
     written_as,
 )
 from dew.nn.mixer_base import MixerBase, MixerContext
-from dew.nn.mixers.attention import call_visibility, dense_visibility, group_fields
+from dew.nn.mixers.visible_keys import call_visibility, dense_visibility, group_fields
 from dew.nn.norms import LayerNorm, RMSNorm, RmsRead
 from dew.nn.precision import at_least_fp32, float32_dot_general, float32_einsum, fp32_sum, widened
 

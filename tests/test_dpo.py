@@ -33,7 +33,7 @@ from dew.objectives.rl.preference import _halves
 from dew.objectives.rl.sessions import HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY, Call, Session, Status, pack
 from dew.objectives.routing import ExpertBalance
 from dew.telemetry.instrumentation import hlo_instructions
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 
 VOCAB = 8
 PAIR = {"chosen": [1, 2, 3, 4], "rejected": [1, 2, 5],
@@ -55,7 +55,7 @@ def test_a_preference_dataset_trains_as_the_preference_config_does():
 
     def trained(data):
         trainer = Trainer(DPOObjective(TinyHead(vocab_size=8), 3), optax.sgd(0.1), key=jax.random.key(0),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                          layout=Layout(min_shard=1, tolerance=1.0))
         return trainer.fit(data, steps=1).variables
 
     # The preset's windows, as wide as its `seq_len` lays them (`window_shape`).

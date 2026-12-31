@@ -1,12 +1,12 @@
 """Measure this GPU's kernel picks (`dew.nn.kernels.tuning`) for a language
 model's training step at its real shapes.
 
-The step is lowered from abstract state (`TrainerAdvanced(lower_for=...)` on this
+The step is lowered from abstract state (`Trainer(_lower_for=...)` on this
 GPU's generation), so a model this GPU cannot hold still lowers, and each
 Pallas launch the step holds is measured here and stored beside the
 compilation cache (`dew._cache.kernel_picks_path`), where every later tuning run
-(`tune_kernels`) on a GPU of this model and jax reads it. Each stored launch whose derived config
-lost is printed last as a gap in the derivation (`tuning_run.gaps`), a row for its
+(`--diagnostics.tune-kernels`) on a GPU of this model and jax reads it. Each stored launch whose
+derived config lost is printed last as a gap in the derivation (`tuning_run.gaps`), a row for its
 family's maintainers. FSDP splits the parameters, not the rows a norm
 or an expert matmul reads, so one device at a pool's per-device batch holds
 the launches each of the pool's devices runs. It prints the step's kernel
@@ -33,7 +33,7 @@ from dew.interop import sources
 from dew.nn.backbones import CausalTransformer
 from dew.nn.kernels import generation, pick_store, tuning_run
 from dew.objectives.lm import LMObjective
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 from dew.training._lowering import Lowered
 
 
@@ -62,20 +62,20 @@ def main() -> None:
     # its launches are this GPU model's, measured here and stored under its kind; traced on its abstract
     # devices, never run on them.
     trainer = Trainer(LMObjective(model, arguments.seq), optax.adamw(1e-4), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(lower_for=generation.gpu_target()))
+                      _lower_for=generation.gpu_target())
     state = jax.eval_shape(trainer.initial_state, trainer.objective.initializer, trainer.key)
     batch = {"text": jax.ShapeDtypeStruct((arguments.batch, arguments.seq + 1), jnp.int32)}
 
     reports = []
 
     def step() -> jax.stages.Lowered:
-        """The first step, which `compile` under `lower_for` lowers and raises, its kernel report kept."""
+        """The first step, which `compile` under `_lower_for` lowers and raises, its kernel report kept."""
         try:
             trainer.compile(state, batch)
         except Lowered as lowered:
             reports.append(lowered.kernels)
             return lowered.lowered
-        raise AssertionError("a trainer under lower_for raises its lowered step")
+        raise AssertionError("a trainer under _lower_for raises its lowered step")
 
     tuned = tuning_run.tuned(step, measure=True)
     print(json.dumps({"kernels": reports[-1].record()}))

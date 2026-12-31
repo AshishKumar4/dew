@@ -297,7 +297,7 @@ def test_a_prepare_that_cannot_compile_a_case_ahead_fails_and_a_run_handed_its_d
 
 def test_the_tools_step_is_the_program_a_runs_first_step_compiles(monkeypatch):
     """The step the tool times (`benchmark_models.compiled_step`) is the program a run's first step compiles:
-    lowered for a GPU (`lower_for`), the tool's compile and a fit over the same batches lower one program
+    lowered for a GPU (`_lower_for`), the tool's compile and a fit over the same batches lower one program
     (`dew.nn.kernels.options.program_digest`), the tool handing its compile each batch as fit hands its
     step, its rows marked, its work counted and its host fields apart (`dew.training.ahead.step_batch`, row
     3700)."""
@@ -314,7 +314,7 @@ def test_the_tools_step_is_the_program_a_runs_first_step_compiles(monkeypatch):
 
     def lowered(run) -> str:
         trainer = models.build_trainer(case)
-        trainer.lower_for = "sm90"
+        trainer._lower_for = "sm90"
         with pytest.raises(Lowered) as raised:
             run(trainer)
         return program_digest(raised.value.lowered)

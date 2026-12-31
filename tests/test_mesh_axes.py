@@ -22,7 +22,7 @@ from dew.mesh import TENSOR_AXIS
 from dew.nn.sharding import Link
 from dew.objectives.lm import LMObjective
 from dew.registry import models
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 
 # Needs the eight simulated CPU devices conftest configures; the GPU lane skips it.
 pytestmark = pytest.mark.mesh
@@ -63,7 +63,7 @@ def step_flops(model, mesh: MeshSpec, devices, *, layout: Layout, links=None) ->
     from dew.telemetry.instrumentation import compiled_flops
 
     trainer = Trainer(LMObjective(model, SEQ_LEN), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
-                      advanced=TrainerAdvanced(layout=layout, links=links), checkpoints=None, tracker=None)
+                      layout=layout, links=links, checkpoints=None, tracker=None)
     trainer.device_mesh = mesh.build(devices)
     state, _, _ = trainer.place()
     trainer.compile(state, shard_batch(trainer.device_mesh, next(token_batches())))

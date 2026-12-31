@@ -13,7 +13,7 @@ import optax
 from dew.data import Loading, Memory
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.lm import LMObjective
-from dew.training import Layout, Trainer, TrainerAdvanced
+from dew.training import Layout, Trainer
 from dew.training.memory import least_limit
 
 VOCAB = 8192
@@ -25,7 +25,7 @@ def trainer(layout: Layout | None) -> Trainer:
     model = CausalTransformer(vocab_size=VOCAB, emb_features=1024, num_layers=4, num_heads=8,
                               mlp_features=4096, max_seq_len=32, dtype="float32")
     return Trainer(LMObjective(model, 32), optax.adam(1e-4), key=jax.random.key(0),
-                   advanced=TrainerAdvanced(layout=layout))
+                   layout=layout)
 
 
 def data():

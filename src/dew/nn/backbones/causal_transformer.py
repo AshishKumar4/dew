@@ -383,6 +383,11 @@ class CausalTransformer(LinearProducts):
     """The head's logits' width where it is narrower than the table's rows (`vocab_size`): the head
     keeps every row as stored and scores the first `output_vocab` alone (`logits_width`). Inkling 2's
     head scores 200058 of its 201024 released rows, the rest padding no tokenizer id reaches."""
+    wide_logits: bool = False
+    """Whether a bf16 decoder's logits are its head's fp32 sums, capped and read in fp32, where a bf16 head
+    otherwise rounds each to bf16, its operands' dtype. Inkling 2's unembedding multiplies in bf16 and
+    returns fp32 (vLLM's `Inkling2MMConfig.head_dtype`): bf16 holds a logit past 16 to an eighth, so its
+    likeliest tokens tied, and an argmax took the lowest id of them."""
     # Kimi K2.5's text-only wrapper path, modeling_kimi_k25.py:686-690.
     embedding_zero_ids: tuple[int, ...] = ()
     """Placeholder ids that the embedding lookup reads as token zero. The labels
@@ -2371,7 +2376,8 @@ class CausalTransformer(LinearProducts):
         bound = self.bind(jax.tree.map(
             lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), jnp.result_type(leaf)), variables))
         return declared_groups(*bound.layers, *bound.mtp,
-                               *(bound.dspark_stages if self.dspark is not None else ()))
+                               *(bound.dspark_stages if self.dspark is not None else ()),
+                               *((bound.block_drafter,) if self.block_draft is not None else ()))
 
     @property
     def cache_rebuild_position(self) -> int | None:

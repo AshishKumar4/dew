@@ -36,7 +36,7 @@ from dew.data.mixing import Accepted, data_metrics, state_counts
 from dew.data.readers import _Host
 from dew.distributed.batches import DevicePrefetchIterator, batch_signature, shard_batch
 from dew.telemetry.records import FitEnded
-from dew.training import Checkpoints, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, MeshSpec, Trainer
 from dew.training.distributed import step_reads
 
 
@@ -848,7 +848,7 @@ def test_an_interrupt_at_each_point_of_a_fits_start_ends_it_or_lets_it_run_and_l
     before = signals()
     landing = 0
     while True:
-        run = trainer(tmp_path / str(landing), advanced=TrainerAdvanced(layout=Layout()))
+        run = trainer(tmp_path / str(landing), layout=Layout())
         interrupted = interrupted_at(landing, (Trainer._fit, runtime.signal_wake.__wrapped__), run.fit,
                                      loader(Source), steps=1)
         assert signals() == before, f"an interrupt at {landing} left {signals()}"

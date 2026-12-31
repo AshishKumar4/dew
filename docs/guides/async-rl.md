@@ -21,7 +21,7 @@ import jax.numpy as jnp
 from dew.inference import NativeRolloutServer, PagedKV, Server, TextGeneration
 from dew.objectives.rl import Asynchronous, PromptSource, RolloutScheduler, prompt_tasks
 from dew.rl.sandbox import MathReward
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 # The server draws from a bfloat16 copy of its own, which the first weight push replaces.
 served = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.bfloat16) if jnp.issubdtype(leaf.dtype, jnp.floating)
@@ -32,7 +32,7 @@ sessions = PromptSource(server, MathReward(), decode=words.decode, max_new_token
 rollout = RolloutScheduler(
     Asynchronous(sessions, server, objective, width=1024, rows=32, max_lag=1),
     tasks=prompt_tasks, groups=4, truncation="score")
-trainer = Trainer(objective, optimizer, key=key, advanced=TrainerAdvanced(rollout=rollout))
+trainer = Trainer(objective, optimizer, key=key, rollout=rollout)
 try:
     state = trainer.fit(rollout.tasks(data), steps=1000)
 finally:

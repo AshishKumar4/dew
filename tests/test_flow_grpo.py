@@ -28,7 +28,7 @@ from dew.nn.autoencoders.api import AutoEncoder
 from dew.objectives.base import Step
 from dew.objectives.rl.flow import FlowGRPOObjective, FlowRollout, transition_rows
 from dew.sampling.flow import FlowSDE
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 SEEDS = {'guided walk': 8, 'converted': 8, 'rescored walk': 16, 'clipping': 32, 'kl': 8, 'rollout': 64,
          'inpainting': 32, 'inpainting update': 512, 'live policy': 64, 'mixed precision': 32,
@@ -254,7 +254,7 @@ def test_an_inpainting_rollout_rescores_with_its_masked_image_inputs():
     from dew.data.dataset import Loader
 
     trainer = Trainer(objective, optax.sgd(1e-1), key=jax.random.key(44),
-                      advanced=TrainerAdvanced(rollout=rollout))
+                      rollout=rollout)
     initial = trainer.place()[0]
     rows = np.arange(jax.device_count()) % len(pixels)
     source = {"image": pixels[rows], "mask": mask[rows]}
@@ -371,7 +371,7 @@ def test_a_step_read_in_two_microbatches_trains_and_logs_its_reward_and_policy_t
     rollout = FlowRollout(objective, lambda images, context: np.arange(len(images), dtype=np.float64),
                           groups=2, steps=3)
     initial = Trainer(objective, optax.sgd(1e-3), key=jax.random.key(93),
-                      advanced=TrainerAdvanced(rollout=rollout)).place()[0]
+                      rollout=rollout).place()[0]
     collected = rollout(initial, {"image": np.zeros((count, 4, 4, 1), np.uint8)}, jax.random.key(94),
                         objective=objective)
     tracker = RecordingTracker()

@@ -8,6 +8,7 @@ import itertools
 from dataclasses import dataclass
 from pathlib import Path
 
+import grain.python as pygrain
 import numpy as np
 import pytest
 from data_support import Questioned, WideDraw
@@ -804,8 +805,6 @@ def test_a_repeated_native_step_past_a_cut_to_none_reads_on_past_an_empty_pass_i
     on their next pass, keeps another, which the repeat reads on to (row 21617's review: the cut to none was
     read as leaving every pass past it empty, the native step's rows among them, and the repeat refused the
     read at its first empty pass)."""
-    import grain.python as pygrain
-
     def made(rows):
         own = pygrain.MapDataset.source([{"i": np.int64(100 + index)} for index in range(8)]).shuffle(seed=5)
         return own if isinstance(rows, pygrain.MapDataset) else own.to_iter_dataset()
@@ -929,6 +928,146 @@ def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repe
             assert _drawn_rows(itertools.islice(resumed, 5)) == streamed[1:], written
 
 
+def _streamed_draws(rows):
+    """A stream's rows given a draw each, under a `map`."""
+    return rows.random_map(_drawn).map(dict)
+
+
+def _indexed_draws(rows):
+    """Indexed rows made a stream (`to_iter_dataset`), given a draw each, under a `map`."""
+    return rows.to_iter_dataset().random_map(_drawn).map(dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Cursor:
+    """A program's own iterator's position, exactly the fields it states (`_StrictRows`)."""
+
+    parent: object
+    seen: int
+
+
+class _StrictRows(pygrain.IterDataset):
+    """A program's own stream over `rows`, whose iterator restores its position by exactly the fields it
+    states, refusing any other (`_Cursor`)."""
+
+    def __init__(self, rows: pygrain.IterDataset):
+        super().__init__(rows)
+        self._rows = rows
+
+    def __iter__(self) -> pygrain.DatasetIterator:
+        return _StrictIterator(self._rows.__iter__())
+
+
+class _StrictIterator(pygrain.DatasetIterator):
+    def __init__(self, rows: pygrain.DatasetIterator):
+        super().__init__(rows)
+        self._rows, self._seen = rows, 0
+
+    def __next__(self):
+        self._seen += 1
+        return next(self._rows)
+
+    def get_state(self):
+        return {"parent": self._rows.get_state(), "seen": self._seen}
+
+    def set_state(self, state) -> None:
+        cursor = _Cursor(**state)
+        self._rows.set_state(cursor.parent)
+        self._seen = cursor.seen
+
+
+def _strict_draws(rows):
+    """A stream's rows given a draw each, read through a program's own iterator of a strict position."""
+    return _StrictRows(rows.random_map(_drawn).map(dict))
+
+
+@pytest.mark.parametrize("mode, step", [("streamed", _streamed_draws), ("indexed", _indexed_draws),
+                                        ("streamed", _strict_draws)], ids=["stream", "indexed", "strict"])
+def test_a_written_repeat_of_a_programs_grain_step_draws_each_pass_anew_and_resumes_on(mode, step):
+    """Two rows a program's own Grain step gives a draw each, deeper than the last dataset it makes (Grain's
+    `random_map`, then a `map`), over a stream it reads or one it makes of indexed rows, repeated as written:
+    each pass draws anew, and the read restored to a position it saved in its first pass reads on through the
+    next as though it never stopped, a program's own iterator handed exactly the position it stated, at each
+    pass's rewind and at the restore (row 21676: the step's draws were counted nowhere past a pass, and each
+    pass replayed the first's; its review: so they were where the step made its stream of indexed rows, which
+    an elastic order opened afresh each pass, and a program's iterator was handed the draws' mark)."""
+    rows = Memory([{"i": np.int64(index)} for index in range(2)])
+    chain = rows.grain(step, identity=f"drawn-grain-{step.__name__}@1").repeat().batch(1)
+    data = compile(chain, read=mode, seed=0, loading=READ)
+    with positioned(data.train) as stream:
+        read = _drawn_rows(itertools.islice(stream, 6))
+    assert read[2:4] != read[:2] and read[4:6] != read[2:4], read
+    with positioned(data.train) as stream:
+        next(stream)
+        saved = stream.get_state()
+    with positioned(data.train, state=saved) as resumed:
+        assert _drawn_rows(itertools.islice(resumed, 5)) == read[1:]
+
+
+@dataclasses.dataclass(frozen=True)
+class _LazyCursor:
+    """A program's own lazy iterator's position, exactly the field it states (`_LazyRows`)."""
+
+    stream: object
+
+
+class _LazyRows(pygrain.IterDataset):
+    """A program's own stream over `rows`, which it opens at its first row: its position names them `stream`,
+    None before it opens them, and it restores exactly the field it states (`_LazyCursor`)."""
+
+    def __init__(self, rows: pygrain.IterDataset):
+        super().__init__(rows)
+        self._rows = rows
+
+    def __iter__(self) -> pygrain.DatasetIterator:
+        return _LazyIterator(self._rows)
+
+
+class _LazyIterator(pygrain.DatasetIterator):
+    def __init__(self, rows: pygrain.IterDataset):
+        super().__init__()
+        self._dataset, self._rows = rows, None
+
+    def _opened(self) -> pygrain.DatasetIterator:
+        if self._rows is None:
+            self._rows = self._dataset.__iter__()
+        return self._rows
+
+    def __next__(self):
+        return next(self._opened())
+
+    def get_state(self):
+        return {"stream": None if self._rows is None else self._rows.get_state()}
+
+    def set_state(self, state) -> None:
+        cursor = _LazyCursor(**state)
+        if cursor.stream is None:
+            self._rows = None
+        else:
+            self._opened().set_state(cursor.stream)
+
+
+def test_a_programs_lazy_iterator_over_a_grain_steps_draws_is_handed_its_own_position_at_each_pass():
+    """A program's own iterator opening its rows at its first row, its position naming them `stream`, None
+    before (`_LazyRows`), a Grain step of its own over the stream another Grain step gives a draw a row,
+    whose count that step's mark carries within the lazy iterator's `stream`, repeated as written: each
+    pass's rewind and a restore hand it its position as it stated it, and the read restored to a position it
+    saved in its first pass reads on as though it never stopped (the review of row 21676's fix: the carry of
+    an elastic order's draws to its stream's start was read into a program's position naming its rows
+    `stream`)."""
+    rows = Memory([{"i": np.int64(index)} for index in range(2)])
+    drawn = rows.grain(lambda read: read.random_map(_drawn).map(dict), identity="drawn-native@1")
+    data = compile(drawn.grain(_LazyRows, identity="drawn-lazy@1").repeat().batch(1), read="streamed", seed=0,
+                   loading=READ)
+    with positioned(data.train) as stream:
+        read = _drawn_rows(itertools.islice(stream, 6))
+    with positioned(data.train) as stream:
+        next(stream)
+        saved = stream.get_state()
+    with positioned(data.train, state=saved) as resumed:
+        assert _drawn_rows(itertools.islice(resumed, 5)) == read[1:]
+
+
 def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_anew():
     """A join of two streams read in turn, the first giving its two rows a draw each, repeated as written:
     each pass opens the first afresh past the draws it counted, so its rows draw anew each pass, and the read
@@ -950,7 +1089,8 @@ def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
                                   "two_fields_carried", "overwritten", "overwritten_validity",
                                   "renamed_overwritten", "inventoried", "masked_apart", "run_packed",
-                                  "renamed_alone", "labels_left", "dropped_text", "unmasked", "drawn_stream"])
+                                  "renamed_alone", "labels_left", "dropped_text", "unmasked", "drawn_stream",
+                                  "drawn_grain_stream"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
@@ -974,7 +1114,10 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     fixed shape, which main 517d5a7d0 read as gone, dealing the rows by the size of `tokens`, and named so
     (`WorkBalance.LAYOUTS`; row 21559's review: the facts-aware reading kept the mask under that name); and a
     stream given a draw a row and repeated as written, each pass of which main 7cb5d7ee3 drew as its first
-    (`dew.data.plan.STREAM_DRAWS`, row 21652). Each
+    (`dew.data.plan.STREAM_DRAWS`, row 21652); and a stream given a draw by a program's Grain step and one by
+    Dew's random step, each pass of which main f708a04cd drew the Grain step's as its first and Dew's anew,
+    through the pass boundary (`dew.data.plan.NATIVE_DRAWS`; the review of row 21676's fix: the Grain step's
+    count was carried, and the resumed rows changed). Each
     reads on the batches that main read next, whole where it
     recorded them (`WHOLE`), and a position it saves past the first reads on the rest alike, naming the rule
     it was read by."""

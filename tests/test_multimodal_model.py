@@ -51,7 +51,7 @@ from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
 from dew.registry import ModelConfig
 from dew.sampling.text import Sampling
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hf" / "gemma3-native-tiny"
 
@@ -82,7 +82,7 @@ def test_trainer_update_exports_and_reloads_the_complete_model(source, tmp_path)
         train=lambda partition: iter([{"text": training_inputs}]), val=None, records=rows, batch=rows
     )
     trainer = Trainer(objective, optax.sgd(LEARNING_RATE), key=jax.random.key(3),
-                      mesh=MeshSpec(), advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)))
+                      mesh=MeshSpec(), layout=Layout(min_shard=2**30))
     state = trainer.fit(data, steps=1, log_every=1)
     logits = _logits(loaded.model)
     output = logits(state.variables, inputs)
@@ -123,7 +123,7 @@ def test_a_multimodal_run_whose_search_climbed_its_decoder_resumes_and_at_no_oth
         objective = LMObjective(loaded.with_model(model, key=0), inputs.tokens.shape[1] - 1,
                                 ema_decay=None, pad_id=0)
         trainer = Trainer(objective, optax.sgd(LEARNING_RATE), key=jax.random.key(3), mesh=MeshSpec(),
-                          split=1, advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)),
+                          split=1, layout=Layout(min_shard=2**30),
                           checkpoints=Checkpoints(str(tmp_path / name)))
         return trainer.fit(data, steps=steps, checkpoint_every=1, **resuming), trainer.plan
 
@@ -469,7 +469,7 @@ def test_gemma4_standardization_buffers_are_frozen_by_real_adamw_training(tmp_pa
                             ema_decay=None, pad_id=0)
     data = Loader(train=lambda partition: iter([{"text": repeated}]), val=None, records=rows, batch=rows)
     trainer = Trainer(objective, optax.adamw(1e-3, weight_decay=0.1), key=jax.random.key(12),
-                      mesh=MeshSpec(), advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)))
+                      mesh=MeshSpec(), layout=Layout(min_shard=2**30))
     state = trainer.fit(data, steps=1, log_every=1)
     loaded.save(tmp_path, variables=state.variables)
     before = load_file(str(directory / "model.safetensors"))

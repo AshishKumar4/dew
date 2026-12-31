@@ -606,11 +606,11 @@ def drawn_in[LossT, EffectsT](variables: Variables, dtype: DTypeLike | None,
     parameter dtype, else float32, where it is stored narrower, and none narrowed. A checkpoint's narrower
     storage says how it is read (`Pretrained.load`'s `param_dtype`, a release's own), not what a run trains
     in, as MaxText's `weight_dtype`: a bfloat16 release trains float32 masters unless the run states
-    bfloat16 (`TrainerAdvanced.param_dtype`), whose updates below bfloat16's resolution would be lost (a
-    public change, 2026-12-03: a loaded base stayed as its source stored it). A leaf held wider stays so: a
-    float64 load, an adapter's float32 factors under bfloat16 parameters (`dew.lora.FACTOR_DTYPE`, as PEFT
-    keeps them). Frozen trees (`FROZEN`, an adapter's base, a teacher) are no parameters a run trains and
-    stay as stored."""
+    bfloat16 (`Trainer`'s `numerics`, their `dtypes.params`), whose updates below bfloat16's resolution
+    would be lost (a public change, 2026-12-03: a loaded base stayed as its source stored it). A leaf held
+    wider stays so: a float64 load, an adapter's float32 factors under bfloat16 parameters
+    (`dew.lora.FACTOR_DTYPE`, as PEFT keeps them). Frozen trees (`FROZEN`, an adapter's base, a teacher) are
+    no parameters a run trains and stay as stored."""
     from dew.nn.backbones.layer_names import over_rows
 
     kept = _loaded_paths(objective)

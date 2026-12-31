@@ -36,7 +36,7 @@ from dew.sampling import (
     MultiStepDPM,
     UniPC,
 )
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 _DEFAULT_MAKE_OBJECTIVE_GUIDANCE = CFG(2.0)
 
@@ -217,7 +217,7 @@ def test_a_host_master_step_draws_each_examples_noise_as_the_resident_step_does(
     def stepping(layout):
         """The layout's step of drawn weights, its update applied (`applied`), and its placed state."""
         trainer = Trainer(objective, optax.sgd(1.0), key=jax.random.PRNGKey(3),
-                          advanced=TrainerAdvanced(layout=layout))
+                          layout=layout)
         placed, _, _ = trainer.place()
         template = jax.tree.map(jnp.copy, placed)
         run = trainer.compile(placed, batch)

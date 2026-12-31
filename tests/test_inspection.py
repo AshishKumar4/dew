@@ -11,7 +11,7 @@ import pytest
 import test_run_budgets
 from reference_error import assert_fp32_reduction_bound
 
-from dew.training import Inspection, MeshSpec, Trainer, TrainerAdvanced, inspected
+from dew.training import Inspection, MeshSpec, Trainer, inspected
 
 BATCH, RATE = 8, 0.25
 FEATURES = test_run_budgets.FEATURES
@@ -64,7 +64,7 @@ def watched_run(model, inspection):
     objective = Supervised(model, lambda outputs, batch: jnp.square(outputs[:, 0]),
                            inputs=InputSpec(Field("x", (FEATURES,))))
     return Trainer(objective, optax.sgd(RATE), key=jax.random.key(0),
-                   advanced=TrainerAdvanced(inspection=inspection))
+                   inspection=inspection)
 
 
 def padding_invariant_summaries(tail, *, packed: bool = False, pipelined: bool = False,
@@ -91,8 +91,8 @@ def padding_invariant_summaries(tail, *, packed: bool = False, pipelined: bool =
     staged = ({"microbatches": 2, "mesh": MeshSpec(fsdp=2, stage=2).build(jax.devices()[:4])}
               if pipelined else {})
     run = Trainer(LMObjective(model, 16, pad_id=None if packed else tail, **indexer), optax.sgd(RATE),
-                  key=jax.random.key(0), advanced=TrainerAdvanced(inspection=Inspection(modules=("*MLP",),
-                                                                                        targets=("params",))),
+                  key=jax.random.key(0), inspection=Inspection(modules=("*MLP",),
+                                                               targets=("params",)),
                   **staged)
     tokens = np.random.default_rng(1).integers(1, 63, size=(8, 17)).astype(np.int32)
     real = np.ones(tokens.shape, bool)

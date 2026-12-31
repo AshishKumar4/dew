@@ -1,4 +1,5 @@
 """Training and checkpoint precision against native Linen/Optax updates."""
+import dataclasses
 import functools
 
 import jax
@@ -12,9 +13,9 @@ from flax import linen as nn, struct
 from dew.checkpoints import Checkpoints
 from dew.nn.blocks import TokenEmbedding
 from dew.nn.kernels import generation
-from dew.nn.numerics import DTYPE_PRESETS, Numerics
+from dew.nn.numerics import DTYPE_PRESETS, Dtypes, Numerics
 from dew.objectives import Aux, EMASpec, Objective, Ratio
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])
@@ -355,7 +356,7 @@ def assert_resumed(checkpoints, build, batch, remaining, expected):
 
 
 def exercise_updates_and_resume(
-    tmp_path, parameter_kind, loss_kind, k, *, dynamic_scale=False, ema_decay=None
+    tmp_path, parameter_kind, loss_kind, k, *, scaled=False, ema_decay=None
 ):
     objective = DenseObjective(parameter_kind, loss_kind)
     if ON_TPU and "64" in parameter_kind:
@@ -368,7 +369,7 @@ def exercise_updates_and_resume(
     checkpoints = Checkpoints(str(tmp_path / "run"))
     def trainer():
         return Trainer(objective, optimizer, key=jax.random.PRNGKey(17), accumulation=k,
-                       advanced=TrainerAdvanced(dynamic_scale=dynamic_scale), checkpoints=checkpoints)
+                       numerics=Numerics(loss_scaling="dynamic") if scaled else None, checkpoints=checkpoints)
     train = trainer()
     state, _, _ = train.place()
     expected_params, expected_opt, expected_ema = state.variables["params"], state.opt_state, state.ema
@@ -444,7 +445,7 @@ def test_float64_statistics_and_updates_preserve_requested_precision(tmp_path, p
 @pytest.mark.parametrize("parameter_kind", ["bfloat16", "float64"])
 def test_scaled_native_gradients_preserve_update_and_restart(tmp_path, parameter_kind):
     with jax.enable_x64():
-        exercise_updates_and_resume(tmp_path, parameter_kind, "composite", 2, dynamic_scale=True)
+        exercise_updates_and_resume(tmp_path, parameter_kind, "composite", 2, scaled=True)
 
 
 @pytest.mark.parametrize("seq_aux", [False, True])
@@ -475,8 +476,6 @@ def test_router_reductions_preserve_float64_scores(seq_aux):
 
 
 def test_optimizer_dtype_overflow_backs_off_and_drops_its_window():
-    import dataclasses
-
     class Cancellation(Objective):
         def fresh_variables(self, key, held):
             return {"params": {"w": jnp.array(0., jnp.float16)}}
@@ -494,7 +493,7 @@ def test_optimizer_dtype_overflow_backs_off_and_drops_its_window():
             return left + right, active_left | active_right
 
     trainer = Trainer(Cancellation(), optax.sgd(.01), key=jax.random.PRNGKey(2),
-                      accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True))
+                      accumulation=2, numerics=Numerics(loss_scaling="dynamic"))
     initial = trainer.initial_state()
     initial = dataclasses.replace(initial, scale=dataclasses.replace(initial.scale, scale=jnp.array(1.)))
     batch = {"first": jnp.ones((), dtype=bool)}
@@ -542,14 +541,14 @@ def numerics_reader(traced: list):
 
 @pytest.mark.parametrize("preset", ["16-mixed", "bf16-true"])
 def test_a_trainer_given_numerics_traces_draws_and_scales_under_them(preset):
-    """A Python trainer given a run's numerics (`TrainerAdvanced.numerics`) applies each of them, as a run
+    """A Python trainer given a run's numerics (`Trainer(numerics=)`) applies each of them, as a run
     config's does: its programs, the state's draw and the step's, trace under their products, forms and
     outputs; the parameters it draws fresh are stored in their `dtypes.params`; and a float16 compute scales
     the loss, a bf16 one not (`loss_scaling` "auto")."""
     numerics = Numerics(DTYPE_PRESETS[preset], matmul="highest", forms="accurate")
     traced = []
     trainer = Trainer(Fitted(numerics_reader(traced)(numerics.dtypes.compute)), optax.sgd(.1),
-                      key=jax.random.key(0), advanced=TrainerAdvanced(numerics=numerics))
+                      key=jax.random.key(0), numerics=numerics)
     state = trainer.initial_state()
     assert (state.scale is not None) == (preset == "16-mixed")
     assert {leaf.dtype for leaf in jax.tree.leaves(state.variables["params"])} == {
@@ -592,7 +591,7 @@ def test_numerics_store_every_fresh_parameter_where_one_module_states_its_storag
             return jnp.mean((prediction - batch["y"]) ** 2), Aux({})
 
     state = Trainer(Two(), optax.sgd(.1), key=jax.random.key(0),
-                    advanced=TrainerAdvanced(numerics=numerics)).initial_state()
+                    numerics=numerics).initial_state()
     assert {leaf.dtype for leaf in jax.tree.leaves(state.variables["params"])} == {jnp.dtype(jnp.bfloat16)}
 
 
@@ -608,23 +607,25 @@ def test_a_step_compiled_ahead_traces_under_its_trainers_numerics():
     traced = []
     trainer = Trainer(Fitted(numerics_reader(traced)(numerics.dtypes.compute)), optax.sgd(.1),
                       key=jax.random.key(0), mesh=MeshSpec().build(gpus("sm90")),
-                      advanced=TrainerAdvanced(numerics=numerics))
+                      numerics=numerics)
     compile_ahead(trainer, {"x": jnp.ones((8, 2), jnp.float32), "y": jnp.zeros((8, 1), jnp.float32)})
     assert traced and all(seen == numerics for seen in traced)
 
 
-def test_a_trainer_refuses_numerics_its_model_computes_outside_or_beside_their_own_knobs():
-    """Numerics whose compute dtype the model it trains states another of, or states none of, are refused,
-    the model's dtype being its own field, as numerics set beside the `param_dtype` and `dynamic_scale` they
-    state are."""
+def test_a_trainer_reads_numerics_at_the_compute_its_model_states():
+    """Numerics are read at the compute dtype the modules a trainer trains state as their own, a field of
+    the model no trainer sets (`numerics_read`, as a run config's model stating its dtype wins): a float32
+    model under `16-mixed` draws and traces under float32 numerics, its loss unscaled. A model stating none
+    (Flax's None), or a wrapper stating none whatever its branches state, runs at the numerics' own float16,
+    its loss scaled. Neither is refused, as both were while `param_dtype` and `dynamic_scale` stood beside
+    the numerics, which now state them alone."""
     numerics = Numerics(DTYPE_PRESETS["16-mixed"])
-    read = numerics_reader([])
-    # Stating float32; or none (Flax's None), inferring it from its inputs and parameters, under numerics
-    # whose compute its float32 parameters' matches too.
-    full = Numerics(DTYPE_PRESETS["32-true"])
-    for dtype, stated in ((jnp.float32, numerics), (None, numerics), (None, full)):
-        with pytest.raises(ValueError):
-            Trainer(Fitted(read(dtype)), optax.sgd(.1), advanced=TrainerAdvanced(numerics=stated))
+    traced = []
+    read = numerics_reader(traced)
+    wide = Trainer(Fitted(read(jnp.float32)), optax.sgd(.1), key=jax.random.key(0), numerics=numerics)
+    assert wide.initial_state().scale is None and not wide.dynamic_scale
+    assert traced and all(seen == dataclasses.replace(numerics, dtypes=dataclasses.replace(
+        numerics.dtypes, compute="float32")) for seen in traced)
 
     class Branches(nn.Module):
         """A wrapper of two branches, one stating float16 and one inferring its compute."""
@@ -642,16 +643,99 @@ def test_a_trainer_refuses_numerics_its_model_computes_outside_or_beside_their_o
         def __call__(self, x):
             return nn.Dense(1, dtype=jnp.float16)(x)
 
-    # A wrapper states no compute of its own, whatever its branches state.
-    for wrapper in (Branches(nn.Dense(1, dtype=jnp.float16), nn.Dense(1)), Compact()):
-        with pytest.raises(ValueError):
-            Trainer(Fitted(wrapper), optax.sgd(.1), advanced=TrainerAdvanced(numerics=numerics))
-    for knobs in ({"param_dtype": "bfloat16"}, {"dynamic_scale": True}):
-        with pytest.raises(ValueError):
-            Trainer(Fitted(read(jnp.float16)), optax.sgd(.1),
-                    advanced=TrainerAdvanced(numerics=numerics, **knobs))
-    assert Trainer(Fitted(read(jnp.float16)), optax.sgd(.1), advanced=TrainerAdvanced(numerics=numerics)
-                   ).dynamic_scale
+    for model in (read(None), Branches(nn.Dense(1, dtype=jnp.float16), nn.Dense(1)), Compact()):
+        trainer = Trainer(Fitted(model), optax.sgd(.1), key=jax.random.key(0), numerics=numerics)
+        assert trainer.dynamic_scale and trainer.numerics == numerics
+        assert trainer.initial_state().scale is not None
+
+
+def test_numerics_over_a_backbone_and_a_head_stating_none_run_as_given_and_keep_each_modules_storage():
+    """A backbone stating float32 compute and bfloat16 storage beside a head stating no compute (a decision
+    objective's), so no one compute is established over them: the programs run under the numerics as given
+    (as a run config's checkpoints record its precision), the loss scaled at the compute the stating backbone
+    states, float32 under `16-mixed` (none), and each module keeps the storage it draws in under float32
+    parameters, the backbone's bfloat16 and the head's float32 (`numerics_read`)."""
+    numerics = Numerics(DTYPE_PRESETS["16-mixed"])
+    objective = _decided(nn.Dense(1, dtype=jnp.float32, param_dtype=jnp.bfloat16), numerics_reader([])(None))
+    trainer = Trainer(objective, optax.sgd(.1), key=jax.random.key(0), numerics=numerics)
+    assert trainer.numerics == numerics and not trainer.dynamic_scale
+    state = trainer.initial_state()
+    assert state.scale is None
+    params = state.variables["params"]
+    assert {leaf.dtype for leaf in jax.tree.leaves(params["model"])} == {jnp.dtype(jnp.bfloat16)}
+    assert {leaf.dtype for leaf in jax.tree.leaves(params["head"])} == {jnp.dtype(jnp.float32)}
+
+
+def _decided(backbone: nn.Module, head: nn.Module, held=None) -> Objective:
+    """A regression of `backbone` and `head` summed, both trained, `backbone`'s parameters loaded where
+    `held` holds them (a decision objective's backbone beside its head)."""
+    from dew.objectives.base import ProgramModule
+
+    class Decided(Fitted):
+        def __init__(self):
+            self.model, self.other = backbone, head
+
+        def program_key(self):
+            return (ProgramModule(self.model, None, trained=True),
+                    ProgramModule(self.other, None, trained=True))
+
+        def held_variables(self):
+            return held
+
+        def fresh_variables(self, key, given):
+            drawn = nn.unbox(self.model.init(key, jnp.ones((1, 2), jnp.float32)))
+            return {"params": {"model": drawn["params"]}}
+
+        def complete_variables(self, key, tree):
+            # The head drawn beside the backbone, held or drawn, as a decision objective draws its head.
+            head = nn.unbox(self.other.init(jax.random.fold_in(key, 1), jnp.ones((1, 2), jnp.float32)))
+            return {**tree, "params": {**tree["params"], "head": head["params"]}}
+
+        def loss(self, variables, batch, step):
+            params = variables["params"]
+            model = jnp.asarray(self.model.apply({"params": params["model"]}, batch["x"]), jnp.float32)
+            head = jnp.asarray(self.other.apply({"params": params["head"]}, batch["x"]), jnp.float32)
+            prediction = model + head
+            return jnp.mean((prediction - batch["y"]) ** 2), Aux({})
+
+    return Decided()
+
+
+def test_a_run_records_dtypes_resolve_its_numerics_where_its_modules_establish_no_compute():
+    """What a run config's record states of its model's dtypes (`Stated`, `Trainer`'s `_stated`), read where
+    the modules it trains establish no one compute, as its trainer read them before its numerics reached it
+    (`RunConfig.built`): a float16 backbone beside an explicit float32 head under bf16-mixed scales its loss
+    at the record's float16, where the modules' disagreement leaves the numerics' bf16, which scales none;
+    and a record stating its parameters' storage (float32) under bf16-true keeps a fresh head as its module
+    draws it and widens a loaded bfloat16 backbone to float32 masters, where the numerics alone store both
+    in bfloat16. The numerics the programs run under, and a checkpoint records, are the run's either way."""
+    from dew.training.run_numerics import Stated
+
+    read = numerics_reader([])
+    half, mixed = _decided(nn.Dense(1, dtype=jnp.float16), read(jnp.float32)), Numerics()
+    alone = Trainer(half, optax.sgd(.1), key=jax.random.key(0), numerics=mixed)
+    recorded = Trainer(half, optax.sgd(.1), key=jax.random.key(0), numerics=mixed,
+                       _stated=Stated("float16", stored=False))
+    assert not alone.dynamic_scale and alone.initial_state().scale is None
+    assert recorded.dynamic_scale and recorded.numerics == mixed
+    assert recorded.initial_state().scale is not None
+
+    backbone = nn.Dense(1, dtype=jnp.float32)
+    narrow = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.bfloat16),
+                          nn.unbox(backbone.init(jax.random.key(1), jnp.ones((1, 2), jnp.float32)))["params"])
+    stored = _decided(backbone, read(None), {"params": {"model": narrow}})
+    true = Numerics(DTYPE_PRESETS["bf16-true"])
+
+    def kept(trainer) -> tuple[set, set]:
+        params = trainer.initial_state().variables["params"]
+        return ({leaf.dtype for leaf in jax.tree.leaves(params["model"])},
+                {leaf.dtype for leaf in jax.tree.leaves(params["head"])})
+
+    wide, half_width = {jnp.dtype(jnp.float32)}, {jnp.dtype(jnp.bfloat16)}
+    assert kept(Trainer(stored, optax.sgd(.1), key=jax.random.key(0), numerics=true,
+                        _stated=Stated("float32", stored=True))) == (wide, wide)
+    assert kept(Trainer(stored, optax.sgd(.1), key=jax.random.key(0), numerics=true)) == (
+        half_width, half_width)
 
 
 @pytest.mark.parametrize("decay", [0.5, 0.999, 0.9999])
@@ -729,7 +813,7 @@ def test_a_run_trains_a_bf16_release_in_float32_masters_unless_it_states_its_own
     """A source loaded as bfloat16 (`param_dtype`, as a release's own storage reads) trains float32 masters,
     its every trainable leaf widened (`dew.state.drawn_in`, as MaxText's `weight_dtype`): a checkpoint's
     narrower storage says how it is read, not what a run trains in, and bfloat16 masters lose updates below
-    their resolution. A run stating bfloat16 (`TrainerAdvanced.param_dtype`) trains in it. An adapter's
+    their resolution. A run whose numerics store bfloat16 parameters trains in it. An adapter's
     frozen base stays as stored, its factors float32 (public change, 2026-12-03: a loaded base stayed as
     stored)."""
     from pathlib import Path
@@ -746,10 +830,10 @@ def test_a_run_trains_a_bf16_release_in_float32_masters_unless_it_states_its_own
                 if jnp.issubdtype(leaf.dtype, jnp.floating)}
     assert floating == {jnp.dtype(jnp.bfloat16)}, floating
 
-    def started(model, variables, **advanced):
+    def started(model, variables, **settings):
         objective = LMObjective(model, 8, variables=variables, ema_decay=None)
         return Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
-                       advanced=TrainerAdvanced(layout=Layout(min_shard=2**30), **advanced)).initial_state()
+                       layout=Layout(min_shard=2**30), **settings).initial_state()
 
     def stored(tree):
         return {leaf.dtype for leaf in jax.tree.leaves(tree) if jnp.issubdtype(leaf.dtype, jnp.floating)}
@@ -757,7 +841,7 @@ def test_a_run_trains_a_bf16_release_in_float32_masters_unless_it_states_its_own
     unstated = started(loaded.model, loaded.variables)
     assert stored(unstated.variables["params"]) == {jnp.dtype(jnp.float32)}
     assert stored(unstated.opt_state) == {jnp.dtype(jnp.float32)}
-    stated = started(loaded.model, loaded.variables, param_dtype="bfloat16")
+    stated = started(loaded.model, loaded.variables, numerics=Numerics(Dtypes(params="bfloat16")))
     assert stored(stated.variables["params"]) == {jnp.dtype(jnp.bfloat16)}
     # A store a one-stage scanned run handed on (`StackView.stage_form`, its layers stacked by stage) is
     # loaded alike, read on its stored layers (`stored_layers`): every leaf of it widened too.

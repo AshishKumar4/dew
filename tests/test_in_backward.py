@@ -25,7 +25,7 @@ from dew.objectives.base import Objective, Ratio
 from dew.objectives.lm import LMObjective
 from dew.optim import AdamW, OptimConfig, ParamGroup
 from dew.registry import models
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 from dew.training.ahead import compile_ahead
 
 VOCAB, SEQ, BATCH = 128, 8, 8
@@ -149,7 +149,7 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
         gpu = compile_only_gpus(generation, 1, 80 * 2**30)
         model = decoder(dtype=dtype, num_layers=layers, **wider)
         run = Trainer(LMObjective(model, SEQ), optimizer, key=jax.random.key(0), mesh=MeshSpec().build(gpu),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)), split=1,
+                      layout=Layout(min_shard=TINY_SHARD), split=1,
                       checkpoints=None,
                       tracker=None)
         run.validate(steps=8)
@@ -385,7 +385,7 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
     def built(*, exact: bool = False) -> Trainer:
         model = backbone(dtype="float64" if exact else "float32")
         run = Trainer(DecisionObjective(model, **opts), optimizer, key=jax.random.key(0), mesh=MeshSpec(),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)), split=1, checkpoints=None,
+                      layout=Layout(min_shard=2**30), split=1, checkpoints=None,
                       tracker=None)
         run.device_mesh = MeshSpec().build(jax.devices()[:1])
         run.validate(steps=2)
@@ -422,7 +422,7 @@ def test_an_accumulating_scanned_step_holds_no_extra_gradient_buffer(generation,
                       OptimConfig(optimizer=AdamW(), lr=1e-3),
                       key=jax.random.key(0), mesh=MeshSpec().build(gpu),
                       accumulation=accumulation, split=split,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=256)))
+                      layout=Layout(min_shard=256))
         run.validate(steps=8)
         return compile_ahead(run, token_rows(96, rows, 17))
 
@@ -636,7 +636,7 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
         scored = OBJECTIVES[objective](model, SEQ, pad_id=0)
         run = Trainer(scored, optimizer, key=jax.random.key(0), mesh=mesh,
                       accumulation=batches, split=split, checkpoints=None, tracker=None,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)))
+                      layout=Layout(min_shard=TINY_SHARD))
         run.device_mesh = mesh.build(jax.devices()[:1 if exact else 2])
         run.validate(steps=4)
         return run
@@ -721,10 +721,8 @@ def test_an_accumulating_scanned_step_that_watches_its_layers_logs_what_they_mad
 
     tracker = Kept()
     run = Trainer(LMObjective(decoder(num_layers=2), SEQ), ADAMW, key=jax.random.key(0), mesh=MeshSpec(),
-                  accumulation=2, tracker=tracker, checkpoints=None,
-                  advanced=TrainerAdvanced(
-                      layout=Layout(min_shard=2**30),
-                      inspection=Inspection(modules=("*MLP",), cotangents=False, every=1)))
+                  accumulation=2, tracker=tracker, checkpoints=None, layout=Layout(min_shard=2**30),
+                  inspection=Inspection(modules=("*MLP",), cotangents=False, every=1))
     run.device_mesh = MeshSpec().build(jax.devices()[:1])
     loader = Loader(train=lambda partition: repeated_token_batch(VOCAB, 4, SEQ + 1), val=None, records=None,
                     batch=4)

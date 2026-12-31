@@ -195,7 +195,7 @@ A looped backbone trains every pass count at once. `pass_weights={"first": 0.1}`
 from dew.nn.backbones import Loop, ResidualReads, TimeReads
 from dew.objectives import RefinementLoss
 from dew.optim import Muon
-from dew.training import SampledPasses, TrainerAdvanced
+from dew.training import SampledPasses
 
 base = Pretrained.load("Qwen/Qwen3.5-4B", text_only=True)
 looped = base.with_model(base.model.with_loop(Loop(8, layers=(12, 24), step_norm=False, sampler="spread",
@@ -204,7 +204,7 @@ looped = base.with_model(base.model.with_loop(Loop(8, layers=(12, 24), step_norm
 objective = DecisionObjective(looped, pass_weights={"first": 0.1},
                               refinement=RefinementLoss(0.5, target="endpoints"))
 trainer = Trainer(objective, Muon(), lr=2e-4, split=1, remat="selective",
-                  advanced=TrainerAdvanced(sampled_passes=SampledPasses(4.0, 0.5, 8)))
+                  sampled_passes=SampledPasses(4.0, 0.5, 8))
 ```
 
 The planner reads each step whole where it fits, and otherwise splits the batch before it recomputes anything; `split=1, remat="selective"` keeps the batch whole and recomputes the least short of whole layers that fits instead, which a looped 4B step on 8 GPUs fits at.

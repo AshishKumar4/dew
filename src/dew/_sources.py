@@ -271,10 +271,10 @@ setter, a `functools.partial` among them)."""
 
 _ADAPTERS = frozenset(provider.__code__ for made in MADE for slot in _ANNOTATION_SLOTS
                       if isinstance(provider := vars(made).get(slot), types.FunctionType))
-"""The code of each provider `typing` makes (`dew._typing_adapters.MADE`), Python's machinery as Python
-3.12's `__annotations__` dict is (`_compiled_annotations`): no other provider, whoever made it, is (the
-review of row 21653's fix: any provider no file of the user's wrote read as Python's). None before Python
-3.14, whose classes hold no provider."""
+"""The code of each provider `typing` or `typing_extensions` makes (`dew._typing_adapters.MADE`), Python's
+machinery as Python 3.12's `__annotations__` dict is (`_compiled_annotations`): no other provider, whoever
+made it, is (the review of row 21653's fix: any provider no file of the user's wrote read as Python's; row
+21677: `typing_extensions`'s own). None before Python 3.14, whose classes hold no provider."""
 
 
 def _compiled_annotations(member, own: Callable[[str | None], bool], seen: set[int] | None = None) -> bool:

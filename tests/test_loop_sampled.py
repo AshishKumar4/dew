@@ -18,7 +18,6 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.base import Step
 from dew.objectives.lm.objective import LMObjective
-from dew.training import TrainerAdvanced
 from dew.training.compiler import StepCompiler
 from dew.training.phase_passes import SampledPasses
 
@@ -87,8 +86,8 @@ def test_a_sampled_runs_step_trains_a_batch_holding_its_count_at_that_count():
     model = looped()
     sampled = SampledPasses(2.0, 0.5, model.loop.steps)
     trainer = Trainer(LMObjective(model, 16), optax.sgd(0.0), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
-                                               sampled_passes=sampled))
+                      layout=Layout(min_shard=1, tolerance=1.0),
+                      sampled_passes=sampled)
     state, _, _ = trainer.place()
     batch = token_batch()
     step = trainer.compile(state, batch)
@@ -304,7 +303,7 @@ def test_a_discrete_law_of_large_finite_weights_draws_each_choice_at_its_share()
     law = SampledPasses(cap=CAP, law="discrete", choices=(1, 2, CAP), weights=(1e308, 0.0, 1e308))
     assert law.cumulative.tolist() == [0.5, 0.5, 1.0]
     trainer = Trainer(LMObjective(looped(steps=CAP), 16), optax.sgd(0.1), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(sampled_passes=law))
+                      sampled_passes=law)
     counted = trainer.phase_passes.counted()
     assert counted is not None and [each is not None for each in counted] == [True, False, True]
 
@@ -334,7 +333,7 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
     def trainer(name: str, sampled: SampledPasses | None, key: int = 0) -> Trainer:
         return Trainer(LMObjective(model, 16), optimizer, key=jax.random.key(key), split=2,
                        checkpoints=Checkpoints(str(tmp_path / name)),
-                       advanced=TrainerAdvanced(sampled_passes=sampled))
+                       sampled_passes=sampled)
 
     for name, written, resumed in (("fixed", None, law), ("drawn", law, None)):
         trainer(name, written).fit(data, steps=1, checkpoint_every=1, log_every=100)
@@ -398,7 +397,7 @@ def test_a_cooldown_its_resume_runs_first_draws_as_its_run_drew(tmp_path, monkey
         rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
         trainer = Trainer(LMObjective(looped(steps=CAP), 16), rated, key=jax.random.key(key), split=2,
                           checkpoints=Checkpoints(str(tmp_path / name)),
-                          advanced=TrainerAdvanced(sampled_passes=law))
+                          sampled_passes=law)
         data = Loader(replayed(lambda partition: itertools.repeat(batch)),
                       lambda partition: iter([batch] * 2), batch=batch["text"].shape[0], records=None)
         return trainer.fit(data, steps=4, log_every=100, checkpoint_every=1, eval_every=100,
@@ -449,7 +448,7 @@ def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_res
     def trainer() -> Trainer:
         return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=jax.random.key(0),
                        checkpoints=Checkpoints(str(tmp_path / "run")),
-                       advanced=TrainerAdvanced(sampled_passes=law))
+                       sampled_passes=law)
 
     trainer().fit(data, steps=1, checkpoint_every=1, log_every=100)
     assert int(trainer().fit(data, steps=2, resume="require", log_every=100).step) == 2
@@ -467,11 +466,9 @@ def test_a_sampled_run_whose_variables_are_on_the_host_is_refused_as_it_is_built
 
     with pytest.raises(ValueError):
         Trainer(LMObjective(looped(steps=CAP), 16), optax.sgd(0.1), key=jax.random.key(0),
-                advanced=TrainerAdvanced(layout=Layout(host=("variables",), min_shard=1, tolerance=1.0),
-                                         sampled_passes=TRAINED))
+                layout=Layout(host=("variables",), min_shard=1, tolerance=1.0), sampled_passes=TRAINED)
     drawing, fixed = (Trainer(LMObjective(looped(steps=CAP), 16), optax.adam(0.1), key=jax.random.key(0),
-                              advanced=given) for given in (TrainerAdvanced(sampled_passes=TRAINED),
-                                                            TrainerAdvanced()))
+                              **given) for given in ({"sampled_passes": TRAINED}, {}))
     with assumed_on_cpu("sm90"):
         assert streaming.refusal(fixed, stated=False, ahead=False) is None
         assert streaming.refusal(drawing, stated=False, ahead=False) is not None
@@ -543,7 +540,7 @@ def test_a_later_phase_of_a_sampled_run_planned_off_the_loop_lays_out_the_batch_
     phase's step off the loop over that phase's selection apart (`PhasePasses.apart`): the batch that compile
     lays its step out over holds the microbatches' drawn counts (`LOOP_PASSES`), as the batch the boundary
     steps does, so the program it warms is the boundary's, not the cap's static one."""
-    sampled = phased_trainer(looped(steps=CAP), 0, None, advanced=TrainerAdvanced(sampled_passes=TRAINED))
+    sampled = phased_trainer(looped(steps=CAP), 0, None, sampled_passes=TRAINED)
     sampled.phase_passes.read([(), (_Kept(),)])
     apart = sampled.phase_passes.apart(1)
     off_loop = StepCompiler(apart.base, sampled._compiler.links(sampled.device_mesh), None, apart,

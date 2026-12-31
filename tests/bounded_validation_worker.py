@@ -128,9 +128,9 @@ def hosted_fit(args) -> int:
 
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=32, num_layers=2, num_heads=4,
                          num_kv_heads=2, mlp_features=64, max_seq_len=args.seq_len)
-    hosted = dataclasses.replace(SHARDED, layout=dataclasses.replace(SHARDED.layout, host=("ema",)))
+    hosted = dataclasses.replace(SHARDED, host=("ema",))
     trainer = Trainer(LMObjective(model, args.seq_len, ema_decay=0.5), optax.sgd(0.1), key=jax.random.key(0),
-                      mesh=MeshSpec(fsdp=1), advanced=hosted)
+                      mesh=MeshSpec(fsdp=1), layout=hosted)
     data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
     return int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)
 

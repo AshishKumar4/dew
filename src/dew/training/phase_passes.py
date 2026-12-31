@@ -759,7 +759,7 @@ def _about_mode(mode: float, dispersion: float) -> float:
 
 def numerics_record() -> dict[str, JSON]:
     """The numerics a run's programs run under where it is read (`generation.numerics`: a trainer's
-    `TrainerAdvanced.numerics`, a run config's precision, else JAX's own), as a checkpoint's training record
+    `Trainer`'s `numerics`, a run config's precision, else JAX's own), as a checkpoint's training record
     holds them (`PhasePasses.training_record`): its forms, recipe and outputs, which no tree or loss scale
     shows (row 13537), and the precision its unpinned products multiply at as it is read, resolved
     (`effective_precision`) and named canonically (`precision_names`: 'highest' and 'float32' one), none

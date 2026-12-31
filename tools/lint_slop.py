@@ -1212,7 +1212,7 @@ def _loads_and_calls(root: Path, path: str) -> tuple[frozenset[str], frozenset[s
 
 def _package_loads(root: Path, path: str) -> frozenset[str]:
     """The attributes the top-level function `path` loads, and those the package's functions it hands what it
-    was handed load in turn (`dew.nn.mixers.attention.call_visibility` handing its metadata to
+    was handed load in turn (`dew.nn.mixers.visible_keys.call_visibility` handing its metadata to
     `dew.nn.inputs.fork_runs`), each read once (`_loads_and_calls`)."""
     loads: set[str] = set()
     reached, left = {path}, [path]

@@ -28,7 +28,7 @@ from dew.data.plan import PLAN_VERSION, RAMP_STEPS, PlanChanged
 from dew.data.ramp import ramped
 from dew.data.sources import Files
 from dew.optim import OptimConfig
-from dew.training import Checkpoints, Cooldowns, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Cooldowns, Trainer
 from dew.training.ahead import first_step_batch
 
 BATCH = 32
@@ -59,7 +59,7 @@ def every(row) -> bool:
 def trainer(directory, data_resume: str = "relaxed", *, objective=Pulled, tier=Checkpoints,
             **options) -> Trainer:
     return Trainer(objective(), OptimConfig(lr=PEAK), key=0, checkpoints=tier(str(directory)),
-                   advanced=TrainerAdvanced(data_resume=data_resume), **options)
+                   data_resume=data_resume, **options)
 
 
 def fitted(directory, data, steps: int, data_resume: str = "relaxed", *, ramp: Ramp | None = None,

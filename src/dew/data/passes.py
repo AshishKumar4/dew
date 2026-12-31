@@ -15,7 +15,17 @@ import grain.python as pygrain
 from dew._records import integer
 from dew.data.analysis import _drops, _identity, _volatile
 from dew.data.handoff import _Barren
-from dew.data.mixing import COUNTS_DRAWS, CUT, PASS, Streak, passed, rewound, sliced
+from dew.data.mixing import (
+    COUNTS_DRAWS,
+    COUNTS_NATIVE_DRAWS,
+    CUT,
+    DRAWN_INPUT,
+    PASS,
+    Streak,
+    passed,
+    rewound,
+    sliced,
+)
 from dew.data.ordering import PassRows
 from dew.data.pipeline import (
     Artifact,
@@ -256,34 +266,52 @@ class CutIterator(pygrain.DatasetIterator):
 
 
 class Drawn(pygrain.IterDataset):
-    """A random map's draws over a stream (Grain's), its position marked so beside Grain's (`COUNTS_DRAWS`):
-    a repeat that reads each pass as its own goes on counting the rows it drew for (`dew.data.mixing.rewound`,
-    `dew.data.mixing.opened`), so each pass draws anew, as the read's own repeat draws
-    (`dew.data.plan.STREAM_DRAWS`)."""
+    """A stream whose position is marked (`mark`) beside Grain's: Dew's own random step's draws over it
+    (`COUNTS_DRAWS`), a program's Grain step's, however deep among its datasets (`COUNTS_NATIVE_DRAWS`), or
+    that step's input, where those end (`DRAWN_INPUT`). A repeat that reads each pass as its own goes on
+    counting the rows each drew for (`dew.data.mixing.rewound`, `dew.data.mixing.opened`), so each pass draws
+    anew, as the read's own repeat draws (`dew.data.plan.STREAM_DRAWS`, `NATIVE_DRAWS`)."""
 
-    def __init__(self, rows: pygrain.IterDataset):
+    def __init__(self, rows: pygrain.IterDataset, mark: str = COUNTS_DRAWS):
         super().__init__(rows)
-        self._rows = rows
+        self._rows, self._mark = rows, mark
 
     def __iter__(self) -> pygrain.DatasetIterator:
-        return DrawnIterator(self._rows.__iter__())
+        return DrawnIterator(self._rows.__iter__(), self._mark)
+
+
+def drawn_native(rows: pygrain.MapDataset | pygrain.IterDataset,
+                 function: Callable[[pygrain.MapDataset | pygrain.IterDataset],
+                                    pygrain.MapDataset | pygrain.IterDataset],
+                 seed: int, *, counts: Callable[[], bool]) -> pygrain.MapDataset | pygrain.IterDataset:
+    """`function`, a program's Grain step, of `rows` seeded `seed`, the stream it makes, whether it reads one
+    or makes one of indexed rows (`to_iter_dataset`), marked for every random map's draws among its datasets
+    (`COUNTS_NATIVE_DRAWS`) where those count on past a pass (`counts`, which names the rule,
+    `dew.data.plan.NATIVE_DRAWS`; row 21676), and a stream it reads marked where its datasets end
+    (`DRAWN_INPUT`); indexed rows hold no draws' count to end (the review of row 21676's fix: a step making
+    its stream of indexed rows was counted nowhere)."""
+    given = Drawn(rows, DRAWN_INPUT) if isinstance(rows, pygrain.IterDataset) and counts() else rows
+    made = function(given.seed(seed))
+    return Drawn(made, COUNTS_NATIVE_DRAWS) if isinstance(made, pygrain.IterDataset) and counts() else made
 
 
 class DrawnIterator(pygrain.DatasetIterator):
-    """Grain's random map's read (`Drawn`) and its position, which names it drawn."""
+    """A marked stream's read (`Drawn`) and its position, which names its mark."""
 
-    def __init__(self, rows: pygrain.DatasetIterator):
+    def __init__(self, rows: pygrain.DatasetIterator, mark: str = COUNTS_DRAWS):
         super().__init__(rows)
-        self._rows = rows
+        self._rows, self._mark = rows, mark
 
     def __next__(self):
         return next(self._rows)
 
     def get_state(self):
-        return {**self._rows.get_state(), COUNTS_DRAWS: True}
+        return {**self._rows.get_state(), self._mark: True}
 
     def set_state(self, state) -> None:
-        self._rows.set_state(state)
+        # Its own mark taken off, the stream it wraps given its own position, a mark of a stream beneath it
+        # kept for that stream (the review of row 21676's fix: a program's iterator was handed the mark).
+        self._rows.set_state({key: part for key, part in state.items() if key != self._mark})
 
 
 class Passes(pygrain.IterDataset):

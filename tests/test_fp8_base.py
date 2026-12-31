@@ -28,7 +28,7 @@ from dew.quantization import (
     frozen_fp8_product,
 )
 from dew.registry import models
-from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 
 VOCAB, SEQ, BATCH = 64, 16, 8
 FEATURES, MLP = 64, 128
@@ -83,8 +83,8 @@ def test_a_one_stage_scan_reads_a_frozen_fp8_base_where_it_lies():
                 _, adapter = adapters(decoder(num_layers=4, remat=remat))
                 run = Trainer(LMObjective(adapter.model, SEQ, variables=adapter.variables), optax.sgd(1e-3),
                               key=jax.random.key(0), mesh=MeshSpec(), checkpoints=None, tracker=None,
-                              advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0,
-                                                                     stage_local=True)))
+                              layout=Layout(min_shard=1, tolerance=1.0,
+                                            stage_local=True))
                 run.device_mesh = MeshSpec().build(jax.devices()[:1])
                 state, _, _ = run.place()
                 run.compile(state, rows)
@@ -161,7 +161,7 @@ def fit(adapter, steps, directory=None, ema=None):
 
     mesh = MeshSpec()
     trainer = Trainer(objective, optax.adam(1e-2), key=jax.random.key(0), mesh=mesh,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
+                      layout=Layout(min_shard=1, tolerance=1.0),
                       checkpoints=None if directory is None else Checkpoints(str(directory)))
     trainer.device_mesh = mesh.build(jax.devices()[:1])
     def windows(position):

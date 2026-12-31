@@ -129,7 +129,7 @@ def phased(transform: optax.GradientTransformation) -> optax.GradientTransformat
 
 def waiting(opt_state: optax.OptState, *, owned: bool = False) -> jax.Array | None:
     """The tokens a fresh run's state holds waiting for an update the optimizer whose state is
-    `opt_state` holds back, or a step of the run's own (`owned`, `TrainerAdvanced.step`) commits at a later
+    `opt_state` holds back, or a step of the run's own (`owned`, `Trainer`'s `step`) commits at a later
     call (`TrainState.deferred`): none yet, two uint32 words; None for an optimizer that applies every
     update under Dew's step."""
     return jnp.zeros((2,), jnp.uint32) if owned or holds_back(opt_state) else None
@@ -166,9 +166,9 @@ def _outermost(opt_state: optax.OptState, *, refuse: bool = False) -> list:
 
     def visit(node, where: str | None, routed: bool) -> None:
         if isinstance(node, optax.ApplyIfFiniteState) and refuse:
-            raise refused("optax.apply_if_finite", "drop non-finite steps with "
-                          "TrainerAdvanced(dynamic_scale=...), which leaves a non-finite attempt uncounted "
-                          "and draws its next one afresh")
+            raise refused("optax.apply_if_finite", "drop non-finite steps with a dynamic loss scale "
+                          "(Numerics(loss_scaling='dynamic')), which leaves a non-finite attempt "
+                          "uncounted and draws its next one afresh")
         if isinstance(node, optax.ConditionallyMaskState) and not routed and refuse:
             raise refused("optax.conditionally_mask", "alternate networks under dew.held_updates.phased, "
                           "which routes each update to one of them, or hold updates back with "

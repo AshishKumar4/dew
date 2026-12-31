@@ -680,7 +680,7 @@ def _identity(op: tokamax.Op) -> tokamax.Op:
 
 class Placement(NamedTuple):
     """Where a launch traced (`Observed.placed`): the context's abstract mesh, whose GPU model keys its picks
-    (an abstract GPU's, `Trainer.lower_for`'s), its concrete mesh, whose devices state the GPU's own facts,
+    (an abstract GPU's, a trainer's `_lower_for`), its concrete mesh, whose devices state the GPU's own facts,
     empty where it traced under none, and the device assumed (`generation.assumption`: a GPU's target and
     its facts), None where none was."""
 

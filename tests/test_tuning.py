@@ -408,7 +408,7 @@ def test_a_launch_is_chosen_for_the_gpu_its_mesh_names():
 
 def _rtx_4080_placements() -> tuple[tuning.Placement, tuning.Placement]:
     """An RTX 4080's placement as its catalog states it (58 multiprocessors) and as a target assumed with 76
-    (`Trainer.lower_for`'s own facts), both under its model's abstract mesh: one model, two GPUs' facts."""
+    (`Trainer`'s `_lower_for` facts), both under its model's abstract mesh: one model, two GPUs' facts."""
     catalog = generation.gpu_target("NVIDIA GeForce RTX 4080")
     own = catalog.replace(multiprocessors=76)
     mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
@@ -1085,7 +1085,7 @@ def test_compile_ahead_tunes_off_a_gpu_only_where_the_oracle_simulates_it(nvgpu_
 
     from dew.objectives.lm import LMObjective
     from dew.registry import models
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
     from dew.training.ahead import _targeted
 
     tiny_model = models.build("causal_transformer", vocab_size=96, **TINY_DECODER, num_kv_heads=2)
@@ -1093,14 +1093,14 @@ def test_compile_ahead_tunes_off_a_gpu_only_where_the_oracle_simulates_it(nvgpu_
     b300_mesh = MeshSpec().build(generation.compile_only_gpus("sm103", 1, 288 * 2**30))
     b300_trainer = Trainer(
         LMObjective(tiny_model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=b300_mesh,
-        advanced=TrainerAdvanced(layout=Layout(min_shard=256), tune_kernels=True),
+        layout=Layout(min_shard=256), _tune_kernels=True,
     )
     sm90_custom_mesh = MeshSpec().build(
         generation.compile_only_gpus("sm90", 1, 80 * 2**30, multiprocessors=114)
     )
     sm90_custom_trainer = Trainer(
         LMObjective(tiny_model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=sm90_custom_mesh,
-        advanced=TrainerAdvanced(layout=Layout(min_shard=256), tune_kernels=True),
+        layout=Layout(min_shard=256), _tune_kernels=True,
     )
     with monkeypatch.context() as mp:
         mp.setenv("NVGPU_LEAN_HOME", str(nvgpu_home))

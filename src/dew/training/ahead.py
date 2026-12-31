@@ -1915,7 +1915,7 @@ class LaterPlans:
         # a one-phase fit over such a loader raised after its first step).
         first = phase_of(batch)
         if (not trainer.phase_passes.phased or first + 1 >= phases or jax.process_count() > 1
-                or trainer.host_master or trainer.rollout is not None or trainer.tune_kernels or pgle_runs()
+                or trainer.host_master or trainer.rollout is not None or trainer._tune_kernels or pgle_runs()
                 or state.inner is not None):
             return None
         from dew.training._candidates import _shapes
@@ -2152,7 +2152,7 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     # facts as its run does (row 13252); a canonical GPU's stands for any of its generation.
     kind = None if on_tpus or not set(devices) <= _HOSTS_GPUS else host_kind(devices)
     stated = None if on_tpus else built_target(generation, devices[0].core_count, capacity, device_kind=kind)
-    if trainer.tune_kernels:
+    if trainer._tune_kernels:
         from dew.nn.kernels import tuning_run
 
         if (
@@ -2205,7 +2205,7 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
                                     plan: FitPlan | None, topology: bytes | None,
                                     known: Resumed | None = None, resume: Resume = "auto") -> AheadOfTime:
     """`_compiled_ahead`'s planning and compile: the step's plan, its programs and their record."""
-    if trainer.host_master or trainer.rollout is not None or trainer.lower_for is not None:
+    if trainer.host_master or trainer.rollout is not None or trainer._lower_for is not None:
         raise ValueError("compile-ahead needs a device-resident step over its loader, with no lower_for")
     began = time.perf_counter()
     try:

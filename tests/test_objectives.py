@@ -87,7 +87,7 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_stack import Loop
     from dew.objectives.rl import PPOObjective, ValueHead
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
     from dew.training._candidates import candidate_for
     from dew.training.narrow import stored_root
     from dew.training.planning import FitSearch
@@ -111,11 +111,10 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
         sharded_ppo = PPOObjective(actor_model.clone(loop=Loop(4, layers=(1, 3), gathered="sharded")),
                                    seq_len, critic=critic_model.clone(), beta=0.0)
         mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
-        advanced = TrainerAdvanced(layout=Layout(min_shard=1))
         trainer_g = Trainer(ppo, optax.sgd(0.1), key=0, mesh=mesh, checkpoints=None, tracker=None,
-                            advanced=advanced)
+                            layout=Layout(min_shard=1))
         trainer_s = Trainer(sharded_ppo, optax.sgd(0.1), key=0, mesh=mesh, checkpoints=None, tracker=None,
-                            advanced=advanced)
+                            layout=Layout(min_shard=1))
         batch = to_f64(shard_batch(mesh, ppo_batch(ppo, trainer_g, count=2)))
         assert ppo.loop_input_shape(batch) == (2, seq_len)
 

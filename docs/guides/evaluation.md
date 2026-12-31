@@ -125,9 +125,9 @@ The trainer calls `Objective.preview` once per evaluation event, and only if you
 To see what a run does to its weights, pass an `Inspection`. This one looks at every parameter whose path matches `*attn*`, once every 100 updates:
 
 ```python
-from dew.training import Inspection, TrainerAdvanced
+from dew.training import Inspection, Trainer
 
-advanced = TrainerAdvanced(inspection=Inspection(paths=("*attn*",), every=100))
+trainer = Trainer(objective, optimizer, inspection=Inspection(paths=("*attn*",), every=100))
 ```
 
 For each parameter it logs the weight, the gradient before clipping, the optimizer's update and the actual change, under `inspect/`. Each gets its mean, root mean square, largest magnitude, share of zeros and count of non-finite values, and the log also has each tree's L2 norm and the ratio of update to weight. The numbers are computed inside a second compiled step that runs only on the sampled updates, so the other steps run as before.
