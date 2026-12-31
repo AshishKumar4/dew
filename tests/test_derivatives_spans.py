@@ -500,12 +500,20 @@ def test_a_linear_map_a_suspended_backward_makes_transposes_past_its_call_with_q
 
 
 _HALF_IMPORTED = """
-import importlib.abc, importlib.machinery, json, sys, threading
+import importlib, importlib.abc, importlib.machinery, json, sys, threading
 import jax.numpy as jnp
 import dew
 
-entered, release = threading.Event(), threading.Event()
 assert "qwix" not in sys.modules
+entered, reached, ended = threading.Event(), threading.Event(), []
+asked = importlib.import_module
+
+
+def handed(name, package=None):
+    # The reader at the import system's door for Qwix: the paused import goes on from here.
+    if name.partition(".")[0] == "qwix":
+        reached.set()
+    return asked(name, package)
 
 
 class Paused(importlib.abc.MetaPathFinder):
@@ -518,35 +526,49 @@ class Paused(importlib.abc.MetaPathFinder):
 
         def held(module):
             entered.set()
-            release.wait(120)
+            reached.wait()
             run(module)
 
         spec.loader.exec_module = held
         return spec
 
 
+def imported():
+    try:
+        __import__("qwix")
+    except BaseException as error:
+        ended.append(repr(error))
+    else:
+        ended.append(None)
+
+
+importlib.import_module = handed
 sys.meta_path.insert(0, Paused())
-importer = threading.Thread(target=lambda: __import__("qwix"))
+importer = threading.Thread(target=imported)
 importer.start()
-assert entered.wait(120)
+entered.wait()
 half = not hasattr(sys.modules["qwix"], "active_interception_token")
-out = dew.jit(lambda x: x * 2.0)(jnp.ones((3,), jnp.float32))
-release.set()
-importer.join()
-print(json.dumps({"half": half, "out": [float(each) for each in out]}))
+try:
+    out, error = [float(each) for each in dew.jit(lambda x: x * 2.0)(jnp.ones((3,), jnp.float32))], None
+except Exception as raised:
+    out, error = None, repr(raised)
+finally:
+    reached.set()
+    importer.join()
+print(json.dumps({"half": half, "error": error, "out": out, "imported": ended}))
 """
 
 
 def test_a_plain_program_traces_beside_another_threads_first_import_of_qwix():
     """A plain `dew.jit` program traced, in a fresh interpreter, while another thread's first `import qwix`
-    stands paused before its package's names are bound: the program's entry fact asks Qwix's providers through
-    the import system (`dew._cache.qwix_module`), which imports Qwix's interception itself where no thread
-    began it (and waits for one that did), so the program computes and the import then ends, never a
-    half-made module's missing name raised (row 21482)."""
+    stands paused before its package's names are bound, until the program's trace reaches the import system
+    for Qwix: its entry fact asks Qwix's providers once Qwix's package is whole (`dew._cache.qwix_module`, the
+    package imported first, which waits for the import in flight), so the program computes and the import
+    ends whole, never a half-made module's missing name raised (row 21482)."""
     pytest.importorskip("qwix")
     from process_support import fresh
 
-    assert fresh(_HALF_IMPORTED) == {"half": True, "out": [2.0, 2.0, 2.0]}
+    assert fresh(_HALF_IMPORTED) == {"half": True, "error": None, "out": [2.0, 2.0, 2.0], "imported": [None]}
 
 
 def test_a_quantized_attentions_recomputing_backward_applied_past_its_models_call_reads_its_calls_rule():

@@ -1457,15 +1457,17 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
 def qwix_module(name: str = "qwix._src.interception") -> ModuleType | None:
     """Qwix's module `name` (its interception by default: the providers this thread is within and the
     suspension of their dispatch) where some code imported Qwix, None where none did, which no provider is
-    entered without. Taken through the import system (`importlib.import_module`), which waits for an import
-    another thread has begun to bind its names, so no reader meets a module half made (row 21482: a plain
-    trace read Qwix's token while another thread's first `import qwix` was binding it). The one reader of
-    Qwix's presence: its token (`dew.nn.qwix_rules.interception_token`), the suspension of its dispatch
-    (`unintercepted`), whether a provider is on (`dew.nn.dense.providing`) and its stored arrays' type
-    (`dew.quantization`)."""
+    entered without. Taken through the import system once Qwix's package is whole (`importlib.import_module`
+    of the package first, which waits on its own lock for an import another thread has begun, holding no
+    other, so no submodule is asked for while the package is half made and no import waits on this one), so
+    no reader meets a module half made (row 21482: a plain trace read Qwix's token while another thread's
+    first `import qwix` was binding it). The one reader of Qwix's presence: its token
+    (`dew.nn.qwix_rules.interception_token`), the suspension of its dispatch (`unintercepted`), whether a
+    provider is on (`dew.nn.dense.providing`) and its stored arrays' type (`dew.quantization`)."""
     if "qwix" not in sys.modules:
         return None
-    return importlib.import_module(name)
+    package = importlib.import_module("qwix")
+    return package if name == "qwix" else importlib.import_module(name)
 
 
 def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
