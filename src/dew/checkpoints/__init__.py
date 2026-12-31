@@ -186,11 +186,11 @@ from dew.checkpoints._step_records import (
     Selected,
     _check_shared,
     any_step,
-    saved_metrics,
     counted_processes,
     gather_positions,
     position_table,
     read_position,
+    saved_metrics,
     saved_under,
     step_header,
     step_record,
@@ -909,8 +909,7 @@ class Checkpoints:
         are those this process's store saw open or saved itself, or, not `opened`, its directory lists where
         the store is not open (`_room.ranked_candidates`); a reader lists another's with `committed`."""
         persistent = self._open() if opened else self._manager
-        active = set(persistent.all_steps() if persistent is not None else
-                     (found.step for found in ocp.step.standard_name_format().find_all(self.directory)))
+        active = set(persistent.all_steps() if persistent is not None else self.committed())
         for step in set(self._committed) - active:
             del self._committed[step]
         for step in sorted(active - set(self._committed)):

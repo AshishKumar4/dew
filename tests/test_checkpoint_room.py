@@ -1040,12 +1040,12 @@ def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1
     assert checkpoints.committed() == [2, 4] and checkpoints.skipped == []
 
 
-def test_a_ranked_evaluation_whose_store_will_not_open_past_a_skipped_save_saves_its_winner(tmp_path):
+def test_a_ranked_evaluation_whose_store_will_not_open_past_a_skipped_save_ranks_opening_none(tmp_path):
     """A run saving every second step and ranking its saves by a validation split it scores every third, step
     2's save failing with an I/O error, which lets the store's manager go (`_room.reopened`), and the store
-    failing to open again as step 3's evaluation ranks its score: that read is said, the score a candidate its
-    save's own retention ranks, saved there, and the run saves steps 4 and 5 and ends (row 21681: the ranking
-    opened the store past every recovery, and ended the run)."""
+    failing to open again past it: step 3's evaluation ranks its score opening no store, its save meets the
+    store still down and is skipped, and the run saves steps 4 and 5 and ends (row 21681: the ranking opened
+    the store past every recovery, and ended the run; row 21729: every process opened it to rank)."""
     from test_checkpoint_ranking import NEAR, trained
 
     made: list[Unreachable] = []
@@ -1057,7 +1057,7 @@ def test_a_ranked_evaluation_whose_store_will_not_open_past_a_skipped_save_saves
     ran = trained(tmp_path / "run", 10, store=store, checkpoint_every=2, eval_every=3, best=NEAR)
     (checkpoints,) = made
     assert (int(ran.state.step), checkpoints.refused, checkpoints.unopened) == (5, [2], [2])
-    assert (checkpoints.skipped, checkpoints.committed()) == ([2], [3, 4, 5])
+    assert (checkpoints.skipped, checkpoints.committed()) == ([2, 3], [4, 5])
 
 
 @pytest.mark.parametrize("rescue", ["empty", "foreign"])
