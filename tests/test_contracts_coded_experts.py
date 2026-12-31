@@ -1143,6 +1143,42 @@ def test_the_parts_of_a_split_fp8_banks_input_gradient_add_before_they_round(exp
     np.testing.assert_array_equal(back.astype(jnp.float32), 2.0**-12)
 
 
+def _coded_layer_traced(form: str, *, named: dict | None = None):
+    """A layer whose release rounds its inputs to its packed banks' `form`, traced for an sm103, `named` the
+    kernels the run names: its program and the expert products' routes."""
+    import dew.kernels
+
+    experts, width, inner, tokens, shape = 8, 1024, 2048, 16, jax.ShapeDtypeStruct
+    pack = {'nvfp4': formats.NvFp4.quantized, 'mxfp8': formats.MxFp8Bank.of}[form]
+    banks = {name: {'kernel': jax.eval_shape(pack, shape(sides, jnp.bfloat16))} for name, sides in (
+        ('gate_proj', (experts, width, inner)), ('up_proj', (experts, width, inner)),
+        ('down_proj', (experts, inner, width)))}
+    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
+                      activation='swiglu' if form == 'mxfp8' else Situ(GATE_CAP, UP_CAP),
+                      dtype=jnp.bfloat16)
+    with (generation.assumed('sm103'), nn.logical_axis_rules(DEFAULT_RULES), dew.kernels.use(**named or {}),
+          generation.routes() as routes):
+        graph = jax.make_jaxpr(lambda banks, *call: layer.apply({QUANTIZATION: banks}, *call))(
+            banks, shape((tokens, width), jnp.bfloat16), shape((tokens, 2), jnp.float32),
+            shape((tokens, 2), jnp.int32))
+    return graph, [route for route in routes if route.choice in EXPERT_PRODUCTS]
+
+
+@pytest.mark.parametrize("form", ["nvfp4", "mxfp8"])
+def test_a_coded_layer_named_apart_runs_its_products_apart(form):
+    """A layer whose launches take its rows' codes, the run naming the grouped products apart
+    (`Kernels(grouped_matmul='apart')`): no launch of the layer whole (its rows coded by none), its three
+    products each its own call under its own selector, which may take a launch of its own (row 21581); left
+    to its selectors, the layer launches whole over the codes."""
+    assert _rows_coded(_coded_layer_traced(form)[0]) == 2
+    graph, routes = _coded_layer_traced(form, named={'grouped_matmul': 'apart'})
+    assert _rows_coded(graph) == 0
+    layer = [route for route in routes if route.site.startswith('dew.nn.kernels.coded_launches')]
+    assert [route.kernel for route in layer] == ['apart'], routes
+    products = [route for route in routes if route not in layer]
+    assert len(products) >= 3 and all(route.kernel != 'apart' for route in products), routes
+
+
 @pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])
 def test_an_expert_layer_that_names_xla_runs_no_launch_over_its_packed_banks(form, target):
     """`implementation='xla'` names every product of an expert layer, whichever choice decides its banks'

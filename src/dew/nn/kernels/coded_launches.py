@@ -197,10 +197,12 @@ CODED: selection.Op[Case] = selection.Op(generation.Choice.GROUPED_MATMUL, (
                               "whole hidden row's largest, which no launch is given, and MXFP8's shares hold "
                               "whole blocks of the hidden features alone", 'ledger 1306', kind='handoff'),
         selection.analysed('rime', lambda case: case.refused(), generation.INHERENT, 'handoff')), rime=True),
-    selection.Kernel('xla', (), generic=True, portable=True)))
+    *(selection.Kernel[Case](kernel.name, (), generic=True, portable=True)
+      for kernel in grouped_matmul.GROUPED.kernels if kernel.name != 'rime')))
 """An expert layer's products over its rows' codes, the grouped products' choice (an `ExpertMLP`'s
 `implementation`): Rime's launches wherever its planner takes all of them, else each product over the same
-rows' values by its own selector (`coded_experts.coded_experts`)."""
+rows' values by its own selector (`coded_experts.coded_experts`), as every other name the choice admits
+(`grouped_matmul.GROUPED`'s: its products apart, XLA's program) has them."""
 
 
 def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes | None,
