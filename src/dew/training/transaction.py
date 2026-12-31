@@ -127,12 +127,13 @@ class Committed:
     `norm` is optax.global_norm of the gradient passed to the optimizer, each
     leaf widened as it reads it, before its transforms such as clipping. Accumulation takes
     the pooled gradient at the window's commit, never each microbatch's
-    norm. `tokens` is the real tokens the commit's update trained on, the
+    norm; None where the step states none (a custom step's own update,
+    `TrainerAdvanced.step`). `tokens` is the real tokens the commit's update trained on, the
     window's accepted microbatches', as two uint32 words. Rejected attempts
     and partial windows contribute zero to all three; the loop sums them on
     device until its logging tick.
     """
-    norm: jax.Array
+    norm: jax.Array | None
     count: jax.Array
     tokens: jax.Array
     inspected: Summaries | None = None
@@ -156,12 +157,17 @@ class Committed:
     """Post-`DeviceStep` learner admission verdict (`Objective.admit_device`, row 18804): scalar bool `True`
     when every microbatch of the step passed admission, `False` when rejected before transaction effects,
     and `None` when no `DeviceStep` runs device admission."""
+    kept: jax.Array | None = None
+    """Whether the call's attempt was kept, its update's window not dropped, where the step owns the clocks
+    that say when an update ends (a custom step's admission, `TrainerAdvanced.step`), apart from the commits
+    it made (`count`: none at a call before its update's last); None where its window's closing call's
+    commits say (`dew.training.contest.kept_of`)."""
 
     @classmethod
     def counted(cls, applied, norm, tokens, inspected, **details) -> Committed:
         """Only an applied update contributes its norm, tokens and inspected values."""
         none = jnp.zeros((2,), jnp.uint32)
-        return cls(jnp.where(applied, norm, 0.), applied.astype(jnp.int32),
+        return cls(None if norm is None else jnp.where(applied, norm, 0.), applied.astype(jnp.int32),
                    none if tokens is None else jnp.where(applied, tokens, none),
                    stacked(inspected, applied), **details)
 

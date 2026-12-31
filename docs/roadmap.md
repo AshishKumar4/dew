@@ -53,7 +53,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 20727, 21511, 21525, 21555, 21556, 21557, 21559, 21560, 21562, 21569]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 20727, 21559]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
@@ -73,7 +73,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [21493]
 - RL: lossless records, composed methods and real publication. [729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
-- Other findings. [21595]
 
 ## Algebra
 

@@ -303,8 +303,10 @@ def dew_side(args, images, total, attention):
         if not compiled:
             compiled["step"] = trainer.compile(state, batch)
         state, loss, _, _, _, committed = compiled["step"](state, batch)
-        if committed is None:
-            raise RuntimeError("the trainer's step reported no update it committed")
+        # Its own update's gradient norm, which a step Dew makes states (`Committed.norm`: a custom step's
+        # states none).
+        if committed is None or committed.norm is None:
+            raise RuntimeError("the trainer's step reported no update it committed, or no norm of it")
         # The norm of the update it committed, none (NaN) where it committed none.
         return state, loss, committed.norm / committed.count
 

@@ -477,6 +477,28 @@ def exchanged() -> tuple[str, ...]:
     return _cache.EXCHANGED.value
 
 
+def rows_split() -> tuple[str, ...]:
+    """The mesh axes the expert dispatch tracing splits the routed rows over, none outside one: what
+    `dew.nn.moe`'s map binds (`_cache.ROWS_SPLIT`)."""
+    return _cache.ROWS_SPLIT.value
+
+
+def row_order(spec: jax.sharding.PartitionSpec, shape: tuple[int, ...],
+              mesh: jax.sharding.AbstractMesh) -> tuple[str, ...] | None:
+    """The mesh axes `spec` splits routed positions of `shape` over, in the order whose devices' row-major
+    index orders their slices of the positions' row-major order, where each device's slice is one run of it:
+    no dimension before the outermost split one holds more than one position, and none after the innermost
+    one is split. None where a slice is several runs (a sequence split under several batch rows each device
+    holds)."""
+    axes = [mesh_axes(entry) for entry in spec_partitions(spec, len(shape))]
+    held = [size // math.prod(mesh.shape[axis] for axis in each)
+            for size, each in zip(shape, axes, strict=True)]
+    runs = any(all(held[at] == 1 for at in range(outer))
+               and all(held[at] == shape[at] for at in range(outer + 1, len(shape)))
+               for outer in range(len(shape)))
+    return tuple(axis for each in axes for axis in each) if runs else None
+
+
 class RowPlacement(NamedTuple):
     """Manual mesh axes classified as input-varying or input-replicated in the enclosing expert scope."""
 

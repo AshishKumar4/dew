@@ -91,7 +91,7 @@ from dew.telemetry.records import EvaluationFailed
 from dew.training._lowering import LaunchedStep, launched_step
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
-from dew.training.contest import Contest, branched, commits_of
+from dew.training.contest import Contest, branched, kept_of
 from dew.training.cooldown import Branch, Cooldowns
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
@@ -1060,7 +1060,7 @@ class FitRun:
         if contest is None or (owner := contest.owner()) is None or self.keyed_last == owner[1]:
             return
         if self.current - contest.opened_at == accumulation - 1:
-            self.awaiting, contest.closed_by = None, commits_of(committed)
+            self.awaiting, contest.closed_by = None, kept_of(committed)
 
     def placing(self, phases: PhasePasses) -> Reads:
         """What placement reads a batch's mask by (`shard_batch`'s `reads`): the mask of the step of the batch

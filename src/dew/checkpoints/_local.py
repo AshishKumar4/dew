@@ -27,7 +27,13 @@ from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
 from dew._coordination import agreed, agreed_values, by_rank
 from dew._files import locked, unlocked
-from dew._interrupts import interrupts_held, interrupts_landed, interrupts_let, interrupts_let_within
+from dew._interrupts import (
+    interrupts_held,
+    interrupts_held_but,
+    interrupts_landed,
+    interrupts_let,
+    interrupts_let_within,
+)
 from dew._records import JSON, integer, integers, json_value, listed, record, text
 from dew.checkpoints._handlers import _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
@@ -115,6 +121,12 @@ ASIDE = "replaced"
 written in its place (`submitted`): a save the pool lists and reads where it stands (`held`), out of the
 steps' manager's sight and `cleared`'s, which read a step's name alone."""
 
+WITHDRAWN = f"{ocp.path.atomicity_types.TMP_DIR_SUFFIX}-withdrawn-"
+"""What a withdrawn copy's directory is renamed with, past its step and before its save's id (`_withdrawn`):
+Orbax's temporary suffix, which no listing of committed steps reads (`is_checkpoint_finalized`), and which a
+writer opening there and the clearing of what failed (`cleared`) delete, its step's own temporary name
+(the suffix alone) left to the step's next write."""
+
 
 class _Hold:
     """A thread's hold of one local process directory (`standing`): the directory open, and how many of the
@@ -162,10 +174,17 @@ def kept() -> Iterator[None]:
     finally:
         _HOLDS.keeping = depth
         if not depth:
-            _HOLDS.listed.clear()
-            for key, hold in list(_HOLDS.held.items()):
-                if not (hold.reads or hold.moves):
-                    _let_go(key, hold)
+            _unkept()
+
+
+def _unkept() -> None:
+    """This thread's holds that only its kept reads keep (`kept`), none of its reads or moves standing in
+    them, let go, with every listing its kept reads took: a read after it lists the pool's saves again and
+    takes the lock again, as one after the thread's own move does (`made_room`)."""
+    _HOLDS.listed.clear()
+    for key, hold in list(_HOLDS.held.items()):
+        if not (hold.reads or hold.moves):
+            _let_go(key, hold)
 
 
 class Published(ocp.path.atomicity.AtomicRenameTemporaryPath):
@@ -186,25 +205,26 @@ def _let_go(key: tuple[int, int], hold: _Hold) -> None:
     del _HOLDS.held[key]
 
 
-def standing(checkpoints: Checkpoints, *, moving: bool = False) -> contextlib.AbstractContextManager[None]:
+def standing(checkpoints: Checkpoints, *, moving: bool = False) -> contextlib.AbstractContextManager[bool]:
     """`_standing` of this process's local directory."""
     return _standing(checkpoints.local_path, moving=moving)
 
 
 @contextlib.contextmanager
-def _standing(directory: str, *, moving: bool = False) -> Iterator[None]:
+def _standing(directory: str, *, moving: bool = False) -> Iterator[bool]:
     """Within the block, this process's local saves stand as they are for `checkpoints`' reads: an `flock` of
     its local directory, shared by every read there, kept for a kept read's whole span (`kept`), whole for a
     move, a rename or a deletion of a save (`moving`: `_set_aside`, `made_room`), so no read lists a save,
     then opens it moved or gone (Code-12's review of the set-aside: a second handle listing a step's save
     opened the step's place after the writer set that save aside). Each is taken inside the agreement of
     the pool's work it is part of, on this process alone. A read where no directory stands takes no lock
-    and makes none. Entered and left within its owner's hold (`interrupts_let_within`; a rename's, held
+    and makes none, and is told so (the block is given whether the directory stood and is held), so it
+    reads nothing there. Entered and left within its owner's hold (`interrupts_let_within`; a rename's, held
     whole), the wait for another's move and the owner's work alone let in: an interrupt lands with no hold
     half counted (the review of the swept reads)."""
     stood = _stood(directory, moving)
     try:
-        yield
+        yield stood is not None
     finally:
         if stood is not None:
             _unstood(*stood, moving)
@@ -299,7 +319,12 @@ def held(checkpoints: Checkpoints) -> Held:
                     places[copy] = str(directory)
 
     def own() -> JSON:
-        interrupts_let_within(standing(checkpoints), found)
+        # Listed only where the directory stood as its read took the lock: one made after, by a first
+        # publication, the read lists as empty, never unlocked (row 21556: a save published there was listed
+        # with no lock held, and moved before its read).
+        with interrupts_held_but() as let, standing(checkpoints) as stands:
+            if stands:
+                let(found)
         saves = {name: [json_value([*copy], "a local save") for copy, place in places.items()
                         if name == "held" or place != str(root)] for name in ("held", "aside")}
         return {"root": str(root), **saves}
@@ -509,6 +534,13 @@ def landed(checkpoints: Checkpoints) -> None:
         return unlanded.size
 
     with interrupts_held():
+        # Every listing the thread's kept reads took, and every lock it keeps for them alone, let go on every
+        # process that lands the save, held, before any wait: the writer's publication, on Orbax's writer's
+        # thread, asks the directory whole, which a kept lock left waiting on the thread waiting on it (row
+        # 21535: a save and its wait, or a pinned-host save landing as it is written, inside
+        # `Checkpoints.standing`); and a process whose landing its round cancelled, or whose writer never
+        # opened, lists again after it as its peers do (the review of its fix).
+        _unkept()
         _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
         needed = max(integers(told, "the bytes each local save lacked"))
         if unlanded.withdrawn:
@@ -526,19 +558,26 @@ def landed(checkpoints: Checkpoints) -> None:
 
 
 def _withdrawn(checkpoints: Checkpoints, unlanded: Unlanded) -> None:
-    """This process's copy of a save whose submission some process refused (`Unlanded.withdrawn`), deleted
-    where it stands in its step's place by its exact id, the earlier copy of its step set aside for it left
-    to stand (`ASIDE`): no process keeps a save that raised for the pool to read (the review of the swept
-    reads' fix: one whole replica of a refused save was read as the latest)."""
+    """This process's copy of a save whose submission some process refused (`Unlanded.withdrawn`), taken out
+    of its step's place by its exact id, the earlier copy of its step set aside for it left to stand
+    (`ASIDE`): no process keeps a save that raised for the pool to read (the review of the swept reads' fix:
+    one whole replica of a refused save was read as the latest). Renamed first, in one call, to a temporary
+    name of Orbax's (`WITHDRAWN`), which no listing reads as a save, Orbax's nor a fresh handle's, then
+    deleted: a deletion that fails leaves no save there to read, only what the next withdrawal, the writer's
+    clearing of what failed (`cleared`) or Orbax's opening of a writer there deletes (row 21511: a deletion
+    failing on one process left its whole replica for a fresh handle to read before the retry)."""
     root = epath.Path(checkpoints.local_path)
     if not root.exists():  # A process whose directory its writer never made holds no copy.
         return
     place = root / str(unlanded.step)
+    gone = root / f"{unlanded.step}{WITHDRAWN}{unlanded.save}"
 
     def withdrawing() -> None:
-        # Read and deleted under the move's one hold: no writer puts another save there between.
+        # Read, renamed and deleted under the move's one hold: no writer puts another save there between.
         if (copy := _copy_at(place)) is not None and copy.save == unlanded.save:
-            place.rmtree()
+            place.rename(gone)
+        if gone.exists():
+            gone.rmtree()
 
     interrupts_let_within(standing(checkpoints, moving=True), withdrawing)
     if checkpoints._local_manager is not None:

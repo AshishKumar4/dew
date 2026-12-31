@@ -214,7 +214,9 @@ class SlotTicket:
         self._leaves = None
 
     def _release_locked(self) -> bool:
-        """Release this ticket's counters while the caller holds `_CHANGED`; return whether it changed."""
+        """Release this ticket's counters while the caller holds `_CHANGED`, invalidate `_rss_baseline`
+        without sampling host memory (keeping release strictly non-fallible outside collective agreement),
+        and wake waiters; return whether it changed."""
         if self._released:
             return False
         self._released = True
@@ -230,17 +232,17 @@ class SlotTicket:
         self._slots._reserved = max(0, self._slots._reserved - self._reserved)
         if self._slots._total_active() == 0:
             self._slots._reset_wave_if_idle_locked()
-        elif self._slots._process_memory is not None:
-            # Advance the RSS baseline so a completed compile's retained executable/allocator pages
-            # never credit a still-running sibling's unallocated reservation.
-            self._slots._rss_baseline = self._slots._process_memory()
+        else:
+            # Invalidate the pre-release baseline without sampling `_process_memory()` so release never fails
+            # outside collective agreement; the next agreed admission refreshes it in `_fits_budget_locked()`.
+            self._slots._rss_baseline = None
+        _woken()
         return True
 
     def release(self) -> None:
         """Release this reservation exactly once (`interrupts_held`, `_CHANGED`)."""
         with interrupts_held(), _CHANGED:
-            if self._release_locked():
-                _woken()
+            self._release_locked()
 
 
 _ADMITTED: contextvars.ContextVar[SlotTicket | None] = _cache.untraced(
@@ -640,18 +642,20 @@ class CompileSlots:
         yet to hears of a peer's as they vote, so all count the slot it takes alike."""
         need = max(0, reserved)
         pending = _Pending(order_key, need, _BEHIND.get(), stepped=not _ordered_behind(order_key))
-        with interrupts_held(), _CHANGED:
-            token = next(self._pending_id)
-            self._pending_collective[token] = pending
-            if replace is not None:
-                replace._release_locked()
-            _woken()
+        token: int | None = None
         committed_ticket: SlotTicket | None = None
         tentative_behind: bool | None = None
 
         def try_admit() -> _Vote:
-            nonlocal tentative_behind
+            nonlocal token, tentative_behind
             with interrupts_held(), _CHANGED:
+                if token is None:
+                    token = next(self._pending_id)
+                    self._pending_collective[token] = pending
+                    if replace is not None:
+                        replace._release_locked()
+                    else:
+                        _woken()
                 stopped, awaited = cancelled is not None and cancelled(), pending.waited()
                 fits_committed = self._fits_committed(need, behind=not awaited)
                 if not stopped and self._ordered_ready(pending):
@@ -666,7 +670,7 @@ class CompileSlots:
                 if any_cancelled:
                     raise Skipped
                 if all_acquired:
-                    assert tentative_behind is not None
+                    assert token is not None and tentative_behind is not None
                     with interrupts_held():
                         with _CHANGED:
                             pending.stepped |= pending.waited()
@@ -709,7 +713,7 @@ class CompileSlots:
                 if tentative_behind is not None:
                     self._drop_tentative_locked(need, behind=tentative_behind)
                     changed = True
-                if self._pending_collective.pop(token, None) is not None:
+                if token is not None and self._pending_collective.pop(token, None) is not None:
                     changed = True
                 if changed:
                     _woken()

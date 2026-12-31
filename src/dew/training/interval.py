@@ -183,8 +183,10 @@ def bookkeep(book: Book, loss: jax.Array, finite: jax.Array, committed: Committe
     norms, commits, layer = book.norms, book.commits, book.unfinite_layer
     norm = jnp.full((), jnp.nan, dtype)
     if committed is not None:
-        norm = committed.norm.astype(dtype)
-        norms, commits = norms + norm, commits + committed.count
+        commits = commits + committed.count
+        if committed.norm is not None:  # A custom step's own update states none (`Committed.norm`).
+            norm = committed.norm.astype(dtype)
+            norms = norms + norm
         if committed.unfinite_layer is not None:
             layer = jnp.where(committed.unfinite_layer >= 0, committed.unfinite_layer, layer)
     # The first step not finite since the last check, by its place, and what it read (`checked_finite`).
@@ -242,7 +244,8 @@ class Interval:
     The records and FLOPs are summed per step rather than taken off the
     dataset's batch, so a ramped interval reports the records it read and
     their FLOPs. `model_counted` and `tokens_counted` say whether a step
-    since the last log reported its analytical work and real tokens.
+    since the last log reported its analytical work and real tokens, and
+    `normed` whether one stated its commit's gradient norm (`Committed.norm`).
     `rollout_seconds` is the time spent sampling, logged under
     train/rollout_seconds when a rollout is set, and `rollout_copied` the bytes its
     rollouts copied of the run's host-held weights onto a device (`rollout.on_devices`), logged
@@ -273,6 +276,7 @@ class Interval:
     (`summed_flops`); None once a step's work was unknown."""
     model_counted: bool = False
     tokens_counted: bool = False
+    normed: bool = False
     rollout_seconds: float = 0.0
     rollout_copied: int = 0
     kept_paths: tuple[str, ...] = ()
@@ -404,6 +408,7 @@ class Interval:
         aux = {} if aux is None else aux
         self.model_counted |= TRAINING_FLOPS in aux
         self.tokens_counted |= TOKENS in aux
+        self.normed |= committed is not None and committed.norm is not None
         assert self.fresh is not None
         if committed is not None and committed.inspected is not None:
             # The latest sample that committed: a sampled step whose window did not commit holds zeros,
@@ -499,7 +504,7 @@ class Interval:
         rate, scale = copies
         counted = book if self.tokens_counted else None
         reading = Reading(loss, aux, accepted, streak, rate, scale, rollout,
-                          None if book is None else (book.norms, book.commits),
+                          None if book is None else (book.norms if self.normed else None, book.commits),
                           book.training if self.model_counted and book is not None else None,
                           None if counted is None else (counted.tokens, self.logged_tokens),
                           statistics, self.inspected, None if counted is None else counted.scored,
@@ -526,7 +531,7 @@ class Interval:
         self.since_log, self.samples, self.computed = 0, 0, 0
         self.flops, self.rollout_seconds, self.waited, self.compiling = collections.Counter(), 0.0, 0.0, 0.0
         self.rollout_copied = 0
-        self.model_counted = self.tokens_counted = False
+        self.model_counted = self.tokens_counted = self.normed = False
         self.inspected = None
         if book is not None and self.fresh is not None:
             fresh = self.fresh
@@ -641,7 +646,9 @@ class Reading(NamedTuple):
     rate: Number | None
     scale: Number | None
     rollout: Mapping[str, Number | float]
-    committed: tuple[Number, Number] | None
+    committed: tuple[Number | None, Number] | None
+    """The interval's committed gradient norms, None where its steps state none (`Interval.normed`), and its
+    commits; None before any step."""
     training: Number | None
     tokens: tuple[Number, Number | None] | None
     """The fit's committed counts at this log and its predecessor, absent before the first."""
@@ -825,7 +832,8 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, mesh: Mesh, 
     Loss and objective aux metrics are the logged step's values. train/grad_norm is instead the mean
     over admitted optimizer commits since the last log: bookkeep sums each window's native gradient
     norm and its commit count on device, independently of the checkpoint loss sum. A tick with no
-    commit omits it. train/compiles counts this fit's StepCompiled records; persistent-cache counts
+    commit omits it, as one whose commits state no norm does (a custom step's,
+    `Committed.norm`). train/compiles counts this fit's StepCompiled records; persistent-cache counts
     span all jitted programs in this process, as compilation_cache_counts describes. The optimizer
     state supplies the last applied update's rate (`learning_rate`): a rejected attempt leaves it, and
     an accumulation window moves it only when its update commits. The latest sampled commit's
@@ -870,7 +878,7 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, mesh: Mesh, 
     scalars["train/accepted"] = float(read.accepted)
     if read.committed is not None:
         norms, commits = read.committed
-        if commits:
+        if commits and norms is not None:
             scalars['train/grad_norm'] = float(norms / commits)
     scalars['train/compiles'] = float(counts.compiles)
     scalars.update(compilation_cache_counts())

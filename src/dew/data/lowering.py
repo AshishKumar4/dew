@@ -117,7 +117,7 @@ from dew.data.mixing import (
     mixed_indexed,
 )
 from dew.data.ordering import PassWindows, Places, Skipping, WindowShuffle
-from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, moving
+from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, emptied, joined_moves, moving
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
@@ -1365,7 +1365,7 @@ class _Build:
             streams = [_as_iter(parent, build.loading) for build, parent, _ in members]
             rows = _Sequential(pygrain.MapDataset.range(len(streams)), streams.__getitem__, self.loading)
         if self.share_repeat == 0 or (self.share_repeat and not isinstance(rows, pygrain.MapDataset)):
-            rows = self.repeated(rows, None, _name(pipeline))
+            rows = self.repeated_after(rows, None, pipeline, 0, _name(pipeline))
         return rows
 
     def combined(self, pipeline: Pipeline, partition: DataPartition, positioned: bool) -> Rows:
@@ -1649,7 +1649,27 @@ class _Build:
         if self.share_repeat != at + 1:
             return rows
         self.noted["passes"] = PASSES
-        return self.repeated(rows, None, _name(pipeline))
+        return self.repeated_after(rows, None, pipeline, at + 1, _name(pipeline))
+
+    def repeated_after(self, rows: Rows, epochs: int | None, pipeline: Pipeline, at: int, name: str) -> Rows:
+        """`rows`, read through `pipeline`'s first `at` steps, repeated (`repeated`), written or a share's
+        own (`share_repeat`): a stream's passes replay its first (`PassesIterator`) but for their own pass of
+        the indexed rows under it where they advance, so only a step that varies, or then a cut past a
+        shuffle of those rows, may make another row on a later pass (`moving`), the chains it reads in place
+        of a store among them (`joined_moves`), and a pass that yields none is certain to repeat where every
+        pass is empty where the first is (`emptied`: row 21532's review, a join's own repeat, which no step
+        writes, was certain whatever its members did; row 21596, a join's members filtered before its cut
+        were read as a pass a later one might fill)."""
+        before, places = pipeline.stages[:at], self.reordered_at(pipeline)
+        joined = joined_moves(pipeline, self.reordered_at, advancing=self.advancing)
+        named = moving(before, advancing=self.advancing, reordered=places, joined=joined)
+        certain = not emptied(before, advancing=self.advancing, reordered=places, joined=joined)
+        return self.repeated(rows, epochs, name, certain=certain, varying=() if certain else named)
+
+    def reordered_at(self, pipeline: Pipeline) -> frozenset[int]:
+        """The places in `pipeline`'s steps of the shuffles this build lowered over its indexed rows
+        (`reordering`)."""
+        return frozenset(place for owner, place in self.reordering if owner == id(pipeline))
 
     @property
     def advancing(self) -> bool:
@@ -1956,16 +1976,8 @@ class _Build:
         if isinstance(stage, Shuffle) and (blocks := stage.block_shards) is not None:
             return self.block_shuffle(rows, stage, blocks, pipeline, partition)
         if isinstance(stage, Repeat):
-            # A stream's passes replay its first (`PassesIterator`) but for their own pass of the indexed rows
-            # under it where they advance: only a step that varies, or then a cut past a shuffle, may make
-            # another row on a later pass.
-            before = pipeline.stages[:at]
-            named = moving(before, advancing=self.advancing,
-                           reordered={place for owner, place in self.reordering if owner == id(pipeline)})
-            certain = not any(_drops(written) for written in before) or not named
-            varying = () if certain else named
             share = f"{_name(pipeline)} (share {partition.index} of {partition.count})"
-            return self.repeated(rows, stage.epochs, share, certain=certain, varying=varying)
+            return self.repeated_after(rows, stage.epochs, pipeline, at, share)
         if isinstance(stage, Shuffle) and counted and (hold := self.held(pipeline, at)) is not None:
             # Each example's count waits for every unit holding a piece of it (`dew.data.completion`): a row
             # before the batch, a batch after it; an indexed order's in place, a window's table at a time.

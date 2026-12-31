@@ -20,9 +20,12 @@ from low_precision_support import grouped_truth, nvfp4, routed
 
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
+from dew.nn.dense import Dense
 from dew.nn.kernels import axes, bits, formats, gemm, generation, mx_quantize, projections
 from dew.nn.kernels.hooks import Hook, Side
+from dew.nn.kernels.selection import KernelRefused
 from dew.nn.numerics import DTYPE_PRESETS, FP8, NVFP4, LowPrecision, Numerics, projection_role
+from dew.nn.precision import FP32_SUMS
 from dew.quantization import QUANTIZATION, packed_values
 
 
@@ -32,15 +35,19 @@ def _ints(seed: int, *shape: int, low: int = -3, high: int = 4, dtype=jnp.float3
 
 
 def _held(matrix, values, rows, *, sizes=None, cotangent=None, gpu: str | None = "sm90", choice="nvfp4",
-          kernel="packed", **chosen):
+          kernel="packed", precision=None, **chosen):
     """`gemm.nvfp4_product` of `rows` by `matrix` (its groups `sizes`, else one matrix) on `choice`'s `kernel`
-    for `gpu` (None: the process's own), held to its `values`' float64 product; given a `cotangent`, the rows'
-    gradient to that product's transpose rounded once to bfloat16, the rows' dtype within the product."""
+    for `gpu` (None: the process's own), declaring `precision`, held to its `values`' float64 product; given a
+    `cotangent`, the rows' gradient to that product's transpose rounded once to bfloat16, the rows' dtype
+    within the product."""
     grouped = None if sizes is None else jnp.asarray(sizes, jnp.int32)
-    # Interpreted as the GPU assumed, where one is; a CPU's own route where none is.
-    out, gradient = routed(lambda x: gemm.nvfp4_product(x, matrix, grouped, out_dtype=jnp.float32,
-                                                        interpret_on_cpu=gpu is not None),
-                           rows, cotangent=cotangent, gpu=gpu, choice=choice, kernel=kernel, **chosen)
+    def product(x):
+        # Interpreted as the GPU assumed, where one is; a CPU's own route where none is.
+        return gemm.nvfp4_product(x, matrix, grouped, out_dtype=jnp.float32, precision=precision,
+                                  interpret_on_cpu=gpu is not None)
+
+    out, gradient = routed(product, rows, cotangent=cotangent, gpu=gpu, choice=choice, kernel=kernel,
+                           **chosen)
     counts = None if sizes is None else np.asarray(sizes)
     np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
     if cotangent is not None:
@@ -222,6 +229,67 @@ def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision(dtype, 
 SPANS = ((5, 70), (130, 161))
 """Output columns read apart (row 15047): spans cutting the formats' 64-column tiles, 96 columns in all, no
 whole tile of them."""
+
+
+@pytest.mark.parametrize("columned", [False, True], ids=["a-scale-an-expert", "a-scale-a-column"])
+def test_an_nvfp4_product_declaring_a_dot_algorithm_computes_it_over_its_values(columned):
+    """A product declaring a dot algorithm, which the packed kernel's arithmetic is not: XLA's product of the
+    bank decoded under that algorithm, each expert's tensor scale (one an expert, or one a column of each)
+    and the decode's owed 2^8 applied to its sums, the product and the rows' gradient its values' (row
+    21582); the packed kernel named for it refuses it, its declared arithmetic no packed read's. Declared
+    half sums are the product's: sums past FP16's largest, finite by default, are not under them."""
+    algorithm = jax.lax.DotAlgorithmPreset.F32_F32_F32
+    bank, values = nvfp4_bank(16, 4, 512, 128)
+    if columned:
+        scale = jnp.exp2(-jnp.arange(4.0)[:, None] + jnp.arange(128) % 5 - 2.0)
+        values = values * np.asarray(scale / jnp.asarray(bank.scale)[:, None], np.float64)[:, None, :]
+        bank = dataclasses.replace(bank, scale=scale.astype(jnp.float32))
+    sizes = (40, 0, 72, 24)
+    rows, cotangent = _ints(17, 140, 512, dtype=jnp.bfloat16), _ints(18, 140, 128, low=-2, high=3)
+    _held(bank, values, rows, sizes=sizes, cotangent=cotangent, kernel="xla", precision=algorithm)
+    product = functools.partial(gemm.nvfp4_product, matrix=bank, group_sizes=jnp.asarray(sizes, jnp.int32),
+                                out_dtype=jnp.float32, precision=algorithm, interpret_on_cpu=True)
+    with generation.assumed("sm90"), generation.routes() as routes:
+        jax.eval_shape(product, rows)
+    assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"xla"}, routes
+    with (generation.assumed("sm90"), generation.chosen(nvfp4="packed"),
+          pytest.raises(KernelRefused) as refused):
+        jax.eval_shape(product, rows)
+    assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
+        "nvfp4", "packed", "precision")
+    # Half sums declared are the product's own: sums past FP16's largest are no finite ones under them.
+    widest = formats.NvFp4.of(jnp.full((512, 128), 6.0), jnp.ones((32, 128), jnp.float8_e4m3fn), 1.0)
+    large = jnp.full((8, 512), 2.0 ** 14, jnp.bfloat16)
+    assert np.isfinite(gemm.nvfp4_product(large, widest, out_dtype=jnp.float32)).all()
+    with jax.default_matmul_precision(FP32_SUMS):
+        half = gemm.nvfp4_product(large, widest, out_dtype=jnp.float32,
+                                  precision=jax.lax.DotAlgorithmPreset.F16_F16_F16)
+    assert not np.isfinite(half).any()
+
+
+def test_a_product_declaring_half_products_multiplies_an_nvfp4_matrixs_values_not_its_codes():
+    """Declared half products (F16_F16_F16) multiply an NVFP4 matrix's values, its tensor scale in them: a
+    code of one under a block scale of one and a tensor scale of 0.1 is FP16's 0.1 in the product and in the
+    rows' gradient, as a Dense in fp32 declaring them takes it, where its codes' product scaled after its sums
+    is fp32's 0.1 (row 21602)."""
+    half = jax.lax.DotAlgorithmPreset.F16_F16_F16
+    matrix = formats.NvFp4.of(jnp.ones((16, 8)), jnp.ones((1, 8), jnp.float8_e4m3fn), 0.1)
+    one = jnp.zeros((2, 16), jnp.float32).at[:, 0].set(1.0)
+    picked = jnp.zeros((2, 8), jnp.float32).at[:, 0].set(1.0)
+
+    def product(x, precision=half):
+        return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, precision=precision)
+
+    np.testing.assert_array_equal(np.asarray(product(one, None)), np.float32(0.1))
+    # As an accelerator sums fp32 products under a stated algorithm, where a test CPU's wide arithmetic sums
+    # them in float64 whatever it states (`dew.nn.precision.FP32_SUMS`).
+    with jax.default_matmul_precision(FP32_SUMS):
+        halves, pull = jax.vjp(product, one)
+        layer = Dense(8, dtype=jnp.float32, use_bias=False, precision=half)
+        held = layer.apply({QUANTIZATION: {"kernel": matrix}}, one)
+        moved = pull(picked)[0]
+    for found in (halves, held, moved[:, :1]):
+        np.testing.assert_array_equal(np.asarray(found), np.float32(np.float16(0.1)))
 
 
 @pytest.mark.parametrize("columned", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])

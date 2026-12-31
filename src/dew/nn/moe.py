@@ -39,7 +39,7 @@ from dew import _cache, quantization
 from dew._records import scoped
 from dew._rime import composites
 from dew.batch import Variables
-from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, spec_axes
+from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, spec_axes, spec_partitions
 from dew.nn import expert_low_rank
 from dew.nn.copies import WideCopy, read_narrow
 from dew.nn.dense import Dense, amax_history, captures_any_method, noted_amax, packed_matrix
@@ -72,6 +72,7 @@ from .expert_exchange import (
     _token_pairs,
     exchange_share,
     exchanged_rows,
+    landed_places,
     overflow_rounds,
     round_exchange,
     rounds_taken,
@@ -114,11 +115,13 @@ from .expert_routes import (
     expert_sizes,
     gathered,
     input_operands,
+    row_order,
     slot_tokens,
     weighed_by,
     weighs_hidden,
     with_row_axes,
 )
+from .expert_rules import held_places, placed_rows, ruled, ruled_map, ruled_product, slot_places
 from .expert_shares import bank_shares, gated_shares, on_shares, own_bias, summed_shares
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
@@ -754,7 +757,9 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
     each device projects through its own share of them (`expert_shares.on_shares`); within such a map
     `partial` names the axes its share of their depth is cut along, over which its sums are added.
     `row_scales` `[rows]`, fp32 (`coded_rows.CodedRows.scales`), multiply each row's sums before their one
-    rounding. `wide` returns the sums unrounded, in at least fp32.
+    rounding. `wide` returns the sums unrounded, in at least fp32. A quantization's rule over the layer
+    forms the product itself (`expert_rules.ruled`), but an adapter's factors' (not `recipe`), trained in
+    float.
 
     `gemm.gemm` selects each grouped launch where it runs. Both 'auto' and
     'pallas' use this selection. 'xla' forces ragged dot, also the CPU route.
@@ -766,6 +771,15 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
     compute = _projection_dtype(x, stack, *(() if bias is None else (bias,)), dtype=dtype)
     if isinstance(bias, WideCopy):
         bias = bias.read_wide()
+    if recipe and group_sizes is not None:
+        # The kernels this projection's `implementation` names, a rule's ownership read under them.
+        with _named(implementation):
+            owned = ruled((kernel,))
+        if owned:
+            matrices = _recipe_matrices((kernel,))
+            assert matrices is not None
+            return _scattered(ruled_product(_whole_rows(x, compute), matrices[0], group_sizes, compute,
+                                            precision, bias=bias, row_scales=row_scales, wide=wide), scatter)
     if (group_sizes is not None and weight_axes is not None
             and (shares := bank_shares(kernel, weight_axes)) is not None):
         def projected(x, kernels, sizes, landed, bias):
@@ -903,10 +917,12 @@ class Adapters(NamedTuple):
             assert scatter is None and isinstance(rows, jax.Array)
             compute = _projection_dtype(rows, factor, dtype=self.dtype)
             with _named(self.implementation):
-                return expert_low_rank.prior_product(
+                return _cache.unintercepted(expert_low_rank.prior_product)(
                     rows, factor, counts, prior, compute=compute, precision=self.precision)
-        return expert_projection(rows, factor, counts, self.dtype, self.implementation, self.precision,
-                                 scatter=scatter, recipe=False, partial=partial)
+        # Trained in float, as QLoRA trains them, whatever rule quantizes the bank's own products.
+        return _cache.unintercepted(expert_projection)(
+            rows, factor, counts, self.dtype, self.implementation, self.precision, scatter=scatter,
+            recipe=False, partial=partial)
 
 
 def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel | Layered,
@@ -926,8 +942,12 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
     the partitioner holds splits the hidden features, each device runs the whole MLP over its own share of
     them in one map (`expert_shares.gated_shares`), `partial` there the axes the down projection's sums are
     added over; an MLP whose rows a call reads between its products maps each product on its own."""
-    compute, paired = _paired(x, gate, up, dtype)
-    if scales is None and noted is None and (shares := gated_shares(gate, up, down)) is not None:
+    with _named(implementation):
+        # The kernels the MLP's `implementation` names, a rule's ownership read under them.
+        compute, paired = _paired(x, gate, up, dtype)
+        owned = ruled((gate, up, down))
+    if (scales is None and noted is None and not owned
+            and (shares := gated_shares(gate, up, down)) is not None):
         return _gated_on_shares(
             shares, x, gate, up, down, group_sizes, compute, implementation, precision,
             activation, limit, scatter, adapted=adapted, partial=partial)
@@ -1196,14 +1216,16 @@ def _paired(x: jax.Array | Gathered | formats.MxFp8, first: _ExpertKernel | Laye
     rows' and both matrices' however a matrix is held), and what the product takes: the template's tokens,
     the rows it gathers and its prologue (`_streamed`), both stacks and the layer read; None where the two
     run apart: matrices of two layer indices (or a stack's layer beside a matrix), a
-    packed bank (its product the NVFP4 one, which pairs with none), or a run's low-precision recipe that
-    takes the experts (`recipe_refusal`); experts the recipe leaves pair as without one."""
+    packed bank (its product the NVFP4 one, which pairs with none), a run's low-precision recipe that takes
+    the experts (`recipe_refusal`), or a quantization's rule that does (`expert_rules.ruled`); experts the
+    recipe leaves pair as without one."""
     (first_stack, layer), (second_stack, second_layer) = (
         (kernel.stack, kernel.layer) if isinstance(kernel, Layered) else (kernel, None)
         for kernel in (first, second))
     compute = _projection_dtype(x, first_stack, second_stack, dtype=dtype)
     if (layer is not second_layer or isinstance(first_stack, _PACKED_EXPERTS)
-            or isinstance(second_stack, _PACKED_EXPERTS) or recipe_takes_experts(first_stack)):
+            or isinstance(second_stack, _PACKED_EXPERTS) or recipe_takes_experts(first_stack)
+            or ruled((first, second))):
         return compute, None
     tokens, rows, prologue = _streamed(_plain_rows(x, compute), compute)
     return compute, (tokens, rows, prologue, first_stack, second_stack, layer)
@@ -1647,10 +1669,15 @@ def _dispatched[Parameters](
                                groups=groups, gathered_project=gathered_project, combined=combined,
                                dropped=capacity is not None, mesh=mesh, outer_rows=outer_rows)
     positions = ('activation_batch', 'activation_length')[:x.ndim - 1]
+    routed_positions = x.shape[:-1]
     held_rows = exchanged_rows((x, indices, input_weights, initial), positions,
                                axes if exchanging else None, groups)
     (x, indices, input_weights, initial), (tokens, routing) = held_rows.operands, held_rows.mapped
     split = spec_axes(tokens)
+    order = row_order(tokens, x.shape[:-1], mesh)
+    depths = [jnp.shape(leaf.stack if isinstance(leaf, Layered) else leaf)[-2] for leaf, each in zip(
+        jax.tree.leaves(parameters, is_leaf=_layered), parameter_axes, strict=True) if expert_bank(each)]
+    ordinals = held_places(held_rows, routed_positions, order, axes if exchanging else None, x.dtype, depths)
     # A pipeline's vmapped stage dimension must be manual. With one stage
     # there is no pipeline or corresponding cotangent reduction.
     if pipeline_stages() > 1 and STAGE_AXIS not in mesh.manual_axes:
@@ -1696,35 +1723,44 @@ def _dispatched[Parameters](
     dispatch_var = (*outer_rows.varying, *sorted(map_var))
     dispatch_rep = (*outer_rows.replicated, *sorted(map_rep))
 
-    def body(x, indices, parameters, input_weights, initial, sizes):
+    def body(x, indices, parameters, input_weights, initial, sizes, ordinals):
         specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
         leaves = jax.tree.leaves(parameters, is_leaf=_layered)
         # Each product's current scales its own rows' as this device sees them (`expert_dispatch`): no
-        # collective inside `project`, whose branches each device takes by its own rows. An adapter's groups
-        # read where they lie at this device's index over the exchange's axes (`expert_routes.Groups.first`).
+        # collective inside `project`, whose branches each device takes by its own rows, but a rule's over its
+        # experts, whose statistics span each expert's rows on every device (`expert_rules.ruled_product`).
+        # An adapter's groups read where they lie at this device's index over the exchange's axes
+        # (`expert_routes.Groups.first`).
         with (_cache.EXCHANGED(new_value=axes if exchanging else ()),
+              _cache.ROWS_SPLIT(new_value=rows_axes if order is None else order),
               with_row_axes(dispatch_var, replicated=dispatch_rep)):
             projected, observed = inner(
                 x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
                                                [_read_parameter(*leaf, axes) for leaf in
                                                 zip(leaves, specs, reads, owned, strict=True)]),
                 input_weights, **({} if sizes is None else {"sizes": sizes}),
-                **({} if initial is None else {"initial": initial}))
+                **({} if initial is None else {"initial": initial}),
+                **({} if ordinals is None else {"ordinals": ordinals}))
         # The largest magnitudes over every device's rows.
         return projected, jax.lax.pmax(observed, rows_axes)
 
     weighted, counts = None if input_weights is None else routing, None if counted is None else P()
     # The initial term lies as the tokens do, each device's own rows' (`_sorted_locally`'s combine).
     started = None if initial is None else tokens
+    # The positions' places lie as the tokens do.
+    ranked = None if ordinals is None else P(*spec_partitions(tokens, x.ndim)[:-1])
+    in_specs = (tokens, routing, held, weighted, started, counts, ranked)
     # Every operand placed as the map takes it where an axis it holds is Explicit (`sharding.placed_for_map`,
     # as `manual_map` places its own): the rows, the initial term and, on a mixed mesh, the parameters.
-    x, indices, parameters, input_weights, initial, counted = placed_for_map(
-        (tokens, routing, held, weighted, started, counts),
-        (x, indices, parameters, input_weights, initial, counted), manual)
-    projected, observed = jax.shard_map(
-        body, mesh=mesh, axis_names=manual, in_specs=(tokens, routing, held, weighted, started, counts),
-        out_specs=(tokens if combined else P(*routing, None), P()), check_vma=False)(
-            x, indices, parameters, input_weights, initial, counted)
+    operands = placed_for_map(in_specs, (x, indices, parameters, input_weights, initial, counted, ordinals),
+                              manual)
+    out_specs = (tokens if combined else P(*routing, None), P())
+
+    def mapped(*operands, mesh=mesh):
+        return jax.shard_map(body, mesh=mesh, axis_names=manual, in_specs=in_specs, out_specs=out_specs,
+                             check_vma=False)(*operands)
+
+    projected, observed = ruled_map(mapped, mesh, manual, out_specs)(*operands)
     return held_rows.back(projected, routed=not combined), observed
 
 
@@ -1734,7 +1770,7 @@ def _sorted_locally[Parameters](
         input_weights: jax.Array | None, *, num_experts: int,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
         sizes: jax.Array | None = None, combined: bool = False, dropped: bool = True,
-        initial: jax.Array | None = None) -> Projected:
+        initial: jax.Array | None = None, ordinals: jax.Array | None = None) -> Projected:
     """Project every slot of `x`'s tokens where they are: sort the slots by
     expert, gather their token rows and put the results back in slot order
     (or hand `gathered_project` the tokens, the rows each slot reads, the
@@ -1748,65 +1784,69 @@ def _sorted_locally[Parameters](
     projected, each group's rows one contiguous run of the grouped product's output, and summed at their
     slots (`_combined_routes`), no scatter either way and no row of a slot's made in slot order (a
     `Gathered` of slots' last product wrote each row at its slot, a scattered output tile the product's
-    own store could not write whole)."""
+    own store could not write whole). The slots project in the block of their places in the routed positions'
+    order where `ordinals` gives the positions' (`expert_rules.placed_rows`)."""
     top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
     experts = indices.ravel()
     ordered = expert_order(experts, num_experts)
     order = ordered.slots
+    with placed_rows(None if ordinals is None else slot_places(ordinals, top_k)[order]):
 
-    @functools.cache
-    def inverse() -> jax.Array:
-        # The slots back in their own order, gathered alike forward and back (`_permute`), found once where a
-        # reordering reads it: a gathered projection's rows come back in slot order already.
-        return _inverted(order)
+        @functools.cache
+        def inverse() -> jax.Array:
+            # The slots back in their own order, gathered alike forward and back (`_permute`), found once
+            # where a reordering reads it: a gathered projection's rows come back in slot order already.
+            return _inverted(order)
 
-    def kept(projected: jax.Array, ids: jax.Array) -> jax.Array:
-        # A dropped slot's row, in no group, holds whatever the product left there: zeroed where any may be.
-        return jnp.where((ids < num_experts)[:, None], projected, 0) if dropped else projected
+        def kept(projected: jax.Array, ids: jax.Array) -> jax.Array:
+            # A dropped slot's row, in no group, holds whatever the product left there: zeroed where any may
+            # be.
+            return jnp.where((ids < num_experts)[:, None], projected, 0) if dropped else projected
 
-    sizes = ordered.runs(num_experts)[1] if sizes is None else sizes
-    if combined:
-        assert input_weights is not None  # the slots' output weights, which `combined` sums them by
-        # The routes' rows read where they lie (`gathered_project`'s: no `[slots, width]` copy of the tokens),
-        # their cotangent summed back into each token at its rows (`Gathered.by_token`), no slots (the down
-        # projection's rows in the experts' order, summed at their slots below); else gathered ahead.
-        table = inverse().reshape(-1, top_k)
-        by, weights = weighed_by(project, input_weights.reshape(-1, top_k))
-        if by is not None:
-            assert isinstance(project, WeighsHidden)
-            by, gathered_project = _permute(by.ravel(), order, inverse()), project
-        if gathered_project is not None and not dropped:
-            # The down projection weighs and sums its rows into their tokens in its own call
-            # (`combined.Combined`), its reverse reading each token's cotangent where it lies.
-            combine = Combined(order, table, weights, jax.lax.stop_gradient(weights.ravel()[order]),
-                               None if initial is None else initial.reshape(-1, initial.shape[-1]))
-            rows = Gathered(tokens, slot_tokens(order, top_k), combine, by_token=table, weights=by)
-            summed, observed = gathered_project(rows, sizes, ordered.ids, parameters)
+        sizes = ordered.runs(num_experts)[1] if sizes is None else sizes
+        if combined:
+            assert input_weights is not None  # the slots' output weights, which `combined` sums them by
+            # The routes' rows read where they lie (`gathered_project`'s: no `[slots, width]` copy of the
+            # tokens), their cotangent summed back into each token at its rows (`Gathered.by_token`), no slots
+            # (the down projection's rows in the experts' order, summed at their slots below); else gathered
+            # ahead.
+            table = inverse().reshape(-1, top_k)
+            by, weights = weighed_by(project, input_weights.reshape(-1, top_k))
+            if by is not None:
+                assert isinstance(project, WeighsHidden)
+                by, gathered_project = _permute(by.ravel(), order, inverse()), project
+            if gathered_project is not None and not dropped:
+                # The down projection weighs and sums its rows into their tokens in its own call
+                # (`combined.Combined`), its reverse reading each token's cotangent where it lies.
+                combine = Combined(order, table, weights, jax.lax.stop_gradient(weights.ravel()[order]),
+                                   None if initial is None else initial.reshape(-1, initial.shape[-1]))
+                rows = Gathered(tokens, slot_tokens(order, top_k), combine, by_token=table, weights=by)
+                summed, observed = gathered_project(rows, sizes, ordered.ids, parameters)
+                return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
+            rows = Gathered(tokens, slot_tokens(order, top_k), None, by_token=table, weights=by)
+            if gathered_project is None:
+                projected, observed = project(gathered(rows), sizes, ordered.ids, parameters)
+            else:
+                projected, observed = gathered_project(rows, sizes, ordered.ids, parameters)
+            projected = kept(projected, ordered.ids)
+            summed = _combined_routes(projected, weights, order, inverse(),
+                                      None if initial is None else initial.reshape(-1, initial.shape[-1]))
             return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
-        rows = Gathered(tokens, slot_tokens(order, top_k), None, by_token=table, weights=by)
-        if gathered_project is None:
-            projected, observed = project(gathered(rows), sizes, ordered.ids, parameters)
-        else:
+        weights = None if input_weights is None else _permute(input_weights.ravel(), order, inverse())
+        if gathered_project is not None:
+            rows = Gathered(tokens, slot_tokens(order, top_k), order, weights)
             projected, observed = gathered_project(rows, sizes, ordered.ids, parameters)
+            projected = kept(projected, experts)
+            return projected.reshape(*indices.shape, projected.shape[-1]), observed
+        # A token's routes gathered in the experts' order, their reverse reading each route's cotangent at its
+        # slot and summing a token's routes wide (`_routes`): no scatter of them (row 16826).
+        grouped = _routes(tokens, slot_tokens(order, top_k), inverse().reshape(-1, top_k))
+        if weights is not None:
+            grouped = grouped * weights[:, None].astype(grouped.dtype)
+        projected, observed = project(grouped, sizes, ordered.ids, parameters)
         projected = kept(projected, ordered.ids)
-        summed = _combined_routes(projected, weights, order, inverse(),
-                                  None if initial is None else initial.reshape(-1, initial.shape[-1]))
-        return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
-    weights = None if input_weights is None else _permute(input_weights.ravel(), order, inverse())
-    if gathered_project is not None:
-        rows = Gathered(tokens, slot_tokens(order, top_k), order, weights)
-        projected, observed = gathered_project(rows, sizes, ordered.ids, parameters)
-        projected = kept(projected, experts)
-        return projected.reshape(*indices.shape, projected.shape[-1]), observed
-    # A token's routes gathered in the experts' order, their reverse reading each route's cotangent at its
-    # slot and summing a token's routes wide (`_routes`): no scatter of them (row 16826).
-    grouped = _routes(tokens, slot_tokens(order, top_k), inverse().reshape(-1, top_k))
-    if weights is not None:
-        grouped = grouped * weights[:, None].astype(grouped.dtype)
-    projected, observed = project(grouped, sizes, ordered.ids, parameters)
-    projected = kept(projected, ordered.ids)
-    return _permute(projected, inverse(), order).reshape(*indices.shape, projected.shape[-1]), observed
+        return _permute(projected, inverse(), order).reshape(*indices.shape, projected.shape[-1]), observed
 
 
 def _exchange_shard[Parameters](
@@ -1814,7 +1854,7 @@ def _exchange_shard[Parameters](
         x: jax.Array, indices: jax.Array, parameters: Parameters,
         input_weights: jax.Array | None, *, num_experts: int, axes: tuple[str, ...],
         output_dtype: Dtype, capacity: int | None, wire: str | None = None,
-        wire_dtype: Dtype | None = None) -> Projected:
+        wire_dtype: Dtype | None = None, ordinals: jax.Array | None = None) -> Projected:
     """Run one device's share of `expert_dispatch`'s exchange over `axes`, inside its
     shard_map, its projections' largest magnitudes the largest over its rounds.
 
@@ -1835,7 +1875,9 @@ def _exchange_shard[Parameters](
     expert (`_landed`), so the projection reads them as they lie and no reordering
     of them is made either way. The reverse sends the same pieces back
     (`_exchanged`). Under a `wire` its rows move as their recipe's
-    quantization (`Wired`), quantized once before the rounds.
+    quantization (`Wired`), quantized once before the rounds. Where `ordinals`
+    gives the routed positions' places, each row's place moves with it over the
+    same pieces, and a round projects in the block of them (`expert_rules.placed_rows`).
     """
     tokens = x.reshape(-1, x.shape[-1])
     shards = math.prod(map(jax.lax.axis_size, axes))
@@ -1860,25 +1902,31 @@ def _exchange_shard[Parameters](
     counts = jax.lax.all_gather(ordered.runs(num_experts)[1], axes, tiled=False)
     rounds = rounds_taken(jnp.max(counts.reshape(shards, shards, per_shard).sum(-1)), share)
 
-    def runs_of(start: int | jax.Array) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array]]:
+    # Each sent row's place in the routed positions' order, sent as the row is.
+    places = None if ordinals is None else slot_places(ordinals, indices.shape[-1])[order]
+
+    def runs_of(start: int | jax.Array
+                ) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array, jax.Array | None]]:
         # A round's runs: each sender's next `share` rows of its run to every shard, from `start` into it, and
-        # where they land grouped by expert.
+        # where they land grouped by expert, with their places where the rows carry them.
         landed = _landed(counts, start, share, axes=axes)
-        return landed.sent, landed.received, (landed.groups, landed.grouped)
+        arrived = landed_places(places, shards * share, landed, axes=axes)
+        return landed.sent, landed.received, (landed.groups, landed.grouped, arrived)
 
     expert_dtype = experts.dtype
 
     def projected(received: jax.Array | formats.MxFp8, parameters,
-                  landed: tuple[jax.Array, jax.Array]) -> Projected:
+                  landed: tuple[jax.Array, jax.Array, jax.Array | None]) -> Projected:
         # A round's rows projected where they landed, in rows of the projection's own width (a value expert's
         # need not be its input's); the padding past the groups is sent back nowhere.
-        groups, grouped = landed
+        groups, grouped, arrived = landed
         expert_ids = grouped.astype(expert_dtype)
-        if isinstance(received, formats.MxFp8):
-            assert isinstance(project, AcceptsMxFp8)
-            computed, observed = project(received, groups, expert_ids, parameters)
-        else:
-            computed, observed = project(received, groups, expert_ids, parameters)
+        with placed_rows(arrived):
+            if isinstance(received, formats.MxFp8):
+                assert isinstance(project, AcceptsMxFp8)
+                computed, observed = project(received, groups, expert_ids, parameters)
+            else:
+                computed, observed = project(received, groups, expert_ids, parameters)
         return computed.astype(output_dtype), observed
 
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
@@ -1936,7 +1984,8 @@ def _exchange_combined[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
         x: jax.Array, indices: jax.Array, parameters: Parameters, input_weights: jax.Array,
         initial: jax.Array | None = None, *, num_experts: int, axes: tuple[str, ...], output_dtype: Dtype,
-        capacity: int | None, wire: str | None = None, wire_dtype: Dtype | None = None) -> Projected:
+        capacity: int | None, wire: str | None = None, wire_dtype: Dtype | None = None,
+        ordinals: jax.Array | None = None) -> Projected:
     """Run one device's share of a combined exchange (`expert_dispatch`'s `combined`) over `axes`, inside its
     shard_map: each token's row sent once to each shard holding any of its experts (a pair,
     `expert_exchange._token_pairs`), not once a slot, in a `ragged_all_to_all`; each shard projects every slot
@@ -1954,7 +2003,7 @@ def _exchange_combined[Parameters](
     from and returned into; a routing skewed past a share takes further rounds (`_rounds`). A round's slots
     move as their landed rows' places and their weights alone, in pieces an expert (`_landed`, from the
     round's counts, gathered with its runs); under a `wire`, the rows as their recipe's quantization
-    (`Wired`)."""
+    (`Wired`); each slot's place in the routed positions' order beside it where `ordinals` gives them."""
     tokens = x.reshape(-1, x.shape[-1])
     count, top_k = tokens.shape[0], indices.shape[-1]
     shards = math.prod(map(jax.lax.axis_size, axes))
@@ -1984,10 +2033,8 @@ def _exchange_combined[Parameters](
     landing, held = shards * share, shards * (share + reach - 1)
     me = jax.lax.axis_index(axes)
 
-    def runs_of(start: int | jax.Array
-                ) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]]:
-        """A round's runs: each of its pairs' token row to its peer, from the round's table, with that
-        table, where each peer's rows land, the pairs before the round, and slot routing indices."""
+    def runs_of(start: int | jax.Array) -> tuple[Runs, Runs, tuple]:
+        """A round's runs, from its table: each pair's token row to its peer, and what its slots read."""
         now = start // share
         sending = jnp.bincount(paired.peer, (paired.round == now).astype(jnp.int32), length=shards + 1)
         before = jnp.bincount(paired.peer, (paired.round < now).astype(jnp.int32), length=shards + 1)
@@ -2003,14 +2050,14 @@ def _exchange_combined[Parameters](
         lands = jnp.cumsum(sizes, axis=0) - sizes
         sent = Runs(starts[me], sizes[me], lands[me])
         received = Runs(lands[:, me], sizes[:, me], starts[:, me])
-        return sent, received, (table, lands, before, peer, index)
+        places = None if ordinals is None else slot_places(ordinals, top_k)[slot_order]
+        return sent, received, (table, lands, before, peer, index, places)
 
-    def projected(rows: jax.Array | formats.MxFp8, params_and_weights,
-                  runs: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]) -> Projected:
+    def projected(rows: jax.Array | formats.MxFp8, params_and_weights, runs: tuple) -> Projected:
         """Project a round's landed pairs' slots and sum each pair's weighted slots in at least fp32."""
         cur_parameters, cur_weights = params_and_weights
         cur_me = jax.lax.axis_index(axes)
-        table, lands, before, cur_peer, cur_index = runs
+        table, lands, before, cur_peer, cur_index, cur_places = runs
         landed = _landed(table[:, 2 * shards:-1], 0, share + reach - 1, table[:, -1], axes=axes)
         place = _ragged(lands[cur_me, cur_peer] + cur_index - before[cur_peer], jnp.zeros((held,), jnp.int32),
                         landed.sent, landed.received, axes=axes)
@@ -2027,17 +2074,18 @@ def _exchange_combined[Parameters](
         slot_index = jnp.append(jnp.where(real, place, 0), 0)
         expert_ids = jnp.append(landed.grouped.astype(experts.dtype), per_shard)
         by, summing = weighed_by(project, jnp.append(weight, jnp.zeros((), weight.dtype)))
-        if isinstance(rows, formats.MxFp8):
-            assert isinstance(project, AcceptsMxFp8)
-            slotted = formats.MxFp8(rows.codes[slot_index], rows.scales[slot_index])
-            computed, observed = project(slotted, landed.groups, expert_ids, cur_parameters)
-        elif by is not None:
-            assert isinstance(project, WeighsHidden)
-            weighed = Gathered(rows, slot_index, None, by_token=within, weights=by)
-            computed, observed = project(weighed, landed.groups, expert_ids, cur_parameters)
-        else:
-            computed, observed = project(_routes(rows, slot_index, within), landed.groups, expert_ids,
-                                         cur_parameters)
+        with placed_rows(landed_places(cur_places, held + 1, landed, axes=axes)):  # the padding's none
+            if isinstance(rows, formats.MxFp8):
+                assert isinstance(project, AcceptsMxFp8)
+                slotted = formats.MxFp8(rows.codes[slot_index], rows.scales[slot_index])
+                computed, observed = project(slotted, landed.groups, expert_ids, cur_parameters)
+            elif by is not None:
+                assert isinstance(project, WeighsHidden)
+                weighed = Gathered(rows, slot_index, None, by_token=within, weights=by)
+                computed, observed = project(weighed, landed.groups, expert_ids, cur_parameters)
+            else:
+                computed, observed = project(_routes(rows, slot_index, within), landed.groups, expert_ids,
+                                             cur_parameters)
         # Each landed row's slots summed, their reverse read at the slots' rows (no scatter): the padding slot
         # and a slot past the groups of no row.
         sums = _slot_sums(computed.astype(jnp.promote_types(computed.dtype, output_dtype)), summing,
