@@ -2239,7 +2239,7 @@ def split_columns(leaf, widths: Sequence[int], *, axis: int = -1) -> list:
 
 def kernel_columns(leaf, spans: Sequence[tuple[int, int]], *, axis: int = -1) -> list | None:
     """`leaf`'s columns along `axis` in each of `spans` (`[start, end)` each, disjoint), a leaf a span: a
-    served projection's stored quantized kernel read at its members' columns (`Dense.owned_columns`, row
+    served projection's stored quantized kernel read at its members' columns (`Dense.read_columns`, row
     15047), as `split_columns` splits one (a Qwix QArray, its scales and zero points with it, a shared one
     whole; the serving tree's annotated one, its recipe kept), each column's values and scales its own. None
     where a span's edge cuts a scale's tile: no product of its columns is then the whole kernel's."""
