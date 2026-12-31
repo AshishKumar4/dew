@@ -2,6 +2,7 @@
 older pallas flash kernel behind it for the masks splash cannot carry (`tpu_attention`).
 """
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -9,6 +10,7 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax._src import config as jax_config
 
 from .attention_kernels import SPLASH_LANES
 from .attention_masks import (
@@ -38,7 +40,7 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
     ids are a kernel argument. A device mask is sharded with the call and supplied
     to Splash's dynamic block processor. Flash takes bias, per-query sinks,
     and lengths that do not tile Splash's grid.
-    `interpret` runs Splash's arithmetic off a TPU for an explicit 'tpu'.
+    `interpret` runs Splash's and Flash's arithmetic off a TPU for an explicit 'tpu'.
     """
     if descriptor is None and softcap is not None:
         raise ValueError(
@@ -51,7 +53,7 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
                        if "key_ids" in ids else ids.get("segment_ids"))
         if descriptor is None:
             return pallas_flash_attention(query, key, value, bias, mask, causal,
-                                          sliding_window, segment_ids, sinks)
+                                          sliding_window, segment_ids, sinks, interpret=interpret)
         return splash_attention(query, key, value, descriptor if mask is None else mask,
                                 softcap=softcap, sinks=sinks, segment_ids=segment_ids, interpret=interpret)
 
@@ -315,7 +317,8 @@ def _host_mask():
     return _HostMask
 
 
-def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window, segment_ids, sinks=None):
+def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window, segment_ids, sinks=None, *,
+                           interpret: bool):
     """Run the pallas TPU flash kernel, with every mask but the documents as
     an additive bias.
 
@@ -406,13 +409,29 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         # A padded key is no query's document (-1); a padded query's row is cut.
         segments = SegmentIds(jnp.pad(query_ids, ((0, 0), (0, padded_q - queries))),
                               jnp.pad(key_ids, ((0, 0), (0, padded_k - keys)), constant_values=-1))
-    out = jnp.moveaxis(flash_attention(q, k, v, ab=combined, segment_ids=segments,
-                                       causal=causal and not folded)[:, :, :queries], -3, -2)
+    with _interpreted(interpret):
+        out = jnp.moveaxis(flash_attention(q, k, v, ab=combined, segment_ids=segments,
+                                           causal=causal and not folded)[:, :, :queries], -3, -2)
     if mask is None:
         return out
     # A query sees a key both the mask and the kernel's own leave it: [B, H, Q].
     seen = jnp.any(jnp.broadcast_to(mask if masked is None else mask & ~masked, rectangle), axis=-1)
     return jnp.where(jnp.moveaxis(seen, 1, 2)[..., None], out, jnp.zeros((), out.dtype))
+
+
+@contextlib.contextmanager
+def _interpreted(interpret: bool):
+    """Pallas's interpreter for the TPU kernels traced inside where `interpret`: upstream's `flash_attention`
+    takes no `interpret` of its own, so it is the TPU interpret mode its `pallas_call`s read."""
+    if not interpret:
+        yield
+        return
+    mode = jax_config.pallas_tpu_interpret_mode_context_manager
+    previous = mode.swap_local(True)
+    try:
+        yield
+    finally:
+        mode.set_local(previous)
 
 
 def _kernel_masked(segment_ids, causal: bool, queries: int, keys: int) -> jax.Array | None:
