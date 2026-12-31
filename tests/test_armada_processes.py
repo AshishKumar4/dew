@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -329,6 +330,32 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
     assert ran.expired and report in (tmp_path / "artifacts" / path).read_text()
     # It ended when it did, past its deadline, and not once its group was gone.
     assert asked + 1 < ran.ended < beat.stat().st_mtime
+
+
+def test_a_run_that_outlives_its_kill_leaves_its_supervisor_no_thread_and_no_descriptor(
+        ci, tmp_path, monkeypatch):
+    """A pytest in uninterruptible I/O ends no sooner for its kill, and may never: a worker, which runs task
+    after task, kept a thread and a pidfd for each."""
+    monkeypatch.setattr(ci.stalls, "dumped", lambda pid, spy: "")
+    survivors, stop = [], ci.child_groups.stop
+
+    def killed(processes, **_):
+        survivors.extend(processes)
+        return [process.pid for process in processes]
+
+    def watching() -> tuple[set[threading.Thread], int]:
+        links = [os.readlink(each) for each in Path("/proc/self/fd").iterdir() if each.is_symlink()]
+        return {*threading.enumerate()}, sum("pidfd" in link for link in links)
+
+    monkeypatch.setattr(ci.child_groups, "stop", killed)
+    before = watching()
+    try:
+        ran = ci.watched_pytest([sys.executable, "-c", "import time; time.sleep(600)"], dict(os.environ), 0.5,
+                                0.0, tmp_path / "test.pid", "3.12", "left", time.monotonic())
+        assert (ran.returncode, ran.expired, ran.ended) == (None, True, None) and survivors[0].poll() is None
+        assert watching() == before
+    finally:
+        stop(survivors)
 
 
 def test_a_launcher_that_stops_reading_cannot_hold_pytest_past_its_deadline(ci, tmp_path):

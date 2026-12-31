@@ -233,10 +233,23 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
                     seeds=SEEDS, truth_fn=attending("reference")(jax.jit(cached(wide))))
 
 
-def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
-    """A cached step uses the bias band at its slot and matches each whole prefix."""
-    spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=24)
-    capacity, prefill, length = 2048, 37, 42  # A cache wider than the band (`RelativeBias.extent`).
+def _decode_draws(params, length: int, salt: int):
+    """A decode test's draws (`assert_as_exact`'s `draw`): `params`' weights and `length` tokens of inputs a
+    seed, `salt` keeping each test's draws its own."""
+    def draw(seed):
+        rng = np.random.default_rng([salt, seed])
+        return _draw_weights(rng, params), rng.normal(size=(ROWS, length, FEATURES)).astype(np.float32)
+
+    return draw
+
+
+@pytest.mark.parametrize(("extent", "capacity"), [(24, 2048), (96, 64)],
+                         ids=["a wider cache", "a wider extent"])
+def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime(extent, capacity):
+    """A cached step uses the bias band at its slot and matches each whole prefix, the band as wide as the
+    bias reaches (`RelativeBias.extent`), or as the cache where its rows hold fewer slots."""
+    spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=extent)
+    prefill, length = 37, 42
     layer = CausalSelfAttention(MixerContext(
         emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=capacity,
         qk_norm=False, dtype=jnp.float32), nope=True, relative_bias=spec)
@@ -244,9 +257,7 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
     token = jax.ShapeDtypeStruct((ROWS, 1, FEATURES), jnp.float32)
     params = _weights(layer, prompt)
 
-    def draw(seed):
-        rng = np.random.default_rng([0x19820, seed])
-        return _draw_weights(rng, params), rng.normal(size=(ROWS, length, FEATURES)).astype(np.float32)
+    draw = _decode_draws(params, length, 0x19820)
 
     def decoded(variables, x):
         return decode_through(layer, variables, x, prefill)[0]
@@ -260,9 +271,9 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
         program = jax.make_jaxpr(step)({**params, **wrote}, token)
     staged = {var.aval.shape for eqn in equations(program.jaxpr) for var in eqn.outvars
               if isinstance(var.aval, ShapedArray)}
-    assert (ROWS, HEADS, 1, spec.extent) in staged
-    assert not {(ROWS, HEADS, 1, capacity), (ROWS, 1, 1, capacity)} & staged, staged
-    _paged_band_steps(spec)
+    assert (ROWS, HEADS, 1, min(extent, capacity)) in staged
+    assert not {(ROWS, HEADS, 1, max(extent, capacity)), (ROWS, 1, 1, max(extent, capacity))} & staged, staged
+    _paged_band_steps(spec if extent < capacity else dataclasses.replace(spec, extent=2048))
     wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
     assert_as_exact(attending("rime")(jax.jit(decoded)),
                     attending("reference")(prefixes_forward(layer, prefill)),
@@ -270,15 +281,118 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
                     truth_fn=attending("reference")(jax.jit(wide.apply)))
 
 
-def _paged_band_steps(spec):
-    """Both an admitting prompt and a single subsequent token read the page table and band."""
+@pytest.mark.parametrize("form", ["fast", "accurate"])
+def test_a_bf16_relative_bias_layer_decodes_through_its_band_as_its_prefixes_compute(form):
+    """Row 20922: a bf16 layer over a single-document cache (`KVCache(documents=False)`, whose steps read
+    their keys by a work list) decoded step by step on Rime's routes, interpreted off a GPU (each launch's
+    composite meaning, `generation_support.rime_routes`), takes the listed band, bf16 in the run's fast forms
+    and fp32 in its accurate ones (`attention_rime.band_dtype`), and computes each step as the reference
+    computes each whole prefix in the same forms, against their float64 truth."""
+    from generation_support import rime_routes
+
+    from dew.nn.kv_cache import KVCache
+    from dew.nn.numerics import Numerics
+
+    spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=24)
+    prefill, length, capacity = 37, 42, 2048
+    layer = CausalSelfAttention(MixerContext(
+        emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=capacity,
+        qk_norm=False, dtype=jnp.bfloat16, kv_cache=KVCache(documents=False)), nope=True, relative_bias=spec)
+    prompt = jax.ShapeDtypeStruct((ROWS, prefill, FEATURES), jnp.bfloat16)
+    token = jax.ShapeDtypeStruct((ROWS, 1, FEATURES), jnp.bfloat16)
+    params = _weights(layer, prompt)
+    forms = Numerics(forms=form)
+
+    def step(variables, x):
+        return layer.apply(variables, x, MixerCall(decode=True), mutable=["cache"])
+
+    # The listed band taken: a step's band staged at the bias's extent in the form's dtype, no dense bias.
+    with rime_routes("sm90"), generation.chosen(attention="rime"), generation.run_precision(forms):
+        _, opened = jax.eval_shape(step, params, token)
+        _, wrote = jax.eval_shape(step, {**params, **opened}, prompt)
+        program = jax.make_jaxpr(step)({**params, **wrote}, token)
+    staged = {(var.aval.shape, var.aval.dtype) for eqn in equations(program.jaxpr) for var in eqn.outvars
+              if isinstance(var.aval, ShapedArray)}
+    band = jnp.dtype(jnp.bfloat16 if form == "fast" else jnp.float32)
+    assert ((ROWS, HEADS, 1, spec.extent), band) in staged, staged
+    assert not any(shape[-1:] == (capacity,) and len(shape) == 4 for shape, _ in staged), staged
+
+    draw = _decode_draws(params, length, 0x20922)
+
+    def decoded(variables, x):
+        with rime_routes("sm90"), generation.run_precision(forms):
+            return decode_through(layer, variables, x, prefill)[0]
+
+    def prefixes(variables, x):
+        with generation.run_precision(forms):
+            return prefixes_forward(layer, prefill)(variables, x)
+
+    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+    assert_as_exact(attending("rime")(jax.jit(decoded)), attending("reference")(prefixes), draw,
+                    f"a bf16 relative bias decoded through its band, {form}", seeds=SEEDS,
+                    truth_fn=attending("reference")(jax.jit(wide.apply)))
+
+
+def test_a_windowed_relative_bias_layer_decodes_through_a_band_as_wide_as_its_window():
+    """Row 21543: a bf16 layer whose window (16 keys) reaches less far than its bias (96 places) over a cache
+    of 2048 slots, decoded step by step as one work list (`KVCache(documents=False)`, a 16-bit query's) on
+    Rime's routes interpreted off a GPU, scores its band over its window's columns alone, as its paged
+    steps' launches read it, never its extent's or its slots', and computes each step as the reference
+    computes each whole windowed prefix, against their float64 truth."""
+    from generation_support import rime_routes
+
+    from dew.nn.kv_cache import KVCache
+
+    spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=96)
+    prefill, length, capacity, window = 37, 42, 2048, 16
+    layer = CausalSelfAttention(MixerContext(
+        emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=capacity,
+        qk_norm=False, dtype=jnp.bfloat16, sliding_window=window, kv_cache=KVCache(documents=False)),
+        nope=True, relative_bias=spec)
+    prompt = jax.ShapeDtypeStruct((ROWS, prefill, FEATURES), jnp.bfloat16)
+    token = jax.ShapeDtypeStruct((ROWS, 1, FEATURES), jnp.bfloat16)
+    params = _weights(layer, prompt)
+
+    def step(variables, x):
+        return layer.apply(variables, x, MixerCall(decode=True), mutable=["cache"])
+
+    with rime_routes("sm90"), generation.chosen(attention="rime"):
+        _, opened = jax.eval_shape(step, params, token)
+        _, wrote = jax.eval_shape(step, {**params, **opened}, prompt)
+        program = jax.make_jaxpr(step)({**params, **wrote}, token)
+    staged = {var.aval.shape for eqn in equations(program.jaxpr) for var in eqn.outvars
+              if isinstance(var.aval, ShapedArray)}
+    assert (ROWS, HEADS, 1, window) in staged, staged
+    assert not any(len(shape) == 4 and shape[-1] in (spec.extent, capacity) for shape in staged), staged
+    _paged_band_steps(dataclasses.replace(spec, extent=1024), window=128)
+
+    draw = _decode_draws(params, length, 0x21543)
+
+    def decoded(variables, x):
+        with rime_routes("sm90"):
+            return decode_through(layer, variables, x, prefill)[0]
+
+    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+    assert_as_exact(attending("rime")(jax.jit(decoded)),
+                    attending("reference")(prefixes_forward(layer, prefill)), draw,
+                    "a windowed relative bias decoded through its band", seeds=SEEDS,
+                    truth_fn=attending("reference")(jax.jit(wide.apply)))
+
+
+def _paged_band_steps(spec, window: int | None = None):
+    """Both an admitting prompt and a single subsequent token read the page table and band, a bf16 layer's
+    band in bf16 in the fast forms and in fp32 in the accurate ones (`attention_rime.band_dtype`), over as
+    many columns as a query reads: the bias's extent, the cache's slots or the layer's `window`."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kv_cache import KVCache
+    from dew.nn.numerics import Numerics
 
     ctx = MixerContext(emb_features=128, num_heads=8, num_kv_heads=2, head_dim=64, max_seq_len=1024,
-                       qk_norm=False, dtype=jnp.bfloat16, kv_cache=KVCache(page_size=64, documents=False))
+                       qk_norm=False, dtype=jnp.bfloat16, sliding_window=window,
+                       kv_cache=KVCache(page_size=64, documents=False))
+    width = min(spec.extent, ctx.max_seq_len, *(() if window is None else (window,)))
     layer = CausalSelfAttention(ctx, nope=True, relative_bias=spec)
 
     def step(variables, x):
@@ -287,13 +401,15 @@ def _paged_band_steps(spec):
     token = jax.ShapeDtypeStruct((2, 1, 128), jnp.bfloat16)
     params = _weights(layer, token)
     _, opened = jax.eval_shape(step, params, token)
-    for queries in (1, 4):
+    for queries, form in ((1, "fast"), (4, "fast"), (1, "accurate")):
         x = jax.ShapeDtypeStruct((2, queries, 128), jnp.bfloat16)
-        lowered = lowered_for(step, ({**params, **opened}, x), "sm90")
+        with generation.run_precision(Numerics(forms=form)):
+            lowered = lowered_for(step, ({**params, **opened}, x), "sm90")
         walks = [call for call in kernel_calls(lowered)
                  if call.name in ("attention_decode_direct", "attention_decode_split_kv")]
         walk, = walks
-        assert (2, 8, queries, spec.extent) in walk.operands
+        band = "bf16" if form == "fast" else "f32"
+        assert ((2, 8, queries, width), band) in walk.signature[0], walk
         assert (2, 16) in walk.operands
         lowered.compile()
 

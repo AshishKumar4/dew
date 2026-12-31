@@ -402,13 +402,57 @@ def test_a_16_bit_written_decay_gradient_at_an_h100s_facts_is_as_exact_as_the_po
             return scan(*inputs)
 
     portable, truth = _scan_arms(site, kind)
-    def drawn(seed):
-        operands, (output, final) = cotangents(SITES[site], regime, seed)
-        return bf16(operands, SITES[site]), (output.astype(jnp.bfloat16), final)
-
-    assert_as_exact(_decay_gradients(hooks, selected), _decay_gradients(hooks, portable), drawn,
+    assert_as_exact(_decay_gradients(hooks, selected), _decay_gradients(hooks, portable),
+                    bf16_drawn(site, regime),
                     f"the {form} decay gradient at an H100's facts under {regime}",
                     seeds=GRADIENT_SEEDS[site, regime], truth_fn=_decay_gradients(hooks, truth))
+
+
+def _held_decay(fn):
+    """`fn` as `with_gradients` runs it, its gradients the queries', keys' and values' alone: the decay and
+    its gates held still, so a head decay's training (`recurrence_chunk._trains_decay`) takes no part."""
+    def run(operands, cotangent):
+        def taken(query, key, value):
+            return fn(dataclasses.replace(operands, query=query, key=key, value=value))
+        out, pull = jax.vjp(taken, operands.query, operands.key, operands.value)
+        return out, *pull(cotangent)
+    return run
+
+
+@pytest.mark.parametrize('regime', ('decays near one', *DECAY_REGIMES))
+def test_a_bf16_rated_scan_under_the_accurate_forms_on_rimes_fp32_launches_is_as_exact_as_portable(regime):
+    """Mamba-2's bf16 rated scan as its layer hands it over at an H100's facts under the run's accurate forms
+    (row 21206), whose selector gives its forward and a training of all but its decay Rime's launches at
+    fp32, their products IEEE (`recurrence_chunk.rime_launched`, lowered to their meaning off a GPU): its
+    output, final state and queries', keys' and values' gradients from the token recurrence's float64 on
+    par with the portable math's under the same forms (check 1), under each decay regime. Its decay's
+    training stays the portable math's until Rime's is held to mamba_ssm's (`recurrence_chunk._trains_decay`);
+    a written form's call the accurate forms hand on (a write gate's final state at fp32 ran 2.1 times the
+    portable math's error under decays near one, which compensates its exponents' sums)."""
+    from generation_support import rime_routes
+
+    site, hooks = WRITTEN_FORMS['rated']
+    kind = layout(regime)
+    accurate = Numerics(forms="accurate")
+    call = _held_decay(restarting(functools.partial(chunk, hooks, chunk_size=CHUNK, **bounded(kind)), kind))
+    portable, truth = (_held_decay(restarting(arm, kind)) for arm in _scan_arms(site, kind, gradients=False))
+
+    drawn = bf16_drawn(site, regime)
+
+    def selected(*inputs):
+        with rime_routes("sm90"), generation.run_precision(accurate):
+            return call(*inputs)
+
+    def wide(*inputs):
+        with generation.run_precision(accurate):
+            return portable(*inputs)
+
+    with rime_routes("sm90"), generation.run_precision(accurate), generation.routes() as found:
+        jax.eval_shape(call, *drawn(0))
+    assert {route.kernel for route in found if route.choice in ("ssd", "gated_delta_rule")} == {"rime"}, found
+    assert_as_exact(selected, wide, drawn,
+                    f"the rated scan on Rime's fp32 launches under the accurate forms, {regime}",
+                    seeds=GRADIENT_SEEDS[site, regime], truth_fn=truth)
 
 
 def the_portable_gradient_is_as_exact_as_flas_port(name, regime):
@@ -521,6 +565,14 @@ def the_rime_ssd_scan_stays_finite_and_exact_where_chunked_forms_break(regime):
 
 def the_rime_ssd_scans_gradient_is_as_exact_as_the_recurrences(regime):
     _scan_case(regime, gradients=True)
+
+
+def bf16_drawn(site: str, regime: str) -> Callable:
+    """A seed's bf16 operands of `site` under `regime` (`bf16`) and their cotangents, the output's in bf16."""
+    def drawn(seed):
+        operands, (output, final) = cotangents(SITES[site], regime, seed)
+        return bf16(operands, SITES[site]), (output.astype(jnp.bfloat16), final)
+    return drawn
 
 
 def bf16(operands: Chunk, hooks) -> Chunk:

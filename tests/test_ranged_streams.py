@@ -497,8 +497,12 @@ def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
     assert "row_norm_fwd" in names, names
 
 
-def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
-    """The cotangent is the only permitted fp32 buffer the size of the full bf16 streams."""
+@pytest.mark.parametrize("target", ["sm90", "sm103"])
+def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows(target):
+    """A site's mixes of its bf16 streams and their reverse, compiled for an H100 and a B300 at JAX's default
+    precision, a run's, hold no fp32 buffer the size of the streams: their cotangent is formed and rounded in
+    one launch, its norm's share in the launch's epilogue (`hyper_connections.stream_mixes`). The lane's
+    'highest' asks IEEE fp32 products, which no tensor core multiplies and XLA's route forms whole."""
     from cold_compiles import uncached
     from kernel_compile import lowered_for
 
@@ -514,14 +518,32 @@ def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
         mixes, pull = jax.vjp(lambda streams, fn: stream_mixes(streams, fn, 1e-6), streams, fn)
         return mixes, pull(cotangent)
 
-    with uncached():
-        compiled = lowered_for(step, (streams, fn, cotangent), "sm90").compile()
+    with uncached(), jax.default_matmul_precision("default"):
+        compiled = lowered_for(step, (streams, fn, cotangent), target).compile()
     intervals = assignment_of(compiled).intervals()
     assert intervals is not None
     rows = batch * length * hc * width
     wide = [(interval.instruction, interval.shape) for interval in intervals
             if interval.dtype == "f32" and math.prod(interval.shape) == rows]
-    assert len(wide) <= 1, wide
+    assert wide == []
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_sites_mixes_of_streams_split_along_their_features_are_each_tokens_whole_mixes():
+    """A site's mixes (`stream_mixes`) of bf16 streams whose features an Explicit tensor axis of two splits
+    (`P(None, None, None, 'tensor')`, a tensor-sharded residual's) are placed on the streams' token axes
+    alone, each token's mixes whole: never on the split of the features their product contracts, which a
+    head of four mixes could not tile over eight devices."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.hyper_connections import stream_mixes
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    streams = jax.device_put(jnp.ones((2, 3, 4, 16), jnp.bfloat16),
+                             NamedSharding(mesh, PartitionSpec(None, None, None, "tensor")))
+    fn = jax.device_put(jnp.ones((24, 64), jnp.float32), NamedSharding(mesh, PartitionSpec()))
+    mixes = jax.jit(lambda streams, fn: stream_mixes(streams, fn, 1e-6))(streams, fn)
+    assert all(entry is None for entry in jax.typeof(mixes).sharding.spec), jax.typeof(mixes).sharding
 
 
 def test_a_bf16_decoders_gated_head_reads_in_bf16_as_its_layers_sites_do():

@@ -15,9 +15,10 @@ _DOMAIN = "dew.test.program_keys.v1"
 
 
 def _same_program(first, other) -> bool:
-    """Whether two closed programs share identical canonical digest and identical opaque object identities."""
-    d1, o1 = _rime.canonical_parameter_key(first, domain=_DOMAIN)
-    d2, o2 = _rime.canonical_parameter_key(other, domain=_DOMAIN)
+    """Whether two closed programs share identical canonical digest and identical opaque object identities
+    under `own=False` (live device arrays keyed by identity without D2H)."""
+    d1, o1 = _rime.canonical_parameter_key(first, domain=_DOMAIN, own=False)
+    d2, o2 = _rime.canonical_parameter_key(other, domain=_DOMAIN, own=False)
     return d1 == d2 and len(o1) == len(o2) and all(a is b for a, b in zip(o1, o2, strict=True))
 
 
@@ -55,9 +56,15 @@ def test_closed_programs_distinguish_captured_constant_bits_and_refuse_device_ar
         nested(np.zeros((4, 8), np.float32)), "host zeros")
     assert _stated.stated(nested(zeros), "host zeros") != _stated.stated(nested(neg_zeros), "host -0.0")
     live = jnp.zeros((4, 8), jnp.float32)
-    live_neg = jnp.full((4, 8), -0.0, jnp.float32)
+    other_live = jnp.zeros((4, 8), jnp.float32)
     assert _same_program(nested(live), nested(live))
-    assert not _same_program(nested(live), nested(live_neg))
+    assert not _same_program(nested(live), nested(other_live))
+    # `_keys.parameters_key` also enforces `own=False`: equal-valued distinct device captures key apart.
+    prim = nested(live).jaxpr.eqns[0].primitive
+    assert _keys.parameters_key(prim, {"body": nested(live)}) == _keys.parameters_key(
+        prim, {"body": nested(live)})
+    assert _keys.parameters_key(prim, {"body": nested(live)}) != _keys.parameters_key(
+        prim, {"body": nested(other_live)})
     with pytest.raises(_stated.Unestablished):
         _stated.stated(nested(live), "device array")
 

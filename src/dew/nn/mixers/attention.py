@@ -18,6 +18,7 @@ from jax.typing import DTypeLike
 from dew._rime import composites
 from dew.layout import Coordinates
 from dew.mesh import logical_spec
+from dew.nn import attention_rime
 from dew.nn.activations import Gated, logistic
 from dew.nn.attention import (
     AttentionImpl,
@@ -1212,10 +1213,14 @@ class CausalSelfAttention(nn.Module):
                   else (states.astype(jnp.float32) * self.relative_scale).astype(states.dtype))
         if spec.temperature:
             states = self._tuned(states, places)
+        bank = self.relative_bank
+        if decode and shared is None:
+            # A row's keys lie within its slots, a listed read's within its window of them (`_spanned`).
+            bank = bank[:, :spec.band_width(keys, self.ctx.sliding_window if masking.listed else None)]
         if bias is None and shared is None and (masking.listed or (
                 (in_turn or decode) and not self._sows and spec.extent < keys)):
-            return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
-        relative = relative_logits(states, self.relative_bank, query_slots, key_slots)
+            return RelativeTerms(states, bank, query_slots, key_slots)
+        relative = relative_logits(states, bank, query_slots, key_slots)
         return relative if bias is None else bias + relative
 
     @property
@@ -1771,11 +1776,9 @@ class CausalSelfAttention(nn.Module):
         return self._ordinary(masking) and queries * self.qsa.kept_keys <= masking.key.shape[-3]
 
     def _lists(self, masking: _Masking, store: KVStore, metadata: AttentionMetadata | None) -> bool:
-        """Read a single-document cache by spans when planning admits the work list.
-
-        A relative band scores each query near its slot, including a single-token decode.
-        Otherwise the list is for speculative verification or a prompt that fits a tile.
-        """
+        """Read a single-document cache by spans when planning admits the work list: a relative band's every
+        call (its band as wide as a query reads, `band_width`), else speculative verification or a prompt that
+        fits a tile."""
         queries = masking.query.shape[1]
         sinks = self.sinks if not self.projected_sinks else jax.ShapeDtypeStruct(
             masking.query.shape[:3], jnp.float32)
@@ -1784,7 +1787,8 @@ class CausalSelfAttention(nn.Module):
                 and store.tile(masking.query, self.ctx.attn_logit_softcap, sinks) == queries))):
             return False
         ordinary = self._ordinary(masking) and not any(field is not None for field in masking.groups)
-        width = None if self.relative_bias is None else self.relative_bias.extent
+        width = (None if self.relative_bias is None
+                 else self.relative_bias.band_width(store.keys_read, self.ctx.sliding_window))
         return (ordinary and masking.kept is None and not self._sows
                 and (metadata is None or metadata.position_bias is None)
                 and not (self._reads_places or self.ctx.kv_cache.documents)
@@ -1937,7 +1941,9 @@ class CausalSelfAttention(nn.Module):
         if kept is not None:
             return self._kept_read(append.store, query, kept, reads, sinks, gate)
         if listed:
-            band_bias = None if bias is None else bias.band()
+            # A decode step's band in the dtype Rime's launch reads it in, rounded once where it is made.
+            formed = attention_rime.band_dtype(query.dtype, accurate=generation.numerics().accurate)
+            band_bias = None if bias is None else bias.band(formed)
             attention = self._spanned(append.store, query, append.positions, None, self.ctx.sliding_window,
                                       sinks, bias=band_bias)
             if gate is not None:

@@ -733,7 +733,7 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
 def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, prologue: Hook = NO_HOOK,
            out_dtype, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
            gather: tuple | None = None, epilogue: Callable | Hook | None = None,
-           stages: tuple[generation.Choice, ...] = ()) -> jax.Array:
+           stages: tuple[generation.Choice, ...] = (), derived: bool = False) -> jax.Array:
     """Each group's rows of `prologue(lhs)` transposed times its rows of `rhs`: `[groups, depth, width]`
     in `out_dtype`, an empty group's zero, summed as `gemm`'s `precision` asks; without `group_sizes`,
     every row one group, a dense product's (`[1, depth, width]`). A value, as `gemm`'s reverse mode
@@ -746,14 +746,17 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
     `lambda sums: sums.astype(jnp.bfloat16)` into fp32) is the cast pair's values in one launch, its output
     never stored narrow and read back; a `Hook` its function of the sums and its sides' tiles, each side on
     the gradient's `groups`, depth `rows` and width `columns` (`sides.gradient_sides`: an optimizer's state
-    of the matrix updated from its gradient as it is stored)."""
+    of the matrix updated from its gradient as it is stored).
+    `derived`, whether a reverse pass asks for it (a stated reverse's kernel gradient,
+    `GroupedCase.derived`): a derivative Rime's GEMMs do not take is the ordinary product's where a call
+    names Rime; a transposed product asked for of its own, a primal's, refuses as `gemm`'s forward does."""
     if gather is not None and group_sizes is None:
         raise ValueError("gathered rows are a grouped call's")
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     fn, sides = (epilogue.fn, epilogue.sides) if isinstance(epilogue, Hook) else (epilogue, ())
     return _gemm_t(lhs, rhs, group_sizes, prologue.fn, prologue_arrays, prologue_axes, out_dtype=out_dtype,
                    precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather, epilogue=fn,
-                   epilogue_sides=hook_sides.gradient_sides(sides), stages=stages)
+                   epilogue_sides=hook_sides.gradient_sides(sides), stages=stages, derived=derived)
 
 
 def _summed_dtype(epilogue: Callable | None, dtype, lhs, rhs, sides: tuple = (), axes_of: tuple = (),
@@ -788,8 +791,9 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None,
             epilogue: Callable | None = None, epilogue_sides: tuple = ((), ()), summed_as=None,
             stages: tuple[generation.Choice, ...] = (),
-            unreduced: frozenset[str] = frozenset()) -> jax.Array:
-    """Multiply in the joint operand dtype and apply the store after the complete gradient sum."""
+            unreduced: frozenset[str] = frozenset(), derived: bool = False) -> jax.Array:
+    """Multiply in the joint operand dtype and apply the store after the complete gradient sum, a reverse
+    pass's where `derived` (`gemm_t`'s)."""
     from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels.gemm_route import cells_mapped, product_dtype, transposed_hooks
 
@@ -803,7 +807,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     mapped, fallback_units = cells_mapped(
         functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype,
-            precision=precision, interpret_on_cpu=interpret_on_cpu, stages=stages, unreduced=unreduced),
+            precision=precision, interpret_on_cpu=interpret_on_cpu, stages=stages, unreduced=unreduced,
+            derived=derived),
         lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides,
         out_dtype=out_dtype,
         meaning_for=lambda chosen: functools.partial(
@@ -831,7 +836,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                                         tables if tabled else None, out_dtype=out_dtype, hooks=hooks,
                                         interpret=interpret, promoted=product.promoted, dense=dense,
                                         summed_as=summed, epilogue_operands=epilogue_arrays)
-        launch = grouped_matmul.launched(*call, product=product, whole=whole, stages=stages)
+        launch = grouped_matmul.launched(*call, product=product, whole=whole, stages=stages, derived=derived)
         if callable(launch):
             return launch()
         direct = not interpret and not targets.tpu(generation.gpu_target())
@@ -845,7 +850,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             lf, rf, None if dense else s, prologue, pa, prologue_axes,
             out_dtype=out_dtype, precision=precision, interpret_on_cpu=interpret_on_cpu,
             epilogue=epilogue, epilogue_sides=ep, summed_as=summed_as, stages=stages,
-            unreduced=unreduced),
+            unreduced=unreduced, derived=derived),
         portable, dense=dense, prologue=(prologue, prologue_axes), epilogue_axes=epilogue_axes,
         required=bool(grouped_matmul.required(stages)))
     # Its `custom_vmap` dispatch bound by its meaning, so reverse-mode higher orders differentiate `portable`
@@ -1594,7 +1599,8 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
             rows, columns = (dataclasses.replace(each, codes=codes, scales=scales).decoded(decoded).T
                              for each, codes, scales in pairs)
             sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-            return finished(gemm_t(rows, columns, sizes, out_dtype=summed_dtype), values, in_kernel=False)
+            return finished(gemm_t(rows, columns, sizes, out_dtype=summed_dtype, derived=True), values,
+                            in_kernel=False)
 
         # Either route's decoded product a protected span the algebra pass keeps whole (`ScaledPlan`'s).
         return marked(Protected(), decoded_product)
@@ -2254,7 +2260,7 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     tables = plain['tables']
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
                'gather': None if all(table is None for table in tables) else tables,
-               'out_dtype': matrix.dtype}
+               'out_dtype': matrix.dtype, 'derived': True}
     sizes, shared = gradient_groups(matrix, group_sizes, plain)
     # A shared matrix's one group reads no group's side: a prologue of any its rows are formed first.
     by_group = shared and any(GROUPS in axes for axes in prologue_axes)

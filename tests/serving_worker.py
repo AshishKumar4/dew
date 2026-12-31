@@ -14,7 +14,6 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any
 
 from process_support import serve_mode, worker_parser
 
@@ -221,8 +220,9 @@ def mode_pooled_server(args) -> dict:
 
 
 class SlowService:
-    """The pool's coordination client, a process's word that it is ready to go on held until `free` is set, at
-    most a minute, or refused once, and never deleted; `waiting` while this process waits for any one's."""
+    """The client a pool's wait for its first ready process goes through (`dew._coordination.ready_through`),
+    a process's word that it is ready to go on held until `free` is set, at most a minute, or refused once,
+    and never deleted; `waiting` while this process waits for any one's."""
 
     def __init__(self, client) -> None:
         self.client, self.free = client, threading.Event()
@@ -262,9 +262,9 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     (`meanwhile`); and whether the service's refusal is the run's failure, and through it the next request's,
     taken as well (`refused`), and heard by the last process, its read held still (`heard`)."""
     import jax
-    from jax._src import distributed
     from jax.experimental.multihost_utils import sync_global_devices
 
+    from dew import _coordination
     from dew._coordination import PeerFailure
 
     rank, last = jax.process_index(), jax.process_count() - 1
@@ -284,8 +284,7 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
         except PeerFailure:
             return {"heard": True}
         return {"heard": False}
-    state: Any = distributed.global_state
-    service, writers = SlowService(state.client), list[int]()
+    service, writers = SlowService(_coordination._client()), list[int]()
     found: dict[str, bool] = {}
     tickets: list[Future] = []
 
@@ -331,14 +330,16 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     late = threading.Timer(180, end)
     late.daemon = True
     late.start()
-    state.client = service
     submitting.start()
-    try:
-        server.run()
-    except RuntimeError as failure:
-        failed = failure
-    finally:
-        state.client = service.client
+    # The server's waits for a ready process go through the slow service, every other agreement and JAX's
+    # client as they are: JAX's cache votes number their rounds by its client
+    # (`jax._src.compiler._Occurrences`), which, swapped on this process alone, would count its next vote on a
+    # program from one here and on from the last at its peers, each waiting for the other's.
+    with _coordination.ready_through(service):
+        try:
+            server.run()
+        except RuntimeError as failure:
+            failed = failure
     submitting.join()
     late.cancel()
     end()

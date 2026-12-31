@@ -237,27 +237,34 @@ def without_admission() -> Iterator[None]:
 
 
 type OrderKey = tuple[int, str, str]
-"""Cross-rank identical priority key ordering concurrent collective streams `(priority, stream, tag)`."""
+"""Cross-rank identical priority key ordering concurrent collective streams `(priority, stream, tag)`, a
+step's own at priority 0."""
+
+
+def _ordered_behind(order_key: OrderKey) -> bool:
+    """Whether the collective compile of `order_key` is one behind the steps."""
+    return order_key[0] > 0
 
 
 class AgreeAll(Protocol):
-    """Cross-rank 3-bit vote returning `(all_acquired, all_fits_committed, any_cancelled)`."""
+    """Cross-rank 4-bit vote returning `(all_acquired, all_fits_committed, any_cancelled, any_waited)`."""
 
     def __call__(self, phase: str, *, acquired: bool, fits_committed: bool,
-                 cancelled: bool = False) -> tuple[bool, bool, bool]: ...
+                 cancelled: bool = False, waited: bool = False) -> tuple[bool, bool, bool, bool]: ...
 
 
 def _agree_all(phase: str, *, acquired: bool, fits_committed: bool,
-               cancelled: bool = False) -> tuple[bool, bool, bool]:
+               cancelled: bool = False, waited: bool = False) -> tuple[bool, bool, bool, bool]:
     from dew._coordination import agreed_values, participants
 
     if len(participants()) <= 1:
-        return acquired, fits_committed, cancelled
-    _, votes = agreed_values(phase, lambda: (acquired, fits_committed, cancelled),
-                             lambda triple: [triple[0], triple[1], triple[2]])
+        return acquired, fits_committed, cancelled, waited
+    _, votes = agreed_values(phase, lambda: (acquired, fits_committed, cancelled, waited),
+                             lambda vote: [*vote])
     return (all(isinstance(vote, list) and bool(vote[0]) for vote in votes),
             all(isinstance(vote, list) and bool(vote[1]) for vote in votes),
-            any(isinstance(vote, list) and bool(vote[2]) for vote in votes))
+            any(isinstance(vote, list) and bool(vote[2]) for vote in votes),
+            any(isinstance(vote, list) and bool(vote[3]) for vote in votes))
 
 
 def _collective_admit_stream(order_key: OrderKey) -> str:
@@ -270,19 +277,20 @@ def _collective_admit_stream(order_key: OrderKey) -> str:
 def _collective_vote(
     order_key: OrderKey, *, peers: tuple[int, ...] | None, agree_all: AgreeAll | None = None,
 ) -> AgreeAll:
-    """Build a rank-scoped, stream-isolated 3-bit vote for `CompileSlots.acquire_collective`."""
+    """Build a rank-scoped, stream-isolated 4-bit vote for `CompileSlots.acquire_collective`."""
     voter = _agree_all if agree_all is None else agree_all
     admit_stream = "" if agree_all is not None else _collective_admit_stream(order_key)
 
     def vote(phase: str, *, acquired: bool, fits_committed: bool,
-             cancelled: bool = False) -> tuple[bool, bool, bool]:
+             cancelled: bool = False, waited: bool = False) -> tuple[bool, bool, bool, bool]:
         if peers is not None and len(peers) <= 1:
-            return acquired, fits_committed, cancelled
+            return acquired, fits_committed, cancelled, waited
         from dew._coordination import agreeing_apart, within
 
         with (contextlib.nullcontext() if peers is None else within(peers),
               agreeing_apart(admit_stream) if admit_stream else contextlib.nullcontext()):
-            return voter(phase, acquired=acquired, fits_committed=fits_committed, cancelled=cancelled)
+            return voter(phase, acquired=acquired, fits_committed=fits_committed, cancelled=cancelled,
+                         waited=waited)
 
     return vote
 
@@ -373,15 +381,38 @@ def forcing_collective() -> bool:
     return active is not None and active.force_collective
 
 
+@dataclasses.dataclass(eq=False)
+class _Pending:
+    """A collective compile waiting for its admission on this process (`CompileSlots.acquire_collective`):
+    its place among them, its host RAM, what it leaves for a step where it runs behind the steps, whether it
+    is a step's own by its order or by the processes' vote, and whether every process has the room and the
+    slot for it as far as this one knows."""
+
+    order_key: OrderKey
+    need: int
+    leaves: Behind | None
+    stepped: bool
+    eligible: bool = True
+
+    def waited(self) -> bool:
+        """Whether a step waits for it."""
+        return self.stepped or (self.leaves is not None and self.leaves.awaited)
+
+
 class CompileSlots:
     """Single owner of this process's compile CPU slots and host-RAM reservations.
 
-    Every compile — foreground, background (`behind`), and multi-process (`collective`) — obeys both the CPU
-    slot cap (`_active() < _slots`) and conservative whole host-RAM reservations (`_fits_memory(need)`), with
-    a lone compile (`_active() == 0`) always admitted. Callers launching asynchronous collective compiles
-    (`begun.compiling`, `engine.compiled_behind`) hand off an admitted `SlotTicket` before XLA runs so no
-    two ranks can admit conflicting collective jobs in opposite order. Queued speculative (`behind` +
-    `_CANCELLED`) compiles abort cleanly via `Skipped` before entering XLA when cancelled.
+    A compile a step waits on, of one process or several, counts its own kind alone against the CPU slots:
+    one behind the steps (`behind`, or a collective one ordered behind them) is never preempted and holds no
+    slot from it, or a step would wait out work no one asked for on a host of one slot. One behind the steps
+    waits for both kinds, until a step waits on it (`Behind.awaited`), and is a step's own from then on. The
+    host-RAM reservations count every compile of either kind (`_fits_memory(need)`), and a lone one
+    (`_active() == 0`) is always admitted.
+
+    Callers launching asynchronous collective compiles (`begun.compiling`, `engine.compiled_behind`) hand off
+    an admitted `SlotTicket` before XLA runs so no two ranks can admit conflicting collective jobs in opposite
+    order. Queued speculative (`behind` + `_CANCELLED`) compiles abort cleanly via `Skipped` before entering
+    XLA when cancelled.
     """
 
     def __init__(
@@ -398,7 +429,7 @@ class CompileSlots:
         self._reserved = 0
         self._tentative_active = 0
         self._tentative_reserved = 0
-        self._pending_collective: dict[int, tuple[OrderKey, int, bool]] = {}
+        self._pending_collective: dict[int, _Pending] = {}
         self._pending_id = itertools.count()
 
     def slot_limit(self) -> int:
@@ -410,6 +441,10 @@ class CompileSlots:
 
     def _active(self) -> int:
         return self._waited + self._behind
+
+    def _slots_taken(self, *, behind: bool) -> int:
+        """The slots held from a compile behind the steps (every one) or one a step waits on (its kind's)."""
+        return self._active() if behind else self._waited
 
     def _total_active(self) -> int:
         return self._waited + self._behind + self._tentative_active
@@ -455,27 +490,28 @@ class CompileSlots:
     def _fits_memory(self, need: int) -> bool:
         return self._fits_budget_locked(self._reserved, need)
 
-    def _fits_committed(self, need: int) -> bool:
+    def _fits_committed(self, need: int, *, behind: bool) -> bool:
         self._ensure_slots_locked()
-        return self._active() == 0 or (self._active() < self._slots and self._fits_memory(need))
+        return self._active() == 0 or (
+            self._slots_taken(behind=behind) < self._slots and self._fits_memory(need))
 
-    def _fits_with_tentative(self, need: int) -> bool:
+    def _fits_with_tentative(self, need: int, *, behind: bool) -> bool:
         self._ensure_slots_locked()
-        total_active = self._total_active()
-        if total_active == 0:
+        if self._total_active() == 0:
             return True
-        if total_active >= self._slots:
+        if self._slots_taken(behind=behind) + self._tentative_active >= self._slots:
             return False
         return self._fits_budget_locked(self._total_reserved(), need)
 
-    def _ordered_ready(self, need: int, order_key: OrderKey) -> bool:
-        if not self._fits_with_tentative(need):
+    def _ordered_ready(self, pending: _Pending) -> bool:
+        if not self._fits_with_tentative(pending.need, behind=not pending.waited()):
             return False
         # Yield only to a globally eligible higher-priority pending collective that fits committed work, so a
         # large job blocked on any peer never head-of-line blocks a smaller job that fits on every rank.
         return not any(
-            eligible and other_key < order_key and self._fits_committed(other_need)
-            for other_key, other_need, eligible in self._pending_collective.values()
+            other.eligible and other.order_key < pending.order_key
+            and self._fits_committed(other.need, behind=not other.waited())
+            for other in self._pending_collective.values()
         )
 
     def _drop_tentative_locked(self, need: int) -> None:
@@ -483,14 +519,17 @@ class CompileSlots:
         self._tentative_reserved = max(0, self._tentative_reserved - need)
         self._reset_wave_if_idle_locked()
 
-    def _commit_tentative_locked(self, need: int, token: int) -> SlotTicket:
+    def _commit_tentative_locked(self, need: int, token: int, *, behind: bool) -> SlotTicket:
         """Promote a tentative collective reservation to committed (`_CHANGED` held)."""
         self._tentative_active -= 1
         self._tentative_reserved = max(0, self._tentative_reserved - need)
-        self._waited += 1
+        if behind:
+            self._behind += 1
+        else:
+            self._waited += 1
         self._reserved += need
         self._pending_collective.pop(token, None)
-        ticket = SlotTicket(self, need, behind=False)
+        ticket = SlotTicket(self, need, behind=behind)
         _woken()
         return ticket
 
@@ -502,12 +541,15 @@ class CompileSlots:
     ) -> SlotTicket:
         """Admit any collective compile (foreground or background, first or later phase) across all
         participating ranks via globally-eligible priority-ordered two-phase commit with rank-agreed
-        pre-XLA cancellation."""
+        pre-XLA cancellation. One ordered behind the steps is a step's own once a step waits on what it leaves
+        (`Behind.awaited`), as a step of every process comes to, each in its own time: a process whose own is
+        yet to hears of a peer's as they vote, so all count the slot it takes alike."""
         need = max(0, reserved)
+        pending = _Pending(order_key, need, _BEHIND.get(), stepped=not _ordered_behind(order_key))
         with interrupts_held(), _CHANGED:
             self._ensure_slots_locked()
             token = next(self._pending_id)
-            self._pending_collective[token] = (order_key, need, True)
+            self._pending_collective[token] = pending
             if replace is not None:
                 replace._release_locked()
             _woken()
@@ -516,17 +558,18 @@ class CompileSlots:
         try:
             while True:
                 with interrupts_held(), _CHANGED:
-                    stopped = cancelled is not None and cancelled()
-                    fits_committed = self._fits_committed(need)
-                    if not stopped and self._ordered_ready(need, order_key):
+                    stopped, awaited = cancelled is not None and cancelled(), pending.waited()
+                    fits_committed = self._fits_committed(need, behind=not awaited)
+                    if not stopped and self._ordered_ready(pending):
                         self._anchor_wave_locked()
                         self._tentative_active += 1
                         self._tentative_reserved += need
                         _woken()
                         tentative = True
-                all_acquired, all_fits_committed, any_cancelled = vote(
+                all_acquired, all_fits_committed, any_cancelled, any_waited = vote(
                     "collective compile admission", acquired=tentative,
-                    fits_committed=fits_committed, cancelled=stopped)
+                    fits_committed=fits_committed, cancelled=stopped, waited=awaited)
+                pending.stepped |= any_waited
                 if any_cancelled:
                     raise Skipped
                 if all_acquired:
@@ -534,7 +577,8 @@ class CompileSlots:
                     with interrupts_held():
                         with _CHANGED:
                             tentative = False
-                            committed_ticket = self._commit_tentative_locked(need, token)
+                            committed_ticket = self._commit_tentative_locked(
+                                need, token, behind=not pending.stepped)
                         if on_commit is not None:
                             on_commit(committed_ticket)
                     break
@@ -544,26 +588,28 @@ class CompileSlots:
                         self._drop_tentative_locked(need)
                         tentative = False
                     if not all_fits_committed:
-                        self._pending_collective[token] = (order_key, need, False)
+                        pending.eligible = False
                     _woken()
                 if not all_fits_committed:
                     with interrupts_held(), _CHANGED:
-                        if not self._fits_committed(need) and not (cancelled is not None and cancelled()):
-                            _waited_for(lambda: self._fits_committed(need)
+                        if not (self._fits_committed(need, behind=not pending.waited())
+                                or (cancelled is not None and cancelled())):
+                            _waited_for(lambda: self._fits_committed(need, behind=not pending.waited())
                                         or (cancelled is not None and cancelled()))
                 elif not acquired_here:
                     with interrupts_held(), _CHANGED:
                         _waited_for(
-                            lambda: self._ordered_ready(need, order_key)
-                            or not self._fits_committed(need)
+                            lambda: self._ordered_ready(pending)
+                            or not self._fits_committed(need, behind=not pending.waited())
                             or (cancelled is not None and cancelled()))
-                _, _, retry_cancelled = vote(
+                _, _, retry_cancelled, any_waited = vote(
                     "collective compile retry", acquired=True, fits_committed=True,
-                    cancelled=cancelled is not None and cancelled())
+                    cancelled=cancelled is not None and cancelled(), waited=pending.waited())
+                pending.stepped |= any_waited
                 if retry_cancelled:
                     raise Skipped
                 with interrupts_held(), _CHANGED:
-                    self._pending_collective[token] = (order_key, need, True)
+                    pending.eligible = True
                     _woken()
         except BaseException:
             if committed_ticket is not None:
@@ -629,7 +675,7 @@ class CompileSlots:
                 if leaves is not None:
                     _waited_for(lambda: leaves.awaited
                                 or (cancelled is not None and cancelled.stopped)
-                                or (self._waiting == 0 and self._fits_with_tentative(need)))
+                                or (self._waiting == 0 and self._fits_with_tentative(need, behind=True)))
                     if not leaves.awaited and cancelled is not None and cancelled.stopped:
                         raise Skipped
                 behind_flag = leaves is not None and not leaves.awaited
@@ -640,7 +686,7 @@ class CompileSlots:
                     else:
                         self._waiting += 1
                         try:
-                            _waited_for(lambda: self._fits_with_tentative(need))
+                            _waited_for(lambda: self._fits_with_tentative(need, behind=False))
                         finally:
                             self._waiting -= 1
                         self._anchor_wave_locked()

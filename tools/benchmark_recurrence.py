@@ -44,6 +44,7 @@ table); forward plus backward is counted as three times the forward.
 """
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import importlib
@@ -705,17 +706,29 @@ def _by_kernel(calls: list[dict[str, float]], count: int | None = None) -> dict[
     return {name: total / count for name, total in sorted(totals.items(), key=lambda item: -item[1])}
 
 
+def _forms(row: dict) -> str | None:
+    """The forms a row's arm computed under: a JAX arm's (`--forms`; a receipt from before the flag, the fast
+    ones), none for a Torch arm, whose kernels compute their own numbers whatever the run's forms."""
+    return None if row['arm'] in TORCH_ARMS else row.get('forms', 'fast')
+
+
 def markdown(rows: list[dict], sha: str) -> list[str]:
-    """One row a shape: each arm's forward and forward plus backward in ms and their MFU."""
+    """One row a shape and the forms its JAX arms computed under: each arm's forward and forward plus
+    backward in ms and their MFU, the Torch arms' measured beside every forms' JAX arms, marked as theirs."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
     from dew.nn.kernels.generation import gpu_target
 
     lines = []
-    runs = sorted({(row['shape'], row['length'], row['device']) for row in rows if row['shape'] in SHAPES})
-    for name, length, device in runs:
-        # The last measurement of each arm at this shape, length and device.
-        found = {row['arm']: row for row in rows
-                 if (row['shape'], row['length'], row['device']) == (name, length, device)}
+    measured = [row for row in rows if row['shape'] in SHAPES]
+    runs = []
+    for geometry in sorted({(row['shape'], row['length'], row['device']) for row in measured}):
+        here = [row for row in measured if (row['shape'], row['length'], row['device']) == geometry]
+        # A board each forms its JAX arms ran under; one of the Torch arms alone where none did.
+        boards: list[str | None] = [*sorted({named for row in here if (named := _forms(row)) is not None})]
+        runs += [(*geometry, forms, here) for forms in boards or [None]]
+    for name, length, device, forms, here in runs:
+        # The last measurement of each arm at this shape, length, device and forms, a Torch arm's at any.
+        found = {row['arm']: row for row in here if _forms(row) in (forms, None)}
         shape = dataclasses.replace(SHAPES[name], length=length)
         peak = gpu_target(device).bf16_peak
         work = flops(shape)
@@ -734,10 +747,13 @@ def markdown(rows: list[dict], sha: str) -> list[str]:
                 parts.append('n/a' if ms is None else f"{ms:.3f}{mfu}")
                 mb = row.get(key.replace('_ms', '_peak_mb'))
                 peaks.append('n/a' if mb is None else f"{mb:.0f}")
-            cells.append(f"{arm} {parts[0]} / {parts[1]} ({peaks[0]} / {peaks[1]} MB)")
-        lines.append(f"- **Recurrence scoreboard, {name}** ({shape.kind}, B={shape.batch} T={shape.length} "
-                     f"Hk={shape.key_heads} Hv={shape.value_heads} K={shape.key_width} V={shape.value_width} "
-                     f"C={shape.chunk}, bf16) · {device} · {datetime.date.today().isoformat()} · `{sha}` · "
+            torch = ' (Torch, its own numbers)' if arm in TORCH_ARMS else ''
+            cells.append(f"{arm}{torch} {parts[0]} / {parts[1]} ({peaks[0]} / {peaks[1]} MB)")
+        board = f"{forms} forms" if forms is not None else "Torch arms alone"
+        lines.append(f"- **Recurrence scoreboard, {name}, {board}** ({shape.kind}, B={shape.batch} "
+                     f"T={shape.length} Hk={shape.key_heads} Hv={shape.value_heads} K={shape.key_width} "
+                     f"V={shape.value_width} C={shape.chunk}, bf16) · {device} · "
+                     f"{datetime.date.today().isoformat()} · `{sha}` · "
                      f"fwd / fwd+bwd ms (MFU of {flops(shape) / 1e9:.1f} GFLOP fwd at the bf16 peak; peak "
                      f"memory MB): "
                      + '; '.join(cells))
@@ -756,7 +772,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--out', help='append JSON lines here as well as printing them')
     parser.add_argument('--sha', default='unknown')
     parser.add_argument('--length', type=int, help="every shape's tokens, for a smoke run of the tool")
+    parser.add_argument('--forms', choices=('fast', 'accurate'), default='fast',
+                        help="jax mode: the run's forms its arms compute under (`Numerics.forms`)")
     args = parser.parse_args(argv)
+    if args.forms != 'fast' and args.mode != 'jax':
+        parser.error("--forms sets the JAX arms' forms; the torch arms run their own kernels' numbers")
     if args.mode == 'row':
         rows = [json.loads(line) for line in Path(args.runs).read_text().splitlines() if line.strip()]
         print('\n'.join(markdown(rows, args.sha)))
@@ -775,7 +795,8 @@ def main(argv: list[str] | None = None) -> None:
             command = [sys.executable, __file__, args.mode, '--shape', name, '--arm', arm, '--warmup',
                        str(args.warmup), '--repeats', str(args.repeats), '--sha', args.sha,
                        *(['--out', args.out] if args.out else []),
-                       *(['--length', str(args.length)] if args.length is not None else [])]
+                       *(['--length', str(args.length)] if args.length is not None else []),
+                       *(['--forms', args.forms] if args.mode == 'jax' else [])]
             ended = subprocess.run(command, check=False)
             if ended.returncode:
                 failed.append(f"{name} {arm} (exit {ended.returncode})")
@@ -784,9 +805,16 @@ def main(argv: list[str] | None = None) -> None:
         shape = SHAPES[name] if args.length is None else dataclasses.replace(SHAPES[name], length=args.length)
         if args.mode == 'jax':
             import jax
-            found = jax_arms(name, shape, args.warmup, args.repeats, arm)
+
+            from dew.nn.kernels import generation
+            from dew.nn.numerics import Numerics
+
+            # The accurate forms declared around its arms' compiles and calls; the fast ones the default.
+            with (generation.run_precision(Numerics(forms='accurate')) if args.forms == 'accurate'
+                  else contextlib.nullcontext()):
+                found = jax_arms(name, shape, args.warmup, args.repeats, arm)
             for row in found:
-                row['device'] = jax.devices()[0].device_kind
+                row.update(device=jax.devices()[0].device_kind, forms=args.forms)
         else:
             found = [torch_arm(name, shape, arm, args.warmup, args.repeats)]
         for row in found:

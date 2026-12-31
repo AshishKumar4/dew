@@ -1226,7 +1226,9 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     keeps an
     fp32 product whole at 'highest' whatever the forms (`rounds_products`), the ports, whose fp32 products
     are TF32 where Triton runs them, take no fp32 call there (off a GPU they interpret, exact under any
-    declaration), and the template takes none under an algorithm that narrows its
+    declaration), Rime's rated scan one under the accurate forms alone, whose products its launches
+    multiply in IEEE fp32 (`recurrence_chunk.rime_launched`), and the template takes none under an algorithm
+    that narrows its
     operands, each handing the call to XLA, which computes the declaration; a dilated depthwise
     convolution's exact forms take a declaration of exact products alone, not one narrowing the operands;
     and Muon's iteration multiplies in its fast forms in bfloat16 for a 16-bit compute dtype
@@ -1266,12 +1268,17 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
         assert recurrence_chunk.fast_rounding(jnp.bfloat16)
     with generation.run_precision(Numerics("32-true", forms="accurate", matmul="default")):
         assert not recurrence_chunk.fast_rounding(jnp.bfloat16)
-        # Where CUDA Triton runs the ports (and Rime's launches), their fp32 products are TF32; off one they
-        # interpret (Rime's lower to their meaning), exact under any declaration (`_port_precision`).
+        # Where CUDA Triton runs the ports (and Rime's delta rule's launches), their fp32 products are TF32;
+        # off one they interpret, exact under any declaration (`_port_precision`). Rime's rated scan
+        # launches at fp32 under these forms, multiplying in IEEE fp32 (`rime_launched`).
         with generation.assumed("sm90"):
-            assert not any(admits(supports, np.float32) for supports in ports)
+            assert not any(admits(supports, np.float32) for supports in ports[:2])
+            assert admits(recurrence_chunk.RIME_SCAN_SUPPORTS, np.float32)
             assert all(admits(supports, jnp.bfloat16) for supports in ports)
         assert generation.cuda_at_least(8, 0) or all(admits(supports, np.float32) for supports in ports)
+    with generation.run_precision(Numerics("32-true", forms="accurate", matmul="TF32_TF32_F32")):
+        # A declared algorithm narrowing the fp32 products Rime's accurate launches multiply whole.
+        assert not admits(recurrence_chunk.RIME_SCAN_SUPPORTS, jnp.bfloat16)
     with generation.run_precision(Numerics("32-true", matmul="TF32_TF32_F32")):
         assert reference_only(query, None, None, force_fp32_for_softmax=True)
     # The TPU scan and Rime's selective walk widen a 16-bit call's operands and multiply them in fp32,

@@ -1434,7 +1434,8 @@ class KVStore:
             owner = sources.within + group % (sources.groups // ways) * size
         # Each row's furthest key made outside the map, within which no loop over layers finds it (`hoisted`).
         reach = attention_rime.furthest(spans.end)
-        band = None if bias is None else (bias.values.astype(jnp.float32), bias.origins.astype(jnp.int32))
+        formed = attention_rime.band_dtype(query.dtype, accurate=generation.numerics().accurate)
+        band = None if bias is None else (bias.values.astype(formed), bias.origins.astype(jnp.int32))
         walks = self.walks(query.shape[1], window)
 
         def local(query, key, value, spans, reach, owner, sinks, band, scales, carried):

@@ -494,48 +494,51 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
 
     finished, signal_end = os.pipe()
     reader = threading.Thread(target=console.relay, args=(done.stdout, finished))
-    reader.start()
-    # Told by the kernel as pytest itself ends, whoever reaps it and whatever it leaves running.
-    leader, ended = os.pidfd_open(done.pid), list[float]()
+    ended: list[float] = []
 
-    def leader_ended() -> None:
+    def leader_ended(leader: int) -> None:
+        """Told by the kernel as pytest itself ends, whoever reaps it and whatever it leaves running, or as
+        the run is `finished`: one that outlives its kill may never end."""
         poller = select.poll()
         poller.register(leader, select.POLLIN)
-        poller.poll()
-        ended.append(time.time())
+        poller.register(finished, 0)
+        if leader in dict(poller.poll()):
+            ended.append(time.time())
 
-    watcher = threading.Thread(target=leader_ended, daemon=True)
-    watcher.start()
     expired, dump, spent = False, "", 0.0
-    try:
-        watcher.join(deadline)
-        expired = watcher.is_alive()
-        # pytest as it stands at its deadline, before the interrupt below: its threads' activity, every
-        # thread's stack and the host it stood on (`stalls.stood`), read within its grace, so a stalled
-        # task's whole stop stays inside armada's own timeout (`SETTLE`'s sum).
-        if expired:
-            reading = time.monotonic()
-            dump = ci.stalls.stood(pid, spy, ci.host.state)
-            spent = time.monotonic() - reading
-    finally:
-        # Keep draining through ^C and group shutdown, even if the supervisor itself is interrupted.
+    with contextlib.ExitStack() as held:
+        held.callback(done.stdout.close)
+        held.callback(os.close, finished)
+        reader.start()
+        held.callback(reader.join)
         try:
-            left = ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
-                                        interrupt=signal.SIGINT, settle=ci.SETTLE)
-            if done.returncode is not None:
-                watcher.join()
-                os.close(leader)
+            leader = os.pidfd_open(done.pid)
+            held.callback(os.close, leader)
+            watcher = threading.Thread(target=leader_ended, args=(leader,))
+            watcher.start()
+            held.callback(watcher.join)
+            watcher.join(deadline)
+            expired = watcher.is_alive()
+            # pytest as it stands at its deadline, before the interrupt below: its threads' activity, every
+            # thread's stack and the host it stood on (`stalls.stood`), read within its grace, so a stalled
+            # task's whole stop stays inside armada's own timeout (`SETTLE`'s sum).
+            if expired:
+                reading = time.monotonic()
+                dump = ci.stalls.stood(pid, spy, ci.host.state)
+                spent = time.monotonic() - reading
         finally:
-            os.close(signal_end)
-            reader.join()
-            os.close(finished)
-            done.stdout.close()
+            # Keep draining through ^C and group shutdown, even if the supervisor itself is interrupted.
+            try:
+                left = ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
+                                            interrupt=signal.SIGINT, settle=ci.SETTLE)
+            finally:
+                os.close(signal_end)
     if left:
         message = f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL"
         dump += f"\n{message}"
         console.say(message)
     return (done.returncode, console.output.decode(errors="replace"), expired, dump, bool(left),
-            ended[0] if done.returncode is not None else None)
+            ended[0] if ended else None)
 
 
 def evidence_name(python: str, tests: list[str], group: str) -> str:
