@@ -117,8 +117,10 @@ def test_a_mixture_trained_quantized_launches_no_plain_product_of_its_experts():
     with generation.chosen(grouped_matmul="xla"):
         assert traced(Quantization().apply(layer)) == (set(), 3)
     with generation.chosen(grouped_matmul="rime"):
-        with pytest.raises(KernelRefused):
+        with pytest.raises(KernelRefused) as refused:
             traced(Quantization().apply(layer))
+        assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
+            generation.Choice.GROUPED_MATMUL.value, "rime", "quantization_rule")
         # The layer's own implementation names XLA's over the run's choice.
         assert traced(Quantization().apply(_layer(implementation="xla"))) == (set(), 3)
 
