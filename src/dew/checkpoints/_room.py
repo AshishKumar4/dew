@@ -51,12 +51,14 @@ from etils import epath
 from dew._coordination import (
     PeerFailure,
     agreed,
+    agreed_values,
     broadcast_from_process_zero,
     by_rank,
     from_every_process,
     participants,
 )
 from dew._interrupts import HEARD, interrupts_firm, interrupts_held, interrupts_let
+from dew._records import JSON, integer, listed
 from dew._waits import Notice
 from dew.checkpoints._payloads import RESUME
 from dew.checkpoints._step_files import FROZEN_STORE
@@ -171,8 +173,8 @@ def faulted(error: BaseException, seam: bool, room: Callable[[], tuple[int, int,
     filesystem, a deadline's `TimeoutError`), or a failure a storage seam raised (`seam`: a writer's wait for
     its write, TensorStore's and Orbax's wrappings of its status; an upkeep's deletion or listing, a bucket's
     transport), where no code of the program's runs, that no bug raises (`BUGS`); None for any other, the
-    save's own refusal or its code's failure, the program's own run within the save among them (a retention
-    predicate, `Keep.where`; the review of row 21655's fix: one raising was skipped as a storage fault)."""
+    save's own refusal or its code's failure. The program's own code a save runs (a retention predicate,
+    `Keep.where`) is judged where it runs, whatever it raises (`agreed_fault`'s `program`)."""
     if short(error, room, size):
         return "room"
     if any(isinstance(cause, OSError) for cause in _causes(error)):
@@ -218,19 +220,21 @@ class Fault(NamedTuple):
 
 
 def agreed_fault(checkpoints: Checkpoints, error: BaseException | None, size: int, seam: bool = True,
-                 directory: str | None = None) -> Fault | None:
+                 directory: str | None = None, program: bool = False) -> Fault | None:
     """The storage fault (`faulted`) of a save of `size` bytes in `directory` (the checkpoints' own where
     none is named) where any process's save failed on one, every process told alike, with what each failed
     on (`Fault`); None where every process saved. An error of any other kind, this process's or a peer's, is
     raised on every process, a peer's as `PeerFailure`. A peer's failure this process's commit ended on
     (`_commits`) is the peer's to say. `seam` is whether this process's failure came from a storage seam
-    (`faulted`)."""
+    (`faulted`); `program`, whether the program's own code raised it within the save, which no storage fault
+    is, whatever it raised (the review of row 21655's fix: a retention predicate's `FileNotFoundError` was
+    skipped as one)."""
     where = directory or checkpoints.directory
     if error is None or isinstance(error, PeerFailure):
         verdict = None
     else:
         room = probed(lambda: checkpoints._room.held(where), where)
-        verdict = faulted(error, seam, room, size) or "other"
+        verdict = "other" if program else faulted(error, seam, room, size) or "other"
     said = None if error is None or verdict is None else [f"{type(error).__name__}: {error}"[:2000],
                                                           remedy(error)]
     told = by_rank(from_every_process([verdict, said]))
@@ -422,7 +426,7 @@ def skip(checkpoints: Checkpoints, step: int, size: int, fault: Fault, say: Call
     cause, fix = fault.told[rank]
     checkpoints.skips.append(CheckpointSkipped(checkpoints.directory, step, size, cause,
                                                tuple(sorted(fault.told)), fix))
-    checkpoints._lacking.add(step)
+    checkpoints._lacking[step] = fault.room
     held = (f"finds {checkpoints.directory} full ({_free(checkpoints)} bytes free of the {size} it needs)"
             if fault.room else f"could not be written to {checkpoints.directory} {fault.said()}")
     say(f"The checkpoint of step {step} {held}: skipped, the last known-good step as it was, and the run "
@@ -444,8 +448,7 @@ def written(checkpoints: Checkpoints, step: int, write: Callable[[], None], *, f
     never takes writes the run's `local` copy, where it keeps one, before its storage's own failure is raised
     (`unsaved`)."""
     landed(checkpoints, say)
-    fault = attempted(checkpoints, step, write, landed=final or (
-        fell_short(checkpoints) and bool(older_steps(checkpoints))))
+    fault = attempted(checkpoints, step, write, landed=final or fell_short(checkpoints))
     if fault is None:
         return True
     deleting = pruned(checkpoints, checkpoints._writing, say)
@@ -490,7 +493,7 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     where any process's storage failed it (`agreed_fault`; `Checkpoints._writing`, which the save counts as
     it writes, the bytes a want of room is judged by), the attempt then forgotten and what it left cleared
     (`recovered`); any other failure raised."""
-    failed, stored, seam = None, True, False
+    failed, stored, seam, program = None, True, False, False
     # This attempt meets the save's failures, a pinned-host save's landing in place among them (`save`).
     checkpoints._attempting = step
     try:
@@ -498,7 +501,7 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     except Exception as failure:
         # A storage write's failure (`Checkpoints._storage`) where the save had reached one, else the save's
         # own refusal, a fault of storage only where an `OSError` says so (`faulted`).
-        failed, stored, seam = failure, checkpoints._storing, checkpoints._seam
+        failed, stored, seam, program = failure, checkpoints._storing, checkpoints._seam, checkpoints._program
     else:
         if landed:
             try:
@@ -507,7 +510,7 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
                 failed, seam = failure, True
     finally:
         checkpoints._attempting = None
-    fault = agreed_fault(checkpoints, failed, checkpoints._writing if stored else 0, seam)
+    fault = agreed_fault(checkpoints, failed, checkpoints._writing if stored else 0, seam, program=program)
     if fault is not None:
         checkpoints._unlanded = None
         checkpoints._staged.pop(step, None)
@@ -524,37 +527,76 @@ def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> I
     while the directory's stated room lacks a save of `size` bytes beside `MARGIN` (deleting nothing where it
     holds them already, the save short for another cause): what the save stores, encoded, only its write
     states, so the caller tries it after each deletion (`written`). Never that step or a newer one, nor the
-    frozen store the steps share. Process 0 decides, and deletes each by its owner (`by_owner`); every
-    process's writer then lists what stands, agreed, so a listing one process fails ends every process
-    alike, none going on to a save its peer never meets."""
+    frozen store the steps share. Process 0 lists and decides (`steps_standing`), and deletes each by its
+    owner (`by_owner`); every process's writer then lists what stands, agreed, so a listing one process fails
+    ends every process alike, none going on to a save its peer never meets."""
     deletion_settled(checkpoints)
-    good = checkpoints._newest(RESUME, None)
-    for step in older_steps(checkpoints):
+    standing = steps_standing(checkpoints)
+    for step in standing.older:
         if broadcast_from_process_zero(jax.process_index() == 0 and holds(checkpoints, size)):
             return
         by_owner("a step deleted for room", epath.Path(checkpoints.path(step)).rmtree)
         agreed("the steps standing past a deletion for room", checkpoints._open().reload)
         checkpoints._committed.pop(step, None)
         checkpoints._metadata = None
-        say(f"The checkpoint of step {step}, older than the last known-good step {good}, is deleted for room "
-            f"in {checkpoints.directory}")
+        say(f"The checkpoint of step {step}, older than the last known-good step {standing.good}, is deleted "
+            f"for room in {checkpoints.directory}")
         yield step
 
 
 def fell_short(checkpoints: Checkpoints) -> bool:
-    """Whether the newest save the checkpoints settled was skipped for room (`Checkpoints._lacking`), no step
-    past it committed since."""
-    if not checkpoints._lacking:
+    """Whether the newest save the checkpoints settled was skipped for want of room (`Checkpoints._lacking`;
+    no other fault), no step past it committed since, and older steps stand to make room from
+    (`steps_standing`): the next save then lands within its attempt, where a want of room is known. A listing
+    its storage fails is said (`maintained`) and read as none, the save meeting its storage itself
+    (`attempted`; the review of row 21655's fix: every skip counted, and each rank listed the directory
+    alone)."""
+    short = [step for step, room in checkpoints._lacking.items() if room]
+    if not short:
         return False
-    newest = checkpoints._newest(None, None)
-    return newest is None or max(checkpoints._lacking) > newest
+    try:
+        standing = steps_standing(checkpoints)
+    except Exception as unread:
+        maintained(checkpoints, "a listing of the steps standing", unread)
+        return False
+    return (standing.newest is None or max(short) > standing.newest) and bool(standing.older)
 
 
-def older_steps(checkpoints: Checkpoints) -> list[int]:
-    """The committed steps strictly older than the last known-good one (`pruned`), as process 0 lists them."""
-    good = checkpoints._newest(RESUME, None)
-    return broadcast_from_process_zero([] if good is None else [
-        held for held in checkpoints.committed() if held < good])
+class Steps(NamedTuple):
+    """The persistent directory's steps, as process 0 lists them (`steps_standing`): the newest committed, the
+    last known-good one (the newest a resume reads), and the committed steps strictly older than it, those a
+    save short of room may delete (`pruned`)."""
+
+    newest: int | None
+    good: int | None
+    older: tuple[int, ...]
+
+
+def steps_standing(checkpoints: Checkpoints) -> Steps:
+    """`Steps`, listed by process 0 alone and told to every process in one agreement (`owned`)."""
+    def listing() -> JSON:
+        good = checkpoints._newest(RESUME, None)
+        return [checkpoints._newest(None, None), good,
+                [held for held in checkpoints.committed() if good is not None and held < good]]
+
+    match owned("the steps standing", listing):
+        case [None | int() as newest, None | int() as good, list() as older]:
+            return Steps(newest, good, listed(older, "the steps older than the last known-good one",
+                                              read=integer, what="a list of steps"))
+    raise ValueError("process 0's listing of the steps standing holds no newest step, known-good step and "
+                     "older steps")
+
+
+def owned(phase: str, read: Callable[[], JSON]) -> JSON:
+    """`read`, a read of the checkpoints' shared directory, process 0's, every process told what it read in
+    one agreement (`phase`), as each deletion there is (`by_owner`): no process lists the directory alone, so
+    no listing's failure on one process leaves another at a later meeting (the review of row 21655's fix: a
+    stale directory's listing failing on one rank stranded its peers); process 0 raises its own failure, the
+    others a `PeerFailure`."""
+    owner = participants()[0]
+    _, told = agreed_values(phase, lambda: read() if jax.process_index() == owner else None,
+                            lambda value: value)
+    return told[0]
 
 
 RESCUE = "DEW_CHECKPOINT_RESCUE_DIR"

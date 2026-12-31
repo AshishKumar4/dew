@@ -102,10 +102,10 @@ def saved_checkpoint[L, E](
                 saved_local()
                 checkpoints.wait()
 
-            local = copied if checkpoints.local_directory is not None else None
+            rescue = copied if checkpoints.local_directory is not None else None
             trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
                 checkpoints.written(step, write, final=run.train is None, say=trainer._display.note,
-                                    local=local)))
+                                    local=rescue)))
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
             if saved == [True] and linked is not None and scores:

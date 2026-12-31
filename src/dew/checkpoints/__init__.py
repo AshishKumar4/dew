@@ -702,14 +702,14 @@ class _RankedSteps(preservation.PreservationPolicy):
                 roles[checkpoint.step].add(kept_whole)
                 previous = checkpoint.time
             if keep.where:
-                # The program's own predicate: what it raises is its, no storage write's (`_room.faulted`).
-                storing, owner._storing = owner._storing, False
+                # The program's own predicate: whatever it raises is its, never storage's (`_room.attempted`).
+                owner._program = True
                 try:
                     selected = keep.where(_kept(checkpoint.step, checkpoint.metrics or {},
                                                 custom(checkpoint.step), owner._payloads(checkpoint.step)))
                 except KeyError:
                     selected = False
-                owner._storing = storing
+                owner._program = False
                 if selected:
                     roles[checkpoint.step].add(kept_whole)
             if checkpoint.step in owner._profile_snapshots:
@@ -795,14 +795,14 @@ class Checkpoints:
         self.wait_seconds, self._room = wait, Room()
         self.skips: list[CheckpointSkipped] = []
         self._said = 0
-        # The steps whose saves last settled skipped: the one outcome every wait, recovery and
-        # published score reads (`_room.landed`, `lost`), a step leaving it as a save of it is made again,
-        # where `skips` is the history a run reports.
-        self._lacking: set[int] = set()
+        # The steps whose saves last settled skipped, each whether for want of room: the one outcome every
+        # wait, recovery and published score reads (`_room.landed`, `lost`), a step leaving it as a save of
+        # it is made again, where `skips` is the history a run reports.
+        self._lacking: dict[int, bool] = {}
         # The persistent save in flight, its step and bytes, until a wait settles it (`_room.settled`), and
         # the bytes the save being made still writes: its payloads' and the frozen collections it stores anew.
         self._unlanded: tuple[int, int] | None = None
-        self._writing, self._storing, self._seam = 0, False, False
+        self._writing, self._storing, self._seam, self._program = 0, False, False, False
         # The step an owner's attempt saves (`_room.attempted`), which meets each failure of the save's and
         # recovers from it itself: a save of none, a direct one, settles its own as every wait does (`save`).
         self._attempting: int | None = None
@@ -1323,7 +1323,7 @@ class Checkpoints:
         """
         # The bytes it writes, counted before its first write (`_frozen`; `_room.written` sizes room by them),
         # and whether a failure came from a write to storage (`_storage`).
-        self._writing, self._storing, self._seam = 0, False, False
+        self._writing, self._storing, self._seam, self._program = 0, False, False, False
         if isinstance(state, Mapping):
             if (saved is not None or share is not None or weights_only or _laid != NOT_LAID
                     or artifact is not None or rollout is not None or tokenizer is not None):
@@ -1384,7 +1384,7 @@ class Checkpoints:
             raise
         self._committed.pop(step, None)
         self._pending, self._unlanded = step, (step, self._writing)
-        self._lacking.discard(step)
+        self._lacking.pop(step, None)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         if _in_place(state_tree):
             self._landed_in_place(step, persistent)
@@ -1416,7 +1416,7 @@ class Checkpoints:
         storage write's (`_storing`, which `_room.attempted` reads), one raised before it, a save's own
         refusal (a ranking's direction, a leaf it cannot hold), never reads as a full disk; and one a writer's
         wait raised (`seam`, `_room.faulted`), no code of the program's run in it, a storage fault."""
-        self._storing, self._seam = True, seam
+        self._storing, self._seam, self._program = True, seam, False
         yield
         self._storing = self._seam = False
 

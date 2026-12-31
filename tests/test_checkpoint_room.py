@@ -51,9 +51,10 @@ from test_multiprocess import (
 )
 
 from dew.checkpoints import Checkpoints, Keep
-from dew.checkpoints._local import AGREED, ASIDE
+from dew.checkpoints import _step_records
+from dew.checkpoints._local import ASIDE
 from dew.checkpoints._room import MARGIN, need
-from dew.checkpoints._step_records import UnsharedDirectory, selecting, step_header
+from dew.checkpoints._step_records import selecting, step_header
 from dew.config import RunConfig, TrainerConfig
 from dew.data.dataset import Loader
 from dew.state import TrainState
@@ -791,6 +792,8 @@ def test_a_local_copy_an_earlier_dew_wrote_without_a_save_id_is_read_and_kept_pa
     agreement (`_local.AGREED`): a fresh handle reads it as the latest, and the next save keeps it beside the
     new step, as it keeps the step before every save it writes (the review of row 21655's fix: such a copy
     read as one no evidence published, and the next save deleted it)."""
+    from dew.checkpoints import _local
+
     state, local, writer, _ = saved_locally(tmp_path)
     step = Path(writer.local_path) / "2"
     writer.close()
@@ -799,7 +802,7 @@ def test_a_local_copy_an_earlier_dew_wrote_without_a_save_id_is_read_and_kept_pa
     for key in ("save", "agreed"):
         written["custom_metadata"].pop(key)
     header.write_text(json.dumps(written))
-    (step / AGREED).unlink()
+    (step / _local.AGREED).unlink()
     reader = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1)
     assert reader.latest == 2 and reader.local_save(2) is None
     reader.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
@@ -897,7 +900,7 @@ def saved(step: Path) -> str | None:
     lambda step: OSError(errno.EROFS, f"Read-only file system writing step {step}"),
     lambda step: OSError(errno.EIO, f"Input/output error writing step {step}"),
     lambda step: OSError(errno.ESTALE, f"Stale file handle writing step {step}"),
-    lambda step: UnsharedDirectory(f"process 1 does not see the directory at step {step}")])
+    lambda step: _step_records.UnsharedDirectory(f"process 1 does not see the directory at step {step}")])
 def test_a_save_its_storage_fails_mid_run_is_skipped_said_and_the_run_saves_on_past_it(tmp_path, failure):
     """A save mid-run that fails for a permission, a read-only filesystem, an I/O error, a stale NFS handle
     or a directory a process does not see, on a disk stating no room at all, is a fault of its storage and
@@ -920,22 +923,41 @@ def test_a_save_its_storage_fails_mid_run_is_skipped_said_and_the_run_saves_on_p
     assert copies == [1, 2, 3, 4], copies
 
 
-def test_a_save_its_retention_predicate_fails_ends_the_run_on_a_disk_with_room_or_none(tmp_path):
+@pytest.mark.parametrize("failure", [ValueError, FileNotFoundError])
+def test_a_save_its_retention_predicate_fails_ends_the_run_on_a_disk_with_room_or_none(tmp_path, failure):
     """A retention predicate (`Keep.where`) that raises as Orbax plans a save's retention, within the save,
-    is the program's own code: its failure ends the run, on a disk with room or one stating none, no save
-    skipped nor any step deleted for room (the review of row 21655's fix: it was skipped as a storage
-    fault)."""
+    is the program's own code: its failure ends the run, whatever it raises, an `OSError` as a sidecar file
+    it reads goes missing among them, on a disk with room or one stating none, no save skipped nor any step
+    deleted for room (the review of row 21655's fix: it was skipped as a storage fault)."""
     def where(kept) -> bool:
         if kept.step >= 3:
-            raise ValueError("the retention predicate's own failure")
+            raise failure("the retention predicate's own failure")
         return False
 
     for name, room in (("room", Stated(1 << 60)), ("full", Stated(0))):
         checkpoints = Roomed(str(tmp_path / name), room=room, keep=Keep(latest=10, where=where))
         trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
-        with pytest.raises(ValueError, match="retention predicate's own"):
+        with pytest.raises(failure, match="retention predicate's own"):
             trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=1)
         assert (checkpoints.skipped, checkpoints.committed()[:2]) == ([], [1, 2]), name
+
+
+def test_a_runs_persistent_saves_write_no_local_copy_its_local_cadence_does_not_ask(tmp_path):
+    """A run saving every second step and copying every third to its host's disk: each persistent save
+    writes no local copy its local cadence does not ask, each copy landing on its own cadence (the review of
+    row 21655's fix: the last save's local rescue, bound in the flag saying a copy was due, staged one beside
+    every persistent save)."""
+    tracker = RecordingTracker()
+    checkpoints = Checkpoints(str(tmp_path / "run"), keep=10, local_directory=str(tmp_path / "local"),
+                              local_every=3)
+    Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
+            tracker=tracker).fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=6,
+                                 checkpoint_every=2)
+    requested = [(at, record.local) for at, record in tracker.artifacts
+                 if isinstance(record, CheckpointRequested)]
+    assert sorted(at for at, local in requested if local) == [3, 6], requested
+    assert sorted(at for at, local in requested if not local) == [2, 4, 6], requested
+    assert checkpoints.committed() == [2, 4, 6] and checkpoints.latest == 6
 
 
 def test_a_save_its_code_fails_on_a_full_disk_ends_the_run_untouched(tmp_path):
