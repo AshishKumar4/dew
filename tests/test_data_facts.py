@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any, NamedTuple, TypedDict
 
 import pytest
+import typing_extensions
 
 from dew.data import Files, Loading, Memory, mix
 from dew.data.compile import compile
@@ -510,6 +511,11 @@ class TypedLabel(TypedDict):
     weight: int
 
 
+class ExtendedLabel(typing_extensions.TypedDict):
+    label: int
+    weight: int
+
+
 @dataclasses.dataclass(frozen=True)
 class DataLabel:
     label: int
@@ -529,18 +535,25 @@ class TypedRecord:
 
 
 @dataclasses.dataclass(frozen=True)
+class ExtendedRecord:
+    def __call__(self, row):
+        return {"x": row["x"] + ExtendedLabel(label=2, weight=5)["label"]}
+
+
+@dataclasses.dataclass(frozen=True)
 class DataRecord:
     def __call__(self, row):
         return {"x": row["x"] + DataLabel(2, 5).label}
 
 
-@pytest.mark.parametrize("step", [NamedRecord, TypedRecord, DataRecord])
+@pytest.mark.parametrize("step", [NamedRecord, TypedRecord, ExtendedRecord, DataRecord])
 def test_a_step_making_a_record_of_a_class_its_annotations_declare_resumes_exactly(step):
     """A step that makes a record of a class whose annotations declare its fields, a named tuple, a typed
-    dict or a dataclass, resumes exactly where its read was saved, on Python 3.12 and 3.14 alike: on 3.14 the
-    provider a library made around the class body's annotations is Python's machinery, as 3.12's
-    `__annotations__` is (row 21653: a named tuple's provider was read as the program's code, the namespace
-    of its class body walked and its cell refused, so the step had no identity on 3.14)."""
+    dict, `typing_extensions`'s typed dict or a dataclass, resumes exactly where its read was saved, on Python
+    3.12 and 3.14 alike: on 3.14 the provider a library made around the class body's annotations is Python's
+    machinery, as 3.12's `__annotations__` is (row 21653: a named tuple's provider was read as the program's
+    code, the namespace of its class body walked and its cell refused, so the step had no identity on 3.14;
+    row 21677: so was `typing_extensions`'s own provider)."""
     _label_resume(step(), step(), 2, [])
 
 

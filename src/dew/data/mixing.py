@@ -433,6 +433,31 @@ a repeat that reads each pass as its own rewinds every other part of it and goes
 a lazy reader keeps the count of each part it reads (`reached`) and opens the part afresh past it
 (`_placed`), so each pass draws anew (`dew.data.plan.STREAM_DRAWS`; row 21652: every pass of a written
 repeat drew the first pass's draws again)."""
+COUNTS_NATIVE_DRAWS = "dew.drawn.native"
+"""In the position of a stream a program's Grain step makes (`dew.data.passes.drawn_native`), that each of
+Grain's random maps among its datasets, however deep down to its input (`DRAWN_INPUT`), counts the rows it
+drew for on past a pass (`_draws`), as `COUNTS_DRAWS` has Dew's own random step's count
+(`dew.data.plan.NATIVE_DRAWS`; row 21676)."""
+DRAWN_INPUT = "dew.drawn.input"
+"""In the position of the stream a program's Grain step reads (its input), where the datasets the step makes
+end: the counts its draws carry stop there (`_draws`; the review of row 21676's fix: they claimed the counts
+of the datasets before it, an earlier main's position carrying a count it had replayed)."""
+_ENDS = (DRAWN_INPUT, COUNTS_DRAWS)
+"""The marks a program's Grain step's datasets end at, its input's and a stream marked for draws of Dew's own
+random step (`_draws`)."""
+STREAM_AT = "stream"
+"""An elastic order's position of the stream it reads (`dew.data.elastic_order._StreamOrder`): None at the
+stream's start, before its first group."""
+DRAWN_STREAM = "dew.drawn.stream"
+"""An elastic order's mark in its position, where its read carries a pass's draws to its stream opened at its
+start (`DRAWN_START`, `dew.data.plan.NATIVE_DRAWS`): Dew's own, which no program's position holds, so a rewind
+carries them there alone (the review of row 21676's fix: a program's iterator whose position named its rows
+`stream` was handed the carry)."""
+DRAWN_START = "dew.drawn.start"
+"""In place of an elastic order's stream at its start (`STREAM_AT`), as a repeat's rewind leaves it
+(`rewound`), the counts the stream's draws marks carry at the pass's end (`_draws`), which the stream opened
+at its start draws on from (`drawn_start`; the review of row 21676's fix: the order opened its stream afresh
+each pass, and a program's Grain step's draws replayed)."""
 DRAWS = "index_for_rng"
 """Grain's count, in its random map's position over a stream, of the rows it drew for (grain 0.2.18's
 `_RandomMapDatasetIterator`), which keys its next draw (`COUNTS_DRAWS`)."""
@@ -468,9 +493,63 @@ def reached(state: Parts) -> Parts | None:
         held = {key: part for key, part in kept.items() if part is not None}
         if COUNTS_DRAWS in state:  # The draws it counted, which a part opened afresh counts on from.
             held[COUNTS_DRAWS] = state[DRAWS]
+        if COUNTS_NATIVE_DRAWS in state:
+            held[COUNTS_NATIVE_DRAWS] = _draws(state)
         return held or None
     parts = [reached(part) if isinstance(part, Mapping | list | tuple) else None for part in state]
     return parts if any(part is not None for part in parts) else None
+
+
+def _draws(state: Parts, *, scoped: bool = False) -> Parts | None:
+    """The counts of the rows each random map a draws mark in `state`, a position, covers drew for (`DRAWS`),
+    however deep, the mappings and sequences leading to them kept, every other part left out; None where it
+    holds none. Dew's own random step's mark covers its own count (`COUNTS_DRAWS`); a program's Grain step's,
+    each of Grain's random maps among the step's datasets (`COUNTS_NATIVE_DRAWS`, `scoped`), which end at the
+    step's input and at a stream Dew's own mark covers (`_ENDS`; the review of row 21676's fix: they claimed
+    the counts of the datasets before the step)."""
+    if isinstance(state, Mapping):
+        scoped = COUNTS_NATIVE_DRAWS in state or (scoped and not any(mark in state for mark in _ENDS))
+        held: dict[str, object] = {}
+        for key, part in state.items():
+            if key == DRAWS and (scoped or COUNTS_DRAWS in state):
+                held[key] = part
+            elif isinstance(part, Mapping | list | tuple) and (
+                    found := _draws(part, scoped=scoped)) is not None:
+                held[key] = found
+        return held or None
+    parts = [_draws(part, scoped=scoped) if isinstance(part, Mapping | list | tuple) else None
+             for part in state]
+    return parts if any(part is not None for part in parts) else None
+
+
+def drawn_start(position: Mapping[str, object], start: Callable[[], Mapping[str, object]]
+                ) -> Mapping[str, object]:
+    """`position`, of a stream an elastic order opens; where it stands for the stream at its start with the
+    counts its draws marks carried at a pass's end (`DRAWN_START`), the stream's own position at its start
+    (`start`) with those counts (`_drawn_onto`)."""
+    counted = position.get(DRAWN_START)
+    return _drawn_onto(start(), counted) if isinstance(counted, Mapping) else position
+
+
+def _drawn_onto(state: Mapping[str, object], draws: Mapping[str, object]) -> Mapping[str, object]:
+    """`state` with each count `draws` holds (`_draws`) where it holds one, every other part as it is."""
+    held = {key: _drawn_on(part, found) if isinstance(part, Mapping | list | tuple)
+            and isinstance(found := draws.get(key), Mapping | list | tuple) else part
+            for key, part in state.items()}
+    return {**held, DRAWS: draws[DRAWS]} if DRAWS in draws else held
+
+
+def _drawn_on(part: Parts, draws: Parts) -> Parts:
+    """`_drawn_onto` of a part of a position, a mapping or a sequence of them, every other part as it is."""
+    if isinstance(part, Mapping):
+        return _drawn_onto(part, draws) if isinstance(draws, Mapping) else part
+    if isinstance(draws, list | tuple) and len(part) == len(draws):
+        parts = [_drawn_on(each, found) if isinstance(each, Mapping | list | tuple)
+                 and isinstance(found, Mapping | list | tuple) else each
+                 for each, found in zip(part, draws, strict=True)]
+        return (parts if isinstance(part, list) else part._make(parts) if isinstance(part, _NamedTuple)
+                else tuple(parts))
+    return part
 
 
 def _following(passes: Parts) -> Parts:
@@ -503,7 +582,9 @@ def _placed(state: Parts, passes: Parts, whole: Parts | None) -> Parts:
                   and isinstance(part, Mapping | list | tuple)
                   and isinstance(held := passes[key], Mapping | list | tuple) else part
                   for key, part in state.items()}
-        return {**placed, DRAWS: passes[COUNTS_DRAWS]} if COUNTS_DRAWS in passes else placed
+        placed = {**placed, DRAWS: passes[COUNTS_DRAWS]} if COUNTS_DRAWS in passes else placed
+        drawn = passes.get(COUNTS_NATIVE_DRAWS)
+        return _drawn_onto(placed, drawn) if isinstance(drawn, Mapping) else placed
     if isinstance(state, list | tuple) and isinstance(passes, list | tuple) and len(state) == len(passes):
         parts = [_placed(part, held, _within(whole, index)) if isinstance(part, Mapping | list | tuple)
                  and isinstance(held, Mapping | list | tuple) else part
@@ -1442,6 +1523,14 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object], *,
         kept[PASS] = integer(current[PASS], "a pass of indexed rows") + 1
     if advancing and COUNTS_DRAWS in start and COUNTS_DRAWS in current:
         kept[DRAWS] = current[DRAWS]
+    if (advancing and COUNTS_NATIVE_DRAWS in start and COUNTS_NATIVE_DRAWS in current
+            and isinstance(found := _draws(current), Mapping)):
+        kept = dict(_drawn_onto(kept, found))
+    if (advancing and DRAWN_STREAM in start and start.get(STREAM_AT) is None
+            and isinstance(stream := current.get(STREAM_AT), Mapping)
+            and (found := _draws(stream)) is not None):
+        # An elastic order's stream at its start, which opens afresh: its draws' counts carried to it.
+        kept[STREAM_AT] = {DRAWN_START: found}
     return kept
 
 
