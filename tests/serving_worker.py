@@ -14,7 +14,6 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
-from unittest import mock
 
 from process_support import serve_mode, worker_parser
 
@@ -221,8 +220,9 @@ def mode_pooled_server(args) -> dict:
 
 
 class SlowService:
-    """Dew's coordination client (`dew._coordination._client`), a process's word that it is ready to go on held until `free` is set, at
-    most a minute, or refused once, and never deleted; `waiting` while this process waits for any one's."""
+    """The client Dew's agreements go through (`dew._coordination.coordinating_through`), a process's word
+    that it is ready to go on held until `free` is set, at most a minute, or refused once, and never
+    deleted; `waiting` while this process waits for any one's."""
 
     def __init__(self, client) -> None:
         self.client, self.free = client, threading.Event()
@@ -331,10 +331,10 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     late.daemon = True
     late.start()
     submitting.start()
-    # Dew's agreements take the slow service; JAX's client stays the session's, which its cache votes number
-    # their rounds by (`jax._src.compiler._Occurrences`): swapped on this process alone, its next vote on a
-    # program would count from one here and on from the last at its peers, each waiting for the other's.
-    with mock.patch.object(_coordination, "_client", lambda: service):
+    # Dew's agreements go through the slow service; JAX's client stays the session's, which its cache votes
+    # number their rounds by (`jax._src.compiler._Occurrences`): swapped on this process alone, its next vote
+    # on a program would count from one here and on from the last at its peers, each waiting for the other's.
+    with _coordination.coordinating_through(service):
         try:
             server.run()
         except RuntimeError as failure:

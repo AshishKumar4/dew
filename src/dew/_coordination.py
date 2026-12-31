@@ -785,8 +785,29 @@ def _distributed() -> State:
     return global_state
 
 
+_through = None
+"""The client this process's agreements go through in the pool's own place (`coordinating_through`)."""
+
+
+@contextlib.contextmanager
+def coordinating_through(client) -> Iterator[None]:
+    """Within the block, this process's agreements and its word to the pool go through `client`, every
+    thread's: an object answering the jax.distributed client's calls Dew makes of it (its key-value store and
+    barriers), such as one that observes or holds the pool's own as it speaks. JAX's own client stays the
+    pool's, which its compilation cache's votes number their rounds by."""
+    global _through
+    held, _through = _through, client
+    try:
+        yield
+    finally:
+        _through = held
+
+
 def _client():
-    """The pool's jax.distributed client."""
+    """The client this process's agreements go through: the pool's jax.distributed client, or the one a
+    block names (`coordinating_through`)."""
+    if _through is not None:
+        return _through
     client = _distributed().client
     if client is None:
         raise RuntimeError("this process is in no pool: jax.distributed.initialize has not run")
