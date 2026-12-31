@@ -790,11 +790,13 @@ def refused_write(args) -> dict:
 def failed_write(args) -> dict:
     """Two processes, each with a local directory of its own, copying a step and waiting for it, then the
     next, both submissions passing, process 0's writer failing with an I/O error as it publishes its copy
-    while process 1 publishes its whole copy, a replica of every shard: reports what the wait raised,
+    while process 1 publishes its whole copy, a replica of every shard: reports what the waits raised,
     whether a second handle on the run's directories then reads the first step as the latest, whether any
-    withdrawn copy's directory is left, and whether the pool reads the first step once a second wait settled
+    withdrawn copy's directory is left, and whether the pool reads the first step once a further wait settled
     nothing more (row 21615: the wait raised before the save was withdrawn, and process 1's finished copy
-    stood for a fresh handle to read)."""
+    stood for a fresh handle to read). As `cancelled_failed_write`, process 1's first landing is cancelled
+    as process 0's writer's failure is found, and the next wait settles the save (its review: the failure,
+    raised by the writer once, was lost to the cancelled round, and the next wait found the write landed)."""
     import contextlib
     import dataclasses
     import errno
@@ -805,6 +807,7 @@ def failed_write(args) -> dict:
     from affine_run import BATCH, Counting, Regression
     from etils import epath
 
+    from dew.checkpoints import _local
     from dew.checkpoints._local import Published
     from dew.data.dataset import Loader
     from dew.training import Trainer
@@ -815,20 +818,28 @@ def failed_write(args) -> dict:
     checkpoints.save_local(first, state, None)
     checkpoints.wait()
     root = epath.Path(checkpoints.local_path)
-    finalize = Published.finalize
+    finalize, drained, cancelled = Published.finalize, _local._drained, []
 
     async def publishing(path) -> None:
         if jax.process_index() == 0:
             raise OSError(errno.EIO, "Input/output error publishing a local copy")
         await finalize(path)
 
-    raised = None
-    with mock.patch.object(Published, "finalize", publishing):
+    def draining(handle):
+        if args.mode == "cancelled_failed_write" and jax.process_index() == 1 and not cancelled:
+            cancelled.append(True)
+            raise KeyboardInterrupt
+        return drained(handle)
+
+    raised = []
+    with mock.patch.object(Published, "finalize", publishing), \
+            mock.patch.object(_local, "_drained", draining):
         checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
-        try:
-            checkpoints.wait()
-        except Exception as failure:  # the failed write's outcome is the report
-            raised = type(failure).__name__
+        for _ in range(2 if args.mode == "cancelled_failed_write" else 1):
+            try:
+                checkpoints.wait()
+            except BaseException as failure:  # each wait's outcome is the report
+                raised.append(type(failure).__name__)
     with contextlib.closing(_own_local(args)) as other:
         before = other.latest == first
     left = sorted(entry.name for entry in root.iterdir() if "withdrawn" in entry.name)
@@ -1075,6 +1086,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "write_settling": write_interrupt, "write_submitting": write_interrupt,
          "settled_interrupt": settled_interrupt, "refused_write": refused_write,
          "refused_withdrawal": refused_write, "failed_write": failed_write,
+         "cancelled_failed_write": failed_write,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 

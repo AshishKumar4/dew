@@ -999,8 +999,20 @@ def test_a_local_save_whose_write_fails_on_one_process_past_its_submission_is_wi
     copy's directory stands, and the pool reads that step past a second wait (row 21615: the wait raised
     before the withdrawal, and process 1's finished copy stood for a fresh handle to read)."""
     reports = run_pool("failed_write", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    assert reports == [{"raised": "OSError", "before": True, "left": [], "first": True},
-                       {"raised": "PeerFailure", "before": True, "left": [], "first": True}], reports
+    assert reports == [{"raised": ["OSError"], "before": True, "left": [], "first": True},
+                       {"raised": ["PeerFailure"], "before": True, "left": [], "first": True}], reports
+
+
+@pytest.mark.distributed
+def test_a_local_save_whose_write_fails_as_its_landing_is_cancelled_is_withdrawn_by_the_next_wait(tmp_path):
+    """As the write fails on process 0, process 1's first landing is cancelled: that wait raises the
+    cancellation on both, and the next withdraws the save from both before raising process 0's failure, so a
+    second handle reads the step before it (the review of row 21615's fix: the writer raised its failure
+    once, lost to the cancelled round, and the next wait found the write landed and kept process 1's copy)."""
+    reports = run_pool("cancelled_failed_write", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": ["PeerCancelled", "OSError"], "before": True, "left": [], "first": True},
+                       {"raised": ["KeyboardInterrupt", "PeerFailure"], "before": True, "left": [],
+                        "first": True}], reports
 
 
 @pytest.mark.distributed
