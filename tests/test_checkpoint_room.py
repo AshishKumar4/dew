@@ -556,6 +556,43 @@ def test_a_kept_read_lets_its_lock_go_to_a_save_landed_through_another_name_of_i
     assert not thread.is_alive() and found == [2, 3], found
 
 
+def test_a_kept_read_lets_its_lock_go_to_a_save_another_thread_submitted_through_another_name_of_it(tmp_path):
+    """A kept read of a run's local saves (`Checkpoints.standing`) lists step 2 on its own thread through one
+    name of this process's local directory; another thread saves step 3 through a handle whose directory for
+    this process is a symlink to the read's, its writer waiting on the read's lock to publish it, and the
+    read's thread waits for the save: its landing lets the read's lock and listing go by the directory the
+    submission identified, a name the waiting thread never took it by, so the save is published and the read
+    lists it (the review of row 21616's fix: a landing let go the holds the waiting thread had taken by the
+    save's own name alone, here none, and waited on its writer for ever)."""
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    own = f"process{jax.process_index()}"
+    (tmp_path / "a" / own).mkdir(parents=True)
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / own).symlink_to(tmp_path / "a" / own, target_is_directory=True)
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "a"), local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    read = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "a"), local_every=1)
+    alias = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "b"), local_every=1)
+    listed, submitted, found = threading.Event(), threading.Event(), []
+
+    def around_a_save_submitted_elsewhere() -> None:
+        found.append(read.latest)
+        listed.set()
+        submitted.wait(120)
+        alias.wait()
+        found.append(read.latest)
+
+    thread = threading.Thread(target=lambda: read.standing(around_a_save_submitted_elsewhere), daemon=True)
+    thread.start()
+    assert listed.wait(120)
+    alias.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
+    submitted.set()
+    thread.join(120)
+    assert not thread.is_alive() and found == [2, 3], found
+
+
 def test_a_local_save_whose_directory_its_submission_cannot_identify_is_refused_before_its_write(
         tmp_path, monkeypatch):
     """Inside a kept read of a run's local saves, another handle's save whose submission cannot read its
