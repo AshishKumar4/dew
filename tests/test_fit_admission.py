@@ -82,6 +82,17 @@ def _own_update(objective, optimizer):
     return step
 
 
+def _counted_batch(trainer: Trainer, rows: int, position: int) -> dict:
+    """A batch of `rows` rows read at `position`, each row counting 3 real tokens (`dew.batch.TOKENS`), placed
+    on `trainer`'s mesh."""
+    from dew.batch import TOKENS
+
+    x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
+    held = np.stack([np.full(rows, 3, np.uint32), np.zeros(rows, np.uint32)], axis=1)
+    given = {"x": x, "y": 2 * x[:, :2], "index": np.full((rows,), position), TOKENS: held}
+    return shard_batch(trainer.device_mesh, given)
+
+
 def _update_of_two_calls(objective, optimizer):
     """A custom step (`TrainerAdvanced.step`) that owns its clocks: an update of two calls, committed at the
     second, which alone advances its state's `updates`."""
@@ -107,7 +118,6 @@ def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_k
     tokens committed before its update was, which a token budget ended a run at)."""
     from test_contest import _Compiled, _held, _noted
 
-    from dew.batch import TOKENS
     from dew.training import contest as contests
     from dew.training.contest import Contest, Contestant
 
@@ -118,10 +128,7 @@ def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_k
     rows = BATCH * jax.device_count()
 
     def batch(position: int) -> dict:
-        x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
-        held = np.stack([np.full(rows, 3, np.uint32), np.zeros(rows, np.uint32)], axis=1)
-        given = {"x": x, "y": 2 * x[:, :2], "index": np.full((rows,), position), TOKENS: held}
-        return shard_batch(trainer.device_mesh, given)
+        return _counted_batch(trainer, rows, position)
 
     state = trainer.place()[0]
     step, read = trainer.compile(state, batch(0)), []
@@ -157,7 +164,6 @@ def test_a_restored_custom_steps_calls_charge_their_tokens_as_the_checkpoint_kep
     reads on charging each call's tokens as it runs, as it was kept (`earlier`); one this Dew wrote charges
     an update's tokens, both its batches', at the call that commits it (`current`). Neither is refused, and
     neither charges a batch twice (row 21618's review: a restored state without the record was refused)."""
-    from dew.batch import TOKENS
     from dew.checkpoints import Checkpoints
 
     def trainer() -> Trainer:
@@ -177,10 +183,7 @@ def test_a_restored_custom_steps_calls_charge_their_tokens_as_the_checkpoint_kep
     assert (state.deferred is None) == (kept == "earlier"), state.deferred
 
     def batch(position: int) -> dict:
-        x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
-        held = np.stack([np.full(rows, 3, np.uint32), np.zeros(rows, np.uint32)], axis=1)
-        given = {"x": x, "y": 2 * x[:, :2], "index": np.full((rows,), position), TOKENS: held}
-        return shard_batch(resumed.device_mesh, given)
+        return _counted_batch(resumed, rows, position)
 
     step, charged = resumed.compile(state, batch(0)), []
     with host_admitted():

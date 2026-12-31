@@ -597,7 +597,6 @@ def test_a_local_save_its_disk_had_no_room_for_is_skipped_though_clearing_its_wr
     skips the step, the want of room kept from the first (the review of row 21615's fix: the writer states
     its failure once, and the clearing before it was kept left the next wait to read the write landed)."""
     from dew.checkpoints import _local
-    from dew.checkpoints._local import Published
 
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
         Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
@@ -616,7 +615,7 @@ def test_a_local_save_its_disk_had_no_room_for_is_skipped_though_clearing_its_wr
         clearing(directory)
 
     with monkeypatch.context() as patched:
-        patched.setattr(Published, "finalize", full)
+        patched.setattr(atomicity.AtomicRenameTemporaryPath, "finalize", full)
         patched.setattr(_local, "cleared", clearing_once)
         writer.save_local(3, dataclasses.replace(state, step=state.step + 1), None)
         with pytest.raises(OSError):

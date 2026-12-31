@@ -807,8 +807,8 @@ def failed_write(args) -> dict:
     from affine_run import BATCH, Counting, Regression
     from etils import epath
 
-    from dew.checkpoints import _local
-    from dew.checkpoints._local import Published
+    import orbax.checkpoint as ocp
+
     from dew.data.dataset import Loader
     from dew.training import Trainer
 
@@ -818,22 +818,24 @@ def failed_write(args) -> dict:
     checkpoints.save_local(first, state, None)
     checkpoints.wait()
     root = epath.Path(checkpoints.local_path)
-    finalize, drained, cancelled = Published.finalize, _local._drained, []
+    renamed = ocp.path.atomicity.AtomicRenameTemporaryPath
+    finalize, waited, cancelled = renamed.finalize, ocp.CheckpointManager.wait_until_finished, []
 
     async def publishing(path) -> None:
+        # The rename that publishes a copy, Orbax's, beneath the local tier's own (`Published`).
         if jax.process_index() == 0:
             raise OSError(errno.EIO, "Input/output error publishing a local copy")
         await finalize(path)
 
-    def draining(handle):
+    def waiting(manager) -> None:
         if args.mode == "cancelled_failed_write" and jax.process_index() == 1 and not cancelled:
             cancelled.append(True)
             raise KeyboardInterrupt
-        return drained(handle)
+        waited(manager)
 
     raised = []
-    with mock.patch.object(Published, "finalize", publishing), \
-            mock.patch.object(_local, "_drained", draining):
+    with mock.patch.object(renamed, "finalize", publishing), \
+            mock.patch.object(ocp.CheckpointManager, "wait_until_finished", waiting):
         checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
         for _ in range(2 if args.mode == "cancelled_failed_write" else 1):
             try:
