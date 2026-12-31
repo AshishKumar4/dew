@@ -912,14 +912,14 @@ def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repe
         drawn = Memory([{"i": np.int64(index)} for index in range(2)]).random_map(_drawn, identity="drawn@1")
         return (drawn.repeat() if written else drawn).batch(1)
 
-    def read(written: bool, mode: str) -> list[tuple[int, int]]:
+    def read(mode: str, *, written: bool) -> list[tuple[int, int]]:
         with contextlib.closing(compile(chain(written), read=mode, seed=0, loading=READ).train(
                 DataPartition())) as stream:
             return _drawn_rows(itertools.islice(stream, 6))
 
-    streamed = read(True, "streamed")
+    streamed = read("streamed", written=True)
     assert streamed[2:4] != streamed[:2], streamed
-    assert streamed == read(False, "streamed") == read(True, "indexed"), streamed
+    assert streamed == read("streamed", written=False) == read("indexed", written=True), streamed
     for written in (True, False):
         data = compile(chain(written), read="streamed", seed=0, loading=READ)
         with positioned(data.train) as stream:

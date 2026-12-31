@@ -24,7 +24,7 @@ from resumed_support import positioned, resumed_pass
 from dew import _position
 from dew.batch import EXAMPLES_CONSUMED, SEGMENTS_FIELD, VALID_ROWS
 from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, concat, ordering, phases, text
-from dew.data.balance import _WholeBatches, _stated, balanced_order
+from dew.data.balance import _stated, _WholeBatches, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
 from dew.data.pipeline import LAID_DOCUMENTS, Mixture, Phases, Pipeline, Rejected

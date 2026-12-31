@@ -80,7 +80,7 @@ def folded(pipeline: Pipeline) -> Mapping[str, object]:
     return facts
 
 
-def combined_facts(source: Combined) -> dict[str, object]:
+def combined_facts(source: Combined) -> Mapping[str, object]:
     """The facts a combination's records hold before its own stages: its corpora's merged (`merge_facts`),
     and, of a join, which holds its members' records one after another, each count every member states added
     (`counted`), none of a count one of them leaves unstated. The one fold of a combination's facts, every
