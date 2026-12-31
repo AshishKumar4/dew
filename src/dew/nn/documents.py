@@ -161,7 +161,8 @@ def holds_keys(segment_ids: CrossDocuments) -> jax.Array:
     from dew.nn.attention_masks import key_spans
 
     queries, keys = document_ids(segment_ids)
-    spans = key_spans(queries.shape[1], keys.shape[1], False, None, segment_ids=segment_ids)
+    spans = key_spans(queries.shape[1], keys.shape[1], causal=False, sliding_window=None,
+                      segment_ids=segment_ids)
     return spans.end > spans.start
 
 
