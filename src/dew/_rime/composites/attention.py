@@ -573,12 +573,34 @@ the smaller's."""
 
 class Gate(NamedTuple):
     """An output gate in the launch's epilogue (`rime.attention`'s `gate`): the softmax's output `O_u` times
-    `scale * act(values)` in f32, `values` `[B, Sq, Hq, Dv]` or one a head (`[B, Sq, Hq, 1]`), `act` its
-    `activation`'s (`GATES`)."""
+    `scale * act(values)` in f32, `values` `[B, Sq, Hq, Dv]` or one a head (`[B, Sq, Hq, 1]`) in their own
+    dtype, whatever the launch's (an f32 gate beside bf16 queries), `act` its `activation`'s (`GATES`)."""
 
     values: jax.Array
     activation: str
     scale: float = 1.0
+
+    def laid(self, query: jax.Array) -> Gate:
+        """The gate laid out to every row, query and head of `query` `[B, T, H, D]` (`[B, T, H, Dv]` or a
+        head's `[B, T, H, 1]`), as a decode launch reads it: a hook's axes its rows, queries or heads share
+        (`attention._side_shards`) broadcast to them."""
+        return self._replace(values=jnp.broadcast_to(self.values, (*query.shape[:3], self.values.shape[-1])))
+
+
+class GateForm(NamedTuple):
+    """What a plan asks of an output gate (`attention_rime.decode_declined`): its `activation` and `scale`,
+    its values' own `dtype` and whether they are a head's (`[B, T, H, 1]`, `per_head`)."""
+
+    activation: str
+    scale: float
+    dtype: str
+    per_head: bool
+
+    @classmethod
+    def of(cls, gate: Gate) -> GateForm:
+        """`gate`'s form."""
+        return cls(gate.activation, float(gate.scale), jnp.dtype(gate.values.dtype).name,
+                   gate.values.shape[-1] == 1)
 
 
 def _rotated(y: jax.Array, angles: tuple[jax.Array, jax.Array], rope: str, span: str, *,
@@ -1405,19 +1427,22 @@ def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array
                             spans: Spans | None = None, bias: Bias | None = None,
                             sinks: jax.Array | None = None, carried: Carried | None = None,
                             softcap: float | None = None, accurate: bool | None = None,
-                            precision: str = "default",
-                            uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
+                            precision: str = "default", uses_pdl: bool = False,
+                            gate: Gate | None = None) -> tuple[jax.Array, jax.Array]:
     """Emit `rime.attention_decode_direct`, one launch: `q` `[B, T, H, D]` over each batch row's first
     `kv_lens` (int32 `[B]`) keys of its `cache` (`DecodeCache`), within `spans` where given, from `sinks`
     (`[H]` or `[B, T, H]`, each one more key) and a `carried` state (`[B, H, T]` natural statistics,
-    `[B, T, H, Dv]` values): its output in `q`'s dtype and its base-2 log-sum-exp `[B, H, T]`."""
+    `[B, T, H, Dv]` values): its output in `q`'s dtype, an output `gate` (`Gate`, its last operand) gating it
+    in its epilogue in f32 before it is rounded once, as the split's merge does (row 21547), and its base-2
+    log-sum-exp `[B, H, T]`, which no gate changes."""
     # Its work its walk's over every key the cache holds, the most its rows' cached lengths take.
     return _emit_working("rime.attention_decode_direct", _decode_decomp, bounded_products_work,
                          *_decode_operands(q, kv_lens, cache, spans, bias, sinks, carried),
+                         *(() if gate is None else (gate.laid(q).values,)),
                          **_decode_attributes(cache, scale=scale, spans=spans, bias=bias, sinks=sinks,
                                               carried=carried,
                                               softcap=softcap, accurate=accurate, precision=precision,
-                                              uses_pdl=uses_pdl))
+                                              uses_pdl=uses_pdl), **_gate_attributes(gate))
 
 
 def attention_decode_split_kv(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
@@ -1469,9 +1494,8 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
     inputs = _decode_operands(q, kv_lens, cache, spans, bias, None, None)
     count = len(inputs)
     if gate is not None:
-        # The merge gates every row, query and head (`[B, T, H, Dv]` or a head's `[B, T, H, 1]`): a hook's
-        # axes its rows, queries or heads share (`attention._side_shards`) laid out to them.
-        gate = gate._replace(values=jnp.broadcast_to(gate.values, (*q.shape[:3], gate.values.shape[-1])))
+        # The merge gates every row, query and head.
+        gate = gate.laid(q)
     # The span reads its operands alone, and of the sinks, carried state and gate only what is static:
     # capturing a caller's tracer leaves the span no statement (`derivatives._span_key`), traced afresh at
     # every call, and prevents planner replay.
@@ -1513,7 +1537,7 @@ def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array,
     value) and a carried state (its natural maximum, its total and its values' over it) as more, their
     anchors taken to base 2: `[B * H, T, Dv]` in `_out_dtype` and the merged base-2 log-sum-exp `[B * H,
     T]`. Base-2 anchors are a fold's (`means.Units`), each weighed by `exp2` of its gap, `ln 2 log2(e)`
-    one in f32. An output `gate` last (`[B, T, H, Dv]` or a head's `[B, T, H, 1]` in `_out_dtype`, `Gate`)
+    one in f32. An output `gate` last (`[B, T, H, Dv]` or a head's `[B, T, H, 1]` in its own dtype, `Gate`)
     gates the merged output in f32 before it is rounded once."""
     from dew.nn import means
 
@@ -1563,7 +1587,7 @@ def attention_decode_merge(partial_o: jax.Array, partial_lse: jax.Array, *, out_
     """Emit `rime.attention_decode_merge` of `attention_decode_split_kv`'s partials, folding the call's
     `sinks` (`[H]` or `[B, T, H]`) and `carried` state (`[B, H, T]` natural statistics, `[B, T, H, Dv]`
     values) after them, its output `gate` (`Gate`, its values `[B, T, H, Dv]` or a head's `[B, T, H, 1]` in
-    `out_dtype`) in its epilogue in f32: `[B * H, T, Dv]` in `out_dtype`, rounded once, and the base-2
+    their own dtype) in its epilogue in f32: `[B * H, T, Dv]` in `out_dtype`, rounded once, and the base-2
     log-sum-exp `[B * H, T]`."""
     # `out_dtype` is the bridge's from `results[0].dtype` (no attribute).
     decomp = _merge_of(jnp.dtype(out_dtype))

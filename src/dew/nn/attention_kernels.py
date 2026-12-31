@@ -9,6 +9,7 @@ import importlib
 import importlib.util
 import math
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -23,6 +24,9 @@ from .kernels.generation import INHERENT, Choice, device_generation, gpu_placed
 from .kernels.selection import Kernel, Op, Refusal, Requirement, analysed
 from .kernels.targets import capability
 from .precision import wide_cpu_arithmetic
+
+if TYPE_CHECKING:
+    from dew._rime import composites
 
 SIXTEEN_BIT = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
@@ -171,6 +175,9 @@ class AttentionCase:
     products: str = "default"
     """The launch's product precision (`attention.products_precision`), resolved from the call and run
     at the same point as the arithmetic requirement. Its planner takes that precision too."""
+    gate: "composites.GateForm | None" = None
+    """The output gate Rime's launch takes in its epilogue (`attention._rime_gate`), in its values' own dtype,
+    which a decode step's plan is asked of (`_decode_refusal`, row 21572)."""
 
     @property
     def splash_mask(self) -> bool:
@@ -638,7 +645,8 @@ def _decode_refusal(case: AttentionCase) -> str | None:
         sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, 0, value_dtype=jnp.dtype(case.value_dtype).name,
         softcap=case.softcap is not None, sinks=case.sinks,
-        query_sinks=case.query_sinks, spans=case.starts, in_key=case.in_key, precision=case.products)
+        query_sinks=case.query_sinks, spans=case.starts, in_key=case.in_key, precision=case.products,
+        gate=case.gate)
 
 
 

@@ -112,7 +112,6 @@ from .visibility import window_sides
 if TYPE_CHECKING:
     from dew._rime import composites
 
-    from .activations import Gated
     from .rope import RimePrologued
 
 AttentionImpl = Literal["auto", "reference", "xla", "cudnn", "triton", "flash", "tpu", "rime",
@@ -676,7 +675,6 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
     from dew.nn.kernels.hooks import output_hooked_rows, prologued
 
     from . import attention_rime
-    from .activations import Gated
     from .rope import rime_prologues
 
     if sinks is not None and sinks.shape not in ((query.shape[2],), query.shape[:3]):
@@ -705,8 +703,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
             _sided(hook, site, prologue_sides) for site, hook in zip(sites, prologues, strict=True))
         gate = None if output is None else _sided(output, "output", prologue_sides)
         # Rime's launch gates its output (`_rime_gate`); any other entrywise hook its output takes past it.
-        launched_gate = (_rime_gate(gate.fn, gate.sides) if gate is not None and isinstance(gate.fn, Gated)
-                         else None)
+        launched_gate = _rime_gate(gate)
         if (quantized or decoding) and hooks is not None:
             # Neither the quantized launch nor the decode's takes a prologue: their operands prologued here.
             query = prologued(query, hooks[0].fn, hooks[0].sides)
@@ -829,13 +826,15 @@ def _values_kept(launched: "RimePrologued", width: int) -> bool:
     return launched.key_rope[1] == "trailing" and spared >= width
 
 
-def _rime_gate(gated: "Gated", sides: tuple[Side, ...]) -> "composites.Gate":
-    """An output gate (`activations.Gated`, over its one side's values) as Rime's launch takes it, in its
-    epilogue."""
-    from dew._rime import composites
+def _rime_gate(hook: Hook | None) -> composites.Gate | None:
+    """An output `hook` as Rime's launch takes it in its epilogue: an output gate (`activations.Gated`, over
+    its one side's values, in their own dtype), None for any other."""
+    from .activations import Gated
 
-    (side,) = sides
-    return composites.Gate(side.value, gated.activation)
+    if hook is None or not isinstance(hook.fn, Gated):
+        return None
+    (side,) = hook.sides
+    return composites.Gate(side.value, hook.fn.activation)
 
 
 def _sided(hook: Hook, site: str, sides: dict) -> Hook:
@@ -2321,7 +2320,8 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         shards=sequence_shards(), dropout=dropout, form=generation.numerics().forms,
         quantized=quantized_rule(sinks is not None, dropout), filled=filled, in_key=in_key,
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
-        launch=launched(query, key) if query.ndim == 4 else None)
+        launch=launched(query, key) if query.ndim == 4 else None,
+        gate=None if (gating := _rime_gate(output_hook)) is None else composites.GateForm.of(gating))
     if tpu and case.splash_mask:
         rows, heads, _ = case.launched
         grid = splash_grid(heads, causal, sliding_window, mask, segment_ids,
