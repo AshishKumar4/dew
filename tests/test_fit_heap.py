@@ -129,3 +129,88 @@ def test_a_compile_mid_fit_collects_before_the_steps_after_it():
     first_step = events.index(("step", 0))
     assert ("collection", 2) in events[first_step:compiled[1]], events
     assert ("collection", 2) not in events[compiled[1]:], events
+
+
+def test_a_held_start_ends_at_its_first_fits_steps_which_collect_as_the_process_did():
+    """Within a process's held start (`_heap.starting`) the collector's youngest threshold is raised, and a
+    fit's steps run under the thresholds the process came with, as does what follows; without one a fit
+    raises none. A start within another ends its own hold alone."""
+    from dew._heap import starting
+
+    came = gc.get_threshold()
+
+    def at_the_steps() -> tuple[int, int, int]:
+        seen: list[tuple[int, int, int]] = []
+        make_trainer().fit(dataset(), steps=2, log_every=1, observe=Observe(
+            1, lambda state: seen.append(gc.get_threshold())))
+        assert len(seen) == 2 and seen[0] == seen[1]
+        return seen[0]
+
+    assert at_the_steps() == came
+    with starting():
+        held = gc.get_threshold()
+        assert held[0] > came[0] and held[1:] == came[1:]
+        with pytest.raises(LookupError), starting():
+            raise LookupError
+        assert gc.get_threshold() == held
+        assert at_the_steps() == came
+    assert gc.get_threshold() == came
+
+
+@pytest.mark.parametrize("within", [False, True], ids=["the process came with", "set within the start"])
+@pytest.mark.parametrize("own", [
+    pytest.param((701, None, None), id="a youngest"), pytest.param((None, 21, 9), id="older ones"),
+    pytest.param((0, None, None), id="no collector"),
+    pytest.param((90_000, None, None), id="a higher youngest")])
+def test_the_thresholds_a_program_chose_outlast_a_held_start(own, within):
+    """What a program chose of the collector's thresholds, before its start is held (`_heap.starting`) or
+    within it, one generation's or all, are its thresholds once the start ends, the others as they were; and a
+    held start lowers no youngest one, nor turns on a collector the program turned off."""
+    from dew._heap import started, starting
+
+    came = gc.get_threshold()
+
+    def chosen() -> None:
+        # As a program sets some of them: the others as it reads them, a held start's raised one among them.
+        gc.set_threshold(*(now if mine is None else mine
+                           for mine, now in zip(own, gc.get_threshold(), strict=True)))
+
+    expected = tuple(was if mine is None else mine for mine, was in zip(own, came, strict=True))
+    try:
+        if not within:
+            chosen()
+        with starting():
+            if within:
+                chosen()
+            elif own[0] in (0, 90_000):
+                assert gc.get_threshold() == expected
+            started()
+            assert gc.get_threshold() == expected
+        assert gc.get_threshold() == expected
+    finally:
+        gc.set_threshold(*came)
+
+
+@pytest.mark.parametrize("trains", [True, False], ids=["train", "lower"])
+def test_a_dew_command_that_trains_loads_its_run_in_a_held_start_and_no_other_does(
+        trains, tmp_path, monkeypatch):
+    """`dew train` as a process of its own (`main.command`) loads its run's file with the collector's youngest
+    threshold raised, and puts back the process's as it ends, on an error too. A command that trains nothing
+    leaves the collector alone, and so does `main` called in a program's own process."""
+    from dew._cli.main import command, main
+
+    came, told = gc.get_threshold(), tmp_path / "told"
+    # A name of each case's own: a process loads one run file of a name.
+    run = tmp_path / f"held_start_{'trains' if trains else 'lowers'}.py"
+    run.write_text("import gc\nfrom pathlib import Path\n\n"
+                   f"Path({str(told)!r}).write_text(str(gc.get_threshold()[0]))\nraise SystemExit(7)\n")
+    stated = ["train", str(run)] if trains else ["lower", str(run), "target:check", "--target.generation",
+                                                 "sm80"]
+    with pytest.raises(SystemExit) as ended:
+        main(stated)
+    assert ended.value.code == 7 and int(told.read_text()) == came[0]
+    monkeypatch.setattr(sys, "argv", ["dew", *stated])
+    with pytest.raises(SystemExit) as ended:
+        command()
+    assert ended.value.code == 7 and (int(told.read_text()) > came[0]) == trains
+    assert gc.get_threshold() == came

@@ -8,10 +8,8 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-import gc
 import json
 import logging
-import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
@@ -25,6 +23,7 @@ from dew._cache import Carried, untraced
 from dew._cleanup import attempted
 from dew._coordination import Produced, agreed, agreed_count, agreed_values, from_every_process
 from dew._devices import cuda_lowering, deviceless
+from dew._heap import held_objects
 from dew._interrupts import interrupts_held
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
@@ -155,43 +154,6 @@ if TYPE_CHECKING:
     from dew.training.execution import HostExecution, HostPlan
     from dew.training.interval import Interval
     from dew.training.transaction import Committed
-
-
-TRACING_COLLECTIONS = 50_000
-"""The allocations between collections of Python's youngest generation while a plan search runs
-(`held_objects`), past CPython's 700: its traces allocate millions of short-lived objects."""
-
-_HELD = 0
-"""The blocks of `held_objects` open, across nesting and threads."""
-
-_HELD_GUARD = threading.Lock()
-
-_THRESHOLDS: list[int] = []
-"""Python's collection thresholds as the first open block of `held_objects` found them."""
-
-
-@contextlib.contextmanager
-def held_objects() -> Iterator[None]:
-    """Within the block, the youngest generation of Python's collector collects every `TRACING_COLLECTIONS`
-    allocations: a plan search's traces, compiles and bookkeeping make millions of short-lived objects, and
-    each full collection their collections led to walked the long-lived ones beside them (row 2440). The
-    process's permanent generation is no part of it: a freeze is the process's own to make and undo (one made
-    before Dew was imported reads as CPython 3.12's own immortal objects do, which each collection returns to
-    it), so the block never freezes nor unfreezes. Nested and concurrent blocks share one threshold; the last
-    to leave restores the process's."""
-    global _HELD
-    with _HELD_GUARD:
-        if not _HELD:
-            _THRESHOLDS[:] = gc.get_threshold()
-            gc.set_threshold(TRACING_COLLECTIONS, *_THRESHOLDS[1:])
-        _HELD += 1
-    try:
-        yield
-    finally:
-        with _HELD_GUARD:
-            _HELD -= 1
-            if not _HELD:
-                gc.set_threshold(*_THRESHOLDS)
 
 
 _log = logging.getLogger(__name__)
