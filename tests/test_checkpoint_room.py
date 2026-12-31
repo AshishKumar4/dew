@@ -1169,6 +1169,80 @@ def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_ste
     assert (int(state.step), started.start_step, len(failed)) == (4, 2 if resume == "auto" else 0, 1)
 
 
+def test_a_configured_run_whose_standing_record_its_storage_cannot_read_trains_and_replaces_it(
+        tmp_path, monkeypatch):
+    """A fresh configured run in a directory holding a record of an earlier attempt and no step, whose first
+    read of that record fails with an I/O error: the run starts, trains and replaces the record with its own
+    at its first save (row 21726: the record was read before the fit's recovery, and its failure ended the
+    run)."""
+    runs, failed = tmp_path / "runs", []
+    config = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=2, checkpoint_every=1,
+                                             log_every=1, eval_every=None))
+    RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=7)).save(str(runs / "run"))
+    paths = type(epath.Path(str(runs)))
+    read = paths.read_text
+
+    def reading(path, *given, **asked):
+        if path.name == "run.json" and not failed:
+            failed.append(str(path))
+            raise OSError(errno.EIO, f"Input/output error reading {path}")
+        return read(path, *given, **asked)
+
+    monkeypatch.setattr(paths, "read_text", reading)
+    state = config.train(Regression(), Loader(lambda partition: Counting(), None, None, BATCH), name="run")
+    assert int(state.step) == 2 and len(failed) == 1 and committed_steps(runs / "run") == [1, 2]
+    assert RunConfig.load(str(runs / "run")).trainer.steps == 2
+
+
+class TransportError(Exception):
+    """A bucket's transport failing past its retries, which no backend raises as an `OSError`."""
+
+
+def test_a_save_whose_records_bucket_transport_fails_is_skipped_and_the_run_saves_on(tmp_path, monkeypatch):
+    """A run's first save, whose write of the run's record fails as a bucket's transport fails, raising no
+    `OSError`: a fault of the save's storage, skipped, and the run saves on (row 21727: the record's write
+    stood outside the save's storage seam, and the transport's failure ended the run)."""
+    link, failed = os.link, []
+
+    def linking(source, target, *given, **asked):
+        if Path(target).name == "run.json" and not failed:
+            failed.append(target)
+            raise TransportError(f"the transport ended writing {target}")
+        return link(source, target, *given, **asked)
+
+    monkeypatch.setattr(os, "link", linking)
+    checkpoints = Checkpoints(str(tmp_path / "run"), keep=10)
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=3, checkpoint_every=1)
+    assert (int(state.step), checkpoints.skipped, checkpoints.committed()) == (3, [1], [2, 3])
+
+
+def test_a_save_finding_another_runs_record_in_its_directory_clears_nothing_of_that_runs(tmp_path):
+    """A configured run's directory taken by another run as its second save fails, that run's record and its
+    write in flight left there: the run's next save refuses to write beside them, a fault of its storage, and
+    clears nothing of the other run's, its last save raising past its wait (row 21728: the refusal cleared the
+    other run's partial write as though the run had made it)."""
+    directory = tmp_path / "run"
+    other = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(tmp_path), steps=7))
+
+    class Taken(Quoted):
+        """Its directory taken by the other run as its third save begins, the other's write in flight."""
+
+        def save(self, step, *options, **named):
+            if step == 3:
+                other.save(str(directory))
+                (directory / "9.orbax-checkpoint-tmp-1").mkdir()
+            super().save(step, *options, **named)
+
+    checkpoints = Taken(str(directory), scheduled({2: 1}), _io_error, room=Stated(1 << 60), keep=10, wait=0.0)
+    checkpoints.hold_run(RunConfig(trainer=TrainerConfig(checkpoint_dir=str(tmp_path), steps=3)).record())
+    with pytest.raises(OSError):
+        Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
+            Loader(lambda partition: Counting(), None, None, BATCH), steps=3, checkpoint_every=1)
+    assert (directory / "9.orbax-checkpoint-tmp-1").is_dir() and checkpoints.committed() == [1]
+    assert RunConfig.load(str(directory)).trainer.steps == 7
+
+
 def test_a_runs_last_save_its_storage_never_takes_writes_its_local_copy_then_raises(tmp_path):
     """A run's last save its storage fails past the run's wait (none, here): the run writes its local copy of
     the last step, so the weights it trained stand on its host's disk, and then raises its storage's own

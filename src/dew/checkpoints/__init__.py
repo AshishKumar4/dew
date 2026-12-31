@@ -808,9 +808,8 @@ class Checkpoints:
         self._deleting: tuple[Deletion | None, frozenset[int]] | None = None
         self.local_directory = None if local_directory is None else str(location(local_directory))
         self.local_every = local_every
-        # Why the run these checkpoints keep has no record that rebuilds it (`python_run`); a configured run's
-        # own record, held, and the directory process 0 last wrote it in since the store opened (`hold_run`);
-        # the directory process 0 created the run's record in to rescue its last save to (`_room.rescued`).
+        # Why no record rebuilds the run (`python_run`); a configured run's own record, the one it admitted,
+        # where process 0 last wrote it (`hold_run`) and where it claimed a rescue (`_room.rescued`).
         self._reasons: tuple[str, ...] = ()
         self._run_record: dict[str, JSON] | None = None
         self._admitted: str | None = None
@@ -843,17 +842,17 @@ class Checkpoints:
         return [rank for rank in rankings
                 if rank.score is not None and self._rank_active(dataclasses.asdict(rank))]
 
-    def _candidates(self, rankings: Sequence[Ranking]) -> tuple[Ranking, ...]:
+    def _candidates(self, rankings: Sequence[Ranking], *, opened: bool = True) -> tuple[Ranking, ...]:
         """The `rankings` whose scores enter their best-K sets against the retained steps and the save in
-        flight their ranking ranks alike (`_rank_active`, retention's and `best`'s rule too; row 19331), as
-        this process reads them; a run's evaluation agrees them (`_room.ranked_candidates`)."""
+        flight their ranking ranks alike (`_rank_active`; row 19331), as this process reads them (`kept`);
+        a run's evaluation agrees them (`_room.ranked_candidates`)."""
         eligible = self._eligible(rankings)
         if not eligible:
             return ()
-        store = self._open()
-        if self._pending is not None and not store.is_saving_in_progress():
+        store = self._open() if opened else self._manager
+        if self._pending is not None and store is not None and not store.is_saving_in_progress():
             self._pending = None
-        retained = {checkpoint.step: checkpoint for checkpoint in self.kept()}
+        retained = {checkpoint.step: checkpoint for checkpoint in self.kept(opened=opened)}
         if self._pending is not None and (entry := self._known(self._pending)) is not None:
             retained.setdefault(self._pending,
                                 _kept(self._pending, entry.metrics, entry.custom, entry.payloads))
@@ -872,10 +871,11 @@ class Checkpoints:
         """Return whether an evaluation would enter the best-K set of any of its trackers."""
         return bool(self._candidates((ranking,) if isinstance(ranking, Ranking) else ranking))
 
-    def _cache_step(self, step: int, store: ocp.CheckpointManager) -> None:
-        """Cache the header and metrics when the staged write commits, without opening array stores."""
-        custom = ocp.metadata.get_step_metadata(self.path(step)).custom_metadata
-        self._committed[step] = _Save(dict(store.metrics(step) or {}), copy.deepcopy(custom or {}),
+    def _cache_step(self, step: int, store: ocp.CheckpointManager | None) -> None:
+        """Cache the header and metrics as the staged write commits, opening no array store."""
+        header = ocp.metadata.get_step_metadata(self.path(step))
+        metrics = header.metrics if store is None else store.metrics(step)
+        self._committed[step] = _Save(dict(metrics or {}), copy.deepcopy(header.custom_metadata or {}),
                                       _held_payloads(self.path(step)))
         self._staged.pop(step, None)
 
@@ -903,12 +903,13 @@ class Checkpoints:
         # nothing here opens the store or reads what this process cached of it.
         return sorted(found.step for found in ocp.step.standard_name_format().find_all(self.directory))
 
-    def kept(self) -> list[Kept]:
-        """Return the committed retained steps, oldest first; their immutable metadata is cached.
-        The steps are those this process's store saw open or saved itself; a process that reads a
-        run another saves into lists its new steps with `committed`."""
-        persistent = self._open()
-        active = set(persistent.all_steps())
+    def kept(self, *, opened: bool = True) -> list[Kept]:
+        """Return the committed retained steps, oldest first; their immutable metadata is cached. The steps
+        are those this process's store saw open or saved itself, or, not `opened`, its directory lists where
+        the store is not open (`_room.ranked_candidates`); a reader lists another's with `committed`."""
+        persistent = self._open() if opened else self._manager
+        active = set(persistent.all_steps() if persistent is not None else
+                     (found.step for found in ocp.step.standard_name_format().find_all(self.directory)))
         for step in set(self._committed) - active:
             del self._committed[step]
         for step in sorted(active - set(self._committed)):
@@ -926,11 +927,9 @@ class Checkpoints:
         self._reasons = tuple(reasons)
 
     def hold_run(self, record: Mapping[str, JSON], admitted: str | None = None) -> None:
-        """Hold `record`, a configured run's (`dew.config.RunConfig.record`), as the record at the run's root
-        (`RUN_FILE`) in place of the one the run `admitted` there, as its file read, or none: written as its
-        fit starts, past its directory's check (`_room.preflight`), else at its first save in each directory
-        it saves to, a fault of that save (`_run_record.identified`; row 21680: written before that check, it
-        ended a fresh run)."""
+        """Hold `record`, a configured run's (`dew.config.RunConfig.record`), as its root's record
+        (`RUN_FILE`) in place of the one its resume `admitted` (its file's text), written past its directory's
+        check as its fit starts (`_room.preflight`), else at its first save in each directory (row 21680)."""
         self._run_record, self._admitted, self._recorded = json.loads(json.dumps(record)), admitted, None
 
     def cooldown(self, step: int) -> Mapping[str, object] | None:
@@ -1264,14 +1263,18 @@ class Checkpoints:
         (`dew.inference.tasks.hold_sources`): process 0's writes beside a step, agreed before the frozen
         store's sweep, so one its storage fails meets every process at one agreement, a fault of the save
         (row 21679: process 0 failed them alone, met its peers' sweep with its fault, and the rounds
-        crossed)."""
-        from dew.inference.tasks import hold_sources
+        crossed), within the save's storage seam, a bucket's transport's failure its storage's (row 21727);
+        a declaration naming another tokenizer refused before it, the program's own."""
+        from dew.inference.tasks import declared_tokenizer, held_sources
+
+        declared = None if tokenizer is None else declared_tokenizer(artifact, tokenizer)
 
         def held() -> None:
             identified(self)
-            hold_sources(artifact, self.directory, tokenizer)
+            held_sources(artifact, self.directory, declared)
 
-        agreed("the run's record and held sources written", held)
+        with self._storage(seam=True):
+            agreed("the run's record and held sources written", held)
 
     def save(
         self,

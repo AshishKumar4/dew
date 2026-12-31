@@ -53,7 +53,6 @@ from dew._coordination import (
     PeerFailure,
     agreed,
     agreed_from_process_zero,
-    agreed_values,
     broadcast_from_process_zero,
     by_rank,
     from_every_process,
@@ -64,7 +63,7 @@ from dew._interrupts import HEARD, interrupts_firm, interrupts_held, interrupts_
 from dew._records import JSON, integer, listed
 from dew._waits import Notice, condition_waited
 from dew.checkpoints._payloads import RESUME
-from dew.checkpoints._run_record import RUN_FILE, identified, record_text, run_record
+from dew.checkpoints._run_record import RUN_FILE, ForeignRun, identified, record_text, run_record
 from dew.checkpoints._step_files import FROZEN_STORE
 from dew.checkpoints._step_records import UnsharedDirectory, _check_shared
 from dew.checkpoints.submesh import unique_shards
@@ -172,13 +171,16 @@ def probed(room: Callable[[], tuple[int, int, int] | None], where: str
 def faulted(error: BaseException, seam: bool, room: Callable[[], tuple[int, int, int] | None],
             size: int) -> str | None:
     """What kind of storage fault a save's `error` is: "room", for want of room (`short`, `size` the bytes the
-    save had still to write); "storage", any other failure of storage, an `OSError` among its causes (a
+    save had still to write); "foreign", another run's record standing in the run's directory (`ForeignRun`);
+    "storage", any other failure of storage, an `OSError` among its causes (a
     directory some processes do not see, `UnsharedDirectory`; a stale NFS handle, a permission, a read-only
     filesystem, a deadline's `TimeoutError`), or a failure a storage seam raised (`seam`: a writer's wait for
     its write, TensorStore's and Orbax's wrappings of its status; an upkeep's deletion or listing, a bucket's
     transport), where no code of the program's runs, that no bug raises (`BUGS`); None for any other, the
     save's own refusal or its code's failure. The program's own code a save runs (a retention predicate,
     `Keep.where`) is judged where it runs, whatever it raises (`agreed_fault`'s `program`)."""
+    if any(isinstance(cause, ForeignRun) for cause in _causes(error)):
+        return "foreign"
     if short(error, room, size):
         return "room"
     if any(isinstance(cause, OSError) for cause in _causes(error)):
@@ -215,6 +217,8 @@ class Fault(NamedTuple):
     failure: BaseException
     room: bool
     told: dict[int, tuple[str, str]]
+    foreign: bool = False
+    """Whether another run's record stood in the directory, which the save never wrote into (`ForeignRun`)."""
 
     def said(self) -> str:
         """The processes it failed on, the first one's cause and its remedy, as a run says them."""
@@ -258,7 +262,8 @@ def agreed_fault(checkpoints: Checkpoints, error: BaseException | None, size: in
         return None
     rank = min(failing)
     failure = error or RuntimeError(f"process {rank}'s checkpoint save in {where} failed: {failing[rank][0]}")
-    return Fault(failure, any(kind == "room" for kind, _ in told.values()), failing)
+    return Fault(failure, any(kind == "room" for kind, _ in told.values()), failing,
+                 any(kind == "foreign" for kind, _ in told.values()))
 
 
 def cleared(directory: str) -> None:
@@ -367,19 +372,17 @@ def maintained(checkpoints: Checkpoints, phase: str, failed: Exception, *, seam:
 
 def ranked_candidates(checkpoints: Checkpoints, rankings: Sequence[Ranking]) -> tuple[Ranking, ...]:
     """The `rankings` an evaluation of a run scored whose scores enter their best-K sets
-    (`Checkpoints._candidates`), as process 0 reads the steps kept, every process told its one verdict, the
-    store opened by every process first; a read its storage fails said (`maintained`), each that ranks then a
-    candidate, which the save's own retention ranks (row 21681: the run read the steps outside every
-    recovery, a store a skip had let go opened there; its review: each process ranked by its own read)."""
+    (`Checkpoints._candidates`), as process 0 reads the steps kept, every process told its one verdict, no
+    store opened for it (`Checkpoints.kept`'s `opened`); a read its storage fails said (`maintained`), each
+    that ranks then a candidate, which the save's own retention ranks (row 21681: the run read the steps
+    outside every recovery, a store a skip had let go opened there; its review: each process ranked by its
+    own read; row 21729: every process opened the store, whose opening meets every process, for it)."""
     def verdict() -> JSON:
-        checkpoints._open()
-        if jax.process_index() != 0:
-            return None
-        kept = checkpoints._candidates(rankings)
+        kept = checkpoints._candidates(rankings, opened=False)
         return [index for index, rank in enumerate(rankings) if rank in kept]
 
     try:
-        _, told = agreed_values("the scores a ranking keeps", verdict, lambda indices: indices)
+        told = [agreed_from_process_zero("the scores a ranking keeps", verdict)]
     except Exception as unread:
         maintained(checkpoints, "a ranking's read of the steps kept", unread)
         return tuple(checkpoints._eligible(rankings))
@@ -389,12 +392,15 @@ def ranked_candidates(checkpoints: Checkpoints, rankings: Sequence[Ranking]) -> 
 
 def recovered(checkpoints: Checkpoints, fault: Fault) -> None:
     """What a save its storage failed (`fault`) left in the checkpoints' directory cleared by its owner
-    (`cleared`, `by_owner`), best-effort (`maintained`), the steps committed before the save untouched. A
-    fault other than room lets the store's manager go (`reopened`)."""
-    try:
-        by_owner("a failed save's partial writes cleared", lambda: cleared(checkpoints.directory))
-    except Exception as clearing:
-        maintained(checkpoints, "a failed save's clearing", clearing)
+    (`cleared`, `by_owner`), best-effort (`maintained`), the steps committed before the save untouched; none
+    where another run's record stood there, which the save never wrote into, every process alike (row 21728:
+    the clearing deleted the other run's partial writes). A fault other than room lets the store's manager go
+    (`reopened`)."""
+    if not fault.foreign:
+        try:
+            by_owner("a failed save's partial writes cleared", lambda: cleared(checkpoints.directory))
+        except Exception as clearing:
+            maintained(checkpoints, "a failed save's clearing", clearing)
     if not fault.room:
         reopened(checkpoints)
 
