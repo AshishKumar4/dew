@@ -291,8 +291,15 @@ def is_recording() -> bool:
     return bool(_RECORDINGS.get())
 
 
+def alike(now: Hashable, held: Hashable) -> bool:
+    """Whether a fact answering `now` answers as it did when it answered `held`: the same answer, or an equal
+    one of its type, never an equal value of another (`1` and `True`, `0` and `0.0`), which a program reading
+    it computes otherwise with (row 21717)."""
+    return now is held or (type(now) is type(held) and now == held)
+
+
 def _matches(entry: tuple[Callable[[], Hashable], Hashable]) -> bool:
-    return entry[0]() == entry[1]
+    return alike(entry[0](), entry[1])
 
 
 def still(reads: Facts) -> bool:
@@ -310,7 +317,7 @@ def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | No
     entries = tuple(frozen.items())
     for index, (question, (asked, answer)) in enumerate(entries):
         current = asked()
-        if current != answer:
+        if not alike(current, answer):
             out: list[tuple[Hashable, Hashable]] = [(q, a) for q, (_, a) in entries[:index]]
             out.append((question, current))
             for q, (fn, _) in entries[index + 1:]:
@@ -387,7 +394,7 @@ def answering(*facts: Callable, own: Callable[[Hashable], bool] = lambda key: Tr
         yield
     captured = copied(reads)
     set_here = {key for fact in facts for key, (asked, answer) in of(fact, captured).items()
-                if own(key) and asked() != answer}
+                if own(key) and not alike(asked(), answer)}
     replay(MappingProxyType({key: answered for key, answered in captured.items() if key not in set_here}))
 
 
@@ -407,11 +414,11 @@ def answering_restored(enter: Callable[[], contextlib.AbstractContextManager]) -
         yield
     captured = copied(reads)
     with detached():
-        moved = {key: answered for key, answered in captured.items() if answered[0]() != answered[1]}
+        moved = {key: answered for key, answered in captured.items() if not alike(answered[0](), answered[1])}
         own: set[Hashable] = set()
         if moved:
             with enter():
-                own = {key for key, (asked, answer) in moved.items() if asked() == answer}
+                own = {key for key, (asked, answer) in moved.items() if alike(asked(), answer)}
     replay(MappingProxyType({key: answered for key, answered in captured.items() if key not in own}))
 
 
@@ -477,8 +484,7 @@ def _declared[**Question, Answer](reader: Callable[Question, Answer], scope: Sco
             already = True
             for each in recordings:
                 prev = each.reads.get(key)
-                if prev is None or (prev[1] is not held and (
-                        type(prev[1]) is not type(held) or prev[1] != held)):
+                if prev is None or not alike(held, prev[1]):
                     already = False
                     break
             if already:
