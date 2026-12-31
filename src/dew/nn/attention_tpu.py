@@ -329,12 +329,13 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
     The kernel walks whole blocks of queries and keys (`_flash_blocks`), so the call's
     are padded to them, a padded key hidden too. A hidden logit is half the room the
     kernel's own mask value (`DEFAULT_MASK_VALUE`, which it adds to each logit it masks
-    by causality or the documents) leaves below float32's least, and replaces the bias of
-    a key the mask hides, a bias of the call's own held no lower: a logit hidden by both
-    stays finite, where the least plus the mask value overflowed to -inf, and a row whose
-    first key block was hidden whole by both (a padded query of a packed call, a document
-    whose first keys are invalid) took exp(-inf + inf) as its weights, NaN through every
-    key's gradient. `sinks`, a logit of no
+    by causality or the documents) leaves below float32's least. A key the mask hides
+    takes the dtype's least in place of its bias, and a logit the kernel masks holds its
+    term no lower than the hidden logit, a key it sees keeping its bias: a logit hidden by
+    both stays finite, where the least plus the mask value overflowed to -inf, and a row
+    whose first key block was hidden whole by both (a padded query of a packed call, a
+    document whose first keys are invalid) took exp(-inf + inf) as its weights, NaN through
+    every key's gradient. `sinks`, a logit of no
     value a head (`[H]`) or a query and head (`[B, Q, H]`), are one more key of zero
     values past the call's, its logit the sink (the kernel differentiates `ab`, so
     its gradient is the column's); that key sits past every query, so causality and
@@ -370,14 +371,15 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         own = (query_ids[:, None, :, None] == key_ids[:, None, None, :]) & (query_ids[:, None, :, None] != 0)
         mask = own if mask is None else jnp.logical_and(mask, own)
     hidden = jnp.asarray((float(jnp.finfo(jnp.float32).min) - DEFAULT_MASK_VALUE) / 2, q.dtype)
-    if combined is not None:
-        # A bias of the call's own hides no more below the hidden logit, and stays finite where the kernel
-        # masks its logit again (a key column hidden by the dtype's least).
-        combined = jnp.maximum(combined, hidden)
     if mask is not None:
-        # A key the mask hides takes the hidden logit in place of the bias, never added to it.
-        visible = jnp.broadcast_to(mask, rectangle)
-        combined = jnp.where(visible, jnp.zeros((), q.dtype) if combined is None else combined, hidden)
+        # A key the mask hides takes the dtype's least in place of the bias, never added to it.
+        combined = jnp.where(jnp.broadcast_to(mask, rectangle),
+                             jnp.zeros((), q.dtype) if combined is None else combined, jnp.finfo(q.dtype).min)
+    masked = None if combined is None or folded else _kernel_masked(segment_ids, causal, queries, keys)
+    if masked is not None:
+        # Where the kernel masks a logit itself, adding its mask value, the logit's own term held no lower
+        # than the hidden logit stays finite; a key it sees keeps its bias as it is.
+        combined = jnp.where(masked, jnp.maximum(combined, hidden), combined)
     if folded:
         sink = (jnp.broadcast_to(sinks.astype(q.dtype)[None, :, None], (batch, heads, queries))
                 if sinks.ndim == 1 else jnp.moveaxis(sinks.astype(q.dtype), 2, 1))
@@ -404,6 +406,19 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         return out
     seen = jnp.any(jnp.broadcast_to(mask, rectangle), axis=-1)  # [B, H, Q]
     return jnp.where(jnp.moveaxis(seen, 1, 2)[..., None], out, jnp.zeros((), out.dtype))
+
+
+def _kernel_masked(segment_ids, causal: bool, queries: int, keys: int) -> jax.Array | None:
+    """Where the flash kernel masks a call's logit itself, `[B or 1, 1, Q, K]`: a key past its query where
+    `causal`, and one of another document (`segment_ids`); None where it masks none."""
+    masked = None
+    if causal:
+        masked = ~structural_mask(jnp.arange(queries), keys, True, None)
+    if segment_ids is not None:
+        query_ids, key_ids = document_ids(segment_ids)
+        apart = query_ids[:, None, :, None] != key_ids[:, None, None, :]
+        masked = apart if masked is None else masked | apart
+    return masked
 
 
 def _flash_blocks() -> tuple[int, int]:
