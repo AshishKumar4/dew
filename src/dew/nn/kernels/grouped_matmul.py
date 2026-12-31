@@ -129,29 +129,28 @@ class GroupedCase:
 _Need = selection.Requirement[GroupedCase]
 """A requirement of a `GroupedCase`."""
 
-ADMITTED = (
+DECLARATION = _Need('declaration', lambda case: case.explicit or not case.product.declared_alone,
+                    lambda case: f"{case.product.refusal}: the portable product computes the declaration",
+                    row='ledger 1295', kind='handoff')
+"""A declaration the call states for the kernels, whatever its role: one they refuse for the declaration
+alone (`Product.declared_alone`) a hand-off to the portable product where no call names them, asked before
+a derivative's hand-off (`RIME`) so an unnamed call says that, and a named one's refusal raised
+(`SUPPORTS`' 'product')."""
+
+SUPPORTS = (
     _Need('capability', lambda case: case.placed, "the kernels need a CUDA GPU of sm80 or later",
           row=INHERENT),
     _Need('placement', lambda case: case.whole,
           "a mesh axis splits the operands, or a shard_map that checks varying axes holds them, and the "
           "kernels see whole arrays", row='ledger 1306'),
-    _Need('declaration', lambda case: case.explicit or not case.product.declared_alone,
-          lambda case: f"{case.product.refusal}: the portable product computes the declaration",
-          row='ledger 1295', kind='handoff'),
-)
-"""What every launch needs of a grouped product before it is any role's: a GPU that runs it, whole operands,
-and a declaration the call states for the kernels, one they refuse for the declaration alone
-(`Product.declared_alone`) a hand-off to the portable product where no call names them."""
-
-COMPUTED = (
     _Need('product', lambda case: case.product.refusal is None, lambda case: case.product.refusal or '',
           row='ledger 1295'),
     _Need('extents', lambda case: 0 not in case.extents, "the call has no rows, depth or width",
           row=INHERENT),
 )
-"""What every launch needs of the product it computes: one the kernels compute exactly on the target (its
-declaration's refusal, a named call's raised), and some extent on each axis (a product of no rows, depth or
-width is XLA's program, its sum of nothing)."""
+"""What every launch needs of a grouped product: a GPU that runs it, whole operands, a product the kernels
+compute exactly on the target (its declaration's refusal, a named call's raised), and some extent on each
+axis (a product of no rows, depth or width is XLA's program, its sum of nothing)."""
 
 
 def _drawn(case: GroupedCase) -> bool:
@@ -501,10 +500,10 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
 def _rime_direction(case: GroupedCase) -> bool:
     """A primal's product, or a derivative's Rime's GEMMs take (`GroupedCase.rime`): a reverse pass's other
     products (`GroupedCase.derived`, its dispatch's role) are the ordinary products' where a call names Rime,
-    as a vector's transpose is (`_drawn`); a primal's product Rime does not take still refuses. Asked after
-    `ADMITTED` and before `COMPUTED` (`RIME`): an unnamed call's declaration hands it to the portable product
-    as that, whatever its role, and a named primal's refuses, a transposed product asked for of its own among
-    them (`gemm_t`'s `derived`)."""
+    as a vector's transpose is (`_drawn`), whatever Rime refuses it for (its target, its operands' split,
+    its product); a primal's product Rime does not take still refuses, a transposed product asked for of its
+    own among them (`gemm_t`'s `derived`). Asked after `DECLARATION` alone (`RIME`), so an unnamed call's
+    declaration hands it to the portable product as that, whatever its role."""
     return not case.derived or isinstance(case.rime, RimeLaunch)
 
 
@@ -575,11 +574,11 @@ APART = Apart()
 XLA = selection.Kernel[GroupedCase]('xla', (), generic=True, portable=True)
 
 RIME = selection.Kernel[GroupedCase]('rime', (
-    *ADMITTED,
+    DECLARATION,
     _Need('direction', _rime_direction,
           "a derivative Rime's GEMMs do not take (an input gradient reading its matrix the other way, a "
           "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
-    *COMPUTED,
+    *SUPPORTS,
     _Need('program', lambda case: not isinstance(case.programs, str),
           lambda case: f"a hook Rime's element programs do not say: {case.programs}", row='ledger 19967'),
     selection.analysed('rime', lambda case: None if isinstance(case.rime, RimeLaunch) else case.rime,
