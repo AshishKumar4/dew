@@ -1513,14 +1513,13 @@ class Trainer(Generic[Loss, Effects]):
                 # Written off the loop, which never waits on it (row 2313), its clock the step it sees done.
                 interval.seen()
                 read_taken(self, run, wait=False)
-                waited = self._unproven is not None
-                if self._unproven is not None:
+                if (awaited := self._unproven) is not None:
                     # A step's failure on the devices surfaces at the next program that reads its
                     # outputs, the loss counters, so a newly compiled step's first run is awaited here,
                     # where its failure can be named.
-                    fitted, self._unproven = self._unproven.memory, None
+                    self._unproven = None
                     with run.startup.phase("wait", "waiting on the dispatched step", when=not seen):
-                        first_run(loss, run.current, fitted, self.device_mesh)
+                        first_run(loss, run.current, awaited.memory, self.device_mesh)
                 run.loss = loss
                 run.ended_by(committed, self.accumulation)
                 assert run.train is not None
@@ -1534,7 +1533,7 @@ class Trainer(Generic[Loss, Effects]):
                 # The step's batch is no cooldown branch's to hold beside its own (`_cooled`).
                 batch = device = None
                 if run.first_step is None:
-                    if not waited:
+                    if awaited is None:
                         loss.block_until_ready()
                     run.first_step = run.startup.first_step(run.started)
             self._warmed(plan, run, state, shardings, interval)

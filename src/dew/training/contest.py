@@ -37,10 +37,10 @@ if TYPE_CHECKING:
     from dew.state import Accumulation, TrainState
     from dew.training._fit import FitRun
     from dew.training.compiler import Compiled, CompiledStep
-    from dew.training.transaction import Committed
     from dew.training.planning import Planned
     from dew.training.repricing import Deferral
     from dew.training.trainer import Trainer
+    from dew.training.transaction import Committed
 
 TIMED = 3
 """The updates each plan is timed over, after one that warms it: the fewest whose median an update that
