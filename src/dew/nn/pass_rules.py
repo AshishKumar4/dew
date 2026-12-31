@@ -1931,8 +1931,9 @@ def read_modules(model, reads: ResidualReads, num_layers: int, features: int, no
     model.loop_mid_reads = ([site(layer, f'{READ_SITES}mlp_{layer}', mid=True) for layer in range(*span)]
                             if reads.sublayers else [])
     if reads.identity_keys:
-        # A key a source slot, drawn apart (N(0, I)), which each read's identity query, drawn at zero, scores.
-        model.loop_keys = model.param(KEYS, nn.initializers.normal(1.0),
+        # A key a source slot, drawn apart at unit norm (each entry `N(0, 1/D)`), which each read's identity
+        # query, drawn at zero, scores unscaled at the step a content score scaled by `1/sqrt(D)` takes.
+        model.loop_keys = model.param(KEYS, nn.initializers.normal(features ** -0.5),
                                       (reads.source_count(span), features), jnp.float32)
     if reads.core_read:
         starts = reads.core_starts(span)
@@ -1941,7 +1942,7 @@ def read_modules(model, reads: ResidualReads, num_layers: int, features: int, no
             anchored=starts, scaled=reads.scaled, identity_keys=reads.identity_keys,
             mixture=not reads.anchored)
         if reads.identity_keys:
-            model.loop_core_keys = model.param(CORE_KEYS, nn.initializers.normal(1.0),
+            model.loop_core_keys = model.param(CORE_KEYS, nn.initializers.normal(features ** -0.5),
                                                (len(starts), features), jnp.float32)
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
         model.loop_shift = AnchorShift(rows, features, name=SHIFT)
