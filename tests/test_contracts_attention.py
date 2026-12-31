@@ -1644,11 +1644,9 @@ def test_keys_of_another_width_than_their_queries_are_refused_before_routing(ent
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_sequence_split_call_of_unlike_head_widths_is_refused_before_its_masks_or_route(monkeypatch):
-    """A causal call of 64-wide queries beside 32-wide keys over a two-way sequence axis is refused before it
-    plans its shards' visibility (`attention._sequence_sharded`) or a kernel for a materialized mask
-    (`kernel_for_materialized_mask`): the body's first read refuses it, as the dispatch's does a direct call
-    (row 21684)."""
+def test_a_sequence_split_call_of_unlike_head_widths_is_refused_as_it_traces():
+    """A causal call of 64-wide queries beside 32-wide keys over a two-way sequence axis is refused as it
+    traces, by the body's first read (`attention._one_head_width_refused`) (row 21684)."""
     from jax.sharding import AxisType
 
     from dew.mesh import SEQUENCE_AXIS
