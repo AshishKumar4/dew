@@ -454,8 +454,8 @@ class RunJournal(LocalTracker):
             report()
         except OSError as refused:
             self.refused = refused
-            _log.warning("the run's journal in %s could not be written (%r), so the run goes on without it",
-                         self.directory, refused)
+            _log.warning("the run's journal in %s could not be written (%s), so the run goes on without it",
+                         self.directory, repr(refused))
 
 
 def _curves(history: Mapping[str, list[tuple[int, float]]], metrics: tuple[str, ...], *, smooth: int = 1,

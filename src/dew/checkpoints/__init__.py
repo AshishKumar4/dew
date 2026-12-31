@@ -120,7 +120,6 @@ from dew.checkpoints._payloads import (
 )
 from dew.checkpoints._published import (
     RankedSteps,
-    Retained,
     generation,
     merged,
     published_beside,
