@@ -48,7 +48,7 @@ from dew._records import JSON, integer, integers, json_value, listed, record, sc
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
 from dew.distributed.placement import parameter_axes
-from dew.mesh import DILOCO_AXIS, LogicalAxes, logical_spec, mesh_axes
+from dew.mesh import DILOCO_AXIS, logical_spec, mesh_axes
 from dew.nn.backbones.decoder_recompute import rung_of
 from dew.nn.backbones.layer_names import group_layers, stored_layers
 from dew.nn.expert_parameters import over_experts
@@ -211,33 +211,23 @@ def splits_parameter(leaf) -> bool:
 
 def _split_along_experts(path, leaf) -> bool | None:
     """Whether `leaf`, a placed parameter a parameter axis splits, is a bank split along its experts alone
-    (its leading declared dimension past its stack's, `expert_parameters.over_experts`), over the axes its
-    dispatch exchanges rows over (`expert_routes.exchange_axes`, its mixture's stated dispatch,
-    `declared_dispatch`, resolved by its placement as the dispatch resolves it): its rows read where they lie,
-    none gathered. A bank the rules split on another dimension too (six experts on two expert devices by two
-    fsdp, its width over fsdp), or one its mixture dispatches globally (row 19577), is gathered for each use
-    (`dew.nn.expert_parameters._read_parameter`). None where its declared axes are unread here
-    (`declared_axes`, a run banked under a name no declaration holds)."""
+    over the axes its dispatch exchanges rows over (`expert_parameters.exchanged_expert_axes`): its rows read
+    where they lie, none gathered. A bank split on another dimension too, or dispatched globally, is gathered
+    for each use. None where its declared axes are unread here."""
+    from dew.nn.expert_parameters import exchanged_expert_axes
+
     axes = declared_axes(path, leaf.ndim)
     if axes is None:
         return None
-    stacked = _expert_dimension(axes)
-    if stacked is None:
+    stacked = next((index for index, axis in enumerate(axes) if axis is not None), len(axes))
+    if len(axes) - stacked < 2 or not over_experts(axes[stacked:]):
         return False
-    mesh, partitions = leaf.sharding.mesh, spec_partitions(leaf.sharding.spec, leaf.ndim)
+    mesh, spec = leaf.sharding.mesh, leaf.sharding.spec
+    partitions = spec_partitions(spec, leaf.ndim)
     split = [index for index, assignment in enumerate(partitions) if index >= stacked
              and any(mesh.shape[axis] > 1 for axis in parameter_axes(mesh_axes(assignment)))]
-    placed = mesh_axes(partitions[stacked])
-    exchanged = exchange_axes(declared_dispatch(path), leaf.shape[stacked], placed, mesh)
-    return split == [stacked] and placed == exchanged
-
-
-def _expert_dimension(axes: LogicalAxes) -> int | None:
-    """The dimension of a parameter of declared `axes` that holds a bank's experts, its leading one past its
-    stack's (`declared_axes` names no stacked dimension; `expert_parameters.over_experts`), of a matrix's
-    two or more; None for any other parameter."""
-    stacked = next((index for index, axis in enumerate(axes) if axis is not None), len(axes))
-    return stacked if len(axes) - stacked >= 2 and over_experts(axes[stacked:]) else None
+    placed = frozenset(mesh_axes(partitions[stacked]))
+    return split == [stacked] and placed == exchanged_expert_axes(path, leaf.shape, spec, mesh)
 
 
 def exchanged_banks(objective, layers: Variables, mesh: Mesh | AbstractMesh) -> frozenset[tuple[str, ...]]:

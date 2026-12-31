@@ -618,7 +618,9 @@ def _check_paired_mxfp8_and_rime_composites(rng, numerics, indices) -> None:
 
 
 def _check_explicit_paired_mxfp8() -> None:
-    """Equal Explicit N-sharded paired MXFP8 halves keep native b_parts=2 locally per shard on sm103."""
+    """Equal Explicit N-sharded paired MXFP8 halves keep native b_parts=2 at local width 256 on sm103."""
+    from jax.core import ShapedArray
+
     from dew.distributed.placement import MeshSpec
     from dew.nn import programs
     from dew.nn.kernels import projections
@@ -643,10 +645,16 @@ def _check_explicit_paired_mxfp8() -> None:
     with (jax.default_device(devices[0]), generation.assumed("sm103"), recomputing((), retained=saved)):
         traced = jax.jit(chain).trace(rows, gate, up, down)
         traced.lower(lowering_platforms=("cuda",))
-    eqns = list(programs.equations(traced.jaxpr.jaxpr))
-    gmm_attrs = [{key: leaves[0] for key, leaves, _ in eq.params["attributes"]} for eq in eqns
-                 if eq.primitive.name == "composite" and eq.params["name"] == "rime.grouped_gmm"]
-    assert any(a.get("b_parts") == 2 for a in gmm_attrs), gmm_attrs
+    paired_eqns = [
+        eq for eq in programs.equations(traced.jaxpr.jaxpr)
+        if eq.primitive.name == "composite" and eq.params["name"] == "rime.grouped_gmm"
+        and {key: leaves[0] for key, leaves, _ in eq.params["attributes"]}.get("b_parts") == 2
+    ]
+    assert paired_eqns, "expected native b_parts=2 grouped_gmm on equal Explicit N-sharded halves"
+    shapes = [(a.shape, b.shape) for eq in paired_eqns
+              if isinstance(a := eq.invars[1].aval, ShapedArray)
+              and isinstance(b := eq.invars[2].aval, ShapedArray)]
+    assert shapes and all(s == ((2, 256, 256), (2, 256, 256)) for s in shapes), shapes
 
 
 def test_a_mixtures_shared_experts_join_its_routes_in_one_sum():
