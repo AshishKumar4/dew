@@ -17,7 +17,6 @@ from dew.nn.precision import widened
 
 from .scatter import gather_positions
 from .sharding import placed_alike, placed_like, row_shards, rows_put
-from .visibility import visible
 
 
 class CrossDocuments(NamedTuple):
@@ -31,8 +30,9 @@ class CrossDocuments(NamedTuple):
     Under causality or a window, a document's queries are its last keys, in
     order: the last query reads up to the document's last key, the one before
     it one key less (FlashAttention's alignment of a sequence's queries to the
-    bottom right of its keys). A cache call is one: its tokens were appended
-    after the keys its row held (`cross_document_mask`)."""
+    bottom right of its keys), its keys counted in index order wherever they
+    lie. A cache call is one: its tokens were appended after the keys its row
+    held (`cross_document_mask`)."""
 
     query: jax.Array
     key: jax.Array
@@ -149,7 +149,7 @@ def searched_rows(ordered: jax.Array, wanted: jax.Array, side: str) -> jax.Array
 def query_order(ids: jax.Array) -> jax.Array:
     """The stable permutation `[B, Q]` that puts each row's queries `ids` in document order, padding
     last: the order FlashAttention's packed sequences take them in, and the one their ranks come
-    from (`aligned_places`)."""
+    from (`query_ranks`)."""
     return jnp.argsort(_padding_last(ids), axis=-1, stable=True)
 
 
@@ -161,38 +161,22 @@ def searched_ids(segment_ids) -> tuple[jax.Array, jax.Array]:
     return queries, whole_along(keys, 1)
 
 
-def held_keys(segment_ids: CrossDocuments) -> jax.Array:
-    """How many keys each query's document holds in its row, `[B, Q]`, searched in the keys'
-    ascending order (`CrossDocuments`), which needs no sort."""
-    queries, keys = searched_ids(segment_ids)
-    ordered, wanted = _padding_last(keys), _padding_last(queries)
-    return searched_rows(ordered, wanted, "right") - searched_rows(ordered, wanted, "left")
-
-
 def holds_keys(segment_ids: CrossDocuments) -> jax.Array:
     """Whether each query's document holds any key in its row, `[B, Q]`, whatever order the keys stand
-    in: the keys sorted first (`held_keys` reads them in ascending order), a padding query (0) holding
-    none."""
+    in: the keys sorted first, a padding query (0) holding none."""
     queries, keys = searched_ids(segment_ids)
     ordered, wanted = jnp.sort(_padding_last(keys), axis=-1), _padding_last(queries)
     found = searched_rows(ordered, wanted, "right") > searched_rows(ordered, wanted, "left")
     return (queries != 0) & found
 
 
-def aligned_places(segment_ids: CrossDocuments) -> jax.Array:
-    """Each query's place among its document's keys under causality or a window, `[B, Q]`: a document's
-    query of rank r among its Q queries sits at rank K - Q + r among its K keys (`CrossDocuments`), its
-    document's keys counted (`held_keys`) and its rank read (`query_ranks`)."""
-    queries, _ = document_ids(segment_ids)
-    return held_keys(segment_ids) + query_ranks(queries)
-
-
 def query_ranks(queries: jax.Array) -> jax.Array:
     """Each query's rank among its document's queries less their count, `[B, Q]`: r - Q for a document's
-    query of rank r among its Q (`aligned_places`). Its rank and its document's count read every query of its
-    row, derived over each row's queries whole (`mesh.whole_along`: a sort takes no split dimension), its
-    rows as they lie, and laid back as the queries lie (`placed_like`), each device's own queries' ranks
-    alone."""
+    query of rank r among its Q, which sits at rank K - Q + r among its document's K keys under causality
+    or a window (`CrossDocuments`, `attention_masks.spans`). Its rank and its document's count read every
+    query of its row, derived over each row's queries whole (`mesh.whole_along`: a sort takes no split
+    dimension), its rows as they lie, and laid back as the queries lie (`placed_like`), each device's own
+    queries' ranks alone."""
     whole = whole_along(queries, 1)
     order = query_order(whole)
     ordered = jnp.take_along_axis(_padding_last(whole), order, axis=-1)
@@ -206,19 +190,17 @@ def query_ranks(queries: jax.Array) -> jax.Array:
 
 def cross_document_mask(segment_ids: CrossDocuments, *, causal: bool,
                         sliding_window: int | None) -> jax.Array:
-    """`[B, 1, Q, K]`: each query's document's keys (`document_mask`), under causality and a window
-    aligned to the document's last key (`aligned_places`); causality keeps the keys at or before a
-    query's place, a window of w the w - 1 before it, or without causality those within w - 1 of it
-    (`dew.nn.visibility.window_sides`). A key's rank in its document is its distance from the
-    document's first key, the keys running in ascending id order."""
-    # Elementwise over the keys' ranks, not the spans' sorted search, which takes no batch-sharded ids
-    # under explicit sharding (test_parallelism_matrix's data4_explicit).
-    _, keys = searched_ids(segment_ids)
-    ordered = _padding_last(keys)
-    key_rank = jnp.arange(keys.shape[-1])[None, :] - searched_rows(ordered, ordered, "left")
-    keep = document_mask(segment_ids) & visible(aligned_places(segment_ids)[:, :, None], key_rank[:, None, :],
-                                                 causal=causal, window=sliding_window)
-    return keep[:, None]
+    """`[B, 1, Q, K]`: each query's document's keys, under causality and a window aligned to the
+    document's last key (`CrossDocuments`); causality keeps the keys at or before a query's place among
+    them, a window of w the w - 1 before it, or without causality those within w - 1 of it
+    (`dew.nn.visibility.window_sides`), a key's rank its place among its document's keys in index order
+    whatever keys of others or padding lie between. The spans' own mask (`attention_masks.key_spans`,
+    `dense`): one alignment and one placement of the ids, each device reading its own rows and queries."""
+    from dew.nn.attention_masks import dense, key_spans
+
+    queries, keys = document_ids(segment_ids)
+    spans = key_spans(queries.shape[1], keys.shape[1], causal, sliding_window, segment_ids=segment_ids)
+    return dense(spans)[:, None]
 
 
 def _spanned(segment_ids) -> jax.Array:
