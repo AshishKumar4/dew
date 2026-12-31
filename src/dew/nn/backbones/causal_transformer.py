@@ -54,7 +54,7 @@ from dew.quantization import LinearProducts
 from ..activations import GatedActivation
 from ..attention_residuals import AttentionResiduals, shifted_input
 from ..block_draft import BlockDrafter, MarkovBlockDraft, fewest_passes
-from ..coded_rows import ExpertForms, expert_forms, expert_projections, projection_forms
+from ..coded_rows import ExpertForms, expert_forms, expert_projections, layer_forms, projection_forms
 from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass, message_modules
 from ..dex import DexStart, DifferentialExtension, HeadOutputs, LayerDex, folded
@@ -994,8 +994,7 @@ class CausalTransformer(LinearProducts):
                 kind=kinds[layer_type],
                 routed=index in sparse,
                 hash_routed=index in hashed,
-                expert_inputs=(None if self.mixture is None or index not in sparse
-                               else self.mixture.inputs_at(index)),
+                expert_inputs=None if index not in sparse else self.layer_inputs(index),
                 width=(2 * widths[index] if self.use_double_wide_mlp and index in sharing
                        else widths[index]),
                 sparsity=0.0 if sparsity is None else sparsity[index],
@@ -2064,15 +2063,24 @@ class CausalTransformer(LinearProducts):
     @property
     def expert_inputs(self) -> ExpertForms | tuple[ExpertForms, ...]:
         """The formats its experts round their input rows to (`Mixture.expert_inputs`), None without any."""
-        return None if self.mixture is None else self.mixture.held_inputs
+        return None if self.mixture is None else self.mixture.expert_inputs
+
+    @nn.nowrap
+    def layer_inputs(self, index: int) -> ExpertForms:
+        """The formats the routed layer at `index` rounds its experts' inputs to, in one spelling over its
+        experts' own projections (`coded_rows.layer_forms`), whichever its mixture states them in: what its
+        layer's spec holds, so like layers run as one (`scan_plan`), and what its release reads
+        (`projection_inputs`)."""
+        return None if self.mixture is None else layer_forms(self.mixture.inputs_at(index),
+                                                             expert_projections(self.mlp))
 
     @nn.nowrap
     def projection_inputs(self) -> Mapping[int, FrozenDict[str, str]]:
         """Each routed layer's experts' projections' input formats by name (`coded_rows.projection_forms`),
-        the layers that round none apart: one spelling of its rounding, whichever its mixture states it in."""
+        the layers that round none apart, read from its one spelling (`layer_inputs`)."""
         projections = expert_projections(self.mlp)
-        forms = {index: projection_forms(self.mixture.inputs_at(index), projections)
-                 for index in self.sparse_layers} if self.mixture is not None else {}
+        forms = {index: projection_forms(self.layer_inputs(index), projections)
+                 for index in self.sparse_layers}
         return {index: each for index, each in forms.items() if each}
 
     @nn.nowrap

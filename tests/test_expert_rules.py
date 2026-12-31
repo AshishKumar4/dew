@@ -338,7 +338,9 @@ def test_tiled_expert_gradients_over_split_positions_take_their_order():
     run of positions it is there: the batch alone split, each device one run of the positions, in the
     dispatch's map as they stand, and an exchange whose axis splits the positions innermost, which lands an
     expert's rows in their order; a batch and sequence split, each device several runs, and an exchange
-    landing rows of runs apart, by their places (`expert_rules.placed_rows`)."""
+    landing rows of runs apart, by their places (`expert_rules.placed_rows`); and positions a sequence axis
+    splits beside an expert axis splitting the experts alone, each device of it projecting its own experts'
+    rows at their places."""
     import qwix
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
@@ -396,6 +398,16 @@ def test_tiled_expert_gradients_over_split_positions_take_their_order():
     with jax.set_mesh(experts):
         banks = jax.device_put(params, NamedSharding(experts, P("expert")))
         held(learned(model("exchange"), banks, *placed(experts, P("expert"), turns)), turns, "an exchange")
+    # Positions a sequence axis splits, several runs a device, its rows every device of an expert axis
+    # holds, over experts that axis splits: each projects its own experts' rows at their own places
+    # (`own_experts.OwnExperts`).
+    owners = jax.make_mesh((2, 2), ("expert", "sequence"), devices=jax.devices()[:4],
+                           axis_types=(AxisType.Explicit, AxisType.Explicit))
+    sequence_alone = (("activation_batch", None), ("activation_length", "sequence"), ("exp", "expert"))
+    with jax.set_mesh(owners), bound_rules(sequence_alone):
+        banks = jax.device_put(params, NamedSharding(owners, P("expert")))
+        held(learned(model(), banks, *placed(owners, P(None, "sequence"), drawn)), drawn,
+             "each device's own experts")
     # The batch over the experts' axis, then the data's: an expert's rows land from the devices of one data
     # index, runs of the positions apart, beside the other data index's.
     across = jax.make_mesh((2, 2), ("data", "expert"), devices=jax.devices()[:4],

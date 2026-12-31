@@ -125,6 +125,13 @@ def placed_rows(places: jax.Array | None) -> Iterator[None]:
         _PLACES.reset(token)
 
 
+def row_places() -> jax.Array | None:
+    """The places of the rows the dispatch's projection is handed (`placed_rows`), None where they stand in
+    the routed positions' order: what a map handing each device some of them hands it beside them
+    (`own_experts.OwnExperts`)."""
+    return _PLACES.get()
+
+
 @contextlib.contextmanager
 def parted_rows(parts: int) -> Iterator[None]:
     """Within the block, each of the dispatch's rows stands as `parts` rows in turn (`coded_experts`' values
