@@ -812,6 +812,7 @@ class Checkpoints:
         # the directory process 0 created the run's record in to rescue its last save to (`_room.rescued`).
         self._reasons: tuple[str, ...] = ()
         self._run_record: dict[str, JSON] | None = None
+        self._admitted: str | None = None
         self._recorded: str | None = None
         self._claimed: str | None = None
         self._manager = None
@@ -923,12 +924,13 @@ class Checkpoints:
         names them from its own fields) and `RunConfig.read` shows."""
         self._reasons = tuple(reasons)
 
-    def hold_run(self, record: Mapping[str, JSON]) -> None:
+    def hold_run(self, record: Mapping[str, JSON], admitted: str | None = None) -> None:
         """Hold `record`, a configured run's (`dew.config.RunConfig.record`), as the record at the run's root
-        (`RUN_FILE`) in place of any there: written as its fit starts, past its directory's check
-        (`_room.preflight`), else at its first save in each directory it saves to, a fault of that save
-        (`_run_record.identified`; row 21680: written before that check, it ended a fresh run)."""
-        self._run_record, self._recorded = json.loads(json.dumps(record)), None
+        (`RUN_FILE`) in place of the one the run `admitted` there, as its file read, or none: written as its
+        fit starts, past its directory's check (`_room.preflight`), else at its first save in each directory
+        it saves to, a fault of that save (`_run_record.identified`; row 21680: written before that check, it
+        ended a fresh run)."""
+        self._run_record, self._admitted, self._recorded = json.loads(json.dumps(record)), admitted, None
 
     def cooldown(self, step: int) -> Mapping[str, object] | None:
         """The cooldown branch the run began at `step` and has not finished, as it was resolved there

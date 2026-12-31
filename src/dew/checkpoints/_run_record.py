@@ -3,13 +3,14 @@ run's own (`Checkpoints.hold_run`), else `PYTHON_RUN` for a run defined in Pytho
 
 from __future__ import annotations
 
+import errno
 import json
 from typing import TYPE_CHECKING
 
 import jax
 from etils import epath
 
-from dew._files import write_atomically
+from dew._files import write_atomically, written_once
 from dew._records import JSON
 
 if TYPE_CHECKING:
@@ -48,16 +49,22 @@ def record_text(checkpoints: Checkpoints) -> str:
 
 
 def identified(checkpoints: Checkpoints) -> None:
-    """The run's record (`run_record`) written at the root of `checkpoints`'s directory by process 0: a
-    configured run's once in each directory the run saves to, in place of any there; `PYTHON_RUN` unless a
-    run record is already there."""
+    """The run's record (`run_record`) written at the root of `checkpoints`'s directory by process 0, where
+    none stands, by a write refused where one does (`dew._files.written_once`): a configured run's once in
+    each directory the run saves to, in place of the record the run admitted there (`Checkpoints.hold_run`)
+    alone, another refused as a fault of its storage; `PYTHON_RUN` unless a run record is already there (the
+    review of row 21680's fix: a record another run made there since the run's admission was replaced)."""
     root = epath.Path(checkpoints.directory)
     if jax.process_index() != 0 or checkpoints._recorded == checkpoints.directory:
         return
-    held = checkpoints._run_record is not None
-    if not held and (root / RUN_FILE).exists():
-        return
+    held, path, text = checkpoints._run_record is not None, root / RUN_FILE, record_text(checkpoints)
     root.mkdir(parents=True, exist_ok=True)
-    write_atomically(root / RUN_FILE, record_text(checkpoints))
+    if held and not written_once(str(path), text) and (standing := path.read_text()) != text:
+        if standing != checkpoints._admitted:
+            raise FileExistsError(errno.EEXIST, f"{root} holds another run's record, which this run did not "
+                                                f"admit ({RUN_FILE})")
+        write_atomically(path, text)
+    elif not held:
+        written_once(str(path), text)
     if held:
         checkpoints._recorded = checkpoints.directory

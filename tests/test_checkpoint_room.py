@@ -1040,13 +1040,13 @@ def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1
     assert checkpoints.committed() == [2, 4] and checkpoints.skipped == []
 
 
-def test_a_ranked_evaluation_whose_store_will_not_open_past_a_skipped_save_ranks_by_the_next_save(tmp_path):
-    """A run ranking its saves by a validation split, step 2's save failing with an I/O error, which lets the
-    store's manager go (`_room.reopened`), and the store failing to open again as step 4's evaluation ranks
-    its score: that read is said, the score a candidate its save's own retention ranks, and the run saves
-    steps 4 and 5 and ends (row 21681: the ranking opened the store past every recovery, and ended the
-    run)."""
-    from test_checkpoint_ranking import trained
+def test_a_ranked_evaluation_whose_store_will_not_open_past_a_skipped_save_saves_its_winner(tmp_path):
+    """A run saving every second step and ranking its saves by a validation split it scores every third, step
+    2's save failing with an I/O error, which lets the store's manager go (`_room.reopened`), and the store
+    failing to open again as step 3's evaluation ranks its score: that read is said, the score a candidate its
+    save's own retention ranks, saved there, and the run saves steps 4 and 5 and ends (row 21681: the ranking
+    opened the store past every recovery, and ended the run)."""
+    from test_checkpoint_ranking import NEAR, trained
 
     made: list[Unreachable] = []
 
@@ -1054,10 +1054,10 @@ def test_a_ranked_evaluation_whose_store_will_not_open_past_a_skipped_save_ranks
         made.append(Unreachable(directory, scheduled({2: 1}), _io_error, keep=keep))
         return made[-1]
 
-    ran = trained(tmp_path / "run", 10, store=store, checkpoint_every=2, best="far/loss")
+    ran = trained(tmp_path / "run", 10, store=store, checkpoint_every=2, eval_every=3, best=NEAR)
     (checkpoints,) = made
     assert (int(ran.state.step), checkpoints.refused, checkpoints.unopened) == (5, [2], [2])
-    assert (checkpoints.skipped, checkpoints.committed()) == ([2], [4, 5])
+    assert (checkpoints.skipped, checkpoints.committed()) == ([2], [3, 4, 5])
 
 
 @pytest.mark.parametrize("rescue", ["empty", "foreign"])
@@ -1101,15 +1101,19 @@ def test_a_configured_run_whose_record_its_storage_fails_at_its_start_trains_and
     the run's start says it and trains on, and its first save writes the record and lands, the record one
     that rebuilds the run (row 21680: the record was written before the fit's check of its directory, and its
     failure ended the run before that check said anything)."""
-    runs, replace, failed = tmp_path / "runs", os.replace, []
+    runs, failed = tmp_path / "runs", []
 
-    def replacing(source, target, *given, **asked):
-        if Path(target).name == "run.json" and not failed:
-            failed.append(target)
-            raise OSError(errno.EIO, f"Input/output error writing {target}")
-        return replace(source, target, *given, **asked)
+    def failing(publish):
+        # The record's first publication, by a link or a rename, whichever its write makes.
+        def published(source, target, *given, **asked):
+            if Path(target).name == "run.json" and not failed:
+                failed.append(target)
+                raise OSError(errno.EIO, f"Input/output error writing {target}")
+            return publish(source, target, *given, **asked)
+        return published
 
-    monkeypatch.setattr(os, "replace", replacing)
+    monkeypatch.setattr(os, "link", failing(os.link))
+    monkeypatch.setattr(os, "replace", failing(os.replace))
     config = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=2, checkpoint_every=1,
                                              log_every=1, eval_every=None))
     state = config.train(Regression(), Loader(lambda partition: Counting(), None, None, BATCH), name="run")

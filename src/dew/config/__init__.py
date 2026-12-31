@@ -53,11 +53,11 @@ from tyro.conf._confstruct import _SubcommandConfig
 import dew.io
 from dew import _computing, _records, registry, training
 from dew._cleanup import attempted, exited
-from dew._coordination import agree_process_phase, agreed, agreed_same
+from dew._coordination import agree_process_phase, agreed, agreed_from_process_zero, agreed_same
 from dew._files import write_atomically
 from dew._flags import flag_selected, implied_subcommand
 from dew._members import declared_type, member_fields, parameters
-from dew._records import JSON, scoped
+from dew._records import JSON, scoped, text
 from dew.checkpoints import RUN_FILE, Checkpoints, location
 from dew.config.release import Release
 from dew.config.sweep import RandomSearch, Search, Space, read_ledger, write_ledger
@@ -1824,7 +1824,11 @@ class RunConfig:
             # state restored: the record held, and written as the fit starts, past its directory's check
             # (row 21680: written here, a directory the run could not write ended it before that check).
             admitted = self._agree_resume(read, built, dataset)
-            checkpoints.hold_run(_launched_apart(self.record()))
+            standing = epath.Path(checkpoints.directory) / RUN_FILE
+            found = agreed_from_process_zero("the run's record admitted",
+                                             lambda: standing.read_text() if standing.exists() else None)
+            checkpoints.hold_run(_launched_apart(self.record()),
+                                 None if found is None else text(found, "the run's admitted record"))
             agreed("run metadata", record_run)
             with self.traced():
                 finish = None if after is None else lambda state: after(state, checkpoints.directory)

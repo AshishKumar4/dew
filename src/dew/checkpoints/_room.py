@@ -696,10 +696,10 @@ def rescued(checkpoints: Checkpoints, directory: str, say: Callable[[str], None]
 def _claimed(checkpoints: Checkpoints, directory: str) -> str | None:
     """Why `directory` is not this run's to rescue its last save to (`rescued`); None where the run holds it:
     its record (`RUN_FILE`, `run_record`) created there where none stands, by a write the directory's storage
-    refuses where one stands (`dew._files.written_once`), or standing there as this run's, one this run
-    created (`Checkpoints._claimed`) or a configured run's own; never where another run's record stands, nor
-    committed steps no run's record owns (the review of row 21683's fix: two runs read one empty directory as
-    theirs, and wrote their steps into it)."""
+    refuses where one stands (`dew._files.written_once`), or standing there as this run's record, as read
+    now, one this run created (`Checkpoints._claimed`) or a configured run's own; never where another run's
+    record stands, nor committed steps no run's record owns (the review of row 21683's fix: two runs read one
+    empty directory as theirs, and wrote their steps into it)."""
     root = epath.Path(directory)
     path = root / RUN_FILE
     steps = sorted(int(entry.name) for entry in (root.iterdir() if root.exists() else ())
@@ -710,11 +710,13 @@ def _claimed(checkpoints: Checkpoints, directory: str) -> str | None:
     if written_once(str(path), record_text(checkpoints)):
         checkpoints._claimed = directory
         return None
-    if checkpoints._claimed == directory:
+    # The record standing there read as it stands now, whoever made it, a directory remounted under the run
+    # among them (its review: a path this run once created was read as its own whatever stood there since).
+    ours = json.loads(path.read_text()) == run_record(checkpoints)
+    if ours and (checkpoints._claimed == directory or checkpoints._run_record is not None):
         return None
-    configured = checkpoints._run_record is not None
-    return None if configured and json.loads(path.read_text()) == run_record(checkpoints) else (
-        f"holds another run's record ({RUN_FILE})")
+    return f"holds another run's record ({RUN_FILE})"
+
 
 @contextlib.contextmanager
 def waking(checkpoints: Checkpoints) -> Iterator[Callable[[float, bool], str | None]]:

@@ -432,16 +432,16 @@ def unrecorded(args) -> dict:
 
     from dew.checkpoints import RUN_FILE, Checkpoints
 
-    run, replace, failed = str(args.out.parent / "run"), os.replace, []
+    run, link, failed = str(args.out.parent / "run"), os.link, []
 
-    def replacing(source, target, *given, **asked):
+    def linking(source, target, *given, **asked):
         if jax.process_index() == 0 and Path(target).name == RUN_FILE and not failed:
             failed.append(str(target))
             raise OSError(errno.EIO, f"Input/output error writing {target}")
-        return replace(source, target, *given, **asked)
+        return link(source, target, *given, **asked)
 
     checkpoints = Checkpoints(run, keep=10)
-    with mock.patch.object(os, "replace", replacing):
+    with mock.patch.object(os, "link", linking):
         steps, _ = fitted(checkpoints, Regression(), steps=4)
     return {"skipped": checkpoints.skipped, "committed": checkpoints.committed(), "steps": steps,
             "causes": [skip.cause.split(":")[0] for skip in checkpoints.skips],
