@@ -362,8 +362,7 @@ def test_a_draw_holding_a_large_value_inside_its_program_is_walked_alone(monkeyp
 
 def test_a_conditioning_with_no_leaf_to_class_draws_once():
     """A reference whose truth holds no leaf to class (a scalar) stops its conditioning at its first draw
-    (`parity.modelled_heavy_masks`): `_conditioning` weighs that draw alone before any block of seeds
-    (row 15628)."""
+    (`parity.modelled_heavy_masks`), before any block of seeds is drawn (row 15628)."""
     from reference_error import _conditioning
     from rounding_bound import released_scales
 

@@ -932,9 +932,9 @@ def test_a_local_saves_write_holds_no_array_it_was_handed_on_the_devices_while_i
         assert report["indexed"] == [True, True] and report["pending"], report
         assert report["before"] == 2 and report["remaining"] == 0, report
         assert report["held"] and report["key_held"], report
-        # Through the local tier's own manager, no directory signal contracted under Orbax's unprefixed key,
-        # which two pools of one share (train 1666: one's cleanup took it under the other's wait).
-        assert report["contracted"] == [], report
+        # Its directory signals under one namespace, another local tier's on its rank under another.
+        contracted, beside = set(report["contracted"]), set(report["beside"])
+        assert len(contracted) == len(beside) == 1 and contracted != beside, report
 
 
 @pytest.mark.distributed
@@ -2286,20 +2286,20 @@ def test_what_a_pool_does_in_several_rounds_ends_on_every_rank_or_on_none_wherev
 @pytest.mark.distributed
 def test_a_pooled_servers_run_ends_on_every_rank_or_on_none_wherever_an_interrupt_lands(tmp_path):
     """Two ranks of three step servers over weights the two hold, one interrupted (row 21033's review): at
-    each point of a scoring server's run in turn, which ends on both or finishes on both (`ended_alike`), its
-    programs behind the server's until they end; as a server of generations settles its run's last call,
-    which one rank left alone; and between two of a rollout server's rounds, which left the other waiting.
-    One whose rank alone withdrew a request ends both before the other enters its pass alone. Each leaves
-    every request settled. A load of the next version interrupted anywhere leaves both serving one; a first
-    one that fails on one rank past its build is built again on both, and one that fails on one past the
-    change of its weights stops both."""
+    each point of a scoring server's run, which ends on both or finishes on both (`ended_alike`), its programs
+    behind the server's until they end; as a server of generations settles its run's last call, which one rank
+    left alone; and between two of a rollout server's rounds, which left the other waiting. One whose rank
+    alone withdrew a request ends both before the other enters its pass alone, a failure one alone published
+    at an agreement withdrawn before the other goes on (row 21382). Each leaves every request settled. A load
+    of the next version interrupted anywhere leaves both serving one; a first one that fails on one rank past
+    its build is built again on both, and one that fails on one past the change of its weights stops both."""
     first, second, _ = run_pool("swept_servers", tmp_path / "pool", 3, devices=1, timeout=600,
                                 script=INTERRUPTED)
     for name in ("scored", "reloaded", "loaded"):
         ended_alike(first[name], second[name])
     assert first["serving"] == second["serving"] and first["stopped"] == second["stopped"] == [True]
     assert (first["built"], second["built"]) == (["PeerFailure", "done", 0, 1], ["OSError", "done", 0, 1])
-    assert (first["broken"], second["broken"]) == ("PeerFailure", "OSError")
+    assert (first["broken"], second["broken"], second["lone"]) == ("PeerFailure", "OSError", "PeerFailure")
     for report, ended in ((first, "PeerCancelled"), (second, "KeyboardInterrupt")):
         assert (report["uneven"], report["run"], report["rounds"]) == ("PoolDiffers", ended, ended), report
         assert not any((*report["left"], *report["undrawn"], *report["lost"])), report

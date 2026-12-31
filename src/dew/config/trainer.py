@@ -4,7 +4,6 @@ where a run keeps its local records (`local_records`)."""
 
 from __future__ import annotations
 
-import contextlib
 import contextvars
 import dataclasses
 import datetime
@@ -14,13 +13,14 @@ import logging
 import operator
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, overload
 
 import tyro
 
 from dew._builds import dew_cache_dir
 from dew._cache import untraced
+from dew._interrupts import interrupts_held_but
 from dew._records import duration, is_share, recorded_duration
 from dew.checkpoints import Checkpoints, Keep, Resume, location
 from dew.checkpoints._step_records import Selected, chose
@@ -481,24 +481,28 @@ class TrainerConfig:
         """The policies the run ranks its checkpoints by (`best`), None for the run's default."""
         return None if self.best is None else (self.best,)
 
-    @contextlib.contextmanager
-    def _reading(self, name: str, prepared: ResumeRead | None = None) -> Iterator[ResumeRead]:
-        """Share a snapshot across a build's config replacements without adding it to the run record."""
+    def read_resume[T](self, name: str, work: Callable[[ResumeRead], T],
+                       prepared: ResumeRead | None = None) -> T:
+        """`work` given the snapshot a build's config replacements share, without adding it to the run record:
+        the read in progress of the run `name` (`_READING`), else one made here. Made here, its checkpoints,
+        its choice and its saves' scope (`chose`) are opened and closed held, and published with what lets
+        them go, `work` alone let in (`interrupts_held_but`): an interrupt landing as a block of them began
+        its close left the choice's listing standing, which a later read of the pool took for its own
+        (the review of the swept reads' fix)."""
         read = prepared or _READING.get()
         if read is not None and read.checkpoints.directory == str(location(self.directory(name))):
             if read is _READING.get():
-                yield read
-                return
+                return work(read)
             checkpoints = read.checkpoints
         else:
             read = None
             checkpoints = self.checkpoints(name)
         # The choice made inside the one scope whose close, as the fit places its state, lets its saves go.
-        with checkpoints, chose(checkpoints, None if read is None else read.selected) as (scope, selected):
-            if read is None:
-                read = ResumeRead(checkpoints, selected)
-            scope.callback(_READING.reset, _READING.set(read))
-            yield read
+        with (interrupts_held_but() as let, checkpoints,
+              chose(checkpoints, None if read is None else read.selected) as (scope, selected)):
+            reading = ResumeRead(checkpoints, selected) if read is None else read
+            scope.callback(_READING.reset, _READING.set(reading))
+            return let(lambda: work(reading))
 
     def resumes(self) -> bool:
         """Whether this run continues from a checkpoint of its own: False when `resume='never'`, True when
@@ -510,8 +514,7 @@ class TrainerConfig:
             return True
         if self.name is None:
             return False
-        with self._reading(self.name) as read:
-            return read.selected.step is not None
+        return self.read_resume(self.name, lambda read: read.selected.step is not None)
 
     def directory(self, name: str) -> str:
         """The directory of the run `name`'s checkpoints and record: where this run lives (`location`) for its
@@ -551,13 +554,16 @@ class TrainerConfig:
         from dew.batch import part
         from dew.interop.source_options import PackedLayout
 
-        if self.resume != "never" and self.name is not None:
-            with self._reading(self.name) as read:
-                if (step := read.selected.step) is not None:
-                    stored = read.checkpoints.stored(step)
-                    model = objective.model_tree(stored["variables"])
-                    name = objective._recorded_part
-                    return PackedLayout(model if name is None else part(model, name))
+        def recorded(read: ResumeRead) -> PackedLayout | None:
+            if (step := read.selected.step) is None:
+                return None
+            model = objective.model_tree(read.checkpoints.stored(step)["variables"])
+            name = objective._recorded_part
+            return PackedLayout(model if name is None else part(model, name))
+
+        if self.resume != "never" and self.name is not None and (
+                layout := self.read_resume(self.name, recorded)) is not None:
+            return layout
         return PackedLayout() if SOURCE_SHAPES.get() else True
 
     def adapter_draw(self, initialize, held=None):

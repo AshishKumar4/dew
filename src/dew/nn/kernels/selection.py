@@ -13,6 +13,8 @@ import functools
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from .call_scope import call_apart, one_call
+
 if TYPE_CHECKING:
     from .generation import Choice, Route
 
@@ -279,27 +281,24 @@ def _asked_here(asks: Callable[[], Iterator[Refusal]]) -> Callable[[], list[Refu
     """The refusals `asks` gives, asked when called, later and wherever that is, as they would be asked here:
     of this trace's target, meshes, kernel choices, numerics and settings, which a requirement reads as it
     plans the call. Each reader asks in a copy of this context, which only one thread may run in at a time,
-    and with a table of its own (`tuning.call_apart`). No fact read then reaches a recording that stood here,
-    whose value is made, and an interrupt leaves the reader's own context as it stood
+    and with a table of its own (`call_scope.call_apart`). No fact read then reaches a recording that stood
+    here, whose value is made, and an interrupt leaves the reader's own context as it stood
     (`interrupts_let_within`), the reasons to be asked again."""
     from dew import _cache, _facts
     from dew._interrupts import interrupts_let_within
     from dew.nn.programs import meshes_again
 
-    from . import tuning
-
     context, carried, meshes = contextvars.copy_context(), _cache.carried(), meshes_again()
 
     @contextlib.contextmanager
     def here() -> Iterator[None]:
-        with _facts.detached(), tuning.call_apart(), meshes(), carried():
+        with _facts.detached(), call_apart(), meshes(), carried():
             yield
 
     return lambda: context.copy().run(interrupts_let_within, here(), lambda: list(asks()))
 
 
 _GENERATION_MOD = None
-_TUNING_MOD = None
 
 
 def _generation_mod():
@@ -309,15 +308,6 @@ def _generation_mod():
 
         _GENERATION_MOD = generation
     return _GENERATION_MOD
-
-
-def _tuning_mod():
-    global _TUNING_MOD
-    if _TUNING_MOD is None:
-        from . import tuning
-
-        _TUNING_MOD = tuning
-    return _TUNING_MOD
 
 
 def forced(choice: Choice) -> str | None:
@@ -373,12 +363,12 @@ def _lowered[C](op: Op[C], kernel: Kernel[C]) -> Kernel[C]:
 
 def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ...]
                 ) -> tuple[Kernel[C], str, Refusal | None, str | None]:
-    """Resolve one call, as a part of its making (`tuning.one_call`): what its kernels' requirements build
-    once a call (`tuning.once_a_call`: a launch's description, its tiles' verdicts) built once however many
-    of them ask, where a question outside a kernel's own call (a route a backward keeps, a fused region's
+    """Resolve one call, as a part of its making (`call_scope.one_call`): what its kernels' requirements build
+    once a call (`call_scope.once_a_call`: a launch's description, its tiles' verdicts) built once however
+    many of them ask, where a question outside a kernel's own call (a route a backward keeps, a fused region's
     analysis, a test's) built them again at each config its derivation weighed: a GH200 dense product's
     route described its launch 119,000 times, 39 s of a cold trace."""
-    return _tuning_mod().one_call(_resolved)(op, case, named, preference)
+    return one_call(_resolved)(op, case, named, preference)
 
 
 def _resolved[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ...]
@@ -427,7 +417,7 @@ def select_held[C](op: Op[C], case: C) -> str | KernelRefused:
     """The kernel `select` reports for `case`, or the refusal it raises held rather than raised: what a
     caller deferring a named kernel's refusal to the part of a call it concerns reads
     (`recurrence_chunk._per_product`'s reverse mode, whose forward runs the named kernel)."""
-    from . import generation, tuning
+    from . import generation
 
     def held() -> str | KernelRefused:
         if (insisted := _named(op, None)) is not None and not generation.draws():
@@ -436,7 +426,7 @@ def select_held[C](op: Op[C], case: C) -> str | KernelRefused:
                 return found
         return select(op, case).kernel
 
-    return tuning.one_call(held)()
+    return one_call(held)()
 
 
 def _forced_order[C](op: Op[C], first: Kernel[C]) -> list[Kernel[C]]:

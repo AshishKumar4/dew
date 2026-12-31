@@ -1716,8 +1716,8 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
     more launches, fusions and either library's products, than under the list alone (row 17115's review: the
     forward ran as no rung does, nine fusions more; a replay staged apart, as no rung does, held one more).
     In fp32, whose steps launch the same of Rime's kernels under both: two fewer, and seven more where the
-    forward runs as no rung does. In bf16 Rime prices what it fuses in each apart, and 0.2.23rc17 folds an
-    input norm with its casts under the list alone (row 21273)."""
+    forward runs as no rung does. In bf16 Rime prices what it fuses in each apart, and folds an input
+    norm with its casts under the list alone (row 21273)."""
     from jax.sharding import Mesh
     from test_loop import tiny
 

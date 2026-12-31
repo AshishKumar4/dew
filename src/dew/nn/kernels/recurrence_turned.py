@@ -19,7 +19,7 @@ import numpy as np
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.documents import within_documents
 from dew.nn.kernels import decays, generation
-from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, first_tokens
+from dew.nn.kernels.forked_documents import AlignedDocuments, Forked, entry_write, first_tokens
 from dew.nn.kernels.recurrence_algebra import prefix_difference, suffix_sums, sums_before
 from dew.nn.kernels.recurrence_forked import exit_cotangents
 from dew.nn.precision import at_least_fp32, compensated_add, widened
@@ -122,9 +122,9 @@ def call(launch: Callable, query, key, value, g, beta, state, skip, turn, starts
     memory it enters turned in by minus its own turns, so a document's arithmetic reads no other's turns and
     the final memory each leaves is in its own last frame, the recurrence's. A forked call (`documents`, its
     `(firsts, loads, stores)` or `(firsts, loads, stores, adds)` `[B, D]` and `held` stored slots,
-    `chunked_launch.Forked`'s; `state` its table's given memories `[B, S', H, K, V]`; `entry` its documents'
+    `forked_documents.Forked`'s; `state` its table's given memories `[B, S', H, K, V]`; `entry` its documents'
     entry writes `(key [B, D, R, H, K], value [B, D, R, H, V], weight [B, D, H])` or None) has its walk turn
-    each memory a document takes up as it loads it (`launch`'s `turning`, `chunked_launch.Forked.turning`)
+    each memory a document takes up as it loads it (`launch`'s `turning`, `forked_documents.Forked.turning`)
     and its entry keys with it. Its gradient takes the launch's through the frames, its cotangents halved
     into the launch and its gradients doubled out (exact), so a gradient's components in a frame, up to its
     norm, stay finite where the true frame's are; its turns' in the crossing form (`turn_gradient`,
@@ -714,8 +714,8 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     shape = (batch, heads, turned, v.shape[-1])
     opened = rows_like(jnp.zeros((batch, count, *shape[1:]), work), query)
     if entry is not None:
-        # Each document's entry write, its terms summed aligned (`chunked_launch.entry_write`): formed one at
-        # a time, a rank-two write of 2^80 keys and 2^80 values that cancels was inf - inf.
+        # Each document's entry write, its terms summed aligned (`forked_documents.entry_write`): formed one
+        # at a time, a rank-two write of 2^80 keys and 2^80 values that cancels was inf - inf.
         key, value, weight = (jnp.asarray(t, work) for t in entry)
         opened = entry_write(jnp.moveaxis(key[..., :turned], 2, 3), jnp.moveaxis(value, 2, 3),
                              weight[..., None, None])

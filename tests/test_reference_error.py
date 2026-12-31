@@ -3,7 +3,6 @@ must refuse, and the rounding it must admit."""
 
 import functools
 import json
-import weakref
 
 import jax
 import jax.numpy as jnp
@@ -18,7 +17,7 @@ from reference_error import (
     GateFailure,
     NarrowTruth,
     SizedTruth,
-    _read_again,
+    _conditioning,
     as_given,
     assert_as_exact,
     assert_within_roundings,
@@ -211,7 +210,7 @@ def test_check_1_reads_a_discrete_leaf_in_its_own_representation():
     truth and the reference hold, which Dew's arm holds as 2^53 + 1 (float64 rounds both to 2^53), fails
     Dew's arm, where its own exact value passes; and the exact difference reaches the evidence, two leaves
     one apart holding a squared error of one."""
-    from dew.parity import _error_rows
+    from dew.parity_rows import _error_rows
 
     big = np.int64(2**53)
     [(log_mse, *_)] = _error_rows([np.asarray([big + 1])], [np.asarray([big])], xp=np)
@@ -982,20 +981,39 @@ def test_a_chain_within_its_roundings_holds_and_one_past_them_or_past_the_normal
         assert_within_roundings(np.float32(1e-40), np.float64(1e-40), roundings=1, dtype=np.float32)
 
 
-def test_a_sites_scale_is_walked_once_at_a_seed_classed_and_judged_and_held_no_longer():
-    """A weighed site's own rounding scale is walked once at a seed its weighing reads twice, held from the
-    first read to the second alone, and at a seed read once is never held."""
+def test_a_scale_classed_at_a_seed_judged_again_is_held_for_its_judgement_and_no_longer(monkeypatch):
+    """A weighed site's scale at a seed its weighing reads twice (`again`), to class its draw and to judge it,
+    is walked once, held from the first read to the second alone, and at a seed it only classes is never
+    held: a site's own scale, and a program's walked in batches, which are the batch's own values and build
+    no walk of one draw."""
+    import rounding_bound
+
     walked = []
 
-    class Scale:
-        """A scale a weak reference can follow."""
-
-    def scale(inputs, seed):
+    def own(inputs, seed):
         walked.append(seed)
-        return Scale()
+        return np.full(4, seed + 1.0)
 
-    read = _read_again(scale, {1})
-    twice, once = (weakref.ref(read(None, seed)) for seed in (1, 2))
-    assert twice() is not None and once() is None
-    assert read(None, 1) is not None
-    assert twice() is None and walked == [1, 2]
+    def draw(seed):
+        return (np.linspace(0.1, 1 + seed, 4, dtype=np.float32),)
+
+    conditioning = _conditioning(jnp.tanh, None, draw, range(3), scale=own, again={1})
+    assert walked == [0, 1, 2]
+    np.testing.assert_array_equal(conditioning.scale_of(draw(1), 1), np.full(4, 2.0))
+    assert walked == [0, 1, 2]
+    for seed in (1, 2):
+        conditioning.scale_of(draw(seed), seed)
+    assert walked == [0, 1, 2, 1, 2]
+
+    batched = rounding_bound.rounding_scales(jnp.tanh, map(draw, range(3)), range(3))
+    alone = rounding_bound.rounding_scale
+    conditioning = _conditioning(jnp.tanh, None, draw, range(3), again={0, 2})
+    monkeypatch.setattr(rounding_bound, "rounding_scale",
+                        lambda fn, *args, seed: walked.append(seed) or alone(fn, *args, seed=seed))
+    walked.clear()
+    for seed in (0, 2):
+        np.testing.assert_array_equal(conditioning.scale_of(draw(seed), seed), batched[seed])
+    assert walked == []
+    conditioning.scale_of(draw(1), 1)
+    assert walked == [1]
+    rounding_bound.released_scales()

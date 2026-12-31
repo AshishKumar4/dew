@@ -14,6 +14,7 @@ import inspect
 import shutil
 import signal
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NoReturn
@@ -547,9 +548,38 @@ def server_loads(args, task, weight) -> dict:
             "stopped": stopped}
 
 
+def lone_failure(args) -> str:
+    """How an agreement of ranks 0 and 1 that rank 0 alone fails at ends on this rank (`raised_by`), rank 0
+    slow to withdraw the failure it published for the wait: rank 1, which goes on first, finds none standing
+    (row 21382: it came past the agreement before rank 0 withdrew it, and read it published)."""
+    from dew import _coordination
+
+    withdraw = _coordination.withdraw_failure
+
+    def slowly() -> bool:
+        time.sleep(2.0)
+        return withdraw()
+
+    def failing() -> None:
+        if args.process_id == 0:
+            raise OSError("rank 0's own part")
+
+    if args.process_id == 0:
+        _coordination.withdraw_failure = slowly
+    try:
+        with _coordination.within((0, 1)):
+            _coordination.agreed("a lone failure", failing)
+    except Exception as raised:  # the agreement's outcome on this rank is the report
+        return raised_by(args, raised)
+    finally:
+        _coordination.withdraw_failure = withdraw
+    return "done"
+
+
 def mode_swept_servers(args) -> dict:
     """Servers over weights the first two ranks of three hold, stepped by those two, the third taking no part,
-    rank 1 interrupted or failing: `scoring_servers`, `generation_servers` and `server_loads`."""
+    rank 1 interrupted or failing: `scoring_servers`, `generation_servers` and `server_loads`, after an
+    agreement rank 0 alone fails at (`lone_failure`)."""
     from rl_support import pooled_rollout
 
     from dew.inference import TextGeneration
@@ -569,7 +599,7 @@ def mode_swept_servers(args) -> dict:
     weight = placed({"w": np.ones((), np.float32)})
     model, params, _, _ = pooled_rollout()
     task = TextGeneration(model, placed(params), sampling=Sampling(temperature=0.0))
-    return {**scoring_servers(args, weight), **generation_servers(args, task),
+    return {"lone": lone_failure(args), **scoring_servers(args, weight), **generation_servers(args, task),
             **server_loads(args, task, weight)}
 
 

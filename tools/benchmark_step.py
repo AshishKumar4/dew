@@ -74,14 +74,16 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import jax
 import numpy as np
 import tyro
 
+from dew._devices import CUDA_LOWERINGS
 from dew._files import write_atomically
 from dew._pool import joins_pool
+from dew._records import listed, record
 from dew.clusters import detected_environment
 from dew.decision import DecisionObjective
 from dew.nn.attention import AttentionImpl
@@ -176,6 +178,12 @@ def mesh_from_json(text: str) -> dict[str, int]:
     return parsed
 
 
+if TYPE_CHECKING:
+    CudaPlatform = str
+else:
+    CudaPlatform = tyro.extras.literal_type_from_choices(CUDA_LOWERINGS)
+"""The platforms a step compiles ahead for, those Dew lowers for (`dew._devices.CUDA_LOWERINGS`)."""
+
 JsonMesh = Annotated[
     dict[str, int] | None,
     tyro.constructors.PrimitiveConstructorSpec(
@@ -249,14 +257,19 @@ class BenchmarkConfig:
     runs its step as its first where it is that program, so its GPU compiles none of it; a case it lacks is
     refused (`measure`)."""
     compile_ahead: str | None = None
-    """Compile each case's step ahead of its run into this directory, for one compile-only GPU of
-    `generation` holding `capacity_gib` (`benchmark_models.ahead_of`), and measure nothing: a GPU node's
+    """Compile each case's step ahead of its run into this directory, for `devices` compile-only GPUs of
+    `generation` holding `capacity_gib` each (`benchmark_models.ahead_of`), and measure nothing: a GPU node's
     prepare, on its CPU, for its run's `ahead`. A step holding a kernel this host cannot lower is refused
     (`selection.Unlowerable`): the rest saved, the prepare fails, and no run takes the directory as whole."""
     generation: str | None = None
     """The CUDA generation `compile_ahead` compiles for (sm80, sm90)."""
     capacity_gib: int | None = None
     """The GPU memory `compile_ahead` plans for, in GiB."""
+    devices: int = 1
+    """The GPUs `compile_ahead` compiles for, those of the run handed its directory: each case's mesh is built
+    over them."""
+    platform: CudaPlatform = CUDA_LOWERINGS[0]
+    """The PJRT platform `compile_ahead` compiles for, the run's: XLA's or Rime's."""
 
 
 def build_cases(config: BenchmarkConfig) -> list[Case]:
@@ -611,6 +624,14 @@ def window_record(parts, synced: list[float], device, hits: float) -> dict:
             "device_window": device, "compile_cache_hits": hits, "tuning": tuning_digest()}
 
 
+def ran_ahead(trainer: Trainer) -> bool:
+    """Whether the step `trainer` runs is the one compiled ahead that it was handed, as its plan says: not
+    where it compiled its own, one of XLA's compiled with no tuning handed to a run that tunes."""
+    plan = record(trainer.plan or {}, "plan")
+    probes = listed(plan.get("probes", []), "probes", read=record, what="probes")
+    return next((bool(probe["ahead"]) for probe in reversed(probes) if probe["fits"]), False)
+
+
 def measure(case: Case, config: BenchmarkConfig) -> Row:
     """Warm up, then time the compiled step over a fixed number of steps, in this process."""
     if config.steps < 1:
@@ -620,10 +641,8 @@ def measure(case: Case, config: BenchmarkConfig) -> Row:
     # lacks is refused, never compiled here in its place (row 10796).
     if found is not None and not found.is_file():
         raise SystemExit(f"{found}: no step compiled ahead for {case.architecture}, in the directory handed")
-    ahead = AheadOfTime.load(found) if found is not None else None
-    # A step compiled for as many devices as this run's is its program; one for another count is not handed.
-    handed = ahead if ahead is not None and ahead.devices == jax.device_count() else None
-    trainer = build_trainer(case, ahead=handed)
+    # One compiled for other devices than the case's mesh takes here is refused as the trainer takes it.
+    trainer = build_trainer(case, ahead=AheadOfTime.load(found) if found is not None else None)
 
     count_compilation_cache()
     hits = compilation_cache_counts().get("train/cache_hits", 0.0)
@@ -695,8 +714,7 @@ def measure(case: Case, config: BenchmarkConfig) -> Row:
             "params": parameter_count(state.variables),
             "measured_steps": config.steps,
             "compile_seconds": round(compile_seconds, 2),
-            # Whether the step timed is the one compiled ahead (`ahead`), which compiled nothing here.
-            "ahead_step": handed is not None,
+            "ahead_step": found is not None and ran_ahead(trainer),
             # The rung the trainer compiled the step under, the model's own
             # or a stronger one where the step did not fit.
             "remat": recompute_record(trainer.objective),
@@ -849,7 +867,8 @@ def main(config: BenchmarkConfig) -> list[Row]:
             refused = []
             for case in build_cases(config):
                 try:
-                    ahead = ahead_of(case, config.generation, config.capacity_gib << 30)
+                    ahead = ahead_of(case, config.generation, config.capacity_gib << 30, config.devices,
+                                     config.platform)
                 except Unlowerable as refusal:
                     refused.append(f"{ahead_name(case)} ({case.architecture}): {refusal}")
                     continue

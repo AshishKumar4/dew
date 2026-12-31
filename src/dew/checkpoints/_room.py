@@ -34,6 +34,7 @@ import orbax.checkpoint as ocp
 from etils import epath
 
 from dew._coordination import (
+    PeerCancelled,
     PeerFailure,
     agreed,
     broadcast_from_process_zero,
@@ -41,7 +42,7 @@ from dew._coordination import (
     from_every_process,
     participants,
 )
-from dew._interrupts import HEARD
+from dew._interrupts import HEARD, interrupts_held, interrupts_let
 from dew.checkpoints._payloads import RESUME
 from dew.checkpoints._step_files import FROZEN_STORE
 from dew.checkpoints.submesh import unique_shards
@@ -84,18 +85,24 @@ def need_here(tree) -> int:
 
 STORAGE = (ValueError, RuntimeError, OSError)
 """What a storage write's failure is raised as where it names no errno: TensorStore's and Orbax's wrapping
-of a write's status (`ValueError`, `RuntimeError`), or an `OSError` stating none."""
+of a write's status (`ValueError`, `RuntimeError`), or an `OSError` stating none, a deadline's
+(`TimeoutError`) never among them (`short`)."""
+
+
+def _causes(error: BaseException) -> Iterator[BaseException]:
+    """`error` and each failure it was raised from or during, each once."""
+    seen, cause = set(), error
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        yield cause
+        cause = cause.__cause__ or cause.__context__
 
 
 def says_full(error: BaseException) -> bool | None:
     """Whether an errno among `error`'s causes says no space or quota (any other, a permission or a read-only
     filesystem, is no want of room); None where none of them names one."""
-    seen, cause, named = set(), error, []
-    while cause is not None and id(cause) not in seen:
-        seen.add(id(cause))
-        if isinstance(cause, OSError) and cause.errno is not None:
-            named.append(cause.errno)
-        cause = cause.__cause__ or cause.__context__
+    named = [cause.errno for cause in _causes(error)
+             if isinstance(cause, OSError) and cause.errno is not None]
     return any(code in FULL for code in named) if named else None
 
 
@@ -103,12 +110,16 @@ def short(error: BaseException | None, room: Callable[[], tuple[int, int, int] |
     """Whether a save of `size` bytes still to write failed (`error`) for room: as an errno among its causes
     says (`says_full`); where none names one, a storage write's failure (`STORAGE`) of a save that had begun
     writing (`size`) with its directory's `room` short of the save beside `MARGIN`, or of inodes. Any other
-    failure (a `TypeError` serializing, a save refused before its first write) is none."""
+    failure (a `TypeError` serializing, a save refused before its first write) is none, nor one a deadline
+    ended (`TimeoutError`, an `OSError` stating no errno, among its causes), a write's deadline staying the
+    run's whatever room the disk holds (the review of the local tier: a slow local write's timeout on a
+    full disk read as want of room, and the step was skipped)."""
     if error is None:
         return False
     if (said := says_full(error)) is not None:
         return said
-    if not isinstance(error, STORAGE) or size <= 0 or (held := room()) is None:
+    timed_out = any(isinstance(cause, TimeoutError) for cause in _causes(error))
+    if not isinstance(error, STORAGE) or timed_out or size <= 0 or (held := room()) is None:
         return False
     free, inodes, files = held
     return free < size + MARGIN or (files > 0 and inodes == 0)
@@ -158,14 +169,75 @@ def cleared(directory: str) -> None:
             entry.rmtree()
 
 
+def by_owner(phase: str, delete: Callable[[], None]) -> None:
+    """`delete`, a deletion in the checkpoints' shared directory, run by process 0, the one process that
+    writes its steps' names, agreed (`phase`), so one that fails there ends every process alike, none left
+    at a later meeting process 0 never comes to: process 0 raises its own failure, the others a
+    `PeerFailure`. Every deletion there goes so: a failed save's leftovers (`cleared_by_owner`), a step
+    deleted for room (`pruned`), a projection's cut (`deletion_settled`); none by Orbax's own `delete`,
+    whose peers wait at its barrier for a process 0 that failed before it."""
+    agreed(phase, lambda: delete() if jax.process_index() == 0 else None)
+
+
+class Deletion:
+    """Process 0's deletion of what a projection cut (`Checkpoints._project`), run behind the pool on a worker
+    of its own: what it failed on (`failures`), and its end (`ended`), an event the worker sets as it returns,
+    whatever it raised, which every wait for it reads; never the worker's `join`, which CPython 3.12 marks
+    ended while the worker runs on where an interrupt lands in it (row 21473: a settle's drain returned at
+    once, the deletion still deleting)."""
+
+    def __init__(self, delete: Callable[[list[Exception]], None]) -> None:
+        self.failures: list[Exception] = []
+        self.ended = threading.Event()
+        threading.Thread(target=self._deleted, args=(delete,), name="checkpoint projection").start()
+
+    def _deleted(self, delete: Callable[[list[Exception]], None]) -> None:
+        try:
+            delete(self.failures)
+        finally:
+            self.ended.set()
+
+
+def deletion_settled(checkpoints: Checkpoints) -> None:
+    """The last projection's deletion (`Checkpoints._project`) joined by its owner, every process at one
+    meeting (`by_owner`), raising what it failed on on every one: process 0's own failure, a `PeerFailure`
+    on the others. The whole settle runs held (`interrupts_held`), an interrupt let into the first wait for
+    the worker alone (`interrupts_let`): one landing there lands once the worker has ended, drained whole,
+    and the meeting is cancelled on every process, each holding the cut for a later settle together, a
+    close's or the next projection's; one landing anywhere else lands once the cut is let go or held as the
+    meeting's outcome, alike on every process (row 21411: an interrupt left the deletion running unjoined;
+    Code-12's review: a later one left process 0 holding a cut its peers let go, its next close meeting them
+    at that settle alone). A step whose deletion failed reads as cut, and its leftovers go at a later
+    process's first projection."""
+    if (deleting := checkpoints._deleting) is None:
+        return
+    deletion, _ = deleting
+
+    def joined() -> None:
+        if deletion is None:
+            return
+        try:
+            interrupts_let(deletion.ended.wait)
+        finally:
+            deletion.ended.wait()
+        if deletion.failures:
+            raise deletion.failures[0]
+
+    with interrupts_held():
+        try:
+            by_owner("a projection's deletion settled", joined)
+        except BaseException as ended:
+            if isinstance(ended, Exception) and not isinstance(ended, PeerCancelled):
+                checkpoints._deleting = None
+            raise
+        checkpoints._deleting = None
+
+
 def cleared_by_owner(checkpoints: Checkpoints, failed: BaseException) -> None:
-    """What a save that `failed` for room left in the checkpoints' directory cleared by process 0, the one
-    process that writes its shared steps' names (`cleared`), agreed, so a deletion that fails there ends every
-    process alike, none left at a later meeting process 0 never comes to: process 0 raises its own failure,
-    `failed` noted on it, the others a `PeerFailure`; the steps committed before the save stand untouched."""
+    """What a save that `failed` for room left in the checkpoints' directory cleared by its owner (`cleared`,
+    `by_owner`), `failed` noted on the failure; the steps committed before the save stand untouched."""
     try:
-        agreed("a failed save's partial writes cleared",
-               lambda: cleared(checkpoints.directory) if jax.process_index() == 0 else None)
+        by_owner("a failed save's partial writes cleared", lambda: cleared(checkpoints.directory))
     except BaseException as clearing:
         clearing.add_note(f"clearing what a save left that failed with {failed!r}")
         raise
@@ -286,15 +358,17 @@ def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> I
     while the directory's stated room lacks a save of `size` bytes beside `MARGIN` (deleting nothing where it
     holds them already, the save short for another cause): what the save stores, encoded, only its write
     states, so the caller tries it after each deletion (`written`). Never that step or a newer one, nor the
-    frozen store the steps share. Process 0 decides, as every process deletes alike (Orbax's `delete` is a
-    barrier)."""
-    checkpoints._deleted()
+    frozen store the steps share. Process 0 decides, and deletes each by its owner (`by_owner`); every
+    process's writer then lists what stands, agreed, so a listing one process fails ends every process
+    alike, none going on to a save its peer never meets."""
+    deletion_settled(checkpoints)
     good = checkpoints._newest(RESUME, None)
     for step in older_steps(checkpoints):
         known = checkpoints.room.held(checkpoints.directory) is not None
         if broadcast_from_process_zero(known and holds(checkpoints, size)):
             return
-        checkpoints._open().delete(step)
+        by_owner("a step deleted for room", epath.Path(checkpoints.path(step)).rmtree)
+        agreed("the steps standing past a deletion for room", checkpoints._open().reload)
         checkpoints._committed.pop(step, None)
         checkpoints._metadata = None
         say(f"The checkpoint of step {step}, older than the last known-good step {good}, is deleted for room "

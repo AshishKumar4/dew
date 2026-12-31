@@ -21,7 +21,7 @@ from dew._rime.op_work import eight
 from dew.nn.kernels.product import SCALE_DEPTH
 
 from ... import _facts
-from ..contracted import kept_partial, partial_contraction, without_reduced
+from ..contracted import kept_partial, partial_contraction, requested_partial, without_reduced
 from ..derivative_kinds import KernelGlue, Protected
 from ..derivatives import Realization, Statement, bind, held_together
 from ..precision import (
@@ -208,11 +208,8 @@ def xla_contracted_dot(
     forced_xla = selection.forced(generation.Choice.GROUPED_MATMUL) == "xla"
     lhs, rhs, contracted_placed, summed = contracted_placement(
         lhs, rhs, dimension_numbers, separate_collectives=forced_xla)
-    base_placed = (jax.sharding.NamedSharding(placed.mesh, summed_over(placed.spec, frozenset()))
-                   if placed is not None and placed.spec.unreduced else placed)
+    base_placed, requested = requested_partial(placed, unreduced)
     out_placed = contracted_placed if contracted_placed is not None else base_placed
-    requested = frozenset(unreduced) | (
-        frozenset(placed.spec.unreduced) if placed is not None else frozenset())
     if out_placed is not None and summed:
         whole = summed_over(out_placed.spec, frozenset())
 
@@ -378,10 +375,7 @@ def contracted_rows(left: jax.Array, right: jax.Array, group_sizes: jax.Array, *
 
     left, right = without_reduced(left), without_reduced(right)
     left, right, multiplied = as_multiplied(left, right, precision)
-    clean_placed = (jax.sharding.NamedSharding(placed.mesh, summed_over(placed.spec, frozenset()))
-                    if placed is not None and placed.spec.unreduced else placed)
-    requested = frozenset(unreduced) | (
-        frozenset(placed.spec.unreduced) if placed is not None else frozenset())
+    clean_placed, requested = requested_partial(placed, unreduced)
     if requested and clean_placed is not None:
         left, right, l_rows = align_contracted_pair(left, right, 0, 0, only_if=requested)
         dropped_rows = set(l_rows)

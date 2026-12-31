@@ -15,5 +15,5 @@ CASES = {
              "width": 64, "columns": 64, "chunk": 64},
 }
 """Qwen3.5-0.8B's, 9B's and 27B's gated delta nets at their training rows and tokens, whose heads are
-`fla_gdn.WIDEST` wide and 27B's three value heads a key head (no power of two); the widest keys the port takes
-in 16 bits (`fla_gdn.WIDEST_KEYS`); and a CPU test's."""
+`recurrence.PORT_WIDEST` wide and 27B's three value heads a key head (no power of two); the widest keys the
+port takes in 16 bits (`recurrence.PORT_WIDEST_KEYS`); and a CPU test's."""

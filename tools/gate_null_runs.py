@@ -531,7 +531,8 @@ def row_controls(width: int, rows: int, seeds: int, runs: int, chunk: int, ampli
     import numpy as np
     from reference_error import _verdict
 
-    from dew.parity import ELEMENT, NO_ZERO_ROWS, SHARE_KINDS, _Draws, _largest_share, _staged
+    from dew.parity import ELEMENT, NO_ZERO_ROWS, SHARE_KINDS, _Draws, _staged
+    from dew.parity_rows import _largest_share
     from dew.parity_stages import staged_units
 
     rng = np.random.default_rng([0x5A, width, rows, seeds, chunk, int(amplified) + 2 * int(shared)]

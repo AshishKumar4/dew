@@ -238,7 +238,7 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
     its run compiles it."""
     # The kernels' records read where an arm is prepared, never at load: a test of the gate imports no kernel
     # (the test cache keys a row on every module it loads).
-    from dew.nn.kernels import generation, tuning
+    from dew.nn.kernels import generation
 
     if isinstance(fn, _RunToRun):
         return _arm_program(programs, held, role, fn.fn, inputs, reference=reference, written=written)
@@ -260,13 +260,13 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
         if list(inputs) != leaves:
             raise ValueError(f"{name}: an arm compiled with its own compiler options is held whole, over its "
                              "inputs as arrays, and these inputs are a tree of them")
-        with generation.routes() as reported, tuning.seen() as launched:
+        with generation.routes() as reported, generation.seen() as launched:
             out = traced_fn.trace(*inputs).out_info
         held[name] = {"constants": [], "tree": jax.tree.structure(out), "routes": list(reported),
                       "launches": launched, "library_call": call}
         programs[name] = (Whole(traced_fn, held[name]), [*map(jax.typeof, leaves)])
         return out
-    with generation.routes() as reported, tuning.seen() as launched:
+    with generation.routes() as reported, generation.seen() as launched:
         closed, shapes = jax.make_jaxpr(traced_fn, return_shape=True)(*inputs)
     structure = jax.tree.structure(inputs)
     schema = [jax.typeof(constant) for constant in closed.consts]
@@ -275,13 +275,13 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
     def again(flat):
         # Its first lowering's program the first trace's, traced in the context its compile lowers it in
         # (`truths_ahead.CompiledTruths.tracing`), its constants and launches held already: traced again, it
-        # is the same program, retraced in full (a fresh `tuning.seen` keys no trace JAX holds), a third of
-        # a GPU tier prepare's arm seconds. A lowering after it traces its own (a relowering's, past a spill,
-        # derives its launches afresh: a halved chunk's sequence table), whose constants are the program's
-        # held; refused where they are other arguments than the program was compiled to take.
+        # is the same program, retraced in full (a fresh `generation.seen` keys no trace JAX holds), a third
+        # of a GPU tier prepare's arm seconds. A lowering after it traces its own (a relowering's, past a
+        # spill, derives its launches afresh: a halved chunk's sequence table), whose constants are the
+        # program's held; refused where they are other arguments than the program was compiled to take.
         if first:
             return first.pop()
-        with tuning.seen() as relaunched:
+        with generation.seen() as relaunched:
             retraced = jax.make_jaxpr(traced_fn)(*jax.tree.unflatten(structure, flat))
         if [jax.typeof(constant) for constant in retraced.consts] != schema:
             raise ValueError(f"{name}: relowered, its program holds other constants than its first trace's, "
@@ -321,9 +321,9 @@ class Whole:
         return self.fn.trace(*args)
 
     def lower(self, *args, **options):
-        from dew.nn.kernels import tuning
+        from dew.nn.kernels import generation
 
-        with tuning.seen() as found:
+        with generation.seen() as found:
             lowered = self.fn.lower(*args, **options)
         self.record["launches"] = found
         return lowered

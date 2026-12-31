@@ -41,7 +41,8 @@ and text encoders are any domain's."""
 LAUNCH_MACHINERY = ("dew.nn.kernels.tuning",)
 """What a kernel's launch runs on, Dew's launch base over tokamax's ops (`tuning.KernelOp`): loaded where a
 kernel first launches or derives its config, never by a run's configuration (row 5556: `import dew.config`
-loaded it through ten launch modules). tokamax itself is `import dew`'s, which makes its JAX user contexts
+loaded it through ten launch modules), the trainer or a recurrence's mixers, which a run that launches none
+imports whole. tokamax itself is `import dew`'s, which makes its JAX user contexts
 beside Dew's before any trace (`dew._cache._tokamax_contexts`, row 6133)."""
 
 FOREIGN = {
@@ -64,7 +65,8 @@ FOREIGN |= {"dew.lora": ("dew.nn.backbones.layer_plan", "dew.nn.mixer_base", "de
             "dew.sampling.text": ("dew.objectives",),
             "dew.sampling.strategies": ("dew.objectives",),
             "dew.inference.tasks": ("dew.objectives",),
-            "dew.interop.sequence_causality": ("dew.training",)}
+            "dew.interop.sequence_causality": ("dew.training",),
+            **dict.fromkeys(("dew.training.trainer", "dew.nn.mixers.mamba2"), LAUNCH_MACHINERY)}
 # The one table of component kinds, typed by its members' bases under TYPE_CHECKING alone, imports no feature
 # package as it runs: a member is its import path, imported when it is read (row 4266).
 FOREIGN |= {"dew.registry": (
@@ -82,7 +84,9 @@ SHARED_KERNEL_MODULES = (
     "dew.nn.kernels.assembled",
     "dew.nn.kernels.assemblers",
     "dew.nn.kernels.axes",
+    "dew.nn.kernels.call_scope",
     "dew.nn.kernels.compiling",
+    "dew.nn.kernels.forked_documents",
     "dew.nn.kernels.hooks",
     "dew.nn.kernels.kept_lowerings",
     "dew.nn.kernels.kernel_names",
@@ -95,6 +99,7 @@ SHARED_KERNEL_MODULES = (
     "dew.nn.kernels.replay",
     "dew.nn.kernels.report",
     "dew.nn.kernels.sass",
+    "dew.nn.kernels.value_json",
 )
 """The modules of kernel compilation, certification and the shared operand and hook types, once the
 templates package's (`dew.nn.kernels.templates`): a leaf of facts loads none of them."""

@@ -9,6 +9,7 @@ dew tpu creates, sets up and reaches Cloud TPUs; `dew tpu --help` lists its comm
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -23,6 +24,7 @@ import tyro
 from dew._cli import tpu
 from dew._cli.gcloud import emit
 from dew._cli.launch import Launch
+from dew._heap import starting
 from dew.training.targets import AheadTarget, LowerFor
 
 if TYPE_CHECKING:
@@ -332,7 +334,10 @@ COMMANDS = {"export": Export, "inspect": Inspect, "launch": Launch, "lower": Low
 DATA_COMMANDS = {"export": DataExport, "provision": DataProvision, "publish": DataPublish}
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, own: bool = False) -> int:
+    """Run the `dew` command `argv` states, this process's own arguments by default. In a process of its own
+    (`own`, `command`), one that trains holds its start from Python's collector until its first step
+    (`dew._heap.starting`): any other command keeps the collector as it is, and so does a caller's process."""
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["tpu"]:
         return tpu.main(args[1:])
@@ -342,8 +347,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return command.run_command()
     command = tyro.extras.subcommand_cli_from_dict(
         COMMANDS, args=args, prog="dew", description=__doc__, config=CONFIG)
-    return command.run_command()
+    with starting() if own and isinstance(command, Train | Profile) else contextlib.nullcontext():
+        return command.run_command()
+
+
+def command() -> int:
+    """`dew` as a process of its own: the console script and `python -m dew._cli.main`."""
+    return main(own=True)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(command())

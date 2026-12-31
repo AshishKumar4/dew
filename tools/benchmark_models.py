@@ -341,35 +341,37 @@ def build_objective(case: Case, *, widened: bool = False) -> Objective[Any, Any]
 
 
 def build_trainer(case: Case, optimizer: optax.GradientTransformation | None = None,
-                  ahead: AheadOfTime | None = None) -> Trainer:
+                  ahead: AheadOfTime | None = None, devices: Sequence | None = None) -> Trainer:
     """The trainer a recipe would build for this case, minus the tracker and the
-    checkpoints, on the case's device order, stepping the optimizer `dew train`
-    builds for the case's at 1e-4 (`OptimConfig.build`). A case measures its own
+    checkpoints, its mesh over `devices`, this host's where none are given, in the
+    case's device order, stepping the optimizer `dew train` builds for the case's
+    at 1e-4 (`OptimConfig.build`). A case measures its own
     batch, so the step reads it whole and climbs the remat ladder where it must.
     `ahead`, its step compiled ahead (`ahead_of`), runs as its first step where it
     is that program, so the GPU compiles nothing for it."""
     fields = trainer_mesh(case.mesh)
-    trainer = Trainer(build_objective(case),
-                      optimizer or OptimConfig(
-                          optimizer=optimizers.build(case.optimizer, case.optimizer_options),
-                          lr=1e-4).build(None),
-                      key=0, accumulation=case.accumulation, **fields,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=case.fsdp_min_param_size),
-                                               ahead=ahead), checkpoints=None, tracker=None)
     if case.device_order is not None:
-        by_id = {device.id: device for device in jax.devices()}
-        trainer.device_mesh = fields["mesh"].build([by_id[index] for index in case.device_order])
-    return trainer
+        by_id = {device.id: device for device in (jax.devices() if devices is None else devices)}
+        devices = [by_id[index] for index in case.device_order]
+    return Trainer(build_objective(case),
+                   optimizer or OptimConfig(
+                       optimizer=optimizers.build(case.optimizer, case.optimizer_options),
+                       lr=1e-4).build(None),
+                   key=0, accumulation=case.accumulation, split=fields["split"],
+                   microbatches=fields["microbatches"],
+                   mesh=fields["mesh"] if devices is None else fields["mesh"].build(devices),
+                   advanced=TrainerAdvanced(layout=Layout(min_shard=case.fsdp_min_param_size), ahead=ahead),
+                   checkpoints=None, tracker=None)
 
 
-def ahead_of(case: Case, generation: str, capacity: int) -> AheadOfTime:
-    """Case `case`'s step planned and compiled ahead of its run for one compile-only GPU of the CUDA
-    `generation` of `capacity` bytes of memory (`dew.training.ahead.compile_ahead`), on any host: what a GPU
-    node's prepare hands its run (`build_trainer`'s `ahead`), and what perf_gate's compile rows time."""
-    trainer = build_trainer(case)
-    trainer.device_mesh = trainer_mesh(case.mesh)["mesh"].build(list(compile_only_gpus(generation, 1,
-                                                                                       capacity)))
-    return compile_ahead(trainer, global_batch(case))
+def ahead_of(case: Case, generation: str, capacity: int, devices: int = 1,
+             platform: str = "cuda") -> AheadOfTime:
+    """Case `case`'s step planned and compiled ahead of its run for `devices` compile-only GPUs of the CUDA
+    `generation`, its mesh over them, each of `capacity` bytes of memory, on `platform`'s compiler, XLA's or
+    Rime's (`dew.training.ahead.compile_ahead`), on any host: what a GPU node's prepare hands its run
+    (`build_trainer`'s `ahead`), and what perf_gate's compile rows time."""
+    gpus = compile_only_gpus(generation, devices, capacity, platform=platform)
+    return compile_ahead(build_trainer(case, devices=gpus), global_batch(case))
 
 
 def media_row(case: Case, tokens: np.ndarray, rng: np.random.Generator) -> ModelInputs:
@@ -399,9 +401,9 @@ def media_row(case: Case, tokens: np.ndarray, rng: np.random.Generator) -> Model
     indices = np.full(tokens.shape, -1, np.int32)
     indices[:, :slots] = np.arange(slots)
     pixels = rng.normal(size=(case.batch_size, images, *media_pixels(case)))
-    # Device arrays, as the model reads them.
-    return ModelInputs(jnp.asarray(tokens), {"image_indices": jnp.asarray(indices)},
-                       {"pixel_values": jnp.asarray(pixels, jnp.float32)})
+    # The host's arrays, as the case's other batches are: a step compiled ahead reads their shapes alone.
+    return ModelInputs(*jax.tree.map(np.asarray, (tokens, {"image_indices": indices},
+                                                  {"pixel_values": pixels.astype(np.float32)})))
 
 
 def _decision_batch(case: Case, rng: np.random.Generator, seed: int) -> Batch:

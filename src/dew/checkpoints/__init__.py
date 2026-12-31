@@ -54,9 +54,9 @@ import contextlib
 import copy
 import dataclasses
 import datetime
+import functools
 import json
 import math
-import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
@@ -72,7 +72,7 @@ from dew import _coordination, _records
 from dew._cleanup import attempted
 from dew._coordination import Admitted, agreed, agreed_values, broadcast_from_process_zero, from_every_process
 from dew._files import is_uri, write_atomically
-from dew._interrupts import interrupts_let
+from dew._interrupts import interrupts_held, interrupts_let, interrupts_let_within
 from dew._records import JSON, duration, json_value, record, share, strings
 from dew.batch import PARAMETER_ROOTS, Variables
 from dew.checkpoints import _commits, _host, _local, _planes
@@ -140,7 +140,7 @@ from dew.checkpoints._replicas import (
     _written,
     _zeros,
 )
-from dew.checkpoints._room import Room, cleared, landed, need, need_here, written
+from dew.checkpoints._room import Deletion, Room, cleared, deletion_settled, landed, need, need_here, written
 from dew.checkpoints._state_trees import (
     DELTA_ENCODING,
     TreePath,
@@ -637,10 +637,10 @@ class _RankedSteps(preservation.PreservationPolicy):
         # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
         # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
         # it dispatches the save's write, so what the deletion failed on waits for the run's next join.
-        worker, cut = (None, frozenset()) if deleting is None else (deleting[0], deleting[2])
-        if worker is not None and any(not held[checkpoint.step] and checkpoint.step in cut
-                                      for checkpoint in checkpoints):
-            interrupts_let(worker.join)
+        deletion, cut = (None, frozenset()) if deleting is None else deleting
+        if deletion is not None and any(not held[checkpoint.step] and checkpoint.step in cut
+                                        for checkpoint in checkpoints):
+            interrupts_let(deletion.ended.wait)
         self.checkpoints._planned = checkpoints, context
         return [bool(held[checkpoint.step]) for checkpoint in checkpoints]
 
@@ -717,7 +717,8 @@ class _RankedSteps(preservation.PreservationPolicy):
 
 def _rmtrees(paths: Sequence[epath.Path], failures: list[Exception]) -> None:
     """Delete each of `paths`, keeping what fails in `failures`, of any kind (a bucket's transport error is no
-    `OSError`), which the agreement settling the deletion raises on every process (`Checkpoints._deleted`)."""
+    `OSError`), which the agreement settling the deletion raises on every process
+    (`_room.deletion_settled`): a projection's deletion's work (`_room.Deletion`)."""
     for path in paths:
         try:
             path.rmtree()
@@ -813,7 +814,7 @@ class Checkpoints:
         self._swept = False
         # Process 0's deletion of the items the last projection cut, run behind the pool (`_project`), and
         # what it failed on.
-        self._deleting: tuple[threading.Thread | None, list[Exception], frozenset[int]] | None = None
+        self._deleting: tuple[Deletion | None, frozenset[int]] | None = None
         self.local_directory = None if local_directory is None else str(location(local_directory))
         self.local_every = local_every
         # Why the run these checkpoints keep has no record that rebuilds it (`python_run`).
@@ -1175,21 +1176,14 @@ class Checkpoints:
         return self._local_manager
 
     def _local_latest(self, *, pinned: tuple[int, object] | None = None) -> int | None:
-        """The newest local step the pool can read (`_local.readable`), or the one of `pinned`, a step and its
-        save's id, where it still can read that save."""
+        """The newest local step the pool can read, or the one of `pinned` (`_local.latest`)."""
         if self._reading_resume is not None:
             return self._reading_resume[0].local
         if self.local_directory is None:
             return None
-        self._recovery, self._local_place = None, None
-        inventory = _local.held(self)
-        found = _local.readable(self, inventory,
-                                lambda copy: pinned is None or (copy.step, copy.save) == pinned)
-        if found is None:
-            return None
-        self._recovery = found.recovery
-        self._local_place = found.copy.step, inventory.places.get(found.copy, self.local_path)
-        return found.copy.step
+        found = _local.latest(self, pinned)
+        self._recovery, self._local_place = found.recovery, found.place
+        return found.step
 
     def _from_holder[T: JSON](self, holders: frozenset[int], read: Callable[[], T]) -> T:
         """Share the first holder's read or its failure with those that share this process's agreements."""
@@ -1247,9 +1241,11 @@ class Checkpoints:
     def path(self, step: int) -> str:
         return str(epath.Path(self.directory) / str(step))
 
-    def standing(self) -> contextlib.AbstractContextManager[None]:
-        """A scope in which this process's local saves stand as this handle lists them (`_local.kept`)."""
-        return contextlib.nullcontext() if self.local_directory is None else _local.kept()
+    def standing[T](self, work: Callable[[], T]) -> T:
+        """`work` within a scope in which this process's local saves stand as this handle lists them
+        (`_local.kept`), the scope entered and left held and `work` alone let in (`interrupts_let_within`), so
+        no interrupt leaves its listing standing past it (the review of the swept reads' fix)."""
+        return work() if self.local_directory is None else interrupts_let_within(_local.kept(), work)
 
     def source(self, step: int) -> str:
         """The selected tier's directory: a local save's where it stands (`_local.root`), or its replica's."""
@@ -1447,8 +1443,9 @@ class Checkpoints:
         and its leftovers go at the first projection of a later process. It runs where every process of the
         pool does, in `save`, `wait` and `close`, before the store's collection reads the steps' references
         (`_frozen`). Process 0 deletes behind the pool, which waits on it for the cut alone: the next
-        projection and `close` join it, raising what it failed on (`_deleted`), and a save whose retention
-        drops a step the deletion is still in waits for it to end there (`_RankedSteps.should_preserve`)."""
+        projection and `close` join it, raising what it failed on (`deletion_settled`), and a save whose
+        retention drops a step the deletion is still in waits for it to end there
+        (`_RankedSteps.should_preserve`)."""
         persistent = self._manager
         if persistent is None:
             self._plan = None
@@ -1457,12 +1454,11 @@ class Checkpoints:
             return
         # One deletion at a time: a new cut waits for the last, whose failure is raised before this plan
         # is taken, so the run's next wait or close still cuts to it.
-        self._deleted()
+        deletion_settled(self)
         plan, self._plan = self._plan, None
         landed(self)
         newest, roles = plan
-        failures: list[Exception] = []
-        workers: list[threading.Thread] = []
+        deletions: list[Deletion] = []
 
         def cut() -> dict[str, list[str]]:
             """Process 0's cut of the steps (its storage's one writer), what a killed save left cleared first,
@@ -1493,45 +1489,34 @@ class Checkpoints:
                 doomed.extend(root / name for name in ROLES if name not in kept and (root / name).exists())
                 cuts[str(step)] = kept
             if doomed:
-                worker = threading.Thread(target=_rmtrees, args=(doomed, failures),
-                                          name="checkpoint projection")
-                worker.start()
-                workers.append(worker)
+                deletions.append(Deletion(functools.partial(_rmtrees, doomed)))
             return cuts
 
-        _, told = agreed_values("a projection's cut of the steps", cut,
-                                lambda cuts: json_value(cuts, "a projection's cut"))
-        cuts = record(told[0], "a projection's cut")
-        if cuts:
-            # Every process holds the cut's deletion, process 0 its worker, which every one settles at one
-            # meeting (`_deleted`).
-            worker = workers[0] if workers else None
-            self._deleting = worker, failures, frozenset(int(step) for step in cuts)
-        self._swept = True
-        for step, kept in cuts.items():
-            payloads = tuple(strings(kept, "a step's kept items"))
-            for cache in (self._committed, self._staged):
-                if int(step) in cache:
-                    cache[int(step)] = cache[int(step)]._replace(payloads=payloads)
-        if cuts:
-            self._metadata = None
-
-    def _deleted(self) -> None:
-        """Join the last projection's deletion (`_project`), every process at one meeting, raising what it
-        failed on on every one: process 0's own failure, a `PeerFailure` on the others. A step whose deletion
-        failed reads as cut, and its leftovers go at a later process's first projection."""
-        deleting, self._deleting = self._deleting, None
-        if deleting is None:
-            return
-        worker, failures, _ = deleting
-
-        def joined() -> None:
-            if worker is not None:
-                interrupts_let(worker.join)
-            if failures:
-                raise failures[0]
-
-        agreed("a projection's deletion settled", joined)
+        # The cut made, agreed and published as one: an interrupt lands once every process holds the cut's
+        # deletion, process 0 its worker, and reads each step it cut by the items it kept, or, the cut agreed
+        # by none, once process 0's worker has ended (row 21477: one landing as the agreement let it go left
+        # process 0 holding no deletion its peers met it to settle; the review of its fix: one landing as the
+        # hold ended left the handle reading the items the deletion takes).
+        with interrupts_held():
+            try:
+                _, told = agreed_values("a projection's cut of the steps", cut,
+                                        lambda cuts: json_value(cuts, "a projection's cut"))
+            except BaseException:
+                for deletion in deletions:
+                    deletion.ended.wait()
+                raise
+            cuts = record(told[0], "a projection's cut")
+            if cuts:
+                # Every process holds the cut's deletion, process 0 its worker, which every one settles at
+                # one meeting (`deletion_settled`).
+                self._deleting = deletions[0] if deletions else None, frozenset(int(step) for step in cuts)
+                self._metadata = None
+            self._swept = True
+            for step, kept in cuts.items():
+                payloads = tuple(strings(kept, "a step's kept items"))
+                for cache in (self._committed, self._staged):
+                    if int(step) in cache:
+                        cache[int(step)] = cache[int(step)]._replace(payloads=payloads)
 
     def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False, *,
                 frozen_ema: bool = False, rows: HeldRows = NO_TABLES
@@ -1794,37 +1779,42 @@ class Checkpoints:
         (`_check_placement`).
         A non-finite state is refused before an earlier local step is touched (`refuse_non_finite`): a local
         copy is the one a restarted node reads first."""
-        snapshot = self._stage_item(step, state, saved, share, rollout, _laid)
-        rows, apart = laid_out(state)
-        written = placement(snapshot.tree)
-        grids = Grid.each({name: leaf for name, leaf in snapshot.tree.items() if name != 'position'})
-        coded, deltas, profile_deltas = snapshot.encoded
-        state_tree = dict(coded)
-        if saved is not None:
-            state_tree['position'] = jax.tree.map(
-                lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
-        identity = _save or generation()
-        order = _local.made_room(self, step)
-        self._local_written = step, identity
-        self._metadata = None
-        profiles = _profiles_at(snapshot.tree)
-        profile_metadata = _profile_metadata(snapshot.tree, profiles)
-        enc = DELTA_ENCODING if (deltas or profile_deltas) else None
-        custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
-                                profile_deltas=profile_deltas, delta_encoding=enc, full_tree=snapshot.tree,
-                                tables=rows),
-                  "order": order, "profiles": profile_metadata, "processes": jax.process_count(),
-                  "placement": written,
-                  "grids": None if grids is None else [to_record(grid, Grid) for grid in grids]}
-        with region("checkpoint.submit_local"):
-            # Its writer opened, its directory made on a first save, inside the submission's agreement.
-            _local.submitted(self, step, need_here(state_tree), lambda: self._open_local().save(
-                step, args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
-                force=True, custom_metadata=custom))
-        if _in_place(state_tree):
-            # Pinned-host state is written before returning (`_in_place` says why).
-            with region("checkpoint.write_in_place"):
-                _local.landed(self)
+        # Held from its start through its last agreement (`_local.made_room`, `_local.submitted`): an
+        # interrupt lands inside the next agreed operation of the save, every process's failure of it, never
+        # between two of its rounds, where its peers would wait at the next for this one (the review of the
+        # swept reads' fix); one arriving in its last round is handed on past it.
+        with interrupts_held():
+            snapshot = self._stage_item(step, state, saved, share, rollout, _laid)
+            rows, apart = laid_out(state)
+            written = placement(snapshot.tree)
+            grids = Grid.each({name: leaf for name, leaf in snapshot.tree.items() if name != 'position'})
+            coded, deltas, profile_deltas = snapshot.encoded
+            state_tree = dict(coded)
+            if saved is not None:
+                state_tree['position'] = jax.tree.map(
+                    lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
+            identity = _save or generation()
+            order = _local.made_room(self, step)
+            self._local_written = step, identity
+            self._metadata = None
+            profiles = _profiles_at(snapshot.tree)
+            profile_metadata = _profile_metadata(snapshot.tree, profiles)
+            enc = DELTA_ENCODING if (deltas or profile_deltas) else None
+            custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
+                                    profile_deltas=profile_deltas, delta_encoding=enc,
+                                    full_tree=snapshot.tree, tables=rows),
+                      "order": order, "profiles": profile_metadata, "processes": jax.process_count(),
+                      "placement": written,
+                      "grids": None if grids is None else [to_record(grid, Grid) for grid in grids]}
+            with region("checkpoint.submit_local"):
+                # Its writer opened, its directory made on a first save, inside the submission's agreement.
+                _local.submitted(self, step, need_here(state_tree), lambda: self._open_local().save(
+                    step, args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
+                    force=True, custom_metadata=custom), identity)
+            if _in_place(state_tree):
+                # Pinned-host state is written before returning (`_in_place` says why).
+                with region("checkpoint.write_in_place"):
+                    _local.landed(self)
 
     def _stage_item(self, step: int, state: TrainState, saved: bytes | None, share: DataPartition | None,
                     rollout: Mapping[str, object] | None, laid: _Laid, *, weights_only: bool = False
@@ -2451,7 +2441,7 @@ class Checkpoints:
             self._staged.clear()
         # The projection reads the run's steps through its own manager (`_complete`), so it runs attached.
         cut = ([] if self._manager is None else [("Checkpoint projection", self._project)])
-        cut.append(("Checkpoint deletion", self._deleted))
+        cut.append(("Checkpoint deletion", lambda: deletion_settled(self)))
         return [*waits, ("Checkpoint compiles ahead", ahead_done), *cut,
                 ("Checkpoint detach", detached), *(("Checkpoint close", writer.close) for writer in opened)]
 

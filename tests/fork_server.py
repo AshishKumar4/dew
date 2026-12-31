@@ -21,6 +21,8 @@ import sys
 import threading
 import time
 
+import rare_collection
+
 PR_SET_PDEATHSIG = 1
 """prctl(2)'s option that signals a process as its parent ends."""
 
@@ -47,6 +49,7 @@ def main() -> str | None:
     import jax
 
     cache = jax.config.jax_compilation_cache_dir
+    rare_collection.freeze_imports()
     asked = serve(channel)
     if asked is None:
         return None

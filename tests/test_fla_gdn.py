@@ -23,16 +23,7 @@ from port_support import row_names_port
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, equations, widened, with_gradients
 from sharded import assert_runs_per_shard
 
-from dew.nn.kernels import (
-    chunked_launch,
-    compiling,
-    fla_gdn,
-    fla_kda,
-    generation,
-    recurrence_chunk,
-    refusals,
-    tuning,
-)
+from dew.nn.kernels import chunked_launch, compiling, fla_gdn, fla_kda, generation, recurrence_chunk, refusals
 from dew.nn.kernels.recurrence_chunk import fla_rule
 from dew.nn.linear import GatedDeltaNet
 from dew.nn.precision import l2norm
@@ -156,7 +147,7 @@ def test_a_port_call_reads_its_decay_prefix_in_the_templates_words_and_form(per_
         return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
 
     with (generation.assumed("sm80"), generation.run_precision(Numerics(forms=forms)),
-          jax.default_matmul_precision(precision), tuning.seen() as launches):
+          jax.default_matmul_precision(precision), generation.seen() as launches):
         traced = jax.make_jaxpr(jax.grad(loss, argnums=tuple(range(5))))(q, k, v, g, beta)
     cumulated = [launch.arguments.arguments for launch in launches
                  if isinstance(launch.op, chunked_launch.ChunkLocalCumsum)

@@ -117,7 +117,7 @@ from dew.data.mixing import (
     mixed_indexed,
 )
 from dew.data.ordering import PassWindows, Places, Skipping, WindowShuffle
-from dew.data.passes import Passes, barren_bound, varies
+from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, moving
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
@@ -172,7 +172,7 @@ from dew.data.pipeline import (
     members_held,
     namespaced,
 )
-from dew.data.plan import PASSES, Manifest
+from dew.data.plan import PASSES, STREAM_PASSES, Manifest
 from dew.data.readers import WorkerMirrors
 from dew.data.shards import _Sequential, bounded as shards_bounded, bounded_places, cut, fills, streamed
 from dew.data.sources import base
@@ -768,11 +768,11 @@ class _TokenSplit(IndexedRows[Batch]):
 
 def _as_iter(rows: Rows, loading: Loading) -> pygrain.IterDataset:
     """`rows` read in order, as every stage that streams them reads them: indexed rows become an
-    iterator here and nowhere else, which owns the cache fills they read (`_Filled`) as Grain
-    carries it into each loading worker."""
+    iterator here and nowhere else, read a pass at a time (`IndexedStream`), which owns the cache fills they
+    read (`_Filled`) as Grain carries it into each loading worker."""
     if not isinstance(rows, pygrain.MapDataset):
         return rows
-    iterated = rows.to_iter_dataset(pygrain.ReadOptions(loading.threads, loading.read_buffer))
+    iterated = IndexedStream(rows, pygrain.ReadOptions(loading.threads, loading.read_buffer))
     fills = _fills(rows)
     return _Filled(iterated, fills) if fills else iterated
 
@@ -926,35 +926,38 @@ class _RuledIterator(pygrain.DatasetIterator):
 @overload
 def _repeated(rows: pygrain.MapDataset, epochs: int | None, name: str, loading: Loading, *,
               reseed: bool = True, certain: bool = True, barren: bool = False,
-              varying: tuple[str, ...] = ()) -> pygrain.MapDataset: ...
+              varying: tuple[str, ...] = (), advancing: bool = False) -> pygrain.MapDataset: ...
 
 
 @overload
 def _repeated(rows: Rows, epochs: int | None, name: str, loading: Loading, *,
               reseed: bool = True, certain: bool = True, barren: bool = False,
-              varying: tuple[str, ...] = ()) -> Rows: ...
+              varying: tuple[str, ...] = (), advancing: bool = False) -> Rows: ...
 
 
 def _repeated(rows: Rows, epochs: int | None, name: str, loading: Loading, *, reseed: bool = True,
-              certain: bool = True, barren: bool = False, varying: tuple[str, ...] = ()) -> Rows:
+              certain: bool = True, barren: bool = False, varying: tuple[str, ...] = (),
+              advancing: bool = False) -> Rows:
     """`rows` read `epochs` times over, or endlessly, by Grain's repeat. An indexed repeat draws
-    each pass afresh (`reseed`) as Grain's does, unless it stands for a repeat of a stream, whose
-    passes replay the first. An endless repeat of a pass that holds nothing is refused, as it
-    would read nothing forever: an indexed pass by its length, a stream's when a pass ends without
-    a row and nothing before the repeat drops one, or none before it varies (`certain`: its
-    passes replay the first, its shuffles and its share's cut alike): a share whose records a filter or
-    a rejecting step keeps none of, which read on forever. A pass a step emptied that may yield rows next
-    time (a fetch that failed for now, a draw, `varying` naming those steps) is read on, saying so at each
-    empty pass after the first: the share, the passes so far and those steps. Every pass of a stream
-    goes on counting its corpus (`Passes`). A worker's pass of its inputs and the markers of what they
-    dropped that holds nothing (`barren`) holds no input at all, which ends it (`_Barren`)."""
+    each pass afresh (`reseed`) as Grain's does, unless it stands for a repeat of a stream that replays
+    its first pass. A stream's passes each read their own pass of the indexed rows under it where
+    `advancing` (`Passes`), as an indexed repeat draws them, and replay the first otherwise. An endless
+    repeat of a pass that holds nothing is refused, as it would read nothing forever: an indexed pass by
+    its length, a stream's when a pass ends without a row and nothing before the repeat drops one, or none
+    before it may make another row on a later pass (`certain`, `dew.data.passes.moving`): a share whose
+    records a filter or a rejecting step keeps none of, which read on forever. A pass a step emptied that
+    may yield rows next time (a fetch that failed for now, a draw, `varying` naming those steps) is read
+    on, saying so at each empty pass after the first: the share, the passes so far and those steps. Every
+    pass of a stream goes on counting its corpus (`Passes`). A worker's pass of its inputs and the markers
+    of what they dropped that holds nothing (`barren`) holds no input at all, which ends it (`_Barren`)."""
     if isinstance(rows, pygrain.MapDataset):
         if epochs is None and not len(rows):
             raise ValueError(f"a pass of {name} holds no rows, so repeating it reads nothing forever")
         # An endless read repeated is itself, Grain refusing it: a continued corpus under its phases' repeat.
         return rows if len(rows) == sys.maxsize else rows.repeat(epochs, reseed_each_epoch=reseed)
     parent = _as_iter(rows, loading)
-    passes = Passes(parent, name, endless=epochs is None, certain=certain, barren=barren, varying=varying)
+    passes = Passes(parent, name, endless=epochs is None, certain=certain, barren=barren, varying=varying,
+                    advancing=advancing)
     return gx.RepeatIterDataset(passes, epochs)
 
 
@@ -1105,6 +1108,11 @@ class _Build:
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
     tables: int = 0
     """Each reading process's bytes of decoded tables (`concurrent.TABLES`), as `made` shares them out."""
+    reordering: set[tuple[int, int]] = dataclasses.field(default_factory=set, compare=False, hash=False,
+                                                         repr=False)
+    """Each shuffle this build and its copies lowered over indexed rows, by its pipeline (`id`) and its place
+    in it: an order that reads the rows' pass, which a stream's repeat moves on where it advances
+    (`dew.data.passes.moving`)."""
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
     """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
     reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
@@ -1357,7 +1365,7 @@ class _Build:
             streams = [_as_iter(parent, build.loading) for build, parent, _ in members]
             rows = _Sequential(pygrain.MapDataset.range(len(streams)), streams.__getitem__, self.loading)
         if self.share_repeat == 0 or (self.share_repeat and not isinstance(rows, pygrain.MapDataset)):
-            rows = _repeated(rows, None, _name(pipeline), self.loading)
+            rows = self.repeated(rows, None, _name(pipeline))
         return rows
 
     def combined(self, pipeline: Pipeline, partition: DataPartition, positioned: bool) -> Rows:
@@ -1641,7 +1649,24 @@ class _Build:
         if self.share_repeat != at + 1:
             return rows
         self.noted["passes"] = PASSES
-        return _repeated(rows, None, _name(pipeline), self.loading)
+        return self.repeated(rows, None, _name(pipeline))
+
+    @property
+    def advancing(self) -> bool:
+        """Whether a stream this build repeats reads each pass as its own pass of the indexed rows under it
+        (`dew.data.plan.STREAM_PASSES`): not where the position it reads on from names no such rule
+        (`unnamed`), whose passes replay the first, as the Dew that saved it read them."""
+        return "stream_passes" not in self.unnamed
+
+    def repeated(self, rows: Rows, epochs: int | None, name: str, *, certain: bool = True,
+                 barren: bool = False, varying: tuple[str, ...] = ()) -> Rows:
+        """`rows` repeated (`_repeated`): a stream's passes each its own pass of the indexed rows under it
+        where this build is `advancing`, which its positions name (`STREAM_PASSES`)."""
+        advancing = self.advancing and not isinstance(rows, pygrain.MapDataset)
+        if advancing:
+            self.noted["stream_passes"] = STREAM_PASSES
+        return _repeated(rows, epochs, name, self.loading, certain=certain, barren=barren, varying=varying,
+                         advancing=advancing)
 
     def streamed(
         self, shards: ShardManifest, pipeline: Pipeline, partition: DataPartition,
@@ -1764,7 +1789,7 @@ class _Build:
             elif index < carried and isinstance(stage, Repeat) and not isinstance(rows, pygrain.MapDataset):
                 # A worker's inputs hold a marker for each record dropped, so a pass with nothing
                 # in it holds no input: that worker reads no more, and the others read on.
-                repeated = _repeated(rows, stage.epochs, _name(pipeline), self.loading, barren=True)
+                repeated = self.repeated(rows, stage.epochs, _name(pipeline), barren=True)
                 rows = _Ended(_as_iter(repeated, self.loading))
             elif index < carried and isinstance(stage, Native):
                 rows = self.stage(rows, stage, pipeline, partition, index)
@@ -1923,20 +1948,24 @@ class _Build:
         stream (`Shuffle.streaming`), whole where they are indexed, holding the counts of the examples its
         units carry where `held` says (an order of what the units are, `counted` False, holds none)."""
         if isinstance(stage, Shuffle):
+            if isinstance(rows, pygrain.MapDataset):  # Whole, in windows or by blocks: each reads its epoch.
+                self.reordering.add((id(pipeline), at))
             stage = self.ordered(stage if isinstance(rows, pygrain.MapDataset) else stage.streaming())
         if record_stage_of(stage):
             return self.record_stage(rows, (stage,), pipeline, partition, at)
         if isinstance(stage, Shuffle) and (blocks := stage.block_shards) is not None:
             return self.block_shuffle(rows, stage, blocks, pipeline, partition)
         if isinstance(stage, Repeat):
-            # A stream's passes replay its first (`PassesIterator`), its shuffles and its share's cut alike:
-            # only a step that varies may make another row on a later pass.
+            # A stream's passes replay its first (`PassesIterator`) but for their own pass of the indexed rows
+            # under it where they advance: only a step that varies, or then a cut past a shuffle, may make
+            # another row on a later pass.
             before = pipeline.stages[:at]
-            moving = tuple(_identity(written).name for written in before if varies(written))
-            certain = not any(_drops(written) for written in before) or not moving
-            varying = () if certain else moving
+            named = moving(before, advancing=self.advancing,
+                           reordered={place for owner, place in self.reordering if owner == id(pipeline)})
+            certain = not any(_drops(written) for written in before) or not named
+            varying = () if certain else named
             share = f"{_name(pipeline)} (share {partition.index} of {partition.count})"
-            return _repeated(rows, stage.epochs, share, self.loading, certain=certain, varying=varying)
+            return self.repeated(rows, stage.epochs, share, certain=certain, varying=varying)
         if isinstance(stage, Shuffle) and counted and (hold := self.held(pipeline, at)) is not None:
             # Each example's count waits for every unit holding a piece of it (`dew.data.completion`): a row
             # before the batch, a batch after it; an indexed order's in place, a window's table at a time.
@@ -1962,7 +1991,7 @@ class _Build:
             if not isinstance(rows, pygrain.MapDataset):
                 raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} needs an indexed pipeline")
         elif isinstance(stage, Limit):
-            rows = gx.LimitIterDataset(_as_iter(rows, self.loading), stage.count)
+            rows = Cut(_as_iter(rows, self.loading), stage.count)
         elif isinstance(stage, Prefetch):
             rows = gx.ThreadPrefetchIterDataset(
                 _as_iter(rows, self.loading), prefetch_buffer_size=stage.buffer
