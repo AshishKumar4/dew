@@ -896,6 +896,11 @@ def _drawn(row, rng):
     return {**row, "draw": np.int64(rng.integers(0, 1 << 30))}
 
 
+def _drawn_rows(batches) -> list[tuple[int, int]]:
+    """Each batch's row and its draw (`_drawn`)."""
+    return [(int(np.asarray(batch["i"])[0]), int(np.asarray(batch["draw"])[0])) for batch in batches]
+
+
 def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repeat_does():
     """Two rows given a draw each (`random_map`), repeated, read as a stream and by index, the repeat written
     or the read's own: each read draws each pass anew, every one alike, the rows' places counted on through
@@ -906,13 +911,10 @@ def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repe
         drawn = Memory([{"i": np.int64(index)} for index in range(2)]).random_map(_drawn, identity="drawn@1")
         return (drawn.repeat() if written else drawn).batch(1)
 
-    def rows(batches) -> list[tuple[int, int]]:
-        return [(int(np.asarray(batch["i"])[0]), int(np.asarray(batch["draw"])[0])) for batch in batches]
-
     def read(written: bool, mode: str) -> list[tuple[int, int]]:
         with contextlib.closing(compile(chain(written), read=mode, seed=0, loading=READ).train(
                 DataPartition())) as stream:
-            return rows(itertools.islice(stream, 6))
+            return _drawn_rows(itertools.islice(stream, 6))
 
     streamed = read(True, "streamed")
     assert streamed[2:4] != streamed[:2], streamed
@@ -922,7 +924,7 @@ def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repe
         next(stream)
         saved = stream.get_state()
     with positioned(data.train, state=saved) as resumed:
-        assert rows(itertools.islice(resumed, 5)) == streamed[1:]
+        assert _drawn_rows(itertools.islice(resumed, 5)) == streamed[1:]
 
 
 def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_anew():
@@ -933,18 +935,14 @@ def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_
     drawn = Memory([{"i": np.int64(index)} for index in range(2)]).random_map(_drawn, identity="drawn@1")
     kept = Memory([{"i": np.int64(10 + index), "draw": np.int64(0)} for index in range(2)])
     data = compile(concat([drawn, kept]).repeat().batch(1), read="streamed", seed=0, loading=READ)
-
-    def rows(batches) -> list[tuple[int, int]]:
-        return [(int(np.asarray(batch["i"])[0]), int(np.asarray(batch["draw"])[0])) for batch in batches]
-
     with positioned(data.train) as stream:
-        read = rows(itertools.islice(stream, 8))
+        read = _drawn_rows(itertools.islice(stream, 8))
     assert [row for row, _ in read] == [0, 1, 10, 11] * 2 and read[4:6] != read[:2], read
     with positioned(data.train) as stream:
         next(stream)
         saved = stream.get_state()
     with positioned(data.train, state=saved) as resumed:
-        assert rows(itertools.islice(resumed, 7)) == read[1:]
+        assert _drawn_rows(itertools.islice(resumed, 7)) == read[1:]
 
 
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",

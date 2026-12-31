@@ -117,7 +117,7 @@ from dew.data.mixing import (
     mixed_indexed,
 )
 from dew.data.ordering import PassWindows, Places, Skipping, WindowShuffle
-from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, joined_moves, moved
+from dew.data.passes import Cut, Drawn, IndexedStream, Passes, barren_bound, joined_moves, moved
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
@@ -2167,7 +2167,7 @@ class _Build:
         rows = _through(rows, run, _name(pipeline), _label(pipeline), self.loading, seed=seed,
                         unplaced=unplaced)
         if seed is not None and isinstance(rows, pygrain.IterDataset) and self.counts_draws():
-            rows = passes.Drawn(rows)  # Its draws over a stream counted on past a repeat's pass.
+            rows = Drawn(rows)  # Its draws over a stream counted on past a repeat's pass.
         if not marked and any(_drops(stage) for stage in run):
             rows = self.accepted(_as_iter(rows, self.loading), _name(pipeline), _label(pipeline),
                             streak=streak, rows=_counts_rows(pipeline, at + len(run)),
