@@ -318,8 +318,11 @@ def test_a_ternary_product_declaring_half_sums_takes_them_and_its_named_launch_r
     rows = jnp.full((4, 256), 2.0 ** 12, jnp.float32)
     for declared, finite in ((None, True), (half, False)):
         layer = Dense(64, dtype=jnp.float32, use_bias=False, precision=declared)
-        bitnet = layer.apply({QUANTIZATION: {"kernel": weights}}, rows)
-        product = gemm.gemm(rows, weights, out_dtype=jnp.float32, precision=declared)
+        # As an accelerator sums fp32 products under a stated algorithm, where a test CPU's wide arithmetic
+        # sums them in float64 whatever it states (`precision.FP32_SUMS`).
+        with jax.default_matmul_precision(precision.FP32_SUMS) if declared else contextlib.nullcontext():
+            bitnet = layer.apply({QUANTIZATION: {"kernel": weights}}, rows)
+            product = gemm.gemm(rows, weights, out_dtype=jnp.float32, precision=declared)
         for out in (bitnet, product):
             held = np.isfinite(np.asarray(out))
             assert held.all() if finite else not held.any(), (declared, out)

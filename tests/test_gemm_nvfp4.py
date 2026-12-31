@@ -25,6 +25,7 @@ from dew.nn.kernels import axes, bits, formats, gemm, generation, mx_quantize, p
 from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.kernels.selection import KernelRefused
 from dew.nn.numerics import DTYPE_PRESETS, FP8, NVFP4, LowPrecision, Numerics, projection_role
+from dew.nn.precision import FP32_SUMS
 from dew.quantization import QUANTIZATION, packed_values
 
 
@@ -260,8 +261,9 @@ def test_an_nvfp4_product_declaring_a_dot_algorithm_computes_it_over_its_values(
     widest = formats.NvFp4.of(jnp.full((512, 128), 6.0), jnp.ones((32, 128), jnp.float8_e4m3fn), 1.0)
     large = jnp.full((8, 512), 2.0 ** 14, jnp.bfloat16)
     assert np.isfinite(gemm.nvfp4_product(large, widest, out_dtype=jnp.float32)).all()
-    half = gemm.nvfp4_product(large, widest, out_dtype=jnp.float32,
-                              precision=jax.lax.DotAlgorithmPreset.F16_F16_F16)
+    with jax.default_matmul_precision(FP32_SUMS):
+        half = gemm.nvfp4_product(large, widest, out_dtype=jnp.float32,
+                                  precision=jax.lax.DotAlgorithmPreset.F16_F16_F16)
     assert not np.isfinite(half).any()
 
 
@@ -278,13 +280,16 @@ def test_a_product_declaring_half_products_multiplies_an_nvfp4_matrixs_values_no
     def product(x, precision=half):
         return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, precision=precision)
 
-    halves, pull = jax.vjp(product, one)
-    np.testing.assert_array_equal(np.asarray(halves), np.float32(np.float16(0.1)))
-    np.testing.assert_array_equal(np.asarray(pull(picked)[0])[:, 0], np.float32(np.float16(0.1)))
     np.testing.assert_array_equal(np.asarray(product(one, None)), np.float32(0.1))
-    layer = Dense(8, dtype=jnp.float32, use_bias=False, precision=half)
-    held = layer.apply({QUANTIZATION: {"kernel": matrix}}, one)
-    np.testing.assert_array_equal(np.asarray(held), np.float32(np.float16(0.1)))
+    # As an accelerator sums fp32 products under a stated algorithm, where a test CPU's wide arithmetic sums
+    # them in float64 whatever it states (`dew.nn.precision.FP32_SUMS`).
+    with jax.default_matmul_precision(FP32_SUMS):
+        halves, pull = jax.vjp(product, one)
+        layer = Dense(8, dtype=jnp.float32, use_bias=False, precision=half)
+        held = layer.apply({QUANTIZATION: {"kernel": matrix}}, one)
+        moved = pull(picked)[0]
+    for found in (halves, held, moved[:, :1]):
+        np.testing.assert_array_equal(np.asarray(found), np.float32(np.float16(0.1)))
 
 
 @pytest.mark.parametrize("columned", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
