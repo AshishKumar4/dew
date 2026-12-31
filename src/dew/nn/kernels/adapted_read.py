@@ -178,6 +178,7 @@ def _packed_shifted_with_plan(prep: _ShiftPlan, sources, weights, shares, starts
         assert isinstance(sources[-1], mixed_sources.Partial)
         sides.append(Side(sources[-1].state, ("rows", "columns")))
     single_knot = False
+    grouped_betas = False
     if prep.anchored:
         per = prep.per
         if weights.shape[0] == 1:
@@ -186,9 +187,15 @@ def _packed_shifted_with_plan(prep: _ShiftPlan, sources, weights, shares, starts
             single_betas = jnp.einsum("ar,rnd->and", weights, jnp.asarray(bias, wide)).reshape(count, width)
             sides.append(Side(single_betas, ("whole", "columns")))
             single_knot = True
+        elif per > 1:
+            # Batch-row `at` (`[B, 1, r]` with `B > 1`): pre-contract `weights @ bias` into `[B, n, D]` once
+            # and pass compact `("groups", "columns")` sides over a shared `[1, r·k, D]` matrix via
+            # `rime.grouped_gmm` `shared_matrix` (zero per-token `weights` repeat, `r×` fewer bias reads,
+            # keeping `Partial` sources folded in registers; row 20922).
+            betas = jnp.einsum("ar,rnd->and", weights, jnp.asarray(bias, wide))
+            sides.extend(Side(betas[:, at], ("groups", "columns")) for at in range(count))
+            grouped_betas = True
         else:
-            if per > 1:
-                weights = jnp.repeat(weights, per, axis=0)
             sides.append(Side(jnp.asarray(bias, wide).reshape(knots * count, width), ("whole", "columns")))
             sides.append(Side(jnp.swapaxes(weights, 0, 1), ("whole", "rows")))
         sides.append(Side(jnp.swapaxes(shares_flat, 0, 1), ("whole", "rows")))
@@ -208,29 +215,35 @@ def _packed_shifted_with_plan(prep: _ShiftPlan, sources, weights, shares, starts
     shift = functools.partial(
         _packed_shift, partials=prep.partials, stated=prep.extra_state,
         state_is_partial=prep.state_is_partial, anchored=prep.anchored, single_knot=single_knot,
-        folded=folded)
+        grouped_betas=grouped_betas, folded=folded)
     epilogue = Hook(ColumnLocal(shift, rows_local=True), tuple(sides))
+    if grouped_betas:
+        sizes = np.full((weights.shape[0],), prep.per, np.int32)
+        return gemm.gemm(low_flat, adapter_b_flat[None], sizes, epilogue=epilogue, out_dtype=out_dtype,
+                         interpret_on_cpu=bool(interpret))
     return gemm.gemm(low_flat, adapter_b_flat, None, epilogue=epilogue, out_dtype=out_dtype,
                      interpret_on_cpu=bool(interpret))
 
 
 def _packed_shift(acc: jax.Array, *sides, partials: tuple[bool, ...], stated: bool,
                   state_is_partial: bool, anchored: bool, single_knot: bool = False,
-                  folded: tuple[float, ...] | None) -> jax.Array:
+                  grouped_betas: bool = False, folded: tuple[float, ...] | None) -> jax.Array:
     """Packed-shift epilogue on a tile: interpolates packed per-knot bias tables in exact FP32
-    (`tables[k * n + s]` weighed by `weights[k]`, or pre-contracted `tables[s]` when `single_knot`), folds
-    `Partial(state, anchor)` sources in registers, adds the contraction accumulator `acc`, and adds the
-    shifted state before the launch's single rounding."""
+    (`tables[k * n + s]` weighed by `weights[k]`, pre-contracted `tables[s]` when `single_knot`, or
+    per-group `("groups", "columns")` `tables[s]` when `grouped_betas`), folds `Partial(state, anchor)`
+    sources in registers, adds the contraction accumulator `acc`, and adds the shifted state before the
+    launch's single rounding."""
     from . import mixed_sources
 
     given = iter(sides)
     state = next(given) if (stated or state_is_partial) else None
-    tables = next(given) if anchored else ()
-    weights = next(given) if anchored and not single_knot else ()
+    count = len(partials)
+    tables = (tuple(next(given) for _ in range(count)) if grouped_betas
+              else next(given) if anchored else ())
+    weights = next(given) if anchored and not (single_knot or grouped_betas) else ()
     shares = next(given)
     offsets = next(given) if anchored and folded is None else ()
     wide = shares[0].dtype
-    count = len(partials)
     departed = acc.astype(wide)
     if state is not None:
         departed = state.astype(wide) + departed
@@ -242,7 +255,7 @@ def _packed_shift(acc: jax.Array, *sides, partials: tuple[bool, ...], stated: bo
             return mixed_sources.partial_offset(raw_state.astype(wide), next(given), raw_state.dtype, wide)
         return next(given).astype(wide)
 
-    if anchored and not single_knot and len(weights) > count:
+    if anchored and not (single_knot or grouped_betas) and len(weights) > count:
         assert weights and tables
         scaled: list[jax.Array] = []
         for source, is_partial in enumerate(partials):
@@ -261,7 +274,9 @@ def _packed_shift(acc: jax.Array, *sides, partials: tuple[bool, ...], stated: bo
         value = next_source(source, is_partial)
         if anchored:
             assert tables
-            if single_knot:
+            if grouped_betas:
+                mixed = tables[source]
+            elif single_knot:
                 mixed = tables[source][None, :]
             else:
                 assert weights

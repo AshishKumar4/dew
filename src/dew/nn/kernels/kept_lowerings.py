@@ -268,7 +268,7 @@ def _hook_key(body) -> tuple[str, Sequence[object]]:
                 return _local(body, "a ref it reads or writes is none of its operands", eqn)
             accesses.extend(sorted((position, type(eff).__name__, slots[id(eff.input)]) for eff in refs))
     digest, opaque = _rime.canonical_parameter_key((body, tuple(accesses)), domain=_DOMAIN, sized=False,
-                                                   placed=False, resolve=_operand)
+                                                   placed=False, own=False, resolve=_operand)
     if opaque and _log.isEnabledFor(logging.DEBUG):
         _log.debug("A hook's kernel is local: %s held at %s", type(opaque[0]).__name__,
                    _held_at(body, opaque[0]))
@@ -284,7 +284,8 @@ def _local(body, why: str, eqn) -> tuple[str, Sequence[object]]:
     """`_hook_key`'s key of a body no process keys, its parts and itself held by identity (`_WHOLE`), logged
     with why and the equation that makes it so."""
     _log.debug("A hook's kernel is local: %s (%s, %s)", why, eqn.primitive.name, eqn.source_info.name_stack)
-    digest, opaque = _rime.canonical_parameter_key(body, domain=_DOMAIN, sized=False, placed=False)
+    digest, opaque = _rime.canonical_parameter_key(body, domain=_DOMAIN, sized=False, placed=False,
+                                                   own=False)
     return digest, (*opaque, _WHOLE)
 
 
