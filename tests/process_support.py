@@ -1334,8 +1334,11 @@ def an_interrupt_at(landing: int, *functions: Callable[..., object],
     one pending runs, `signal.signal` among them) and returns, and on each backward jump, a loop's back edge
     (`sys.monitoring`'s JUMP, raised as the jump's own). The events are counted in the list it gives, so a
     block that saw no more than `landing` ran whole. The program's handler is `handler` within the block,
-    Python's own by default. With `from_held`, the events count from the first in an interrupt hold
-    (`dew._interrupts.interrupts_held`): one landing sooner is as one landing before the call. `once`, each
+    Python's own by default. With `from_held`, the events count from the first a hold keeps an interrupt at
+    (`dew._interrupts.interrupts_held`), none in work a hold lets them into (`interrupts_let`), where one
+    lands as it would outside any: one landing sooner is as one landing before the call (the review of the
+    swept reads' fix: a read of a local tier, its scope held and the read let in, counted its first events,
+    before any of its agreements, as held). `once`, each
     place in the code counts the first time the block reaches it: a block that makes its calls over and over
     is swept over what they are, not how many.
 
@@ -1357,7 +1360,8 @@ def an_interrupt_at(landing: int, *functions: Callable[..., object],
 
     def counted(event: str, code: CodeType, offset: int) -> None:
         nonlocal counting
-        counting = counting or isinstance(signal.getsignal(signal.SIGINT), _Interrupts)
+        standing = signal.getsignal(signal.SIGINT)
+        counting = counting or (isinstance(standing, _Interrupts) and standing.keeps)
         if not counting or (once and (event, code, offset) in met):
             return
         met.add((event, code, offset))
