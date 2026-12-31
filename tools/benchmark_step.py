@@ -249,14 +249,19 @@ class BenchmarkConfig:
     runs its step as its first where it is that program, so its GPU compiles none of it; a case it lacks is
     refused (`measure`)."""
     compile_ahead: str | None = None
-    """Compile each case's step ahead of its run into this directory, for one compile-only GPU of
-    `generation` holding `capacity_gib` (`benchmark_models.ahead_of`), and measure nothing: a GPU node's
+    """Compile each case's step ahead of its run into this directory, for `devices` compile-only GPUs of
+    `generation` holding `capacity_gib` each (`benchmark_models.ahead_of`), and measure nothing: a GPU node's
     prepare, on its CPU, for its run's `ahead`. A step holding a kernel this host cannot lower is refused
     (`selection.Unlowerable`): the rest saved, the prepare fails, and no run takes the directory as whole."""
     generation: str | None = None
     """The CUDA generation `compile_ahead` compiles for (sm80, sm90)."""
     capacity_gib: int | None = None
     """The GPU memory `compile_ahead` plans for, in GiB."""
+    devices: int = 1
+    """The GPUs `compile_ahead` compiles for, those of the run handed its directory: each case's mesh is built
+    over them."""
+    platform: str = "cuda"
+    """The PJRT platform `compile_ahead` compiles for, the run's: XLA's `cuda` or Rime's `rime_cuda`."""
 
 
 def build_cases(config: BenchmarkConfig) -> list[Case]:
@@ -849,7 +854,8 @@ def main(config: BenchmarkConfig) -> list[Row]:
             refused = []
             for case in build_cases(config):
                 try:
-                    ahead = ahead_of(case, config.generation, config.capacity_gib << 30)
+                    ahead = ahead_of(case, config.generation, config.capacity_gib << 30, config.devices,
+                                     config.platform)
                 except Unlowerable as refusal:
                     refused.append(f"{ahead_name(case)} ({case.architecture}): {refusal}")
                     continue
