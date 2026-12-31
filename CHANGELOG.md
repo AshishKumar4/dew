@@ -28,7 +28,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   value: beside a packed layer's one projection, or a query read alone, they join it where a launch or the
   run's recipe takes them, and are each their own call where none does, a run naming its projections joined
   too, which refused a bf16 run on a B300. So do Lightning's and a gated delta net's gates beside their one
-  projection of query, key and value.
+  projection of query, key and value. An MLA layer's plain query and its latent keys and values, where they
+  agree, are the join a run names, as its low-rank query's are, its gate riding it: a run naming its
+  projections joined ran them apart unsaid where no launch took them.
 - A trainer stores every parameter it draws fresh as its numerics state (`dtypes.params`) whatever compute
   its modules establish, a backbone stating its own storage beside a head stating none among them, and reads
   numerics naming their compute by an alias (`'f4'`) as the dtype it names, at a resume too. A resume that
