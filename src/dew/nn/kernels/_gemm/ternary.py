@@ -17,6 +17,7 @@ from dew._rime.composites import packing
 from dew.nn import precision as arithmetic
 from dew.nn.derivatives import Realization, Statement, bind, contracted, straight_through, surrogate
 from dew.nn.kernels import gemm, gemm_words
+from dew.nn.kernels._gemm.declared import declared_product
 from dew.nn.kernels._gemm.factored import factored
 from dew.nn.kernels.formats import TERNARY_GROUP, TernaryWeights, scale_factor, ternary_code_value
 from dew.nn.kernels.product import packed_declared
@@ -133,11 +134,12 @@ def _declared_product(lhs: jax.Array, weights: TernaryWeights, group_sizes: jax.
     """`ternary_weight_product` under a declared arithmetic: the rows' values (each token's int8 codes times
     its peak over 127 where its activations are quantized, the rounding passed straight through) times the
     matrix's (`TernaryWeights.decoded`: each code times its scale), the ordinary product under the
-    declaration, its transpose too."""
+    declaration, its transpose too, the values decoded inside it and its derivative, which reaches the scale
+    (`declared.declared_product`, row 21626)."""
     rows = lhs.astype(jnp.float32)
     if quantize_activations:
         codes, peak = _quantize_activations_peak(lhs)
         rows = straight_through(rows, codes.astype(jnp.float32) * arithmetic.correctly_rounded_divide(
             peak, jnp.float32(127.0))[:, None])
-    return gemm.gemm(rows, weights.decoded(jnp.float32), group_sizes, compute=jnp.float32,
-                     out_dtype=out_dtype, precision=precision)
+    return declared_product(rows, weights, group_sizes, out_dtype=out_dtype, precision=precision,
+                            frozen=False)

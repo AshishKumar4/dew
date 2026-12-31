@@ -7,6 +7,17 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A mixture a Qwix rule trains under a checked `shard_map` of your own that splits its rows learns as on one
+  device: each statistic spans an expert's rows on every device. A rule tiling each expert's rows
+  (`bwd_weight_grad_tile_size`) under a map that hands a device several runs of the positions (a sequence
+  split under a batch of several) reads their order from `dew.nn.moe.rows_placed(P(...))`, the map's
+  `in_specs` of them, and is refused without it (`LayoutRefused`).
+- A product declaring a dot algorithm over an FP8 release's codes or an MXFP8 bank multiplies their values
+  whole, in fp32 unless the call names a `compute`, in every call form, and its derivative holds the codes. A
+  run naming Rime's launch over an MXFP8 bank or a bf16 window under such a declaration is refused it. An FP8
+  Linear multiplies at the precision its sum policy states, and one of its own sums refuses a rule or recipe
+  over it (`RuleRefused`, `RecipeRefused`). A declared half or narrow sum over an FP8 depth a mesh splits is
+  one accumulation.
 - A gated MLP or a mixture whose activation is a `Situ` (Kimi K3's, Inkling 2's) runs its gate and up products
   and its activation in one launch wherever the cost model prices that below the three apart, as SwiGLU's and
   GeGLU's do, and in an FP8 recipe's one chain. It ran them apart everywhere.
