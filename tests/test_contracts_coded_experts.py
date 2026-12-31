@@ -1337,7 +1337,8 @@ def test_a_block_two_devices_hold_rounds_at_the_scale_its_largest_sets(owner, fo
     """Inputs split at 192 of 384, inside their second block, whose largest lies past the split under a zero
     weight: what the rest of the block rounds to tells its scale. A Linear whose rows the splitting axis holds
     too, and a scanned stack's layer of experts over routed rows, each forward and back, compute what one
-    device does."""
+    device does; so does the matrix its placement laid for the two shares once (`Fp8Bank.laid_over`, row
+    21502), exactly what each call laying its share computes."""
     rng, depth, width = np.random.default_rng(0xC07), 384, 256
     layers, experts = (2, 4) if owner == 'experts' else (1, 1)
     bank = _fp8_bank(rng, depth, width, layers * experts)
@@ -1346,7 +1347,7 @@ def test_a_block_two_devices_hold_rounds_at_the_scale_its_largest_sets(owner, fo
     routes = jnp.asarray(rng.integers(0, 8, 12), jnp.int32)
     moved = jnp.asarray(rng.standard_normal((8 if owner == 'linear' else 12, width)), jnp.float32)
 
-    def product(x):
+    def product(x, bank=bank):
         if owner == 'linear':
             matrix = jax.tree.map(lambda plane: plane[0], bank)
             return fp8_linear_product(x, form, matrix, ('embed', 'mlp'), out_dtype=x.dtype)
@@ -1355,8 +1356,8 @@ def test_a_block_two_devices_hold_rounds_at_the_scale_its_largest_sets(owner, fo
         return fp8_experts_product(RoundedRows(x, form, x.dtype), Gathered(x, routes, None), kernel,
                                    EXPERT_AXES['down_proj'], jnp.asarray([5, 0, 4, 3], jnp.int32))
 
-    def both(x):
-        out, pull = jax.vjp(product, x)
+    def both(x, bank=bank):
+        out, pull = jax.vjp(functools.partial(product, bank=bank), x)
         return out, pull(moved)[0]
 
     one = jax.jit(both)(x)
@@ -1365,8 +1366,143 @@ def test_a_block_two_devices_hold_rounds_at_the_scale_its_largest_sets(owner, fo
     count = 4 if owner == 'linear' else 2
     with jax.set_mesh(spec.build(jax.devices()[:count])), nn.logical_axis_rules(DEFAULT_RULES):
         split = jax.jit(both)(x)
-    for name, whole, shared in zip(('value', 'gradient'), one, split, strict=True):
+        laid = jax.jit(functools.partial(both, bank=bank.laid_over(2)))(x)
+    for name, whole, shared, once in zip(('value', 'gradient'), one, split, laid, strict=True):
         assert_rows_near(np.asarray(shared), np.asarray(whole), f'{owner}, {form} rows, {name}', scaled=1e-6)
+        np.testing.assert_array_equal(np.asarray(once), np.asarray(shared))
+
+
+@pytest.mark.parametrize('depth, shares', [(384, 2), (768, 4), (896, 2), (640, 5), (512, 2)])
+def test_an_fp8_releases_matrix_laid_for_its_shares_reads_as_it_lies_whole(depth, shares):
+    """An FP8 release's matrix laid for devices splitting its depth inside its 128-deep steps
+    (`Fp8Bank.laid_over`: Qwen3-30B-A3B's experts' 768 inputs over four, 192 each) lies as each device's
+    launch reads its share, the steps it spans laid where it lies in them, and reads as it lies whole: its
+    shape, its decoded values, its record (`formats.stored`) and its planes unlaid (`unlaid`); one whose
+    shares are whole steps, itself."""
+    bank = _fp8_bank(np.random.default_rng(depth + shares), depth, 256, 3)
+    laid = bank.laid_over(shares)
+    share = depth // shares
+    assert (laid is bank) == (share % 128 == 0)
+    if laid is bank:
+        return
+    steps = formats.fp8_share_steps(share)
+    assert laid.laid == (shares, depth) and laid.shape == bank.shape
+    assert (laid.codes.shape, laid.scales.shape) == ((3, 256, shares * steps * 128), (3, shares * steps, 256))
+    for at in range(shares):
+        first, offset = divmod(at * share, 128)
+        lane = laid.codes[..., at * steps * 128:(at + 1) * steps * 128]
+        np.testing.assert_array_equal(lane[..., offset:offset + share],
+                                      bank.codes[..., at * share:(at + 1) * share])
+        assert not np.any(np.asarray(lane[..., :offset], np.float32))
+        assert not np.any(np.asarray(lane[..., offset + share:], np.float32))
+        held = bank.scales[:, first:first + steps]
+        np.testing.assert_array_equal(laid.scales[:, at * steps:at * steps + len(held[0])], held)
+    jax.tree.map(np.testing.assert_array_equal, laid.unlaid(), bank)
+    np.testing.assert_array_equal(np.asarray(laid.decoded()), np.asarray(bank.decoded()))
+    jax.tree.map(np.testing.assert_array_equal, formats.stored(laid), formats.stored(bank))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_placement_lays_an_fp8_releases_split_matrix_once_and_a_reload_reads_it_whole():
+    """A placement whose tensor axis splits an FP8 release's experts' 384 inputs in two, inside a 128-deep
+    step, lays them for its devices once (`coded_rows.laid_fp8_shares`), codes and scales split alike along
+    the depth; one splitting 512 in two is left as it lies. A reload checks and places a tree as each lies
+    whole (`whole_fp8_shares`), the laid one's codes where they lie and its scales whole."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.nn.coded_rows import laid_fp8_shares, whole_fp8_shares
+
+    mesh = MeshSpec(tensor=2).build(jax.devices()[:2])
+    split = NamedSharding(mesh, PartitionSpec(None, None, 'tensor'))
+    held = {f'w{depth}': _fp8_bank(np.random.default_rng(depth), depth, 256, 3) for depth in (384, 512)}
+    whole = NamedSharding(mesh, PartitionSpec())
+    placed = {name: dataclasses.replace(bank, codes=jax.device_put(bank.codes, split),
+                                        scales=jax.device_put(bank.scales, whole))
+              for name, bank in held.items()}
+    laid = laid_fp8_shares(placed)
+    assert laid['w384'].laid == (2, 384) and laid['w512'] is placed['w512']
+    assert laid['w384'].codes.sharding.spec == PartitionSpec(None, None, 'tensor')
+    assert laid['w384'].scales.sharding.spec == PartitionSpec(None, 'tensor', None)
+    jax.tree.map(np.testing.assert_array_equal, whole_fp8_shares(laid), held)
+    shapes = whole_fp8_shares(laid, shapes=True)
+    assert jax.tree.map(lambda leaf: tuple(leaf.shape), shapes) == jax.tree.map(np.shape, held)
+    assert shapes['w384'].codes.sharding == split
+    assert shapes['w384'].scales.sharding.spec == PartitionSpec(None, None, None)
+
+
+@pytest.mark.parametrize('owner', ['linear', 'experts'])
+def test_a_laid_fp8_shares_product_lays_no_codes_a_call(owner):
+    """Compiled for two Hoppers (`sm90`, compile-only) splitting an FP8 release's 384 inputs inside a step, a
+    product of the matrix its placement laid (`Fp8Bank.laid_over`), its planes placed as laid, holds no FP8
+    array as large as a layer's share of the codes but its parameters and the launch reading them, where one
+    over the matrix as it lies whole lays that share into zeros every call, and a scanned stack's layer out of
+    the stack first (row 21502: 64 MiB a decode step of Qwen3-30B-A3B's experts split four ways)."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import element_type
+
+    depth, width = 384, 256
+    layers, experts = (2, 4) if owner == 'experts' else (1, 1)
+    whole = formats.Fp8Bank(np.zeros((layers * experts, width, depth), ml_dtypes.float8_e4m3fn),
+                            np.ones((layers * experts, depth // 128, width), np.float32))
+
+    def product(x, codes, scales, laid):
+        bank = dataclasses.replace(whole, codes=codes, scales=scales, laid=laid)
+        if owner == 'linear':
+            return fp8_linear_product(x, 'fp8_128', jax.tree.map(lambda plane: plane[0], bank),
+                                      ('mlp', 'embed'), out_dtype=x.dtype)
+        kernel = Layered(jax.tree.map(lambda plane: plane.reshape(layers, experts, *plane.shape[1:]), bank),
+                         jnp.int32(1))
+        return fp8_experts_product(RoundedRows(x, 'fp8_128', x.dtype), None, kernel, EXPERT_AXES['down_proj'],
+                                   jnp.asarray([3, 2, 2, 1], jnp.int32))
+
+    def held(bank, scales) -> list[tuple[str, str]]:
+        planes = (jax.ShapeDtypeStruct((8, depth), jnp.bfloat16),
+                  *(jax.ShapeDtypeStruct(plane.shape, plane.dtype) for plane in (bank.codes, bank.scales)))
+        specs = (None, PartitionSpec(None, None, 'tensor'), scales)
+        with nn.logical_axis_rules(DEFAULT_RULES):
+            compiled = lowered_for(functools.partial(product, laid=bank.laid), planes, 'sm90',
+                                   Expected((('tensor', 2),), specs, frozenset())).compile()
+        (module,) = hlo.compiled_modules(compiled)
+        share, passed = experts * width * depth // 2, ('parameter', 'bitcast', 'get-tuple-element', 'tuple')
+        return [(op.name, op.opcode) for op in hlo.instructions(module)
+                if op.opcode not in (*passed, 'custom-call') and element_type(op.proto.shape) == 'f8e4m3fn'
+                and np.prod(op.proto.shape.dimensions) >= share]
+
+    assert held(whole, PartitionSpec()), 'a share laid every call'
+    assert not held(whole.laid_over(2), PartitionSpec(None, 'tensor', None))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_reload_onto_an_explicit_tensor_meshs_laid_fp8_matrix_places_it_whole_and_lays_it_again():
+    """A server's weights on an Explicit tensor mesh splitting an FP8 release's 384 inputs in two, inside a
+    step, lie laid for its devices (`laid_fp8_shares`); a reload's whole matrix is checked against them as
+    they lie whole, padded rows checked, placed whole and laid again (`engine.checked`, `zero_padded`,
+    `reloaded`), its codes and scales split alike, and reads back, its record too, as it was handed."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.distributed.held_rows import NO_TABLES
+    from dew.inference import engine
+    from dew.nn.coded_rows import laid_fp8_shares, whole_fp8_shares
+
+    mesh = jax.make_mesh((2,), ('tensor',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, PartitionSpec(None, None, 'tensor'))
+    first, second = (_fp8_bank(np.random.default_rng(seed), 384, 256, 3) for seed in (0xC21, 0xC22))
+    served = laid_fp8_shares({'kernel': dataclasses.replace(
+        first, codes=jax.device_put(first.codes, split),
+        scales=jax.device_put(first.scales, NamedSharding(mesh, PartitionSpec())))})
+    assert served['kernel'].laid == (2, 384)
+    incoming = {'kernel': second}
+    held = engine.zero_padded(engine.checked(incoming, served), served, NO_TABLES)
+    reloaded = engine.reloaded(held, served)
+    assert reloaded['kernel'].laid == (2, 384)
+    assert [plane.sharding.spec for plane in (reloaded['kernel'].codes, reloaded['kernel'].scales)] == [
+        PartitionSpec(None, None, 'tensor'), PartitionSpec(None, 'tensor', None)]
+    jax.tree.map(np.testing.assert_array_equal, whole_fp8_shares(reloaded), incoming)
+    np.testing.assert_array_equal(np.asarray(reloaded['kernel'].decoded()), np.asarray(second.decoded()))
+    jax.tree.map(np.testing.assert_array_equal, formats.stored(reloaded['kernel']), formats.stored(second))
 
 
 class _ColumnReader(nn.Module):
