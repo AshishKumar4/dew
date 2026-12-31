@@ -90,6 +90,49 @@ def test_a_cached_decode_at_given_places_scores_as_its_whole_call():
                     'Inkling 2 at given places', seeds=8, truth_fn=truth)
 
 
+@attending("reference")
+def test_blocks_kept_in_part_score_as_its_whole_call():
+    """Six speculative verifies of five candidates behind a prefilled prompt, each row keeping none, some or
+    all of each block, the rest wrong tokens: the logits of the kept tokens are on par with the whole call's
+    (check 1, the whole call in float64 the truth). Each site's ring of four inputs wraps several times, the
+    two rows at places of their own, and no layer's keys, message or count reads a dropped candidate."""
+    from dew.nn.kv_cache import STAGED, staged
+    from dew.nn.staged_steps import committed
+
+    loaded = load('inkling2-tiny')
+    model, variables = loaded.model, loaded.variables
+    kept_of = jnp.array([(1, 3), (5, 2), (0, 4), (2, 1), (4, 3), (3, 2)], jnp.int32)
+    (rows, length), width = SHAPE, 5
+    scored = STEPPED + int(kept_of[:, 0].sum())
+    assert scored == STEPPED + int(kept_of[:, 1].sum()) < length
+
+    def verified(variables, ids):
+        ids = jnp.asarray(ids)
+        logits, state = model.apply({**variables, 'cache': allocated_cache(model, variables, rows)},
+                                    ids[:, :STEPPED], decode=True, mutable=['cache'])
+        out = jnp.zeros((rows, length, logits.shape[-1]), logits.dtype).at[:, :STEPPED].set(logits)
+
+        def block(carry, kept):
+            cache, count, out = carry
+            places, keeps = count[:, None] + jnp.arange(width), jnp.arange(width) < kept[:, None]
+            tokens = jnp.take_along_axis(ids, jnp.minimum(places, length - 1), axis=1)
+            fed = jnp.where(keeps, tokens, (tokens + 1) % logits.shape[-1])
+            with staged():
+                got, left = model.apply({**variables, 'cache': cache}, fed, decode=True,
+                                        mutable=['cache', STAGED])
+            out = out.at[jnp.arange(rows)[:, None], jnp.where(keeps, places, length)].set(got, mode='drop')
+            return (committed(cache, left['cache'], left[STAGED], kept), count + kept, out), None
+
+        (_, _, out), _ = jax.lax.scan(block, (state['cache'], jnp.full((rows,), STEPPED), out), kept_of)
+        return out[:, :scored]
+
+    wide, held = model.clone(dtype=jnp.float64), widened(variables)
+    whole = jax.jit(lambda variables, ids: model.apply(variables, ids)[:, :scored])
+    truth = jax.jit(lambda _, ids: wide.apply(held, ids)[:, :scored])
+    assert_as_exact(jax.jit(verified), dew_path(whole), lambda seed: (variables, draw(seed)),
+                    'Inkling 2 in blocks kept in part', seeds=8, truth_fn=truth)
+
+
 def test_a_source_whose_loop_changed_is_refused_its_save():
     """An unchanged release exports all its tensors, but a different loop needs a new layout."""
     import dataclasses
