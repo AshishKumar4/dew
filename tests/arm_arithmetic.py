@@ -315,9 +315,13 @@ def shared(fn):
     contexts among JAX's traced states). One whose identity no statement states (`Unestablished`), or of a
     type no identity reads (an arm's wrapper of the gate's), is its own, as is one whose marks (its public
     attributes: `as_given`, `recorded`, `dew_programs`; a jit's options its identity states) no statement
-    states."""
+    states. One handed out already is its own, unstated: a site asks for its terms' function at every draw."""
     from dew._stated import Unestablished, stated
 
+    for key, held in _SHARED.items():
+        if held is fn:
+            _SHARED.move_to_end(key)
+            return fn
     marks = {name: value for name, value in getattr(fn, "__dict__", {}).items() if not name.startswith("_")}
     try:
         key = json.dumps([stated(fn, "a check's reference"), stated(marks, "a check's reference's marks")],

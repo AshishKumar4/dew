@@ -1630,7 +1630,10 @@ def _site_terms(terms_fn, terms, draw, truth, truth_program):
         terms_fn = _cancelling_terms(draw, truth, truth_program)
     if terms_fn is None or isinstance(terms_fn, _SiteTerms):
         return terms_fn
-    return terms_fn.of if isinstance(terms_fn, SizedTruth) else functools.partial(float64_terms, terms_fn)
+    # The one function its identity shares, held for every draw (`shared`).
+    if isinstance(terms_fn, SizedTruth):
+        return dataclasses.replace(terms_fn, program=shared(terms_fn.program)).of
+    return functools.partial(float64_terms, shared(terms_fn))
 
 
 def _moved(draws: _Draws, stage: int) -> tuple[list[str], list[str], bool]:
