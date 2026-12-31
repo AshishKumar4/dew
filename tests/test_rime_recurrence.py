@@ -519,6 +519,10 @@ WHOLE_FORMS = frozenset({"a linear write gate"})
 intermediates whole under the fast forms too; the rated scan's and the simple GLA's (log-linear attention's
 levels') round theirs to the tokens' dtype as their releases do."""
 
+SCAN_FORMS = frozenset({"a rated scan"})
+"""The forms the scan's selector takes (`recurrence_chunk.SCAN`), whose launches the run's accurate forms take
+at fp32 (`recurrence_chunk.rime_launched`); the delta rule's selector hands its accurate calls on."""
+
 FORWARD_LAUNCHES = {"recurrence_chunk_h", "recurrence_chunk_o"}
 BACKWARD_LAUNCHES = {"recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key"}
 
@@ -545,8 +549,9 @@ def test_a_head_decays_gradient_trains_off_rime_and_a_run_naming_rime_is_refused
     and their adjoints taped fp32 where its form keeps its intermediates whole (`WHOLE_FORMS`) and in the
     tokens' dtype where its release rounds them; a run naming Rime for it (`ssd` and `gated_delta_rule`)
     keeps both there and is refused the decay's gradient, a capability (`recurrence_chunk._trains_decay`)
-    until the launches' is held to its release's on a GPU; under the run's accurate forms, which Rime's
-    launches hand on, it trains on none of them however it is named."""
+    until the launches' is held to its release's on a GPU; under the run's accurate forms the scan's launches
+    take it at fp32 (`SCAN_FORMS`, `recurrence_chunk.rime_launched`), every tape fp32, the delta rule's
+    selector hands it on, and its decay's training stays off them."""
     from dew.nn.kernels import generation
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.numerics import Numerics
@@ -561,23 +566,28 @@ def test_a_head_decays_gradient_trains_off_rime_and_a_run_naming_rime_is_refused
         return [call for call in _rime_calls(fn, shapes)
                 if call.name.startswith(("recurrence_chunk", "chunked_prefix_scan"))]
 
-    def holds() -> None:
+    def holds(tape: str) -> None:
         assert {call.name for call in chunked(loss)} == FORWARD_LAUNCHES
         calls = chunked(held)
         assert {call.name for call in calls} == FORWARD_LAUNCHES | BACKWARD_LAUNCHES, calls
         # Each chunk's states and adjoints `[B, Hv, NC, Dk, Dv]`, the only five-axis arrays they take.
         taped = {kind for call in calls for side in call.signature for shape, kind in side if len(shape) == 5}
-        assert taped == {"f32" if form in WHOLE_FORMS else "bf16"}, taped
+        assert taped == {tape}, taped
 
-    holds()
+    fast = "f32" if form in WHOLE_FORMS else "bf16"
+    holds(fast)
     assert not chunked(trained)
     with generation.chosen(ssd="rime", gated_delta_rule="rime"):
-        holds()
+        holds(fast)
         with pytest.raises(KernelRefused) as refused:
             chunked(trained)
-        with generation.run_precision(Numerics(forms="accurate")):
-            assert not chunked(trained)
     assert refused.value.first.code == "gradient", refused.value
+    with generation.run_precision(Numerics(forms="accurate")):
+        assert not chunked(trained)
+        if form in SCAN_FORMS:
+            holds("f32")
+        else:
+            assert not chunked(held)
 
 
 @COMPILES_ON_CPU
