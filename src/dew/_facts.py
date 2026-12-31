@@ -312,7 +312,7 @@ def alike(now: Hashable, held: Hashable) -> bool:
     kind = type(now)
     if kind is not type(held):
         return False
-    if kind is tuple:
+    if isinstance(now, tuple) and isinstance(held, tuple) and kind is tuple:
         return len(now) == len(held) and all(map(alike, now, held))
     return typed(now) == typed(held) if kind is frozenset else now == held
 
