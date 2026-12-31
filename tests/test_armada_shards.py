@@ -806,6 +806,34 @@ def test_no_task_passes_the_wall_caps_budget_on_the_slowest_class_that_a_cut_can
         0, 1280, 128)
 
 
+def test_a_sites_last_few_draws_are_drawn_by_the_task_before_them(ci):
+    """Units left past a site's last full task join it where they take less than the setup a task of their own
+    would pay again and it stays within the plan's target (`Cost.cut`): not where they take more, nor where
+    they are a full task themselves, nor where the join would cross the line a task is slow past or the wall
+    cap's budget, nor beside a unit so heavy that it is a task alone."""
+    cost, evenly = ci.costs.Cost(setup=100.0, unit=0.5), ci.costs.evenly
+
+    def cut(units: int, target: float = 330.0, **bounds: float) -> list[tuple[int, int]]:
+        return cost.cut(0, units, 64, 300.0, target=target, **bounds)
+
+    assert cut(450) == [(0, 450)] and cut(850) == [(0, 400), (400, 850)]
+    assert cut(650) == evenly(0, 650, 400) and cut(800) == evenly(0, 800, 400)
+    # 325 s joined.
+    assert cut(450, target=325.0) == [(0, 450)]
+    assert cut(450, target=324.0) == cut(450, ceiling=324.0) == evenly(0, 450, 400)
+    heavy = ci.costs.Cost(setup=100.0, unit=1.0, spans=((0, 3, 1.0), (3, 4, 250.0), (4, 6, 1.0)))
+    assert heavy.cut(0, 6, 6, 300.0, target=400.0) == [(0, 3), (3, 4), (4, 6)]
+
+    # As a plan cuts them: full at 165 s on a class four times slower, 175 s joined; full at 600 s, past its
+    # target already.
+    def planned(units: int, target: float, *bounds: float) -> list[tuple[int, int]]:
+        mark = ci.costs.Mark(units=units, per_task=64, line=1, timed=units)
+        return spans_of(ci, mark, cost, target, *bounds)
+
+    assert planned(150, 330.0, 4.0) == [(0, 150)]
+    assert planned(1150, 300.0) == evenly(0, 1150, 1000)
+
+
 def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_declares(ci):
     """A site no task of two units or more measured keeps its declared cut (`Cost.told`): a one-unit task's
     first draw holds what it paid once, and a cut of one never measures a later draw again (128 one-seed tasks
