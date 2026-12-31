@@ -921,6 +921,25 @@ def test_an_fp8_banks_product_holds_every_order(precision):
     assert_rows_near(np.asarray(twice), 2 * back(turned(moved)), 'an FP8 bank, second order', scaled=1e-5)
 
 
+def test_an_fp8_banks_product_declaring_half_sums_multiplies_its_values():
+    """A product declaring half-precision sums (F16_F16_F16) multiplies the rows' values by the bank's under
+    them: codes of 448 under scales of 1/448 each, whose products of codes alone (448², past FP16's largest)
+    a half sum would overflow, multiply as their values, ones, forward and for the rows' gradient (row
+    21582)."""
+    depth, width, tokens = 256, 128, 4
+    bank = formats.Fp8Bank(jnp.full((1, width, depth), 448, jnp.float8_e4m3fn),
+                           jnp.full((1, depth // 128, width), 1 / 448, jnp.float32))
+    x = jnp.ones((tokens, depth), jnp.float32)
+
+    def product(x):
+        return fp8_bank_product(x, fp8_row_codes(x, 'fp8_128'), bank, jnp.asarray([tokens], jnp.int32),
+                                precision=jax.lax.DotAlgorithmPreset.F16_F16_F16)
+
+    out, pull = jax.vjp(product, x)
+    np.testing.assert_array_equal(np.asarray(out), np.full((tokens, width), depth, np.float32))
+    np.testing.assert_array_equal(np.asarray(pull(jnp.ones_like(out))[0]), np.full((tokens, depth), width))
+
+
 @pytest.mark.parametrize('devices', [1, pytest.param(2, marks=pytest.mark.mesh(devices=2))])
 @pytest.mark.parametrize('target', ['sm90', 'sm103'])
 @pytest.mark.parametrize('rule', [None, 'another', '.*'], ids=['unquantized', 'another ruled', 'ruled'])

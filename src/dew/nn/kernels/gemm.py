@@ -1458,8 +1458,8 @@ def blockwise_fp8_product(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Ar
     runs Rime's step-scaled grouped GEMM where their planner takes it, else XLA's. `gather` `[rows]` names the
     row of `lhs`, and of its scales, each of the product's reads where it lies; `first`, the matrix of a bank
     `kernel` `[bank, width, depth]`, and its scales, the first group multiplies. `whole` is `ScaledCase`'s. A
-    `precision` declaring another arithmetic than the codes' (a dot algorithm stated, `packed_declared`)
-    each block's product in XLA takes, and Rime's launches, named for it, refuse."""
+    `precision` declaring another arithmetic than the codes' (a dot algorithm stated, `packed_declared`) is
+    XLA's product of the operands' values under it, which Rime's launches, named for it, refuse."""
     (out,) = _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales,
                             dtypes=(jnp.dtype(out_dtype),), gather=gather, first=first, whole=whole,
                             precision=precision)
@@ -1522,12 +1522,20 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         if first is not None:
             kernel, column_scales = (jax.lax.dynamic_slice_in_dim(each, first, sizes.shape[0])
                                      for each in (kernel, column_scales))
-        # Each product of two FP8 values is exact in bfloat16's range and in fp32; a declared arithmetic the
-        # call's own.
+        if declared is not None:
+            # Another declared arithmetic: the operands' values, each code times its scale, multiplied under
+            # it, as the declared product of them is (the codes' products, unscaled, are not its operands).
+            wide = jnp.float32
+            rows = lhs.astype(wide) * jnp.repeat(row_scales.T.astype(wide), SCALE_DEPTH, axis=-1)
+            scales = jnp.repeat(jnp.repeat(column_scales.astype(wide), SCALE_DEPTH, axis=-2), per, axis=-1)
+            matrices = jnp.swapaxes(kernel, 1, 2).astype(wide) * scales
+            summed = xla_products.xla_ragged_dot(rows, matrices, sizes, precision=precision,
+                                                 preferred_element_type=jnp.float32)
+            return _finished(summed, sides, epilogue, dtypes, out_forms)
+        # Each product of two FP8 values is exact in bfloat16's range and in fp32.
         matrices = jnp.swapaxes(kernel, 1, 2).astype(jnp.bfloat16)
         summed = xla_products.step_scaled(lhs.astype(jnp.bfloat16), matrices, sizes, row_scales,
-                                          column_scales, precision=(
-                                              jax.lax.Precision.DEFAULT if declared is None else precision))
+                                          column_scales, precision=jax.lax.Precision.DEFAULT)
         return _finished(summed, sides, epilogue, dtypes, out_forms)
 
     operands = (lhs, kernel, group_sizes, row_scales, column_scales, gather, first, *sides)
