@@ -932,9 +932,9 @@ def test_a_local_saves_write_holds_no_array_it_was_handed_on_the_devices_while_i
         assert report["indexed"] == [True, True] and report["pending"], report
         assert report["before"] == 2 and report["remaining"] == 0, report
         assert report["held"] and report["key_held"], report
-        # Through the local tier's own manager, no directory signal contracted under Orbax's unprefixed key,
-        # which two pools of one share (train 1666: one's cleanup took it under the other's wait).
-        assert report["contracted"] == [], report
+        # Its directory signals under one namespace, another local tier's on its rank under another.
+        contracted, beside = set(report["contracted"]), set(report["beside"])
+        assert len(contracted) == len(beside) == 1 and contracted != beside, report
 
 
 @pytest.mark.distributed

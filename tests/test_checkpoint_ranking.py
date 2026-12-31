@@ -375,14 +375,14 @@ def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path)
         assert [kept.step for kept in second.kept()] == [1, 2, 3, 4]
         np.testing.assert_array_equal(second.restore(step=1)[0]["w"], np.ones(2))
     config = TrainerConfig(checkpoint_dir=str(tmp_path))
-    with config._reading("run") as prepared:
-        assert prepared.selected.step == 4
+    prepared = config.read_resume("run", lambda read: read)
+    assert prepared.selected.step == 4
     # The writer replaces this step while the reader is closed.
     (tmp_path / "run" / "4").rename(tmp_path / "old")
     with Checkpoints(directory) as other:
         other.save(**saved(4, -1.0))
-    with pytest.raises(ValueError), config._reading("run", prepared):
-        pytest.fail("reopened a replaced persistent step")
+    with pytest.raises(ValueError):
+        config.read_resume("run", lambda read: read, prepared)
 
 
 def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exactly(tmp_path):

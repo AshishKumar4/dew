@@ -36,7 +36,7 @@ from dew._process import pooled, ready_process
 from dew._records import JSON
 from dew.batch import TOKENS, TRAINING_FLOPS, Batch, Variables, at_path, owned_dicts, placed_at, unboxed
 from dew.checkpoints import Checkpoints, Resume
-from dew.checkpoints._step_records import selecting
+from dew.checkpoints._step_records import scope_closed, selecting
 from dew.data.dataset import (
     Checkpointable,
     DataPartition,
@@ -829,14 +829,16 @@ class Trainer(Generic[Loss, Effects]):
         """
         self._ready()
         _restoring.reset_objective(self)
-        with selecting(self.checkpoints):
+
+        def placed(_: contextlib.ExitStack) -> tuple[TrainState, Placement[TrainState], bytes | None]:
             start = self._started()
             with self._taking():
                 state, shardings, position = self._placed(start, positioned=True)
             checkpoints, resume = self.checkpoints, start.resume
             training = None if checkpoints is None or resume is None else checkpoints.training(resume)
-        # The state returned draws its pass counts as its checkpoint's run drew them (row 17806).
-        return self.placed_passes(state, training), shardings, position
+            # The state returned draws its pass counts as its checkpoint's run drew them (row 17806).
+            return self.placed_passes(state, training), shardings, position
+        return selecting(self.checkpoints, placed)
 
     @in_trainer_scope
     def placed_passes(self, state: TrainState, training: JSON) -> TrainState:
@@ -1270,8 +1272,7 @@ class Trainer(Generic[Loss, Effects]):
         directory = None if self.checkpoints is None else self.checkpoints.directory
         self._ready()
         cache = _cache.kept_compilations()  # As the fit finds it, before any of its traces or compiles.
-        with (signal_wake(), _faults.recording(directory),
-              selecting(self.checkpoints if state is None else None) as scope):
+        def fitting(scope: contextlib.ExitStack, admitted: Resumed | None) -> TrainState:
             if resume == "require" and (self.checkpoints is None or state is not None):
                 raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
             plan = None
@@ -1334,6 +1335,9 @@ class Trainer(Generic[Loss, Effects]):
                         after(returned)
                     return returned
                 return run.over(returning)
+        with signal_wake(), _faults.recording(directory):
+            reading = self.checkpoints if state is None else None
+            return selecting(reading, lambda scope: fitting(scope, admitted))
 
     def _fit_plan(
         self,
@@ -1421,14 +1425,15 @@ class Trainer(Generic[Loss, Effects]):
     def _started_fit(self, plan: FitPlan, run: FitRun, scope: contextlib.ExitStack,
                      initial: TrainState | None):
         """Join the state read and release its future and snapshot before the first donation."""
-        with scope:
+        def started():
             with run.startup.phase("start", "tracing the state's start"):
                 current, position, placed, abstract, fresh = self._starting(run, plan.dataset, initial, scope)
             run.last_checkpoint = time.perf_counter()
             interval = self._interval(run, current, self.checkpoints, abstract)
-            placed_state = self._opened(
+            return interval, position, self._opened(
                 plan, run, interval, current, position, placed, abstract,
                 resumed=initial is None and interval.resumable is not None, fresh=fresh)
+        interval, position, placed_state = scope_closed(scope, started)
         # The fit's states draw their pass counts as the checkpoint it resumes drew them, else under this
         # trainer's key: a state it was handed starts its run afresh (`PhasePasses.began`).
         run.passes_words = self._placed_words(
