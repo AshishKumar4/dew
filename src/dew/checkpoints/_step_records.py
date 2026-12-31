@@ -146,7 +146,8 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
         checkpoints._reading_resume = None
 
     with contextlib.ExitStack() as scope:
-        scope.enter_context(contextlib.nullcontext() if checkpoints.local_directory is None else _local.kept())
+        local = checkpoints.local_directory is not None
+        scope.enter_context(_local.kept() if local else contextlib.nullcontext())
         selected = Selected.of(checkpoints, prepared)
         scope.callback(released)
         checkpoints._reading_resume = (selected, scope)
