@@ -145,14 +145,15 @@ def clocked_chain(x) -> Pipeline:
     return Pipeline(Memory({"x": x, "id": ids})).read("streamed").batch(BATCH)
 
 
-def test_a_window_summed_otherwise_than_the_step_sums_is_laid_out_anew_empty_and_refused_part_filled():
+def test_a_window_summed_otherwise_than_the_step_sums_is_relaid_empty_or_part_filled():
     """A state's window summing each parameter's own gradient, where the step's sums a looped block's handed
-    copies' stacked partials (`Accumulation.sums`): replaced where a shortened commit left it empty, and
-    refused where it holds microbatches (`state.kept_window`)."""
+    copies' stacked partials (`Accumulation.sums`), empty where a shortened commit left it, or holding
+    microbatches: the step keeps neither as it is, and lays each out as its own (`state.relays`), the part
+    filled one refused no longer (row 21391; `test_loop`'s relaid update)."""
     import jax
     import optax
 
-    from dew.state import kept_window, occupied
+    from dew.state import kept_window, occupied, relays
 
     x = np.random.default_rng(0).normal(size=(9 * BATCH, FEATURES)).astype(np.float32)
 
@@ -166,9 +167,9 @@ def test_a_window_summed_otherwise_than_the_step_sums_is_laid_out_anew_empty_and
 
     three, shortened = fitted(steps=3), fitted(examples=5 * BATCH)
     assert occupied(three.window) == 3 and int(shortened.microstep) == 5 and not occupied(shortened.window)
-    assert not kept_window(shortened.window, stacked(shortened.window), read=True)
-    with pytest.raises(ValueError):
-        kept_window(three.window, stacked(three.window), read=True)
+    for window in (shortened.window, three.window):
+        assert not kept_window(window, stacked(window), read=True)
+        assert relays(window, stacked(window)) is not None
 
 
 class Signed(Pulled):

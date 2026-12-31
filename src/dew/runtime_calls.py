@@ -240,27 +240,22 @@ def _probe_types(call: str, stated: Sequence[str], device: Device) -> list[str]:
     return [each for each in dict.fromkeys((*stated, *PROBED_TYPES)) if each in _PROBE_DTYPES]
 
 
-CUDNN_DEVICELESS_LEAST = (9, 8)
-"""The least cuDNN, by major and minor version, XLA plans a cuDNN call with where no device is
-(`compiling.CUDNN_DEVICELESS`): an older one refuses each such plan ("Deviceless cuDNN compilation requires
-cuDNN >= 9.8")."""
-
-
 def _attends(device: Device) -> bool:
     """Whether a probe on `device` takes cuDNN's fused attention: a CUDA GPU of the compute capability it
     needs (`dew.nn.attention_kernels.CUDNN_ATTENTION_LEAST`), in a process whose CUDA plugin loads a cuDNN,
     which its trace reads (`dew._cache.cuda_libraries`), one that plans it with no device where `device` is a
-    compile-only GPU (`CUDNN_DEVICELESS_LEAST`). Elsewhere a convolution probes, which a compile with no
+    compile-only GPU (`dew._cache.deviceless_cudnn`). Elsewhere a convolution probes, which a compile with no
     device leaves to run time, so a build keeps none of it (`compiling.left_at_run`)."""
     from dew import _cache
     from dew._devices import deviceless
     from dew.nn.attention_kernels import CUDNN_ATTENTION_LEAST
 
     _, capability = _lowering_target(device)
-    cudnn = dict(_cache.cuda_libraries()).get("cudnn")
-    return (capability is not None and tuple(map(int, capability.split("."))) >= CUDNN_ATTENTION_LEAST
-            and cudnn is not None and divmod(cudnn, 100) >= (CUDNN_DEVICELESS_LEAST if deviceless(device)
-                                                              else (0, 0)))
+    if capability is None or tuple(map(int, capability.split("."))) < CUDNN_ATTENTION_LEAST:
+        return False
+    if dict(_cache.cuda_libraries()).get("cudnn") is None:
+        return False
+    return not deviceless(device) or _cache.deviceless_cudnn() is None
 
 
 def _probe(call: str, element: str, device: Device

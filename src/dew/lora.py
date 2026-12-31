@@ -53,7 +53,6 @@ from flax import linen as nn, traverse_util
 from flax.core import meta
 from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.linen.module import Interceptor
-from flax.nnx import bridge
 
 from dew._cache import INTERCEPTED, outside_pricing
 from dew._records import ADDED, JSON, finite, scoped
@@ -938,6 +937,9 @@ def _refuse_unadaptable(model: nn.Module) -> None:
     """Refuse a model already adapted, and an NNX model behind Flax's bridge,
     whose `nnx.Linear` makes no `Dense` call the branch could join: its
     factors would train while its forward never read them."""
+    # Imported here: NNX is loaded for this check alone, which only a model being adapted takes.
+    from flax.nnx import bridge
+
     if isinstance(type(model), Adapted):
         raise ValueError("The model is already adapted")
     if isinstance(model, bridge.ToLinen):

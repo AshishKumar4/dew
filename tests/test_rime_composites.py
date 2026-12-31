@@ -547,7 +547,7 @@ def test_dew_public_kernel_seams_emit_rime_composites():
     def run_seams(xi, wi, gi, ui, ski, lgi, tbi, lni, mxi, rti, xci, tci, bci):
         with generation.assumed("sm100"):
             y_norm, y_sw, y_sk, yc = run_public(xi, wi, gi, ui, ski, xci, tci, bci)
-        y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane)
+        y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane, plan=None)
         rw, ri, rs, rc = router.routed(lgi, form=router.RouterForm(4), counted=True)
         yg = routed.gather_sum(xi, tbi)
         return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
@@ -564,7 +564,7 @@ def test_dew_public_kernel_seams_emit_rime_composites():
     # of its own dtype; a routed sum from a wider `initial` into its rows' dtype, which Rime's declines, runs
     # XLA's arithmetic.
     with generation.assumed("sm100"):
-        mixed = norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32))
+        mixed, _ = norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32))
         assert mixed == "rime", mixed
         with generation.chosen(routed_sum="rime"):
             assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "xla"
@@ -1167,14 +1167,14 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
         trainer = Trainer(
             LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
             advanced=TrainerAdvanced(layout=Layout(min_shard=256)), microbatches=2)
-        with generation.routes() as routes, generation.chosen(layer_scan=scan_mode):
+        with generation.routes() as routes, generation.chosen(layer_scan=scan_mode, attention="rime"):
             ahead = compile_ahead(trainer, batch)
         assert ahead.starts, scan_mode
         selected = {(route.choice, route.kernel) for route in routes}
         assert ("gated_mlp", "fused") in selected and ("grouped_matmul", "rime") in selected, (
             scan_mode, selected)
         for spec in (MeshSpec(), MeshSpec(stage=2)):
-            with generation.chosen(layer_scan=scan_mode):
+            with generation.chosen(layer_scan=scan_mode, attention="rime"):
                 step_lowered = lowered_step(model, "sm103", 2, spec, 16)
             step_compiled = step_lowered.compile()
             rime_bins = [b for b in assembled.binaries(step_compiled) if b.kind == "rime"]

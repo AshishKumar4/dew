@@ -1,5 +1,5 @@
-"""The configs a function's kernel launches take as they trace (dew.nn.kernels.tuning.seen) and every variant
-an opt-in tuning run may time (`KernelOp.variants`), which a kernel's float64 gate holds at
+"""The configs a function's kernel launches take as they trace (dew.nn.kernels.generation.seen) and every
+variant an opt-in tuning run may time (`KernelOp.variants`), which a kernel's float64 gate holds at
 (dew.nn.kernels.tuning)."""
 
 import dataclasses
@@ -7,12 +7,12 @@ from collections.abc import Collection
 
 import jax
 
-from dew.nn.kernels import tuning, tuning_run
+from dew.nn.kernels import generation, tuning, tuning_run
 
 
-def _traced(function, *args) -> tuning.Seen:
+def _traced(function, *args) -> generation.Seen:
     """The launches `function(*args)` makes as it traces, and the config each takes."""
-    with tuning.seen() as found:
+    with generation.seen() as found:
         jax.make_jaxpr(function)(*args)
     return found
 

@@ -48,7 +48,7 @@ from dew.distributed.batches import (
     with_host,
 )
 from dew.distributed.placement import Layout, MeshSpec, Placement
-from dew.nn.kernels.options import collecting, program, shapes_of
+from dew.nn.kernels.options import collecting, compiled_together, program, shapes_of
 from dew.nn.sharding import Link, tracing
 from dew.objectives.base import Effects, Loss, Metric, Objective, Ratio, Shown, Step, TrainingScalar, Weighted
 from dew.objectives.passes import PassReports
@@ -947,7 +947,7 @@ def admitting[T](mesh: Mesh, phase: str, prepare: Callable[[], T]) -> T:
     from dew.communicators import admit_pool_program
 
     def admit():
-        with collecting() as programs:
+        with compiled_together(), collecting() as programs:
             prepared = prepare()
         if jax.process_count() > 1:
             for executable in programs.live.values():

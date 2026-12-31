@@ -447,18 +447,12 @@ def _merged_served(merges: Sequence[CrossPassMerge], reads: tuple[jax.Array, ...
     first, spec, compute = named[names[0]], merges[0].spec, reads[0].dtype
     wide = at_least_fp32(compute)
     raw = jnp.stack([messages.mixed[:, :, messages.names.index(name)] for name in names]).astype(wide)
-    message = residual_rmsnorm(raw, first.norm_eps)
     u = (reads[0][None] if shared else jnp.stack([read_by[name] for name in names])).astype(wide)
-    sigma = jnp.sqrt(jnp.mean(jnp.square(u), axis=-1, keepdims=True) + jnp.asarray(first.norm_eps, wide))
-    joined = jnp.concatenate([jnp.broadcast_to(u / sigma, message.shape), message], axis=-1)
-    state = computed_einsum('tbsd,tdr->tbsr', joined, first.get_variable(SERVED_MERGES, "down"),
-                            dtype=compute)
-    if spec.read_at is not None and (at := _cache.read_ambient(_CLOCK)) is not None:
-        timed = jnp.stack([jnp.einsum('r,rk->k', at, named[name].clock) for name in names])
-        state = state + timed[:, None, None].astype(state.dtype)
-    gates = jnp.tanh(computed_einsum('tbsr,tro->tbso', state, first.get_variable(SERVED_MERGES, "up"),
-                                     dtype=compute))
-    merged = _gated(u, sigma, raw, message, gates, spec, compute)
+    at = _cache.read_ambient(_CLOCK) if spec.read_at is not None else None
+    clocks = _timed(at, None if at is None else jnp.stack([named[name].clock for name in names]))
+    timed = None if clocks is None else clocks[:, None, None]
+    merged = _controlled(u, raw, first.get_variable(SERVED_MERGES, "down"),
+                         first.get_variable(SERVED_MERGES, "up"), timed, spec, first.norm_eps, compute)
     return tuple(merged[names.index(name)] for name in named)
 
 
@@ -508,9 +502,9 @@ def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.A
 
 
 def _timed(at: jax.Array | None, clock: jax.Array | None) -> jax.Array | None:
-    """The controller state's row of the pass's clock weights `at` (`[rows]`) over `clock` `[rows, rank]`,
-    None where either is."""
-    return None if at is None or clock is None else jnp.einsum('r,rk->k', at, clock)
+    """The controller state's row of the pass's clock weights `at` (`[rows]`) over `clock` `[rows, rank]` (a
+    server's packed sites' `[sites, rows, rank]`, each its own), None where either is."""
+    return None if at is None or clock is None else jnp.einsum('r,...rk->...k', at, clock)
 
 
 def _gated(u: jax.Array, sigma: jax.Array, raw: jax.Array, message: jax.Array, gates: jax.Array,
@@ -527,21 +521,41 @@ def _merged(read: jax.Array, mixed: jax.Array, controller, spec: CrossPass, eps:
             timed: jax.Array | None = None) -> jax.Array:
     """`CrossPassMerge`'s merge of `read` `[B, S, D]` with the bank's depth mixture `mixed` `[B, S, D]` by
     its `controller` (input and message down projections, gain, forget, and an additive's added), its state
-    beside the pass clock's row `timed` `[rank]` where the loop holds a clock (`_timed`), in
-    `read`'s dtype: its two down projections one product over the joined input and message, its up
-    projections one product over their joined kernels (row 12922), each in `read`'s compute dtype under
-    the run's precision (`dew.nn.precision.computed_dot`: a bf16 run's Tensor Cores, `ACCURATE`'s exact
-    float32; row 12918), its norms' statistics, gates and mix in at least fp32."""
+    beside the pass clock's row `timed` `[rank]` where the loop holds a clock (`_timed`), in `read`'s dtype
+    (`_controlled`): its two down projections one product over the joined input and message, its up
+    projections one product over their joined kernels (row 12922)."""
     input_down, message_down, *ups = controller
-    compute = read.dtype
-    wide = at_least_fp32(compute)
-    u = read.astype(wide)
-    raw = mixed.astype(wide)
+    wide = at_least_fp32(read.dtype)
+    return _controlled(read.astype(wide), mixed.astype(wide),
+                       jnp.concatenate([input_down, message_down], axis=0), jnp.concatenate(ups, axis=1),
+                       timed, spec, eps, read.dtype)
+
+
+def _controlled(u: jax.Array, raw: jax.Array, down: jax.Array, up: jax.Array, timed: jax.Array | None,
+                spec: CrossPass, eps: float, compute) -> jax.Array:
+    """The merges' controllers of their inputs `u` and their bank's depth mixtures `raw` (each in at least
+    fp32), in `compute`: one site's (`_merged`: `[B, S, D]`, its joined kernels `down` `[2D, r]` and `up`
+    `[r, n * D]`), or the sites' a server packed (`_merged_served`: `raw` `[sites, B, S, D]`, `down` `[sites,
+    2D, r]`, `up` `[sites, r, n * D]`, `u` each site's own `[sites, B, S, D]` or one every site reads `[1, B,
+    S, D]`, normalized once), the state beside the pass clock's rows `timed` where the loop holds a clock (as
+    the state broadcasts them). The input's RMS and the message's norm, the state's down product and the
+    gates' up product (one site's a dense layer's dot, `dew.nn.precision.computed_dot`, which a quantization
+    rule reads as one; the sites' one batched product each way, as vLLM's stacked controllers run them), each
+    in `compute` under the run's precision (a bf16 run's Tensor Cores, `ACCURATE`'s exact float32; row 12918),
+    the norms' statistics, gates and mix in at least fp32 (`_gated`)."""
     message = residual_rmsnorm(raw, eps)
-    sigma = jnp.sqrt(jnp.mean(jnp.square(u), axis=-1, keepdims=True) + jnp.asarray(eps, wide))
-    state = computed_dot(jnp.concatenate([u / sigma, message], axis=-1),
-                         jnp.concatenate([input_down, message_down], axis=0), dtype=compute)
+    sigma = jnp.sqrt(jnp.mean(jnp.square(u), axis=-1, keepdims=True) + jnp.asarray(eps, u.dtype))
+    joined = jnp.concatenate([jnp.broadcast_to(u / sigma, message.shape), message], axis=-1)
+    state = _projected(joined, down, compute)
     if timed is not None:
         state = state + timed.astype(state.dtype)
-    gates = jnp.tanh(computed_dot(state, jnp.concatenate(ups, axis=1), dtype=compute))
+    gates = jnp.tanh(_projected(state, up, compute))
     return _gated(u, sigma, raw, message, gates, spec, compute)
+
+
+def _projected(x: jax.Array, kernel: jax.Array, compute) -> jax.Array:
+    """`x`'s last axis by `kernel`, in `compute` (`_controlled`): one site's kernel `[K, N]` a dense layer's
+    dot, the packed sites' `[sites, K, N]` one product batched over their leading axis."""
+    if kernel.ndim == 2:
+        return computed_dot(x, kernel, dtype=compute)
+    return computed_einsum('tbsk,tkn->tbsn', x, kernel, dtype=compute)

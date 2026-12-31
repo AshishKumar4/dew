@@ -7,6 +7,7 @@ platform choice between a kernel and them (`_on_platform`)."""
 
 import contextlib
 import functools
+import itertools
 import math
 from collections.abc import Callable
 
@@ -20,7 +21,7 @@ from dew._rime.op_work import eight
 from dew.nn.kernels.product import SCALE_DEPTH
 
 from ... import _facts
-from ..contracted import kept_partial, partial_contraction, without_reduced
+from ..contracted import kept_partial, partial_contraction, requested_partial, without_reduced
 from ..derivative_kinds import KernelGlue, Protected
 from ..derivatives import Realization, Statement, bind, held_together
 from ..precision import (
@@ -35,7 +36,7 @@ from ..precision import (
     stated_algorithm,
     twice_scaled,
 )
-from ..sharding import explicit_spec, spec_partitions
+from ..sharding import explicit_spec, manual_map, spec_partitions, typed_mesh
 from . import generation, targets
 
 
@@ -207,11 +208,8 @@ def xla_contracted_dot(
     forced_xla = selection.forced(generation.Choice.GROUPED_MATMUL) == "xla"
     lhs, rhs, contracted_placed, summed = contracted_placement(
         lhs, rhs, dimension_numbers, separate_collectives=forced_xla)
-    base_placed = (jax.sharding.NamedSharding(placed.mesh, summed_over(placed.spec, frozenset()))
-                   if placed is not None and placed.spec.unreduced else placed)
+    base_placed, requested = requested_partial(placed, unreduced)
     out_placed = contracted_placed if contracted_placed is not None else base_placed
-    requested = frozenset(unreduced) | (
-        frozenset(placed.spec.unreduced) if placed is not None else frozenset())
     if out_placed is not None and summed:
         whole = summed_over(out_placed.spec, frozenset())
 
@@ -377,10 +375,7 @@ def contracted_rows(left: jax.Array, right: jax.Array, group_sizes: jax.Array, *
 
     left, right = without_reduced(left), without_reduced(right)
     left, right, multiplied = as_multiplied(left, right, precision)
-    clean_placed = (jax.sharding.NamedSharding(placed.mesh, summed_over(placed.spec, frozenset()))
-                    if placed is not None and placed.spec.unreduced else placed)
-    requested = frozenset(unreduced) | (
-        frozenset(placed.spec.unreduced) if placed is not None else frozenset())
+    clean_placed, requested = requested_partial(placed, unreduced)
     if requested and clean_placed is not None:
         left, right, l_rows = align_contracted_pair(left, right, 0, 0, only_if=requested)
         dropped_rows = set(l_rows)
@@ -481,6 +476,82 @@ def ragged_placement(sources: tuple, group_sizes: jax.Array | None = None
     return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*placed_once(entries)))
 
 
+def _explicit_axes_at(array: jax.Array, axis: int) -> tuple[str, ...]:
+    from dew.mesh import mesh_axes, spec_partitions
+
+    placed = explicit_spec(array)
+    return () if placed is None else mesh_axes(spec_partitions(placed.spec, array.ndim)[axis])
+
+
+def _unshard_axis(array: jax.Array, axis: int, drop: frozenset[str]) -> jax.Array:
+    from dew.mesh import mesh_axes, spec_partitions, with_partitions
+
+    placed = explicit_spec(array)
+    if placed is None:
+        return array
+    entries = list(spec_partitions(placed.spec, array.ndim))
+    held = mesh_axes(entries[axis])
+    kept = tuple(name for name in held if name not in drop)
+    if kept == held:
+        return array
+    entries[axis] = None if not kept else kept[0] if len(kept) == 1 else kept
+    return jax.sharding.reshard(
+        array, jax.sharding.NamedSharding(placed.mesh, with_partitions(placed.spec, tuple(entries))))
+
+
+def explicit_block_sum(
+    operands: tuple[jax.Array, ...],
+    contracted_axes: tuple[int | None, ...],
+    free: tuple[tuple[jax.Array, int], ...],
+    blocks: int,
+    body: Callable[[tuple[jax.Array, ...]], jax.Array],
+) -> jax.Array:
+    """Run a block-walk contraction `body(operands)` under Explicit sharding along the contracting dimension:
+    picks the largest subset of Explicit axes disjoint from `free` whose product divides `blocks` to run
+    shard-local under `manual_map` + `psum`, gathering only residual contracting axes when `blocks > 1`."""
+    axes = tuple(dict.fromkeys(
+        axis for operand, dim in zip(operands, contracted_axes, strict=True)
+        if dim is not None for axis in _explicit_axes_at(operand, dim)))
+    if not axes or blocks <= 1:
+        return body(operands)
+    anchor = next((placed.mesh for operand in operands if (placed := explicit_spec(operand)) is not None),
+                  None)
+    with typed_mesh(anchor):
+        mesh = jax.sharding.get_abstract_mesh()
+        blocked = {axis for operand, dim in free for axis in _explicit_axes_at(operand, dim)}
+        eligible = tuple(axis for axis in axes if axis not in blocked and axis in mesh.explicit_axes)
+        best_subset: tuple[str, ...] = ()
+        best_shards = 1
+        for size in range(1, len(eligible) + 1):
+            for subset in itertools.combinations(eligible, size):
+                shards = math.prod(mesh.shape[axis] for axis in subset)
+                if blocks % shards == 0 and shards > best_shards:
+                    best_subset, best_shards = subset, shards
+        mapped = best_subset
+        gather = frozenset(axis for axis in axes if axis not in mapped)
+        if gather:
+            operands = tuple(
+                operand if dim is None else _unshard_axis(operand, dim, gather)
+                for operand, dim in zip(operands, contracted_axes, strict=True))
+        if not mapped:
+            return body(operands)
+        part = mapped[0] if len(mapped) == 1 else mapped
+        P = jax.sharding.PartitionSpec
+
+        def spec_for(operand: jax.Array, dim: int | None) -> jax.sharding.PartitionSpec:
+            if dim is None:
+                return P()
+            return P(*(part if axis_index == dim else None for axis_index in range(operand.ndim)))
+
+        in_specs = tuple(
+            spec_for(operand, dim) for operand, dim in zip(operands, contracted_axes, strict=True))
+
+        def local(*shard_operands: jax.Array) -> jax.Array:
+            return jax.lax.psum(body(shard_operands), mapped)
+
+        return manual_map(local, in_specs, P(), over=mapped)(*operands)
+
+
 def step_scaled(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, row_scales: jax.Array,
                 column_scales: jax.Array, *, precision: PrecisionLike = None) -> jax.Array:
     """Each group's rows of `tokens` `[rows, depth]` times its matrix of `kernel` `[groups, depth, width]`,
@@ -496,17 +567,26 @@ def step_scaled(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, ro
         raise ValueError(f"scales {row_scales.shape} and {column_scales.shape} do not cover a "
                          f"{tokens.shape} x {kernel.shape} product in {SCALE_DEPTH}-deep blocks")
 
-    def added(index, partial, owner, total, aligned):
-        columns = aligned(jnp.repeat(column_scales[:, index][owner], width // scaled, axis=1))
-        # Each scale in the order that keeps the intermediate normal (`twice_scaled`, ledger 2715).
-        return total + twice_scaled(partial, row_scales[index][:, None].astype(jnp.float32),
-                                    columns.astype(jnp.float32))
+    def run(local_operands: tuple[jax.Array, ...]) -> jax.Array:
+        local_tokens, local_kernel, local_sizes, local_rows, local_cols = local_operands
 
-    def start(zeros):
-        return zeros
+        def added(index, partial, owner, total, aligned):
+            gathered = local_cols[:, index][owner]
+            columns = aligned(gathered if width == scaled else jnp.repeat(gathered, width // scaled, axis=1))
+            # Each scale in the order that keeps the intermediate normal (`twice_scaled`, ledger 2715).
+            return total + twice_scaled(partial, local_rows[index][:, None].astype(jnp.float32),
+                                        columns.astype(jnp.float32))
 
-    return _block_walk(tokens, kernel, group_sizes, SCALE_DEPTH, start, added, lambda total: total,
-                       precision=precision)
+        return _block_walk(local_tokens, local_kernel, local_sizes, SCALE_DEPTH, lambda zeros: zeros,
+                           added, lambda total: total, precision=precision)
+
+    return explicit_block_sum(
+        (tokens, kernel, group_sizes, row_scales, column_scales),
+        (1, 1, None, 0, 1),
+        ((tokens, 0), (kernel, 0), (kernel, 2), (group_sizes, 0)),
+        blocks,
+        run,
+    )
 
 
 def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth: int, start: Callable,
@@ -535,16 +615,21 @@ def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth
         # No contraction, or no group a row could belong to: the empty sum.
         return zeros.astype(jnp.float32)
     owner = jnp.minimum(jnp.repeat(jnp.arange(groups), group_sizes, total_repeat_length=rows), groups - 1)
-
-    def block(index, carry):
-        lhs_block = jax.lax.dynamic_slice_in_dim(lhs, index * depth, depth, axis=1)
-        kernel_block = jax.lax.dynamic_slice_in_dim(kernel, index * depth, depth, axis=1)
-        partial = xla_ragged_dot(lhs_block.astype(dtype) if dtype == jnp.float64 else lhs_block,
-                                 kernel_block.astype(dtype) if dtype == jnp.float64 else kernel_block,
+    if blocks == 1:
+        partial = xla_ragged_dot(lhs.astype(dtype) if dtype == jnp.float64 else lhs,
+                                 kernel.astype(dtype) if dtype == jnp.float64 else kernel,
                                  group_sizes, precision=precision, preferred_element_type=dtype)
-        return added(index, partial, owner, carry, aligned)
+        total = finished(added(0, partial, owner, start(zeros), aligned))
+    else:
+        def block(index, carry):
+            lhs_block = jax.lax.dynamic_slice_in_dim(lhs, index * depth, depth, axis=1)
+            kernel_block = jax.lax.dynamic_slice_in_dim(kernel, index * depth, depth, axis=1)
+            partial = xla_ragged_dot(lhs_block.astype(dtype) if dtype == jnp.float64 else lhs_block,
+                                     kernel_block.astype(dtype) if dtype == jnp.float64 else kernel_block,
+                                     group_sizes, precision=precision, preferred_element_type=dtype)
+            return added(index, partial, owner, carry, aligned)
 
-    total = finished(jax.lax.fori_loop(0, blocks, block, start(zeros)))
+        total = finished(jax.lax.fori_loop(0, blocks, block, start(zeros)))
     return jnp.where((jnp.arange(rows) < jnp.sum(group_sizes))[:, None], total, jnp.zeros((), total.dtype))
 
 

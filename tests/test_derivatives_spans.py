@@ -5,11 +5,13 @@ counted (`derivations.spans`)."""
 
 import collections
 import contextlib
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 
 
 @pytest.fixture
@@ -129,22 +131,92 @@ def test_a_trace_under_the_runs_tables_keeps_its_portable_price_and_launch_conte
             assert isinstance(options.kernel_context().key, options.PriceContext), dispatches
 
 
-def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces):
+def _scaled(x):
+    """`x` twice where Qwix answers no rule of the quantized attention here (`attention_quantized.owner`),
+    thrice where it does."""
+    from dew.nn import attention_quantized
+
+    return x * (2.0 if attention_quantized.owner() is None else 3.0)
+
+
+def _ruled(x, body: str):
+    """`_scaled`, a marked span's evaluation, told by `body`."""
+    jax.monitoring.record_event("/test/span", body=body)
+    return _scaled(x)
+
+
+class _Leaf(nn.Module):
+    """A leaf scaling its input as `_scaled` does, each evaluation told as `child`'s where `told`
+    (`_ruled`)."""
+
+    told: bool
+
+    @nn.compact
+    def __call__(self, x):
+        return _ruled(x, "child") if self.told else _scaled(x)
+
+
+class _Fresh(nn.Module):
+    """A model of one leaf named `leaf` (`_Leaf`), which a span applies afresh: made at the module's level, so
+    a span applying it is stated (a class made inside a function is no statement's)."""
+
+    told: bool = True
+
+    @nn.compact
+    def __call__(self, x):
+        return _Leaf(told=self.told, name="leaf")(x)
+
+
+def _ruled_derivative(body: str):
+    """`_scaled` as a declared derivative (`derivatives.declared_derivative`): its forward `_ruled`'s, its
+    backward the cotangent `_scaled`, the rule read where JAX traces it, past the call (at transposition) as
+    the rules the call held answer (`dew._cache.QWIX_RULES`)."""
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    def backward(saved, cotangent):
+        del saved
+        return (_scaled(cotangent),)
+
+    return derivatives.declared_derivative(Protected(), _scaled, lambda x: (_ruled(x, body), None), backward)
+
+
+def _evaluated(model: Callable, x: jax.Array, scales: tuple[float, ...], differentiated: bool) -> None:
+    """Check `model`'s outputs over `x` are `x` at each of `scales`, jitted; `differentiated`, the sum of them
+    and its gradient, each output's backward scaling its cotangent as its forward scales `x`
+    (`_ruled_derivative`)."""
+    if not differentiated:
+        for each, scale in zip(jax.jit(model)(x), scales, strict=True):
+            np.testing.assert_array_equal(np.asarray(each), np.full(x.shape, scale, np.float32))
+        return
+    value, slope = jax.jit(jax.value_and_grad(lambda x: sum(jnp.sum(each) for each in model(x))))(x)
+    np.testing.assert_array_equal(np.asarray(value), np.float32(sum(scales) * x.size))
+    np.testing.assert_array_equal(np.asarray(slope), np.full(x.shape, sum(scales), np.float32))
+
+
+@pytest.mark.parametrize("way", ["read in the span", "within a suspended dispatch",
+                                 "declared, differentiated"])
+def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces, way):
     """One marked span reading the quantized attention's rule (`attention_quantized.owner`), called from two
     siblings a quantized model's patterns tell apart (`Quantization(patterns=...)`), the plain one first: it
-    reads the rule through its fact, None for the plain one (`dew.nn.precision.qwix_rule`), so it holds a
-    program for each answer, the selected sibling's never the plain one's, each taken again."""
+    reads the rule through its fact, None for the plain one (`dew.nn.qwix_rules.qwix_rule`), so it holds a
+    program for each answer, the selected sibling's never the plain one's, each taken again. And so where it
+    reads the rule with Qwix's dispatch suspended around it (`dew._cache.unintercepted`, as a quantized
+    attention's launch runs), the rules at that boundary read through their fact in the span's own scope
+    before they are held within (`dew.nn.qwix_rules.held_rules`); and where a declared derivative within it
+    reads the rule, differentiated: its forward, traced within its call, reads it live where it runs, its
+    backward, traced past the call, the rules the call held, read through their fact as it was made."""
     pytest.importorskip("qwix")
-    from flax import linen as nn
-
-    from dew.nn import attention_quantized, derivatives
+    from dew import _cache
+    from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
     from dew.quantization import Quantization
 
-    def body(x):
-        jax.monitoring.record_event("/test/span", body="body")
-        return x * (2.0 if attention_quantized.owner() is None else 3.0)
+    def read(x):
+        return _ruled(x, "body")
 
+    body = {"read in the span": read, "within a suspended dispatch": lambda x: _cache.unintercepted(read)(x),
+            "declared, differentiated": _ruled_derivative("body")}[way]
     span = derivatives.marked(Algebra(), body)
 
     class Sibling(nn.Module):
@@ -160,16 +232,463 @@ def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answer
     model = Quantization(dtype="int8", patterns=("chosen",)).apply(Model())
     x = jnp.ones((4,), jnp.float32)
     variables = model.init(jax.random.key(0), x)
-
-    def applied():
-        plain, chosen = jax.jit(lambda x: model.apply(variables, x))(x)
-        np.testing.assert_array_equal(np.asarray(plain), np.full((4,), 2.0, np.float32))
-        np.testing.assert_array_equal(np.asarray(chosen), np.full((4,), 3.0, np.float32))
-
-    applied()
+    differentiated = way == "declared, differentiated"
+    _evaluated(lambda x: model.apply(variables, x), x, (2.0, 3.0), differentiated)
     traces()
-    applied()
+    _evaluated(lambda x: model.apply(variables, x), x, (2.0, 3.0), differentiated)
     assert traces() == {}
+
+
+@pytest.mark.parametrize("differentiated", [False, True], ids=["its value", "declared, differentiated"])
+def test_a_held_span_applying_a_model_afresh_reads_its_leafs_rule_and_past_its_call_its_calls(
+        traces, differentiated):
+    """One marked span applying a model afresh (`Child().apply`: a root of its own, whose paths read from ()
+    as the quantized model's do), whose named leaf reads the quantized attention's rule, called at the root
+    of a model Qwix quantizes directly by a rule matching a root's `leaf` alone, then from its module
+    `named`: the read is held at the fresh model's leaf (`dew.nn.qwix_rules._from_begin`, told by the tree's
+    root, never by a path's prefix, which would ask at `named/leaf`, which the rule does not match), so both
+    compute as the quantized leaf; the span's program begins where each module calls it, under the providers
+    and module there (`dew.nn.qwix_rules.qwix_entry`, the entry fact every program holds on), so it is traced
+    once in each, and the whole is taken again with no trace. And where the span is a declared derivative
+    around the fresh model, differentiated, whose calls stand where the rule answers none: its forward and
+    backward, traced past the call (`marked` stages its body, its derivative asked later), read the rule the
+    call's providers answer at the call (`HeldRules`, `dew.nn.qwix_rules._here`), in the fresh model's leaf
+    too, none, alike wherever they are taken."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra, Protected
+
+    def applied(x):
+        return _Fresh(told=False).apply({}, x)
+
+    def told(x):
+        return _Fresh(told=True).apply({}, x)
+
+    body = derivatives.declared_derivative(
+        Protected(), applied, lambda x: (told(x), None),
+        lambda saved, cotangent: (applied(cotangent),)) if differentiated else told
+    span = derivatives.marked(Algebra(), body)
+
+    class Named(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return span(x)
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return span(x), Named(name="named")(x)
+
+    rule = qwix.QtRule(module_path="leaf", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    x = jnp.ones((4,), jnp.float32)
+    scales = (2.0, 2.0) if differentiated else (3.0, 3.0)
+    _evaluated(lambda x: model.apply({}, x), x, scales, differentiated)
+    assert traces() == {"child": 2}
+    _evaluated(lambda x: model.apply({}, x), x, scales, differentiated)
+    assert traces() == {}
+
+
+_CONTRACTED = (((1,), (0,)), ((), ()))
+"""A `[B, K] @ [K, N]` product's dimension numbers (`jax.lax.dot_general`'s)."""
+
+
+def _raw_weight() -> jax.Array:
+    """A `[4, 4]` weight an int8 rule rounds: its entries on no grid of 127 steps."""
+    return jnp.asarray(np.linspace(-1.3, 1.7, 16, dtype=np.float32).reshape(4, 4))
+
+
+def test_a_held_span_whose_raw_product_qwix_intercepts_holds_a_program_for_each_sibling(traces):
+    """One marked span over a raw `jax.lax.dot_general` (no rule read of Dew's: Qwix's dispatch intercepts the
+    product itself), called from two siblings of one shape a Qwix model's rule tells apart, the chosen one
+    first: its program begins where each sibling calls it, as every program's does (the providers and module
+    it began at, `dew.nn.qwix_rules.qwix_entry`), so the plain sibling computes the whole
+    product, never the chosen one's quantized one, and the whole is taken again with no trace."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+
+    weight = _raw_weight()
+
+    def product(x):
+        jax.monitoring.record_event("/test/span", body="product")
+        return jax.lax.dot_general(x, weight, _CONTRACTED)
+
+    span = derivatives.marked(Algebra(), product)
+
+    class Sibling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return span(x)
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Sibling(name="chosen")(x), Sibling(name="plain")(x)
+
+    rule = qwix.QtRule(module_path="chosen", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
+    whole = np.asarray(jax.jit(lambda x: jax.lax.dot_general(x, weight, _CONTRACTED))(x))
+    chosen, plain = jax.jit(lambda x: model.apply({}, x))(x)
+    np.testing.assert_array_equal(np.asarray(plain), whole)
+    assert not np.array_equal(np.asarray(chosen), whole)
+    assert traces() == {"product": 2}
+    jax.jit(lambda x: model.apply({}, x))(x)
+    assert traces() == {}
+
+
+def test_a_declared_backwards_raw_product_is_one_program_within_its_call_and_past_it():
+    """A declared derivative whose backward contracts its cotangent with a raw `jax.lax.dot_general`, in a
+    model Qwix quantizes every product of: its backward runs with Qwix's dispatch suspended wherever JAX
+    traces it (`derivatives._InContext.suspended`), as Qwix's own quantized products take theirs from what
+    their forward decided, so its pullback applied within the model's call is the one applied once the call
+    returned, the rule's own off any model, never a contraction a provider quantizes, and numbers, within
+    the call alone."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    weight = _raw_weight()
+    transposed = (((1,), (1,)), ((), ()))
+
+    def product(x):
+        return jax.lax.dot_general(x, weight, _CONTRACTED)
+
+    def backward(saved, cotangent):
+        del saved
+        return (jax.lax.dot_general(cotangent, weight, transposed),)
+
+    declared = derivatives.declared_derivative(Protected(), product, lambda x: (product(x), None),
+                                               backward)
+    pulled = []
+
+    class Pulling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(declared, x)
+            pulled.append(pull)
+            return pull(jnp.ones_like(out))[0]
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
+    cotangent = jnp.ones((2, 4), jnp.float32)
+    within = qwix.quantize_model(Pulling(), qwix.QtProvider([rule])).apply({}, x)
+    (past,) = pulled[-1](cotangent)
+    (whole,) = jax.vjp(declared, x)[1](cotangent)
+    np.testing.assert_array_equal(np.asarray(within), np.asarray(past))
+    np.testing.assert_array_equal(np.asarray(past), np.asarray(whole))
+
+
+def test_a_quantized_attentions_recomputing_backward_applied_past_its_models_call_reads_its_calls_rule():
+    """Causal attention on Rime's launch a declared derivative wraps (`derivatives.declared_derivative`), its
+    backward recomputing the attention's own pullback from the queries, keys and values it saved, in a model
+    Dew quantizes (`Quantization(dtype="int8")`): its pullback applied once the model's call returned reads
+    the rule the call held (`dew.nn.qwix_rules.held_rules`), so the values' gradient is exactly the one the
+    pullback gives within the call, under the rule's quantized logits, never the whole products' (over
+    width 16, the second query 4 e0 and the first key e0, the second zero: a logit of (127 / 127.5)^2 at
+    the first key, not 1)."""
+    pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.derivative_kinds import Protected
+    from dew.quantization import Quantization
+
+    def attended(query, key, value):
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation="rime")
+
+    declared = derivatives.declared_derivative(
+        Protected(), attended, lambda *operands: (attended(*operands), operands),
+        lambda saved, cotangent: jax.vjp(attended, *saved)[1](cotangent))
+    pulled = []
+
+    class Attending(nn.Module):
+        @nn.compact
+        def __call__(self, query, key, value):
+            out, pull = jax.vjp(declared, query, key, value)
+            pulled.append(pull)
+            return out, pull(jnp.ones_like(out))[2]
+
+    query = jnp.zeros((1, 2, 1, 16), jnp.float32).at[0, 1, 0, 0].set(4.0)
+    key = jnp.zeros((1, 2, 1, 16), jnp.float32).at[0, 0, 0, 0].set(1.0)
+    value = jnp.ones((1, 2, 1, 16), jnp.float32)
+    out, within = Quantization(dtype="int8").apply(Attending()).apply({}, query, key, value)
+    _, _, past = pulled[-1](jnp.ones_like(out))
+    _, whole = Attending().apply({}, query, key, value)
+    np.testing.assert_array_equal(np.asarray(past), np.asarray(within), strict=True)
+    assert not np.array_equal(np.asarray(within), np.asarray(whole)), (within, whole)
+
+
+def _pulled_in_parent(declared: Callable, module_path: str):
+    """A parent calling a child that takes `declared`'s pullback, applied by the parent within its own call
+    once the child returned, both under a rule matching `module_path` (int8) that Qwix quantizes them by
+    directly; and the pullbacks taken, for one applied again outside every module."""
+    import qwix
+    pulled = []
+
+    class Child(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(declared, x)
+            pulled.append(pull)
+            return out
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out = Child(name="child")(x)
+            return out, pulled[-1](jnp.ones_like(out))[0]
+
+    rule = qwix.QtRule(module_path=module_path, weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    return qwix.quantize_model(Parent(), qwix.QtProvider([rule])), pulled
+
+
+def test_a_pullback_applied_in_its_callers_module_reads_the_rule_at_its_call():
+    """A child a rule selects calls a declared derivative whose backward reads the quantized attention's rule,
+    and its parent, which the rule does not select, applies the pullback once the child returned, within
+    its own call: the backward reads the rule at the child's module, where its call stood
+    (`dew.nn.qwix_rules._here`), so it scales by the child's int8 rule, never the parent's none; and so does
+    the pullback applied outside every module."""
+    pytest.importorskip("qwix")
+    model, pulled = _pulled_in_parent(_ruled_derivative("child"), "child")
+    out, inside = model.apply({}, jnp.ones((4,), jnp.float32))
+    (outside,) = pulled[-1](jnp.ones_like(out))
+    for each in (out, inside, outside):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def test_a_pullback_applied_in_its_callers_module_reads_its_calls_rule_in_a_helpers_suspended_read():
+    """The child's pullback applied within the parent's call, its backward entering a helper there, a module
+    of the parent's, that reads the rule with Qwix's dispatch suspended around it (`dew._cache.unintercepted`,
+    as a quantized attention's launch runs): every module reads its call's rule (`dew.nn.qwix_rules._here`),
+    the child's, which the rule selects, through the suspension's holding the rules too; never the helper's
+    own, `helper`, which it does not."""
+    pytest.importorskip("qwix")
+    from dew import _cache
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    class Helper(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return _cache.unintercepted(_scaled)(x)
+
+    declared = derivatives.declared_derivative(
+        Protected(), _scaled, lambda x: (_scaled(x), None),
+        lambda saved, cotangent: (Helper(name="helper")(cotangent),))
+    model, _ = _pulled_in_parent(declared, "child")
+    for each in model.apply({}, jnp.ones((4,), jnp.float32)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def _applying():
+    """A module applying a pullback it is handed to a cotangent within its own call."""
+
+    class Apply(nn.Module):
+        @nn.compact
+        def __call__(self, pull, cotangent):
+            return pull(cotangent)[0]
+
+    return Apply
+
+
+def _helped_span(afresh: bool = False):
+    """A marked span over a declared derivative whose backward enters a helper (`helper`) of the module its
+    pullback is applied in, or, `afresh`, applies a model of its own whose leaf (`leaf`) is one, the helper
+    scaling the cotangent as `_scaled` does where it runs."""
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra, Protected
+
+    class Helper(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return _scaled(x)
+
+    class Fresh(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Helper(name="leaf")(x)
+
+    def backward(saved, cotangent):
+        del saved
+        return (Fresh().apply({}, cotangent) if afresh else Helper(name="helper")(cotangent),)
+
+    return derivatives.marked(Algebra(), derivatives.declared_derivative(
+        Protected(), _scaled, lambda x: (_scaled(x), None), backward))
+
+
+def test_a_held_span_staging_a_declared_derivative_reads_each_siblings_call_in_its_helper():
+    """One marked span over a declared derivative whose backward enters a helper of the module its pullback
+    is applied in, called and pulled back within two siblings, `left` first, under a rule matching only
+    `right`: each sibling's call answers apart, so each takes its program, whose pullback reads its call's
+    rule in the helper (`dew.nn.qwix_rules._here`): the left none, the right int8, never the helper's own
+    (`right/helper`, which the rule does not select)."""
+    qwix = pytest.importorskip("qwix")
+    span = _helped_span()
+
+    class Sibling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(span, x)
+            return out, pull(jnp.ones_like(out))[0]
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Sibling(name="left")(x), Sibling(name="right")(x)
+
+    rule = qwix.QtRule(module_path="right", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    (left, left_slope), (right, right_slope) = model.apply({}, jnp.ones((4,), jnp.float32))
+    for each, scale in ((left, 2.0), (left_slope, 2.0), (right, 3.0), (right_slope, 3.0)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
+
+
+@pytest.mark.parametrize("afresh", [False, True], ids=["a helper of the module", "a model applied afresh"])
+def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_alike_wherever_applied(afresh):
+    """A parent takes both siblings' pullbacks of one held marked span over a declared derivative first, then
+    applies each through a module of its own, `first` and `second`, whose helper the backward enters: the
+    span's one program and JAX's one transform of it serve both, as its backward reads alike wherever it is
+    applied, its call's rule in every module of the tree it is applied in (`dew.nn.qwix_rules._here`), the
+    siblings', which a rule matching `left|right` selects, never the helpers' (`first/helper`); and so in the
+    leaf of a model the backward applies afresh (`leaf`, which the rule does not select)."""
+    qwix = pytest.importorskip("qwix")
+    span = _helped_span(afresh)
+    pulled = []
+
+    class Sibling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(span, x)
+            pulled.append(pull)
+            return out
+
+    Apply = _applying()
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            left, right = Sibling(name="left")(x), Sibling(name="right")(x)
+            ones = jnp.ones_like(left)
+            return left, right, Apply(name="first")(pulled[0], ones), Apply(name="second")(pulled[1], ones)
+
+    rule = qwix.QtRule(module_path="left|right", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
+    for each in model.apply({}, jnp.ones((4,), jnp.float32)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def test_a_held_spans_helped_output_pulled_back_after_its_plain_one_reads_its_calls_rule():
+    """One held marked span of two outputs, its plain one's derivative reading no rule and its other a
+    declared derivative's, whose backward enters a helper of the module its pullback is applied in: a
+    module differentiates it through its plain output alone first (`plain`), then through its other twice,
+    in two modules (`second`, `third`), under a rule matching the root, where the span is called, alone:
+    each transform JAX makes once of its body reads alike wherever it is applied, the helped one its call's
+    rule (`dew.nn.qwix_rules._here`), int8 in both, never the helpers' own, which the rule does not select."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+
+    helped = _helped_span()
+    span = derivatives.marked(Algebra(), lambda x: (x * 2.0, helped(x)))
+
+    Apply = _applying()
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            _, plain = jax.vjp(lambda x: span(x)[0], x)
+            _, other = jax.vjp(lambda x: span(x)[1], x)
+            ones = jnp.ones_like(x)
+            return (Apply(name="plain")(plain, ones), Apply(name="second")(other, ones),
+                    Apply(name="third")(other, ones))
+
+    rule = qwix.QtRule(module_path="", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
+    for each, scale in zip(model.apply({}, jnp.ones((4,), jnp.float32)), (2.0, 3.0, 3.0), strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
+
+
+@pytest.mark.parametrize("elsewhere_first", [True, False], ids=["another tree first", "its own tree first"])
+def test_a_held_spans_pullback_calling_a_bound_child_reads_its_calls_rule_in_whichever_tree_applies_it(
+        elsewhere_first):
+    """A held marked span over a declared derivative whose backward calls a child its model bound before
+    (`kept`), its pullback applied both within its own model and within another applied in its call
+    (`Elsewhere`), either first, under a rule matching only the span's calling module (`caller`): the child
+    reads the call's rule in both trees it is called from (`dew.nn.qwix_rules._here`), int8, never its own
+    (`kept`), which the rule does not select, one transform of the span serving both."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra, Protected
+
+    class Helper(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return _scaled(x)
+
+    Apply = _applying()
+    pulled = []
+
+    class Elsewhere(nn.Module):
+        @nn.compact
+        def __call__(self, cotangent):
+            return Apply(name="apply")(pulled[0], cotangent)
+
+    # Made outside every module: applied afresh within the model's call, a tree of its own.
+    elsewhere = Elsewhere()
+
+    class Caller(nn.Module):
+        @nn.compact
+        def __call__(self, span, x):
+            out, pull = jax.vjp(span, x)
+            pulled.append(pull)
+            return out
+
+    class Model(nn.Module):
+        def setup(self):
+            self.kept, self.caller, self.here = Helper(), Caller(), Apply()
+
+        def __call__(self, x):
+            def backward(saved, cotangent):
+                del saved
+                return (self.kept(cotangent),)
+
+            span = derivatives.marked(Algebra(), derivatives.declared_derivative(
+                Protected(), _scaled, lambda x: (_scaled(x), None), backward))
+            out = self.caller(span, x)
+            ones = jnp.ones_like(out)
+            if elsewhere_first:
+                there = elsewhere.apply({}, ones)
+                return out, there, self.here(pulled[0], ones)
+            here = self.here(pulled[0], ones)
+            return out, elsewhere.apply({}, ones), here
+
+    rule = qwix.QtRule(module_path="caller", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    for each in model.apply({}, jnp.ones((4,), jnp.float32)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def test_a_held_declared_derivative_differentiates_where_no_quantization_is_installed():
+    """A marked span over a declared derivative, differentiated under `jax.jit` in a process where Qwix cannot
+    be imported (Dew's core alone): its call holds no providers' rules (`dew.nn.qwix_rules.held_rules`), and
+    its rule, traced past the call, reads none, importing nothing of Qwix's."""
+    from process_support import fresh
+
+    script = """
+import json, sys
+sys.modules["qwix"] = None
+import jax, jax.numpy as jnp
+from dew.nn import derivative_kinds, derivatives
+
+doubled = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * 2.0,
+                                          lambda x: (x * 2.0, None),
+                                          lambda saved, cotangent: (cotangent * 2.0,))
+span = derivatives.marked(derivative_kinds.Algebra(), doubled)
+value, slope = jax.jit(jax.value_and_grad(lambda x: jnp.sum(span(x))))(jnp.ones((4,), jnp.float32))
+print(json.dumps({"value": float(value), "slope": float(slope[0])}))
+"""
+    assert fresh(script, platforms="cpu") == {"value": 8.0, "slope": 2.0}
 
 
 def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(traces):
@@ -571,7 +1090,7 @@ def test_a_linear_maps_carried_tables_restore_where_it_runs_and_key_by_their_dig
     expands and transposes under the body's table, though JAX traces both past the body; and the context
     its call carries (`_cache.captured`) keys each table by its digest alone (`_cache.Bound`), its key the
     same size under a table of four thousand entries as under one of none, and apart from it."""
-    from dew import _cache, _keys
+    from dew import _cache, _stated
     from dew.nn import sharding
     from dew.nn.kernels import generation
 
@@ -593,13 +1112,15 @@ def test_a_linear_maps_carried_tables_restore_where_it_runs_and_key_by_their_dig
     np.testing.assert_array_equal(np.asarray(value), np.full((4,), 3.0, np.float32))
     np.testing.assert_array_equal(np.asarray(cotangent), np.full((4,), 3.0, np.float32))
 
+    small = {("params", "layers_0", "mlp", "kernel"): ("embed", "mlp")}
     large = {("params", f"layers_{layer}", "mlp", "kernel"): ("embed", "mlp") for layer in range(4096)}
     keyed = []
-    for table in ({}, large):
+    for table in ({}, small, large):
         with sharding.boxed(table):
-            keyed.append(repr(_keys.parameter_key(_cache.captured().traced())))
-    assert keyed[0] != keyed[1]
-    assert len(keyed[0]) == len(keyed[1])
+            keyed.append(_stated.stated_with_stats(_cache.captured().traced(), "captured trace"))
+    assert len({entry[0] for entry in keyed}) == 3
+    assert keyed[1][1]["nodes_visited"] == keyed[2][1]["nodes_visited"]
+    assert keyed[1][1]["encoded_bytes"] == keyed[2][1]["encoded_bytes"]
 
 
 def test_a_table_bound_again_is_the_binding_held_and_a_pickled_one_restores_as_it():
@@ -880,3 +1401,387 @@ def test_a_trees_holes_take_a_mask_as_they_take_a_predicate():
     for mask in ([True, False], [True, False, False, False, True]):
         with pytest.raises(ValueError):
             programs.holes(tree, mask)
+
+
+def _check_loop_reads_keying() -> None:
+    """`loop_gathering.read_dtypes` keys via `forward_module_key` (sharing across backward-only remat changes,
+    separating forward-affecting remat policies, and bypassing `_READS` for unstateable local subclasses)."""
+    import dataclasses
+
+    import jax.numpy as jnp
+    from flax import linen as nn
+
+    from dew import _cache, _facts
+    from dew.batch import unboxed
+    from dew.distributed.placement import Layout, MeshSpec
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones import loop_gathering
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.backbones.looping import Loop
+    from dew.nn.sharding import placing
+
+    model = CausalTransformer(
+        vocab_size=32, emb_features=16, num_layers=2, num_heads=2, mlp_features=32, max_seq_len=8,
+        loop=Loop(steps=2, layers=(0, 2), gathered=True), dtype=jnp.bfloat16,
+        remat=REMAT_POLICIES["save_dot_except_mlp"])
+    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
+    tokens = jnp.zeros((2, 8), jnp.int32)
+    variables = unboxed(model.init(jax.random.key(0), tokens))
+    _cache.cleared(loop_gathering._READS)
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+        sharded = jax.device_put(variables, layout.shardings(mesh, variables))
+        jax.jit(jax.grad(lambda p: jnp.mean(model.apply(p, tokens, train=True)))).trace(sharded)
+        count_after_first = len(loop_gathering._READS)
+        assert count_after_first >= 1
+        same_fwd = model.clone(remat=REMAT_POLICIES["save_qkv_proj"])
+        jax.jit(jax.grad(lambda p: jnp.mean(same_fwd.apply(p, tokens, train=True)))).trace(sharded)
+        assert len(loop_gathering._READS) == count_after_first
+        diff_fwd = model.clone(remat=REMAT_POLICIES["minimal_with_context"])
+        jax.jit(jax.grad(lambda p: jnp.mean(diff_fwd.apply(p, tokens, train=True)))).trace(sharded)
+        assert len(loop_gathering._READS) == count_after_first + 1
+
+        class _LocalDecoder(CausalTransformer):
+            extra: int = dataclasses.field(default=0, repr=False)
+
+        local_a = _LocalDecoder(
+            vocab_size=32, emb_features=16, num_layers=2, num_heads=2, mlp_features=32, max_seq_len=8,
+            loop=Loop(steps=2, layers=(0, 2), gathered=True), dtype=jnp.bfloat16, extra=1)
+        local_b = local_a.clone(extra=2)
+        before_local = len(loop_gathering._READS)
+        jax.jit(jax.grad(lambda p: jnp.mean(local_a.apply(p, tokens, train=True)))).trace(sharded)
+        jax.jit(jax.grad(lambda p: jnp.mean(local_b.apply(p, tokens, train=True)))).trace(sharded)
+        assert len(loop_gathering._READS) == before_local
+    flat = ("layers_0", "mlp", 0)
+    assert _facts.stated(flat) is flat
+
+
+@pytest.mark.mesh(devices=2)
+def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
+    """Rime composite emissions reuse cached `declared_tangent` wrappers and sealed span statements while
+    still re-stating rebound `nonlocal` closures and nested mutable containers; `options.trace_context` masks
+    recording/fact slots cleanly; and `loop_gathering.read_dtypes` reuses its cache across remat rungs."""
+    import jax.numpy as jnp
+
+    from dew._rime import composites
+    from dew._rime.composites import common as composite_common
+    from dew.nn import derivatives, residuals
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.kernels import generation, options
+
+    _check_loop_reads_keying()
+
+    # 2. `options.trace_context` masks recording/fact contexts cleanly.
+    base_apart = options.trace_context(facts_apart=True)
+    base_full = options.trace_context(facts_apart=False)
+    with generation.seen(), generation.routes(alone=True), residuals.recomputing(("q_proj",)):
+        assert options.trace_context(facts_apart=True) == base_apart
+        assert options.trace_context(facts_apart=False) != base_full
+
+    # 3. Rime composite wrapper + canonical plan/work + sealed span caches and bit-exact value/grad parity.
+    arr = jnp.linspace(-1.0, 1.0, 64, dtype=jnp.bfloat16).reshape(8, 8)
+    jax.clear_caches()
+    composite_common._plan_of.cache_clear()
+    before_hits = composite_common._declared_composite.cache_info().hits
+    before_plan_hits = composite_common._plan_of.cache_info().hits
+    before_span_hits = derivatives._cached_span_statement.cache_info().hits
+
+    def loss_fn(x):
+        return jnp.sum(composites.swiglu(x, layout="packed")) + jnp.sum(
+            composites.swiglu(x[:4], layout="packed"))
+
+    with generation.assumed("sm90"):
+        jax.make_jaxpr(
+            lambda x: composites.swiglu(x, layout="packed") + composites.swiglu(x, layout="packed")
+        )(arr)
+    assert composite_common._plan_of.cache_info().hits > before_plan_hits
+    val_cached, grad_cached = jax.jit(jax.value_and_grad(loss_fn))(arr)
+    assert composite_common._declared_composite.cache_info().hits > before_hits
+    assert derivatives._cached_span_statement.cache_info().hits > before_span_hits
+    jax.clear_caches()
+    val_fresh, grad_fresh = jax.jit(jax.value_and_grad(loss_fn))(arr)
+    assert np.array_equal(np.asarray(val_cached), np.asarray(val_fresh))
+    assert np.array_equal(np.asarray(grad_cached), np.asarray(grad_fresh))
+
+    factor = 1.0
+    nested_box = ({"scale": 1.0},)
+
+    def scaled(z):
+        return z * factor * nested_box[0]["scale"]
+
+    span_fn = derivatives.marked(Protected(), scaled)
+    first_out = jax.jit(lambda value: span_fn(value))(jnp.ones((4,), jnp.float32))
+    factor = 3.0
+    nested_box[0]["scale"] = 2.0
+    second_out = jax.jit(lambda value: span_fn(value))(jnp.ones((4,), jnp.float32))
+    assert np.array_equal(np.asarray(first_out), np.ones((4,), np.float32))
+    assert np.array_equal(np.asarray(second_out), np.full((4,), 6.0, np.float32))
+
+
+def test_span_statement_cache_collects_short_lived_spans_and_cached_hash_preserves_vars():
+    """Short-lived marked spans and evicted composite wrappers collect without `jax.clear_caches()`, and
+    `@cached_hash` never writes to `__dict__`, keeping `vars()`, pickles, and `rungs.search_policy()`
+    identical before and after hashing."""
+    import dataclasses
+    import gc
+    import pickle
+    import weakref
+
+    import jax.numpy as jnp
+
+    from dew._rime.composites import common as composite_common, rows as composite_rows
+    from dew.nn import derivatives, numerics
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.kernels import generation
+    from dew.training import rungs
+
+    # 1. Evicted `_declared_composite` `launched` wrapper collects immediately without clearing `_SPANS`.
+    def _trace_composite() -> weakref.ref:
+        arr = jnp.ones((4, 8), jnp.bfloat16)
+        composite_common._declared_composite.cache_clear()
+        declared = composite_common._declared_composite(
+            "rime.swiglu", composite_rows._swiglu_decomp, composite_rows._swiglu_decomp,
+            (("accurate", bool, False), ("backward", bool, False), ("layout", str, "packed"),
+             ("uses_pdl", bool, False)), (),
+        )
+        assert isinstance(declared, derivatives._Calling)
+        assert isinstance(declared.primal, derivatives._BoundSpan)
+        ref = weakref.ref(declared.primal.function)
+        before_hits = derivatives._cached_span_statement.cache_info().hits
+        jax.make_jaxpr(declared.primal)(arr)
+        jax.make_jaxpr(declared.primal)(arr[:2])
+        assert derivatives._cached_span_statement.cache_info().hits > before_hits
+        composite_common._declared_composite.cache_clear()
+        return ref
+
+    launched_ref = _trace_composite()
+    gc.collect()
+    assert launched_ref() is None
+
+    # 2. Short-lived user closure span collects immediately without clearing caches.
+    def _trace_ephemeral() -> weakref.ref:
+        bias = 2.0
+
+        def ephemeral(z):
+            return z + bias
+
+        span = derivatives.marked(Protected(), ephemeral)
+        jax.make_jaxpr(span)(jnp.ones((4,), jnp.float32))
+        return weakref.ref(ephemeral)
+
+    ephemeral_ref = _trace_ephemeral()
+    gc.collect()
+    assert ephemeral_ref() is None
+
+    # 3. `@cached_hash` leaves `vars()`, `__getstate__()`, and `rungs.search_policy()` untouched and frees
+    # instances on GC.
+    fresh_assumption = generation.Assumption("sm103")
+    with generation.assumed("sm103"):
+        policy_cold = rungs.search_policy()
+        vars_cold = dict(vars(fresh_assumption))
+        hash_first = hash(fresh_assumption)
+        assert hash(fresh_assumption) == hash_first
+        assert dict(vars(fresh_assumption)) == vars_cold
+        assert rungs.search_policy() == policy_cold
+    assumption_ref = weakref.ref(fresh_assumption)
+    del fresh_assumption
+    gc.collect()
+    assert assumption_ref() is None
+
+    for entry in (
+        numerics.Dtypes(),
+        numerics.LowPrecision(),
+        numerics.Numerics(),
+        generation.Assumption("sm103"),
+    ):
+        before_vars = dict(vars(entry))
+        assert hash(entry) == hash(entry)
+        assert dict(vars(entry)) == before_vars
+        assert set(vars(entry)) == {field.name for field in dataclasses.fields(entry)}
+        assert pickle.loads(pickle.dumps(entry)) == entry
+
+    # 4. `collecting_stated=True` normalizes live traced collectors (`moe.fixed_routers()`, whose `_FIXED`
+    # lives in `trace_context`) so a held marked span reuses across distinct router scopes and replays.
+    from dew.nn import moe
+    from dew.nn.kernels import options
+
+    base_ctx = options.trace_context(facts_apart=True, collecting_stated=True)
+
+    def router_body(w):
+        def loss(x):
+            moe.fixed_router(("layers_0", "router"), x)
+            return jnp.sum(x * 2.0)
+
+        return jax.grad(loss)(w)
+
+    router_span = derivatives.marked(Protected(), router_body)
+    probe_w = jnp.ones((4,), jnp.float32)
+    spans_before = len(derivatives._SPANS.held)
+    with moe.fixed_routers() as seen_first:
+        ctx_first = options.trace_context(facts_apart=True, collecting_stated=True)
+        ctx_raw = options.trace_context(facts_apart=True, collecting_stated=False)
+        jax.make_jaxpr(lambda w: router_span(w))(probe_w)
+    spans_after_first = len(derivatives._SPANS.held)
+    assert spans_after_first > spans_before
+    with moe.fixed_routers() as seen_second:
+        ctx_second = options.trace_context(facts_apart=True, collecting_stated=True)
+        jax.make_jaxpr(lambda w: router_span(w))(probe_w)
+    assert ctx_first == ctx_second != base_ctx
+    assert ctx_first != ctx_raw
+    assert len(derivatives._SPANS.held) == spans_after_first
+    assert seen_first.trained == [("layers_0", "router")] == seen_second.trained
+
+
+class _MutableAuxBox:
+    def __init__(self, arr, reader):
+        self.arr = arr
+        self.reader = reader
+
+
+jax.tree_util.register_pytree_node(
+    _MutableAuxBox,
+    lambda node: ((node.arr,), node.reader),
+    lambda reader, xs: _MutableAuxBox(xs[0], reader),
+)
+
+
+def _apply_mutable_aux_box(boxed: _MutableAuxBox):
+    return boxed.arr * boxed.reader()
+
+
+def _frozen_lib_function(mod_name: str, fn_name: str, template):
+    """Build a frozen synthetic library module and bind a pure function whose globals live in it."""
+    import importlib.machinery
+    import sys
+    import types
+
+    module = types.ModuleType(mod_name)
+    module.__spec__ = importlib.machinery.ModuleSpec(mod_name, loader=None, origin="frozen")
+    bound = types.FunctionType(template.__code__, vars(module), fn_name)
+    bound.__qualname__ = fn_name
+    vars(module)[fn_name] = bound
+    sys.modules[mod_name] = module
+    return module, bound
+
+
+def test_bound_span_descends_mutable_pytree_aux_on_library_consumer():
+    """`bound_span` over a genuine library-module consumer descends mutable `PyTreeDef` aux data without
+    stale aliasing or strong retention, and `gated_product` keeps `sums_first` and eager parity."""
+    import functools
+    import gc
+    import sys
+    import weakref
+
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew import _stated
+    from dew.nn import activations, derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    lib_name = "_dew_probe_lib_consumer"
+    _, apply_box = _frozen_lib_function(lib_name, "apply_box", _apply_mutable_aux_box)
+    try:
+        assert _stated.library_function(apply_box)
+        bound_box_span = derivatives.bound_span(Protected(), apply_box)
+        holder = [2.0]
+
+        def read_scale():
+            return holder[0]
+
+        spans_before = len(derivatives._SPANS.held)
+        first_box = jax.jit(lambda z: bound_box_span(_MutableAuxBox(z, read_scale)))(
+            jnp.ones((4,), jnp.float32))
+        holder[0] = 5.0
+        second_box = jax.jit(lambda z: bound_box_span(_MutableAuxBox(z, read_scale)))(
+            jnp.ones((4,), jnp.float32))
+        assert np.array_equal(np.asarray(first_box), np.full((4,), 2.0, jnp.float32))
+        assert np.array_equal(np.asarray(second_box), np.full((4,), 5.0, jnp.float32))
+        assert len(derivatives._SPANS.held) >= spans_before + 2
+
+        def _state_ephemeral_aux() -> weakref.ref:
+            ephemeral_box = [3.0]
+
+            def ephemeral_reader():
+                return ephemeral_box[0]
+
+            _, tree = jax.tree.flatten(_MutableAuxBox(jnp.ones((2,), jnp.float32), ephemeral_reader))
+            _stated.stated(functools.partial(derivatives._bound_span, tree, (0,), (None,), (None,), (),
+                                             apply_box), "probe", {})
+            return weakref.ref(ephemeral_reader)
+
+        reader_ref = _state_ephemeral_aux()
+        gc.collect()
+        assert reader_ref() is None
+    finally:
+        sys.modules.pop(lib_name, None)
+
+    mesh_sum = Mesh(np.asarray(jax.devices()[:2]), ("dp",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh_sum):
+        part = jax.device_put(jnp.ones((8, 8), jnp.bfloat16), NamedSharding(mesh_sum, P(unreduced={"dp"})))
+        reduced_out = jax.jit(lambda g, u: activations.gated_product("swiglu")(g, u))(part, part)
+        assert not reduced_out.sharding.spec.unreduced
+
+    probe_mat = jnp.ones((32, 32), jnp.bfloat16)
+    eager_swiglu = activations.gated_product("swiglu")
+    assert np.array_equal(
+        np.asarray(eager_swiglu(probe_mat, probe_mat)),
+        np.asarray(eager_swiglu(probe_mat, probe_mat)),
+    )
+
+
+def test_stated_named_leaf_and_record_caches_collect_reloaded_modules():
+    """Canonical `_stated._named_function_entry` and `_record_fields_cached` reuse leaves across `formats`
+    and `activations`, invalidate on attribute rebind, drop replaced modules/functions/dataclasses on GC
+    without cache clears, and keep cached gated-activation ingress/portable bodies."""
+    import dataclasses
+    import gc
+    import sys
+    import weakref
+
+    from dew import _stated
+    from dew.nn import activations
+    from dew.nn.kernels import formats
+
+    _stated._named_function_entry.cache_clear()
+    before_fn_hits = _stated._named_function_entry.cache_info().hits
+    probe_mat = jnp.ones((32, 32), jnp.bfloat16)
+    jax.make_jaxpr(lambda x: formats.MxFp8.quantized(x))(probe_mat)
+    jax.make_jaxpr(lambda x: formats.NvFp4Block.quantized(x))(probe_mat)
+    jax.make_jaxpr(lambda a, b: activations.gated_product("swiglu")(a, b))(probe_mat, probe_mat)
+    jax.make_jaxpr(lambda x: activations.packed_gated_product("swiglu")(x))(
+        jnp.ones((32, 2, 32), jnp.bfloat16))
+    jax.make_jaxpr(lambda x: formats.MxFp8.quantized(x))(probe_mat)
+    jax.make_jaxpr(lambda a, b: activations.gated_product("swiglu")(a, b))(probe_mat, probe_mat)
+    assert _stated._named_function_entry.cache_info().hits > before_fn_hits
+    assert activations._gated_ingress() is activations._gated_ingress()
+    assert (activations._portable_gated("swiglu", "auto", packed=False)
+            is activations._portable_gated("swiglu", "auto", packed=False))
+
+    mod_name = "_dew_probe_named_leaf_mod"
+
+    def _id_code(x):
+        return x
+
+    def _run_module_reload() -> tuple[weakref.ref, weakref.ref, weakref.ref]:
+        first_mod, first_fn = _frozen_lib_function(mod_name, "probe_fn", _id_code)
+        first_cls = dataclasses.make_dataclass("ProbeRec", [("x", int)], frozen=True)
+        first_cls.__module__ = mod_name
+        first_cls.__qualname__ = "ProbeRec"
+        vars(first_mod)["ProbeRec"] = first_cls
+        try:
+            hits_before = _stated._named_function_entry.cache_info().hits
+            bound_digest = _stated.stated(first_fn, "probe", {})
+            assert _stated.stated(first_fn, "probe", {}) == bound_digest
+            assert _stated._named_function_entry.cache_info().hits > hits_before
+            assert _stated.stated(first_cls(1), "probe", {})
+            vars(first_mod)["probe_fn"] = lambda x: x + 1
+            assert _stated.stated(first_fn, "probe", {}) != bound_digest
+            _, second_fn = _frozen_lib_function(mod_name, "probe_fn", _id_code)
+            assert _stated.stated(second_fn, "probe", {}) == bound_digest
+        finally:
+            sys.modules.pop(mod_name, None)
+        return weakref.ref(first_mod), weakref.ref(first_fn), weakref.ref(first_cls)
+
+    old_mod_ref, old_fn_ref, old_cls_ref = _run_module_reload()
+    gc.collect()
+    assert old_mod_ref() is None and old_fn_ref() is None and old_cls_ref() is None

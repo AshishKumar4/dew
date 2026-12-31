@@ -72,6 +72,7 @@ from dew.mesh import (
     logical_spec,
     merged_partitions,
     mesh_axes,
+    named_partitions,
     row_axes,
     spec_axes,
     spec_partitions,
@@ -1396,35 +1397,50 @@ def _read_none(anchor, zero: jax.Array) -> jax.Array:
     return jax.lax.reduce_sum(typed, tuple(range(jnp.ndim(anchor) + 1)))
 
 
-def row_shards[R](local: Callable[..., R], *operands, whole: tuple = ()) -> R:
-    """`local(*operands, *whole)`, a map of a call's rows each to a row of its own (every operand's leading
-    axis and its result's its rows) beside arrays every row reads `whole`, on each shard of the rows where an
-    Explicit axis splits an operand's (`manual_map`): its sorts, searches, gathers, scatters and iotas then
-    read their own rows' entries alone, where JAX's Explicit types would ask each to place its operands
-    alike; `local(*operands, *whole)` where no Explicit axis splits them. Each operand's leaf is placed on
-    the rows first, one its type places on no Explicit mesh among them (which `manual_map` would leave as it
-    lies) and one of a single row the call's rows share broadcast to them; `whole` on every shard."""
-    leaves = [leaf for leaf in jax.tree.leaves(operands) if isinstance(leaf, jax.Array)]
-    anchor, placed = next(((leaf, p) for leaf in leaves
-                           if (p := explicit_spec(leaf)) is not None and p.spec.partitions
-                           and p.spec.partitions[0] is not None), (None, None))
-    if placed is None or anchor is None:
-        return local(*operands, *whole)
-    rows = placed.spec.partitions[0]
-    spec, every = jax.sharding.PartitionSpec(rows), jax.sharding.PartitionSpec()
-    row_sharding = jax.sharding.NamedSharding(placed.mesh, spec)
-    whole_sharding = jax.sharding.NamedSharding(placed.mesh, every)
-    batch = max(leaf.shape[0] for leaf in leaves)
+def row_shards[R](local: Callable[..., R], *operands, whole: tuple = (),
+                  sides: Sequence[tuple[str | None, ...]] | None = None,
+                  out: tuple[str | None, ...] = ("rows",)) -> R:
+    """`local(*operands, *whole)`, a map of a call's rows each to a row of its own beside arrays every row
+    reads `whole`, on each shard of its rows, and of its queries, where an Explicit axis splits an operand's
+    (`manual_map`): its sorts, searches, gathers, scatters and iotas then read their own rows' entries alone,
+    where JAX's Explicit types would ask each to place its operands alike. Each array leaf of `operands`
+    names its leading dimensions by `sides` (in leaf order: `"rows"`, `"queries"` or None each; its leading
+    one its rows where None), the result its own by `out`. One placement holds every leaf, each name split as
+    the first leaf splitting it splits it (`mesh.named_partitions`' `first`), every other dimension, and one
+    of a single entry, whole; a single row broadcast to the rows the others hold within the map
+    (`_each_rows`), on a shard to its own alone, and `whole` on every shard."""
+    leaves, tree = jax.tree.flatten(operands)
+    leaves = [jnp.asarray(leaf) for leaf in leaves]
+    names = [(*side, *(None,) * (leaf.ndim - len(side)))
+             for leaf, side in zip(leaves, sides or [("rows",)] * len(leaves), strict=True)]
+    found = named_partitions(list(zip(leaves, names, strict=True)), ("rows", "queries"), first=True)
+    if found is None or not any(found[1]):
+        # No map: the operands as they lie, a dimension no name holds (a query split alone) never gathered.
+        return local(*_each_rows(jax.tree.unflatten(tree, leaves)), *whole)
+    mesh, splits = found
+    held: dict[str | None, MeshAxes] = dict(zip(("rows", "queries"), splits, strict=True))
+    specs = [jax.sharding.PartitionSpec(*(None if size == 1 else held.get(name)
+                                          for name, size in zip(dims, leaf.shape, strict=True)))
+             for leaf, dims in zip(leaves, names, strict=True)]
+    leaves = [jax.sharding.reshard(leaf, jax.sharding.NamedSharding(mesh, spec))
+              for leaf, spec in zip(leaves, specs, strict=True)]
+    every = jax.sharding.PartitionSpec()
 
-    def on_rows(leaf):
-        if not isinstance(leaf, jax.Array):
-            return leaf
-        return jax.sharding.reshard(jnp.broadcast_to(leaf, (batch, *leaf.shape[1:])), row_sharding)
+    def shard(*given):
+        return local(*_each_rows(jax.tree.unflatten(tree, given[:len(leaves)])), *given[len(leaves):])
 
-    operands = jax.tree.map(on_rows, operands)
-    whole = tuple(jax.sharding.reshard(array, whole_sharding) for array in whole)
-    with typed_mesh(anchor):
-        return manual_map(local, (spec,) * len(operands) + (every,) * len(whole), spec)(*operands, *whole)
+    with typed_mesh(leaves[0]):
+        return manual_map(shard, (*specs, *(every,) * len(whole)),
+                          jax.sharding.PartitionSpec(*(held.get(name) for name in out)))(
+            *leaves, *(jax.sharding.reshard(each, jax.sharding.NamedSharding(mesh, every)) for each in whole))
+
+
+def _each_rows[Rowed](arrays: Rowed) -> Rowed:
+    """`arrays`, a tree of a call's arrays each of its rows first, with each of one row every row shares (a
+    call's documents `[1, K]` beside its rows' own packed words) broadcast to the rows the others hold, which
+    a read walks together (`row_shards`)."""
+    rows = max((jnp.shape(leaf)[0] for leaf in jax.tree.leaves(arrays)), default=1)
+    return jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (rows, *jnp.shape(leaf)[1:])), arrays)
 
 
 def prefix_whole(sharding: jax.sharding.NamedSharding, count: int = 1, *,

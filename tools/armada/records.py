@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -85,7 +85,7 @@ def last_green_key(python: str, row_name: str, held: str, inputs: str) -> str:
     """Where the key of the last green run of `row_name` on class `held` on shared inputs `inputs` is
     kept, the run itself kept at its key alone (`green_key`): what a lookup keys these inputs by where the
     last run, a red, executed another set (planning.py's `green_record`), so a green a red of another
-    tree's change outlasts is found (`outlasts`)."""
+    tree's change outlasts is found (`outlasts`). The last is the one that ended last (`newest`)."""
     return f"{CACHE_PREFIX}-last-green/{inputs[:16]}/{python}/{row_place(row_name, held)}"
 
 
@@ -357,16 +357,45 @@ RECORD_TRIES = 4
 
 
 def written(key: str, token: str, body: bytes, tries: int = RECORD_TRIES, until: float | None = None) -> bool:
-    """Whether `body` was PUT at `key`, tried `tries` times while the Worker is unavailable, all within
-    `until` (a `time.monotonic` instant) where one is given, no try begun past it: a record not written
-    leaves the one before it, such as an older green row a red run should have replaced."""
+    """Whether `body` was PUT at `key` (`_taken`)."""
+    return _taken(key, lambda: store(token).put(key, body, until=until), tries, until)
+
+
+def newest(key: str, token: str, body: bytes, at: float, until: float | None = None) -> bool:
+    """Whether the store took `body` at `key` (`_taken`), the last of whose runs it keeps, as that of the run
+    that ended `at`, or holds a later one's. A run is recorded when its task or another (`keep`) comes to it,
+    not in the order runs end: one kept late took the place of a judge's that ended after it, whose stop no
+    plan then found (`stopped_sites`). Put on the condition that the record read, an earlier run's or none,
+    is still there, and read again where another run's came between."""
+    def put() -> None:
+        held = store(token)
+        while True:
+            with held.request("GET", key, until=until) as reply:
+                found = None if reply.body is None else json.loads(reply.body.whole())
+                tags = {name.lower(): value for name, value in reply.headers.items()}
+            if found is not None and found.get("at", 0.0) > at:
+                return
+            condition = {"If-None-Match": "*"} if found is None else {"If-Match": tags["etag"]}
+            try:
+                with held.request("PUT", key, headers=condition, body=body, until=until):
+                    return
+            except r2.Conflict:
+                continue
+
+    return _taken(key, put, RECORD_TRIES, until)
+
+
+def _taken(key: str, put: Callable[[], None], tries: int, until: float | None) -> bool:
+    """Whether the store took what `put` puts at `key`, tried `tries` times while the Worker is unavailable,
+    all within `until` (a `time.monotonic` instant) where one is given, no try begun past it: a record not
+    written leaves the one before it, such as an older green row a red run should have replaced."""
     for attempt in range(tries):
         if attempt:
             if until is not None and time.monotonic() + 2 ** attempt >= until:
                 return False
             time.sleep(2 ** attempt)
         try:
-            store(token).put(key, body, until=until)
+            put()
             return True
         except r2.Unavailable as error:
             print(f"the test cache did not take {key}: {error}", file=sys.stderr)

@@ -128,7 +128,12 @@ def unmarked_field(pipeline: Pipeline) -> str | None:
     (`WORK`), as every Dew before `WorkBalance.CARRIED` read it; else the first the rows arrive holding as the
     Dew that first recorded that rule carried them (`WorkBalance.ARRIVING`), which named none where no
     earlier field survived. None where neither reads one, or the rows hold laid windows."""
-    named, landed = _arriving(pipeline, carry=False), _arriving(pipeline, reading=WorkBalance.ARRIVING)
+    named = _arriving(pipeline, carry=False)
+    # Carried as that Dew carried them, in the columns its packs made (`Pack.columns`), as every Dew before
+    # the rule read them; the inventory `WorkBalance.ARRIVING` took a pack to make is a marked position's
+    # alone (row 21470: an unmarked read of a pack's later field, its first and the field removed, read that
+    # field's segment ids, which no window held).
+    landed = _arriving(pipeline, reading=WorkBalance.ARRIVING, made=False)
     if named.laid or landed.laid:
         return None
     if named.fields and {named.fields[0], *(f"{named.fields[0]}_{part}" for part in WORK)} & landed.held:
@@ -249,7 +254,8 @@ def _agreed(fields: Sequence[str], arrived: Sequence[_Arrived]) -> dict[str, Lay
     return agreed
 
 
-def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBalance.CARRIED) -> _Arrived:
+def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBalance.CARRIED,
+              made: bool = True) -> _Arrived:
     """What the rows arriving at `pipeline`'s batch hold (`_Arrived`): documents a step before it laid out
     (`LaysOutWindows`); else their token fields in the columns their producer made, as every column step
     before the batch leaves them (`_carried`; as they were made, where not `carry`): the last pack's, a memory
@@ -260,8 +266,12 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
     alike (`_agreed`), as the batch stacks their rows together; else the packed source's, else the default's,
     in the columns its source holds (`_source_columns`), by its own name where no one says what those are,
     past the column steps that project it. None in common, or some laid out and some not, reads as no field.
-    An earlier `reading` carries them as it did (`_carried`, `_made`), a join's layouts by their names."""
+    An earlier `reading` carries them as it did (`_carried`), a join's layouts by their names, in the columns
+    its packs made as it took them to (`_made`) where `made`, else as they make them (`Pack.columns`)."""
     stages = _written(pipeline.source, pipeline.stages[:pipeline.batch_at])
+    # The columns a pack makes, a stage's or a packed source's: as the reading took them to (`_made`) where
+    # `made`, else as packs make them.
+    inventory = reading if made else WorkBalance.CARRIED
 
     def carried(fields: Sequence[str], columns: Sequence[str], past: Sequence[Written],
                 layouts: Mapping[str, Layout | None] | None = None) -> _Arrived:
@@ -273,9 +283,9 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
         return _Arrived(laid=True)
     if packs := [(at, stage) for at, stage in enumerate(stages) if isinstance(stage, Pack)]:
         at, pack = packs[-1]
-        return carried(pack.fields, _made(pack, reading), stages[at + 1:])
+        return carried(pack.fields, _made(pack, inventory), stages[at + 1:])
     if nested := children(pipeline):
-        arrived = [_arriving(child, carry=carry, reading=reading) for child in nested]
+        arrived = [_arriving(child, carry=carry, reading=reading, made=made) for child in nested]
         if all(each.laid for each in arrived):
             return _Arrived(laid=True)
         if any(each.laid for each in arrived):
@@ -284,15 +294,25 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
         if not held:  # Where an earlier Dew refused the join (row 21342): the fields' own columns too.
             offered = [(*each.fields, *each.owned) for each in arrived]
             held = [field for field in offered[0] if all(field in names for names in offered)]
-        columns = frozenset.intersection(*(each.held for each in arrived))
-        layouts = _agreed(held, arrived) if reading == WorkBalance.CARRIED else None
-        return carried(sorted(held, key=lambda field: field != TOKEN_FIELDS[0]), sorted(columns), stages,
-                       layouts)
+        columns = sorted(frozenset.intersection(*(each.held for each in arrived)))
+        held = sorted(held, key=lambda field: field != TOKEN_FIELDS[0])
+        if reading != WorkBalance.CARRIED:
+            return carried(held, columns, stages)
+        # After the names their chains read work under, the fields' own columns they all hold, carried
+        # through the join's own stages with them: read where none of those names survives them, no column
+        # holding it and its layouts sharing none (each chain's another's), or the stages removing it, by
+        # the columns of its own layout they all hold alike, else by its size.
+        fields = [*held, *(field for field in arrived[0].owned if field not in held
+                           and all(field in (*each.fields, *each.owned) for each in arrived))]
+        return carried(fields, columns, stages, _agreed(fields, arrived))
     if isinstance(pipeline.source, PackedLayout):
         pack = pipeline.source.packed_layout()[0]
-        return carried(pack.fields, _made(pack, reading), stages)
-    # Columns no one states are not guessed at: the default field, by its own name, its layout unknown.
+        return carried(pack.fields, _made(pack, inventory), stages)
+    # Columns no one states are not guessed at: the default field, by its own name, its layout unknown, past
+    # the column steps that project it; an earlier reading took it by that name as it was made.
     if (columns := _source_columns(pipeline.source)) is None:
+        if reading != WorkBalance.CARRIED:
+            return carried(TOKEN_FIELDS, TOKEN_FIELDS, ())
         return carried(TOKEN_FIELDS, TOKEN_FIELDS, stages, dict.fromkeys(TOKEN_FIELDS))
     return carried(TOKEN_FIELDS, columns, stages)
 

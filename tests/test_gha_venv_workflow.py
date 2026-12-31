@@ -282,7 +282,7 @@ def acted(steps: list[dict], given: dict[str, str], temp: Path, env: dict[str, s
             continue
         output = temp / "output"
         output.write_text("")
-        if "uses" in step:
+        if step.get("uses"):
             name = said(step["with"]["name"])
             sent[name] = {path: Path(path).read_text() for path in glob.glob(said(step["with"]["path"]))}
             output.write_text(f"artifact-id={len(sent)}\n")
@@ -303,7 +303,8 @@ def test_a_bundles_verdicts_are_out_before_its_programs_are_packed_whatever_beca
         tmp_path: Path, tests: str) -> None:
     """The steps of .github/actions/bundle, taken as GitHub takes them, leave the verdicts of the bundle a
     runner claimed first, its tests red or green, before it packs their programs, which may fail or be
-    cut short; a runner that was given none, or whose claim came second, leaves none."""
+    cut short; a runner that was given none, or whose claim came second, leaves none. A bundle that fails
+    whole, as one whose verdicts could not leave does, costs the runner none of its next."""
     steps = yaml.safe_load((ROOT / ".github/actions/bundle/action.yml").read_text())["runs"]["steps"]
     laid(tmp_path, {
         "workflow-tools/shard_task.py": (
@@ -330,6 +331,11 @@ def test_a_bundles_verdicts_are_out_before_its_programs_are_packed_whatever_beca
     assert sent("", "true") == sent("4", "false") == {}
     assert sent("4", "true") == {"test-shard-n-4": ["verdict"]}
     assert "test-shard-n-4" in (tmp_path / "packed-after").read_text()
+    turns = [{**step, "uses": None, "run": "echo turn >> turns; exit 1"} for step in yaml.safe_load(
+        (ROOT / ".github/workflows/train-gha.yml").read_text())["jobs"]["shards-run"]["steps"]
+        if step.get("uses", "").endswith("/actions/bundle")]
+    acted(turns, {}, tmp_path, env)
+    assert len((tmp_path / "turns").read_text().split()) == len(turns) > 1
 
 
 def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next(tmp_path: Path) -> None:

@@ -1014,14 +1014,29 @@ def test_a_balance_reads_packed_rows_work_by_the_names_they_reach_the_batch_hold
     assert balance.balance_rules(chain)["balance_fields"] == WorkBalance.CARRIED
 
 
-def test_a_balanced_memory_read_whose_first_slot_is_missing_deals_its_rows():
+@dataclasses.dataclass(frozen=True)
+class Unpickled(pygrain.MapTransform):
+    """A row held as its pickled bytes, read back: a transform of the element as it is, which a record
+    step of named fields is not."""
+
+    def map(self, element: bytes) -> dict:
+        return pickle.loads(element)
+
+
+@pytest.mark.parametrize("held", ["missing", "bytes"])
+def test_a_balanced_memory_read_whose_first_slot_states_no_columns_deals_its_rows(held):
     """Rows of one document each, unequal, held in memory, the first slot missing, which an indexed read
-    leaves out: the first slot says nothing of the columns, so the balance reads their work along `text` by
-    its own name, dealing each window of steps by those lengths, and a read restored to a position it saved
-    reads on alike (row 21341: the first slot was read as the columns' record, and the read refused)."""
+    leaves out, or every row held as bytes, which a step of the read decodes: the first slot says nothing of
+    the columns, so the balance reads their work along `text` by its own name, its plan's rules stated without
+    reading the first slot as a record of named fields, dealing each window of steps by those lengths, and a
+    read restored to a position it saved reads on alike (row 21341: the first slot was read as the columns'
+    record, and the read refused)."""
     lengths = drawn(32, 3)
-    balanced = Pipeline(Memory([None, *rows(lengths)])).batch(4, balance=WorkBalance(steps=2))
+    read = (Pipeline(Memory([None, *rows(lengths)])) if held == "missing" else Pipeline(
+        Memory([pickle.dumps(each) for each in rows(lengths)])).map(Unpickled()))
+    balanced = read.batch(4, balance=WorkBalance(steps=2))
     assert balance.arriving_work(balanced) == balance.RowWork("text")
+    assert balance.balance_rules(balanced) == {"balance": WorkBalance.DEALING}
     train = opened(balanced)
     whole = steps_of(train, 8)
     assert_dealt(whole, lengths, steps=2)
@@ -1051,14 +1066,36 @@ def test_a_balanced_memory_read_whose_first_slot_is_missing_reads_text_by_the_na
         assert indices(stream, 6) == whole[2:]
 
 
-def test_a_balance_over_memory_bytes_reads_its_work_along_text_by_its_own_name():
-    """Records held in memory as bytes, which a step of their read decodes: the first states no columns, so
-    a balance plans its rows' work along `text` by its own name, its plan's rules stated without the first
-    record read as one of named fields (row 21341: it was, and the plan refused)."""
-    held = Pipeline(Memory([pickle.dumps(each) for each in rows(drawn(8, 3))]))
-    balanced = held.batch(4, balance=WorkBalance(steps=2))
-    assert balance.arriving_work(balanced) == balance.RowWork("text")
-    assert balance.balance_rules(balanced) == {"balance": WorkBalance.DEALING}
+@pytest.mark.parametrize("joined", ["apart", "removed"])
+def test_a_join_whose_chains_lay_text_out_apart_under_one_name_reads_the_text_they_share_by_its_size(joined):
+    """Two chains joined whose rows hold the same columns, `text`, `x_segment_ids` and `x_attention_mask`: one
+    lays its own `text` out in the segment ids and holds another field's mask beside them, the other lays it
+    out in the mask and holds another's segment ids (`apart`). Their work under `x` shares no column of
+    either's layout and no column holds `x`, so the balance reads the `text` both hold, by its size, and
+    deals every row (row 21372's review: the join read its work under `x`, found no layout of it and
+    refused). Two chains laying `text` out alike in `x_segment_ids`, which the join then removes
+    (`removed`), leave `x` nothing too, and are read by their `text` alike (the review of that fix: the
+    fallback was chosen before the join's own stages, and the join refused)."""
+    if joined == "removed":
+        lengths = drawn(16, 6)
+        halves = [Pipeline(Memory(rows(lengths)[at:at + 8])).rename_columns(
+            {"text_segment_ids": "x_segment_ids"}) for at in (0, 8)]
+        balanced = concat(halves).remove_columns("x_segment_ids").batch(4, balance=WorkBalance(steps=2))
+        assert balance.arriving_work(balanced) == balance.RowWork("text", layout=())
+        assert sorted(itertools.chain(*steps_of(opened(balanced), 4))) == list(range(16))
+        return
+    lengths = drawn(16, 5)
+    laid = [np.asarray([1] * length + [0] * (8 - length), np.int32) for length in lengths]
+    segmented = Pipeline(Memory([{**row(index, lengths[index]), "other_attention_mask": np.ones(8, np.int32)}
+                                 for index in range(8)])).rename_columns(
+        {"text_segment_ids": "x_segment_ids", "other_attention_mask": "x_attention_mask"})
+    masked = Pipeline(Memory([{"index": np.asarray(index), "text": np.ones(8, np.int32),
+                               "text_attention_mask": laid[index], "other_segment_ids": np.ones(8, np.int32)}
+                              for index in range(8, 16)])).rename_columns(
+        {"text_attention_mask": "x_attention_mask", "other_segment_ids": "x_segment_ids"})
+    balanced = concat([segmented, masked]).batch(4, balance=WorkBalance(steps=2))
+    assert balance.arriving_work(balanced) == balance.RowWork("text", layout=())
+    assert sorted(itertools.chain(*steps_of(opened(balanced), 4))) == list(range(16))
 
 
 @dataclasses.dataclass(frozen=True)

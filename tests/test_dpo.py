@@ -24,7 +24,7 @@ from dew.distributed.batches import shard_batch
 from dew.layout import coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inspection import Watched
-from dew.nn.moe import sequence_router_moments
+from dew.nn.router_losses import sequence_router_moments
 from dew.objectives.base import Step
 from dew.objectives.lm.objective import LMObjective
 from dew.objectives.rl import DPOObjective, PPOObjective

@@ -93,10 +93,11 @@ class MLPMixer(MixerBase):
         if mixture is not None and not isinstance(mixture, Mixture):
             raise ValueError('MLPMixer mixture is a Mixture, its record, or None')
         if mixture is not None and (mixture.layers is not None or mixture.hash_layers is not None
-                                    or mixture.media_bias or mixture.beside_dense):
+                                    or mixture.media_bias or mixture.beside_dense
+                                    or isinstance(mixture.expert_inputs, tuple)):
             raise ValueError('MLPMixer uses the layer-kind pattern; mixture layers, hash_layers, '
-                             'media_bias and a branch beside a dense feed-forward need a decoder '
-                             'feed-forward slot')
+                             'expert_inputs a layer, media_bias and a branch beside a dense feed-forward '
+                             'need a decoder feed-forward slot')
 
     @property
     def draws_init_std(self) -> bool:

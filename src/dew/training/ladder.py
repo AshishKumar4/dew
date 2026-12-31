@@ -5,8 +5,9 @@ what a place frees of a start's measured schedule (`kept_at`, `priced`, `predict
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -14,13 +15,17 @@ from flax import linen as nn
 
 from dew._records import JSON
 from dew.nn.backbones.layer_names import group_layers
+from dew.nn.kernels import compiling
 from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS
 from dew.objectives.base import head_fused_of, head_tile_of
 from dew.training import keeping
 from dew.training.live_buffers import Fused
-from dew.training.memory import Held, LiveProfile, LiveSet, rung_record
+from dew.training.memory import LIMIT_EXIT, Held, LiveProfile, LiveSet, limit_exited, rung_record, unlimited
 
 if TYPE_CHECKING:
+    import jax
+
+    from dew import newton_schulz
     from dew.objectives.base import Objective
     from dew.training.candidate import Candidate, ProbeCosts
     from dew.training.planning import Probe
@@ -261,29 +266,82 @@ class Lower(Protocol):
 
 
 class Beside:
-    """Steps lowered beside a compile (`FitSearch.beside_start`) by their split and rung, each a deferred
-    result owed to the first ask of its step (`owed`): what its lowering took, or what it raised,
-    which that ask raises and no compile beside it does."""
+    """Steps lowered and optionally compiled beside a search's active compile (`FitSearch.beside_start`,
+    frontier waves), holding each deferred lowering cost (`owed`) and bounded `compiling.Prefetch` pool."""
 
     def __init__(self) -> None:
         self.held: dict[tuple[int, str], Future[ProbeCosts | None]] = {}
+        self.prefetch: compiling.Prefetch[tuple[int, str]] | None = None
+        self.workers: int = 1
 
-    def hold(self, key: tuple[int, str], lower: Callable[[], ProbeCosts | None]) -> bool:
-        """`lower`'s outcome held for the ask of `key`'s step once settled, `lower` reading none held for it;
-        whether it lowered without raising."""
-        held: Future[ProbeCosts | None] = Future()
+    @contextlib.contextmanager
+    def compiling(self, workers: int) -> Iterator[int]:
+        """Open a bounded `compiling.Prefetch` scope if none is active, draining it on exit."""
+        if self.prefetch is not None:
+            yield self.workers
+            return
+        self.workers = max(1, workers)
+        with compiling.Prefetch[tuple[int, str]](
+            self.workers,
+            options_key=lambda lowered, opts: compiling.option_key(lowered, unlimited(opts)),
+            limit_of=lambda opts: (None if opts is None or LIMIT_EXIT not in opts
+                                   else int(opts[LIMIT_EXIT])),
+            limit_hit=limit_exited,
+        ) as prefetch:
+            self.prefetch = prefetch
+            try:
+                yield self.workers
+            finally:
+                self.prefetch = None
+
+    def hold(self, key: tuple[int, str], lower: Callable[[], ProbeCosts | None],
+             *, phase: str = "beside lowering") -> bool:
+        """Speculatively run `lower()` and agree on its outcome across ranks via
+        `_coordination.agreed_outcome`: cancellation (`KeyboardInterrupt`/`SystemExit`) aborts immediately on
+        every rank (`PeerCancelled`), while an ordinary `Exception` is deferred on every rank (`PeerFailure`
+        on peers, original error on the failing rank) with consistent `HEARD` semantics so a later `owed(key)`
+        raises cleanly everywhere."""
+        from dew._coordination import HEARD, agreed_outcome, participants
+
+        error: BaseException | None = None
+        costs: ProbeCosts | None = None
         try:
-            held.set_result(lower())
-        except Exception as error:  # A step lowered ahead of its ask: raised by that ask alone (`owed`).
-            held.set_exception(error)
+            costs = lower()
+        except BaseException as failure:
+            error = failure
+        outcome = agreed_outcome(error, phase=phase, survives=True)
+        held: Future[ProbeCosts | None] = Future()
+        if outcome is None:
+            held.set_result(costs)
+            self.held[key] = held
+            return True
+        vars(outcome)[HEARD] = participants()
+        held.set_exception(outcome)
         self.held[key] = held
-        return held.exception() is None
+        return False
 
     def owed(self, key: tuple[int, str]) -> ProbeCosts | None:
         """What `key`'s step lowered beside a compile owes its first ask, raising what its lowering raised;
         None where none was."""
         held = self.held.pop(key, None)
         return None if held is None else held.result()
+
+    def submit(self, key: tuple[int, str], lowered: jax.stages.Lowered,
+               options: jax.stages.CompilerOptions | None) -> bool:
+        return self.prefetch is not None and self.prefetch.submit(key, lowered, options)
+
+    def seed(self, key: tuple[int, str], lowered: jax.stages.Lowered,
+             options: jax.stages.CompilerOptions | None, attempt: compiling.Attempt) -> None:
+        if self.prefetch is not None:
+            self.prefetch.seed(key, lowered, options, attempt)
+
+    def take(self, key: tuple[int, str], lowered: jax.stages.Lowered,
+             options: jax.stages.CompilerOptions | None) -> compiling.Attempt | None:
+        return None if self.prefetch is None else self.prefetch.take(key, lowered, options)
+
+    def quiesce(self) -> None:
+        if self.prefetch is not None:
+            self.prefetch.quiesce()
 
 
 class Parted(Protocol):
@@ -412,3 +470,70 @@ def unplanned(probes: Sequence[Probe]) -> str:
     return (f"the training step fits no plan of its batch: {said}. Tried "
             f"{'; '.join(probe.named() for probe in probes)}. Shard the state over more devices "
             "(fsdp), train fewer parameters or shorter rows, or use a device with more memory")
+
+
+@dataclasses.dataclass
+class Parting:
+    """Try parting the Newton-Schulz stacks early only if it could cover the miss on every rank.
+    A measured pair replaces the joined-byte estimate. A spectral update can need SVD workspace
+    beyond that estimate, so keep every deferred variant available before refusing a run."""
+    estimate: int
+    gather: Callable[[object], list]
+    deferred: list[Rung] = dataclasses.field(default_factory=list)
+    futile: bool = False
+    sets: tuple[newton_schulz.JoinedSet, ...] = ()
+    """The stacks the step joins (`FitSearch.stacks_agreed`), which say what joining fewer at a time frees."""
+
+    def frees(self, group: int, current: int | None = None) -> int:
+        """What joining `group` stacks at a time frees, where the step joins `current` at a time (all where
+        None, a resumed plan's partial group else), of what the joined stacks hold (`estimate`, a count or a
+        parted rung's measure): the share of the joins' copies a join of `current` holds and one of `group`
+        no more (`JoinedSet.held`), none where it holds as much."""
+        whole = sum(joined.held(None) for joined in self.sets)
+        if not whole:
+            return self.estimate
+        held = [sum(joined.held(at) for joined in self.sets) for at in (current, group)]
+        return max(0, self.estimate * (held[0] - held[1]) // whole)
+
+    def group(self, shortfall: int | None, below: int | None = None) -> int:
+        """The most stacks joined at a time, fewer than `below` (all where None), whose release covers
+        `shortfall`, the most any process fell short by (`gather`), so every process parts alike: the fewest,
+        longest batched products that fit (row 19914: a step parted one stack at a time ran each of its
+        thousands of small products apart); one where none covers it or a process measured no shortfall."""
+        shortfalls = self.gather(shortfall)
+        if any(short is None for short in shortfalls):
+            return 1
+        short = max(shortfalls)
+        most = max((joined.stacks for joined in self.sets), default=1) if below is None else below
+        return next((group for group in range(most - 1, 1, -1) if self.frees(group, below) >= short), 1)
+
+    def after(self, rung: Rung, shortfall: int | None, updating: int | None = None) -> Rung | None:
+        """Only the update's buffers at the peak can shrink when the optimizer parts its stacks: `rung` with
+        them joined as many at a time as cover `shortfall`, fewer than it joins (`group`), deferred where
+        none covers it; none where it joins one at a time, or its run states its group (no joined sets)."""
+        if not self.estimate or rung.ns_group == 1:
+            return None
+        group = self.group(shortfall, rung.ns_group)
+        parted = dataclasses.replace(rung, ns_group=group)
+        frees = self.frees(group, rung.ns_group)
+        frees = frees if updating is None else min(frees, updating)
+        if self.futile or any(self.gather(shortfall is None or shortfall > frees)):
+            self.deferred.append(dataclasses.replace(rung, ns_group=1))
+            return None
+        return parted
+
+    def measured(self, joined: int | None, parted: int | None, current: int | None = None) -> None:
+        """A rung's variant parted one at a time missed by `parted` where the rung, joining `current` stacks
+        at a time (all where None, a resumed plan's partial group else), missed by `joined` at the same split
+        (None where either measured nothing there): what parting freed, the least any process measured, stands
+        in for the count, as all joined would have freed it, by the share of the joins' copies a join of
+        `current` holds (`JoinedSet.held`); none freed on some process makes parting futile; a process that
+        measured nothing leaves both as they were, every process alike."""
+        freed = self.gather(None if joined is None or parted is None else joined - parted)
+        if any(value is None for value in freed):
+            return
+        if any(value <= 0 for value in freed):
+            self.futile = True
+            return
+        whole, held = (sum(joined.held(at) for joined in self.sets) for at in (None, current))
+        self.estimate = min(freed) * whole // held if held else min(freed)

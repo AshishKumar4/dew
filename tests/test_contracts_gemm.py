@@ -27,6 +27,7 @@ from dew.nn import precision
 from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
+from dew.nn.kernels._gemm import converted
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
 from dew.nn.programs import equations
 from dew.nn.sharding import gathered_over, gathered_whole
@@ -1729,7 +1730,7 @@ def test_a_cpu_channel_blocked_convolution_holds_every_order():
 
 
 def test_an_fp8_codes_product_holds_every_order():
-    """`gemm.fp8_codes_product` through Rime's read of the codes on an A100, `linear_tangent` (row
+    """`converted.fp8_codes_product` through Rime's read of the codes on an A100, `linear_tangent` (row
     8548)."""
     (raw,) = normal_draw(8548, (128, 256), scale=1.0)
     matrix = raw.astype(jnp.float8_e4m3fn)
@@ -1738,8 +1739,8 @@ def test_an_fp8_codes_product_holds_every_order():
     (cotangent,) = normal_draw(8554, (64, 128))
 
     def product(rows):
-        return gemm.fp8_codes_product(rows.astype(jnp.float8_e4m3fn), matrix, out_dtype=jnp.float32,
-                                      interpret_on_cpu=True)
+        return converted.fp8_codes_product(rows.astype(jnp.float8_e4m3fn), matrix, out_dtype=jnp.float32,
+                                           interpret_on_cpu=True)
 
     def plain(rows):
         return jax.lax.dot_general(rows.astype(jnp.float8_e4m3fn).astype(jnp.float32),
@@ -2187,8 +2188,10 @@ def test_explicit_sequence_mesh_launches_projections_and_row_kernels():
             )
             return jnp.sum((s + p).astype(jnp.float32))
 
+        # Rime's attention named: the projections and row kernels are this witness's, and a B300's default
+        # attention is cuDNN's, which a host whose cuDNN plans with no device alone lowers.
         with (jax.set_mesh(mesh), generation.assumed(sm),
-              generation.chosen(grouped_matmul="rime")):
+              generation.chosen(grouped_matmul="rime", attention="rime")):
             lowered = jax.jit(
                 lambda ap, bp, x, gu: jax.value_and_grad(step, argnums=(0, 1, 2, 3))(ap, bp, x, gu)
             ).lower(params, bias_params, x_spec, g_spec)
@@ -2294,8 +2297,9 @@ def _assert_explicit_blend_row_splits():
     lanes_spec = PartitionSpec(None, None, "sequence", None)
 
     def blend_fn(ln, mx, rt, tot):
-        assert norm_swiglu.blend_kernel("rime", ln, mx, rt, tot) == "rime"
-        out = norm_swiglu.memory_blend(ln, mx, rt, tot, lambda l_, m_, r_, t_: l_)
+        chosen_b, plan_b = norm_swiglu.blend_kernel("rime", ln, mx, rt, tot)
+        assert chosen_b == "rime", chosen_b
+        out = norm_swiglu.memory_blend(ln, mx, rt, tot, lambda l_, m_, r_, t_: l_, plan=plan_b)
         return jnp.sum(out.astype(jnp.float32)), out
 
     for count in (1, 2):

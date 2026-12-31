@@ -273,14 +273,18 @@ def merged_partitions(entries: Sequence[tuple[tuple[str, ...], ...]],
         *(None if not axes else axes[0] if len(axes) == 1 else axes for axes in common))
 
 
-def named_partitions(operands: Sequence[tuple[jax.Array, Sequence[str | None]]], names: Sequence[str]
+def named_partitions(operands: Sequence[tuple[jax.Array, Sequence[str | None]]], names: Sequence[str], *,
+                     first: bool = False
                      ) -> tuple[jax.sharding.Mesh | jax.sharding.AbstractMesh, tuple[MeshAxes, ...]] | None:
     """Where an Explicit axis places any of `operands`, each an array beside the name of each of its axes'
     dimension (None for an axis no name holds), the mesh and the axes each of `names` is split over as JAX
     places an elementwise result from them (`merged_partitions`, in `names`' order: an axis an earlier name
     holds a later one's no more), an operand of no such dimension leaving it to the others; None elsewhere.
     A walk's rows and channels from its keys, values, documents, parameters and carry, whatever their ranks
-    (`dew._rime.composites.walks`, `dew.nn.kernels.diagonal.channel_plan`)."""
+    (`dew._rime.composites.walks`, `dew.nn.kernels.diagonal.channel_plan`). With `first`, each name split as
+    the first operand splitting its dimension splits it, each axis placing the first name that holds it
+    (`placed_once`), where conflicting splits would stay replicated: the one placement a map lays its
+    operands at, none copied whole to every device (`dew.nn.sharding.row_shards`)."""
     placed = [explicit_placement(jax.typeof(x)) for x, _ in operands]
     mesh = next((each.mesh for each in placed if each is not None), None)
     if mesh is None:
@@ -290,7 +294,10 @@ def named_partitions(operands: Sequence[tuple[jax.Array, Sequence[str | None]]],
         stood = spec_partitions(each.spec, x.ndim) if each is not None else (None,) * x.ndim
         held = dict(zip(dimensions, stood, strict=True))
         entries.append(tuple(mesh_axes(held.get(name)) for name in names))
-    return mesh, spec_partitions(merged_partitions(entries), len(names))
+    if not first:
+        return mesh, spec_partitions(merged_partitions(entries), len(names))
+    return mesh, placed_once([next((axes for axes in held if axes), None)
+                              for held in zip(*entries, strict=True)])
 
 
 def anchor_mesh_scope(

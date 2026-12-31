@@ -23,6 +23,7 @@ from reference_error import (
     FEWEST_SEEDS,
     as_given,
     assert_as_exact,
+    assert_rows_near,
     assert_within_roundings,
     dew_path,
     with_gradients,
@@ -259,6 +260,271 @@ def test_an_attention_whose_positions_share_a_tensor_axis_reads_its_key_validity
     np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(alone, np.float32))
 
 
+def _pulled_back(attended):
+    """`attended(query, key, value, *ids)`'s output beside its pullback of that output to the query, key and
+    value, over the same arguments."""
+    def pulled(*arguments):
+        out, pull = jax.vjp(lambda q, k, v: attended(q, k, v, *arguments[3:]), *arguments[:3])
+        return out, *pull(out)
+
+    return pulled
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("read", ["runs beside cross documents", "packed bits beside its own documents",
+                                  "runs a tensor axis splits by rows", "causal runs beside cross documents",
+                                  "windowed runs beside cross documents"])
+def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read):
+    """An xla attention call whose queries' and keys' positions an Explicit mesh splits over a tensor axis of
+    two beside a sequence axis of one: the keys come whole and the queries keep their split, and so do the
+    ids read at a query, its runs of keys `[B, Q, R, 2]`, its slots and its cross documents' query side, or
+    its packed bits' words `[B, W, Q]` beside its own documents (`attention_parallel.query_axes`), never
+    gathered whole beside the queries each device keeps: a call's documents as `segment_ids` beside the keys'
+    own `key_segment_ids` are its cross documents too, paired before either is placed (here the keys' given
+    whole, so a gather of documents is the queries'); and runs given split by their rows over that tensor
+    axis come to their queries' split, the axis off their rows, never on two dimensions. A causal or windowed
+    cross call of no slots places each query among its document's keys by its rank among the document's
+    queries (`documents.aligned_places`), which reads every query's document of its row: those come whole for
+    the ranks alone, laid back on the queries each device keeps, its runs never gathered. It computes what the
+    call off any mesh does, forward and back."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.telemetry import hlo
+
+    rng = np.random.default_rng(21259)
+    query, key, value = (jnp.asarray(rng.normal(size=(2, 64, 2, 16)), jnp.float32) for _ in range(3))
+    documents = jnp.asarray(np.repeat([[1] * 40 + [2] * 24], 2, axis=0), jnp.int32)
+    places = np.arange(64)
+    starts = np.where(places < 40, 0, 40)
+    runs = jnp.asarray(np.broadcast_to(np.stack([starts, places + 1], -1)[None, :, None], (2, 64, 1, 2)),
+                       jnp.int32)
+    slots = jnp.asarray(np.broadcast_to(places, (2, 64)), jnp.int32)
+    # The same runs packed: bit b of word w whether query q sees key 32 w + b.
+    seen = (places[None, :] >= starts[:, None]) & (places[None, :] <= places[:, None])
+    bits = np.sum(seen.reshape(64, 2, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64), axis=-1)
+    words = jnp.asarray(np.broadcast_to(bits.T.astype(np.uint32).view(np.int32), (2, 2, 64)))
+    packed = read.startswith("packed")
+
+    ranked = read.startswith(("causal", "windowed"))
+
+    def attended(query, key, value, documents, keyed, runs, slots):
+        return attention.scaled_dot_product_attention(
+            query, key, value, segment_ids=documents, key_segment_ids=None if packed else keyed,
+            key_runs=attention_masks.KeyBits(runs) if packed else runs,
+            query_slots=None if packed or ranked else slots, causal=ranked,
+            sliding_window=8 if read.startswith("windowed") else None, implementation="xla")
+
+    pulled = _pulled_back(attended)
+
+    read_runs = words if packed else runs
+    alone = jax.jit(pulled)(query, key, value, documents, documents, read_runs, slots)
+    mesh = Mesh(np.asarray(jax.devices()[:2]).reshape(1, 2), ("sequence", "tensor"),
+                axis_types=(AxisType.Explicit, AxisType.Explicit))
+    positions = ("sequence", "tensor")
+    with jax.set_mesh(mesh):
+        # Every operand's positions split as a step lays them: tokens, documents, runs or words, and slots.
+        split = NamedSharding(mesh, PartitionSpec(None, positions))
+        held = (*(jax.device_put(each, split) for each in (query, key, value, documents)),
+                jax.device_put(documents, NamedSharding(mesh, PartitionSpec())))
+        laid = {"runs a tensor axis splits by rows": NamedSharding(mesh, PartitionSpec("tensor")),
+                "packed bits beside its own documents": NamedSharding(
+                    mesh, PartitionSpec(None, None, positions))}.get(read, split)
+        held = (*held, jax.device_put(read_runs, laid), jax.device_put(slots, split))
+        step = jax.jit(pulled)
+        found = step(*held)
+        (module,) = hlo.compiled_modules(step.lower(*held).compile())
+    for got, expected in zip(found, alone, strict=True):
+        assert_rows_near(got, expected, "query-side ids kept on the queries", scaled=2e-6)
+    assert found[0].sharding.spec[1] == "tensor", found[0].sharding
+    gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
+                if op.opcode.startswith("all-gather")]
+    queries_own = {words.shape} if packed else {runs.shape} if ranked else {runs.shape, documents.shape}
+    assert not queries_own & set(gathered), gathered
+
+
+_EXPLICIT_READS = {"documents every row shares beside each row's bits along data": ("data",),
+                   "causal cross documents along data and sequence beside their runs": ("data", "sequence"),
+                   "windowed places beside documents along sequence": ("sequence",),
+                   "windowed places every row's beside rows along data by their lengths": ("data",)}
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("read", list(_EXPLICIT_READS))
+def test_an_explicit_calls_documents_are_read_on_each_devices_own_rows_as_off_any_mesh(read):
+    """An xla attention call on an Explicit mesh, its ids split as its tokens are or given whole: 64 queries
+    of four rows along data, over documents `[1, K]` every row shares beside each row's own packed bits
+    `[B, W, Q]` (a window of 8 (r + 1) keys behind each query of row r), which each device reads at its own
+    rows, the shared documents laid out to them there (`sharding.row_shards`); 32 queries of one head over 64
+    keys of two rows along data and sequence, causal, of cross documents (`segment_ids` beside
+    `key_segment_ids`, each query's place among its document's keys read off the ids it lays,
+    `attention_masks.spans`) and runs of keys `[B, Q, R, 2]`; a causal window over places `[B, S]` beside
+    documents along sequence; and one over places given whole beside rows along data by their key lengths.
+    A call's key side, its documents, its places and its keys' order without documents, is read whole over
+    the keys at the queries' rows, where its sorts, searches and gathers in document order read along it
+    (`attention_masks._sides_laid`, `_runs`). It computes what the call off any mesh does, forward and
+    back."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(21466)
+    axes = _EXPLICIT_READS[read]
+    rows, queries, keys, heads = ((2, 32, 64, 1) if read.startswith("causal") else
+                                  (4 if axes == ("data",) else 2, 64, 64, 2))
+    query = jnp.asarray(rng.normal(size=(rows, queries, heads, 16)), jnp.float32)
+    key, value = (jnp.asarray(rng.normal(size=(rows, keys, heads, 16)), jnp.float32) for _ in range(2))
+    places = np.arange(keys)
+    key_documents = np.where(places < 40, 1, 2)
+    laid = PartitionSpec("data" if "data" in axes else None, *(("sequence",) if "sequence" in axes else ()))
+    whole = PartitionSpec()
+    named = {"causal": True}
+    if read.startswith("documents"):
+        # Bit b of word w of row r whether query q sees key 32 w + b: its own and the 8 (r + 1) - 1 before.
+        behind = places[:, None] - places[None, :]
+        seen = np.stack([(behind >= 0) & (behind < 8 * (r + 1)) for r in range(rows)])
+        bits = np.sum(seen.reshape(rows, queries, 2, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64),
+                      axis=-1)
+        ids = {"segment_ids": (key_documents[None], whole),
+               "key_runs": (np.swapaxes(bits, 1, 2).astype(np.uint32).view(np.int32), laid)}
+        named = {}
+    elif read.startswith("causal"):
+        query_documents = np.where(np.arange(queries) < 20, 1, 2)
+        first = query_documents == 1
+        bounds = np.stack([np.where(first, 0, 40), np.where(first, 40, keys)], -1)
+        ids = {"segment_ids": (np.broadcast_to(query_documents, (rows, queries)), laid),
+               "key_segment_ids": (np.broadcast_to(key_documents, (rows, keys)), laid),
+               "key_runs": (np.broadcast_to(bounds[None, :, None], (rows, queries, 1, 2)), laid)}
+    elif read.startswith("windowed places beside"):
+        # Places two apart, so a window of eight places holds a query's own key and the three before it.
+        ids = {"segment_ids": (np.broadcast_to(key_documents, (rows, keys)), laid),
+               "query_places": (np.broadcast_to(2 * places, (rows, keys)), laid),
+               "key_places": (np.broadcast_to(2 * places, (rows, keys)), laid)}
+        named["sliding_window"] = 8
+    else:
+        # A window of 16 places past each row's last key still holds a key of it.
+        ids = {"key_value_seq_lengths": (np.asarray([64, 62, 60, 58]), laid),
+               "query_places": (np.broadcast_to(100 + places, (rows, keys)), whole),
+               "key_places": (np.broadcast_to(100 + places, (rows, keys)), whole)}
+        named["sliding_window"] = 16
+    names = tuple(ids)
+
+    def attended(query, key, value, *given):
+        given = dict(zip(names, given, strict=True))
+        if read.startswith("documents"):
+            given["key_runs"] = attention_masks.KeyBits(given["key_runs"])
+        if "query_places" in given:
+            given["places"] = given.pop("query_places"), given.pop("key_places")
+        return attention.scaled_dot_product_attention(query, key, value, **given, **named,
+                                                      implementation="xla")
+
+    pulled = _pulled_back(attended)
+    arrays = tuple(jnp.asarray(each, jnp.int32) for each, _ in ids.values())
+    alone = jax.jit(pulled)(query, key, value, *arrays)
+    mesh = Mesh(np.asarray(jax.devices()[:2 ** len(axes)]).reshape((2,) * len(axes)), axes,
+                axis_types=(AxisType.Explicit,) * len(axes))
+    with jax.set_mesh(mesh):
+        held = (*(jax.device_put(each, NamedSharding(mesh, laid)) for each in (query, key, value)),
+                *(jax.device_put(each, NamedSharding(mesh, spec))
+                  for each, (_, spec) in zip(arrays, ids.values(), strict=True)))
+        found = jax.jit(pulled)(*held)
+    for got, expected in zip(found, alone, strict=True):
+        assert_rows_near(got, expected, read, scaled=2e-6)
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_cross_calls_keys_on_overlapping_axes_are_read_on_each_devices_own_rows_and_queries():
+    """A causal cross call's key spans (`key_spans`) on an Explicit mesh of data, sequence and context, its
+    key documents' rows split over data and sequence and its query documents' queries over sequence and
+    context, and their reads (`dense`, `reads`): its bounds lie at one placement, each axis placing the first
+    dimension that names it (the rows on data and sequence, the queries on the context the rows leave),
+    which every read takes, each device reading its own rows and queries, as the call off any mesh does."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.documents import CrossDocuments
+
+    rng = np.random.default_rng(21481)
+    rows, queries, keys = 4, 8, 16
+    query_documents = jnp.asarray(np.sort(rng.integers(1, 4, (rows, queries)), axis=1), jnp.int32)
+    key_documents = jnp.asarray(np.sort(rng.integers(1, 4, (rows, keys)), axis=1), jnp.int32)
+
+    def read(query_documents, key_documents):
+        spans = attention_masks.key_spans(queries, keys, causal=True, sliding_window=None,
+                                          segment_ids=CrossDocuments(query_documents, key_documents))
+        return attention_masks.dense(spans), attention_masks.reads(spans)
+
+    alone = read(query_documents, key_documents)
+    mesh = jax.make_mesh((2, 2, 2), ("data", "sequence", "context"), (AxisType.Explicit,) * 3)
+    by_query = NamedSharding(mesh, PartitionSpec(None, ("sequence", "context")))
+    by_row = NamedSharding(mesh, PartitionSpec(("data", "sequence"), None))
+    with jax.set_mesh(mesh):
+        placed = jax.device_put(query_documents, by_query), jax.device_put(key_documents, by_row)
+        found = jax.jit(read)(*placed)
+    for got, expected in zip(found, alone, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+        assert got.sharding.is_equivalent_to(
+            NamedSharding(mesh, PartitionSpec(("data", "sequence"), "context")), got.ndim), got.sharding
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("layout", ["groups along data, slots every row's",
+                                    "groups along data and tensor, slots every row's",
+                                    "groups along tensor, slots each row's along data"])
+def test_a_group_table_beside_slots_is_read_on_each_devices_own_rows_and_queries(layout):
+    """An xla attention call of 32 queries over 64 keys on an Explicit mesh of a data axis of two and a tensor
+    axis of two beside a sequence axis of one, its rows split along data and its positions along tensor, its
+    block groups `[B, K]` and query slots (each query's own key, `[1, Q]` every row's or `[B, Q]` each row's)
+    given split otherwise (along data, along data and tensor, along tensor; the slots on the queries or
+    along data). Every id is placed as the queries lie (`attention_parallel._id_placed`) and the call's
+    bounds at one placement of its rows and queries (`attention_masks._query_plan`), so each device reads
+    its own rows' groups at its own queries' slots (`_per_query`) and its own rows' and queries' mask and
+    reads (`_on_shards`): never the group table gathered across data, nor any query-side array gathered
+    across tensor. It computes what the call off any mesh does, forward and back."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.telemetry import hlo
+
+    rng = np.random.default_rng(21383)
+    query = jnp.asarray(rng.normal(size=(4, 32, 2, 16)), jnp.float32)
+    key, value = (jnp.asarray(rng.normal(size=(4, 64, 2, 16)), jnp.float32) for _ in range(2))
+    run = np.arange(64) // 8
+    # Each row's blocks of eight, the odd ones in alternate rows and the even ones in the others.
+    groups = jnp.asarray(np.stack([np.where(run % 2 == row % 2, run, -1) for row in range(4)]), jnp.int32)
+    slots = 32 + jnp.arange(32, dtype=jnp.int32)[None]
+    if layout.endswith("each row's along data"):
+        slots = jnp.broadcast_to(slots, (4, 32))
+
+    def attended(query, key, value, groups, slots):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True, block_groups=groups,
+                                                      query_slots=slots, implementation="xla")
+
+    pulled = _pulled_back(attended)
+
+    alone = jax.jit(pulled)(query, key, value, groups, slots)
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 1, 2), ("data", "sequence", "tensor"),
+                axis_types=(AxisType.Explicit,) * 3)
+    positions = ("sequence", "tensor")
+    grouped, slotted = {
+        "groups along data, slots every row's": (PartitionSpec("data", positions),
+                                                 PartitionSpec(None, positions)),
+        "groups along data and tensor, slots every row's": (PartitionSpec(("data", "tensor")),
+                                                            PartitionSpec(None, positions)),
+        "groups along tensor, slots each row's along data": (PartitionSpec("tensor"), PartitionSpec("data")),
+    }[layout]
+    with jax.set_mesh(mesh):
+        laid = NamedSharding(mesh, PartitionSpec("data", positions))
+        held = (*(jax.device_put(each, laid) for each in (query, key, value)),
+                jax.device_put(groups, NamedSharding(mesh, grouped)),
+                jax.device_put(slots, NamedSharding(mesh, slotted)))
+        step = jax.jit(pulled)
+        found = step(*held)
+        (module,) = hlo.compiled_modules(step.lower(*held).compile())
+    for got, expected in zip(found, alone, strict=True):
+        assert_rows_near(got, expected, layout, scaled=2e-6)
+    assert tuple(found[0].sharding.spec)[:2] == ("data", "tensor"), found[0].sharding
+    gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
+                if op.opcode.startswith("all-gather")]
+    # A query-side array gathered across tensor holds every one of the 32 queries beside its rows.
+    assert groups.shape not in gathered and not [shape for shape in gathered if shape[1:2] == (32,)], gathered
+
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("biased", ["[Q, K] over the data axis", "[K] replicated"])
 @pytest.mark.parametrize("values", ["placed as the keys", "on no mesh"])
@@ -441,7 +707,13 @@ def test_a_quantized_attention_holds_its_reverse_orders():
 
 
 def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
-    pytest.importorskip("qwix")
+    """An int8 quantized model's attention under a zero fill of every logit (`mask_fill`), whose quantized
+    launch runs with Qwix's dispatch suspended (`dew._cache.unintercepted`) and its reverse taken once the
+    model's call returned: the rules its call answered are held within it, so it weighs the hidden values
+    as the unmasked call does, forward and back; and so it does within another provider's module (an int8
+    one Qwix quantizes directly, whose interception stands beside its own), the rules both answer held
+    alike. An fp8 provider's rule is one Rime's quantized attention refuses (`AttentionCase.quantized`)."""
+    qwix = pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
     class Model(nn.Module):
@@ -451,22 +723,36 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
             return attention.scaled_dot_product_attention(
                 zeros, zeros, value, implementation="rime", causal=causal, mask_fill=0.0 if causal else None)
 
-    model = Quantization(dtype="int8").apply(Model())
-    value = jnp.eye(16, dtype=jnp.bfloat16)[None, :, None, :]
-    variables = model.init(jax.random.key(0), value, causal=False)
+    class Around(nn.Module):
+        inner: nn.Module
 
-    def run(*, causal):
-        out, pull = jax.vjp(lambda x: model.apply(variables, x, causal), value)
-        return out, *pull(jnp.ones_like(out).at[:, 1:].set(0))
+        @nn.compact
+        def __call__(self, value, causal):
+            return self.inner(value, causal)
+
+    value = jnp.eye(16, dtype=jnp.bfloat16)[None, :, None, :]
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    int8 = Quantization(dtype="int8").apply(Model())
+
+    def runs(model):
+        variables = model.init(jax.random.key(0), value, causal=False)
+
+        def run(*, causal):
+            out, pull = jax.vjp(lambda x: model.apply(variables, x, causal), value)
+            return out, *pull(jnp.ones_like(out).at[:, 1:].set(0))
+
+        return run(causal=True), run(causal=False)
 
     # Every logit is zero. A zero fill therefore gives exactly the unmasked scores.
-    for actual, expected in zip(run(causal=True), run(causal=False), strict=True):
-        np.testing.assert_array_equal(actual, expected, strict=True)
+    for model in (int8, qwix.quantize_model(Around(int8), qwix.QtProvider([rule]))):
+        filled, unmasked = runs(model)
+        for actual, expected in zip(filled, unmasked, strict=True):
+            np.testing.assert_array_equal(actual, expected, strict=True)
 
 
 def test_a_quantized_attention_step_is_taken_again_with_no_trace():
     """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule) stepped through
-    `dew.jit`: the rule the model's own provider answers within it (`dew.nn.precision.qwix_rule`) is its own,
+    `dew.jit`: the rule the model's own provider answers within it (`dew.nn.qwix_rules.qwix_rule`) is its own,
     never the step's, where Qwix answers none, so the step's program is taken again at the next identical
     call with no trace (`executable_only`)."""
     pytest.importorskip("qwix")
@@ -543,36 +829,48 @@ def _launched(fn, *args) -> list:
             if call.kind == "rime"]
 
 
-def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantization_does():
+@pytest.mark.parametrize("kind", ["QtProvider", "QuantizationProvider"])
+def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantization_does(kind):
     """A model Qwix quantizes directly (`qwix.quantize_model`, which sets none of Dew's quantization
     contexts), its attention on Rime, lowered for an H100: the rule at its call takes it to Rime's quantized
     launch (`attention_quantized.quantizing`) as Dew's own quantization (`Quantization.apply`) does, the two
-    lowering to the same launches, neither the plain model's."""
+    lowering to the same launches, neither the plain model's; the rule, matching Dew's attention alone, is
+    one its provider counts used (`get_unused_rules`); alike under Qwix's base provider, which intercepts its
+    rule queries alone, never JAX's products."""
     qwix = pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
     rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    provider = getattr(qwix, kind)([rule])
     value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
     direct, wrapped, plain = (
         _launched(lambda x, model=model: model.apply({}, x), value)
-        for model in (qwix.quantize_model(_CausalOnValues(), qwix.QtProvider([rule])),
+        for model in (qwix.quantize_model(_CausalOnValues(), provider),
                       Quantization(dtype="int8").apply(_CausalOnValues()), _CausalOnValues()))
     assert direct == wrapped != plain, (direct, wrapped, plain)
+    assert not provider.get_unused_rules()
 
 
-@pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared"])
+@pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared", "declared, Qwix directly",
+                                    "declared, within another provider", "declared plain, within a provider"])
 def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(staged):
-    """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`)
-    whose reverse runs after the model's call returned (`jax.vjp` around it, a remat recomputing its forward
-    there too, a declared derivative's backward pulling it back again, `_DeclaredOnValues`), lowered for an
-    H100: its forward and reverse launch what its call does within the provider (`pulled`), the quantized
-    launch's forward and straight-through reverse, never a plain attention's that a rule asked past its
-    provider takes."""
-    pytest.importorskip("qwix")
+    """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`,
+    or Qwix's own `quantize_model`) whose reverse runs after the model's call returned (`jax.vjp` around it,
+    a remat recomputing its forward there too, a declared derivative's backward pulling it back again once
+    Qwix's interception ended with the call, `_DeclaredOnValues`: the rules its call held,
+    `dew._cache.QWIX_RULES`; its pullback taken within another provider's module, whose rule quantizes
+    nothing, alike), lowered for an H100: its forward and reverse launch what its call does within the
+    provider (`pulled`), the quantized launch's forward and straight-through reverse, never a plain
+    attention's that a rule asked past its provider takes."""
+    qwix = pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
-    model = Quantization(dtype="int8").apply(_DeclaredOnValues() if staged == "declared"
-                                             else _CausalOnValues())
+    declared = _DeclaredOnValues() if staged.startswith("declared") else _CausalOnValues()
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    direct = "Qwix" in staged or "another" in staged
+    model = (declared if "plain" in staged
+             else qwix.quantize_model(declared, qwix.QtProvider([rule])) if direct
+             else Quantization(dtype="int8").apply(declared))
     value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
 
     def past(x, cotangent):
@@ -580,10 +878,35 @@ def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(sta
         _, pullback = jax.vjp(jax.checkpoint(called) if staged == "checkpointed" else called, x)
         return pullback(cotangent)[0]
 
+    taken = past
+    if "another" in staged:
+        class Pulling(nn.Module):
+            # Its pullback of the int8 model taken within its own provider's module.
+            @nn.compact
+            def __call__(self, x, cotangent):
+                return past(x, cotangent)
+
+        none = qwix.QtRule(module_path="^none$", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+        pulling = qwix.quantize_model(Pulling(), qwix.QtProvider([none]))
+        taken = functools.partial(pulling.apply, {})
+    def pulled_plain(x, cotangent):
+        # A plain model's pullback, made outside any provider, taken within an int8 one's module.
+        _, pullback = jax.vjp(functools.partial(model.apply, {}), x)
+
+        class Pulled(nn.Module):
+            @nn.compact
+            def __call__(self, cotangent):
+                return pullback(cotangent)[0]
+
+        return qwix.quantize_model(Pulled(), qwix.QtProvider([rule])).apply({}, cotangent)
+
+    if "plain" in staged:
+        taken = pulled_plain
+
     def within(x, cotangent):
         return model.apply({}, x, cotangent, method=_CausalOnValues.pulled)
 
-    assert _launched(past, value, value) == _launched(within, value, value)
+    assert _launched(taken, value, value) == _launched(within, value, value)
 
 
 def _quantized_attention(**call):
@@ -882,7 +1205,8 @@ def test_a_call_placed_on_a_compile_only_gpu_chooses_its_kernels_for_that_gpu():
     query = jax.ShapeDtypeStruct((1, 64, 4, 64), jnp.bfloat16)
     with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]), generation.routes() as taken:
         assert generation.device_generation() == generation.lowering_generation() == "sm90"
-        assert attention.resolve_implementation("auto", query, query, published=False).kernel == "rime"
+        # An H100's reference (`attention_kernels.REFERENCES`): FlashAttention-3 takes a bf16 call.
+        assert attention.resolve_implementation("auto", query, query, published=False).kernel == "flash"
         assert attention_kernels.cudnn_max_head_dim() == 256
         jax.eval_shape(lambda q: attention.scaled_dot_product_attention(q, q, q), query)
     assert taken and all(route.target == "sm90" for route in taken), taken
@@ -897,30 +1221,143 @@ def _routed(implementation: str, query, key, **facts) -> str:
         return refused.kernel
 
 
-@pytest.mark.parametrize(("target", "dtype", "rows", "queries", "width", "taken"), [
-    ("sm90", jnp.bfloat16, 4, 1024, 128, "rime"), ("sm100", jnp.bfloat16, 8, 2048, 128, "rime"),
-    ("sm80", jnp.bfloat16, 4, 1024, 64, "flash"), ("sm80", jnp.float32, 4, 1024, 64, "rime"),
-    ("sm90", jnp.float32, 4, 1, 128, "rime"),
-], ids=["h100 bf16", "b200 bf16", "a100 bf16", "a100 fp32", "h100 decode"])
-def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_reference(
-        target, dtype, rows, queries, width, taken):
-    """An auto call's route: Rime's launch, but before sm90 (an A100), where Rime's is measured behind
-    FlashAttention-2 (`attention_kernels._attention_preferred`), FlashAttention's where it takes the call
-    (bf16), Rime's where it refuses it (fp32)."""
+@pytest.mark.parametrize(("target", "portable", "dtype", "rows", "queries", "width", "taken"), [
+    ("sm90", False, jnp.bfloat16, 4, 1024, 128, "flash"),
+    ("sm100", False, jnp.bfloat16, 8, 2048, 128, "cudnn"),
+    ("sm103", False, jnp.bfloat16, 2, 8192, 256, "cudnn"),
+    ("sm103", True, jnp.bfloat16, 2, 8192, 256, "rime"),
+    ("sm80", False, jnp.bfloat16, 4, 1024, 64, "flash"), ("sm80", False, jnp.float32, 4, 1024, 64, "rime"),
+    ("sm100", False, jnp.float32, 8, 2048, 128, "rime"), ("sm90", False, jnp.float32, 4, 1, 128, "rime"),
+    ("sm120", False, jnp.bfloat16, 4, 1024, 128, "rime"),
+    ("sm103", False, jnp.bfloat16, 2, 8192, "band", "rime"),
+    ("sm103", False, jnp.bfloat16, 2, 8192, "dense", "cudnn"),
+    ("sm103", False, jnp.bfloat16, 2, 8192, "documents", "rime"),
+], ids=["h100 bf16", "b200 bf16", "b300 bf16", "any b300 bf16", "a100 bf16", "a100 fp32", "b200 fp32",
+        "h100 decode", "sm12x bf16", "b300 band bias", "b300 dense bias", "b300 aligned documents"])
+def test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_where_it_takes_the_call(
+        target, portable, dtype, rows, queries, width, taken):
+    """An auto call's route on a GPU (`attention_kernels.REFERENCES`): the reference Rime's launch
+    is measured behind there where it takes the call, FlashAttention on an A100 and an H100 and cuDNN on a
+    B200 and a B300 (bf16), a bias written out among them; Rime's where it refuses it (fp32), in a program
+    for any GPU of the generation, which holds no cuDNN plan (`portable`), on a generation whose default
+    stays Rime's (sm12x, `attention_kernels.RIME_KEPT`), and for a compact bias (a band of 256 keys a query)
+    or another sequence's documents aligned to their last keys (`CrossDocuments`), which Rime's launch reads
+    as stated and the reference written out `[B, H, Q, K]`; cuDNN named takes those documents still, as that
+    mask."""
+    from dew.nn.documents import CrossDocuments
+
+    operand, width = (width, 128) if width in ("band", "dense", "documents") else (None, width)
     query = jax.ShapeDtypeStruct((rows, queries, 32, width), dtype)
     keys = 4096 if queries == 1 else queries
     key = jax.ShapeDtypeStruct((rows, keys, 8, width), dtype)
     facts = ({"key_value_seq_lengths": jax.ShapeDtypeStruct((rows,), jnp.int32)} if queries == 1
              else {"causal": True})
-    with generation.assumed(target):
+    if operand == "band":
+        facts["bias"] = attention.BandBias(jax.ShapeDtypeStruct((rows, 32, queries, 256), jnp.float32),
+                                           jax.ShapeDtypeStruct((rows, queries), jnp.int32))
+    elif operand == "dense":
+        facts["bias"] = jax.ShapeDtypeStruct((rows, 32, queries, keys), dtype)
+    elif operand == "documents":
+        facts["segment_ids"] = CrossDocuments(*(np.ones((rows, length), np.int32)
+                                                for length in (queries, keys)))
+    with generation.assumed(target, portable=portable):
         assert _routed("auto", query, key, **facts) == taken
+        assert operand != "documents" or _routed("cudnn", query, key, **facts) == "cudnn"
 
 
-def test_a_call_of_values_wider_than_its_query_is_no_fused_kernels_own():
+@pytest.mark.parametrize(("target", "scope"), [("sm90", "forward mode"), ("sm103", "forward mode"),
+                                               ("sm90", "plain")],
+                         ids=["an H100 in forward mode", "a B300 in forward mode", "an H100's plain jvp"])
+def test_a_forward_derivative_of_attention_walks_rimes_key_blocks_where_its_reference_is_reverse_only(
+        target, scope):
+    """A bf16 causal call (one row of 8192 queries, 8 heads of 128) differentiated forward, compiled for an
+    H100 or a B300: within a forward derivative's block (`forward_mode_attention`, an sCM student's JVP)
+    Rime's, its launch walking its keys a block at a time for its value and its tangent, never the reference
+    the call takes outside it (FlashAttention-3, cuDNN); and a plain `jax.jvp` of the H100's FlashAttention,
+    a kernel of a reverse-only rule, its tangent Rime's meaning walked the same way
+    (`attention.forward_differentiable`'s `own_reverse`) where a custom VJP refused it: no compiled value
+    holds the call's `[B, H, Q, K]` scores. Its reverse mode stays FlashAttention's own, its forward and
+    backward launches, no walk of Rime's beside them."""
+    import math
+
+    from kernel_compile import lowered_for
+
+    from dew.telemetry import hlo
+
+    query = jax.ShapeDtypeStruct((1, 8192, 8, 128), jnp.bfloat16)
+    within = attention.forward_mode_attention if scope == "forward mode" else contextlib.nullcontext
+    with generation.assumed(target):
+        assert _routed("auto", query, query, causal=True) == {"sm90": "flash", "sm103": "cudnn"}[target]
+        with within():
+            assert _routed("auto", query, query, causal=True) == ("rime" if scope == "forward mode" else
+                                                                  "flash")
+
+    def attended(q, k, v):
+        return attention.scaled_dot_product_attention(q, k, v, causal=True)
+
+    def tangent(q, k, v):
+        with within():
+            return jax.jvp(attended, (q, k, v), (q, k, v))[1]
+
+    compiled = lowered_for(tangent, (query, query, query), target).compile()
+    scores = 8 * 8192 * 8192
+    held = [tuple(op.proto.shape.dimensions) for module in hlo.compiled_modules(compiled)
+            for op in hlo.instructions(module) if math.prod(op.proto.shape.dimensions) >= scores]
+    assert not held, held
+    if scope == "plain":
+        from jax.extend.mlir import ir
+
+        from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+        def flash_call(operation):
+            if operation.name != "stablehlo.custom_call":
+                return None
+            target = ir.StringAttr(operation.attributes["call_target_name"]).value
+            return target if "flash" in target else None
+
+        def loss(q, k, v):
+            return jnp.sum(attended(q, k, v).astype(jnp.float32))
+
+        forward = lowered_for(attended, (query, query, query), target)
+        trained = lowered_for(jax.grad(loss, argnums=(0, 1, 2)), (query, query, query), target)
+        launched = reached_operations(forward, flash_call)
+        assert launched and len(reached_operations(trained, flash_call)) > len(launched), launched
+        assert not reached_operations(trained, rime_launch), reached_operations(trained, rime_launch)
+
+
+def test_a_b300_calls_cudnn_default_lowers_where_this_hosts_cudnn_plans_and_refuses_elsewhere():
+    """A bf16 causal call on a compile-only B300, whose default is cuDNN's (`REFERENCES`): it lowers
+    on cuDNN where this host's cuDNN plans with no device (`dew._cache.deviceless_cudnn` None), and elsewhere
+    refuses, naming cuDNN and why (`selection.Unlowerable`, row 4616): Rime's launch never lowers in its
+    place."""
+    from kernel_compile import lowered_for
+
+    from dew import _cache
+    from dew.nn.kernels.selection import Unlowerable
+
+    query = jax.ShapeDtypeStruct((2, 1024, 32, 128), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((2, 1024, 8, 128), jnp.bfloat16)
+
+    def attended(q, k, v):
+        return attention.scaled_dot_product_attention(q, k, v, causal=True)
+
+    with generation.routes() as routes:
+        if (why := _cache.deviceless_cudnn()) is None:
+            lowered_for(attended, (query, key, key), "sm103")
+        else:
+            with pytest.raises(Unlowerable) as refused:
+                lowered_for(attended, (query, key, key), "sm103")
+            assert (refused.value.kernel, refused.value.why) == ("cudnn", why), refused.value
+    taken = {route.kernel for route in routes if route.choice == generation.Choice.ATTENTION}
+    assert taken <= {"cudnn"}, routes
+
+
+def test_a_call_of_values_wider_than_its_query_is_no_fixed_scale_kernels_own():
     """A bf16 call on an A100 whose values (128 wide) are wider than its queries and keys (64), as a model
-    of a wider `value_head_dim` makes: no fused kernel takes it, each refusing by its values' width
-    (`attention_kernels.VALUE_WIDTH`, its one head width the one its logits are scaled by), a call naming
-    FlashAttention refused so; its auto route another's (Rime's), which lowers it."""
+    of a wider `value_head_dim` makes: a kernel whose one head width scales its logits refuses it by its
+    values' width (`attention_kernels.VALUE_WIDTH`), a call naming FlashAttention refused so, its auto route
+    another's (Rime's), which lowers it; cuDNN, which takes the query's own scale beside one head width
+    (`attention.one_head_width`), takes it named, on an A100 and an H100 alike."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.selection import KernelRefused
@@ -932,12 +1369,67 @@ def test_a_call_of_values_wider_than_its_query_is_no_fused_kernels_own():
             attention.resolve_implementation("flash", query, query, value=value, causal=True,
                                              published=False)
         assert _routed("auto", query, query, value=value, causal=True) == "rime"
+        assert _routed("cudnn", query, query, value=value, causal=True) == "cudnn"
+    with generation.assumed("sm90"):
+        assert _routed("cudnn", query, query, value=value, causal=True) == "cudnn"
     assert refused.value.first.code == "value_width", refused.value
 
     def attended(q, k, v):
         return attention.scaled_dot_product_attention(q, k, v, causal=True)
 
     lowered_for(attended, (query, query, value), "sm80")
+
+
+@pytest.mark.parametrize("widths", [(64, 128), (128, 64)], ids=["wider values", "narrower values"])
+def test_one_head_width_at_the_querys_scale_is_the_unpadded_attention(widths):
+    """A causal bf16 call of queries and keys of one width and values of another, padded out to one head
+    width at the query's own scale (`attention.one_head_width`, cuDNN's adapter) and run by jax.nn's
+    attention at that scale, the padded value columns cropped: its output and gradients on par with the
+    unpadded call's reference (Check 1), forward and back."""
+    query_width, value_width = widths
+
+    def padded(query, key, value):
+        q, k, v, scale = attention.one_head_width(query, key, value)
+        out = jax.nn.dot_product_attention(q, k, v, scale=scale, is_causal=True, implementation="xla")
+        return out[..., :value.shape[-1]]
+
+    def reference(query, key, value):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True,
+                                                      implementation="reference")
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        q, k = (jax.random.normal(at, (2, 64, 4, query_width), jnp.bfloat16) for at in keys[:2])
+        v, cotangent = (jax.random.normal(at, (2, 64, 4, value_width), jnp.bfloat16) for at in keys[2:])
+        return q, k, v, cotangent
+
+    assert_as_exact(jax.jit(with_gradients(padded)), jax.jit(with_gradients(reference)), draw,
+                    f"one head width of {query_width}-wide queries and {value_width}-wide values",
+                    seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.gpu
+@pytest.mark.generations("sm90")
+def test_a_cudnn_call_of_values_wider_than_its_queries_is_the_unpadded_attention():
+    """An H100's bf16 causal call naming cuDNN, its queries and keys 64 wide and its values 128, as a model
+    of a wider `value_head_dim` makes: cuDNN runs it at one head width and the query's scale
+    (`attention.one_head_width`), its output and gradients on par with the unpadded call's reference
+    (Check 1)."""
+    def cudnn(query, key, value):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True, implementation="cudnn")
+
+    def reference(query, key, value):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True,
+                                                      implementation="reference")
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        q, k = (jax.random.normal(at, (2, 512, 8, 64), jnp.bfloat16) for at in keys[:2])
+        v, cotangent = (jax.random.normal(at, (2, 512, 8, 128), jnp.bfloat16) for at in keys[2:])
+        return q, k, v, cotangent
+
+    assert_as_exact(jax.jit(with_gradients(cudnn)), jax.jit(with_gradients(reference)), draw,
+                    "cuDNN over 64-wide queries and 128-wide values", seeds=FEWEST_SEEDS)
 
 
 def test_a_padded_sliding_call_of_wider_values_takes_a_route_keeping_them():
@@ -991,18 +1483,19 @@ def test_a_mixer_under_a_callers_mask_of_wider_values_takes_a_route_keeping_them
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
 def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
-    """Use bf16 dO at the default and keep the gated fp32 pullback in accurate arithmetic."""
+    """Use bf16 dO at the default and keep the gated fp32 pullback in accurate arithmetic: Rime's launches,
+    named where a reference is these GPUs' default (`attention_kernels.REFERENCES`)."""
     from dew._rime import rows_dispatch
     from dew._rime.composites import common
     from dew.nn.numerics import Numerics
 
     def packed(query, key, value, gate, qw, kw, cos, sin, segments, dout):
-        return _gated_attention("auto", cos, sin, segment_ids=segments, max_segments=17)(
+        return _gated_attention("rime", cos, sin, segment_ids=segments, max_segments=17)(
             query, key, value, gate, qw, kw, dout)
 
     def step(query, key, value):
-        out, pull = jax.vjp(functools.partial(attention.scaled_dot_product_attention, causal=True),
-                            query, key, value)
+        out, pull = jax.vjp(functools.partial(attention.scaled_dot_product_attention, causal=True,
+                                              implementation="rime"), query, key, value)
         return pull(out)
 
     shape = jax.ShapeDtypeStruct
@@ -1066,10 +1559,12 @@ def test_a_launch_rimes_planner_declines_at_its_gpus_facts_is_refused_where_the_
     key = jax.ShapeDtypeStruct((2, 256, 2, 128), jnp.bfloat16)
     small = GpuTarget("sm90", "NVIDIA H100 80GB HBM3", shared_limit=4 * 1024, multiprocessors=132,
                       host_links={})
+    # A capped call, which the H100's reference (FlashAttention-3, `REFERENCES`) takes none of:
+    # Rime's where its planner takes it.
     with generation.assumed("sm90"):
-        assert _routed("auto", query, key, causal=True) == "rime"
+        assert _routed("auto", query, key, causal=True, softcap=30.0) == "rime"
     with generation.assumed(small):
-        assert _routed("auto", query, key, causal=True) != "rime"
+        assert _routed("auto", query, key, causal=True, softcap=30.0) != "rime"
         with pytest.raises(KernelRefused) as refused:
             attention.resolve_implementation("rime", query, key, causal=True, published=False)
     assert refused.value.first.code == "plan", refused.value

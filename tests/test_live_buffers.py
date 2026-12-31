@@ -814,3 +814,165 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
     joined = LiveProfile.of(read_of(plan).intervals(), frozenset())
     assert joined.most == 1888 + 128
     assert joined.frees(lambda op_name, names: "stack" in names) == 0
+
+
+class _GatedNative:
+    """Native HLO module proxy pausing inside `computations()` to witness single-flight `walked_module`."""
+
+    def __init__(self, native, entered, duplicate, release, reads: list[int]) -> None:
+        self._native = native
+        self._entered = entered
+        self._duplicate = duplicate
+        self._release = release
+        self._reads = reads
+
+    def computations(self):
+        self._reads[0] += 1
+        if self._reads[0] >= 2:
+            self._duplicate.set()
+        self._entered.set()
+        self._release.wait(timeout=10.0)
+        return self._native.computations()
+
+    def __getattr__(self, name: str):
+        return getattr(self._native, name)
+
+
+class _GatedCompiled(jax.stages.Compiled):
+    """Compiled wrapper pausing inside `hlo_modules()` or `computations()` without patching `hlo`."""
+
+    def __init__(self, inner: jax.stages.Compiled, *, entered, duplicate, release,
+                 gate_walk: bool = False, fail_once: bool = False) -> None:
+        import threading
+
+        self._inner = inner
+        self._entered = entered
+        self._duplicate = duplicate
+        self._release = release
+        self._gate_walk = gate_walk
+        self._fail_once = fail_once
+        self.watch_second = threading.Event()
+        self.second_joined = threading.Event()
+        self.module_reads = 0
+        self.walk_reads = [0]
+
+    def __hash__(self) -> int:
+        if self.watch_second.is_set():
+            self.second_joined.set()
+        return id(self)
+
+    @property
+    def input_shardings(self):
+        return self._inner.input_shardings
+
+    @property
+    def output_shardings(self):
+        return self._inner.output_shardings
+
+    def runtime_executable(self):
+        outer = self
+        real_exe = self._inner.runtime_executable()
+        assert real_exe is not None
+
+        class _GatedExe:
+            def hlo_modules(self):
+                outer.module_reads += 1
+                if not outer._gate_walk:
+                    if outer.module_reads >= 2:
+                        outer._duplicate.set()
+                    outer._entered.set()
+                    outer._release.wait(timeout=10.0)
+                    if outer._fail_once and outer.module_reads == 1:
+                        raise KeyboardInterrupt("simulated interrupt")
+                mods = real_exe.hlo_modules()
+                if not outer._gate_walk:
+                    return mods
+                return tuple(_GatedNative(mod, outer._entered, outer._duplicate, outer._release,
+                                          outer.walk_reads)
+                             for mod in mods)
+
+        return _GatedExe()
+
+
+def test_modules_held_coalesces_concurrent_reads_and_blocks_post_exit_writes():
+    """Concurrent readers of one executable coalesce onto one `compiled_modules`/`walked_module` call,
+    interrupts settle the shared `Produced` handle so waiters wake and later reads retry cleanly, and
+    workers completing after `modules_held()` exits never repopulate the closed scope."""
+    import concurrent.futures
+    import contextvars
+    import gc
+    import threading
+    import weakref
+
+    compiled = jax.jit(lambda x: x * 2).lower(jnp.ones(4)).compile()
+
+    def _run_concurrent(reader, *, gate_walk: bool) -> tuple:
+        entered, duplicate, release, second_started = (threading.Event() for _ in range(4))
+        gated = _GatedCompiled(compiled, entered=entered, duplicate=duplicate, release=release,
+                               gate_walk=gate_walk)
+
+        def second_call():
+            second_started.set()
+            return reader(gated)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            first_fut = pool.submit(contextvars.copy_context().run, reader, gated)
+            assert entered.wait(timeout=5.0)
+            second_fut = pool.submit(contextvars.copy_context().run, second_call)
+            assert second_started.wait(timeout=5.0)
+            duplicate.wait(timeout=0.05)
+            release.set()
+            return gated, first_fut.result(), second_fut.result()
+
+    with hlo.modules_held():
+        mod_gated, m1, m2 = _run_concurrent(hlo.compiled_modules, gate_walk=False)
+        assert m1 and m1 is m2 and mod_gated.module_reads == 1
+        walk_gated, w1, w2 = _run_concurrent(hlo.walked_module, gate_walk=True)
+        assert w1 is not None and w1 is w2 and walk_gated.walk_reads[0] == 1
+        # Producer interrupt wakes waiting readers and clears in-flight state so a retry succeeds.
+        f_en, f_dup, f_rel = (threading.Event() for _ in range(3))
+        fail_gated = _GatedCompiled(compiled, entered=f_en, duplicate=f_dup, release=f_rel,
+                                    gate_walk=False, fail_once=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(contextvars.copy_context().run, hlo.compiled_modules, fail_gated)
+            assert f_en.wait(timeout=5.0)
+            fail_gated.watch_second.set()
+            f2 = pool.submit(contextvars.copy_context().run, hlo.compiled_modules, fail_gated)
+            assert fail_gated.second_joined.wait(timeout=5.0)
+            f_rel.set()
+            with pytest.raises(KeyboardInterrupt):
+                f1.result()
+            with pytest.raises(KeyboardInterrupt):
+                f2.result()
+        assert hlo.compiled_modules(fail_gated) and fail_gated.module_reads == 2
+
+    late_entered, late_dup, late_release = threading.Event(), threading.Event(), threading.Event()
+    late_gated: _GatedCompiled | None = _GatedCompiled(
+        compiled, entered=late_entered, duplicate=late_dup, release=late_release, gate_walk=True)
+    late_mod_entered, late_mod_dup, late_mod_release = (
+        threading.Event(), threading.Event(), threading.Event())
+    late_mod_gated: _GatedCompiled | None = _GatedCompiled(
+        compiled, entered=late_mod_entered, duplicate=late_mod_dup, release=late_mod_release, gate_walk=False)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        with hlo.modules_held():
+            late_walk_ctx = contextvars.copy_context()
+            late_mod_ctx = contextvars.copy_context()
+            late_after_ctx = contextvars.copy_context()
+            fut_late = pool.submit(late_walk_ctx.run, hlo.walked_module, late_gated)
+            fut_late_mod = pool.submit(late_mod_ctx.run, hlo.compiled_modules, late_mod_gated)
+            assert late_entered.wait(timeout=5.0) and late_mod_entered.wait(timeout=5.0)
+        late_release.set()
+        late_mod_release.set()
+        late_walk, late_mods = fut_late.result(), fut_late_mod.result()
+    assert late_walk is not None and late_mods
+    late_walk_ref = weakref.ref(late_walk)
+    late_exe_ref, late_mod_exe_ref = weakref.ref(late_gated), weakref.ref(late_mod_gated)
+    del late_walk, late_mods, late_gated, late_mod_gated, fut_late, fut_late_mod
+    gc.collect()
+    assert late_walk_ref() is None and late_exe_ref() is None and late_mod_exe_ref() is None
+    after_m1 = late_after_ctx.run(hlo.compiled_modules, compiled)
+    after_m2 = late_after_ctx.run(hlo.compiled_modules, compiled)
+    assert after_m1 and after_m1 is not after_m2
+    after_w1 = late_after_ctx.run(hlo.walked_module, compiled)
+    after_w2 = late_after_ctx.run(hlo.walked_module, compiled)
+    assert after_w1 is not None and after_w2 is not None and after_w1 is not after_w2

@@ -34,6 +34,7 @@ import numpy as np
 from jax.core import eval_jaxpr
 
 from dew._rime import composites, rows_dispatch
+from dew.mesh import spec_axes
 from dew.nn import programs
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.generation import INHERENT, Choice
@@ -43,6 +44,7 @@ from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import rms_statistics, widened
 from dew.nn.sharding import (
     Replicas,
+    explicit_placement,
     explicit_spec,
     manual_map,
     replica_operand,
@@ -218,8 +220,9 @@ def _scores_cotangent(shares: jax.Array, d_shares: jax.Array, *, anchored: bool,
 
 def _stream_pullback(dn_w: jax.Array, stream: jax.Array, sri: jax.Array) -> jax.Array:
     """Pull back `dn_w` through RMS normalization of `stream` given saved inverse RMS `sri`."""
-    stream_dot = sri[:, None] * jnp.mean(dn_w * stream, axis=-1, keepdims=True)
-    return sri[:, None] * dn_w - (stream_dot * (sri[:, None] ** 2)) * stream
+    inv = sri[..., None]
+    stream_dot = inv * jnp.mean(dn_w * stream, axis=-1, keepdims=True)
+    return inv * dn_w - (stream_dot * (inv ** 2)) * stream
 
 
 def _adapted_forward(read: "_Read", dtype, *operands) -> tuple[tuple[jax.Array, jax.Array], tuple]:
@@ -235,19 +238,84 @@ def _adapted_forward(read: "_Read", dtype, *operands) -> tuple[tuple[jax.Array, 
     return (shares, normed), (operands, shares, dots, rms_inv, stream_rms_inv)
 
 
-def over_row_tiles(pull: Callable, rowed, tile: int | None = None):
-    """`pull(rowed) -> (summed, per_row)` over `rowed`, a tree of arrays sharing a leading axis of rows,
+def _zero_like_aval(shape: tuple[int, ...], dtype, aval) -> jax.Array:
+    """Zero array of `shape`/`dtype` preserving `aval`'s Explicit sharding and Manual varying axes."""
+    placed = explicit_placement(aval)
+    if placed is not None and (spec_axes(placed.spec) & set(placed.mesh.explicit_axes)):
+        buf = jnp.zeros(shape, dtype, out_sharding=placed)
+    else:
+        buf = jnp.zeros(shape, dtype)
+    return varying_like(buf, aval)
+
+
+def _scan_tiled_axis(pull: Callable, rowed, init, *, axis: int, rows: int, tile: int, blocks: int,
+                     rem: int, whole):
+    """Scan over non-leading `axis` writing each tile in place (`dynamic_update_slice_in_dim`) into a
+    pre-laid-out buffer so no full-size `moveaxis` transpose copy or tail `concatenate` is allocated. Reuses
+    `whole`'s output shapes when already traced (`tile is None`), or seeds from block 0 when `tile` was given
+    explicitly so nested `jax.make_jaxpr` never runs on outer JVP tracers."""
+    if whole is not None:
+        traced, (summed_shapes, per_row_shapes) = whole
+        summed_n = len(jax.tree.leaves(summed_shapes))
+        per_avals = jax.tree.unflatten(jax.tree.structure(per_row_shapes), traced.out_avals[summed_n:])
+        buf_init = jax.tree.map(
+            lambda each, aval: _zero_like_aval(
+                (*each.shape[:axis], rows, *each.shape[axis + 1:]), each.dtype, aval),
+            per_row_shapes, per_avals)
+        total_init, start_block = init, 0
+    else:
+        first_piece = jax.tree.map(lambda leaf: jax.lax.slice_in_dim(leaf, 0, tile, axis=axis), rowed)
+        summed_0, per_row_0 = pull(first_piece)
+        total_init = summed_0 if init == () else jax.tree.map(jnp.add, init, summed_0)
+        buf_init = jax.tree.map(
+            lambda first: jax.lax.dynamic_update_slice_in_dim(
+                _zero_like_aval((*first.shape[:axis], rows, *first.shape[axis + 1:]),
+                                first.dtype, jax.typeof(first)),
+                first, 0, axis=axis),
+            per_row_0)
+        start_block = 1
+
+    def trip_sliced(carry, block):
+        total_c, out_buf = carry
+        piece = jax.tree.map(
+            lambda leaf: jax.lax.dynamic_slice_in_dim(leaf, block * tile, tile, axis=axis), rowed)
+        summed_i, per_row = pull(piece)
+        out_buf = jax.tree.map(
+            lambda buf, tile_out: jax.lax.dynamic_update_slice_in_dim(
+                buf, tile_out, block * tile, axis=axis),
+            out_buf, per_row)
+        return (jax.tree.map(jnp.add, total_c, summed_i), out_buf), None
+
+    if start_block < blocks:
+        (total, joined), _ = jax.lax.scan(
+            trip_sliced, (total_init, buf_init), jnp.arange(start_block, blocks, dtype=jnp.int32))
+    else:
+        total, joined = total_init, buf_init
+    if not rem:
+        return total, joined
+    full = blocks * tile
+    summed_t, tail_out = pull(jax.tree.map(
+        lambda leaf: jax.lax.slice_in_dim(leaf, full, rows, axis=axis), rowed))
+    joined = jax.tree.map(
+        lambda buf, tile_out: jax.lax.dynamic_update_slice_in_dim(buf, tile_out, full, axis=axis),
+        joined, tail_out)
+    return jax.tree.map(jnp.add, total, summed_t), joined
+
+
+def over_row_tiles(pull: Callable, rowed, tile: int | None = None, *, axis: int = 0,
+                   group_scale: int = 1, zero: tuple[()] | None = None):
+    """`pull(rowed) -> (summed, per_row)` over `rowed`, a tree of arrays sharing a tiled `axis` of rows,
     `tile` rows a trip where given (a grouped read's one group a trip, its rows tiled within it), else as many
-    as hold a trip's working set within its operands' own bytes (`fitting_tile`): one call where they hold
-    every row's (the program the tile was read from, run as traced: `pull` traced once), else a scan over
-    the whole tiles and one call over the rows left. `summed` added over the trips, from zeros varying as
-    its sums do (`sharding.varying_like`: a map's manual axes its operands vary over), and `per_row` (each
-    leaf's leading axis the trip's rows) rejoined over every row: no operand padded, no row held past its
-    trip's."""
-    rows = jax.tree.leaves(rowed)[0].shape[0]
+    as hold a trip's working set within its operands' own bytes (`tiled_rows`, scaled down by `group_scale`
+    when a tile packs multiple sources): one call where they hold every row's (the program the tile was read
+    from, run as traced: `pull` traced once), else a scan over the whole tiles and one call over the rows
+    left. `summed` added over the trips, from `zero` where given (skipping nested tracing so forward-mode JVP
+    traces cleanly) else zeros varying as its sums do (`sharding.varying_like`), and `per_row` (each leaf's
+    `axis` the trip's rows) rejoined over every row: no operand padded, no row held past its trip's."""
+    rows = jax.tree.leaves(rowed)[0].shape[axis]
     if tile is None:
         whole = jax.make_jaxpr(pull, return_shape=True)(rowed)
-        tile = fitting_tile(whole[0], rows, len(jax.tree.leaves(whole[1][0])))
+        tile = tiled_rows(whole[0], rows, len(jax.tree.leaves(whole[1][0])), group_scale=group_scale)
     else:
         whole = None
     if tile >= rows:
@@ -258,26 +326,40 @@ def over_row_tiles(pull: Callable, rowed, tile: int | None = None):
                                   eval_jaxpr(closed.jaxpr, closed.consts, *jax.tree.leaves(rowed)))
     blocks, rem = divmod(rows, tile)
     full = blocks * tile
-    head = jax.tree.map(lambda leaf: leaf[:full].reshape(blocks, tile, *leaf.shape[1:]), rowed)
-    # A sum's type is its trips' alike, the whole call's or a tile's.
-    traced, (summed, _) = whole if whole is not None else jax.make_jaxpr(pull, return_shape=True)(
-        jax.tree.map(lambda leaf: leaf[0], head))
-    avals = jax.tree.unflatten(jax.tree.structure(summed), traced.out_avals[:len(jax.tree.leaves(summed))])
-    zero = jax.tree.map(lambda each, aval: varying_like(jnp.zeros(each.shape, each.dtype), aval),
-                        summed, avals)
+    if zero is not None:
+        init = zero
+    else:
+        traced, (summed, _) = (
+            whole if whole is not None else jax.make_jaxpr(pull, return_shape=True)(
+                jax.tree.map(lambda leaf: jax.lax.slice_in_dim(leaf, 0, tile, axis=axis), rowed)))
+        avals = jax.tree.unflatten(jax.tree.structure(summed),
+                                   traced.out_avals[:len(jax.tree.leaves(summed))])
+        init = jax.tree.map(lambda each, aval: _zero_like_aval(each.shape, each.dtype, aval), summed, avals)
+
+    if axis != 0 or rem != 0:
+        return _scan_tiled_axis(pull, rowed, init, axis=axis, rows=rows, tile=tile, blocks=blocks, rem=rem,
+                                whole=whole)
 
     def trip(total, piece):
-        summed, per_row = pull(piece)
-        return jax.tree.map(jnp.add, total, summed), per_row
+        summed_i, per_row = pull(piece)
+        return jax.tree.map(jnp.add, total, summed_i), per_row
 
-    total, joined = jax.lax.scan(trip, zero, head)
+    head = jax.tree.map(lambda leaf: leaf.reshape(blocks, tile, *leaf.shape[1:]), rowed)
+    total, joined = jax.lax.scan(trip, init, head)
     joined = jax.tree.map(lambda leaf: leaf.reshape(full, *leaf.shape[2:]), joined)
-    if not rem:
-        return total, joined
-    summed, per_row = pull(jax.tree.map(lambda leaf: leaf[full:], rowed))
-    return (jax.tree.map(jnp.add, total, summed),
-            jax.tree.map(lambda head_rows, tail_rows: jnp.concatenate([head_rows, tail_rows], axis=0),
-                         joined, per_row))
+    return total, joined
+
+
+def tiled_rows(traced: jcore.Jaxpr, rows: int, summed: int, *, group_scale: int = 1) -> int:
+    """Row count per tile from `fitting_tile`, scaled down by `group_scale` for multi-source groups and
+    snapped to an exact divisor of `rows` in `[tile // 2, tile]` when one exists so no tail `concatenate`
+    copy or duplicate tail program is emitted."""
+    tile = max(1, fitting_tile(traced, rows, summed) // group_scale)
+    if tile < rows and rows % tile:
+        even = next((cand for cand in range(tile, max(1, tile // 2) - 1, -1) if rows % cand == 0), None)
+        if even is not None:
+            tile = even
+    return tile
 
 
 def fitting_tile(traced: jcore.Jaxpr, rows: int, summed: int) -> int:
@@ -307,26 +389,62 @@ def cast_source_bar(source, dv: jax.Array):
 
 
 def knot_mix(weights: jax.Array, table: jax.Array) -> jax.Array:
-    """Mix `table`'s few knot rows (`[knots, D]`) by per-row `weights` (`[rows, knots]`) elementwise so XLA
-    fuses the sum into its consumer instead of launching a tiny-K `[rows, knots] @ [knots, D]` GEMM and
-    materializing a wide `[rows, D]` panel."""
-    return functools.reduce(jnp.add, (weights[:, knot:knot + 1] * table[knot][None, :]
-                                      for knot in range(table.shape[0])))
+    """Mix `table`'s few leading knot rows (`[knots, *tail]`) by `weights` (`[*lead, knots]`) elementwise
+    so XLA fuses the sum into its consumer instead of launching a tiny-K GEMM or flattening Explicit
+    leading/trailing shardings (`*lead`, `*tail` preserved verbatim)."""
+    lead_pad = (None,) * (weights.ndim - 1)
+    tail_pad = (None,) * (table.ndim - 1)
+    return functools.reduce(
+        jnp.add,
+        (weights[(..., knot, *tail_pad)] * table[knot][lead_pad] for knot in range(table.shape[0])),
+    )
 
 
-def _adapted_tile_pullback(
-    sources: Sequence, w_c: jax.Array, queries: jax.Array, starts: jax.Array,
+def score_source_cotangent(
+    dv: jax.Array, v_c: jax.Array, q_rows: jax.Array, cd_c: jax.Array, cr_c: jax.Array,
+    slot: int, q_acc: jax.Array | None, *, need_q_acc: bool,
+) -> tuple[jax.Array, jax.Array | None]:
+    """Add per-source scoring contribution `c_dot * q_rows + c_rms * v_c` to `dv` and accumulate
+    `q_acc += c_dot * v_c` before updating `dv` so `v_c` and `q_acc` do not stay live beside a separate
+    `dv_score` buffer; shared by `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
+    c_dot = cd_c[..., slot:slot + 1]
+    if need_q_acc:
+        term = c_dot * v_c
+        q_acc = term if q_acc is None else q_acc + term
+    return dv + c_dot * q_rows + cr_c[..., slot:slot + 1] * v_c, q_acc
+
+
+def contract_query_cotangents(
+    q_acc: jax.Array | None, w_c: jax.Array, queries: jax.Array, *, wide,
+    need_q: bool, need_w: bool, grouped: bool = False,
+) -> tuple[jax.Array | None, jax.Array | None]:
+    """Contract accumulated scoring cotangent `q_acc` (`[tile, width]`) into `(q_bar, w_bar)` for grouped
+    (`sum(q_acc, axis=0)`) or per-token (`w_c.T @ q_acc` and `q_acc @ queries.T`) modes; shared by
+    `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
+    width = queries.shape[-1]
+    if grouped:
+        q_bar = (None if not need_q else
+                 jnp.zeros((width,), wide) if q_acc is None else jnp.sum(q_acc, axis=0))
+        return q_bar, None
+    q_bar = (None if not need_q else
+             jnp.zeros_like(queries) if q_acc is None
+             else jnp.matmul(w_c.T, q_acc, preferred_element_type=wide))
+    w_bar = (None if not need_w else
+             jnp.zeros_like(w_c) if q_acc is None
+             else jnp.matmul(q_acc, queries.T, preferred_element_type=wide))
+    return q_bar, w_bar
+
+
+def _adapted_tile_body(
+    sources: Sequence, q_rows: jax.Array, starts: jax.Array,
     cd_c: jax.Array, cr_c: jax.Array, dn_c: jax.Array, sri_c: jax.Array, *,
-    per: int, width: int, factored_q: bool, weighed: bool, wide, pre: int = 0,
-) -> tuple[tuple, jax.Array, jax.Array | None, jax.Array]:
-    """The RMSNorm and factored-query pullback of `_adapted_pulled` over `sources`' rows, every row at once
-    or a trip's (`over_row_tiles`) (rows 18759, 18794, 18901)."""
+    wide, pre: int = 0,
+) -> tuple[tuple, jax.Array | None, jax.Array]:
+    """Shared tile pullback body for `_adapted_pulled` over 2D `[tile, D]` or 3D `[groups, tile, D]` tiles."""
     dn_w = jnp.asarray(dn_c, wide)
     stream_c = _weighed([starts[0, pos] for pos in range(len(sources))],
                         (wide_source(src, wide) for src in sources))
     d_stream = _stream_pullback(dn_w, stream_c, sri_c)
-    q_mix = w_c @ queries if factored_q else None
-    q_rows = _expanded_rows(per, q_mix) if q_mix is not None else knot_mix(w_c, queries)
     out_sources = []
     st_parts: list[jax.Array] = []
     q_acc: jax.Array | None = None
@@ -335,36 +453,22 @@ def _adapted_tile_pullback(
         st_parts.append(jnp.sum(d_stream * v_c))
         dv = starts[0, pos] * d_stream
         if pos >= pre:
-            t_idx = pos - pre
-            c_dot = cd_c[:, t_idx:t_idx + 1]
-            term = c_dot * v_c
-            q_acc = term if q_acc is None else q_acc + term
-            dv = dv + c_dot * q_rows + cr_c[:, t_idx:t_idx + 1] * v_c
+            dv, q_acc = score_source_cotangent(
+                dv, v_c, q_rows, cd_c, cr_c, pos - pre, q_acc, need_q_acc=True)
         out_sources.append(cast_source_bar(src, dv))
-    if q_mix is not None:
-        d_q_mix = (jnp.zeros_like(q_mix) if q_acc is None
-                   else jnp.sum(q_acc.reshape(w_c.shape[0], per, width), axis=1))
-        q_bar = w_c.T @ d_q_mix
-        w_bar = d_q_mix @ queries.T if weighed else None
-    else:
-        q_bar = (jnp.zeros_like(queries) if q_acc is None
-                 else jnp.matmul(w_c.T, q_acc, preferred_element_type=wide))
-        w_bar = (None if not weighed else
-                 jnp.zeros_like(w_c) if q_acc is None
-                 else jnp.matmul(q_acc, queries.T, preferred_element_type=wide))
-    return tuple(out_sources), q_bar, w_bar, jnp.stack(st_parts)
+    return tuple(out_sources), q_acc, jnp.stack(st_parts)
 
 
 def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
-    """Analytical XLA/tensor-core pullback of `adapter_inputs` (rows 18759, 18794, 18901): one pullback
-    body over the tokens a tile at a time (`over_row_tiles`, `fitting_tile`), its tail directly, no operand
-    padded."""
+    """Analytical XLA/tensor-core pullback of `adapter_inputs` (rows 18759, 18794, 18901): tiles per-token,
+    1D global, and batch-row modes via `over_row_tiles` (`fitting_tile`) without repeating mixed queries."""
     operands, shares, dots, rms_inv, stream_rms_inv = saved
     sources, weights, queries, starts, bias, known, valid, fixed_scores = operands
     d_shares, d_normed = cotangent
     wide = queries.dtype
     rows_a, knots = weights.shape
     width = read.width
+    total_rows = rows_a * read.per
     inv_sqrt_d = jnp.asarray(width ** -0.5, wide) if read.scaled else jnp.asarray(1.0, wide)
     d_scores = _scores_cotangent(shares, d_shares, anchored=read.anchored, valid=valid, n=read.n, wide=wide)
     pre = 0 if fixed_scores is None else fixed_scores.shape[-1]
@@ -377,24 +481,60 @@ def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
         coeff_dot = d_tail * inv_sqrt_d * rms_inv
         coeff_rms = -d_tail * inv_sqrt_d * dots * (rms_inv ** 3) / jnp.asarray(width, wide)
     else:
-        coeff_dot = coeff_rms = jnp.zeros((rows_a * read.per, 0), wide)
+        coeff_dot = coeff_rms = jnp.zeros((total_rows, 0), wide)
     weighed = any(index in live for index in _leaf_places(operands)[1])
-    pulled = functools.partial(_adapted_tile_pullback, queries=queries, starts=starts, width=width,
-                               weighed=weighed, wide=wide, pre=pre)
-    if read.per > 1 or rows_a <= knots:
-        # Each weight row a group's (or no more tokens than knots): the queries mixed once a group.
-        source_bars, queries_bar, w_bar_core, starts_bar = pulled(
-            sources, weights, cd_c=coeff_dot, cr_c=coeff_rms, dn_c=d_normed, sri_c=stream_rms_inv,
-            per=read.per, factored_q=True)
-    else:
-        def pull(rowed):
+    if read.per == 1 and rows_a > knots:
+        def pull_tok(rowed):
             tile_sources, w_c, cd_c, cr_c, dn_c, sri_c = rowed
-            out_s, q_part, w_part, st_part = pulled(tile_sources, w_c, cd_c=cd_c, cr_c=cr_c, dn_c=dn_c,
-                                                    sri_c=sri_c, per=1, factored_q=False)
+            out_s, q_acc, st_part = _adapted_tile_body(
+                tile_sources, knot_mix(w_c, queries), starts, cd_c, cr_c, dn_c, sri_c, wide=wide, pre=pre)
+            q_part, w_part = contract_query_cotangents(
+                q_acc, w_c, queries, wide=wide, need_q=True, need_w=weighed, grouped=False)
+            assert q_part is not None
             return (q_part, st_part), (out_s, w_part)
 
         (queries_bar, starts_bar), (source_bars, w_bar_core) = over_row_tiles(
-            pull, (tuple(sources), weights, coeff_dot, coeff_rms, d_normed, stream_rms_inv))
+            pull_tok, (tuple(sources), weights, coeff_dot, coeff_rms, d_normed, stream_rms_inv))
+    else:
+        q_mix = jnp.matmul(weights, queries, preferred_element_type=wide)
+        if rows_a == 1:
+            def pull_1d(rowed):
+                tile_sources, cd_c, cr_c, dn_c, sri_c = rowed
+                out_s, q_acc, st_part = _adapted_tile_body(
+                    tile_sources, q_mix, starts, cd_c, cr_c, dn_c, sri_c, wide=wide, pre=pre)
+                d_q_part = (jnp.zeros((1, width), wide) if q_acc is None
+                            else jnp.sum(q_acc, axis=0, keepdims=True))
+                return (d_q_part, st_part), out_s
+
+            (d_q_mix, starts_bar), source_bars = over_row_tiles(
+                pull_1d, (tuple(sources), coeff_dot, coeff_rms, d_normed, stream_rms_inv))
+        elif read.per > 1:
+            q_batch = q_mix[:, None, :]
+
+            def pull_batch(rowed):
+                tile_sources, cd_c, cr_c, dn_c, sri_c = rowed
+                out_s, q_acc, st_part = _adapted_tile_body(
+                    tile_sources, q_batch, starts, cd_c, cr_c, dn_c, sri_c, wide=wide, pre=pre)
+                d_q_part = (jnp.zeros((rows_a, width), wide) if q_acc is None
+                            else jnp.sum(q_acc, axis=1))
+                return (d_q_part, st_part), out_s
+
+            batched_srcs = tuple(_reshape_source(src, (rows_a, read.per, width)) for src in sources)
+            rowed_batch = (
+                batched_srcs,
+                coeff_dot.reshape(rows_a, read.per, tail_n),
+                coeff_rms.reshape(rows_a, read.per, tail_n),
+                d_normed.reshape(rows_a, read.per, width),
+                stream_rms_inv.reshape(rows_a, read.per),
+            )
+            (d_q_mix, starts_bar), source_bars_b = over_row_tiles(pull_batch, rowed_batch, axis=1)
+            source_bars = tuple(_reshape_source(src, (total_rows, width)) for src in source_bars_b)
+        else:
+            source_bars, q_acc, starts_bar = _adapted_tile_body(
+                sources, q_mix, starts, coeff_dot, coeff_rms, d_normed, stream_rms_inv, wide=wide, pre=pre)
+            d_q_mix = jnp.zeros((rows_a, width), wide) if q_acc is None else q_acc
+        queries_bar = jnp.matmul(weights.T, d_q_mix, preferred_element_type=wide)
+        w_bar_core = jnp.matmul(d_q_mix, queries.T, preferred_element_type=wide) if weighed else None
     weights_bar = (w_bar_core + (0 if known is None else d_scores_grouped @ known.T)
                    if w_bar_core is not None else jnp.zeros_like(weights))
     starts_out = starts_bar.reshape(1, read.n)
@@ -542,12 +682,7 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
         rows_of = place(*lead, None)
         tables = [replica_operand(table) for table in operands[2 + rowed:]]
         rowed_ops = operands[2:2 + rowed]
-        if given is not None and rowed:
-            target_sharding = jax.sharding.NamedSharding(given.mesh, rows_of)
-            rowed_ops = tuple(
-                op if (op is None or (spec := explicit_spec(op)) is None or spec.spec == rows_of)
-                else jax.sharding.reshard(op, target_sharding)
-                for op in rowed_ops)
+
         def own(*held):
             # Each table of copies its device's own copy, every other operand as the map hands it.
             return read(*held[:2 + rowed], *(local(table) for (_, _, local), table
@@ -638,25 +773,23 @@ def _expanded(read: _Read, values: jax.Array) -> jax.Array:
     return _expanded_rows(read.per, values)
 
 
-def _weighed_normed(values: Sequence[jax.Array], starts, inverse: jax.Array, wide,
-                    dtype=None) -> jax.Array:
-    """Apply inverse RMS `inverse` through each source's start weight `start * inverse` and sum in `wide`,
-    optionally rounding once to `dtype`: the one canonical evaluation shared by forward `_normalized_stream`
-    and pullback recomputation (`adapted_read._shift_tile_pullback`)."""
-    normed = _weighed([jnp.asarray(start, wide) * inverse for start in starts], values)
+def normalized_stream_tile(stream: jax.Array, inverse: jax.Array, dtype=None) -> jax.Array:
+    """Apply inverse RMS `inverse` (`[..., 1]`) to `stream` in its wide dtype, optionally rounding once to
+    `dtype`: the one canonical normalization shared by `_factored_tile`, `_normalized_stream`, and
+    `adapted_read._shift_adapter_tile` so forward and custom-VJP recomputation round identically even under
+    cancelling source terms."""
+    normed = stream * inverse
     return normed if dtype is None else normed.astype(dtype)
 
 
 def _normalized_stream(values: Sequence[jax.Array], starts, eps: float, wide, dtype=None
                        ) -> tuple[jax.Array, jax.Array]:
     """The stream `Σ_s ω_s v_s`, its starts `ω_s` in `wide` and each term promoted as its source's dtype
-    and `wide` promote, RMS-normalized and optionally rounded once to `dtype`, beside its inverse RMS
-    `[...]`. The inverse weighs each start, so no wide `[R, D]` stream is held across the RMS reduction and
-    the cast. The one normalization of a read's meaning (`_factored_read`) and of its portable form
-    (`portable_departure`), rows 17781 and 18792."""
+    and `wide` promote, RMS-normalized (`normalized_stream_tile`) and optionally rounded once to `dtype`,
+    beside its inverse RMS `[...]`."""
     stream = _weighed([jnp.asarray(start, wide) for start in starts], values)
     inverse = rms_statistics(stream, eps)[1]
-    return _weighed_normed(values, starts, inverse, wide, dtype=dtype), inverse[..., 0]
+    return normalized_stream_tile(stream, inverse, dtype=dtype), inverse[..., 0]
 
 
 def _shares_from_scores(scores: jax.Array, *, anchored: bool, valid: jax.Array | None, wide) -> jax.Array:
@@ -704,18 +837,40 @@ def _ranked_mixer(at_w: jax.Array, wide, device_rows: int) -> Callable[[jax.Arra
     return lambda table: _knots_mixed(at_w, table.astype(wide), device_rows)
 
 
-def _chunked_source_dot(source, q_wide: jax.Array, w_wide: jax.Array, wide) -> jax.Array:
-    """Compute `sum_r (v @ q_wide.T)[t, r] * w_wide[t, r]` in `wide` precision over the tokens a tile at a
-    time (`over_row_tiles`, `fitting_tile`), its tail directly, no operand padded (row 18794): a narrow
-    source is widened a trip at a time, never whole beyond what its operands hold."""
-    def dot_rows(rowed):
-        piece, w_c = rowed
-        v_c = wide_source(piece, wide)
-        return (), jnp.sum(jnp.einsum("td,rd->tr", v_c, q_wide, preferred_element_type=wide) * w_c, axis=-1)
+def _reshape_source(source, shape: tuple[int, ...]):
+    """Reshape a source (or a `Partial`'s `state` and `anchor`) to `shape`."""
+    if isinstance(source, Partial):
+        return Partial(source.state.reshape(shape), source.anchor.reshape(shape))
+    return source.reshape(shape)
 
-    if not isinstance(source, Partial) and source.dtype == wide:
-        return dot_rows((source, w_wide))[1]
-    return over_row_tiles(dot_rows, (source, w_wide))[1]
+
+def _factored_tile(
+    tile_sources: Sequence, q_rows: jax.Array | None, starts, *,
+    score_from: int, norm_eps: float, wide, dtype,
+) -> tuple:
+    """Single-pass tile evaluator for `_factored_read`: reads each source once to score `pos >= score_from`
+    against `q_rows` (`dots` and `rms_inv`) before updating `stream_c` (freeing each widened source early),
+    then normalizes `stream_c` once when `starts is not None`."""
+    dots_t: list[jax.Array] = []
+    rms_t: list[jax.Array] = []
+    stream_c: jax.Array | None = None
+    for pos, src in enumerate(tile_sources):
+        v_c = wide_source(src, wide)
+        if pos >= score_from:
+            assert q_rows is not None
+            dots_t.append(jnp.sum(v_c * q_rows, axis=-1))
+            rms_t.append(rms_statistics(v_c, norm_eps)[1][..., 0])
+        if starts is not None:
+            term = jnp.asarray(starts[pos], wide) * v_c
+            stream_c = term if stream_c is None else stream_c + term
+    out_dots = jnp.stack(dots_t, axis=-1) if dots_t else None
+    out_rms = jnp.stack(rms_t, axis=-1) if rms_t else None
+    if starts is None:
+        return out_dots, out_rms
+    assert stream_c is not None
+    inv = rms_statistics(stream_c, norm_eps)[1]
+    normed = normalized_stream_tile(stream_c, inv, dtype=dtype)
+    return out_dots, out_rms, normed, inv[..., 0]
 
 
 def _factored_read(
@@ -723,52 +878,82 @@ def _factored_read(
     starts=None, known: jax.Array | None, valid: jax.Array | None, norm_eps: float,
     scaled: bool, anchored: bool, dtype=None, fixed_scores: jax.Array | None = None, device_rows: int,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array, jax.Array | None]:
-    """Single factored scoring and stream-normalization computation shared by `_adapted_forward`,
+    """Single-pass tiled scoring and stream-normalization computation shared by `_adapted_forward`,
     `_adapted_reference`, and `_factored_shares` (rows 18759, 18792, 18794): mixes `[R_a, r] @ [r, D]` once
-    whenever each weight row serves multiple tokens (`per > 1`) or `R_a <= r` (emitting zero token-rowed
-    products), and chunks `[R, D] @ [D, r]` (`_chunked_source_dot`) for per-token weights (`per == 1`,
-    `R_a > r`) so narrow sources never materialize full `[R, D]` FP32 conversions. Its stream is
-    `_normalized_stream`'s."""
-    first_dtype = sources[0].state.dtype if isinstance(sources[0], Partial) else sources[0].dtype
-    wide = jnp.result_type(first_dtype, queries.dtype, jnp.float32)
+    whenever each weight row serves multiple tokens (`per > 1`) or `R_a <= r`, and fuses per-token
+    `knot_mix(w_c, q_wide)` elementwise inside one `over_row_tiles` pass (`_factored_tile`) so each source
+    is read once per tile for dots, RMS, and normalized stream with zero per-source scan loops or padded
+    tiny-N score GEMMs."""
+    first_leaf = sources[0].state if isinstance(sources[0], Partial) else sources[0]
+    wide = jnp.result_type(first_leaf.dtype, queries.dtype, jnp.float32)
     rows_a, knots = weights.shape
-    width = queries.shape[-1]
+    total_rows, width = first_leaf.shape
     w_wide, q_wide = weights.astype(wide), queries.astype(wide)
     inv_sqrt_d = jnp.asarray(width ** -0.5, wide) if scaled else jnp.asarray(1.0, wide)
     pre = 0 if fixed_scores is None else fixed_scores.shape[-1]
-    whole_sources = [_whole(s) for s in sources] if (per > 1 or rows_a <= knots) else None
-    rest = sources[pre:]
-    if rest:
-        if whole_sources is not None:
-            rest_whole = whole_sources[pre:]
-            q_mix = _knots_mixed(w_wide, q_wide, device_rows)
-            dots_list = [
-                jnp.sum(v.reshape(rows_a, per, width) * q_mix[:, None, :], axis=-1).reshape(-1)
-                for v in rest_whole
-            ]
-            rms_list = [rms_statistics(v, norm_eps)[1][..., 0] for v in rest_whole]
+    need_scores = pre < len(sources)
+    active = tuple(sources) if starts is not None else tuple(sources[pre:])
+    score_from = pre if starts is not None else 0
+
+    if not need_scores and starts is None:
+        dots_out, rms_out, normed, stream_rms_inv = None, None, None, None
+    elif per == 1 and rows_a > knots:
+        def pull_tok(rowed):
+            tile_sources, w_c = rowed if need_scores else (rowed, None)
+            q_rows = None if w_c is None else knot_mix(w_c, q_wide)
+            return (), _factored_tile(tile_sources, q_rows, starts, score_from=score_from,
+                                      norm_eps=norm_eps, wide=wide, dtype=dtype)
+
+        rowed_tok = (active, w_wide) if need_scores else active
+        _, packed = over_row_tiles(pull_tok, rowed_tok, zero=())
+        dots_out, rms_out, normed, stream_rms_inv = (
+            (*packed, None, None) if starts is None else packed)
+    else:
+        q_mix = _knots_mixed(w_wide, q_wide, device_rows) if need_scores else None
+        if rows_a == 1:
+            def pull_1d(tile_sources):
+                return (), _factored_tile(tile_sources, q_mix, starts, score_from=score_from,
+                                          norm_eps=norm_eps, wide=wide, dtype=dtype)
+
+            _, packed = over_row_tiles(pull_1d, active, zero=())
+            dots_out, rms_out, normed, stream_rms_inv = (
+                (*packed, None, None) if starts is None else packed)
+        elif per > 1:
+            q_batch = None if q_mix is None else q_mix[:, None, :]
+            batched = tuple(_reshape_source(src, (rows_a, per, width)) for src in active)
+
+            def pull_batch(tile_sources):
+                return (), _factored_tile(tile_sources, q_batch, starts, score_from=score_from,
+                                          norm_eps=norm_eps, wide=wide, dtype=dtype)
+
+            _, packed = over_row_tiles(pull_batch, batched, axis=1, zero=())
+            dots_b, rms_b, normed_b, sri_b = (*packed, None, None) if starts is None else packed
+            dots_out = None if dots_b is None else dots_b.reshape(total_rows, -1)
+            rms_out = None if rms_b is None else rms_b.reshape(total_rows, -1)
+            normed = None if normed_b is None else normed_b.reshape(total_rows, width)
+            stream_rms_inv = None if sri_b is None else sri_b.reshape(total_rows)
         else:
-            dots_list = [_chunked_source_dot(s, q_wide, w_wide, wide) for s in rest]
-            rms_list = [rms_statistics(_whole(s), norm_eps)[1][..., 0] for s in rest]
-        dots, rms_inv = jnp.stack(dots_list, axis=-1), jnp.stack(rms_list, axis=-1)
+            packed = _factored_tile(active, q_mix, starts, score_from=score_from,
+                                    norm_eps=norm_eps, wide=wide, dtype=dtype)
+            dots_out, rms_out, normed, stream_rms_inv = (
+                (*packed, None, None) if starts is None else packed)
+
+    if need_scores:
+        assert dots_out is not None and rms_out is not None
+        dots, rms_inv = dots_out, rms_out
         tail_scores = dots * rms_inv * inv_sqrt_d
         scores = (tail_scores if fixed_scores is None
                   else jnp.concatenate([fixed_scores.astype(wide), tail_scores], axis=-1))
     else:
         assert fixed_scores is not None
         scores = fixed_scores.astype(wide)
-        dots = jnp.zeros((scores.shape[0], 0), wide)
-        rms_inv = jnp.zeros((scores.shape[0], 0), wide)
+        dots = jnp.zeros((total_rows, 0), wide)
+        rms_inv = jnp.zeros((total_rows, 0), wide)
     if known is not None:
         scores = scores + _expanded_rows(per, _knots_mixed(w_wide, known.astype(wide), device_rows))
     if valid is not None:
         scores = jnp.where(valid > 0, scores, -jnp.inf)
     shares = _shares_from_scores(scores, anchored=anchored, valid=valid, wide=wide)
-    if starts is None:
-        return shares, None, dots, rms_inv, None
-    normed, stream_rms_inv = _normalized_stream(
-        whole_sources if whole_sources is not None else [_whole(s) for s in sources],
-        starts, norm_eps, wide, dtype=dtype)
     return shares, normed, dots, rms_inv, stream_rms_inv
 
 

@@ -1506,11 +1506,11 @@ def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path, w
 @pytest.mark.distributed
 @pytest.mark.parametrize("mode", ["local_made", "local_made_lost"], ids=["held", "lost"])
 def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_wrote(tmp_path, mode):
-    """A local restore preserves supplied arrays and reads the same progress and late score on every
-    rank as the persistent step, including after a replica replaced a missing local copy; a local write
-    alone at a scored step's number reads none of that score (`retried`). Where one rank's own part of a
-    restore fails (`lone_restore_failures`), both raise where it is agreed, before the read or the exchange
-    they make together (row 20965's review: the other went on into it alone)."""
+    """A local restore keeps supplied arrays and reads the persistent step's progress and late score on every
+    rank, also after a replica replaced a lost local copy; a local write alone at a scored step reads none of
+    that score (`retried`). A prepared reopen reads its save while it stands set aside beside a newer write,
+    refused once a later save's room deletes it (at once for saves no id names). One rank's failed part of a
+    restore (`lone_restore_failures`) raises on both where agreed, before what they do together."""
     reports = run_pool(mode, tmp_path / "out", 2, name="made", run_dir=tmp_path / "run", fsdp_size=2,
                        local_dir=tmp_path / "local")
     for report in reports:
@@ -2286,20 +2286,20 @@ def test_what_a_pool_does_in_several_rounds_ends_on_every_rank_or_on_none_wherev
 @pytest.mark.distributed
 def test_a_pooled_servers_run_ends_on_every_rank_or_on_none_wherever_an_interrupt_lands(tmp_path):
     """Two ranks of three step servers over weights the two hold, one interrupted (row 21033's review): at
-    each point of a scoring server's run in turn, which ends on both or finishes on both (`ended_alike`), its
-    programs behind the server's until they end; as a server of generations settles its run's last call,
-    which one rank left alone; and between two of a rollout server's rounds, which left the other waiting.
-    One whose rank alone withdrew a request ends both before the other enters its pass alone. Each leaves
-    every request settled. A load of the next version interrupted anywhere leaves both serving one; a first
-    one that fails on one rank past its build is built again on both, and one that fails on one past the
-    change of its weights stops both."""
+    each point of a scoring server's run, which ends on both or finishes on both (`ended_alike`), its programs
+    behind the server's until they end; as a server of generations settles its run's last call, which one rank
+    left alone; and between two of a rollout server's rounds, which left the other waiting. One whose rank
+    alone withdrew a request ends both before the other enters its pass alone, a failure one alone published
+    at an agreement withdrawn before the other goes on (row 21382). Each leaves every request settled. A load
+    of the next version interrupted anywhere leaves both serving one; a first one that fails on one rank past
+    its build is built again on both, and one that fails on one past the change of its weights stops both."""
     first, second, _ = run_pool("swept_servers", tmp_path / "pool", 3, devices=1, timeout=600,
                                 script=INTERRUPTED)
     for name in ("scored", "reloaded", "loaded"):
         ended_alike(first[name], second[name])
     assert first["serving"] == second["serving"] and first["stopped"] == second["stopped"] == [True]
     assert (first["built"], second["built"]) == (["PeerFailure", "done", 0, 1], ["OSError", "done", 0, 1])
-    assert (first["broken"], second["broken"]) == ("PeerFailure", "OSError")
+    assert (first["broken"], second["broken"], second["lone"]) == ("PeerFailure", "OSError", "PeerFailure")
     for report, ended in ((first, "PeerCancelled"), (second, "KeyboardInterrupt")):
         assert (report["uneven"], report["run"], report["rounds"]) == ("PoolDiffers", ended, ended), report
         assert not any((*report["left"], *report["undrawn"], *report["lost"])), report

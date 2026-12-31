@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 
-from dew._interrupts import interrupts_held, interrupts_let
+from dew._interrupts import Letting, interrupts_held, interrupts_let
 
 
 class SignalWake:
@@ -55,12 +55,12 @@ class SignalWake:
                 os.write(self._write, b"\0")
 
     def wait(self, condition: threading.Condition, ready: Callable[[], bool],
-             timeout: float | None = None) -> bool:
+             timeout: float | None = None, *, let: Letting = interrupts_let) -> bool:
         """Wait, holding `condition` once, until `ready()` holds, or `timeout` seconds at most where given;
         whether it holds. Woken by a notice (`notify`) or a signal, whose handler then runs here and may
         raise. The condition is given back and taken again with interrupts held, and they are let in for the
-        poll alone (`interrupts_let`): one landing as it was given back, or as it was taken again, left the
-        caller's block to give back a lock it no longer held, or none."""
+        poll alone (`let`, default `interrupts_let`): one landing as it was given back, or as it was taken
+        again, left the caller's block to give back a lock it no longer held, or none."""
         ends = None if timeout is None else time.monotonic() + timeout
         with interrupts_held():
             while not ready():
@@ -70,7 +70,7 @@ class SignalWake:
                 self._on = condition
                 condition.release()
                 try:
-                    interrupts_let(functools.partial(self._poll.poll, left))
+                    let(functools.partial(self._poll.poll, left))
                     self._drained()
                 finally:
                     condition.acquire()
@@ -113,22 +113,22 @@ def wake_installed() -> Iterator[SignalWake]:
 
 
 def condition_waited(condition: threading.Condition, ready: Callable[[], bool],
-                     timeout: float | None = None) -> bool:
+                     timeout: float | None = None, *, let: Letting = interrupts_let) -> bool:
     """Wait, holding `condition` once, taken with interrupts held (`interrupts_held`), until `ready()` holds,
     or `timeout` seconds at most where given; whether it holds. Who changes what `ready` reads tells the
     condition's waits by `condition_told`.
 
     The main thread waits on a `SignalWake`, the one a fit installed or one of its own for the wait alone,
     installed while it waits so a notice reaches it, made and closed with interrupts held and the poll alone
-    let in: a signal ends the wait and its handler runs. Python's own `Condition.wait` gives its lock back
-    before it arms taking it again, and an interrupt there left its caller's block without it. Any other
-    thread, which runs no signal's handler, waits on the condition."""
+    let in (`let`, default `interrupts_let`): a signal ends the wait and its handler runs. Python's own
+    `Condition.wait` gives its lock back before it arms taking it again, and an interrupt there left its
+    caller's block without it. Any other thread, which runs no signal's handler, waits on the condition."""
     if threading.current_thread() is not threading.main_thread():
         return condition.wait_for(ready, timeout)
     if (wake := installed()) is not None:
-        return wake.wait(condition, ready, timeout)
+        return wake.wait(condition, ready, timeout, let=let)
     with interrupts_held(), wake_installed() as own:
-        return own.wait(condition, ready, timeout)
+        return own.wait(condition, ready, timeout, let=let)
 
 
 def condition_told(condition: threading.Condition) -> None:

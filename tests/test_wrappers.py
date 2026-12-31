@@ -15,6 +15,7 @@ from safetensors.numpy import load_file, save_file
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.hf_decoders import translate_wrapper_config
 from dew.interop.safetensors_io import read_file, write_file
+from dew.quantization import QUANTIZATION
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 
@@ -393,7 +394,8 @@ def quantized_fp8(directory, prefix: str, modules_to_not_convert: list[str]):
 def test_a_quantized_wrapper_loads_text_only_as_its_quantized_text_checkpoint(tmp_path):
     """A Qwen3.5 wrapper whose language model is stored in FP8 blocks, one projection and the tower left
     unconverted by name, loads `text_only` as the quantized text checkpoint does: its module selection
-    renamed with its tensors, the tower's dropped, its variables that checkpoint's leaf for leaf."""
+    renamed with its tensors, the tower's dropped, its variables that checkpoint's leaf for leaf, the marks
+    of the Linears whose inputs its scheme rounds among them; on its weights alone it is that model too."""
 
     source = FIXTURES / "qwen35-native-tiny"
     kept = "model.language_model.layers.0.mlp.down_proj"
@@ -402,10 +404,12 @@ def test_a_quantized_wrapper_loads_text_only_as_its_quantized_text_checkpoint(tm
     plain = Pretrained.load(source, dtype="float32", text_only=True)
     plain.save(tmp_path / "text")
     text = quantized_fp8(tmp_path / "text", "model.", ["model.layers.0.mlp.down_proj"])
-    taken = Pretrained.load(wrapper, dtype="float32", text_only=True)
-    expected = Pretrained.load(text, dtype="float32")
+    for unrounded in (False, True):
+        taken = Pretrained.load(wrapper, dtype="float32", text_only=True, unrounded_inputs=unrounded)
+        expected = Pretrained.load(text, dtype="float32", unrounded_inputs=unrounded)
+        assert (QUANTIZATION in taken.variables) is not unrounded
+        jax.tree.map(np.testing.assert_array_equal, taken.variables, expected.variables)
     assert taken.model == expected.model
-    jax.tree.map(np.testing.assert_array_equal, taken.variables, expected.variables)
 
 
 def test_a_wrappers_glob_selection_resolves_over_its_modules_into_its_text_names():

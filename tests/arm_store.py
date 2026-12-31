@@ -32,7 +32,7 @@ from arm_forms import (
 from check1_wire import QUALIFY
 from float64_terms import POWER, evaluated, evaluated_on, static, traced
 from jax.extend import core as jcore
-from reference_error import _of_float64, _site, _SiteTerms, _sizing_seeds, _truth_program
+from reference_error import SizedTruth, _of_float64, _site, _SiteTerms, _sizing_seeds, _truth_program
 from store_wire import AT_RUN_CELL, COMPILED
 from truths_ahead import AT_RUN, CompiledTruths, arm_role, library_call, named
 
@@ -238,7 +238,7 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
     its run compiles it."""
     # The kernels' records read where an arm is prepared, never at load: a test of the gate imports no kernel
     # (the test cache keys a row on every module it loads).
-    from dew.nn.kernels import generation, tuning
+    from dew.nn.kernels import generation
 
     if isinstance(fn, _RunToRun):
         return _arm_program(programs, held, role, fn.fn, inputs, reference=reference, written=written)
@@ -260,13 +260,13 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
         if list(inputs) != leaves:
             raise ValueError(f"{name}: an arm compiled with its own compiler options is held whole, over its "
                              "inputs as arrays, and these inputs are a tree of them")
-        with generation.routes() as reported, tuning.seen() as launched:
+        with generation.routes() as reported, generation.seen() as launched:
             out = traced_fn.trace(*inputs).out_info
         held[name] = {"constants": [], "tree": jax.tree.structure(out), "routes": list(reported),
                       "launches": launched, "library_call": call}
         programs[name] = (Whole(traced_fn, held[name]), [*map(jax.typeof, leaves)])
         return out
-    with generation.routes() as reported, tuning.seen() as launched:
+    with generation.routes() as reported, generation.seen() as launched:
         closed, shapes = jax.make_jaxpr(traced_fn, return_shape=True)(*inputs)
     structure = jax.tree.structure(inputs)
     schema = [jax.typeof(constant) for constant in closed.consts]
@@ -275,13 +275,13 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
     def again(flat):
         # Its first lowering's program the first trace's, traced in the context its compile lowers it in
         # (`truths_ahead.CompiledTruths.tracing`), its constants and launches held already: traced again, it
-        # is the same program, retraced in full (a fresh `tuning.seen` keys no trace JAX holds), a third of
-        # a GPU tier prepare's arm seconds. A lowering after it traces its own (a relowering's, past a spill,
-        # derives its launches afresh: a halved chunk's sequence table), whose constants are the program's
-        # held; refused where they are other arguments than the program was compiled to take.
+        # is the same program, retraced in full (a fresh `generation.seen` keys no trace JAX holds), a third
+        # of a GPU tier prepare's arm seconds. A lowering after it traces its own (a relowering's, past a
+        # spill, derives its launches afresh: a halved chunk's sequence table), whose constants are the
+        # program's held; refused where they are other arguments than the program was compiled to take.
         if first:
             return first.pop()
-        with tuning.seen() as relaunched:
+        with generation.seen() as relaunched:
             retraced = jax.make_jaxpr(traced_fn)(*jax.tree.unflatten(structure, flat))
         if [jax.typeof(constant) for constant in retraced.consts] != schema:
             raise ValueError(f"{name}: relowered, its program holds other constants than its first trace's, "
@@ -321,9 +321,9 @@ class Whole:
         return self.fn.trace(*args)
 
     def lower(self, *args, **options):
-        from dew.nn.kernels import tuning
+        from dew.nn.kernels import generation
 
-        with tuning.seen() as found:
+        with generation.seen() as found:
             lowered = self.fn.lower(*args, **options)
         self.record["launches"] = found
         return lowered
@@ -455,9 +455,10 @@ def _ahead(programs: dict, held: dict, label: str, truth, terms_fn, *, terms, wi
     """Into `programs` and `held` (`truths_ahead.CompiledTruths.compile_site`), the programs a site's draw of
     widened inputs `wide` takes: its truth's (`truth`; a window loop's on one window, its every window's
     shapes), unless the gate runs it as given or replays it (`_given`); its own terms program's
-    (`_SiteTerms`), or the float64 walk of its truth its rows may be sized by (`terms`, unless False: the walk
-    a site's first draw decides on, `_cancelling_terms`), where the walk is static: one that takes a branch
-    or loop its values pick is read as it runs, so its run walks it on its GPU where it needs it, named
+    (`_SiteTerms`), a truth that sizes its own rows' (`SizedTruth`: its program whole, that program's walk and
+    its terms of them), or the float64 walk of its truth its rows may be sized by (`terms`, unless False: the
+    walk a site's first draw decides on, `_cancelling_terms`), where the walk is static: one that takes a
+    branch or loop its values pick is read as it runs, so its run walks it on its GPU where it needs it, named
     (`float64_terms._termed`). Each traced as written, its constants arguments held beside it."""
     if isinstance(truth, _Windowed):
         # Its truth window by window; its terms on the whole draw, as its run reads them: a site's own
@@ -468,6 +469,13 @@ def _ahead(programs: dict, held: dict, label: str, truth, terms_fn, *, terms, wi
             _held_program(programs, held, "site terms", terms_fn.fn, wide)
         elif terms is True and not _given(truth):
             _held_walk(programs, held, truth.fn, wide)
+        return
+    if isinstance(terms_fn, SizedTruth):
+        _ahead(programs, held, label, terms_fn.program, None, terms=True, wide=wide)
+        closed, tree = traced(terms_fn.program, wide)
+        walked, beside = tree.unflatten([jax.ShapeDtypeStruct(out.shape, out.dtype)
+                                         for out in closed.out_avals])
+        _held_program(programs, held, "site terms", terms_fn.sized, (walked, beside, *wide))
         return
     if not _given(truth):
         _held_program(programs, held, "truth", truth, wide)

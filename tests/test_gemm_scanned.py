@@ -138,7 +138,8 @@ def test_a_pipelined_decoders_stages_launch_their_products_per_device(axes, reci
     model = CausalTransformer(**{**SHAPE, "dtype": "bfloat16"}, num_layers=4)
     numerics = contextlib.nullcontext() if recipe is None else generation.run_precision(Numerics(
         DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=recipe, roles=("mixer", "mlp"))))
-    with numerics, generation.routes() as routes:
+    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
+    with numerics, generation.chosen(attention="rime"), generation.routes() as routes:
         lowered = lowered_step(model, "sm103", math.prod(axes.values()), MeshSpec(**axes), SEQ)
         # A recipe's products are its own choice's (`gemm.MXFP8`).
         choice = generation.Choice.GROUPED_MATMUL if recipe is None else generation.Choice.MXFP8

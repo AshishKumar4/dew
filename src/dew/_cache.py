@@ -33,14 +33,15 @@ from dew._builds import dew_cache_dir, rime_xla_digest
 from dew._devices import RIME_PLATFORMS, apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import (
     Held,
-    answered,
     answering,
     answering_restored,
-    recorded,
+    copied,
+    is_recording,
     recording,
     replay,
     stated,
     still,
+    still_or_answered,
     traced_fact,
 )
 from dew._files import is_uri, publisher, write_atomically, written_once
@@ -176,22 +177,24 @@ ENTRY = "-cache"
 
 def kept_compilations() -> dict[str, JSON] | None:
     """The persistent compilation cache this process reads, as a run's start records it
-    (`dew.telemetry.FitStarted.compilation_cache`): its directory and the executables it holds (JAX's
-    entries, `ENTRY`), none for a directory not made yet; None where JAX's cache is off or no directory is
-    set. A bucket's count (`is_uri`) is None, a listing its client's call, as an unreadable directory's."""
+    (`dew.telemetry.FitStarted.compilation_cache`): its directory and whether it holds an executable (JAX's
+    entries, `ENTRY`), False for a directory not made yet; None where JAX's cache is off or no directory is
+    set. A bucket's answer (`is_uri`) is None, a listing its client's call, as an unreadable directory's.
+    Read to the first executable and never counted: a cache many runs share holds hundreds of thousands,
+    and a file system may let one process list a directory at a time, and none write to it meanwhile."""
     directory = jax.config.jax_compilation_cache_dir
     if not jax.config.jax_enable_compilation_cache or not directory:
         return None
-    entries: int | None = None
+    held: bool | None = None
     if not is_uri(directory):
         try:
             with os.scandir(directory) as listed:
-                entries = sum(entry.name.endswith(ENTRY) for entry in listed)
+                held = any(entry.name.endswith(ENTRY) for entry in listed)
         except FileNotFoundError:
-            entries = 0
+            held = False
         except OSError:
-            entries = None
-    return {"directory": directory, "entries": entries}
+            held = None
+    return {"directory": directory, "held": held}
 
 
 def cold_resume(kept: Mapping[str, JSON] | None, *, resumed: bool) -> None:
@@ -199,7 +202,7 @@ def cold_resume(kept: Mapping[str, JSON] | None, *, resumed: bool) -> None:
     before it traced or compiled anything): it was handed a cache its earlier process's did not survive
     into, and compiles every program again, as an 8 x H100 run resumed in a fresh container compiled its
     step in 285 s."""
-    if resumed and kept is not None and kept["entries"] == 0:
+    if resumed and kept is not None and kept["held"] is False:
         _log.warning("the run resumes with no executable in its compilation cache %s: it compiles its "
                      "programs again, its earlier process's cache not kept here (a directory on storage "
                      "the run keeps, trainer.compilation_cache_dir, keeps it)", kept["directory"])
@@ -461,6 +464,41 @@ def cuda_libraries() -> tuple[tuple[str, int | None], ...]:
             ("cudnn", loaded(cuda_versions.cudnn_get_version)))
 
 
+CUDNN_DEVICELESS_LEAST = (9, 8)
+"""The least cuDNN, by major and minor version, XLA plans a cuDNN call with where no device is
+(`dew.nn.kernels.compiling.CUDNN_DEVICELESS`): an older one refuses each such plan ("Deviceless cuDNN
+compilation requires cuDNN >= 9.8")."""
+
+CUDA_DRIVER = "libcuda.so.1"
+"""The CUDA driver's library, by the soname every driver installs: cuDNN's runtime-compiled engines link it,
+so a cuDNN plan compiled with no device loads it too."""
+
+
+@functools.cache
+def deviceless_cudnn() -> str | None:
+    """Why this host's cuDNN plans no call with no device (a compile-only GPU's, or a GPU assumed), None where
+    it does: a plan's compile loads cuDNN, of at least `CUDNN_DEVICELESS_LEAST`, the engines it compiles
+    plans from, which link the CUDA driver's library (`CUDA_DRIVER`; without it cuDNN fails to load them,
+    CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED), and cuBLAS's distribution, whose cuBLASLt XLA's compile loads
+    beside it (without it the compile aborts). Read once: a process installs none while it runs."""
+    import ctypes
+
+    libraries = dict(cuda_libraries())
+    cudnn = libraries.get("cudnn")
+    if cudnn is None:
+        return "this host loads no cuDNN library"
+    if divmod(cudnn, 100) < CUDNN_DEVICELESS_LEAST:
+        return (f"this host's cuDNN {cudnn // 100}.{cudnn % 100} plans nothing with no device, which "
+                f"{'.'.join(map(str, CUDNN_DEVICELESS_LEAST))} first does")
+    if libraries.get("cublas") is None:
+        return "this host loads no cuBLAS, whose cuBLASLt a cuDNN plan's compile loads"
+    try:
+        ctypes.CDLL(CUDA_DRIVER)
+    except OSError as missing:
+        return f"this host loads no CUDA driver library, which cuDNN's compiled engines link: {missing}"
+    return None
+
+
 def topology_digest(serialized: bytes) -> str:
     """The digest of a GPU topology as its client serializes it
     (`jax.experimental.topologies.get_attached_topology("cuda").serialize()`): a host's GPUs, its SKU's
@@ -573,6 +611,13 @@ FACT_STATES: set[int] = set()
 (`FactContext`), which the key of a trace held with the facts it read leaves out
 (`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""
 
+SCOPE_STATES: set[int] = set()
+"""The places in JAX's trace context of Dew's contexts a trace reads only as the scope facts answer within
+(`dew._facts.scoped_fact`'s: Qwix's, `dew.nn.qwix_rules._scope`), which the key of a trace held with the
+facts it read leaves out as it does `FACT_STATES`: each fact it read is asked again in the scope it is taken
+in, and one reading none holds under any of their values (a span traced within a declared call's held rules,
+taken outside them)."""
+
 ADMITTED_STATES: set[int] = set()
 """The places of those (`FACT_STATES`) a run's execution admits rather than its model means: a server's
 steps' room (`WORKSPACE`), carried to another thread as any context is (`carried`), never to a rule JAX
@@ -611,11 +656,13 @@ class FactContext:
             yield
 
 
-def _context(default_value=None, *, priced: bool = True):
+def _context(default_value=None, *, priced: bool = True, portable: bool = True, scoping: bool = False):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
-    registered (`_registered`)."""
+    registered (`_registered`); `scoping`, one read only as the scope facts answer within (`SCOPE_STATES`)."""
     context = jax.make_user_context(default_value)
-    _registered(context, priced=priced)
+    _registered(context, priced=priced, portable=portable)
+    if scoping:
+        SCOPE_STATES.add(STATE_INDEX[context])
     return context
 
 
@@ -664,6 +711,32 @@ nothing a store keeps (`priced=False`): a launch's picks are its configs, which 
 program and its kernels' names hold; counted in a price's context, a tuned cold
 start kept every body under names its warm restart never read (a B300 step walking
 its 450 bodies again before each compile-cache hit)."""
+
+def cached_hash[T](cls: type[T]) -> type[T]:
+    """Cache `__hash__` on an immutable frozen dataclass outside `__dict__` so `vars()`, `__getstate__()`,
+    `dataclasses.fields()`, and canonical rung/program digests see only declared fields."""
+    orig_hash = cls.__hash__
+    if orig_hash is None:
+        raise TypeError(f"{cls.__qualname__} is unhashable")
+    cache: dict[int, tuple[weakref.ref[T], int]] = {}
+
+    def _evict(key: int, ref: weakref.ref[T]) -> None:
+        if (held := cache.get(key)) is not None and held[0] is ref:
+            cache.pop(key, None)
+
+    def hashed(self: T) -> int:
+        key = id(self)
+        held = cache.get(key)
+        if held is not None and held[0]() is self:
+            return held[1]
+        value = orig_hash(self)
+        cache[key] = (weakref.ref(self, lambda dead, k=key: _evict(k, dead)), value)
+        return value
+
+    dunder = "__hash__"
+    setattr(cls, dunder, hashed)
+    return cls
+
 
 BARRIERED = _context(default_value=False)
 """Whether precision's error-free transforms hold their operands behind an optimization barrier where the
@@ -751,7 +824,7 @@ RETAINED = _fact_context((), priced=False)
 
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them
-(`dew.nn.kernels.tuning.seen`): JAX keys its trace caches on its identity, so a
+(`dew.nn.kernels.generation.seen`): JAX keys its trace caches on its identity, so a
 trace cached before traces, and records, again. The program is the same, and so
 is its key in the persistent cache, which reads no user context."""
 
@@ -827,17 +900,6 @@ def _holding(context, value) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def collecting_as_stated() -> Iterator[None]:
-    """A block in which each collecting context holding a collection (`COLLECTING`) holds `COLLECTS`: a held
-    trace's key read in it states whether each collects, never which collection, as JAX keys on it."""
-    with contextlib.ExitStack() as stack:
-        for context in _collectors():
-            if _held_by(context) is not None:
-                stack.enter_context(_holding(context, COLLECTS))
-        yield
-
-
-@contextlib.contextmanager
 def collected_apart() -> Iterator[list[tuple[Hashable, tuple]]]:
     """A block whose traces collect apart from the block around it: each collecting context holding a
     collection holds a fresh one of its type in it, what each collected the yielded list's after it, collected
@@ -885,6 +947,9 @@ DEFAULTED: dict[contextvars.ContextVar, object] = {}
 """The context variables of Dew's whose default is the meaning of their being unset, each beside that default
 (`elided_at_default`): one holding its default keys a trace exactly as one unset
 (`dew.nn.kernels.options.trace_context`), compared by equality."""
+DEFAULTED_STATED: dict[contextvars.ContextVar, Hashable] = {}
+"""Pre-stated defaults of `DEFAULTED` (`stated(default)`), avoiding repeated `stated` calls in
+`options.trace_context`."""
 
 
 def elided_at_default[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
@@ -894,7 +959,9 @@ def elided_at_default[Variable: contextvars.ContextVar](variable: Variable) -> V
     under no block. Only such a variable may register: a reader's own fallback (`get(fallback)`) tells its
     being set from unset. Refused for a variable declaring no default, which holds no meaning of unset."""
     try:
-        DEFAULTED[variable] = contextvars.Context().run(variable.get)
+        default = contextvars.Context().run(variable.get)
+        DEFAULTED[variable] = default
+        DEFAULTED_STATED[variable] = stated(default)
     except LookupError as missing:
         raise ValueError(f"context variable {variable.name!r} declares no default: no value of it means "
                          f"unset, so none keys as unset") from missing
@@ -993,12 +1060,81 @@ cache would hand a later plain call of the same shapes, and a plain trace a
 quantized call. In this context their traces are kept apart."""
 
 
+_FLAX_NN = None
+_JAX_CONFIG = None
+_NAMED_CACHE: tuple[tuple[int, int], tuple[tuple[str, "_TraceState"], ...]] | None = None
+
+
+def _flax_nn():
+    global _FLAX_NN
+    if _FLAX_NN is None:
+        from flax import linen as nn
+
+        _FLAX_NN = nn
+    return _FLAX_NN
+
+
+def _jax_config():
+    global _JAX_CONFIG
+    if _JAX_CONFIG is None:
+        from jax._src import config
+
+        _JAX_CONFIG = config
+    return _JAX_CONFIG
+
+
+_APART_CACHE: (
+    tuple[tuple[int, int, int, int], tuple[frozenset, frozenset, frozenset, frozenset]] | None
+) = None
+
+
+def apart_contexts(extra: set[contextvars.ContextVar] | frozenset[contextvars.ContextVar], *,
+                   facts_apart: bool, launch: bool) -> frozenset[contextvars.ContextVar]:
+    """Cached union of context variables excluded from `options.trace_context` (`UNTRACED | extra`, plus
+    `READ_AS_FACTS` when `facts_apart` and `OUTSIDE_LAUNCH` when `launch`), invalidated on registration."""
+    global _APART_CACHE
+    counts = (len(UNTRACED), len(extra), len(READ_AS_FACTS), len(OUTSIDE_LAUNCH))
+    if _APART_CACHE is None or _APART_CACHE[0] != counts:
+        base = frozenset(UNTRACED | extra)
+        with_facts = base | READ_AS_FACTS
+        _APART_CACHE = (counts, (base, with_facts, base | OUTSIDE_LAUNCH, with_facts | OUTSIDE_LAUNCH))
+    return _APART_CACHE[1][(1 if facts_apart else 0) + (2 if launch else 0)]
+
+
+def unrecorded_trace_context(*, facts_apart: bool = False, collecting_stated: bool = False) -> tuple:
+    """`jax._src.config.trace_context()` with `KERNEL_SEEN` masked to `None`, `KERNEL_ROUTES` masked to `()`,
+    (when `facts_apart`) `FACT_STATES | SCOPE_STATES` masked to `None`, and (when `collecting_stated`) any
+    active collecting JAX user context masked to `COLLECTS`, without entering/exiting JAX user contexts."""
+    traced = _jax_config().trace_context()
+    seen_at, routes_at = STATE_INDEX[KERNEL_SEEN], STATE_INDEX[KERNEL_ROUTES]
+    collect_indices = (
+        tuple(STATE_INDEX[ctx] for ctx in _collectors()
+              if not isinstance(ctx, contextvars.ContextVar) and ctx in STATE_INDEX
+              and traced[STATE_INDEX[ctx]] is not None)
+        if collecting_stated else ()
+    )
+    apart_states = FACT_STATES | SCOPE_STATES if facts_apart else ()
+    has_masked = traced[seen_at] is not None or traced[routes_at] != () or bool(collect_indices) or any(
+        traced[at] is not None for at in apart_states)
+    if not has_masked:
+        return traced
+    masked = list(traced)
+    masked[seen_at] = None
+    masked[routes_at] = ()
+    for at in apart_states:
+        masked[at] = None
+    for at in collect_indices:
+        masked[at] = COLLECTS
+    return tuple(masked)
+
+
 def trace_states() -> tuple[tuple[Callable[..., contextlib.AbstractContextManager[None]], object], ...]:
     """This thread's trace-affecting states as they stand, each beside its value: every context of Dew's but
     those a trace records into (`RECORDING`), and every setting of JAX's that holds per thread, its matmul
     precision, x64, PRNG implementation and default device among them. Two threads under equal states trace
     one program alike; `carried` enters them again in another thread."""
-    return tuple((state, state.value) for _, state in _named_states())
+    entries = [(state, state.value) for _, state in _named_states()]
+    return tuple(entries)
 
 
 class _TraceState(Protocol):
@@ -1011,25 +1147,32 @@ class _TraceState(Protocol):
     def __call__(self, value: Hashable, /) -> contextlib.AbstractContextManager[None]: ...
 
 
-def _named_states() -> Iterator[tuple[str, _TraceState]]:
+def _named_states() -> tuple[tuple[str, _TraceState], ...]:
     """`trace_states`' states, each by a name every process states alike: a context of Dew's by its place
     among them (`_registered`'s label), a setting of JAX's by its own, but whether a compile reads and writes
     the persistent cache, which no program reads."""
-    from jax._src import config
-
-    yield from ((f"{CONTEXT_LABEL}{at}", context) for at, context in enumerate(_CONTEXTS)
-                if context not in RECORDING)
-    yield from ((name, state) for name, state in list(config.config._value_holders.items())
-                if isinstance(state, config.State) and name != "jax_enable_compilation_cache")
+    global _NAMED_CACHE
+    config = _jax_config()
+    holders = config.config._value_holders
+    sig = (len(_CONTEXTS), len(holders))
+    if _NAMED_CACHE is not None and _NAMED_CACHE[0] == sig:
+        return _NAMED_CACHE[1]
+    built = (
+        *((f"{CONTEXT_LABEL}{at}", context) for at, context in enumerate(_CONTEXTS)
+          if context not in RECORDING),
+        *((name, state) for name, state in list(holders.items())
+          if isinstance(state, config.State) and name != "jax_enable_compilation_cache"),
+    )
+    _NAMED_CACHE = (sig, built)
+    return built
 
 
 @functools.cache
 def _named_state(name: str) -> _TraceState:
     """The state `_named_states` names `name`."""
-    from jax._src import config
-
     if name.startswith(CONTEXT_LABEL):
         return _CONTEXTS[int(name.removeprefix(CONTEXT_LABEL))]
+    config = _jax_config()
     state = config.config._value_holders[name]
     if not isinstance(state, config.State):
         raise KeyError(f"{name} names no setting of JAX's a trace reads")
@@ -1059,8 +1202,7 @@ class Carried:
 
     @contextlib.contextmanager
     def __call__(self) -> Iterator[None]:
-        from flax import linen as nn
-
+        nn = _flax_nn()
         with nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
             for name, value in self.states:
                 # A state that stands so here is entered already: a server enters some 165 twice a step.
@@ -1080,9 +1222,7 @@ class Carried:
 
 def _traced_names(*apart) -> frozenset[str]:
     """The names (`_named_states`) of the states a program's trace reads (`Carried.traced`), but `apart`'s."""
-    from jax._src import config
-
-    return frozenset({*config.trace_context_names(),
+    return frozenset({*_jax_config().trace_context_names(),
                       *(f"{CONTEXT_LABEL}{at}" for at, context in enumerate(_CONTEXTS)
                         if context not in RECORDING
                         and context not in UNPORTABLE and context not in apart)})
@@ -1092,10 +1232,8 @@ def carried() -> Carried:
     """This thread's trace-affecting states as they stand (`Carried`): a run's numerics and kernel choices
     (`dew.config.RunConfig.traced`) among them, so a program traced where it is entered again is the one
     traced here, under the same keys."""
-    from flax import linen as nn
-
-    return Carried(tuple((name, state.value) for name, state in _named_states()),
-                   tuple(nn.get_logical_axis_rules()))
+    entries = [(name, state.value) for name, state in _named_states()]
+    return Carried(tuple(entries), tuple(_flax_nn().get_logical_axis_rules()))
 
 
 def captured() -> Carried:
@@ -1107,8 +1245,9 @@ def captured() -> Carried:
     capturing its own, where one answers otherwise. A context the run's execution admits (`ADMITTED_STATES`:
     a server's steps' room) is neither read nor carried here: the rule reads what its own execution admits,
     a decision of which its reader records (`dew.nn.qsa._passes_held`)."""
-    for at in FACT_STATES - ADMITTED_STATES:
-        context_value(STATE_LABELS[at])
+    if is_recording():
+        for at in FACT_STATES - ADMITTED_STATES:
+            context_value(STATE_LABELS[at])
     whole = carried()
     admitted = {STATE_LABELS[at] for at in ADMITTED_STATES}
     return Carried(tuple((name, value) for name, value in whole.states if name not in admitted), whole.axes)
@@ -1292,8 +1431,8 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
         if found is not None:
             cache.move_to_end(key)
     if found is not None:
-        # Each fact asked once: the answers that take the value, else key the one made under them.
-        if (now := answered(found[1])) == recorded(found[1]):
+        # Each fact asked once: avoid building frozensets on the common hit path.
+        if (now := still_or_answered(found[1])) is None:
             replay(found[1])
             return found[0]
         key = key, now
@@ -1306,8 +1445,9 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
             return found[0]
     with recording() as reads:
         value = made()
+    frozen = copied(reads)
     with interrupts_held(), _HOLDING:
-        cache[key] = (value, reads)
+        cache[key] = (value, frozen)
         cache.move_to_end(key)
         if len(cache) > held:
             cache.popitem(last=False)
@@ -1317,15 +1457,43 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
 def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
     """`function` run with a quantization provider's interception off, where Qwix is loaded (its
     `disable_interceptions`, qwix/_src/interception.py): a trace of Dew's own, a quantized attention's
-    backward, whose products are no model's for a rule to quantize. `function` itself where no provider can
-    intercept."""
+    forward and backward, whose products are no model's for a rule to quantize. The rules Qwix answers at
+    its call are held within it (`QWIX_RULES`, `dew.nn.qwix_rules.held_rules`) while its providers stand
+    (`QWIX_AROUND`), Qwix's dispatch suspended there: the quantized operation it realizes reads its call's
+    rules, and so does a declared call within it, whenever JAX traces that call's rule. `function` itself
+    where no provider can intercept."""
     interception = sys.modules.get("qwix._src.interception")
-    return function if interception is None else interception.disable_interceptions(function)
+    if interception is None:
+        return function
+    disabled = interception.disable_interceptions(function)
+
+    @functools.wraps(function)
+    def held(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        from dew.nn.qwix_rules import held_rules, interception_token
+
+        with (QWIX_RULES(held_rules()), QWIX_AROUND(interception_token()),
+              QWIX_SUSPENDED(new_value=True)):
+            return disabled(*args, **kwargs)
+
+    return held
+
+
+def as_carried[**Arguments, Result](function: Callable[Arguments, Result], *,
+                                     suspended: bool = False) -> Callable[Arguments, Result]:
+    """`function` as the states it runs in stood (`Carried.restored`): with Qwix's dispatch suspended
+    (`unintercepted`) where they stood suspended (`QWIX_SUSPENDED`), a rule JAX traces past a call made so,
+    whose products are no model's for a rule to quantize, as the call's own were not; or wherever it runs,
+    `suspended` (a declared derivative's backward, `dew.nn.derivatives._InContext`)."""
+    return unintercepted(function) if suspended or QWIX_SUSPENDED.value else function
 
 
 INTERCEPTED = _context(default_value=False)
 """Whether Dew installed a layer interceptor in this trace: adapters, input QDQ and Qwix retain
 their individual projection calls. This is independent of Qwix's arithmetic trace key above."""
+
+INPUT_ROWS = _context(default_value=None)
+"""The format of FP8 rows the Linear being called rounds its input to in its product
+(`dew.nn.coded_rows.rows_dot_general`), None for none (`dew.quantization.InputQuantization`)."""
 
 
 def _tokamax_contexts() -> None:
@@ -1438,6 +1606,28 @@ where a call runs on its own, which sizes its scratch by its device's memory bes
 (`dew.nn.qsa._passes_held`), so a program reading none of it holds under every value; an execution's
 admission (`ADMITTED_STATES`), which no rule JAX traces later carries; registered after `STAGE_SITES` so
 existing labels never shift."""
+
+QWIX_RULES = _context(None, priced=False, scoping=True)
+"""Qwix's rules as a declared derivative's call held them (`dew.nn.qwix_rules.held_rules`: its providers'
+handlers captured, answering at any module): carried with the call to a rule JAX traces past it
+(`captured`: its reverse, once Qwix's interception ended with the call), so the reverse reads the rules its
+call was under, at the modules it runs, through their facts (`qwix_rule`), never a launch's price or name,
+which a refusal or a tuning names it by; read only as the scope those facts answer within
+(`dew.nn.qwix_rules._scope`, `SCOPE_STATES`), so a span reading no rule is held alike within and outside a
+call's held rules; registered after `WORKSPACE` so existing labels never shift."""
+
+QWIX_AROUND = _context(None, priced=False, portable=False, scoping=True)
+"""The providers of Qwix's a declared derivative's rule began within (`dew.nn.qwix_rules.interception_token`):
+its held rules (`QWIX_RULES`) answer while this thread's still are these, a provider entered or left within
+the rule its own; its providers' activations this process's alone (neither priced nor portable), read only
+as the scope Qwix's facts answer within (`SCOPE_STATES`); registered after `QWIX_RULES` so existing labels
+never shift."""
+
+QWIX_SUSPENDED = _context(default_value=False, priced=False)
+"""Whether Qwix's dispatch is suspended where a trace stands (`unintercepted`): carried with a declared call
+(`captured`) to a rule JAX traces past it (its forward or tangent at a later linearization, a linear map's
+transposition), which runs suspended as its call did (`as_carried`), never intercepted where the call was
+not; registered after `QWIX_AROUND` so existing labels never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX

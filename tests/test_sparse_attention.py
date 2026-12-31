@@ -1091,6 +1091,30 @@ def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_sha
     assert mask.sharding.is_equivalent_to(NamedSharding(mesh, rows), mask.ndim)
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_top_k_mask_of_scores_split_by_query_alone_keeps_its_queries_on_their_devices():
+    """`top_k_keys` of one row of scores whose queries an Explicit sequence axis splits, traced with no mesh
+    set (its rows mapped by `sharding.row_shards`): no axis splits the rows, so no map runs and the scores
+    and the keep mask stay as they lie, the mask split by query as the scores are, never gathered whole to
+    every device, and the unplaced call's bit for bit."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import generation
+    from dew.nn.sparse_selection import top_k_keys
+
+    rng = np.random.default_rng(21481)
+    scores = rng.integers(-3, 4, (1, 8, 160)).astype(np.float32) / 2
+    keep = rng.random(scores.shape) < 0.6
+    mesh = jax.make_mesh((2,), ("sequence",), (AxisType.Explicit,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, PartitionSpec(None, "sequence", None))
+    with generation.chosen(top_k="xla"):
+        alone = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
+        mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(jax.device_put(scores, split),
+                                                         jax.device_put(keep, split))
+    np.testing.assert_array_equal(np.asarray(mask), np.asarray(alone))
+    assert mask.sharding.is_equivalent_to(split, mask.ndim), mask.sharding
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_selections_bits_are_placed_as_its_queries_on_an_explicit_data_and_sequence_mesh():
     """`selected_bits` packed by XLA's program (`generation.chosen(selected_bits="xla")`) of a selection whose
@@ -1268,6 +1292,57 @@ def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_priced_
     chosen = qsa._cheapest_width(qsa._pass_widths(384, 200), 384, pass_priced)
     assert (chosen, asked) == {"priced": (192, [200, 192, 128, 64]), "unpriced": (200, [200]),
                                "declined at its widest": (192, [200, 192])}[way]
+
+
+def test_a_mixed_price_quotes_the_launches_its_program_keeps_beside_the_work_around_them():
+    """`launches.mixed_seconds` of a product on Rime's GEMM (bf16 [256, 512] by [384, 512]^T) whose rows XLA
+    then sums, for a B200, from one trace held for a call alike: the launch as Rime's planner quotes it
+    (`composites.quote`) beside the sum as Rime prices XLA's work, each priced alone; a launch the program
+    drops quoted nowhere, its price the work it keeps; and where the GPU's facts leave the planner declining
+    the launch (4 KiB of shared memory a block), no price, the planner's reason stated, never the work
+    around it alone."""
+    from dew._rime import composites, rows_dispatch
+    from dew.nn.kernels import generation, launches
+    from dew.nn.kernels.targets import GpuTarget
+
+    traced = []
+
+    def product(a, b) -> jax.Array:
+        made = composites.gemm(a, b)
+        assert isinstance(made, jax.Array), made
+        return made
+
+    def summed_rows(made):
+        return jnp.sum(made.astype(jnp.float32), axis=-1)
+
+    def summed(a, b):
+        traced.append(None)
+        return summed_rows(product(a, b))
+
+    def dropped(a, b):
+        product(a, b)
+        return summed_rows(a)
+
+    a = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
+    b = jax.ShapeDtypeStruct((384, 512), jnp.bfloat16)
+    with generation.assumed("sm100"):
+        sm = rows_dispatch.target_sm()
+        assert sm is not None
+        quoted = composites.quote(sm, ("product",), product, a, b)
+        launched = launches.mixed_seconds(("product",), product, a, b)
+        around = launches.mixed_seconds(("its rows summed",), summed_rows, jax.eval_shape(product, a, b))
+        whole = launches.mixed_seconds(("product, summed",), summed, a, b)
+        again = launches.mixed_seconds(("product, summed",), summed, a, b)
+        kept = launches.mixed_seconds(("product dropped",), dropped, a, b)
+        alone = launches.mixed_seconds(("an operand summed",), lambda a, b: summed_rows(a), a, b)
+    assert quoted.seconds and launched == launches.Mixed(quoted.seconds), (quoted, launched)
+    assert around.seconds and len(traced) == 1, (around, traced)
+    assert whole == again == launches.Mixed(quoted.seconds + around.seconds), (whole, quoted, around)
+    assert kept == alone and kept.seconds, (kept, alone)
+    small = GpuTarget("sm100", "NVIDIA B200", shared_limit=4 * 1024, multiprocessors=148, host_links={})
+    with generation.assumed(small):
+        declined = launches.mixed_seconds(("product, summed",), summed, a, b)
+    assert declined.seconds is None and declined.declined, declined
 
 
 @pytest.mark.parametrize("queries", [64, 1], ids=["a piece's", "a decode step's"])

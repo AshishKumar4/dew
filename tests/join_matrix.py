@@ -37,7 +37,7 @@ from kernel_matrix import AXES, matrix_cell, traced_routes
 from reference_error import with_gradients
 from test_joined import assert_joined_as_exact, drawing, row_joins
 
-from dew.nn.kernels import generation, selection, tuning
+from dew.nn.kernels import generation, selection
 from dew.nn.linear import GatedDeltaNet
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import CausalSelfAttention
@@ -187,7 +187,7 @@ def a_joined_layers_training_step_is_on_par(case: tuple[str, ...]) -> None:
         operands = jax.eval_shape(draw, 0)
         for joins, forms in ((True, {"beside", "chained"}), (False, set())):
             with (generation.chosen(**unfused), row_joins(combination["join"], joins=joins),
-                  tuning.seen() as launches):
+                  generation.seen() as launches):
                 jax.eval_shape(with_gradients(layer.apply), *operands)
             bound = {form for observed in launches for form in ("beside", "chained")
                      if observed.arguments.arguments.get(form)}

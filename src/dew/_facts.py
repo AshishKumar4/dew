@@ -6,6 +6,7 @@ as the device module that declares most facts (`dew.nn.kernels.generation`) does
 import contextlib
 import contextvars
 import dataclasses
+import enum
 import functools
 import threading
 from collections.abc import Callable, Hashable, Iterator, Mapping
@@ -44,6 +45,14 @@ _SCOPES: dict[Scope, None] = {}
 _SCOPED: dict[str, Scope] = {}
 """Each scoped fact's scope by the fact's name, as its recorded keys lead with it (`replay`)."""
 
+type Located = Callable[[tuple, Mapping[Scope, Hashable]], tuple]
+"""A scoped fact's question as a recording opened as `opened` holds it (`scoped_fact`'s `located`), from its
+question as read here: what it asks again where that recording's value is taken."""
+
+_LOCATED: dict[str, tuple[Located, Callable]] = {}
+"""Each fact whose question a recording holds as it was placed (`Located`), its reader beside it, by the
+fact's name: what `replay` places each one again by."""
+
 _LOCK = threading.Lock()
 """Guards concurrent reads and writes of shared `Facts` recording dicts when a block's context is copied
 into worker threads."""
@@ -52,10 +61,69 @@ into worker threads."""
 _PLAIN = frozenset({str, int, float, bool, bytes, type(None)})
 """The types whose values state themselves (`stated`), told by the type alone: most of what a fact is asked
 and answers is made of them."""
+_JAX = None
+_STATED_DEPS: tuple[type, type, type] | None = None
+
+
+def _jax():
+    """Lazily import `jax` once, keeping module import free of JAX and avoiding per-call `sys.audit` hooks."""
+    global _JAX
+    if _JAX is None:
+        import jax
+
+        _JAX = jax
+    return _JAX
+
+
+def _stated_deps() -> tuple[type, type, type]:
+    """Lazily resolve `(jax.Array, dew._cache.Same, dew.nn.kernels.targets.GpuTarget)` once, avoiding
+    per-call `import` statements (and `sys.audit` hooks) while keeping module import free of JAX."""
+    global _STATED_DEPS
+    if _STATED_DEPS is None:
+        jax = _jax()
+
+        from dew._cache import Same
+        from dew.nn.kernels.targets import GpuTarget
+
+        _STATED_DEPS = (jax.Array, Same, GpuTarget)
+    return _STATED_DEPS
 
 
 def _plain(members: tuple) -> bool:
-    return all(type(member) in _PLAIN for member in members)
+    return all(map(_PLAIN.__contains__, map(type, members)))
+
+
+_LAST_STATED_RULES: tuple[tuple, tuple] | None = None
+
+
+def _is_plain_rules(rules) -> bool:
+    """Whether `rules` is an immutable tuple of `(str, str | None | tuple[str, ...])` pairs."""
+    if type(rules) is not tuple:
+        return False
+    for pair in rules:
+        if type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str:
+            return False
+        axis = pair[1]
+        if axis is None or type(axis) is str:
+            continue
+        if type(axis) is not tuple:
+            return False
+        for axis_name in axis:
+            if type(axis_name) is not str:
+                return False
+    return True
+
+
+def stated_rules(rules) -> tuple:
+    """`tuple(map(stated, rules))`, fast-pathed by identity for immutable plain logical-axis rules."""
+    global _LAST_STATED_RULES
+    cached = _LAST_STATED_RULES
+    if cached is not None and cached[0] is rules:
+        return cached[1]
+    if _is_plain_rules(rules):
+        _LAST_STATED_RULES = (rules, rules)
+        return rules
+    return tuple(map(stated, rules))
 
 
 def stated(value) -> Hashable:
@@ -66,16 +134,12 @@ def stated(value) -> Hashable:
     it holds again (a graph sharing a part) is stated whole once and then by its place among those first
     stated (`Again`), so a graph sharing its parts at every level states in time and size linear in its
     parts, not in its paths (an answer two levels of which shared each part grew exponentially); a part
-    holding itself, which no contents state, by itself (`Same`). A plain value (`_PLAIN`), and a tuple of
-    plain values, are their own statement wherever they sit, told before any part is walked: most questions
-    and answers a trace reads are one (a trace's context states 40 of them a call,
-    `options.trace_context`)."""
-    if type(value) in _PLAIN or (type(value) is tuple and _plain(value)):
+    holding itself, which no contents state, by itself (`Same`). A plain value (`_PLAIN`), an `Enum`, and a
+    flat tuple of plain values state themselves wherever they sit, told before any part is walked."""
+    top = type(value)
+    if top in _PLAIN or (top is tuple and _plain(value)) or isinstance(value, enum.Enum):
         return value
-    import jax
-
-    from dew._cache import Same
-    from dew.nn.kernels.targets import GpuTarget
+    jax_array, same_cls, gpu_target = _stated_deps()
 
     # Keep each part alive while walking the graph. Its index becomes readable once
     # stated, so a back edge to an unfinished part still means the object itself.
@@ -83,24 +147,25 @@ def stated(value) -> Hashable:
 
     def state(value) -> Hashable:
         kind = type(value)
-        # A plain value and a tuple of them state themselves wherever they sit, never a place among parts
-        # (`Again`): a question a restart asks again holds them as its arguments (a module's path twice).
-        if kind in _PLAIN or (kind is tuple and _plain(value)):
+        # A plain value, Enum, and a tuple of them state themselves wherever they sit, never a place among
+        # parts (`Again`): a question a restart asks again holds them as its arguments (a module's path).
+        if kind in _PLAIN or (kind is tuple and _plain(value)) or isinstance(value, enum.Enum):
             return value
-        if kind not in (tuple, list, dict):
-            if isinstance(value, jax.Array):
-                return Same(value)
-            if isinstance(value, GpuTarget):
+        if kind is not tuple and kind is not list and kind is not dict:
+            if isinstance(value, jax_array):
+                return same_cls(value)
+            if isinstance(value, gpu_target):
                 return value._rime_handle
-            if not isinstance(value, Mapping | list | tuple | set | frozenset) and (
-                    not dataclasses.is_dataclass(value) or isinstance(value, type)):
-                return value if isinstance(value, Hashable) else Same(value)
+            if (kind is not set and kind is not frozenset and kind is not MappingProxyType
+                    and not isinstance(value, Mapping | list | tuple | set | frozenset)
+                    and (not dataclasses.is_dataclass(value) or isinstance(value, type))):
+                return value if kind.__hash__ is not None else same_cls(value)
         at = id(value)
         if (held := first.get(at)) is not None:
-            return Same(value) if held[1] is None else Again(held[1])
+            return same_cls(value) if held[1] is None else Again(held[1])
         position = len(first)
         first[at] = (value, None)
-        if isinstance(value, Mapping):
+        if isinstance(value, dict | MappingProxyType | Mapping):
             # Sort before numbering the parts, independently of insertion order.
             statement = tuple((key, state(answer)) for key, answer in sorted(
                 value.items(), key=lambda entry: repr(entry[0])))
@@ -138,15 +203,66 @@ def recording(*, alone: bool = False) -> Iterator[Facts]:
         yield opened.reads
 
 
-def _reaching(scope: Scope | None) -> tuple[dict[Hashable, tuple[Callable[[], Hashable], Hashable]], ...]:
+UNREUSED = "dew._facts.unreused"
+"""The key a recording holds where what it makes may be held for no later call (`unreused`)."""
+
+
+def unreused() -> None:
+    """Hold what each open recording makes for no later call: its trace read what no fact states (a
+    provider stating none of what decides its ops, `dew.nn.qwix_rules.qwix_entry`). Such a recording never
+    holds (`still`, `reusable`): a program made within it is kept neither for a later call nor for another
+    process, made again at each."""
+    with interrupts_held(), _LOCK:
+        for each in _RECORDINGS.get():
+            each.reads[UNREUSED] = (lambda: True, False)
+
+
+def reusable(reads: Facts) -> bool:
+    """Whether what a recording made (`reads`, its facts) may be held for a later call (`unreused`)."""
+    return UNREUSED not in copied(reads)
+
+
+def _reaching(scope: Scope | None) -> tuple[_Open, ...]:
     """The open recordings a fact of `scope` read now reaches: every one for an unscoped fact, a scoped one's
     those opened within the scope it answers in now (its token as they opened as now), so an answer a
     library gives within its own call never reaches a recording around the call."""
     recordings = _RECORDINGS.get()
     if scope is None or not recordings:
-        return tuple(each.reads for each in recordings)
+        return recordings
     now = scope()
-    return tuple(each.reads for each in recordings if scope in each.opened and each.opened[scope] == now)
+    return tuple(filter(lambda each: scope in each.opened and each.opened[scope] == now, recordings))
+
+
+def _key(name: str, question: tuple, named: Mapping) -> tuple:
+    """A fact's key in a recording: its name and question. A positional question made of scalars has no
+    shared parts; its empty keyword mapping states as (), just as a restored recording expects."""
+    return name, (question, ()) if not named and _plain(question) else stated((question, named))
+
+
+def _placed(held: Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]],
+            opened: Mapping[Scope, Hashable]) -> Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]]:
+    """`held`, facts a recording read, as a recording opened as `opened` holds them: each fact whose question
+    a recording holds as it was placed (`_LOCATED`) placed for this one, asked again as it places it;
+    `held` itself where it holds none such."""
+    has_located = False
+    if _LOCATED:
+        for key in held:
+            if isinstance(key, tuple) and isinstance(key[0], str) and key[0] in _LOCATED:
+                has_located = True
+                break
+    if not has_located:
+        return held
+    placed = {}
+    for key, answered in held.items():
+        if not (isinstance(key, tuple) and isinstance(key[0], str) and key[0] in _LOCATED):
+            placed[key] = answered
+            continue
+        located, reader = _LOCATED[key[0]]
+        question, named = key[1]
+        asked, named = located(tuple(question), opened), dict(named)
+        placed[_key(key[0], asked, named)] = (
+            lambda asked=asked, named=named, reader=reader: stated(reader(*asked, **named))), answered[1]
+    return placed
 
 
 def detached() -> contextlib.AbstractContextManager[None]:
@@ -164,9 +280,37 @@ def copied(reads: Facts) -> Facts:
         return MappingProxyType(dict(reads))
 
 
+def is_recording() -> bool:
+    """Whether any `recording` scope is open in this context."""
+    return bool(_RECORDINGS.get())
+
+
+def _matches(entry: tuple[Callable[[], Hashable], Hashable]) -> bool:
+    return entry[0]() == entry[1]
+
+
 def still(reads: Facts) -> bool:
     """Whether each fact of `reads` (a `recording`'s) answers now as it did when it was read."""
-    return all(asked() == answer for asked, answer in copied(reads).values())
+    held = copied(reads)
+    return UNREUSED not in held and all(map(_matches, held.values()))
+
+
+def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | None:
+    """Return None when every fact of `reads` still matches its recorded answer (without allocating sets),
+    else the frozenset of current `(question, current_answer)` pairs (`answered`)."""
+    frozen = copied(reads)
+    if not frozen:
+        return None
+    entries = tuple(frozen.items())
+    for index, (question, (asked, answer)) in enumerate(entries):
+        current = asked()
+        if current != answer:
+            out: list[tuple[Hashable, Hashable]] = [(q, a) for q, (_, a) in entries[:index]]
+            out.append((question, current))
+            for q, (fn, _) in entries[index + 1:]:
+                out.append((q, fn()))
+            return frozenset(out)
+    return None
 
 
 def answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]]:
@@ -193,16 +337,35 @@ def of(fact: Callable, reads: Facts) -> Facts:
 def replay(reads: Facts) -> None:
     """`reads`, a held value's (`recording`'s), recorded into each open recording a read of each now reaches
     (`_reaching`), as if read again: a trace taking a held value read what its making read."""
-    if not _RECORDINGS.get():
+    recordings = _RECORDINGS.get()
+    if not recordings:
+        return
+    frozen = copied(reads)
+    if not frozen:
+        return
+    # Avoid generator expressions (`any(...)`) here: short-circuiting closes the generator under GC, and an
+    # interrupt landing inside `gen.close()` is swallowed as an unraisable exception on Python 3.14.
+    special = False
+    if _SCOPED or _LOCATED:
+        for key in frozen:
+            if isinstance(key, tuple) and isinstance(key[0], str) and (
+                    key[0] in _SCOPED or key[0] in _LOCATED):
+                special = True
+                break
+    if not special:
+        with interrupts_held(), _LOCK:
+            for open_rec in recordings:
+                open_rec.reads.update(frozen)
         return
     by_scope: dict[Scope | None, dict[Hashable, tuple[Callable[[], Hashable], Hashable]]] = {}
-    for key, answered in copied(reads).items():
+    for key, answered in frozen.items():
         scope = _SCOPED.get(key[0]) if isinstance(key, tuple) and isinstance(key[0], str) else None
         by_scope.setdefault(scope, {})[key] = answered
+    placed = [(each.reads, _placed(held, each.opened))
+              for scope, held in by_scope.items() for each in _reaching(scope)]
     with interrupts_held(), _LOCK:
-        for scope, held in by_scope.items():
-            for recorded in _reaching(scope):
-                recorded.update(held)
+        for recorded, held in placed:
+            recorded.update(held)
 
 
 @contextlib.contextmanager
@@ -256,35 +419,52 @@ def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Calla
     return _declared(reader, None)
 
 
-def scoped_fact[**Question, Answer](scope: Scope) -> Callable[[Callable[Question, Answer]],
-                                                               Callable[Question, Answer]]:
+def noted(value: Scope) -> Scope:
+    """Declare `value` one each `recording` notes as it opens (`_Open.opened`), beside the scopes of scoped
+    facts: what a fact's `located` places its question by (a module tree's root, `dew.nn.precision`)."""
+    _SCOPES[value] = None
+    return value
+
+
+def scoped_fact[**Question, Answer](scope: Scope, *, located: Located | None = None
+                                    ) -> Callable[[Callable[Question, Answer]], Callable[Question, Answer]]:
     """Declare a reader a fact (`traced_fact`) whose answers hold within the context `scope` names (a
-    library's call that sets them: Qwix's rule within its interception, `dew.nn.precision.qwix_rule`): a read
+    library's call that sets them: Qwix's rule within its interception, `dew.nn.qwix_rules.qwix_rule`): a read
     records into the recordings opened within the scope it is read in alone (`_reaching`), as a replay does,
-    so a value made around the call holds on what it reads itself, never on the call's own answers."""
+    so a value made around the call holds on what it reads itself, never on the call's own answers. With
+    `located`, each recording holds its question as placed for it (a module's path from where the recording
+    opened), so a value taken elsewhere asks it again where it is taken; `replay` places it again."""
     _SCOPES[scope] = None
-    return lambda reader: _declared(reader, scope)
+    return lambda reader: _declared(reader, scope, located)
 
 
-def _declared[**Question, Answer](reader: Callable[Question, Answer],
-                                  scope: Scope | None) -> Callable[Question, Answer]:
-    """`reader` declared a fact (`traced_fact`) of `scope` (`scoped_fact`), None for none."""
+def _declared[**Question, Answer](reader: Callable[Question, Answer], scope: Scope | None,
+                                  located: Located | None = None) -> Callable[Question, Answer]:
+    """`reader` declared a fact (`traced_fact`) of `scope` (`scoped_fact`), None for none, each recording
+    holding its question as `located` places it for that recording where given."""
     name = f"{reader.__module__}.{reader.__qualname__}"
     if scope is not None:
         _SCOPED[name] = scope
+    if located is not None:
+        _LOCATED[name] = (located, reader)
 
     @functools.wraps(reader)
     def read(*question: Question.args, **named: Question.kwargs) -> Answer:
         answer = reader(*question, **named)
-        if recordings := _reaching(scope):
-            # A positional question made of scalars has no shared parts. Its empty
-            # keyword mapping states as (), just as a restored recording expects.
-            args = (question, ()) if not named and _plain(question) else stated((question, named))
-            key = name, args
-            answered = (lambda: stated(reader(*question, **named))), stated(answer)
+        if not (recordings := _reaching(scope)):
+            return answer
+        held = stated(answer)
+        if located is None:
+            key, answered = _key(name, question, named), ((lambda: stated(reader(*question, **named))), held)
             with interrupts_held(), _LOCK:
-                for recorded in recordings:
-                    recorded[key] = answered
+                for each in recordings:
+                    each.reads[key] = answered
+            return answer
+        placed = [(each.reads, located(question, each.opened)) for each in recordings]
+        with interrupts_held(), _LOCK:
+            for recorded, asked in placed:
+                recorded[_key(name, asked, named)] = (
+                    lambda asked=asked: stated(reader(*asked, **named))), held
         return answer
 
     return read
@@ -295,9 +475,7 @@ def matmul_precision() -> str | None:
     """JAX's matmul precision as the process holds it now (`jax_default_matmul_precision`), the one a product
     stating none multiplies at: a fact a trace reads where what it makes depends on it (a launch's derived
     config, `dew.nn.kernels.templates.base`), so a value made under one precision holds under it alone."""
-    import jax
-
-    return jax.config.jax_default_matmul_precision
+    return _jax().config.jax_default_matmul_precision
 
 
 @contextlib.contextmanager
@@ -306,9 +484,7 @@ def at_matmul_precision(name: str | None) -> Iterator[None]:
     its own answers of `matmul_precision` kept from the recordings around it (`answering`): a value made
     reading its caller's precision and the block's held the block's alone, and was taken under a caller at
     the block's."""
-    import jax
-
-    with answering(matmul_precision), jax.default_matmul_precision(name):
+    with answering(matmul_precision), _jax().default_matmul_precision(name):
         yield
 
 
@@ -316,6 +492,4 @@ def at_matmul_precision(name: str | None) -> Iterator[None]:
 def x64() -> bool:
     """Whether JAX makes arrays 64 bits wide as the process holds it now (`jax_enable_x64`): a fact a trace
     reads, as `matmul_precision` is."""
-    import jax
-
-    return bool(jax.config.jax_enable_x64)
+    return bool(_jax().config.jax_enable_x64)

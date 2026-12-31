@@ -8,6 +8,7 @@ import pytest
 from model_support import attending
 
 from dew.interop import Pretrained, codecs
+from dew.interop.decoder_parts import ExportRefused
 from dew.interop.safetensors_io import read_weights
 
 FIXTURE = Path(__file__).parent / 'fixtures' / 'codecs' / 'modelopt' / 'mixed'
@@ -90,6 +91,13 @@ def test_a_modelopt_fp8_model_with_fused_projections_quantizes_every_member_inpu
     logits = np.asarray(quantized.model.apply(quantized.variables, ids))
     np.testing.assert_array_equal(logits, np.asarray(under.apply(variables, ids)))
     assert not np.array_equal(logits, np.asarray(dense.model.apply(dense.variables, ids)))
+    # On its weights alone it reads no stored scale either, and no release of its format says so.
+    alone = Pretrained.load(tmp_path / 'fp8', unrounded_inputs=True, **load)
+    assert QUANTIZATION not in alone.variables
+    np.testing.assert_array_equal(alone.model.apply(alone.variables, ids),
+                                  dense.model.apply(dense.variables, ids))
+    with pytest.raises(ExportRefused):
+        alone.save(tmp_path / 'alone')
 
     quantized.save(tmp_path / 'export')
     exported = read_weights(tmp_path / 'export')

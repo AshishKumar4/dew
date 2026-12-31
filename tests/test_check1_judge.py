@@ -3,15 +3,17 @@ tests/check1_judge.py): a judge judges a site as the site judges itself whole, r
 test from its map tasks' records alone."""
 
 import dataclasses
+import functools
 import json
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from gate_cases import a_product_draw, cancelling, cancelling_draw, found, sharded_site
 from reference_error import assert_as_exact
 
-from dew.parity import GateFailure
+from dew.parity import GateFailure, Inconclusive
 
 
 def test_a_sharded_sites_map_tasks_size_its_cancelling_rows_and_its_judge_runs_no_truth(
@@ -210,41 +212,70 @@ def test_a_range_the_pool_reads_past_is_held_to_every_hard_rule(tmp_path, monkey
         assert {found_rule for _, found_rule, _ in found(failed.value)} == {rule}
 
 
-def test_a_weighed_check_decides_the_leaves_its_unweighted_check_left_undecided():
-    """A weighed site's verdict once its unweighted check is left undecided (`parity.judged_weighed`): its
-    weighed check decides the leaves the unweighted check left undecided, each whole or by its classes
-    (`Weighed.classed`), and leaves a leaf the unweighted check passed as passed, whatever the weighed check
-    leaves of it (a hyper-connection's `fn`, which the unweighted check's terms size and the weighed check,
-    which sizes no row by terms, left undecided over 1,280 seeds); a decided failure of the weighed check
-    fails the site on any leaf, and a weighed finding no label places (one not under `parity.conditioned`'s
-    label) stays undecided, never dropped."""
-    from dew.parity import Finding, Inconclusive, conditioned, judged_weighed
+def test_a_weighed_check_decides_the_leaves_its_unweighted_check_left_undecided(monkeypatch):
+    """A weighed check is asked to decide the leaves its unweighted check left undecided
+    (`parity.still_undecided`), each whole or by its classes (`Weighed.classed`), and a finding no label
+    places (one not under `parity.conditioned`'s label), never dropped. It stops at the first look that
+    settles them, whatever it leaves of a leaf the unweighted check passed (a hyper-connection's `fn`, which
+    the unweighted check's terms size and the weighed check, which sizes no row by terms, left undecided over
+    1,280 seeds), draws on while one is unsettled, and fails on any leaf it finds over. A judge asks it that
+    from its unweighted check's verdict."""
+    import check1_judge
+    from check1_judge import Verdict, _verdicts, judged_from_records
 
-    def undecided(label: str, *leaves: str) -> Inconclusive:
-        return Inconclusive([Finding(f"{label}{leaf}", "inconclusive", 0.1, f"{label}{leaf}: undecided")
-                             for leaf in leaves])
+    from dew import parity
 
-    def weighed(*leaves: str, label: str = conditioned("a site")):
-        def judged():
-            raise undecided(label, *leaves)
-        return judged
+    def undecided(label: str, *leaves: str) -> list:
+        return [parity.Finding(f"{label}{leaf}", "inconclusive", 0.1, f"{label}{leaf}: undecided")
+                for leaf in leaves]
 
-    left = undecided("a site", "['decay']")
-    judged_weighed(left, "a site", weighed("['fn']['heavy'][32]", "['fn']['light'][36]"))
-    for leaf in ("['decay']", "['decay']['light'][3]"):
-        with pytest.raises(Inconclusive) as still:
-            judged_weighed(left, "a site", weighed("['fn']['heavy'][32]", leaf))
-        assert [finding.leaf for finding in still.value.findings] == [f"{conditioned('a site')}{leaf}"]
-    with pytest.raises(Inconclusive) as unplaced:
-        judged_weighed(left, "a site", weighed("['fn']['heavy'][32]", label="a site"))
-    assert [finding.leaf for finding in unplaced.value.findings] == ["a site['fn']['heavy'][32]"]
+    label, decay, passed = parity.conditioned("a site"), "['decay']", "['fn']['heavy'][32]"
+    asked = functools.partial(parity.still_undecided, undecided("a site", decay), "a site")
+    assert asked(undecided(label, passed, "['fn']['light'][36]")) == []
+    for kept in (undecided(label, decay), undecided(label, f"{decay}['light'][3]"),
+                 undecided("a site", passed)):
+        assert asked([*undecided(label, passed), *kept]) == kept
 
-    def failed():
-        raise GateFailure([Finding(f"{conditioned('a site')}['fn']", "pooled", 1.0, "over")])
+    def judged(spread: tuple[float, float], over: tuple[float, float] = (0.0, 0.0), **options) -> int:
+        """The draws a site of 128 seeds takes to pass, its two leaves' log errors `spread` and `over`."""
+        rng, reached = np.random.default_rng(21241), []
+        mine, theirs = (rng.standard_normal((640, 2)) * spread for _ in range(2))
+        draws = parity._Draws([decay, passed], mine + np.asarray(over), theirs, np.zeros((640, 2, 2)),
+                              [[parity.NO_ZERO_ROWS] * 2 for _ in range(640)], np.ones((640, 2), bool),
+                              (1, 1))
 
-    with pytest.raises(GateFailure) as over:
-        judged_weighed(left, "a site", failed)
-    assert not isinstance(over.value, Inconclusive)
+        def drawn(start, stop):
+            reached.append(stop)
+            return draws.between(start, stop)
+
+        _verdicts(lambda index: drawn, Verdict(128, (label,), (1,), library=False), [], lambda: None,
+                  **options)
+        return reached[-1]
+
+    assert judged((0.1, 6.0), asked=asked) == 64
+    with pytest.raises(Inconclusive) as every:
+        judged((0.1, 6.0))
+    assert [finding.leaf for finding in every.value.findings] == [f"{label}{passed}"]
+    with pytest.raises(Inconclusive) as still:
+        judged((6.0, 6.0), asked=asked)
+    assert [finding.leaf for finding in still.value.findings] == [f"{label}{decay}"]
+    with pytest.raises(GateFailure) as failed:
+        judged((0.1, 0.1), over=(0.0, 2 * np.log(3)), asked=asked)
+    assert {finding.leaf for finding in failed.value.findings} == {f"{label}{passed}"}
+
+    decided = {}
+
+    def pooled(name, verdict, asked=list):
+        if verdict.defers_to is not None:
+            raise Inconclusive(undecided(name, decay))
+        decided[name] = asked(undecided(name, passed, decay))
+
+    plain = Verdict(128, ("a site",), (1,), library=False, defers_to=label)
+    monkeypatch.setattr(check1_judge, "_judged_pooled", pooled)
+    monkeypatch.setattr(check1_judge, "manifests", lambda test: [
+        ("a site", plain), (label, dataclasses.replace(plain, labels=(label,), defers_to=None))])
+    assert judged_from_records("a test")
+    assert decided == {label: undecided(label, decay)}
 
 
 def test_a_ruled_worst_row_read_past_leaves_a_deferring_site_undecided(tmp_path, monkeypatch):
@@ -463,12 +494,14 @@ def test_a_pool_of_two_host_classes_left_undecided_passes_where_each_class_passe
     judged class by class over each class's own draws, and passes where each does (train 1598's decision
     step over a scanned context backbone, on par on an EPYC 7713 alone and on a 9684X alone), each class
     judged on every draw it holds: one with a fault on a later draw of its own, passing on its first
-    stage's draws, fails (row 15169). A pool the check decides over (GateFailure) stays a failure, no class
-    judged for it."""
+    stage's draws, fails (row 15169). A weighed check asks each class what it asks the pool
+    (`still_undecided`): a leaf the unweighted check passed leaves no class undecided, one it left undecided
+    does, and a leaf a class finds over fails it whichever it is (row 21456). A pool the check decides over
+    (GateFailure) stays a failure, no class judged for it."""
     import check1_judge
     from check1_judge import Verdict, _by_class, _judged_pooled, _passes_alone, _pooled_draws, _verdicts
 
-    from dew.parity import Inconclusive
+    from dew.parity import NO_ZERO_ROWS, Finding, _Draws, conditioned, still_undecided
 
     verdict = Verdict(seeds=32, labels=("two classes",), powers=(1,), library=False)
 
@@ -493,6 +526,36 @@ def test_a_pool_of_two_host_classes_left_undecided_passes_where_each_class_passe
     drawn, held = _by_class("two classes", 1, late)["A"]
     _verdicts(drawn, dataclasses.replace(verdict, labels=("A's first stage",)), [], lambda: None)
     assert held == 80 and not _passes_alone("A", drawn, held, verdict, None)
+
+    def weighed(spread: float, over: float = 0.0) -> list:
+        """The undecided pool's leaf, `['decay']`, beside a leaf `['fn']` of log errors `spread` wide, Dew's
+        `over` past the reference's."""
+        rng, pieces = np.random.default_rng(21456), []
+        for start, stop, payload in undecided:
+            (draws,), count = payload["draws"], stop - start
+            mine, theirs = rng.standard_normal((2, count, 1)) * spread
+            both = _Draws(["['decay']", "['fn']"], np.hstack([draws.mine, mine + over]),
+                          np.hstack([draws.theirs, theirs]),
+                          np.concatenate([draws.worst, np.zeros((count, 1, 2))], axis=1),
+                          [[NO_ZERO_ROWS] * 2 for _ in range(count)], np.ones((count, 2), bool), (8, 8))
+            pieces.append((start, stop, {**payload, "draws": [both]}))
+        return pieces
+
+    def asking(leaf: str):
+        left = [Finding(f"two classes{leaf}", "inconclusive", 0.1, f"{leaf}: undecided")]
+        return functools.partial(still_undecided, left, "two classes")
+
+    label = conditioned("two classes")
+    deciding, wide = dataclasses.replace(verdict, labels=(label,)), weighed(6.0)
+    pooled(wide)
+    with pytest.raises(Inconclusive):
+        _judged_pooled(label, deciding)
+    _judged_pooled(label, deciding, asking("['decay']"))
+    with pytest.raises(Inconclusive) as left:
+        _judged_pooled(label, deciding, asking("['fn']"))
+    assert [finding.leaf for finding in left.value.findings] == [f"{label}['fn']"]
+    for host, (drawn, held) in _by_class(label, 1, weighed(0.1, over=2 * np.log(3))).items():
+        assert not _passes_alone(host, drawn, held, deciding, None, asking("['decay']"))
 
     over = _two_class_pool((1.444, 0.206), (1.221, 0.639), 8, 870)
     with pytest.raises(GateFailure) as decided:

@@ -571,7 +571,7 @@ def _typed(value) -> JSON | Hashable:
     """Key a lowering's types as its traced hook does, with sizes and target devices.
     Local identities cannot name a lowering for a different process."""
     from dew._rime import facts as _rime_facts
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import value_json
 
     if (handle := _rime_facts.target_handle_of(value)) is not None:
         return handle.semantic_key()
@@ -591,4 +591,4 @@ def _typed(value) -> JSON | Hashable:
         if (key := _rime.plain_key(value, domain=_DOMAIN, sized=True)) is None:
             raise TypeError(f"{type(value).__name__} has process-local placement")
         return key
-    return tuning.encoded(value)
+    return value_json.encoded(value)

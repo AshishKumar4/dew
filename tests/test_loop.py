@@ -30,7 +30,7 @@ from model_support import (
     scanning,
     with_logit_cotangent,
 )
-from reference_error import assert_as_exact, dew_path, widened, with_gradients
+from reference_error import assert_as_exact, assert_rows_near, dew_path, widened, with_gradients
 from sharded import between_devices
 from token_support import repeated_token_batch, token_rows
 
@@ -2139,6 +2139,62 @@ def test_a_window_hands_no_copy_of_a_matrix_its_passes_read_beside_their_rows(mo
     assert [path for path in handed if "in_proj" in path], handed
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("opened", ["handed", "own"])
+def test_an_update_one_layout_opened_commits_under_another_whose_sums_lie_otherwise(monkeypatch, opened):
+    """Two steps of one looped decoder at one split over FSDP of two, an update every two batches, each
+    compiled before any update opens, as a run holds each layout's step: one reading its block gathered,
+    which hands its matrices' copies across the window (`training.narrow.HandedCopies`), its sums each
+    device's stacked partial, the other reading the block where it lies, its sums each matrix's own. An
+    update either opens the other's held step closes, the window laid out as its own sums
+    (`training._windows.relaid`), and commits what the opening step running both batches commits, to within
+    the rounding of sums taken in another order (row 21391: the part-filled window was refused, its sums laid
+    out otherwise); the first opens the next over the closed window laid out afresh, no sum of it relaid
+    (Code-12's review: an empty window's sum, which its next microbatch replaces unread, was exchanged). It
+    runs the library's CPU arithmetic, as the window test above does."""
+    from dew.nn import precision
+    from dew.training import _windows
+
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
+    mesh = MeshSpec(fsdp=2)
+
+    def trainer(*, gathered: bool | str) -> Trainer:
+        model = tiny(num_layers=2, loop=Loop(2, layers=(0, 2), gathered=gathered))
+        made = Trainer(LMObjective(model, 16), optax.sgd(0.1), accumulation=2, key=jax.random.key(0),
+                       mesh=mesh, advanced=TrainerAdvanced(layout=Layout(min_shard=1)), checkpoints=None,
+                       tracker=None)
+        made.device_mesh = mesh.build(jax.devices()[:2])
+        return made
+
+    handed, own = trainer(gathered=True), trainer(gathered="sharded")
+    first, second = (handed, own) if opened == "handed" else (own, handed)
+    batches = [shard_batch(first.device_mesh, batch)
+               for batch in itertools.islice(repeated_token_batch(VOCAB, 8, 17), 3)]
+    # Placed as the gathered step places it, whose region reads its stacked layers on Explicit axes.
+    start = handed.place()[0]
+    steps = {name: each.compile(start, batches[0]) for name, each in (("first", first), ("second", second))}
+
+    def relayouts() -> int:
+        return sum(isinstance(key, tuple) and key[0] == "relaid" for key in _windows._WINDOWS)
+
+    def stepped(order: tuple[str, ...]):
+        state, stacked, made = handed.place()[0], [], relayouts()
+        for name, batch in zip(order, batches, strict=True):
+            state, *_ = steps[name](state, batch)
+            stacked.append((sum(held.ndim == matrix.ndim + 1 for held, matrix in zip(
+                jax.tree.leaves(state.window.gradient), jax.tree.leaves(state.variables["params"]),
+                strict=True)) > 0, relayouts() - made))
+        return state, stacked
+
+    (relaid, laid), (whole, _) = stepped(("first", "second", "first")), stepped(("first",) * 3)
+    assert int(relaid.updates) == int(whole.updates) == 1
+    handing = opened == "handed"
+    assert laid == [(handing, 0), (not handing, 1), (handing, 1)], laid
+    for (path, one), other in zip(jax.tree_util.tree_leaves_with_path(relaid.variables["params"]),
+                                  jax.tree.leaves(whole.variables["params"]), strict=True):
+        assert_rows_near(np.atleast_2d(one), np.atleast_2d(other), jax.tree_util.keystr(path), scaled=1e-5)
+
+
 MESSAGED = "passes coupled by messages, their memory, clock and core read, cut, routed by pass"
 
 ONE_PASS_WINDOW = "a window of one pass"
@@ -2223,7 +2279,9 @@ def test_a_skipped_window_step_copies_nothing_on_eight_b300s():
     def loss(tree, ids, count):
         return jnp.sum(model.apply(tree, ids, train=True, loop_passes=count), dtype=jnp.float32)
 
-    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout),
+          generation.chosen(attention="rime")):
         placed = jax.tree.map(lambda leaf, held: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=held),
                               shapes, layout.shardings(mesh, tree))
         compiled = jax.jit(jax.value_and_grad(loss)).lower(placed, ids, count).compile()

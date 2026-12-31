@@ -8,7 +8,7 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING
 
-from dew._devices import CUDA_LOWERINGS, DEW_SHARE
+from dew._devices import DEW_SHARE, cuda_platform
 
 if TYPE_CHECKING:
     from dew.checkpoints import Resume
@@ -92,8 +92,7 @@ class AheadTarget:
     def __post_init__(self) -> None:
         if not 0 < self.share <= 1:
             raise ValueError(f"a pool's share of a GPU is in (0, 1], not {self.share!r}")
-        if self.platform not in CUDA_LOWERINGS:
-            raise ValueError(f"a GPU's step compiles for one of {CUDA_LOWERINGS}, not {self.platform!r}")
+        cuda_platform(self.platform)
         if ":" in self.generation and self.platform != "cuda":
             raise ValueError(f"a TPU topology ({self.generation}) compiles for its TPUs, not {self.platform}")
 

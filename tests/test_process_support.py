@@ -1,6 +1,7 @@
 """Worker reports and cleanup survive failed starts, failed exits and timeouts; a worker forked from a fork
 server runs as a fresh interpreter does."""
 
+import contextlib
 import errno
 import json
 import os
@@ -9,13 +10,16 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
+import process_support
 import pytest
 from process_support import (
     REPO_ROOT,
     ProcessGroup,
     Stuck,
+    an_interrupt_at,
     drained,
     output,
     run_pool,
@@ -336,3 +340,86 @@ def test_terminating_a_forked_worker_kills_what_it_started(tmp_path):
         descendant = int(drained(process).line(0, timeout=300))
         terminate([process])
     assert process.returncode == -signal.SIGKILL and gone_within(descendant, 30)
+
+
+def _light() -> None:
+    """A call that makes none."""
+
+
+def _heavy(then=_light):
+    """More calls than a sweep's profile runs through before it rests, on both sides of `then()`."""
+    for _ in range(50):
+        _light()
+    made = then()
+    for _ in range(50):
+        _light()
+    return made
+
+
+def _missing() -> None:
+    raise LookupError
+
+
+@contextlib.contextmanager
+def _entered():
+    """Heavy as it opens and as it closes, on a failure of its block too."""
+    _heavy()
+    try:
+        yield
+    finally:
+        _heavy()
+
+
+def _each():
+    """Heavy before each value it yields."""
+    for value in range(2):
+        _heavy()
+        yield value
+
+
+def _swept_within() -> None:
+    """The other swept function, which a heavy call of the first makes."""
+    _light()
+    _heavy()
+    for _ in range(2):
+        _light()
+
+
+def _swept(profiled: list[bool]) -> None:
+    """Calls that end in each way a call can, each making many of its own, `profiled` noting whether a
+    profile ran deep in one."""
+    _heavy(lambda: profiled.append(sys.getprofile() is not None))
+    _heavy(_swept_within)
+    with contextlib.suppress(LookupError):
+        _heavy(_missing)
+    with contextlib.suppress(LookupError), _entered():
+        _missing()
+    for _ in _each():
+        _light()
+    sorted((2, 1), key=lambda value: _heavy(lambda: value))
+    _light()
+
+
+def test_an_interrupt_sweep_lands_alike_however_soon_its_profile_rests(monkeypatch):
+    """A sweep whose profile rests within a call that makes many (`an_interrupt_at`) lands at the points one
+    that never rests does, each interrupt raised through the same lines: past a call that returned, raised or
+    yielded, between a builtin's two calls back, as a block opens and closes, and in a swept function a heavy
+    call makes. A rest no end of its call woke would leave the points past it unswept and the sweep green."""
+    def landings(rested_after: int) -> tuple[list, set[bool]]:
+        monkeypatch.setattr(process_support, "RESTED_AFTER", rested_after)
+        landed, profiled = [], []
+        while True:
+            landing = len(landed)
+            with an_interrupt_at(landing, _swept, _swept_within) as calls:
+                try:
+                    _swept(profiled)
+                except KeyboardInterrupt as interrupt:
+                    landed.append([(frame.name, frame.lineno)
+                                   for frame in traceback.extract_tb(interrupt.__traceback__)])
+            if calls[0] <= landing:
+                return landed, set(profiled)
+
+    rests, rested = landings(5)
+    whole, never = landings(sys.maxsize)
+    assert (rested, never) == ({False}, {True})
+    assert rests == whole and len(whole) > 20

@@ -18,9 +18,9 @@ import rime
 from process_support import fresh
 from reference_error import assert_computes_the_oracle
 
-from dew import _keys, _stated
+from dew import _stated
 from dew._rime import facts, op_work
-from dew.nn.kernels import generation, targets, tuning
+from dew.nn.kernels import generation, targets, value_json
 
 _ZERO_JAX_LOAD = """
 import json, sys
@@ -81,7 +81,7 @@ def test_a_grace_gpu_keeps_its_link_when_priced_as_its_compute_part(kind, sku) -
     public = dew.gpu_facts(kind)
     assert public.part == kind and public.dense_peaks == compute.peaks
     build = generation.built_target(public.generation, device_kind=kind)
-    restored = tuning.decoded(tuning.encoded(build))
+    restored = value_json.decoded(value_json.encoded(build))
     assert isinstance(restored, targets.GpuTarget) and restored.device_kind == kind
     assert restored.part == compute.part and restored.clocks == compute.clocks
     step = streamed_price(StepFlops(1e12, 2e12), restored, jnp.bfloat16, 4096, 0.0)
@@ -290,7 +290,7 @@ def test_the_calibrator_reads_features_only_where_it_learned_them() -> None:
 def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     """Native Rust `Work`/`Chain`/`Rates`/`UnitSeconds`/`Serial`/`Multiprocessor` values preserve
     pricing semantics, handle modified `GpuTarget` copies cleanly, and round-trip through pickle,
-    `tuning.encoded`/`decoded`, `_keys.plain_key`, and `_stated.stated`."""
+    `value_json.encoded`/`decoded`, `_stated.config_key`, and `_stated.stated`."""
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     b200 = generation.gpu_target("NVIDIA B200")
     v5e = targets.TARGETS["v5e"]
@@ -355,7 +355,7 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     assert op_work.product_mode(jax.lax.Precision.HIGH, jnp.float32, jnp.float32, h100) == ("tf32_flops", 1)
     assert op_work.product_mode(jax.lax.Precision.HIGHEST, jnp.float32, jnp.float32, v5e) == ("flops", 6)
 
-    # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
+    # Persistence & canonicalization across pickle, tuning JSON, `_stated.config_key`, and `_stated.stated`.
     control = h100.architecture.control
     assert control is not None
     h100_part = h100.part
@@ -378,8 +378,10 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     ]
     for sample in samples:
         assert pickle.loads(pickle.dumps(sample)) == sample
-        assert tuning.decoded(tuning.encoded(sample)) == sample
-        assert _keys.plain_key(sample) is not None
+        assert value_json.decoded(value_json.encoded(sample)) == sample
+        assert _stated.config_key("dew.test.facts.v1", sample, "rime_facts") == _stated.config_key(
+            "dew.test.facts.v1", pickle.loads(pickle.dumps(sample)), "rime_facts"
+        )
         assert _stated.stated(sample, "rime_facts") == _stated.stated(
             pickle.loads(pickle.dumps(sample)), "rime_facts"
         )
@@ -616,7 +618,7 @@ def test_a_target_is_a_view_of_its_rime_handle() -> None:
         h100.replace(multiprocessors=114), "target"
     )
     b300_built = generation.built_target("sm103")
-    replayed_b300 = tuning.decoded(tuning.encoded(b300_built))
+    replayed_b300 = value_json.decoded(value_json.encoded(b300_built))
     assert isinstance(replayed_b300, targets.GpuTarget) and replayed_b300 == b300_built
     assert replayed_b300._rime_handle.provenance == b300_built._rime_handle.provenance
     replayed_b300_reclocked = replayed_b300.replace(clock_hz=1.9e9)
@@ -634,7 +636,7 @@ def test_a_target_is_a_view_of_its_rime_handle() -> None:
         b300_built._rime_handle, "target"
     )
     assert _stated.stated(b300_restored, "target") == _stated.stated(b300_built, "target")
-    assert tuning.decoded(tuning.encoded(fresh_view)) == h100
+    assert value_json.decoded(value_json.encoded(fresh_view)) == h100
     priced_h100 = targets.pricing_key(h100)
     assert priced_h100.memory is None
     assert "clockMHz" in {row[0] for row in priced_h100._rime_handle.provenance}

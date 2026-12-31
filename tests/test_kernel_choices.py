@@ -67,7 +67,7 @@ def test_a_routes_decision_builds_what_its_kernels_build_once_a_call_once():
     product's route described its launch 119,000 times, 39 s of a cold trace)."""
     import collections
 
-    from dew.nn.kernels import selection, tuning
+    from dew.nn.kernels import call_scope, selection
 
     built: collections.Counter[str] = collections.Counter()
     described = object()
@@ -77,12 +77,33 @@ def test_a_routes_decision_builds_what_its_kernels_build_once_a_call_once():
             built[case] += 1
             return case
 
-        return all(tuning.once_a_call(described, ("described",), build) == case for _ in range(3))
+        return all(call_scope.once_a_call(described, ("described",), build) == case for _ in range(3))
 
     kernels = (selection.Kernel("first", (selection.Requirement("first takes it", holds,
                                                                 row=generation.INHERENT),)),)
     taken = selection.decided(selection.Op(generation.Choice("grouped_matmul"), kernels), "call")
     assert taken.kernel == "first" and built == {"call": 1}, (taken, built)
+
+
+def test_a_build_that_records_nothing_is_made_once_a_call_under_every_recording_of_it():
+    """What a kernel call's making builds that records nothing (a launch's identity) is built once under each
+    collection of launches and routes the call opens (`_cache.unrecorded_trace_context`), as each weighing of
+    a config opens its own; one that may record is built under each, whose records it is."""
+    from dew.nn.kernels import call_scope
+
+    held, built = set(), []
+
+    @call_scope.one_call
+    def making(recorded: bool) -> None:
+        for _ in range(2):
+            with generation.seen(), generation.routes(alone=True):
+                call_scope.once_a_call(held, ("described",), lambda: built.append(recorded),
+                                       recorded=recorded)
+
+    making(recorded=False)
+    assert built == [False]
+    making(recorded=True)
+    assert built == [False, True, True]
 
 
 def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call():
@@ -267,8 +288,8 @@ def test_reading_a_refusal_asks_each_requirement_after_the_first_once_and_lets_t
 def test_two_threads_read_one_refusal_at_once():
     """Two threads reading a refusal neither has read yet, each held at its later requirement until the other
     asks it too, each get every reason, asked of the refused call's own choices, and build what a call reads
-    once (`tuning.once_a_call`) for themselves, neither reading the other's."""
-    from dew.nn.kernels import selection, tuning
+    once (`call_scope.once_a_call`) for themselves, neither reading the other's."""
+    from dew.nn.kernels import call_scope, selection
 
     def held() -> None:
         """What a table holds its builds for."""
@@ -281,7 +302,7 @@ def test_two_threads_read_one_refusal_at_once():
         both.wait(20)
         with turn:
             asking.append(threading.get_ident())
-            tuning.once_a_call(held, ("asked",), lambda: built.append(threading.get_ident()))
+            call_scope.once_a_call(held, ("asked",), lambda: built.append(threading.get_ident()))
         return generation.kernel_named(generation.Choice.RMS_NORM) != "xla"
 
     first = selection.Requirement("first", lambda case: False, "first", generation.INHERENT)
@@ -370,15 +391,29 @@ def test_a_call_on_a_gpu_the_process_runs_on_reads_its_generation_whatever_the_d
         assert generation.device_generation() == "sm90"
 
 
-def test_an_assumption_that_rimes_plugin_compiles_lowers_none_of_xlas_kernel_languages():
+def test_an_assumption_that_rimes_plugin_compiles_lowers_none_of_xlas_kernel_languages(monkeypatch):
     """A step planned ahead for Rime's plugin (`assumed(..., rime=True)`) lowers for Rime's composites on its
-    generation's GPU, and none of XLA's kernel languages, which an assumption for XLA lowers."""
+    generation's GPU, and none of XLA's kernel languages, which an assumption for XLA lowers;
+    `args_target_gpu` keeps XLA-only flags off Rime PJRT and FP16 portable attention preserves `own_preset`
+    on `rime_cuda`."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.nn import attention
+    from dew.nn.kernels import compiling
+    from dew.nn.programs import own_preset
+
     with generation.assumed("sm100"):
         assert generation.xla_lowers() and generation.lowering_platform() == "cuda"
         assert generation.lowering_capability() == (10, 0)
+        assert compiling.args_target_gpu(()) is True
     with generation.assumed("sm100", rime=True):
         assert not generation.xla_lowers() and generation.lowering_platform() == "rime_cuda"
         assert generation.lowering_capability() is None and generation.rime_capability() == (10, 0)
+        assert compiling.args_target_gpu(()) is False
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "rime_cuda")
+    assert attention._jax_nn_algorithm(jnp.float16, None) == own_preset(jnp.float16)
 
 
 def test_a_kernels_price_states_the_compiler_its_branch_lowers_for(monkeypatch):

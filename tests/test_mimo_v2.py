@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from flax.traverse_util import flatten_dict
 from interop_support import respelled
 from model_support import attending, encoded_form
 from real_tokenizers import tokenizer_files
@@ -19,6 +20,7 @@ from safetensors.numpy import load_file, save_file
 
 from dew.interop import Pretrained, codecs
 from dew.interop.sources import load_shards
+from dew.quantization import QUANTIZATION
 
 TINY = Path(__file__).parent / 'fixtures' / 'hf' / 'mimo-v2-tiny'
 WHOLE = Path(__file__).parent / 'fixtures' / 'hf' / 'mimo-v2-vl-tiny'
@@ -31,8 +33,8 @@ def fixture(name):
     return np.load(TINY / f'{name}.npy')
 
 
-def logits(directory):
-    loaded = Pretrained.load(directory, dtype='float32')
+def logits(directory, **options):
+    loaded = Pretrained.load(directory, dtype='float32', **options)
     return loaded, np.asarray(loaded.model.apply(loaded.variables, fixture('input_ids')))
 
 
@@ -264,8 +266,9 @@ def block_scales(weight, runs: int) -> np.ndarray:
 def test_a_store_dtype_mxfp4_source_loads_its_decoded_weights_and_saves_its_codes_back(tmp_path):
     """The tiny stored as the Pro release stores itself: the fused qkv in FP8
     blocks a run a key head, the dense MLP in FP8 blocks, the routed experts
-    in MXFP4 and o_proj as it is (ignored_layers). It loads to the model its
-    decoded weights make, logits bit for bit, and saves back every FP8 and
+    in MXFP4 and o_proj as it is (ignored_layers). On its weights alone it loads
+    to the model its decoded weights make, logits bit for bit, and as declared
+    it rounds its FP8 Linears' inputs. It saves back every FP8 and
     E2M1 code and every E8M0 exponent it read; an FP8 block's float32 scale
     comes back as DeepGEMM's cast computes it from the decoded block
     (`block_scales`), bit for bit."""
@@ -284,8 +287,11 @@ def test_a_store_dtype_mxfp4_source_loads_its_decoded_weights_and_saves_its_code
         (directory / 'config.json').write_text(json.dumps(
             fields if quantization is None else {**fields, 'quantization_config': quantization}))
         save_file(weights, directory / 'model.safetensors')
-    loaded, actual = logits(source)
-    np.testing.assert_array_equal(actual, logits(dense)[1])
+    np.testing.assert_array_equal(logits(source, unrounded_inputs=True)[1], logits(dense)[1])
+    loaded, _ = logits(source)
+    marked = flatten_dict(loaded.variables[QUANTIZATION])
+    assert loaded.model.expert_inputs is None and {path[-2] for path in marked} == {
+        'q_proj', 'k_proj', 'v_proj', 'gate_proj', 'up_proj', 'down_proj'}
     loaded.save(tmp_path / 'saved')
     written = load_shards(tmp_path / 'saved')
     assert sorted(written) == sorted(stored)

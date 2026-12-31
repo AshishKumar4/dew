@@ -19,6 +19,7 @@ flax's own calls broadcast the bias in its storage dtype, where its gradient
 then sums, and offer no step to widen it.
 """
 
+import contextlib
 import dataclasses
 import functools
 import importlib.util
@@ -26,7 +27,7 @@ import inspect
 import math
 import sys
 import types
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -37,7 +38,7 @@ from flax.linen.dtypes import promote_dtype
 from flax.linen.module import InterceptorContext
 from flax.typing import Array
 
-from dew._cache import INTERCEPTED
+from dew._cache import INPUT_ROWS, INTERCEPTED, PROJECTION_ROLE, unintercepted
 from dew.batch import FROZEN
 from dew.mesh import vocabulary_held
 
@@ -51,9 +52,11 @@ from .kernels.formats import (
     WORD_PACKED_FORMATS,
     Bf16Window,
     CodedRows,
+    Fp8Bank,
     MxFp8Bank,
     NvFp4,
     TernaryWeights,
+    columns_of,
 )
 from .numerics import LowPrecision, refuse_recipe
 from .parameters import drawn_types, stored_param
@@ -178,10 +181,40 @@ def intercepting(module: nn.Module | None = None) -> bool:
     return any(inspection.watched_by(interceptor, module) for interceptor in installed)
 
 
+@dataclasses.dataclass(frozen=True)
+class RowsInterceptor:
+    """A Flax method interceptor that tells what it makes of a Linear's call: `reads(layer, form)`, whether a
+    read past the call may stand in for it, and the format the layer's rows then round to where they round to
+    `form` around the call: the interceptor's own where rounding them is all it does there (`rounding_rows`),
+    `form` where it leaves the call alone."""
+
+    intercept: Callable
+    reads: Callable[[nn.Module, str | None], tuple[bool, str | None]]
+
+    def __call__(self, next_fun, args, kwargs, context):
+        return self.intercept(next_fun, args, kwargs, context)
+
+
+def _read_apart(layer: nn.Module) -> tuple[bool, str | None]:
+    """Whether a read past `layer`'s call (`column_product`) stands in for it, and the format its rows round
+    to there: its caller's scope's (`INPUT_ROWS`), or that of an interceptor that tells it
+    (`RowsInterceptor`). Any other interceptor's call is its own (`intercepting`)."""
+    from flax.linen import module as flax_module
+
+    from dew.nn import inspection
+
+    apart, form = True, INPUT_ROWS.value
+    for interceptor in flax_module._global_interceptor_stack:
+        if apart and inspection.watched_by(interceptor, layer):
+            apart, form = (interceptor.reads(layer, form) if isinstance(interceptor, RowsInterceptor)
+                           else (False, None))
+    return apart, form
+
+
 STORED_COLUMNS: list[Callable] = []
 """How a stored quantized kernel (a served tree's, no array) gives its columns in spans, registered by the
 module that stores one (`dew.quantization.kernel_columns`, a list of each span's or None where a span cuts a
-scale's tile): what `Dense.owned_columns` reads of a kernel that is no array, this layer's module importing
+scale's tile): what `Dense._wrapped_columns` reads of a kernel that is no array, this layer's module importing
 none above it."""
 
 PRE_CALL_CAPTURES: set[Callable] = set()
@@ -244,14 +277,28 @@ def intercepted() -> bool:
     return INTERCEPTED.value or _ruled()
 
 
-def _ruled() -> bool:
-    """Whether a Qwix rule matches the op at this module under a direct `qwix.quantize_model` call, read
-    through the rule's fact where Qwix intercepts the products (`dew.nn.precision.qwix_rule`)."""
+class RuleRefused(ValueError):
+    """A quantization rule matches a layer whose product multiplies a checkpoint's packed codes
+    (`refuse_rule`)."""
+
+
+def refuse_rule(what: str, op: str) -> None:
+    """Refuse a quantization rule over the module calling (Qwix's, `_ruled`) that matches `op`, the product
+    of JAX's that `what`'s stands for, where it multiplies a checkpoint's packed codes: a rule quantizes a
+    kernel, which they are not, and the product would pass it by."""
+    if _ruled(op):
+        raise RuleRefused(f"{what}'s kernel is packed (a checkpoint's codes, served as they are), and a "
+                          "quantization rule owns its product: load it without packed_weights")
+
+
+def _ruled(op: str = "dot_general") -> bool:
+    """Whether a Qwix rule matches `op` at this module under a direct `qwix.quantize_model` call, read
+    through the rule's fact where Qwix intercepts the products (`dew.nn.qwix_rules.qwix_rule`)."""
     if not QWIX:
         return False
-    from dew.nn.precision import qwix_rule
+    from dew.nn.qwix_rules import qwix_rule
 
-    return qwix_rule() is not None
+    return qwix_rule(op) is not None
 
 
 def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dimensions,
@@ -282,7 +329,11 @@ def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, di
         refuse_recipe("a quantizer's product class", *extents)
         product = layer.dot_general_cls()
     elif intercepted():
-        refuse_recipe("a wrapper's product (an adapter's, a quantizer's)", *extents)
+        refuse_recipe(WRAPPER_OWNER, *extents)
+        if INPUT_ROWS.value is not None:
+            from .coded_rows import rows_dot_general
+
+            product = functools.partial(rows_dot_general, INPUT_ROWS.value, layer.dot_general)
     elif layer.dot_general in (None, float32_dot_general):
         return projections.dot_general(product, projections.kernel_path(layer), columns)(
             inputs, kernel, dimensions, precision=layer.precision, bias=bias, tensor_scale=tensor_scale,
@@ -574,6 +625,13 @@ class _LinearEnvelope(nn.Module):
         raise NotImplementedError
 
 
+PACKED_OWNER = "a checkpoint's packed codes (`packed_weights`)"
+"""What holds a packed Linear's product where the run's recipe would take it (`refuse_recipe`)."""
+
+WRAPPER_OWNER = "a wrapper's product (an adapter's, a quantizer's)"
+"""What holds an intercepted layer's product (`intercepted`) where the run's recipe would take it."""
+
+
 class Dense(_LinearEnvelope, nn.Dense):
     """Flax's Dense, its bias added by `biased` (the module docstring). `kernel_axes` are its kernel's
     logical axes, `[inputs, features]`, which its module declares where it builds it, and its bias takes
@@ -586,35 +644,105 @@ class Dense(_LinearEnvelope, nn.Dense):
         Qwix rule over its module path answers: what a parent joining it with others reads (`joined`)."""
         return intercepted()
 
-    def ruled(self) -> bool:
-        """Whether a Qwix rule matches this layer's product at its own path (`_ruled`), asked within its own
-        scope: a quantization's rule over it, beside a scope that rules none of its products
-        (`column_product`)."""
-        return _ruled()
+    def read_columns(self, inputs: Array, spans: Sequence[tuple[int, int]],
+                     form: str | None) -> jax.Array | None:
+        """`column_product` within the layer's own scope, as its whole call runs, so what a wrapper makes of
+        the layer is asked at its own path; `form`, what its input's rows round to (`_read_apart`)."""
+        depth = jnp.shape(inputs)[-1]
+        if (self.promote_dtype is not promote_dtype or self.dot_general not in (None, float32_dot_general)
+                or self.dot_general_cls is not None):
+            return None
+        bias = fetched(nn.meta.unbox(self.get_variable("params", "bias"))) if self.use_bias else None
+        if self.use_bias and not _held(bias, (self.features,)):
+            return None
+        if self.has_variable(QUANTIZATION, "kernel"):
+            matrix = self.get_variable(QUANTIZATION, "kernel")
+            if not isinstance(matrix, PACKED_FORMATS) or tuple(matrix.shape) != (depth, self.features):
+                return None
+            matrix = fetched(matrix)
+            if form is not None:
+                if not isinstance(matrix, Fp8Bank):
+                    return None
+                kept = None if bias is None else columns_of(bias, spans, -1)
+                return self._over_codes(self._coded, inputs, matrix.columns(spans), form, kept)
+            if isinstance(matrix, (MxFp8Bank, Fp8Bank)):
+                kernel = _tied_decoded(matrix, inputs, self.dtype or jnp.bfloat16)
+            elif not isinstance(matrix, Bf16Window) or _windowed(self, depth, bias):
+                # The packed product of the columns' codes and scales (`columns`), each column's its own.
+                kept = None if bias is None else columns_of(bias, spans, -1)
+                return self._over_codes(self._packed, inputs, matrix.columns(spans), kept,
+                                        sum(end - start for start, end in spans))
+            else:
+                # A window multiplied as its kernel (`_windowed`), decoded, as its whole call decodes it.
+                kernel = _tied_decoded(matrix, inputs)
+        elif form is not None:
+            return None
+        else:
+            kernel = nn.meta.unbox(self.get_variable("params", "kernel"))
+        if intercepted():
+            return self._wrapped_columns(inputs, kernel, bias, spans)
+        return self._own_columns(inputs, kernel, bias, spans)
 
-    def owned_columns(self, inputs: Array, spans: Sequence[tuple[int, int]]) -> jax.Array | None:
-        """`column_product` of a layer under a quantization's scope (`INTERCEPTED`, a direct Qwix
-        provider's), run within its own scope, so a rule over its path reads its path as its whole call's
-        does: each span's columns of its kernel (a stored quantized kernel's with its scales, each column's
-        own, `STORED_COLUMNS`) multiplied as its whole call multiplies its kernel (`_biased`:
-        the rule's product, or lax's accumulated one where none matches), its bias's columns added, side by
-        side. None where a span cuts a scale's tile."""
-        kernel = fetched(nn.meta.unbox(self.get_variable("params", "kernel")))
-        if isinstance(kernel, (jax.Array, np.ndarray)):
+    @nn.nowrap
+    def _wrapped_columns(self, inputs: Array, kernel, bias: Array | None,
+                         spans: Sequence[tuple[int, int]]) -> jax.Array | None:
+        """`read_columns` of a layer whose product a wrapper owns (`intercepted`): each span's columns of its
+        `kernel` (its parameter, a packed one's decode, or a stored quantized kernel with its scales, each
+        column's own, `STORED_COLUMNS`) multiplied as its whole call multiplies it (`_biased`: the rule's
+        product, or lax's accumulated one where none matches), its `bias`'s columns added, side by side. The
+        run's recipe is asked of the whole layer, as its call asks it: refused where it takes the layer, and
+        where it leaves it, it takes no columns of it, whatever their widths. None where a training rule
+        owns the product (its kernel is its parameter, an array; a served one's is stored quantized), or a
+        span cuts a scale's tile."""
+        array = isinstance(kernel, (jax.Array, np.ndarray))
+        if array and _ruled():
+            return None
+        refuse_recipe(WRAPPER_OWNER, jnp.shape(inputs)[-1], self.features)
+        kernel = fetched(kernel)
+        if array:
             parts = [kernel[..., start:end] for start, end in spans]
         else:
             # A served kernel stored quantized, its scales with its columns (`STORED_COLUMNS`).
             parts = STORED_COLUMNS[0](kernel, spans) if STORED_COLUMNS else None
         if parts is None:
             return None
-        bias = fetched(nn.meta.unbox(self.get_variable("params", "bias"))) if self.use_bias else None
         outputs = []
-        for part, (start, end) in zip(parts, spans, strict=True):
-            stored = None if bias is None else bias[start:end]
-            rows, kernel, added = _promoted(self, inputs, part, stored)
-            dimensions = (((rows.ndim - 1,), (0,)), ((), ()))
-            outputs.append(_biased(self, rows, kernel, dimensions, added, lambda bias: bias, stored))
+        with PROJECTION_ROLE(None):
+            for part, (start, end) in zip(parts, spans, strict=True):
+                stored = None if bias is None else bias[start:end]
+                rows, kernel, added = _promoted(self, inputs, part, stored)
+                dimensions = (((rows.ndim - 1,), (0,)), ((), ()))
+                outputs.append(_biased(self, rows, kernel, dimensions, added, lambda bias: bias, stored))
         return outputs[0] if len(outputs) == 1 else jnp.concatenate(outputs, axis=-1)
+
+    @nn.nowrap
+    def _own_columns(self, inputs: Array, kernel, bias: Array | None,
+                     spans: Sequence[tuple[int, int]]) -> jax.Array | None:
+        """`read_columns` of a layer whose product is its own: the template's, or the run's recipe's where it
+        takes the columns as it takes the whole (`projections.recipe_keeps`), its operands promoted whole and
+        its kernel placed and scaled as its whole product's (`projections.dot_general`'s `columns`)."""
+        depth = jnp.shape(inputs)[-1]
+        if (not _held(kernel, (depth, self.features))
+                or not projections.recipe_keeps(depth, self.features, spans)):
+            return None
+
+        def columns(leaf: Array) -> Array:
+            return columns_of(leaf, spans, -1)
+
+        stored = None if bias is None else columns(bias)
+        inputs, kernel, bias = _promoted(self, inputs, kernel, bias)
+        dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
+        kept = None if bias is None else columns(bias)
+        # Under a delayed-scaling NVFP4 recipe, its rows at its history's scale, this call's amax recorded
+        # (read where the layer holds it, as this method declares none; else its whole call refuses).
+        scale = None
+        if delayed(kernel.shape) is not None:
+            if not self.has_variable(NVFP4_HISTORY, 'amax_history'):
+                return None
+            scale = projections.delayed_tensor_scale(self.get_variable(NVFP4_HISTORY, 'amax_history'))
+            recorded(self, 'amax_history', inputs)
+        return _biased(self, inputs, kernel, dimensions, kept, lambda bias: bias, stored, tensor_scale=scale,
+                       columns=columns)
 
     def _linear(self, inputs: Array) -> jax.Array:
         width = jnp.shape(inputs)[-1]
@@ -634,10 +762,14 @@ class Dense(_LinearEnvelope, nn.Dense):
             # admits its window (`Bf16Window.admitted`, as every reader of it asks), decoded for this product
             # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
             kernel = _tied_decoded(kernel, inputs)
-        if isinstance(kernel, MxFp8Bank):
+        if INPUT_ROWS.value is not None and isinstance(kernel, Fp8Bank):
+            return self._over_codes(self._coded, inputs, kernel, INPUT_ROWS.value, fetched(bias))
+        # Else a product of FP8 rows takes a matrix (`coded_rows.rows_dot_general`).
+        rounds = INPUT_ROWS.value is not None and isinstance(kernel, WORD_PACKED_FORMATS)
+        if rounds or isinstance(kernel, (MxFp8Bank, Fp8Bank)):
             kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
-            return self._packed(inputs, kernel, fetched(bias))
+            return self._over_codes(self._packed, inputs, kernel, fetched(bias))
         stored = bias
         inputs, kernel, bias = _promoted(self, inputs, kernel, bias)
         dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
@@ -647,6 +779,30 @@ class Dense(_LinearEnvelope, nn.Dense):
             recorded(self, 'amax_history', inputs)
         return _biased(self, inputs, kernel, dimensions, bias, lambda bias: bias, stored, tensor_scale=scale)
 
+    @nn.nowrap
+    def _over_codes(self, product: Callable[..., jax.Array], inputs: Array, *operands) -> jax.Array:
+        """`product(inputs, *operands)`, the layer's over its packed kernel's own codes (`_coded`, `_packed`)
+        or some columns of them, refused where another would own it, asked of its whole extents: a
+        quantization rule over it (`refuse_rule`) and the run's recipe (`refuse_recipe`). No rule's then, its
+        operations are none for a provider over other layers to take (`unintercepted`): Qwix's own
+        `ragged_dot` takes no output sharding, which a launch's meaning states. A packed kernel its layer
+        decodes is multiplied as any kernel, by its owner's product."""
+        refuse_rule(str(self.name), "dot_general")
+        refuse_recipe(PACKED_OWNER, jnp.shape(inputs)[-1], self.features)
+        return unintercepted(product)(inputs, *operands)
+
+    @nn.nowrap
+    def _coded(self, inputs: Array, matrix: Fp8Bank, form: str, bias: Array | None) -> jax.Array:
+        """The layer over an FP8 release's own codes, its input's rows rounded to `form` as the release
+        declares (`coded_rows.fp8_linear_product`), rounded as the layer's product rounds (`sums_of`), its
+        bias added to the rounded product, as vLLM adds it."""
+        from .coded_rows import fp8_linear_product, sums_of
+
+        rows = jnp.asarray(inputs, self.dtype or jnp.bfloat16)
+        sums = sums_of(self.dot_general, form, rows.dtype, self.precision)
+        out = fp8_linear_product(rows, form, matrix, self.kernel_axes, out_dtype=sums.rounded_to)
+        out = sums.settled(out)
+        return out if bias is None else biased(out, jnp.asarray(bias, out.dtype))
 
     @nn.nowrap
     def _packed(self, inputs: Array, matrix: NvFp4 | TernaryWeights | Bf16Window,
@@ -658,18 +814,14 @@ class Dense(_LinearEnvelope, nn.Dense):
         time to int8, each {-1, 0, 1} code's product exact, the scales after) or a lossless bfloat16
         window's (`gemm.window_product`, row 5387: the inputs rounded to bfloat16 times its weights, each
         decoded exactly, in the template's stages where it runs), its fp32 sum plus its bias
-        rounded once to the layer's dtype. Frozen, as the codes are a
-        checkpoint's; a quantization rule over the site (Qwix's) quantizes a kernel, which a packed one is
-        not, and is refused. A source's stored input scale at the site (a W4A4 NVFP4 weight's, row 11674)
-        quantizes and dequantizes its input before the layer's call (`quantization.InputQuantization`), so
-        the rows this product reads are those, in bfloat16 as a W4A4 load serves them (`Pretrained.load`).
+        rounded once to the layer's dtype. Frozen, as the codes are a checkpoint's. A source's stored input
+        scale at the site (a W4A4 NVFP4 weight's, row 11674) quantizes and dequantizes its input before the
+        layer's call (`quantization.InputQuantization`), so the rows this product reads are those, in
+        bfloat16 as a W4A4 load serves them (`Pretrained.load`).
         `features`, the width of `matrix` and `bias` where they are columns of the layer's (`column_product`),
         else its own."""
         from dew.nn.kernels.gemm import nvfp4_product, ternary_weight_product, window_product
 
-        if _ruled():
-            raise ValueError(f"{self.name}'s kernel is packed (a checkpoint's codes, served as they "
-                             "are), and a quantization rule owns its product: load it without packed_weights")
         width = jnp.shape(inputs)[-1]
         dtype = self.dtype if self.dtype is not None else jnp.result_type(inputs)
         # The rows counted, not inferred: a packed matrix of no depth takes inputs of no width.
@@ -703,74 +855,21 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
     `Dense._packed`; a window the layer decodes, its decode's), no interceptor or capture of a caller's
     watching its call (`intercepting`, `observed`: its call is the watcher's), a low-precision recipe taking
     the columns as it takes the whole (`projections.recipe_keeps`: each span on its blocks, an NVFP4 weight's
-    tensor scale the whole kernel's), and inputs to multiply. Under a quantization's scope (`INTERCEPTED`, a
-    direct Qwix provider's) its columns are its kernel's columns multiplied in its own scope
-    (`Dense.owned_columns`: a served quantized kernel's with its stored scales), but where a training rule
-    owns its product (Qwix finds a quantized-training rule's weight by its parameter's identity, which no
-    column of it is, and a backward quantization scales its transposed kernel across every column). Its
+    tensor scale the whole kernel's), and inputs to multiply, all of it asked and run in the layer's own scope
+    (`Dense.read_columns`). Where a quantization owns its product (`intercepted`) its columns are its kernel's
+    columns multiplied so (`_wrapped_columns`: a served quantized kernel's with its stored scales), but where
+    a training rule owns it (Qwix finds a quantized-training rule's weight by its parameter's identity, which
+    no column of it is, and a backward quantization scales its transposed kernel across every column). Its
     operands are promoted whole, its kernel placed as its whole product places it (`projections.dot_general`'s
     `columns`), its product the recipe's or the template's over the columns, a delayed recipe's rows at the
     layer's history's scale, this call's amax recorded once (`history_scale`, `recorded`), as its whole call
-    records it. None elsewhere: its caller then takes its whole call (row 15047). What a packed group's member
-    reads of its own input (`dew.nn.joined.members_apart`)."""
-    if type(layer) is not Dense or jnp.size(inputs) == 0 or intercepting(layer) or observed(layer):
+    records it. A layer whose source rounds its rows (`_read_apart`) rounds them so here too, over an FP8
+    bank's columns (`Dense._coded`). None elsewhere: its caller then takes its whole call (row 15047). What a
+    packed group's member reads of its own input (`dew.nn.joined.members_apart`)."""
+    if type(layer) is not Dense or jnp.size(inputs) == 0 or observed(layer):
         return None
-    depth = jnp.shape(inputs)[-1]
-    width = sum(end - start for start, end in spans)
-    if (layer.promote_dtype is not promote_dtype or layer.dot_general not in (None, float32_dot_general)
-            or layer.dot_general_cls is not None):
-        return None
-    bias = fetched(nn.meta.unbox(layer.get_variable("params", "bias"))) if layer.use_bias else None
-    if layer.use_bias and not _held(bias, (layer.features,)):
-        return None
-
-    def columns(leaf: Array) -> Array:
-        parts = [leaf[..., start:end] for start, end in spans]
-        return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-1)
-
-    if layer.has_variable(QUANTIZATION, "kernel"):
-        matrix = layer.get_variable(QUANTIZATION, "kernel")
-        # A rule over a packed kernel its whole call refuses (`Dense._packed`).
-        if (not isinstance(matrix, PACKED_FORMATS) or tuple(matrix.shape) != (depth, layer.features)
-                or layer.ruled()):
-            return None
-        matrix = fetched(matrix)
-        if isinstance(matrix, MxFp8Bank):
-            kernel = _tied_decoded(matrix, inputs, layer.dtype or jnp.bfloat16)
-        elif not isinstance(matrix, Bf16Window) or _windowed(layer, depth, bias):
-            # The packed product of the columns' codes and scales (`columns`), each column's its own.
-            kept = None if bias is None else columns(bias)
-            return layer._packed(inputs, matrix.columns(spans), kept, width)
-        else:
-            # A window multiplied as its kernel (`_windowed`), decoded, as its whole call decodes it.
-            kernel = _tied_decoded(matrix, inputs)
-    elif INTERCEPTED.value or providing():
-        # A training rule's kernel is its parameter, an array; a served one's is stored quantized.
-        stored = nn.meta.unbox(layer.get_variable("params", "kernel"))
-        if layer.ruled() and isinstance(stored, (jax.Array, np.ndarray)):
-            return None
-        return layer.owned_columns(inputs, spans)
-    else:
-        kernel = nn.meta.unbox(layer.get_variable("params", "kernel"))
-        if not _held(kernel, (depth, layer.features)):
-            return None
-    if not projections.recipe_keeps(depth, layer.features, spans):
-        return None
-    whole = bias
-    inputs, kernel, bias = _promoted(layer, inputs, kernel, bias)
-    stored = None if whole is None else columns(whole)
-    dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
-    kept = None if bias is None else columns(bias)
-    # Under a delayed-scaling NVFP4 recipe, its rows at the layer's history's scale, this call's amax recorded
-    # (read where the layer holds it, as no method of its own declares it here; else its whole call refuses).
-    scale = None
-    if delayed(kernel.shape) is not None:
-        if not layer.has_variable(NVFP4_HISTORY, 'amax_history'):
-            return None
-        scale = projections.delayed_tensor_scale(layer.get_variable(NVFP4_HISTORY, 'amax_history'))
-        recorded(layer, 'amax_history', inputs)
-    return _biased(layer, inputs, kernel, dimensions, kept, lambda bias: bias, stored, tensor_scale=scale,
-                   columns=columns)
+    apart, form = _read_apart(layer)
+    return layer.read_columns(inputs, spans, form) if apart else None
 
 
 def _held(leaf: jax.Array | np.ndarray | None, shape: tuple[int, ...]) -> bool:
@@ -865,6 +964,30 @@ def _contractions(module: nn.Dense | nn.DenseGeneral, ndim: int
     if isinstance(module, nn.DenseGeneral):
         return _axes(module.axis, ndim), _axes(module.batch_dims, ndim)
     return (ndim - 1,), ()
+
+
+@contextlib.contextmanager
+def rounding_rows(layer: nn.Dense | nn.DenseGeneral, form: str) -> Iterator[None]:
+    """Within the block the Linear `layer` multiplies its input's rows rounded to `form`
+    (`coded_rows.rows_dot_general`). Dew's read the format where they take their product (`_product`); flax's
+    take theirs from their `dot_general`, which holds it for the call, so flax's own arithmetic runs and
+    every other interceptor sees the call. A quantizer's product class beside it is two roundings of one
+    product, which no source states an order for, and is refused."""
+    from .coded_rows import rows_dot_general
+
+    if layer.dot_general_cls is not None:
+        raise ValueError(f"{layer.name} multiplies by a quantizer's product class, and its source rounds its "
+                         f"input rows to {form!r}: one of the two owns the product")
+    with INPUT_ROWS(form):
+        if isinstance(layer, (Dense, DenseGeneral)):
+            yield
+            return
+        held = layer.dot_general
+        object.__setattr__(layer, "dot_general", functools.partial(rows_dot_general, form, held))
+        try:
+            yield
+        finally:
+            object.__setattr__(layer, "dot_general", held)
 
 
 def _plain_dense(module: nn.Module) -> bool:

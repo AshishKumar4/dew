@@ -42,7 +42,7 @@ from dew.nn.inputs import (
     document_reach,
 )
 from dew.nn.inspection import INDEXER_COLLECTION, QK
-from dew.nn.joined import projected_output
+from dew.nn.joined import projected_output, side_by_side_group
 from dew.nn.kv_cache import (
     CURSOR,
     KVCache,
@@ -398,7 +398,7 @@ class MultiHeadLatentAttention(LinearProducts):
 
     The query width `qk_nope_head_dim + qk_rope_head_dim` (192 in the released
     V3 configs, past cudnn's tiles) decides the kernel, values padded to it
-    (`widen_value_heads`). A mask materialized outside decode (packed
+    (`one_head_width`). A mask materialized outside decode (packed
     documents, row validity, the selection) takes 'auto' and 'cudnn' to xla.
     """
 
@@ -647,7 +647,7 @@ class MultiHeadLatentAttention(LinearProducts):
             return 1.0
         return yarn_query_scale(self.rope_scaling)
 
-    def _queries(self, x, place: LogicalAxes):
+    def _queries(self, x, place: LogicalAxes, *, q_raw: jax.Array | None = None):
         """`[B, S, H, nope+rope]` queries, the residual the indexer reads, the query latent computed
         where `place` puts it, and under `query_gate` the output gate's logits `[B, S, H * v]`, else
         None."""
@@ -658,21 +658,22 @@ class MultiHeadLatentAttention(LinearProducts):
         gate = None
         if self.q_lora_rank is None:
             q_resid = None
-            queries = self.q_proj(x)
+            queries = self.q_proj(x) if q_raw is None else q_raw
         elif self.query_gate:
-            compressed = constrain(self.q_a_proj(constrain(x, place)), place)
+            compressed = constrain(self.q_a_proj(constrain(x, place)) if q_raw is None else q_raw, place)
             q_resid = constrain(self.q_a_layernorm(compressed), place)
             fused = self.q_gate_proj(constrain(jnp.concatenate([q_resid, compressed], axis=-1), RESIDUAL))
             per_head = fused.reshape(batch, length, self.num_heads, qk_head_dim + self.v_head_dim)
             queries, gate = jnp.split(per_head, [qk_head_dim], axis=-1)
             gate = gate.reshape(batch, length, self.num_heads * self.v_head_dim)
         else:
-            q_resid = constrain(self.q_a_layernorm(self.q_a_proj(constrain(x, place))), place)
+            q_resid = constrain(self.q_a_layernorm(
+                self.q_a_proj(constrain(x, place)) if q_raw is None else q_raw), place)
             queries = self.q_b_proj(constrain(q_resid, RESIDUAL))
         queries = checkpoint_name(queries, Residual.Q_PROJ)
         return queries.reshape(batch, length, self.num_heads, qk_head_dim), q_resid, gate
 
-    def _latents(self, x, place: LogicalAxes):
+    def _latents(self, x, place: LogicalAxes, *, kv_raw: jax.Array | None = None):
         """The normed KV latent and the raw decoupled rope head.
 
         The tensor axis splits the heads, not the latents, so every tensor
@@ -681,7 +682,8 @@ class MultiHeadLatentAttention(LinearProducts):
         tensor=8. Where `place` is `SPREAD` they run on each shard's own
         tokens, a slice of a residual every shard holds whole, and the
         latents are gathered for the head-split up-projections."""
-        compressed = constrain(self.kv_a_proj_with_mqa(constrain(x, place)), place)
+        compressed = constrain(self.kv_a_proj_with_mqa(constrain(x, place)) if kv_raw is None else kv_raw,
+                               place)
         latent, rot = jnp.split(compressed, [self.kv_lora_rank], axis=-1)
         return constrain(self.kv_a_layernorm(latent), RESIDUAL), constrain(rot, RESIDUAL)
 
@@ -787,6 +789,60 @@ class MultiHeadLatentAttention(LinearProducts):
                 and type(self)._attend is MultiHeadLatentAttention._attend
                 and type(self)._output is MultiHeadLatentAttention._output)
 
+    def _input_projections(self, x, place: LogicalAxes):
+        """Run shared-input down/query/gate projections side by side when hooks are not overridden."""
+        q_raw = kv_raw = g_raw = None
+        if (type(self)._queries is MultiHeadLatentAttention._queries
+                and type(self)._latents is MultiHeadLatentAttention._latents):
+            can_gate = (self.output_gate and place == RESIDUAL
+                        and type(self)._output is MultiHeadLatentAttention._output
+                        and type(self)._attend is MultiHeadLatentAttention._attend)
+            placed_x = constrain(x, place)
+            if self.q_lora_rank is not None:
+                joined = side_by_side_group((self.q_a_proj, self.kv_a_proj_with_mqa),
+                                            (self.g_proj,) if can_gate else (), placed_x)
+                if joined is not None:
+                    q_raw, kv_raw = joined[id(self.q_a_proj)], joined[id(self.kv_a_proj_with_mqa)]
+                    g_raw = joined.get(id(self.g_proj)) if can_gate else None
+            elif place == RESIDUAL:
+                extras = (self.kv_a_proj_with_mqa, *((self.g_proj,) if can_gate else ()))
+                joined = side_by_side_group((self.q_proj,), extras, placed_x)
+                if joined is not None:
+                    q_raw = joined[id(self.q_proj)]
+                    kv_raw = joined.get(id(self.kv_a_proj_with_mqa))
+                    g_raw = joined.get(id(self.g_proj)) if can_gate else None
+        queries, q_resid, gate = (self._queries(x, place) if q_raw is None
+                                  else self._queries(x, place, q_raw=q_raw))
+        gating = g_raw if g_raw is not None else (x if gate is None else gate)
+        latent, rot = (self._latents(x, place) if kv_raw is None
+                       else self._latents(x, place, kv_raw=kv_raw))
+        return queries, q_resid, gating, latent, rot, g_raw is not None
+
+    def _call_output(self, attention, gating, squares: RmsRead | None, gate_projected: bool):
+        """Invoke `_output` without passing new keywords when subclasses override the two-arg signature."""
+        if squares is None and not gate_projected:
+            return self._output(attention, gating)
+        if squares is None:
+            return self._output(attention, gating, gate_projected=True)
+        if not gate_projected:
+            return self._output(attention, gating, squares=squares)
+        return self._output(attention, gating, squares=squares, gate_projected=True)
+
+    def _call_attend(self, query, key, value, gating, mask, implementation, *, causal: bool, bias,
+                     unselected, documents, prologues, squares: RmsRead | None, gate_projected: bool):
+        """Invoke `_attend` without passing new keywords when subclasses override its signature."""
+        attend = functools.partial(
+            self._attend, query, key, value, gating, mask, implementation, causal=causal, bias=bias,
+            unselected=unselected, documents=documents, force_fp32_for_softmax=self.force_fp32_for_softmax,
+            prologues=prologues)
+        if squares is None and not gate_projected:
+            return attend()
+        if squares is None:
+            return attend(gate_projected=True)
+        if not gate_projected:
+            return attend(squares=squares)
+        return attend(squares=squares, gate_projected=True)
+
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL, prediction_phase: PredictionPhase = "ordinary", *,
                  _squares: RmsRead | None = None):
@@ -794,10 +850,7 @@ class MultiHeadLatentAttention(LinearProducts):
         batch, length, _ = x.shape
         self._check_call(call, batch, length)
         place = down_projection(x, (self.q_lora_rank or 0) + self.kv_lora_rank + self.qk_rope_head_dim)
-        queries, q_resid, gate = self._queries(x, place)
-        # What the output gate reads (`_output`): the gate's logits beside the queries, else the input.
-        gating = x if gate is None else gate
-        latent, rot = self._latents(x, place)
+        queries, q_resid, gating, latent, rot, gate_projected = self._input_projections(x, place)
         decode, attention_metadata = call.decode, call.metadata
         causal, mask, objective, unselected = self.causal, None, None, None
         implementation = chosen_attention()
@@ -867,9 +920,9 @@ class MultiHeadLatentAttention(LinearProducts):
                     slots=positions, prediction_phase=prediction_phase)
                 if self.sparse:
                     if self._attends_sparsely(selection, length):
-                        return self._output(self._sparse_attention(
-                            q_pass, q_rot, latent, rot, selection, index_scores), gating,
-                            **({} if _squares is None else {"squares": _squares}))
+                        return self._call_output(
+                            self._sparse_attention(q_pass, q_rot, latent, rot, selection, index_scores),
+                            gating, _squares, gate_projected)
                     keep = selection_mask(selection, length)
                     mask, causal = keep[:, None], False
                     unselected = self._empty_selection(keep, row_valid)
@@ -904,10 +957,9 @@ class MultiHeadLatentAttention(LinearProducts):
                 force_fp32_for_softmax=self.force_fp32_for_softmax)
         # An unselected query of a packed document reads that document's keys alike (`_attend`).
         documents = None if unselected is None or segment_ids is None else (segment_ids, row_valid)
-        return self._attend(query, key, value, gating, mask, implementation, causal=causal, bias=bias,
-                            unselected=unselected, documents=documents,
-                            force_fp32_for_softmax=self.force_fp32_for_softmax, prologues=prologues,
-                            **({} if _squares is None else {"squares": _squares}))
+        return self._call_attend(query, key, value, gating, mask, implementation, causal=causal, bias=bias,
+                                 unselected=unselected, documents=documents, prologues=prologues,
+                                 squares=_squares, gate_projected=gate_projected)
 
     def _placed(self, q_rot, rot, positions, reach=None):
         """An uncached call's rope heads at `positions`, their angles and its prologues: the heads as given
@@ -1120,7 +1172,7 @@ class MultiHeadLatentAttention(LinearProducts):
 
     def _attend(self, query, key, value, gating, mask, implementation, *, causal: bool = False, bias=None,
                 unselected=None, documents=None, force_fp32_for_softmax: bool = True, prologues=None,
-                squares: RmsRead | None = None):
+                squares: RmsRead | None = None, gate_projected: bool = False):
         """The attention over `key` and `value` and its output projection, sowing the per-head
         maxima QK-Clip reads where a caller opened the collection. A query `unselected` marks reads
         every key alike, the mean of the values, as a selection that chose nothing does in the
@@ -1149,8 +1201,7 @@ class MultiHeadLatentAttention(LinearProducts):
             uniform = (jnp.mean(widened(value), axis=1, keepdims=True)
                        if documents is None else document_means(value, *documents)).astype(attention.dtype)
             attention = jnp.where(unselected, uniform, attention)
-        return (self._output(attention, gating) if squares is None
-                else self._output(attention, gating, squares=squares))
+        return self._call_output(attention, gating, squares, gate_projected)
 
     def _qk_open(self) -> bool:
         return not self.is_initializing() and self.is_mutable_collection(QK)
@@ -1208,7 +1259,7 @@ class MultiHeadLatentAttention(LinearProducts):
             latent, rot, key_weight, value_weight, selection,
             scale=1.0 / math.sqrt(nope + self.qk_rope_head_dim), precision=self.precision)
 
-    def _output(self, attention, gating, *, squares: RmsRead | None = None):
+    def _output(self, attention, gating, *, squares: RmsRead | None = None, gate_projected: bool = False):
         """o_proj over the heads' context, gated where it has a gate: by `sigmoid(g_proj(gating))`, the
         layer's input's, under `output_gate`; by `gating`'s own sigmoid, the gate's logits, under
         `query_gate`, in at least float32 and rounded once (modeling_axk2.py:670)."""
@@ -1220,7 +1271,7 @@ class MultiHeadLatentAttention(LinearProducts):
             wide = at_least_fp32(context.dtype)
             context = (context.astype(wide) * logistic(gating.astype(wide))).astype(context.dtype)
         elif self.output_gate:
-            context = context * logistic(self.g_proj(gating))
+            context = context * logistic(gating if gate_projected else self.g_proj(gating))
         return projected_output(self.o_proj, context, Residual.O_PROJ, squares)
 
 

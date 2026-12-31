@@ -29,10 +29,11 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import functools
 import math
 from collections.abc import Callable, Hashable, Sequence
-from typing import Protocol, Self, overload
+from typing import Protocol, Self, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -71,6 +72,7 @@ from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_
 from dew.nn.nested import nested
 from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
 from dew.nn.programs import canonical_precision, equations, own_preset
+from dew.nn.qwix_rules import qwix_rule
 from dew.nn.sharding import explicit_spec, holds_partial, holds_sum, resharded_as, spec_partitions, summed_to
 
 __all__ = [
@@ -79,9 +81,11 @@ __all__ = [
     "L2NORM_EPS",
     "ROUNDING_STREAM",
     "WIDE_CPU_ARITHMETIC",
+    "SumsWide",
     "accumulated",
     "activation_and_slope",
     "added_to",
+    "asks_bf16",
     "asks_default_precision",
     "at_least_fp32",
     "at_precision",
@@ -141,6 +145,7 @@ __all__ = [
     "two_product",
     "two_sum",
     "uncontracted",
+    "unrounded_head",
     "weighted_total",
     "wide_cpu_arithmetic",
     "widened_reduction",
@@ -1123,44 +1128,9 @@ CONTRACTIONS = (jnp.einsum, jnp.matmul, jnp.dot, jnp.tensordot, jnp.vdot, jnp.in
 """The contractions `accumulated` traces once a call (`_contraction`): JAX's own, whose trace states no
 derivative of its own (`_own_backward`) and depends on its operands' types and its arguments alone."""
 
-_JAX_CODE = (jax.lax.dot_general.__code__, jnp.einsum.__code__)
-"""The code of the contractions every other one calls through, as JAX defines it: a library that
-intercepts JAX's products in place (Qwix's `quantize_model` replaces `jax.lax.dot_general`'s and
-`jax.numpy.einsum`'s) changes it (`_quantized`)."""
-
 _REACHED = {jnp.einsum: ("einsum", "dot_general"), jnp.dot: ("dot", "dot_general")}
 """The ops of JAX's a contraction reaches, as Qwix names the ops it intercepts, where more than
 `dot_general` (which every other contraction calls through)."""
-
-
-def _interception() -> Hashable:
-    """The scope Qwix's rule answers in (`qwix_rule`): the code JAX's `dot_general` runs as Qwix intercepts
-    it, which Qwix makes anew as each interception opens (`_JAX_CODE`), None where none does."""
-    code = jax.lax.dot_general.__code__
-    return None if code is _JAX_CODE[0] else code
-
-
-@_facts.scoped_fact(_interception)
-def qwix_rule(op: str = "dot_general"):
-    """Qwix's rule for `op` at the calling module (`qwix.pallas.get_current_rule`) where Qwix intercepts this
-    thread's products (`_intercepting`), None elsewhere and where none matches: every quantized site's one
-    read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s layers, `_quantized`), alike under
-    Dew's quantization and a model Qwix quantizes directly, unmatched and unintercepted as matched. Its
-    answers hold within the scope they are read in (`_interception`): a value made outside Qwix's
-    interception holds on its None, asked again where one opens; a trace around a quantized model's call (a
-    `dew.jit` step) holds on what it reads itself, never on the rules the call's provider answers."""
-    if not _intercepting():
-        return None
-    from qwix import pallas as qwix_pallas
-
-    return qwix_pallas.get_current_rule(op)
-
-
-def _intercepting() -> bool:
-    """Whether Qwix intercepts this thread's products: within a quantized model's method as Dew's quantization
-    traces it (`_intercepted`), or within one Qwix quantizes directly (`qwix.quantize_model`, whose
-    interception of JAX's products changes `_JAX_CODE`)."""
-    return _intercepted() or (jax.lax.dot_general.__code__, jnp.einsum.__code__) != _JAX_CODE
 
 
 def _quantized(function: Callable) -> bool:
@@ -1373,6 +1343,12 @@ def _bf16_algorithm(precision: jax.lax.PrecisionLike) -> bool:
     return precision_names(precision) == {jax.lax.DotAlgorithmPreset.BF16_BF16_F32.name}
 
 
+def asks_bf16(precision: jax.lax.PrecisionLike) -> bool:
+    """Whether a product at `precision` is asked to multiply at XLA's `BF16_BF16_F32` algorithm, by the call
+    or, where it states none, by the run's configured precision, in any spelling of it."""
+    return _bf16_algorithm(effective_precision(precision))
+
+
 def _held(product: jax.Array, preferred_element_type: DTypeLike | None, *operands) -> jax.Array:
     """A product the dot family formed in fp32 as the dtype it would have returned: the preferred
     one, else its operands' (`products_dtype`)."""
@@ -1464,18 +1440,55 @@ def operand_precision(dtype: Dtype | None, precision: jax.lax.PrecisionLike = No
     return own_preset(dtype)
 
 
-def fp32_result_dot_general(precision: PrecisionLike = None):
-    """Use the layer's promoted operand dtype, widening the accumulation and result to at least FP32."""
-    requested = precision
+@runtime_checkable
+class SumsWide(Protocol):
+    """A Linear's `dot_general` with a policy of its own over its precision and its result, which states its
+    sums without the policy's last rounding: what a caller that scales the sums multiplies by."""
 
-    def dot_general(lhs, rhs, dimension_numbers, precision=None,
-                    preferred_element_type=None):
+    @property
+    def asked(self) -> PrecisionLike:
+        """The precision the policy was given, in place of its layer's."""
+        ...
+
+    def unrounded(self) -> Callable[..., jax.Array]:
+        """The same product, returning its sums in at least fp32 as they are."""
+        ...
+
+
+@runtime_checkable
+class SumsNarrow(SumsWide, Protocol):
+    """A `SumsWide` whose policy may multiply rows bf16 holds in bf16, and round their sums to it."""
+
+    def narrowed(self) -> tuple[Callable[..., jax.Array], Callable[[jax.Array], jax.Array]]:
+        """The product of such rows, returning its sums in at least fp32, and what the policy makes of them
+        once a caller has scaled them."""
+        ...
+
+
+def as_summed(sums: jax.Array) -> jax.Array:
+    """A product's `sums` as they are (`SumsNarrow.narrowed`, of a policy that rounds none)."""
+    return sums
+
+
+@dataclasses.dataclass(frozen=True)
+class _Fp32Result:
+    """`fp32_result_dot_general`'s product at the precision `asked`."""
+
+    asked: PrecisionLike
+
+    def __call__(self, lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None):
         del precision, preferred_element_type  # this head's policy, not the layer's
         return float32_dot_general(lhs, rhs, dimension_numbers,
-                                   precision=operand_precision(lhs.dtype, requested),
+                                   precision=operand_precision(lhs.dtype, self.asked),
                                    preferred_element_type=at_least_fp32(lhs.dtype))
 
-    return dot_general
+    def unrounded(self) -> _Fp32Result:
+        return self
+
+
+def fp32_result_dot_general(precision: PrecisionLike = None) -> _Fp32Result:
+    """Use the layer's promoted operand dtype, widening the accumulation and result to at least FP32."""
+    return _Fp32Result(precision)
 
 
 def scaled(x: jax.Array, factor: float) -> jax.Array:
@@ -2116,8 +2129,9 @@ derivative (`dew.nn.derivatives.surrogate`): its tangent is `x`'s, never rounded
 
 def rounds_to_bf16(dtype: Dtype | None, precision: PrecisionLike = None) -> bool:
     """Whether an fp32-result product under this compute dtype and precision
-    multiplies bf16 operands (`operand_precision`)."""
-    return operand_precision(dtype, precision) is jax.lax.DotAlgorithmPreset.BF16_BF16_F32
+    multiplies bf16 operands (`operand_precision`), however the precision
+    spells the algorithm."""
+    return _bf16_algorithm(operand_precision(dtype, precision))
 
 
 def bf16_logits(logits: jax.Array) -> jax.Array:
@@ -2135,25 +2149,56 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
         default=lambda x: rounded_to(x, jnp.bfloat16))
 
 
-def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None):
-    """Flax adapter for `head_product`. Use the model's compute dtype to decide bf16 rounding
-    before the layer promotes operands. Otherwise use the layer's dtype at the requested precision,
-    IEEE float32 by default, so the sampler and loss read the same logits."""
-    resolved = operand_precision(dtype, precision)
-    rounds = rounds_to_bf16(dtype, precision)
+def unrounded_head(dtype: Dtype | None, precision: jax.lax.PrecisionLike, *, narrow: bool) -> Dtype | None:
+    """The dtype a head computes in over states its source rounds to FP8, in its own call (`_HeadDotGeneral`)
+    as in the output table every other reader of the logits contracts: at least fp32, neither the states nor
+    their logits rounded to bf16. The bf16 algorithm, stated for the model or for the run (`asks_bf16`), asks
+    for bf16 operands: states rounded at powers of two are such (`narrow`, `fake_quant.fp8_rows_fit_bf16`), a
+    head of them computing in `dtype` as any head asked so, and ones at fp32 scales are not, and refused."""
+    if not asks_bf16(precision):
+        return at_least_fp32(dtype)
+    if not narrow:
+        raise ValueError("the head's source rounds its states to FP8 at fp32 scales, which the "
+                         "BF16_BF16_F32 precision stated for the model or its run would round again: state "
+                         "another, or load the source with unrounded_inputs")
+    return dtype
 
-    def dot_general(lhs, rhs, dimension_numbers, precision=None,
-                    preferred_element_type=None):
+
+@dataclasses.dataclass(frozen=True)
+class _HeadDotGeneral:
+    """`head_dot_general`'s product of a model computing in `dtype`, at the precision `asked`."""
+
+    dtype: Dtype | None
+    asked: PrecisionLike
+
+    def __call__(self, lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None):
         del precision, preferred_element_type  # this head's policy, not the layer's
-        if rounds:
+        if rounds_to_bf16(self.dtype, self.asked):
             # The bf16 product, exact in fp32 (`bf16_product`).
             return bf16_logits(bf16_dot_general(lhs, rhs, dimension_numbers))
         return accumulated(functools.partial(
             jax.lax.dot_general, dimension_numbers=dimension_numbers,
-            precision=exact_float32(resolved)),
+            precision=exact_float32(operand_precision(self.dtype, self.asked))),
             lhs, rhs, preferred_element_type=at_least_fp32(lhs.dtype))
 
-    return dot_general
+    def unrounded(self) -> _HeadDotGeneral:
+        """The head over states its source rounds (`unrounded_head`)."""
+        return dataclasses.replace(self, dtype=unrounded_head(self.dtype, self.asked, narrow=False))
+
+    def narrowed(self) -> tuple[Callable[..., jax.Array], Callable[[jax.Array], jax.Array]]:
+        """The head over states its source rounds to bf16 numbers: bf16's where a stated algorithm, no
+        default, makes it so."""
+        if asks_bf16(self.asked) and rounds_to_bf16(self.dtype, self.asked):
+            return bf16_dot_general, bf16_logits
+        wide = unrounded_head(self.dtype, self.asked, narrow=True)
+        return dataclasses.replace(self, dtype=wide), as_summed
+
+
+def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None) -> _HeadDotGeneral:
+    """Flax adapter for `head_product`. Use the model's compute dtype to decide bf16 rounding
+    before the layer promotes operands. Otherwise use the layer's dtype at the requested precision,
+    IEEE float32 by default, so the sampler and loss read the same logits."""
+    return _HeadDotGeneral(dtype, precision)
 
 
 def scaled_logits(logits: jax.Array, scale: jax.Array | None, bias: jax.Array | None) -> jax.Array:

@@ -23,8 +23,9 @@ A program takes its traced constants as arguments, held beside it (`held.pkl`): 
 array it closed over. The roles are a site's truth (`truth`: its float64 program, `arm_arithmetic.Truth`),
 the terms its rows are sized by (`terms`: the float64 walk of the truth, `float64_terms`, whose compiled run
 the store holds for the run's first draw to decide on, `reference_error._cancelling_terms`) and a site's own
-terms program (`site terms`, `reference_error._SiteTerms`). A truth the gate runs as given (NumPy, torch, a
-recording) has no program, and runs as given."""
+terms program (`site terms`, `reference_error._SiteTerms`, or a truth's that sizes its own rows,
+`reference_error.SizedTruth`, whose truth is held with the values those terms read beside it). A truth the
+gate runs as given (NumPy, torch, a recording) has no program, and runs as given."""
 
 from __future__ import annotations
 
@@ -207,13 +208,13 @@ class CompiledTruths:
         own compiler options traced again inside another, `eval_shape`'s, was refused) and its kept
         lowering's launches, noted as its run reports them (`ran`); refused where the call is another program
         (`name`, its role and its inputs' shapes) than the one its label names."""
-        from dew.nn.kernels import tuning
+        from dew.nn.kernels import generation
 
         compiled, shapes, launches = self.arms[label]
         if name != compiled:
             raise ValueError(f"{label}: called in one prepare at two programs (another role or other "
                              "inputs' shapes than its first call's): one label names one program")
-        tuning.noted(launches)
+        generation.noted(launches)
         return jax.tree.map(lambda shape: np.zeros(shape.shape, shape.dtype), shapes)
 
     def holds(self, label: str) -> bool:
@@ -386,14 +387,14 @@ class CompiledTruths:
     def ran(self, label: str, role: str, inputs):
         """The site's arm `role` run on `inputs` (`called`), reporting the routes its prepare's trace of it
         reported (`generation.reported`) and recording the launches it took and their configs
-        (`tuning.noted`), as a trace of it in the run would: the run calls its executable and traces none
+        (`generation.noted`), as a trace of it in the run would: the run calls its executable and traces none
         (row 8374: a matrix cell's routes were empty on its GPU; row 8580: a pinned cell's launches)."""
-        from dew.nn.kernels import generation, tuning
+        from dew.nn.kernels import generation
 
         found = self.called(label, role, inputs)
         record = self._site(label)[1][named(role, inputs)]
         generation.reported(record["routes"])
-        tuning.noted(record["launches"])
+        generation.noted(record["launches"])
         return found
 
     def walked(self, label: str, role: str, inputs) -> str | None:
