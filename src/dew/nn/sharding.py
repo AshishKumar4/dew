@@ -1404,21 +1404,22 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = (),
     reads `whole`, on each shard of its rows, and of its queries, where an Explicit axis splits an operand's
     (`manual_map`): its sorts, searches, gathers, scatters and iotas then read their own rows' entries alone,
     where JAX's Explicit types would ask each to place its operands alike. Each array leaf of `operands`
-    names its leading dimensions by `sides` (in leaf order: `"rows"`, `"queries"` or None each; its leading
-    one its rows where None), the result its own by `out`. One placement holds every leaf, each name split as
-    the first leaf splitting it splits it (`mesh.named_partitions`' `first`), every other dimension, and one
-    of a single entry, whole; a single row broadcast to the rows the others hold within the map
-    (`_each_rows`), on a shard to its own alone, and `whole` on every shard."""
+    names its leading dimensions by `sides` (in leaf order: `"rows"`, `"queries"`, another name `local`
+    reads apart, or None each; its leading one its rows where None), the result its own by `out`. One
+    placement holds every leaf, each name split as the first leaf splitting it splits it (the rows, the
+    queries, then others: `mesh.named_partitions`' `first`), every other dimension, and one of a single
+    entry, whole; a single row broadcast to the rows the others hold within the map (`_each_rows`)."""
     leaves, tree = jax.tree.flatten(operands)
     leaves = [jnp.asarray(leaf) for leaf in leaves]
     names = [(*side, *(None,) * (leaf.ndim - len(side)))
              for leaf, side in zip(leaves, sides or [("rows",)] * len(leaves), strict=True)]
-    found = named_partitions(list(zip(leaves, names, strict=True)), ("rows", "queries"), first=True)
+    order = tuple(dict.fromkeys(("rows", "queries", *(name for each in names for name in each if name))))
+    found = named_partitions(list(zip(leaves, names, strict=True)), order, first=True)
     if found is None or not any(found[1]):
         # No map: the operands as they lie, a dimension no name holds (a query split alone) never gathered.
         return local(*_each_rows(jax.tree.unflatten(tree, leaves)), *whole)
     mesh, splits = found
-    held: dict[str | None, MeshAxes] = dict(zip(("rows", "queries"), splits, strict=True))
+    held: dict[str | None, MeshAxes] = dict(zip(order, splits, strict=True))
     specs = [jax.sharding.PartitionSpec(*(None if size == 1 else held.get(name)
                                           for name, size in zip(dims, leaf.shape, strict=True)))
              for leaf, dims in zip(leaves, names, strict=True)]
