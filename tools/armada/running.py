@@ -487,16 +487,9 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
     any of it outlived the kill, and when pytest itself ended, whatever it left running and however long its
     stop took, None where no kill ended it. Retain its pipe for the artifact even when pytest captures
     nothing."""
-    done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
-                                 env=dict(environment))
-    if pid is None:
-        pid = ci.marked_pid(done.pid)
-
-    finished, signal_end = os.pipe()
-    reader = threading.Thread(target=console.relay, args=(done.stdout, finished))
     ended: list[float] = []
 
-    def leader_ended(leader: int) -> None:
+    def leader_ended(leader: int, finished: int) -> None:
         """Told by the kernel as pytest itself ends, whoever reaps it and whatever it leaves running, or as
         the run is `finished`: one that outlives its kill may never end."""
         poller = select.poll()
@@ -506,15 +499,24 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
             ended.append(time.time())
 
     expired, dump, spent = False, "", 0.0
+    # Each is held from when it is made, and let go last to first: a thread this process may not start leaves
+    # neither the group nor a descriptor behind.
     with contextlib.ExitStack() as held:
-        held.callback(done.stdout.close)
+        finished, signal_end = os.pipe()
         held.callback(os.close, finished)
-        reader.start()
-        held.callback(reader.join)
+        finishing = held.enter_context(io.FileIO(signal_end, "wb"))
+        done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
+                                     env=dict(environment))
+        held.callback(done.stdout.close)
         try:
+            if pid is None:
+                pid = ci.marked_pid(done.pid)
+            reader = threading.Thread(target=console.relay, args=(done.stdout, finished))
+            reader.start()
+            held.callback(reader.join)
             leader = os.pidfd_open(done.pid)
             held.callback(os.close, leader)
-            watcher = threading.Thread(target=leader_ended, args=(leader,))
+            watcher = threading.Thread(target=leader_ended, args=(leader, finished))
             watcher.start()
             held.callback(watcher.join)
             watcher.join(deadline)
@@ -532,7 +534,7 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
                 left = ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
                                             interrupt=signal.SIGINT, settle=ci.SETTLE)
             finally:
-                os.close(signal_end)
+                finishing.close()
     if left:
         message = f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL"
         dump += f"\n{message}"
