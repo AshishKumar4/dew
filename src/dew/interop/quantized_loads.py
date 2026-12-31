@@ -1,6 +1,6 @@
 """A quantized source's bindings at load time, beside its weights' decoding (`dew.interop.codecs`): the
 input quantization its products compute under (`input_quantization`) and what a release states of it
-(`released_inputs`), and the weights a load serves packed (`Pretrained.load`'s `packed_weights`:
+(`release_rounding`), and the weights a load serves packed (`Pretrained.load`'s `packed_weights`:
 `packed_banks`, `with_banks`, `bank_axes`), an MXFP4, NVFP4 or MXFP8 source's experts and a ModelOpt source's
 W4A16_NVFP4 Linears."""
 
@@ -22,7 +22,7 @@ from jax.typing import DTypeLike
 from dew import _records
 from dew.interop import decoder_parts, hf_decoders, unread
 from dew.interop.codecs import QUANTIZATION_CONFIG, PackedWeight, SourceQuantization, inkling2_bank
-from dew.interop.loop_release import decoder_of, with_decoder
+from dew.interop.loop_release import decoder_of, unlooped, with_decoder
 from dew.interop.safetensors_io import LazyTensors
 from dew.interop.streaming import WeightLayout
 from dew.nn.backbones.layer_names import LAYERS
@@ -252,25 +252,39 @@ def _input_scales(codec: SourceQuantization | None, names: Collection[str]) -> f
     return frozenset(name for name in names if name.endswith(codec.input_suffix))
 
 
-def exported_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
-                      names: Collection[str]) -> nn.Module:
-    """`model` as its release's config alone reads back, no expert's inputs rounded: refused where no config
-    states what it rounds (`_keeps_rounding`), which `released_inputs` states beside it."""
-    _keeps_rounding(model, layouts, codec, names)
+class ReleaseRounding(NamedTuple):
+    """What a release of a model states of the input rows it rounds, decided once (`release_rounding`):
+    whether the model rounds those its source declares (`kept`; else none, its release stating the same
+    weights over inputs left as they are, `config`), and the model the release's tensors are translated from,
+    as its config alone reads it back, no expert's inputs rounded (`exported`)."""
+
+    kept: bool
+    exported: nn.Module
+
+    def config(self, config: Mapping[str, object]) -> Mapping[str, object]:
+        """The config the release publishes of its source's `config`: the source's where the model keeps its
+        rounding, else the same weights over inputs left as they are, so a load computes what the model does:
+        ModelOpt's `W4A16_NVFP4` (its FP8 states no such weights: refused), compressed-tensors groups of no
+        `input_activations`, or an fp8 format of no `activation_scheme`."""
+        return config if self.kept else _unrounded_config(config)
+
+
+def release_rounding(model: nn.Module, config: Mapping[str, object], layouts: tuple[WeightLayout, ...],
+                     codec: SourceQuantization | None, names: Collection[str]) -> ReleaseRounding:
+    """The rounding a release of `model` of `config` states (`ReleaseRounding`), of the model its release
+    translates (a residual-read loop's the decoder it repeats, `loop_release.unlooped`), refused where no
+    config states what it rounds (`_keeps_rounding`): one decision its tensors, its weights' codec and its
+    config read alike."""
+    model, _ = unlooped(model, config)
+    kept = _keeps_rounding(model, layouts, codec, names)
     decoder = decoder_of(model)
-    if not isinstance(decoder, RoundsExperts):
-        return model
-    return with_decoder(model, decoder.with_expert_inputs({}))
+    exported = (with_decoder(model, decoder.with_expert_inputs({})) if isinstance(decoder, RoundsExperts)
+                else model)
+    return ReleaseRounding(kept, exported)
 
 
-def released_inputs(config: Mapping[str, object], model: nn.Module, layouts: tuple[WeightLayout, ...],
-                    codec: SourceQuantization | None, names: Collection[str]) -> Mapping[str, object]:
-    """The config a release of `model` publishes of its source's `config`: the source's, or, where that
-    declares inputs rounded and the model rounds none, the same weights over inputs left as they are, so a
-    load computes what the model does: ModelOpt's `W4A16_NVFP4` (its FP8 states no such weights: refused),
-    compressed-tensors groups of no `input_activations`, or an fp8 format of no `activation_scheme`."""
-    if _keeps_rounding(model, layouts, codec, names):
-        return config
+def _unrounded_config(config: Mapping[str, object]) -> Mapping[str, object]:
+    """`config`'s quantization over inputs left as they are (`ReleaseRounding.config`)."""
     held = config if config.get(QUANTIZATION_CONFIG) is not None else _records.record(
         config["text_config"], "text_config")
     stated = dict(_records.record(held[QUANTIZATION_CONFIG], QUANTIZATION_CONFIG))
@@ -303,10 +317,10 @@ def requantized(codec: SourceQuantization | None, tensors: Mapping[str, np.ndarr
                 layouts: tuple[WeightLayout, ...], names: Collection[str],
                 specs: Mapping[str, jax.ShapeDtypeStruct]) -> Mapping[str, np.ndarray]:
     """`tensors` with the weights the source stored quantized, by their `names` and its stored tensors'
-    `specs`, encoded in `codec`, the format the release's own config states (`released_inputs`), beside the
-    input scales `values` hold: a tensor of the source's that format has none of (the scale of an input the
-    release leaves as it is) is no part of it. Each weight is encoded as its stored tensors are read, a group
-    at a time, from the values held."""
+    `specs`, encoded in `codec`, the format the release's own config states (`ReleaseRounding.config`),
+    beside the input scales `values` hold: a tensor of the source's that format has none of (the scale of an
+    input the release leaves as it is) is no part of it. Each weight is encoded as its stored tensors are
+    read, a group at a time, from the values held."""
     assert codec is not None, "a quantized source's release states its format"
     written = {part for name in names for part in (name, *codec.partners(name))}
     stored = {part: spec for part, spec in specs.items() if part in written}
