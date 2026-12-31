@@ -11,6 +11,7 @@ a call it refuses raises. What actually executes on a CUDA device runs with
 kernel's own numbers are tests/test_attention_splash.py.
 """
 
+import contextlib
 import itertools
 
 import jax
@@ -117,12 +118,10 @@ def cudnn_runs_a_calls_packed_documents_on_par(width, lengths, without_determini
 
 
 @pytest.mark.parametrize("implementation", ["cudnn", "flash"])
-def a_fused_kernel_takes_forward_mode_through_the_reference(implementation, without_deterministic_ops):
-    """A fused kernel defines only its reverse-mode derivative, so a JVP
-    traced under `forward_mode_attention` takes its tangent from the
-    reference (`forward_differentiable`): the tangent on par with the xla
-    kernel's from float64 (check 1). Outside the context, jax refuses the
-    JVP of the kernel's custom_vjp, which this also holds."""
+def a_fused_kernel_takes_forward_mode_through_rimes_walk(implementation, without_deterministic_ops):
+    """A fused kernel defines only its reverse-mode derivative, its custom VJP, so a JVP of it, plain or
+    traced under `forward_mode_attention`, takes its tangent from Rime's meaning walked a block of keys at a
+    time (`attention._ran`): each tangent on par with the xla kernel's from float64 (check 1)."""
     from dew.nn.attention import forward_mode_attention
     if implementation == "flash":
         flash_here()
@@ -131,25 +130,20 @@ def a_fused_kernel_takes_forward_mode_through_the_reference(implementation, with
     def attend(name):
         return lambda q, k, v: scaled_dot_product_attention(q, k, v, implementation=name, causal=True)
 
-    def tangent(name):
+    def tangent(name, *, blocked: bool):
         def run(*arrays):
-            with forward_mode_attention():
+            with forward_mode_attention() if blocked else contextlib.nullcontext():
                 return jax.jvp(attend(name), arrays[:3], arrays[3:])[1]
         return run
 
-    # Refused as it lowers for the GPU, computing nothing in a GPU tier part's prepare: JAX stages a
-    # custom_vjp's JVP as a linearization whose evaluation and lowering raise, never its abstract evaluation
-    # (`jax.eval_shape` passed it, row 12632).
-    operands = (jax.ShapeDtypeStruct(shape, jnp.bfloat16),) * 3
-    with pytest.raises(TypeError):
-        jax.jit(lambda *arrays: jax.jvp(attend(implementation), arrays[:3], arrays[3:])).trace(
-            *operands, *operands).lower(lowering_platforms=("cuda",))
     # The truth the reference path's own float64 run, as `test_cpu_fp32_attention_summed_in_float64_takes_
     # forward_mode` takes it.
     draw = normal_drawn(0xF0E, *[shape] * 6, dtype=jnp.bfloat16)
-    assert_as_exact(jax.jit(tangent(implementation)), jax.jit(tangent("xla")), draw,
-                    f"{implementation}'s forward-mode tangent", seeds=FORWARD_MODE_SEEDS,
-                    truth_fn=tangent("reference"))
+    for blocked in (False, True):
+        assert_as_exact(jax.jit(tangent(implementation, blocked=blocked)),
+                        jax.jit(tangent("xla", blocked=blocked)), draw,
+                        f"{implementation}'s forward-mode tangent{', blocked' if blocked else ''}",
+                        seeds=FORWARD_MODE_SEEDS, truth_fn=tangent("reference", blocked=blocked))
 
 
 def trains_on_par_with_xla(implementation: str, q_len: int, kv_len: int, heads: int, kv_heads: int,

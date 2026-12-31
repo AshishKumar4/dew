@@ -1623,6 +1623,24 @@ def test_one_head_width_at_the_querys_scale_is_the_unpadded_attention(widths):
                     seeds=FEWEST_SEEDS)
 
 
+@pytest.mark.parametrize("implementation", ["auto", "xla", "reference"])
+@pytest.mark.parametrize("key_width", [32, 1, 96])
+def test_keys_of_another_width_than_their_queries_are_refused_before_routing(implementation, key_width):
+    """Keys of another width than their 64-wide queries, a call no attention computes, are refused before
+    it routes (`attention._value_of`), whatever its kernel: one head width padded a narrower key out to the
+    queries' width and read its zero columns as theirs, and a 1-wide key broadcast through the reference's
+    product (row 21627)."""
+    query = jax.ShapeDtypeStruct((2, 32, 4, 64), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((2, 32, 2, key_width), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((2, 32, 2, 32), jnp.bfloat16)
+
+    def attended(q, k, v):
+        return attention.scaled_dot_product_attention(q, k, v, causal=True, implementation=implementation)
+
+    with pytest.raises(ValueError):
+        jax.eval_shape(attended, query, key, value)
+
+
 @pytest.mark.gpu
 @pytest.mark.generations("sm90")
 def test_a_cudnn_call_of_values_wider_than_its_queries_is_the_unpadded_attention():
