@@ -1253,6 +1253,26 @@ def carried() -> Carried:
     return Carried(tuple(entries), tuple(_flax_nn().get_logical_axis_rules()))
 
 
+_CAPTURED_CACHE: (
+    tuple[tuple[int, int, int, int], tuple[tuple[tuple[str, _TraceState], ...], tuple[str, ...]]] | None
+) = None
+
+
+def _captured_parts() -> tuple[tuple[tuple[str, _TraceState], ...], tuple[str, ...]]:
+    """Cached `(states_without_admitted, fact_labels_without_admitted)` for `captured()`."""
+    global _CAPTURED_CACHE
+    named = _named_states()
+    sig = (len(_CONTEXTS), len(named), len(FACT_STATES), len(ADMITTED_STATES))
+    if _CAPTURED_CACHE is not None and _CAPTURED_CACHE[0] == sig:
+        return _CAPTURED_CACHE[1]
+    admitted = {STATE_LABELS[at] for at in ADMITTED_STATES}
+    kept = tuple((name, state) for name, state in named if name not in admitted)
+    labels = tuple(STATE_LABELS[at] for at in FACT_STATES if at not in ADMITTED_STATES)
+    parts = (kept, labels)
+    _CAPTURED_CACHE = (sig, parts)
+    return parts
+
+
 def captured() -> Carried:
     """This thread's trace-affecting states (`carried`) as a rule traced later restores them (a declared
     derivative's, `dew.nn.derivatives._Calling`; a linear map's expansion and transposition,
@@ -1262,13 +1282,12 @@ def captured() -> Carried:
     capturing its own, where one answers otherwise. A context the run's execution admits (`ADMITTED_STATES`:
     a server's steps' room) is neither read nor carried here: the rule reads what its own execution admits,
     a decision of which its reader records (`dew.nn.qsa._passes_held`)."""
+    kept, labels = _captured_parts()
     if is_recording():
-        for at in FACT_STATES - ADMITTED_STATES:
-            context_value(STATE_LABELS[at])
-    whole = carried()
-    admitted = {STATE_LABELS[at] for at in ADMITTED_STATES}
-    return Carried(tuple((name, value) for name, value in whole.states if name not in admitted), whole.axes,
-                   suspending())
+        for label in labels:
+            context_value(label)
+    entries = [(name, state.value) for name, state in kept]
+    return Carried(tuple(entries), tuple(_flax_nn().get_logical_axis_rules()), suspending())
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()

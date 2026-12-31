@@ -372,4 +372,32 @@ def _check_explicit_tp_joined_backward(step, counts, sizes, rows, groups, depth,
                                "explicit tp unreduced joined paired backward dx",
                                expect_unreduced=frozenset({"tensor"}))
 
+    # 2D Explicit FSDP + TP: `contracted.partial_contraction` keeps the non-contracted FSDP row split
+    # intact across the tensor shard_map for both replicated and unreduced outputs (row 21632).
+    mesh_2d = MeshSpec(fsdp=2, tensor=2).build(generation.compile_only_gpus("sm103", 4, 268 << 30))
+    explicit_2d = jax.sharding.Mesh(
+        mesh_2d.devices, mesh_2d.axis_names,
+        axis_types=(jax.sharding.AxisType.Explicit,) * len(mesh_2d.axis_names))
+    s2_rep = jax.sharding.NamedSharding(explicit_2d, p_rep)
+    s2_d = jax.sharding.NamedSharding(explicit_2d, jax.sharding.PartitionSpec("fsdp", "tensor"))
+    s2_w = jax.sharding.NamedSharding(explicit_2d, p_w)
+    s2_x_fsdp = jax.sharding.NamedSharding(explicit_2d, jax.sharding.PartitionSpec("fsdp", None))
+    s2_x_red = jax.sharding.NamedSharding(
+        explicit_2d, jax.sharding.PartitionSpec("fsdp", None, reduced=frozenset({"tensor"})))
+    for x_sh, want_spec in (
+        (s2_x_fsdp, jax.sharding.PartitionSpec("fsdp", None)),
+        (s2_x_red, jax.sharding.PartitionSpec("fsdp", None, unreduced=frozenset({"tensor"}))),
+    ):
+        x_s = jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16, sharding=x_sh)
+        w_s = jax.ShapeDtypeStruct((groups, depth, hidden), jnp.bfloat16, sharding=s2_w)
+        d_s = jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16, sharding=s2_d)
+        sz_s = jax.ShapeDtypeStruct((groups,), jnp.int32, sharding=s2_rep)
+        with jax.set_mesh(explicit_2d), generation.assumed("sm103"):
+            out_shape = jax.eval_shape(step, x_s, w_s, w_s, d_s, d_s, sz_s)[0]
+            low = jax.jit(step).lower(x_s, w_s, w_s, d_s, d_s, sz_s)
+        assert out_shape.sharding.spec == want_spec, (out_shape.sharding.spec, want_spec)
+        gmm_calls = [c for c in kernel_calls(low, unrun=True)
+                     if c.kind == "rime" and c.name == "grouped_gmm"]
+        assert len(gmm_calls) == 1 and 'epilogue = "plain"' in gmm_calls[0].config, gmm_calls
+
 

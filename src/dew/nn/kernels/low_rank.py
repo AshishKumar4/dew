@@ -12,6 +12,7 @@ from flax.typing import PrecisionLike
 from jax.custom_derivatives import zero_from_primal
 
 from dew.mesh import explicit_placement, mesh_axes, spec_axes
+from dew.nn.contracted import partial_contraction, replicated_over
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.gemm import gemm, gemm_t
@@ -20,7 +21,7 @@ from dew.nn.numerics import refuse_recipe
 from dew.nn.precision import EXACT_FLOAT32, at_least_fp32
 from dew.nn.precision_values import effective_precision
 from dew.nn.programs import dot_arithmetic
-from dew.nn.sharding import excess_axes, spec_partitions, summed_to, typed_mesh
+from dew.nn.sharding import excess_axes, mapped_part, spec_partitions, summed_to, typed_mesh
 
 LOW_RANK_ROW = 'ledger 1304'
 """The adapted product's fused form (docs/design/kernel-templates.md, Appendix C row 26)."""
@@ -67,26 +68,31 @@ TP) wherever the recipe takes none of it; else its base product and its update a
 def column_sharding(x: jax.Array, kernel: jax.Array, a: jax.Array, b: jax.Array,
                     bias: jax.Array | None = None) -> tuple[str, ...] | None:
     """Column-sharding Explicit mesh axes shared by 2D `kernel` and `b` when depth is unsharded and `x` is
-    whole over those axes (allowing per-shard base+rank GEMMs with co-located `plus_prior`), else None."""
+    whole over those axes (allowing per-shard base+rank GEMMs with co-located `plus_prior`), preserving
+    unrelated Explicit reduction metadata such as `reduced={'fsdp'}` from `Loop(gathered=True)` (21649)."""
     if kernel.ndim != 2 or a.ndim != 2 or b.ndim != 2:
         return None
     k_p, b_p = explicit_placement(jax.typeof(kernel)), explicit_placement(jax.typeof(b))
-    if (k_p is None or b_p is None or k_p.spec.reduced or k_p.spec.unreduced
-            or b_p.spec.reduced or b_p.spec.unreduced):
+    if k_p is None or b_p is None:
         return None
     k_parts, b_parts = spec_partitions(k_p.spec, 2), spec_partitions(b_p.spec, 2)
     col_axes = mesh_axes(k_parts[1])
     if not col_axes or k_parts[0] is not None or b_parts[0] is not None or mesh_axes(b_parts[1]) != col_axes:
         return None
+    col_set = frozenset(col_axes)
+    if any(not col_set.isdisjoint(p.spec.reduced | p.spec.unreduced) for p in (k_p, b_p)):
+        return None
     if ((a_p := explicit_placement(jax.typeof(a))) is not None
-            and (a_p.spec.reduced or a_p.spec.unreduced or spec_partitions(a_p.spec, 2) != (None, None))):
+            and (not col_set.isdisjoint(a_p.spec.reduced | a_p.spec.unreduced)
+                 or not col_set.isdisjoint(spec_axes(a_p.spec)))):
         return None
     if ((x_p := explicit_placement(jax.typeof(x))) is not None
-            and (x_p.spec.reduced or x_p.spec.unreduced or spec_partitions(x_p.spec, x.ndim)[-1] is not None
-                 or not set(col_axes).isdisjoint(spec_axes(x_p.spec)))):
+            and (x_p.spec.reduced or x_p.spec.unreduced
+                 or spec_partitions(x_p.spec, x.ndim)[-1] is not None
+                 or not col_set.isdisjoint(spec_axes(x_p.spec)))):
         return None
     if (bias is not None and (bias_p := explicit_placement(jax.typeof(bias))) is not None
-            and (bias_p.spec.reduced or bias_p.spec.unreduced
+            and (not col_set.isdisjoint(bias_p.spec.reduced | bias_p.spec.unreduced)
                  or mesh_axes(spec_partitions(bias_p.spec, 1)[0]) not in ((), col_axes))):
         return None
     return col_axes
@@ -98,6 +104,12 @@ def _can_split_prior(dtype: jnp.dtype, precision: PrecisionLike, wide: jnp.dtype
     `F16_F16_F16`, or permits imprecise accumulation)."""
     algo = dot_arithmetic(effective_precision(precision), dtype, dtype)
     return algo is None or (algo.accumulation_bits >= jnp.finfo(wide).bits and not algo.imprecise)
+
+
+def _col_spec(operand: jax.Array, col_axes: tuple[str, ...]) -> jax.sharding.PartitionSpec:
+    """Explicit placement of `operand` projected onto the column-sharded TP axes `col_axes`."""
+    placed = explicit_placement(jax.typeof(operand))
+    return jax.sharding.PartitionSpec() if placed is None else mapped_part(placed.spec, col_axes)
 
 
 def low_rank(lhs: jax.Array, kernel: jax.Array, a: jax.Array, b: jax.Array, scale,
@@ -113,25 +125,9 @@ def low_rank(lhs: jax.Array, kernel: jax.Array, a: jax.Array, b: jax.Array, scal
     scale_f32 = jnp.asarray(scale, jnp.float32)
     sizes = None if group_sizes is None else group_sizes.astype(jnp.int32)
     compute_dt = jnp.dtype(lhs.dtype)
-    col_axes = None if sizes is not None else column_sharding(lhs, kernel, a, b)
-    if col_axes is not None:
-        col_part: str | tuple[str, ...] = col_axes[0] if len(col_axes) == 1 else col_axes
-        p_col = jax.sharding.PartitionSpec(None, col_part)
-        p_rep = jax.sharding.PartitionSpec()
-        # Widen replicated `lhs` and `a` before `shard_map` so its transpose reduces partial gradients across
-        # `col_axes` in at least fp32 before one final rounding.
-        lhs_w = lhs.astype(at_least_fp32(lhs.dtype))
-        a_w = a.astype(at_least_fp32(a.dtype))
-
-        def local(l_in, k_in, a_in, b_in, s_in):
-            return _low_rank(l_in, k_in, a_in, b_in, s_in, None, compute_dt, out_dtype, precision,
-                             interpret_on_cpu)
-
-        with typed_mesh(kernel):
-            return jax.shard_map(
-                local, in_specs=(p_rep, p_col, p_rep, p_col, p_rep), out_specs=p_col,
-                axis_names=set(col_axes), check_vma=False)(lhs_w, kernel, a_w, b, scale_f32)
-    return _low_rank(lhs, kernel, a, b, scale_f32, sizes, compute_dt, out_dtype, precision, interpret_on_cpu)
+    col_axes = () if sizes is not None else (column_sharding(lhs, kernel, a, b) or ())
+    return _low_rank(lhs, kernel, a, b, scale_f32, sizes, compute_dt, out_dtype, precision,
+                     interpret_on_cpu, col_axes)
 
 
 def plus_prior(acc: jax.Array, prior: jax.Array) -> jax.Array:
@@ -157,27 +153,92 @@ def _rank_product(lhs: jax.Array, factor: jax.Array, scale: jax.Array, precision
     return scale.astype(wide) * summed
 
 
-def _extended(lhs, kernel, a, b, scale, group_sizes, compute_dtype, out_dtype, precision, interpret_on_cpu):
+def _extended(lhs, kernel, a, b, scale, group_sizes, compute_dtype, out_dtype, precision, interpret_on_cpu,
+              col_axes: tuple[str, ...] = ()):
     """`low_rank`'s value and its rank projection `t`, in at least fp32: base `lhs · kernel` at aligned
     depth kept in `wide` with `t · b` adding it via `plus_prior` when `_can_split_prior` holds, or one joined
-    contraction `[lhs, t] @ [kernel; b]` when the declared dot arithmetic requires single accumulation."""
+    contraction `[lhs, t] @ [kernel; b]` when the declared dot arithmetic requires single accumulation. When
+    `col_axes` is non-empty, `t` runs once on the outer mesh and only the column-sharded base+adapter GEMMs
+    run inside `shard_map(col_axes)`."""
     lhs_c = lhs.astype(compute_dtype)
     wide = at_least_fp32(compute_dtype, out_dtype)
     t = _rank_product(lhs_c, a, scale, precision, group_sizes)
-    if _can_split_prior(compute_dtype, precision, wide):
-        base = gemm(lhs_c, kernel.astype(compute_dtype), group_sizes, out_dtype=wide, precision=precision,
-                    summed_as=(out_dtype,), interpret_on_cpu=interpret_on_cpu)
-        out = gemm(t.astype(compute_dtype), b.astype(compute_dtype), group_sizes, out_dtype=out_dtype,
-                   precision=precision, epilogue=prior_hook(base), interpret_on_cpu=interpret_on_cpu)
-        return out, t
-    joined_lhs = jnp.concatenate([lhs_c, t.astype(compute_dtype)], axis=-1)
-    joined_rhs = jnp.concatenate([kernel.astype(compute_dtype), b.astype(compute_dtype)], axis=-2)
-    out = gemm(joined_lhs, joined_rhs, group_sizes, out_dtype=out_dtype, precision=precision,
-               interpret_on_cpu=interpret_on_cpu)
+    t_c = t.astype(compute_dtype)
+
+    def combine(l_in, k_in, t_in, b_in):
+        if _can_split_prior(compute_dtype, precision, wide):
+            base = gemm(l_in, k_in.astype(compute_dtype), group_sizes, out_dtype=wide, precision=precision,
+                        summed_as=(out_dtype,), interpret_on_cpu=interpret_on_cpu)
+            return gemm(t_in, b_in.astype(compute_dtype), group_sizes, out_dtype=out_dtype,
+                        precision=precision, epilogue=prior_hook(base), interpret_on_cpu=interpret_on_cpu)
+        joined_lhs = jnp.concatenate([l_in, t_in], axis=-1)
+        joined_rhs = jnp.concatenate([k_in.astype(compute_dtype), b_in.astype(compute_dtype)], axis=-2)
+        return gemm(joined_lhs, joined_rhs, group_sizes, out_dtype=out_dtype, precision=precision,
+                    interpret_on_cpu=interpret_on_cpu)
+
+    if not col_axes:
+        return combine(lhs_c, kernel, t_c, b), t
+    col_part: str | tuple[str, ...] = col_axes[0] if len(col_axes) == 1 else col_axes
+    out_spec = jax.sharding.PartitionSpec(*(None,) * (lhs.ndim - 1), col_part)
+    with typed_mesh(kernel):
+        out = jax.shard_map(
+            combine,
+            in_specs=(_col_spec(lhs_c, col_axes), _col_spec(kernel, col_axes),
+                      _col_spec(t_c, col_axes), _col_spec(b, col_axes)),
+            out_specs=out_spec, axis_names=set(col_axes), check_vma=False,
+        )(lhs_c, kernel, t_c, b)
     return out, t
 
 
-def _gradients(compute_dtype, precision, interpret_on_cpu, operands, t, live, cotangent) -> tuple:
+def _input_gradient(lhs, kernel, a, group_sizes, dy, scaled, compute_dtype, work, wide,
+                    precision, at_work, interpret_on_cpu, col_axes: tuple[str, ...]) -> jax.Array:
+    """`d_lhs` for `_gradients`, running the column-sharded base contraction inside `shard_map(col_axes)`
+    with one fp32 `psum` when `col_axes` is non-empty and fusing `plus_prior` into the rank projection."""
+    adapter_matrix = a.astype(compute_dtype)
+    split_lhs = _can_split_prior(work, at_work, wide)
+    held = None
+    if work == jnp.float16:
+        size, limits = jnp.abs(scaled), jnp.finfo(work)
+        held = jnp.all((size == 0) | ((size <= limits.max) & (size >= limits.tiny)))
+
+    def update_lhs(dtype):
+        p_ad = _kept(precision) if jnp.dtype(dtype).itemsize >= 4 else precision
+        if split_lhs:
+            return gemm(scaled.astype(dtype), adapter_matrix.astype(dtype), group_sizes,
+                        transpose_rhs=True, out_dtype=lhs.dtype, precision=p_ad,
+                        epilogue=prior_epilogue, interpret_on_cpu=interpret_on_cpu)
+        dy_w = replicated_over(dy, col_axes)[0] if col_axes else dy
+        k_w = replicated_over(kernel, col_axes)[0] if col_axes else kernel
+        j_lhs = jnp.concatenate([dy_w.astype(dtype), scaled.astype(dtype)], axis=-1)
+        j_rhs = jnp.concatenate([k_w.astype(compute_dtype).astype(dtype),
+                                 adapter_matrix.astype(dtype)], axis=-1)
+        return gemm(j_lhs, j_rhs, group_sizes, transpose_rhs=True, out_dtype=lhs.dtype,
+                    precision=p_ad, interpret_on_cpu=interpret_on_cpu)
+
+    if split_lhs:
+        kernel_w = kernel.astype(compute_dtype).astype(work)
+        if col_axes:
+            dy_p = explicit_placement(jax.typeof(dy))
+            assert dy_p is not None
+            out_sharding = jax.sharding.NamedSharding(
+                dy_p.mesh, jax.sharding.PartitionSpec(*spec_partitions(dy_p.spec, dy.ndim)[:-1], None))
+            d_lhs_base = partial_contraction(
+                lambda d_s, k_s: gemm(d_s, k_s, None, transpose_rhs=True, out_dtype=wide,
+                                      precision=at_work, summed_as=(compute_dtype,),
+                                      interpret_on_cpu=interpret_on_cpu),
+                (dy, kernel_w), summed=col_axes, out=out_sharding, requested=frozenset(), always=True,
+            )
+            assert d_lhs_base is not None
+        else:
+            d_lhs_base = gemm(dy, kernel_w, group_sizes, transpose_rhs=True, out_dtype=wide,
+                              precision=at_work, summed_as=(compute_dtype,),
+                              interpret_on_cpu=interpret_on_cpu)
+        prior_epilogue = prior_hook(d_lhs_base)
+    return (update_lhs(work) if held is None
+            else jax.lax.cond(held, lambda: update_lhs(work), lambda: update_lhs(wide)))
+
+
+def _gradients(compute_dtype, precision, interpret_on_cpu, col_axes, operands, t, live, cotangent) -> tuple:
     """The adapted product's first reverse order (`_launched`'s `pulled`): each live operand's cotangent
     (`live`, their positions), the others never formed (a frozen kernel's gradient never computed), `t` the
     forward's appended operand (`_extended`)."""
@@ -198,52 +259,32 @@ def _gradients(compute_dtype, precision, interpret_on_cpu, operands, t, live, co
     scaled = scale.astype(wide) * through
     d_lhs = d_kernel = d_a = d_b = d_scale = None
     narrow = jnp.dtype(work).itemsize < 4
-    held = None
-    if work == jnp.float16 and wants_lhs:
-        size, limits = jnp.abs(scaled), jnp.finfo(work)
-        held = jnp.all((size == 0) | ((size <= limits.max) & (size >= limits.tiny)))
     if wants_lhs:
-        adapter_matrix = a.astype(compute_dtype)
-        kernel_w = kernel.astype(compute_dtype).astype(work)
-        split_lhs = _can_split_prior(work, at_work, wide)
-
-        def update_lhs(dtype):
-            wide_operands = jnp.dtype(dtype).itemsize >= 4
-            p_ad = _kept(precision) if wide_operands else precision
-            if split_lhs:
-                return gemm(scaled.astype(dtype), adapter_matrix.astype(dtype), group_sizes,
-                            transpose_rhs=True, out_dtype=lhs.dtype, precision=p_ad,
-                            epilogue=prior_epilogue, interpret_on_cpu=interpret_on_cpu)
-            j_lhs = jnp.concatenate([dy.astype(dtype), scaled.astype(dtype)], axis=-1)
-            j_rhs = jnp.concatenate([kernel.astype(compute_dtype).astype(dtype),
-                                     adapter_matrix.astype(dtype)], axis=-1)
-            return gemm(j_lhs, j_rhs, group_sizes, transpose_rhs=True, out_dtype=lhs.dtype,
-                        precision=p_ad, interpret_on_cpu=interpret_on_cpu)
-
-        if split_lhs:
-            d_lhs_base = gemm(dy, kernel_w, group_sizes, transpose_rhs=True, out_dtype=wide,
-                              precision=at_work, summed_as=(compute_dtype,),
-                              interpret_on_cpu=interpret_on_cpu)
-            prior_epilogue = prior_hook(d_lhs_base)
-        d_lhs = (update_lhs(work) if held is None
-                 else jax.lax.cond(held, lambda: update_lhs(work), lambda: update_lhs(wide)))
+        d_lhs = _input_gradient(lhs, kernel, a, group_sizes, dy, scaled, compute_dtype, work,
+                                wide, precision, at_work, interpret_on_cpu, col_axes)
 
     def formed_in(operand):
         summed = excess_axes(dy, operand) or excess_axes(lhs, operand)
         return jnp.promote_types(wide, operand.dtype) if summed else operand.dtype
 
+    def _unreduced_for(operand: jax.Array) -> frozenset[str]:
+        placed = explicit_placement(jax.typeof(operand))
+        return placed.spec.reduced if placed is not None else frozenset()
+
     if wants_kernel:
         d_kernel = gemm_t(lhs_c.astype(work), dy, group_sizes, out_dtype=formed_in(kernel),
-                          precision=at_work, interpret_on_cpu=interpret_on_cpu, derived=True)
+                          precision=at_work, unreduced=_unreduced_for(kernel),
+                          interpret_on_cpu=interpret_on_cpu, derived=True)
         d_kernel = d_kernel[0] if group_sizes is None else d_kernel
     kept = _kept(precision)
 
     def factor(left, right, dtype, at, operand):
+        unreduced = _unreduced_for(operand)
         if group_sizes is None:
-            return jnp.dot(left.T.astype(dtype), right.astype(dtype), precision=at,
-                           preferred_element_type=wide)
+            return xla_products.xla_dot(left.T.astype(dtype), right.astype(dtype), precision=at,
+                                        preferred_element_type=wide, unreduced=unreduced)
         return gemm_t(left.astype(dtype), right.astype(dtype), group_sizes,
-                      out_dtype=formed_in(operand), precision=at,
+                      out_dtype=formed_in(operand), precision=at, unreduced=unreduced,
                       interpret_on_cpu=interpret_on_cpu, derived=True)
 
     if wants_a:
@@ -276,27 +317,30 @@ def _kept(precision: PrecisionLike) -> PrecisionLike:
     return EXACT_FLOAT32 if narrow else precision
 
 
-def _low_rank(lhs, kernel, a, b, scale, group_sizes, compute_dtype, out_dtype, precision, interpret_on_cpu):
-    return _launched(jnp.dtype(compute_dtype), jnp.dtype(out_dtype), precision, interpret_on_cpu)(
+def _low_rank(lhs, kernel, a, b, scale, group_sizes, compute_dtype, out_dtype, precision, interpret_on_cpu,
+              col_axes: tuple[str, ...] = ()):
+    return _launched(jnp.dtype(compute_dtype), jnp.dtype(out_dtype), precision, interpret_on_cpu, col_axes)(
         lhs, kernel, a, b, scale, group_sizes)
 
 
 @functools.cache
-def _launched(compute_dtype, out_dtype, precision: PrecisionLike, interpret_on_cpu: bool):
+def _launched(compute_dtype, out_dtype, precision: PrecisionLike, interpret_on_cpu: bool,
+              col_axes: tuple[str, ...] = ()):
     """The adapted product at its statics, bound by its meaning (`derivatives.bind`'s launch): its value the
     fused launch's (`_extended`), its first reverse order its own (`_gradients`, reading the forward's `t`),
     every other derivative, forward mode's among them (a target's JVP through an adapted layer), XLA's of its
     meaning, matching the declared dot arithmetic."""
     def value(lhs, kernel, a, b, scale, group_sizes):
         return _extended(lhs, kernel, a, b, scale, group_sizes, compute_dtype, out_dtype, precision,
-                         interpret_on_cpu)[0]
+                         interpret_on_cpu, col_axes)[0]
 
     def forward(lhs, kernel, a, b, scale, group_sizes):
         return _extended(lhs, kernel, a, b, scale, group_sizes, compute_dtype, out_dtype, precision,
-                         interpret_on_cpu)
+                         interpret_on_cpu, col_axes)
 
     def pulled(saved, operands, cotangent, live):
-        return _gradients(compute_dtype, precision, interpret_on_cpu, operands, saved, live, cotangent)
+        return _gradients(compute_dtype, precision, interpret_on_cpu, col_axes, operands, saved, live,
+                          cotangent)
 
     def meaning(lhs, kernel, a, b, scale, group_sizes):
         lhs_c = lhs.astype(compute_dtype)

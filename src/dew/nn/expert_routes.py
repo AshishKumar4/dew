@@ -374,9 +374,6 @@ class Gathered:
     weights: jax.Array | None = None
     token_dtype: jnp.dtype | None = None
 
-    def _replace(self, **changes) -> "Gathered":
-        return dataclasses.replace(self, **changes)
-
 
 @runtime_checkable
 class WeighsHidden[Parameters](Protocol):

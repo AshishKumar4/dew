@@ -706,7 +706,7 @@ def _joined_local_plan(
         whole = launched_whole(d0, m0, group_sizes, (), (), None, first, None, None, ())
         split0 = None if whole else rows_split(d0)
         local_rows = rows if split0 is None else rows_held(d0, split0).shape[0]
-        return (d0, m0, d_sds, m_sds, group_sizes, frozenset(), (), stored,
+        return (d0, m0, d_sds, m_sds, group_sizes, None, stored,
                 local_rows, out_cols, groups, total_k, contextlib.nullcontext())
     assert d_placed is not None and m_placed is not None
     mesh, k_set = d_placed.mesh, frozenset(k_axes)
@@ -729,14 +729,14 @@ def _joined_local_plan(
         sharding=jax.sharding.NamedSharding(manual_mesh, jax.sharding.PartitionSpec())))
     out_free = jax.sharding.PartitionSpec(
         spec_partitions(d_local_spec, 2)[0], spec_partitions(m_local_spec, m0.ndim)[mat_n_axis])
-    kept_u = kept_partial(unreduced, k_axes, jax.sharding.NamedSharding(mesh, out_free))
-    sum_k = tuple(a for a in k_axes if a not in kept_u)
-    local_out_dtype = wide if sum_k else stored
+    out_sharding = jax.sharding.NamedSharding(mesh, out_free)
+    kept_u = kept_partial(unreduced, k_axes, out_sharding)
+    local_out_dtype = wide if any(axis not in kept_u for axis in k_axes) else stored
     local_rows = d_local_sh.shard_shape(d0_probe.shape)[0]
     m_shard = m_local_sh.shard_shape(tuple(m0_local_shape))
     local_groups = (1 if options['dense'] or group_sizes is None
                     else (groups if first is not None else m_shard[0]))
-    return (d0_probe, m0_probe, d_sds, m_sds, sz_probe, kept_u, sum_k, local_out_dtype,
+    return (d0_probe, m0_probe, d_sds, m_sds, sz_probe, out_sharding, local_out_dtype,
             local_rows, m_shard[mat_n_axis], local_groups, total_k // k_shards,
             jax.sharding.use_abstract_mesh(manual_mesh))
 
@@ -749,15 +749,14 @@ def joined_input_cotangent(
     concatenating `(d, matrix)` moves strictly fewer per-device bytes than materializing `(len(reached) - 1)`
     wide prior intermediates and the joined launch preserves the separate product's placement and kernel.
     Supports both unsharded contractions and Explicit contraction-axis sharding (e.g. Explicit TP, row 21621)
-    by joining locally inside `shard_map`, preserving requested `unreduced` axes and summing the rest once
+    through `contracted.partial_contraction`, preserving requested `unreduced` axes and summing the rest once
     in `wide` before rounding to `stored`."""
     from dew.mesh import explicit_placement
     from dew.nn import programs
-    from dew.nn.contracted import replicated_over
+    from dew.nn.contracted import partial_contraction
     from dew.nn.kernels.gemm import _local_rime_row_programs
     from dew.nn.kernels.projections import rows_split
     from dew.nn.precision_values import effective_precision
-    from dew.nn.sharding import mapped_part
 
     if options['gather'] is not None:
         return None
@@ -794,7 +793,7 @@ def joined_input_cotangent(
     if first is not None:
         joined_m_shape[0] = groups
     joined_options = {**options, 'first': None}
-    (d0_probe, m0_probe, d_sds, m_sds, sz_probe, kept_u, sum_k, local_out_dtype,
+    (d0_probe, m0_probe, d_sds, m_sds, sz_probe, out_sharding, local_out_dtype,
      local_rows, local_out_cols, local_groups, local_total_k, probe_ctx) = _joined_local_plan(
         d0, m0, d_placed, m_placed, k_axes, group_sizes, joined_m_shape, total_k, groups,
         mat_k_axis, mat_n_axis, compute, stored, wide, unreduced, options)
@@ -823,28 +822,21 @@ def joined_input_cotangent(
     if join_kernel != sep_kernel or (sep_refusal is None and join_refusal is not None):
         return None
     if k_axes:
-        assert d_placed is not None and m_placed is not None
+        assert out_sharding is not None
         k_set = frozenset(k_axes)
-        d_in_spec, m_in_spec = mapped_part(d_placed.spec, k_axes), mapped_part(m_placed.spec, k_axes)
-        sz_in, sz_spec = (None, None) if group_sizes is None else replicated_over(group_sizes, k_axes)
-        first_in, first_spec = (None, None) if first is None else replicated_over(first, k_axes)
-        out_spec = jax.sharding.PartitionSpec(unreduced=kept_u) if kept_u else jax.sharding.PartitionSpec()
 
         def local_joined(ds, ms, sz_local, first_local):
             jd = jnp.concatenate(ds, axis=1)
             sl = ([jax.lax.dynamic_slice_in_dim(m, first_local, groups, axis=0) for m in ms]
                   if first_local is not None else list(ms))
             jm = jnp.concatenate(sl, axis=mat_k_axis)
-            part = jnp.asarray(_gemm(
+            return jnp.asarray(_gemm(
                 jd, jm, sz_local, None, (), (), None, (), (), (local_out_dtype,), several=False,
                 summed_as=(operand_dtype,), unreduced=unreduced - k_set, **joined_options))
-            return jax.lax.psum(part, sum_k).astype(stored) if sum_k else part
 
-        return jax.shard_map(
-            local_joined, mesh=d_placed.mesh,
-            in_specs=((d_in_spec,) * len(reached), (m_in_spec,) * len(reached), sz_spec, first_spec),
-            out_specs=out_spec, axis_names=k_set, check_vma=False,
-        )(tuple(d for d, _ in reached), tuple(m for _, m in reached), sz_in, first_in)
+        return partial_contraction(
+            local_joined, (tuple(d for d, _ in reached), tuple(m for _, m in reached), group_sizes, first),
+            summed=k_axes, out=out_sharding, requested=unreduced, always=True, reduced_dtype=stored)
     joined_d = jnp.concatenate([d for d, _ in reached], axis=1)
     sliced = ([jax.lax.dynamic_slice_in_dim(m, first, groups, axis=0) for _, m in reached]
               if first is not None else [m for _, m in reached])

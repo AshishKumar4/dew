@@ -61,6 +61,7 @@ from dew.nn.kernels._gemm.hooks import (
     Hooks,
     Parted,
     Residualized,
+    ScaledRows,
     held_outputs,
     kept_outputs,
     launch_parts,
@@ -747,7 +748,8 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
 def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, prologue: Hook = NO_HOOK,
            out_dtype, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
            gather: tuple | None = None, epilogue: Callable | Hook | None = None,
-           stages: tuple[generation.Choice, ...] = (), derived: bool = False) -> jax.Array:
+           stages: tuple[generation.Choice, ...] = (), derived: bool = False,
+           unreduced: frozenset[str] = frozenset()) -> jax.Array:
     """Each group's rows of `prologue(lhs)` transposed times its rows of `rhs`: `[groups, depth, width]`
     in `out_dtype`, an empty group's zero, summed as `gemm`'s `precision` asks; without `group_sizes`,
     every row one group, a dense product's (`[1, depth, width]`). A value, as `gemm`'s reverse mode
@@ -770,7 +772,8 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
     fn, sides = (epilogue.fn, epilogue.sides) if isinstance(epilogue, Hook) else (epilogue, ())
     return _gemm_t(lhs, rhs, group_sizes, prologue.fn, prologue_arrays, prologue_axes, out_dtype=out_dtype,
                    precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather, epilogue=fn,
-                   epilogue_sides=hook_sides.gradient_sides(sides), stages=stages, derived=derived)
+                   epilogue_sides=hook_sides.gradient_sides(sides), stages=stages, derived=derived,
+                   unreduced=unreduced)
 
 
 def _summed_dtype(epilogue: Callable | None, dtype, lhs, rhs, sides: tuple = (), axes_of: tuple = (),
@@ -2199,7 +2202,8 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     unreduced = ct_placed.spec.unreduced if ct_placed is not None else frozenset()
     wide = at_least_fp32(lhs.dtype, operand_dtype, *(d.dtype for d, _ in reached if wide_rows))
     rounded, d_operand = wide if wide_rows else jnp.dtype(lhs.dtype), None
-    stored = rounded if prologue is None else operand_dtype
+    wide_prologue = prologue is not None and isinstance(_meaning_of(prologue), ScaledRows)
+    stored = rounded if (prologue is None or wide_prologue) else operand_dtype
     if (prologue is None and len(reached) >= 2 and (joined := joined_input_cotangent(
             reached, group_sizes, compute, operand_dtype, stored, wide, unreduced, options)) is not None):
         return joined.astype(rounded if wide_rows else lhs.dtype), (), None
@@ -2399,10 +2403,13 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
         sides = tuple(kept(side, axes.index(GROUPS)) if GROUPS in axes else side
                       for side, axes in zip(hook_sides.rows(sides, axes_of, group_sizes, lhs.shape[0]),
                                             axes_of, strict=True))
+        if isinstance(prologue, ScaledRows):
+            return prologue.wide(x, *sides)
         return prologue(x.astype(dtype), *sides).astype(dtype)
 
     out, pull = jax.vjp(multiplied, *inputs)
-    d_in = as_cotangent_placement(d_operand.astype(dtype), out)
+    d_in = as_cotangent_placement(d_operand.astype(out.dtype if isinstance(prologue, ScaledRows) else dtype),
+                                  out)
     d_lhs, *d_sides = pull(select_placed(routed[:, None], d_in))
     mask = routed[:, None] & nonempty if independent else nonempty
     d_lhs = select_placed(mask, d_lhs)

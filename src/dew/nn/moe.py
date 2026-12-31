@@ -125,7 +125,7 @@ from .expert_routes import (
 from .expert_rules import held_places, placed_rows, ruled, ruled_map, ruled_product, slot_places
 from .expert_shares import bank_shares, gated_shares, on_shares, own_bias, summed_shares
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
-from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
+from .gated_mlp import down_plan, fuses_grouped, named_gated_product, separate_activation
 from .kept_slices import BankProjection, BankReads, Kept, bank_variants, beside_kept
 from .kernels import formats, gemm, generation, projections, xla_products
 from .kernels.combined import Combined
@@ -676,8 +676,19 @@ def _streamed(x: jax.Array | Gathered, compute, *, hooked: bool = True
     back = {} if x.by_token is None or inference else {'gathered': x.by_token}
     if x.scales is None and (hooked or not back):
         return x.tokens, x.rows, back
-    if x.scales is None or x.token_dtype is not None or x.tokens.dtype != compute or not hooked:
+    if x.scales is None or not hooked:
         return gathered(x), None, {}
+    token_dt = x.token_dtype or jnp.dtype(x.tokens.dtype)
+    if x.token_dtype is not None or x.tokens.dtype != compute:
+        from dew.nn import float_bits
+        from dew.nn.kernels._gemm.hooks import ScaledRows
+
+        # Only hand `ScaledRows` to GEMM when `lhs.astype(compute)` preserves `token_dt` losslessly; when
+        # genuine wider tokens (e.g. fp32 -> bf16 compute) multiply before narrowing, keep `gathered(x)`.
+        if not float_bits.dtype_lossless_in(token_dt, compute):
+            return gathered(x), None, {}
+        return x.tokens, x.rows, {'prologue': Hook(ScaledRows(token_dt), (Side(x.scales, ('rows',)),)),
+                                  **back}
     return x.tokens, x.rows, {'prologue': Hook(_scaled, (Side(x.scales.astype(x.tokens.dtype), ('rows',)),)),
                               **back}
 
@@ -1022,9 +1033,9 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
     # Named where a remat policy reads them too, as the down projection's operands (`fused_products`).
     gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                           checkpoint_name(up_rows, Residual.UP_PROJ))
-    if down_adapted:
-        hidden = named_gated_product(gemm.formed_rows(
-            functools.partial(_gated_rows, activation, limit), compute, gate_rows, (up_rows,), hidden_fwd))
+    plan = down_plan(dense=False, down_adapted=down_adapted, explicit_scatter=permutation is not None)
+    if not plan.uses_down_gemm:
+        hidden = named_gated_product(gemm.formed_rows(hook, compute, gate_rows, (up_rows,), hidden_fwd))
         return _down_apart(hidden)
     with _named(implementation):
         # A packed down bank's or a stacked layer's product takes no combine in its call (`_sums_after`).
@@ -1034,16 +1045,10 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
                         out_dtype=at_least_fp32(compute) if partial else compute, precision=precision,
                         layer=down_layer, scatter=None if apart else scatter,
                         prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden_fwd,
-                        applied_name=kept_gated_product(explicit=permutation is not None))
+                        applied_name=plan.applied_name)
         out = summed_shares(out, partial, compute)
     landed = _combined_with(out, scatter) if isinstance(scatter, Combined) and apart else out
     return _computed(landed, compute)
-
-
-def _gated_rows(activation: GatedActivation, limit: float | None, gate: jax.Array, up: jax.Array
-                ) -> jax.Array:
-    """Shared gated activation meaning for `gemm.formed_rows` when a live down adapter shares `hidden`."""
-    return gated_product(activation)(*swiglu_clamped(gate, up, limit))
 
 
 def _gated_on_shares(

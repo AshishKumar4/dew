@@ -22,6 +22,7 @@ declaring the masks it reads (`reads`), can be self_attn without changes to the
 block, and that is where a linear-attention mixer goes.
 """
 
+import collections
 import dataclasses
 import functools
 import math
@@ -36,6 +37,7 @@ from flax.core import FrozenDict
 from flax.traverse_util import unflatten_dict
 from flax.typing import Dtype, PrecisionLike
 
+from dew import _cache, _facts
 from dew._records import JSON, NUMBERS, ROUNDS, RUNS, TRAINS
 from dew.batch import Variables, leaves_by_path, merge
 from dew.layout import Coordinates, cached_coordinates, prefix_sum, token_coordinates
@@ -48,7 +50,7 @@ from dew.nn.continuum import (
     level_parameters,
     with_level_parameters,
 )
-from dew.nn.dense import Dense, pre_call_capture
+from dew.nn.dense import Dense, intercepted, pre_call_capture, uncached_flax_hooks
 from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
@@ -119,6 +121,7 @@ from .decoder_block import (
     RematPolicy,
     decoder_norm,
     feedforward_factories,
+    forward_module_key,
     residual_normed,
 )
 from .decoder_cache import named_caches, trunk_cache
@@ -153,6 +156,16 @@ _INTERMEDIATES = "intermediates"
 """The collection flax's `capture_intermediates` fills."""
 _FINAL = "final_residual"
 """The collection the forward sows its stack's output into (`layer_state`)."""
+_RESIDUAL_DTYPE: collections.OrderedDict = collections.OrderedDict()
+
+
+def _residual_key_tree(tree):
+    """Hashable type signature for `CausalTransformer.residual_dtype` cache keys."""
+    leaves, structure = jax.tree.flatten(tree)
+    return structure, tuple(
+        (leaf.shape, leaf.dtype, leaf.sharding) if isinstance(leaf, jax.ShapeDtypeStruct)
+        else jax.typeof(leaf) if isinstance(leaf, jax.Array | np.ndarray)
+        else _facts.stated(leaf) for leaf in leaves)
 
 
 
@@ -1863,21 +1876,40 @@ class CausalTransformer(LinearProducts):
         """Promote a scan's carry once, based on an abstract call to its first layer. Keep the
         same mutable collections and use a private copy of incoming KV publications. A bank
         answers from its shape without fetching a weight."""
+        from dew.nn.kernels.options import trace_context as kernel_trace_context
+
         layer = self.layers[first]
         streams = x.streams if isinstance(x, Carried) else x
         assert self.scope is not None, "a bound decoder's stack"
         opened = self.scope.mutable
-        with generation.probing():
-            output = jax.eval_shape(lambda held: layer.apply(
-                held, x, mutable=opened, rngs={'params': jax.random.key(0)},
+        held = self.layer_shapes((first,))[0]
+        kv_in = (layer_store(kv_store, self.specs[first], first) if kv_store is not None
+                 else ({} if self.opens_store else None))
+        per_layer_slice = None if per_layer_input is None else per_layer_input.layer(first)
+
+        def made() -> jnp.dtype:
+            output = jax.eval_shape(lambda held_vars: layer.apply(
+                held_vars, x, mutable=opened, rngs={'params': jax.random.key(0)},
                 train=train, decode=decode,
-                kv_store=(layer_store(kv_store, self.specs[first], first) if kv_store is not None
-                          else ({} if self.opens_store else None)),
-                per_layer_input=None if per_layer_input is None else per_layer_input.layer(first),
-                attention_metadata=attention_metadata), self.layer_shapes((first,))[0])
-        output = output if opened is False else output[0]
-        output = output.streams if isinstance(output, Carried) else output
-        return jnp.result_type(streams.dtype, output.dtype)
+                kv_store=None if kv_in is None else dict(kv_in),
+                per_layer_input=per_layer_slice,
+                attention_metadata=attention_metadata), held)
+            output = output if opened is False else output[0]
+            output = output.streams if isinstance(output, Carried) else output
+            return jnp.result_type(streams.dtype, output.dtype)
+
+        with generation.probing(), generation.drawing():
+            if uncached_flax_hooks(self):
+                return made()
+            canonical = layer.clone(parent=None) if intercepted() else layer.clone(parent=None, name="layer")
+            layer_key = forward_module_key(canonical)
+            if layer_key is None:
+                return made()
+            writable = repr(sorted(opened) if isinstance(opened, list | tuple | set | frozenset) else opened)
+            key = (layer_key, self.scan_keys[first], _residual_key_tree(held), _residual_key_tree(x),
+                   writable, train, decode, _residual_key_tree(kv_in), _residual_key_tree(per_layer_slice),
+                   _residual_key_tree(attention_metadata), kernel_trace_context(facts_apart=True))
+            return _cache.holding(_RESIDUAL_DTYPE, key, made, 64)
 
     @nn.nowrap
     def layer_shapes(self, layers: Sequence[int] | None = None) -> tuple[dict, ...]:
