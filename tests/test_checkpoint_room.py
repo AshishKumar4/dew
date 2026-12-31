@@ -731,8 +731,8 @@ def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_t
     landing as it drains: the interrupts end process 0's run once that deletion has deleted all it cut, and
     process 1's on the cancellation (row 21411: the run left at once, the deletion running on, which its close
     no longer waited for; Code-12's review: so it did on the second interrupt; row 21473: CPython 3.12's
-    interrupted join read the worker as ended while it deleted on). One arriving as the pool agrees a cut lands
-    once the handle reads each step by the items the cut kept (row 21477's review)."""
+    interrupted join read the worker as ended while it deleted on). One arriving as the pool agrees a cut
+    lands once the handle reads each step by the items the cut kept (row 21477's review)."""
     reports = run_pool("interrupted_deletion", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
     assert reports == [{"raised": "KeyboardInterrupt", "ended": True},
                        {"raised": "PeerCancelled", "ended": True}], reports
