@@ -74,14 +74,16 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import jax
 import numpy as np
 import tyro
 
+from dew._devices import CUDA_LOWERINGS
 from dew._files import write_atomically
 from dew._pool import joins_pool
+from dew._records import listed, record
 from dew.clusters import detected_environment
 from dew.decision import DecisionObjective
 from dew.nn.attention import AttentionImpl
@@ -176,6 +178,12 @@ def mesh_from_json(text: str) -> dict[str, int]:
     return parsed
 
 
+if TYPE_CHECKING:
+    CudaPlatform = str
+else:
+    CudaPlatform = tyro.extras.literal_type_from_choices(CUDA_LOWERINGS)
+"""The platforms a step compiles ahead for, those Dew lowers for (`dew._devices.CUDA_LOWERINGS`)."""
+
 JsonMesh = Annotated[
     dict[str, int] | None,
     tyro.constructors.PrimitiveConstructorSpec(
@@ -260,7 +268,7 @@ class BenchmarkConfig:
     devices: int = 1
     """The GPUs `compile_ahead` compiles for, those of the run handed its directory: each case's mesh is built
     over them."""
-    platform: Literal["cuda", "rime_cuda"] = "cuda"
+    platform: CudaPlatform = CUDA_LOWERINGS[0]
     """The PJRT platform `compile_ahead` compiles for, the run's: XLA's or Rime's."""
 
 
@@ -616,6 +624,14 @@ def window_record(parts, synced: list[float], device, hits: float) -> dict:
             "device_window": device, "compile_cache_hits": hits, "tuning": tuning_digest()}
 
 
+def ran_ahead(trainer: Trainer) -> bool:
+    """Whether the step `trainer` runs is the one compiled ahead that it was handed, as its plan says: not
+    where it compiled its own, one of XLA's compiled with no tuning handed to a run that tunes."""
+    plan = record(trainer.plan or {}, "plan")
+    probes = listed(plan.get("probes", []), "probes", read=record, what="probes")
+    return next((bool(probe["ahead"]) for probe in reversed(probes) if probe["fits"]), False)
+
+
 def measure(case: Case, config: BenchmarkConfig) -> Row:
     """Warm up, then time the compiled step over a fixed number of steps, in this process."""
     if config.steps < 1:
@@ -698,8 +714,7 @@ def measure(case: Case, config: BenchmarkConfig) -> Row:
             "params": parameter_count(state.variables),
             "measured_steps": config.steps,
             "compile_seconds": round(compile_seconds, 2),
-            # Whether the run was handed the step compiled ahead (`ahead`), which then compiled nothing here.
-            "ahead_step": found is not None,
+            "ahead_step": found is not None and ran_ahead(trainer),
             # The rung the trainer compiled the step under, the model's own
             # or a stronger one where the step did not fit.
             "remat": recompute_record(trainer.objective),

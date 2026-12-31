@@ -870,12 +870,12 @@ def _installed(venv: Path) -> dict[str, list[str]]:
 def record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
            opened: set[str] | None = None, changed: Collection[str] = (),
            began_in: Mapping[str, str | None] | None = None, until: float | None = None, *, reds: Reds,
-           ended: float, held_class: str | None = None) -> None:
+           ended: float | None, held_class: str | None = None) -> None:
     """`_record`, its rows' keys made on this commit's table of module units where one is kept, the table
     kept again where they digested more (`digest_table`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
-        if os.environ.get(RAN):
+        if os.environ.get(RAN) and ended is not None:
             left_ran(python, rows, log, common, opened, changed,
                      device_class(network) if held_class is None else held_class, ended)
         return
@@ -1053,7 +1053,7 @@ outside `invocation.WHOLE_HARNESS` so updating them never forces a shared result
 
 def _record(python: str, rows: list[dict], log: Path, common: str, network: bool, opened: set[str] | None,
             changed: Collection[str], began_in: Mapping[str, str | None] | None, until: float | None, *,
-            token: str, reds: Reds, ended: float, held_class: str | None) -> None:
+            token: str, reds: Reds, ended: float | None, held_class: str | None) -> None:
     """Keep each row a task ran, whose pytest ended at `ended`, with the files its tests executed and read,
     every data file the task's processes opened (`opened`, the task's watch: None where it was blind, and no row keeps a key), where
     they read the backend and its peak memory on a GPU and its children's pools: `gpu_tier` reads the
@@ -1067,7 +1067,8 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     `until` where one is given, a write past it not made;
     each red row's epoch ended first, whatever the time, on each class it revokes (`reds`, `revokers`), and
     `Unread` raised where the Worker took a red's revocation nowhere; then what each red ran on sealed
-    (`sealed`) and kept by its epochs (`kept_evidence`), before any other record is made."""
+    (`sealed`) and kept by its epochs (`kept_evidence`), before any other record is made. A run that no kill
+    ended (`ended` None) is recorded nowhere else: it has no place among those that did (`newest`)."""
     held = device_class(network) if held_class is None else held_class
     # Before any input is read: one a red cannot read never leaves an earlier green standing.
     rotated = [revokers(python, row_, *reds[row_["name"]], common, token) if row_["exitCode"] != 0 else {}
@@ -1099,7 +1100,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         if site is not None and site["start"] is not None:
             drawn_inputs(python, row_["name"], ran["depends"], reading)
             continue
-        if row_["exitCode"] == 0 and file not in executed:
+        if ended is None or (row_["exitCode"] == 0 and file not in executed):
             continue
         green = row_["exitCode"] == 0 and ran["depends"] is not None
         parts = run.parts

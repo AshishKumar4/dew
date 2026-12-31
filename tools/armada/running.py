@@ -495,25 +495,28 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
     finished, signal_end = os.pipe()
     reader = threading.Thread(target=console.relay, args=(done.stdout, finished))
     reader.start()
-    ended: list[float] = []
+    # Told by the kernel as pytest itself ends, whoever reaps it and whatever it leaves running.
+    leader, ended = os.pidfd_open(done.pid), list[float]()
 
     def leader_ended() -> None:
-        with contextlib.suppress(ChildProcessError):  # Reaped as it ended.
-            os.waitid(os.P_PID, done.pid, os.WEXITED | os.WNOWAIT)
+        poller = select.poll()
+        poller.register(leader, select.POLLIN)
+        poller.poll()
         ended.append(time.time())
 
     watcher = threading.Thread(target=leader_ended, daemon=True)
     watcher.start()
     expired, dump, spent = False, "", 0.0
     try:
-        done.wait(deadline)
-    except subprocess.TimeoutExpired:
+        watcher.join(deadline)
+        expired = watcher.is_alive()
         # pytest as it stands at its deadline, before the interrupt below: its threads' activity, every
         # thread's stack and the host it stood on (`stalls.stood`), read within its grace, so a stalled
         # task's whole stop stays inside armada's own timeout (`SETTLE`'s sum).
-        reading = time.monotonic()
-        expired, dump = True, ci.stalls.stood(pid, spy, ci.host.state)
-        spent = time.monotonic() - reading
+        if expired:
+            reading = time.monotonic()
+            dump = ci.stalls.stood(pid, spy, ci.host.state)
+            spent = time.monotonic() - reading
     finally:
         # Keep draining through ^C and group shutdown, even if the supervisor itself is interrupted.
         try:
@@ -521,6 +524,7 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
                                         interrupt=signal.SIGINT, settle=ci.SETTLE)
             if done.returncode is not None:
                 watcher.join()
+                os.close(leader)
         finally:
             os.close(signal_end)
             reader.join()
@@ -622,7 +626,8 @@ def _emit_verdict(out: Path, rows: list[dict], on_local_verdict: Callable[[], No
 def _record_and_flush(
     python: str, rows: list[dict], ran: list[dict], out: Path, log: Path,
     common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
-    reads: tuple[set[str] | None, set[str], list[set[str]] | None], ended: float, publish_by: float | None,
+    reads: tuple[set[str] | None, set[str], list[set[str]] | None], ended: float | None,
+    publish_by: float | None,
     held_class: str | None, on_local_verdict: Callable[[], None] | None,
 ) -> None:
     """Persist unit verdict and notify the lane BEFORE `kept_records`, ensuring a failure in either never
@@ -901,7 +906,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     **cause, **ci.asked(site), **ci.stopped(site)})
     _record_and_flush(
         python, rows, ran, out, log, common, network, began_in, recording,
-        (opened, set(wrote), written), time.time() if ended is None else ended, publish_by,
+        (opened, set(wrote), written), ended, publish_by,
         held_class, on_local_verdict,
     )
     return 0
@@ -910,8 +915,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
 def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, log: Path,
                  common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
                  reads: tuple[set[str] | None, set[str], list[set[str]] | None],
-                 reds: Mapping[str, tuple[str, dict[str, str]]], ended: float, until: float | None = None,
-                 held_class: str | None = None) -> bool:
+                 reds: Mapping[str, tuple[str, dict[str, str]]], ended: float | None,
+                 until: float | None = None, held_class: str | None = None) -> bool:
     """A task's graded rows `ran`, whose pytest ended at `ended`, where it is `recording`, recorded
     (`run_keys.record`), its reds' epochs begun by the names in `reds` (`run_keys.revocations`), with what its pytest read (`log`: its executed
     log; `reads`: what it opened, what it wrote, and each earlier process's checkout writes, `written`, which

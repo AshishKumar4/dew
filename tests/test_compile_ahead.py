@@ -1940,6 +1940,9 @@ def test_a_hosts_serialized_topology_states_its_gpus_memory_to_the_compiler_it_n
     topology.write_bytes(topologies.TopologyDescription(list(host)).serialize())
     target = AheadTarget("sm90", 2, topology=str(topology), platform=platform)
     assert stated_limit(target.compile_only()) == stated_limit(host)
+    [other] = {*CUDA_LOWERINGS} - {platform}
+    with pytest.raises(ValueError):
+        dataclasses.replace(target, platform=other).compile_only()
 
 
 CLOCKED = ["--trainer.examples", "48", "--trainer.eval-every", "3", "--trainer.checkpoint-every", "3",

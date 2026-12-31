@@ -559,6 +559,17 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     (tmp_path / "tests/fixtures").mkdir()
     (tmp_path / "tests/fixtures/f.txt").write_text("")
     assert reusable_now(ci, tests) == [False, False]
+    # A red that no kill ended takes no place among the runs that did, and ends its green's epoch as they do.
+    (tmp_path / "tests/fixtures/f.txt").unlink()
+    (tmp_path / "src/m.py").write_text(module.replace("return 1", "return 0"))
+    finished, row = ci.ran_pytest, ("3.12", left["row"]["name"], left["class"], ci.shared("3.12"), "token")
+    monkeypatch.setattr(ci, "ran_pytest", lambda *run: finished(*run)._replace(ended=None))
+    green = ci.epoch(*row)
+    ci.task("3.12", tests[:1], "", tmp_path / "verdict.json", 600.0)
+    (tmp_path / "src/m.py").write_text(module)
+    assert json.loads((tmp_path / "verdict.json").read_text())["rows"][0]["exitCode"]
+    assert ci.epoch(*row) != green
+    assert ci.recorded(ci.record_key("3.12", left["row"]["name"], left["class"]), "token") == record
 
 
 def test_a_release_runs_none_of_the_files_that_digest_dews_source_again(ci, tmp_path, monkeypatch,

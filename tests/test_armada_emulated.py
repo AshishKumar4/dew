@@ -270,7 +270,7 @@ def test_a_lane_records_each_unit_on_the_inputs_it_ran_before_the_next_one_runs(
         if named[2]:
             source.write_text(source.read_text() + "\n# changed by the second unit\n")
         report(files[0])
-        return ci.Processes(ci.Finished(0, opened=set()), [], [], 1, [f"{FILE}::test_e"], {})
+        return ci.Processes(ci.Finished(0, opened=set(), ended=1.0), [], [], 1, [f"{FILE}::test_e"], {})
 
     def epoch(python, name, held, *rest) -> str:
         events.append(f"recorded {name}")
