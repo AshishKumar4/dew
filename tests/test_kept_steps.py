@@ -226,11 +226,14 @@ def test_a_cpu_runs_rung_and_kept_step_hold_alike_whether_its_host_sets_xla_gpu_
     """A CPU run's rung (`rung_key`) and its kept step's name (`kept_steps.name`, beside what its traces read
     of their process, `restarts.surroundings`, as a program kept for a restart states it) hold alike on a host
     whose XLA_FLAGS hold a flag of XLA's GPU compiler (JAX's CUDA plugin's loop default) and on one whose
-    hold none, and a run assumed on a GPU XLA's CUDA compiler compiles for states it (row 21744)."""
+    hold none, and a run assumed on a GPU XLA's CUDA compiler compiles for states it (row 21744), as does a
+    step kept for a mesh of such a GPU's devices, whatever this process's default device (row 21769)."""
     import os
 
+    from jax.sharding import Mesh
+
     from dew import _xla_flags
-    from dew.nn.kernels.generation import assumed
+    from dew.nn.kernels.generation import assumed, compile_only_gpus
     from dew.nn.kernels.targets import TARGETS
     from dew.training import kept_steps
     from dew.training.rungs import rung_key
@@ -243,12 +246,15 @@ def test_a_cpu_runs_rung_and_kept_step_hold_alike_whether_its_host_sets_xla_gpu_
         rung = rung_key([Displayed(4)], (state, BATCH), [1, 2], mesh, settings=trainer._settings())
         return rung, kept_steps.name("step", mesh, rung, run="run")
 
+    gpus = Mesh(np.array(compile_only_gpus("sm90", 1)), ("data",))
     base = _xla_flags.without(os.environ.get("XLA_FLAGS", ""), "--xla_gpu_enable_command_buffer")
-    held, on_gpu = [], []
+    held, on_gpu, on_gpus = [], [], []
     for flags in (base, f"{base} --xla_gpu_enable_command_buffer=+WHILE"):
         monkeypatch.setenv("XLA_FLAGS", flags)
         held.append(stated())
         with assumed(TARGETS["sm90"]):
             on_gpu.append(stated())
+        on_gpus.append(kept_steps.name("step", gpus, {"rung": 1}, run="run"))
     assert None not in held[0] and held[0] == held[1], held
     assert None not in on_gpu[0] and all(a != b for a, b in zip(*on_gpu, strict=True)), on_gpu
+    assert None not in on_gpus and on_gpus[0] != on_gpus[1], on_gpus
