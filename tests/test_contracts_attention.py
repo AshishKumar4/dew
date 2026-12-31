@@ -429,6 +429,29 @@ def test_an_explicit_calls_documents_are_read_on_each_devices_own_rows_as_off_an
         assert_rows_near(got, expected, read, scaled=2e-6)
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_key_side_read_inside_an_auto_mesh_holds_each_devices_own_rows_and_queries_past_wider_keys():
+    """A key side `[B, K]` read at each query's entries `[B, Q]` (`attention_masks._indexed`, a cross call's
+    documents' order read at its queries' places), more keys than queries, inside an Auto mesh of data and
+    sequence (row 21534): its rows and queries planned together at their widest, never at the widest leaf's,
+    each device reads its own rows and queries, the read laid along both as the residual stream lays them,
+    and equal to the read off any mesh."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.attention_masks import _indexed
+
+    rng = np.random.default_rng(21534)
+    order = jnp.asarray(np.stack([rng.permutation(64) for _ in range(2)]), jnp.int32)
+    at = jnp.asarray(rng.integers(0, 64, size=(2, 16)), jnp.int32)
+    alone = jax.jit(lambda order, at: _indexed(order, at, -1))(order, at)
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "sequence"),
+                axis_types=(AxisType.Auto,) * 2)
+    with jax.set_mesh(mesh):
+        read = jax.jit(lambda order, at: _indexed(order, at, -1))(order, at)
+    assert read.sharding.is_equivalent_to(NamedSharding(mesh, PartitionSpec("data", "sequence")), 2)
+    np.testing.assert_array_equal(np.asarray(read), np.asarray(alone))
+
+
 @pytest.mark.mesh(devices=8)
 def test_a_cross_calls_keys_on_overlapping_axes_are_read_on_each_devices_own_rows_and_queries():
     """A causal cross call's key spans (`key_spans`) on an Explicit mesh of data, sequence and context, its
@@ -879,9 +902,9 @@ def test_the_tpu_flash_fallback_holds_its_reverse_orders():
                           without=REVERSE_ONLY)
 
 
-def test_a_quantized_attention_holds_its_reverse_orders():
-    """Reverse-only `attention_quantized.attend` (Rime's quantized forward, Qwix's straight-through
-    backward) holds contract reverse orders."""
+def test_a_quantized_attention_holds_every_order():
+    """`attention_quantized.attend` (Rime's quantized forward, Qwix's straight-through rule's derivatives, its
+    first-order reverse that rule's pullback) holds every order, forward mode among them."""
     shape = (1, 16, 2, 16)
     causal_spans = attention_masks.spans(16, 16, 1, causal=True)
 
@@ -895,7 +918,7 @@ def test_a_quantized_attention_holds_its_reverse_orders():
         return attention_quantized.attend(query, key, value, causal_spans)
 
     assert_drawn_contract(quantized, attention_inputs(4858, shape), 1.0, "quantized attention",
-                          truth_fn=plain_causal, plain_fn=plain_causal, without=REVERSE_ONLY)
+                          truth_fn=plain_causal, plain_fn=plain_causal)
 
 
 def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
@@ -1598,6 +1621,24 @@ def test_one_head_width_at_the_querys_scale_is_the_unpadded_attention(widths):
     assert_as_exact(jax.jit(with_gradients(padded)), jax.jit(with_gradients(reference)), draw,
                     f"one head width of {query_width}-wide queries and {value_width}-wide values",
                     seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.parametrize("implementation", ["auto", "xla", "reference"])
+@pytest.mark.parametrize("key_width", [32, 1, 96])
+def test_keys_of_another_width_than_their_queries_are_refused_before_routing(implementation, key_width):
+    """Keys of another width than their 64-wide queries, a call no attention computes, are refused before
+    it routes (`attention._value_of`), whatever its kernel: one head width padded a narrower key out to the
+    queries' width and read its zero columns as theirs, and a 1-wide key broadcast through the reference's
+    product (row 21627)."""
+    query = jax.ShapeDtypeStruct((2, 32, 4, 64), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((2, 32, 2, key_width), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((2, 32, 2, 32), jnp.bfloat16)
+
+    def attended(q, k, v):
+        return attention.scaled_dot_product_attention(q, k, v, causal=True, implementation=implementation)
+
+    with pytest.raises(ValueError):
+        jax.eval_shape(attended, query, key, value)
 
 
 @pytest.mark.gpu

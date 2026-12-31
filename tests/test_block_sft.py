@@ -25,9 +25,10 @@ from dew.checkpoints import Checkpoints
 from dew.data.dataset import Loader
 from dew.interop import Pretrained
 from dew.mesh import MESH_AXES
+from dew.nn.numerics import Dtypes, Numerics
 from dew.objectives.base import Step
 from dew.objectives.diffusion.block import BlockDiffusionObjective
-from dew.training import MeshSpec, TrainerAdvanced
+from dew.training import MeshSpec
 from dew.training.transaction import example_fields
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures/hf/diffusion-gemma-sft"
@@ -63,12 +64,12 @@ def objective(loaded, *, variables=None, **kwargs):
                                    variables=values, **kwargs)
 
 
-def trainer_update(obj, batch, run_key, optimizer, advanced: TrainerAdvanced | None = None):
-    """The trainer's first step under `optimizer` (and `advanced`'s options) of a variables tree on one
+def trainer_update(obj, batch, run_key, optimizer, **settings):
+    """The trainer's first step under `optimizer` (and its other `settings`) of a variables tree on one
     device, compiled once over batches of `batch`'s shapes (`stepped`, its stepped state), the step's draws
     (`example_fields`) and the trainer. One device holds the comparison to the trainer's composition
     of the update; its layouts are the parallelism matrix's."""
-    trainer = Trainer(obj, optimizer, key=run_key, split=1, advanced=advanced)
+    trainer = Trainer(obj, optimizer, key=run_key, split=1, **settings)
     trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
     initial = trainer.initial_state()
     step = Step(jnp.asarray(0, jnp.int32), jax.random.fold_in(initial.key, 0), None,
@@ -118,7 +119,7 @@ def assert_the_objectives_gradient(twin, batch, run_key, variables, batches):
     step's own, which the transactions' check-1 witnesses hold."""
     with jax.enable_x64(new_val=True):
         stepped, step, _ = trainer_update(twin, widened(batch), run_key, optax.sgd(1.0, momentum=0.0),
-                                          TrainerAdvanced(param_dtype="float64"))
+                                          numerics=Numerics(Dtypes(params="float64")))
         weights = moved_weights(widened(variables))
         gradient = jax.jit(lambda values, rows: objective_gradient(twin, values, rows, step))
         for seed in range(GRADIENT_DRAWS):

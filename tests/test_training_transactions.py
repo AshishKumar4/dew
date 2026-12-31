@@ -12,15 +12,15 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn, struct
-from flax.training import dynamic_scale as dynamic_scale_lib
 from placement_parity import layouts_agree, widened_start, x64
 from reference_error import as_given, assert_as_exact, widened
 
 from dew.batch import FROZEN, under
+from dew.nn.numerics import Dtypes, Numerics
 from dew.objectives import Aux, EMASpec, Objective, Ratio
 from dew.optim import OptimConfig
 from dew.state import TrainState
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 
 @struct.dataclass
@@ -96,10 +96,6 @@ def test_a_runs_average_holds_none_of_a_collection_that_holds_still():
     assert state.ema is not None and set(state.ema) == {"params"}, state.ema
     averaged = with_ema(state.variables, state.ema)
     assert averaged is not None and np.array_equal(np.asarray(averaged[FROZEN]["base"]), np.arange(4.))
-
-
-SHORT_SCALE = dynamic_scale_lib.DynamicScale(growth_interval=1)
-"""A dynamic loss scale that grows after every finite step, so a few steps reach its growth."""
 
 
 def _maxima(tree):
@@ -238,7 +234,7 @@ def test_a_window_commits_once_when_it_fills(split, accumulation, steps):
                                   mlp_features=32, max_seq_len=8, dtype=jnp.float64 if wide else jnp.float32)
         return Trainer(LMObjective(model, 8), optimizer, key=jax.random.key(int(seed)),
                        split=split, accumulation=accumulation,
-                       advanced=TrainerAdvanced(skip_nonfinite=skip, param_dtype="float64" if wide else None))
+                       skip_nonfinite=skip, numerics=Numerics(Dtypes(params="float64")) if wide else None)
 
     def run(skip, seed):
         wide = x64()

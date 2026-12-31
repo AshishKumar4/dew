@@ -307,6 +307,44 @@ def test_the_benchmark_runs_the_layers_kernel_from_host_operands(name, arm, choi
         assert [(x.shape, x.dtype) for x in found] == [(x.shape, x.dtype) for x in supplied]
 
 
+
+def test_a_scoreboard_of_fast_and_accurate_sweeps_in_one_receipt_reads_each_forms_apart():
+    """tools/benchmark_recurrence.py's scoreboard (`markdown`) of one receipt holding a fast and an accurate
+    sweep of one shape and device: a board each forms its JAX arms ran under, each reading its own arms'
+    times (a receipt's row from before `--forms`, the fast ones'), never the other's, and the Torch arm's
+    beside every one, marked; a receipt of the accurate sweep alone a board of it alone, and one of the Torch
+    arm alone a board of that, no forms named."""
+    bench = load("benchmark_recurrence")
+    device = "NVIDIA H100 80GB HBM3"
+    common = {"shape": "kimi-linear-kda", "length": bench.SHAPES["kimi-linear-kda"].length, "device": device}
+    legacy, fast, accurate, torch = (
+        {**common, "arm": "dew", "fwd_ms": 1.25, "fwd_bwd_ms": 3.5},
+        {**common, "arm": "xla", "forms": "fast", "fwd_ms": 2.25, "fwd_bwd_ms": 6.5},
+        {**common, "arm": "dew", "forms": "accurate", "fwd_ms": 1.75, "fwd_bwd_ms": 4.5},
+        {**common, "arm": "fla", "fwd_ms": 0.75, "fwd_bwd_ms": 2.5})
+
+    def boards(*rows):
+        named = {}
+        for line in bench.markdown(list(rows), "sha"):
+            board = line.split("**")[1].rsplit(", ", 1)[1]
+            named[board] = [*named.get(board, []), line]
+        return named
+
+    both = boards(legacy, fast, accurate, torch)
+    assert sorted(both) == ["accurate forms", "fast forms"], both
+    assert all(len(lines) == 1 for lines in both.values()), both
+    (fast_board,), (accurate_board,) = both["fast forms"], both["accurate forms"]
+    assert "dew 1.250" in fast_board and "xla 2.250" in fast_board and "1.750" not in fast_board, fast_board
+    assert ("dew 1.750" in accurate_board and "xla not run" in accurate_board
+            and "1.250" not in accurate_board), accurate_board
+    assert all("fla (Torch, its own numbers) 0.750" in board for board in (fast_board, accurate_board)), both
+    alone = boards(accurate, torch)
+    assert list(alone) == ["accurate forms"], alone
+    assert "fla (Torch, its own numbers) 0.750" in alone["accurate forms"][0], alone
+    (torch_board,), = boards(torch).values()
+    assert "Torch arms alone" in torch_board and "dew not run" in torch_board, torch_board
+
+
 def test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it_draws(monkeypatch):
     """tools/benchmark_recurrence.py's commands that name no run (`selected`): JAX mode's `hand` on Mamba-3,
     which has no kernel of its own beside its route's, torch mode's `mamba_ssm` on it, torch mode naming

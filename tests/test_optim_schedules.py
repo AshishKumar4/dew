@@ -9,7 +9,6 @@ import optax
 import pytest
 
 from dew.optim_schedules import learning_rate
-from dew.training import TrainerAdvanced
 
 
 def test_only_the_outermost_injected_rate_is_reported_per_group():
@@ -78,7 +77,7 @@ def test_a_run_saved_before_the_clip_pooled_its_maxima_resumes_and_steps_on(tmp_
         checkpoints = Checkpoints(str(tmp_path))
         chain = optax.named_chain(("sgd", optax.sgd(1e-2)), ("z_clip", clip))
         grouped = {} if groups is None else {"mesh": MeshSpec(diloco=groups).build(jax.devices()[:groups]),
-                                             "advanced": TrainerAdvanced(diloco=DiLoCo(every=2))}
+                                             "diloco": DiLoCo(every=2)}
         state = Trainer(LMObjective(model, seq_len=7), chain, key=jax.random.key(0), checkpoints=checkpoints,
                         **grouped).fit(data, steps=steps, checkpoint_every=1)
         checkpoints.wait()

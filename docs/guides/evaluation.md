@@ -125,9 +125,9 @@ The trainer calls `Objective.preview` once per evaluation event, and only if you
 To see what a run does to its weights, pass an `Inspection`. This one looks at every parameter whose path matches `*attn*`, once every 100 updates:
 
 ```python
-from dew.training import Inspection, TrainerAdvanced
+from dew.training import Inspection, Trainer
 
-advanced = TrainerAdvanced(inspection=Inspection(paths=("*attn*",), every=100))
+trainer = Trainer(objective, optimizer, inspection=Inspection(paths=("*attn*",), every=100))
 ```
 
 For each parameter it logs the weight, the gradient before clipping, the optimizer's update and the actual change, under `inspect/`. Each gets its mean, root mean square, largest magnitude, share of zeros and count of non-finite values, and the log also has each tree's L2 norm and the ratio of update to weight. The numbers are computed inside a second compiled step that runs only on the sampled updates, so the other steps run as before.
@@ -185,7 +185,7 @@ Reporting has no background queue and never drops a report, so its I/O adds time
 | `FitStarted` | The fit began. |
 | `StepCompiled` | A training step compiled for a new batch shape, with the seconds it took, the remat it compiled under, and the per-axis link bandwidths and projection-spreading choices. |
 | `CheckpointRequested` | A checkpoint save was submitted asynchronously; it does not mean the checkpoint is durable. |
-| `CheckpointSkipped` | A save at the step it names was skipped because its directory had no room, even after older steps were deleted ([checkpoints](checkpoints.md#a-full-disk)). |
+| `CheckpointSkipped` | A save at the step it names was skipped because its storage failed it, even after older steps were deleted where the disk was full: its cause, the processes it failed on and the remedy ([checkpoints](checkpoints.md#when-a-save-fails)). |
 | `ProfileTraced` | The directory a `Trainer` profile window wrote and the number of steps it traced, reported at the run's end once its reports are written, whatever the run's outcome. It copies no per-step layer tensors. A standalone `dew.Profiler` capture reports no record. |
 | `FitEnded` | The fit ended, with its status. |
 | `TrialFinished` | One sweep trial. |

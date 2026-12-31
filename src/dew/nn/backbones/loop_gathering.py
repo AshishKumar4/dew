@@ -43,9 +43,9 @@ from ..sharding import (
     constrained,
     device_copies,
     explicit_over,
-    gathered_over,
+    gathered_over_many,
     handed_aligned_spec,
-    handed_over,
+    handed_over_many,
     handed_spec,
     manual_map,
     parameter_path,
@@ -262,14 +262,40 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
                          frozenset(path for path, (_, raw) in zip(paths, summed, strict=True)
                                    if raw.ndim == 1 and path not in mixed))
 
-    return made() if module_key is None else _cache.holding(_READS, key, made, 64)
+    from ..dense import uncached_flax_hooks
+
+    if module_key is None or uncached_flax_hooks(model):
+        return made()
+    return _cache.holding(_READS, key, made, 64)
 
 
 def _one_pass(module, x, *, span: tuple[int, int], train: bool, inputs: Mapping, store: dict | None):
-    """One pass of the gathered span `[first, end)` over its input `x` (`read_dtypes`), its layers reading the
-    publications `store` holds: the block as its first pass runs it, the coda after it where every pass
-    exits through it."""
-    return module.stack(x, span=span, train=train, decode=False, kv_store=store, **inputs)
+    """One pass of the gathered span `[first, end)` over its input `x` (`read_dtypes`), its layers reading
+    the publications `store` holds: the block as its first pass runs it (`spanned.first_pass_runs`), then the
+    coda after it where every pass exits through it."""
+    from ..dense import captures_any_method
+    from . import decoder_stages, spanned
+
+    reads = None if module.loop is None else residual_reads(module.loop)
+    block_end = span[1] if reads is None else min(span[1], module.loop.span(module.num_layers)[1])
+    block = (span[0], block_end)
+    stack = functools.partial(module.stack, train=train, decode=False, kv_store=store, **inputs)
+    with decoder_stages.walking_a_loop():
+        plan = (None if reads is None or captures_any_method(module)
+                else spanned.first_pass_runs(module, reads, block, train=train, decode=False))
+        if plan is None or reads is None:
+            state = stack(x, span=block)
+        else:
+            runs, scan_sub_block = plan
+            spanned_kw = {'prior_bank': decoder_stages.SCANNED_SPAN} if scan_sub_block else {}
+            state = x
+            for start, end in runs:
+                if end - start > reads.block_size:
+                    state = stack(state, span=(start, end),
+                                  prior_bank=spanned.recorded_reads(state, reads, (start, end))).stream
+                else:
+                    state = stack(state, span=(start, end), **spanned_kw)
+    return stack(state, span=(block_end, span[1])) if block_end < span[1] else state
 
 
 def handed_copy(leaf: jax.Array, axes: Collection[str],
@@ -530,29 +556,45 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
     loop = decoder.loop
     handed = dict(_named_leaves(variables.get(GATHERED_COPY, {})))
     copies = dict(_named_leaves(variables.get(COPIES, {})))
+    entries, treedef = jax.tree_util.tree_flatten_with_path(
+        variables.get('params', {}),
+        is_leaf=lambda value: isinstance(value, meta.AxisMetadata),
+    )
+    out_leaves: list[Any] = [None] * len(entries)
+    handed_reqs: list[tuple[jax.Array, jax.sharding.PartitionSpec | None]] = []
+    handed_targets: list[tuple[str, int | tuple[str, ...]]] = []
+    gather_reqs: list[tuple[jax.Array, jax.sharding.PartitionSpec, bool,
+                            jax.typing.DTypeLike | None, jax.Array | None]] = []
+    gather_targets: list[tuple[int, tuple[str, ...] | None, jnp.dtype | None]] = []
 
-    def leaf(where, value):
+    for index, (where, value) in enumerate(entries):
         keys = tuple(jax.tree_util.DictKey(key) for key in scope) + tuple(where)
         raw = unboxed(value)
         path = parameter_path(where)
         if decoder.reads_in_place(path, raw.ndim):
             # A table its layer looks rows up in, read where its rows lie (`LoopGathering.reads_in_place`), as
             # the layout places it: typed on the region's mesh, which an operation inside mixes with no other.
-            return jax.sharding.reshard(raw, layout.leaf_spec(mesh, keys, raw))
+            out_leaves[index] = jax.sharding.reshard(raw, layout.leaf_spec(mesh, keys, raw))
+            continue
         summed = summed_reads(loop, span, path, raw.ndim) or path in reads.vectors
         if path in handed and summed:
             spec = layout.leaf_spec(stored_on(mesh), keys, raw)
             if path in copies:
-                copies[path] = handed_over(unboxed(copies[path]), axes, spec=spec)
-            return handed_over(handed.pop(path), axes, spec=spec)
+                handed_reqs.append((unboxed(copies[path]), spec))
+                handed_targets.append(('copy', path))
+            handed_reqs.append((handed.pop(path), spec))
+            handed_targets.append(('param', index))
+            continue
         replicated = GATHERED_COPY in variables and _read_leaf(loop, path[0])
         if not (replicated or gathered_reads(loop, span, path)):
-            return raw
+            out_leaves[index] = raw
+            continue
         # A leaf the region places anew is read as placed: its copy, placed as stored, is not, but where
         # gathered alike below.
         copy = copies.pop(path, None)
         if replicated:
-            return jax.sharding.reshard(raw, jax.sharding.PartitionSpec())
+            out_leaves[index] = jax.sharding.reshard(raw, jax.sharding.PartitionSpec())
+            continue
         reduced = summed and path not in reads.mixed
         spec = layout.leaf_spec(mesh, keys, raw)
         dtype = reads.dtypes.get(path) if reduced else None
@@ -562,22 +604,48 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
             # its other reads. Either way its transpose reduce-scatters the passes' widened sum once, and the
             # copy each pass's narrowing reads take (`dew.nn.copies.read_narrow`) is the gathered bits' cast,
             # no second gather.
-            held = unboxed(copy)
-            master = gathered_over(raw, spec, axes, reduced=True,
-                                   **({"dtype": dtype, "copy": held} if dtype == held.dtype else {}))
-            copies[path] = master.astype(held.dtype)
-            return master
+            narrowed_matrix = unboxed(copy)
+            narrow_pair = (dtype, narrowed_matrix) if dtype == narrowed_matrix.dtype else (None, None)
+            gather_reqs.append((raw, spec, True, narrow_pair[0], narrow_pair[1]))
+            gather_targets.append((index, path, narrowed_matrix.dtype))
+            continue
         # A matrix gathered in the narrower dtype its reads compute it in is narrowed where a copy of it
         # would be read (`sharding.narrowly`'s cast, under `NARROW_READ`), so a step's plan gives it one.
-        return gathered_over(raw, spec, axes, reduced=reduced, dtype=dtype)
+        gather_reqs.append((raw, spec, reduced, dtype, None))
+        gather_targets.append((index, None, None))
 
-    params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
-                                              is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
+    if handed_reqs:
+        for (kind, target), placed_leaf in zip(
+                handed_targets, handed_over_many(handed_reqs, axes), strict=True):
+            if kind == 'copy':
+                assert isinstance(target, tuple)
+                copies[target] = placed_leaf
+            else:
+                assert isinstance(target, int)
+                out_leaves[target] = placed_leaf
+    if gather_reqs:
+        for (index, copy_path, copy_dtype), master in zip(
+                gather_targets, gathered_over_many(gather_reqs, axes), strict=True):
+            out_leaves[index] = master
+            if copy_path is not None:
+                assert copy_dtype is not None
+                copies[copy_path] = master.astype(copy_dtype)
+    params = treedef.unflatten(out_leaves)
     if unread := sorted(handed):
         raise ValueError(f"a handed copy is a matrix's the gathered passes sum (`summed_reads`), not "
                          f"{'/'.join(unread[0])}'s")
     # The handed copies read into the parameters, the region holds none of them: a scan of the passes'
     # layers stacks every collection they are handed (`decoder_stages.scanned`), the copies typed on the mesh
-    # outside the region among them, which no stack of the region's joins.
+    # outside the region among them, which no stack of the region's joins. Constants (such as a loop bridge's
+    # calibration leaves) must also move onto the Explicit region mesh so operations inside never mix Auto
+    # and Explicit avals.
     held = {name: tree for name, tree in variables.items() if name != GATHERED_COPY}
+    if 'constants' in held:
+        whole = jax.sharding.PartitionSpec()
+        held['constants'] = jax.tree.map(
+            lambda value: (jax.sharding.reshard(unboxed(value), whole)
+                           if isinstance(unboxed(value), jax.Array) else value),
+            held['constants'],
+            is_leaf=lambda value: isinstance(value, meta.AxisMetadata),
+        )
     return {**held, 'params': params, **({COPIES: unflatten_dict(copies)} if COPIES in variables else {})}

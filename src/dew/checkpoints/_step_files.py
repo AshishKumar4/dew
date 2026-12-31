@@ -7,12 +7,18 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
+import orbax.checkpoint as ocp
 from etils import epath
 
+from dew._coordination import agreed_from_process_zero
 from dew._records import JSON, json_value, listed, record, text
 from dew.checkpoints._payloads import MODEL, ONE_ITEM, _frozen_held, _held_payloads
 from dew.checkpoints._step_records import step_header
+
+if TYPE_CHECKING:
+    from dew.checkpoints import Checkpoints
 
 FROZEN_STORE = "frozen"
 """The directory beside the steps that holds every variables collection but
@@ -24,6 +30,32 @@ written once a run, and a collection a step does move (batch statistics) is
 written again only when it changes. A digest no kept step records is
 deleted. The step names it relative to the run directory, so a copied run
 still restores."""
+
+
+def frozen_swept(checkpoints: Checkpoints, recorded: set[str]) -> set[str]:
+    """The collections the checkpoints' `FROZEN_STORE` holds once process 0 has deleted each that neither
+    the save being made (`recorded`), a save in flight nor a kept step references, and each a killed process
+    left unfinished, which is stored anew: swept and listed by process 0 alone, every process told what
+    stands in one agreement (`agreed_from_process_zero`), so a deletion or listing that fails there fails the
+    save on every process alike, a storage fault the run goes on past (the review of row 21655's fix: process
+    0's failing sweep left its peers waiting on its listing)."""
+    root = epath.Path(checkpoints.directory) / FROZEN_STORE
+
+    def swept() -> JSON:
+        if not root.exists():
+            return []
+        referenced = {*recorded, *checkpoints._frozen_pending}
+        for kept in checkpoints.kept():
+            frozen = _frozen_held(checkpoints._custom(kept.step).get('frozen') or {},
+                                  checkpoints._payloads(kept.step))
+            referenced.update(value for values in frozen.values() for value in values.values())
+        for path in root.iterdir():
+            if path.name not in referenced or not ocp.utils.is_checkpoint_finalized(path):
+                path.rmtree()
+        return [path.name for path in root.iterdir()]
+
+    return set(listed(agreed_from_process_zero("the frozen store swept", swept), "the frozen store",
+                      read=text, what="a list of collections"))
 
 
 def _step_custom(step_directory: str) -> Mapping[str, object] | None:

@@ -1322,7 +1322,9 @@ class _Branch:
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None
         # The dtype the layer promotes its operands and bias to, and the adapter its factors (`_low_rank`).
         dtype = jnp.dtype(canonicalize_dtype(x, kernel, a, b, bias, dtype=module.dtype))
-        case = low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype, launched_whole(x, kernel, a, b, bias))
+        whole = launched_whole(x, kernel, a, b, bias)
+        col_sharded = not whole and low_rank.column_sharding(x, kernel, a, b, bias) is not None
+        case = low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype, whole, column_sharded=col_sharded)
         if selection.select(low_rank.LOW_RANK, case).kernel != "fused":
             return None
         kernel, bias, a, b = fetched((kernel, bias, a, b))
@@ -1660,6 +1662,13 @@ def _stage_keys(view, staged: Mapping) -> list[tuple[str, ...]]:
     return keys
 
 
+_ACTIVE_BRANCHES: contextvars.ContextVar[frozenset[int]] = outside_pricing(
+    contextvars.ContextVar("dew_lora_active_branches", default=frozenset()))
+"""Active `_Branch` identities currently installed on Flax's interceptor stack so nested `apply` calls on
+the same adapted model (such as `loop_gathering.read_dtypes`) reuse the enclosing interceptor instead of
+pushing a duplicate and double-declaring/applying adapter factors."""
+
+
 def _adapted(model: nn.Module, bound: _Bound) -> nn.Module:
     """Return `model` computing the adapter branch `bound` describes in every target module.
 
@@ -1701,15 +1710,22 @@ def _adapted(model: nn.Module, bound: _Bound) -> nn.Module:
             # the branch intercepting them (`_Branch.rows`); the store as the call reads it (`_View`),
             # planned before the branch intercepts the model.
             read = view(self, thaw(variables))
+            active = _ACTIVE_BRANCHES.get()
+            if id(branch) in active and adapters is None:
+                return super().apply(read, *args, **kwargs)
             rowed = branch if adapters is None else dataclasses.replace(branch, rows=adapters)
-            with (INTERCEPTED(new_value=True), inspection.reaching(rowed, rowed.reaches),
-                  adapter_dropping(bound.dropout)):
+            with (INTERCEPTED(new_value=True), scoped(_ACTIVE_BRANCHES, active | {id(branch)}),
+                  inspection.reaching(rowed, rowed.reaches), adapter_dropping(bound.dropout)):
                 return super().apply(read, *args, **kwargs)
 
         def init_with_output(self, *args, **kwargs):
-            with (INTERCEPTED(new_value=True), inspection.reaching(branch, branch.reaches),
-                  adapter_dropping(bound.dropout)):
+            active = _ACTIVE_BRANCHES.get()
+            if id(branch) in active:
                 output, variables = super().init_with_output(*args, **kwargs)
+            else:
+                with (INTERCEPTED(new_value=True), scoped(_ACTIVE_BRANCHES, active | {id(branch)}),
+                      inspection.reaching(branch, branch.reaches), adapter_dropping(bound.dropout)):
+                    output, variables = super().init_with_output(*args, **kwargs)
             return output, _fp8_packed(model, dict(freeze(variables, bound.trains)))
 
     Wrapped.__name__ = Wrapped.__qualname__ = base.__name__

@@ -16,6 +16,7 @@ VARIABLES = frozenset({
     "DEW_CODE_ID",  # dew._code.whole_digest
     "DEW_RUNG_RECORDS",  # dew.training.rungs (dew._cache.kept_beside)
     "DEW_XLA_POLICY_APPLIED",  # dew._devices.APPLIED
+    "DEW_XLA_POLICY_FLAGS",  # dew._devices.POLICY_FLAGS
     "DEW_POOL_WRITTEN",  # dew._devices.WRITTEN
     "DEW_DERIVED_DIR",  # tools.algebra.generate's kept text (dew._cache.kept_beside)
     "DEW_PROCESS_COUNT",  # dew.clusters.PROCESS_COUNT

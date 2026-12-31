@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import errno
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
 
@@ -23,8 +24,8 @@ from dew._coordination import (
     agreed_same,
     by_rank,
     from_every_process,
+    looked_by_every_process,
     pool_size,
-    seen_by_every_process,
 )
 from dew._files import is_uri
 from dew._interrupts import interrupts_held_but
@@ -281,8 +282,20 @@ def read_position(table: dict, where: str, share: DataPartition) -> bytes:
     return mine[0]
 
 
-def check_shared(directory: str) -> None:
-    """Refuse a directory the processes of a pool do not all see.
+class UnsharedDirectory(OSError):
+    """A checkpoint directory some processes of a pool do not see as process 0 writes it (`_check_shared`):
+    a storage fault, which a run skips its save for, the run training on, and the next save tries again (row
+    21655: refused as a misuse of the directory, it ended a run two hours in). Its errno is the file those
+    processes miss (`ENOENT`), so no judgment of its room reads it as a full disk's (`_room.short`)."""
+
+    def __init__(self, message: str):
+        super().__init__(errno.ENOENT, message)
+
+
+def _check_shared(directory: str) -> list[str]:
+    """Refuse a directory the processes of a pool do not all see (`UnsharedDirectory`); the warnings of those
+    that read it through an NFS mount caching lookups (`dew._coordination.cached_lookups`), which may miss a
+    file another host wrote there, each naming its rank, its mount and the fix.
 
     Orbax writes one checkpoint across a pool: every process writes the
     shards it holds, process 0 writes the metadata and commits the step once
@@ -293,14 +306,23 @@ def check_shared(directory: str) -> None:
     process looks for it; a bucket is one store for every process already.
     """
     if jax.process_count() == 1 or is_uri(directory):
-        return
-    blind = [rank for rank, saw in by_rank(seen_by_every_process(directory)).items() if not saw]
+        return []
+    looks = by_rank(looked_by_every_process(directory))
+    cached = [f"process {rank} reads {directory} through the NFS mount {look.cached}, which caches lookups: "
+              f"remount it with `-o lookupcache=none` on that host" for rank, look in looks.items()
+              if look.cached is not None]
+    cached += [f"process {rank} could not read its mounts ({look.unread}), so whether it reads {directory} "
+               "through an NFS mount caching lookups is unknown" for rank, look in looks.items()
+               if look.unread is not None]
+    blind = [rank for rank, look in looks.items() if not look.seen]
     if blind:
-        raise ValueError(
+        raise UnsharedDirectory(
             f"The checkpoint directory {directory} is not shared: process(es) {blind} of "
             f"{jax.process_count()} do not see the file process 0 wrote there. A checkpoint "
             f"is written by every process of the pool and read back by any, so the "
             f"directory has to be one every process reads and writes, on a shared "
             f"filesystem or in a bucket. Each host's own disk can hold local checkpoints "
             f"beside it (local_directory). A process may miss it holding a lookup it cached before the "
-            f"directory or one above it was moved or remade on an NFS server (`lookupcache`).")
+            f"directory or one above it was moved or remade on an NFS server, or before the file was "
+            f"written (`lookupcache`)" + "".join(f"; {warning}" for warning in cached))
+    return cached

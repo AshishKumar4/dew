@@ -508,12 +508,14 @@ def _check_seam_numerical_parity(rng: np.random.Generator, x: jax.Array, g: jax.
             assert_rows_near(np.asarray(dg_got, np.float32), np.asarray(dg_ref, np.float32),
                              f"gated_bwd_{form}", scaled=5e-2)
 
-    # 3. `gather_row(kind="gather_sum")` starts FP32 sum at `initial` and adds routes in order.
-    r_ord = jnp.asarray([[1.0, 1.0], [-1.0, -1.0]], jnp.float32)
-    t_ord = jnp.asarray([[0, 1]], jnp.int32)
+    # 3. `gather_row(kind="gather_sum")` sums routes in 0..routes FP32 order, then adds `initial` post-sum.
+    r_ord = jnp.asarray([[1.0, 1.0], [-1.0, -1.0], [float(np.float32(2.0 ** -25))] * 2], jnp.float32)
     i_ord = jnp.full((1, 2), np.float32(2.0 ** -25), jnp.float32)
-    got_ord = composites.gather_row(r_ord, t_ord, kind="gather_sum", initial=i_ord)
-    np.testing.assert_array_equal(np.asarray(got_ord), np.zeros((1, 2), np.float32))
+    got_post = composites.gather_row(r_ord[:2], jnp.asarray([[0, 1]], jnp.int32),
+                                     kind="gather_sum", initial=i_ord)
+    np.testing.assert_array_equal(np.asarray(got_post), np.asarray(i_ord))
+    got_seq = composites.gather_row(r_ord, jnp.asarray([[0, 2, 1]], jnp.int32), kind="gather_sum")
+    np.testing.assert_array_equal(np.asarray(got_seq), np.zeros((1, 2), np.float32))
 
 
 def test_dew_public_kernel_seams_emit_rime_composites():
@@ -1155,7 +1157,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
     from dew.nn.kernels import assembled, generation, norm_swiglu
     from dew.objectives.lm import LMObjective
     from dew.registry import models
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
     from dew.training.ahead import compile_ahead
 
     mesh = MeshSpec(stage=2).build(generation.compile_only_gpus("sm103", 2, 2**36))
@@ -1166,7 +1168,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
     for scan_mode in ("plain", "scanned"):
         trainer = Trainer(
             LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
-            advanced=TrainerAdvanced(layout=Layout(min_shard=256)), microbatches=2)
+            layout=Layout(min_shard=256), microbatches=2)
         with generation.routes() as routes, generation.chosen(layer_scan=scan_mode, attention="rime"):
             ahead = compile_ahead(trainer, batch)
         assert ahead.starts, scan_mode
@@ -1366,18 +1368,19 @@ def test_a_dense_layer_named_on_rimes_gemms_plans_its_product_on_abstract_operan
 
 @COMPILES_ON_CPU
 def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_it():
-    """A kernel gradient stored through a translatable entrywise epilogue (`gemm.gemm_t`'s `epilogue`, its
-    sums rounded to bf16 in the launch, stored fp32) runs inside `rime.grouped_tgmm` with its hook, while an
-    untranslatable whole-matrix epilogue is refused cleanly and never runs `rime.grouped_tgmm` without it."""
+    """A reverse pass's kernel gradient (`gemm.gemm_t`, `derived`) stored through a translatable entrywise
+    epilogue (its sums rounded to bf16 in the launch, stored fp32) runs inside `rime.grouped_tgmm` with its
+    hook, while an untranslatable whole-matrix epilogue is handed to the ordinary product and never runs
+    `rime.grouped_tgmm` without it."""
     from dew.nn.kernels import gemm, generation
 
     def gradient(x, cotangent):
         return gemm.gemm_t(x, cotangent, None, out_dtype=jnp.float32,
-                           epilogue=lambda sums: sums.astype(jnp.bfloat16))
+                           epilogue=lambda sums: sums.astype(jnp.bfloat16), derived=True)
 
     def untranslatable_gradient(x, cotangent):
         return gemm.gemm_t(x, cotangent, None, out_dtype=jnp.float32,
-                           epilogue=lambda sums: sums - jnp.mean(sums))
+                           epilogue=lambda sums: sums - jnp.mean(sums), derived=True)
 
     specs = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((384, 768), jnp.bfloat16))
     with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),

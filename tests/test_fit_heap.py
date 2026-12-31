@@ -147,13 +147,19 @@ def test_a_held_start_ends_at_its_first_fits_steps_which_collect_as_the_process_
         return seen[0]
 
     assert at_the_steps() == came
-    with starting():
+
+    def refused() -> None:
+        raise LookupError
+
+    def held_start() -> None:
         held = gc.get_threshold()
         assert held[0] > came[0] and held[1:] == came[1:]
-        with pytest.raises(LookupError), starting():
-            raise LookupError
+        with pytest.raises(LookupError):
+            starting(refused)
         assert gc.get_threshold() == held
         assert at_the_steps() == came
+
+    starting(held_start)
     assert gc.get_threshold() == came
 
 
@@ -176,16 +182,19 @@ def test_the_thresholds_a_program_chose_outlast_a_held_start(own, within):
                            for mine, now in zip(own, gc.get_threshold(), strict=True)))
 
     expected = tuple(was if mine is None else mine for mine, was in zip(own, came, strict=True))
+
+    def held_start() -> None:
+        if within:
+            chosen()
+        elif own[0] in (0, 90_000):
+            assert gc.get_threshold() == expected
+        started()
+        assert gc.get_threshold() == expected
+
     try:
         if not within:
             chosen()
-        with starting():
-            if within:
-                chosen()
-            elif own[0] in (0, 90_000):
-                assert gc.get_threshold() == expected
-            started()
-            assert gc.get_threshold() == expected
+        starting(held_start)
         assert gc.get_threshold() == expected
     finally:
         gc.set_threshold(*came)
@@ -214,3 +223,34 @@ def test_a_dew_command_that_trains_loads_its_run_in_a_held_start_and_no_other_do
         command()
     assert ended.value.code == 7 and (int(told.read_text()) > came[0]) == trains
     assert gc.get_threshold() == came
+
+
+def test_an_interrupt_anywhere_in_a_held_start_leaves_the_collector_and_its_guard_as_they_were():
+    """A process's start held (`_heap.starting`), the threshold raised, ended early as its fit's steps begin
+    (`started`), within it a plan search's own hold (`held_objects`): an interrupt landing at each point of
+    the module's code in turn, entering, ending early or leaving, leaves the guard free, no hold counted open
+    or listed and the threshold the process had (row 21557: from Python 3.14 one landing as the guard's
+    `with` took it left it taken for ever, or one landing as a block's exit began left the count raised and
+    the threshold never restored)."""
+    import inspect
+    import itertools
+
+    from process_support import interrupted_at
+
+    from dew import _heap
+
+    code = [each for each in vars(_heap).values()
+            if inspect.isfunction(each) and each.__module__ == _heap.__name__]
+    code += [_heap._Start.__init__, _heap._Start.close]
+
+    def search_then_steps() -> None:
+        _heap.held_objects(lambda: None)
+        _heap.started()
+
+    before = gc.get_threshold()
+    for landing in itertools.count():
+        interrupted = interrupted_at(landing, code, _heap.starting, search_then_steps)
+        assert not _heap._HELD_GUARD.locked() and _heap._HELD == 0 and not _heap._STARTS, landing
+        assert gc.get_threshold() == before, (landing, gc.get_threshold(), before)
+        if not interrupted:
+            break

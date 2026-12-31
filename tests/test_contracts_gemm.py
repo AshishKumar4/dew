@@ -141,8 +141,9 @@ def _grouped_pair(rows, first, second):
 
 def test_an_adapted_product_holds_every_reverse_order():
     """`low_rank.low_rank`, a launch bound by its meaning (`derivatives.bind`): its first reverse order its
-    own, saving its appended operand, its forward and nested orders its meaning's, the joined product in
-    XLA's arithmetic (row 1304)."""
+    own, saving its rank projection, its forward and nested orders its meaning's, keeping base and adapter
+    products separate with `prior=` epilogue fusion (row 1304: zero full-matrix `concatenate` copies);
+    bfloat16 backward drops the float16 range-overflow `cond` branch while float16 retains it."""
     shapes = ((8, 16), (16, 12), (16, 4), (4, 12))
     primals = normal_draw(1304, *shapes)
     direction = normal_draw(1305, *shapes)
@@ -150,6 +151,67 @@ def test_an_adapted_product_holds_every_reverse_order():
 
     assert_contract(_adapted, primals, direction, cotangent, "an adapted product",
                     truth_fn=_adapted_plain, plain_fn=_adapted_plain, taking=BOUND_ORDERS)
+    with generation.assumed("sm103"):
+        bf16_specs = tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in shapes)
+        bf16_bwd = jax.make_jaxpr(
+            jax.value_and_grad(lambda *xs: jnp.sum(_adapted(*xs)), argnums=(0, 1, 2, 3))
+        )(*bf16_specs)
+        f16_bwd = jax.make_jaxpr(
+            jax.grad(lambda *xs: jnp.sum(_adapted(*xs)), argnums=(0, 1, 2, 3))
+        )(*(jax.ShapeDtypeStruct(s, jnp.float16) for s in shapes))
+    def runtime_conds(eqns):
+        return [e for e in eqns if e.primitive is jax.lax.cond_p and not e.params.get("branches_platforms")]
+
+    from jax.core import ShapedArray
+
+    bf16_eqns = list(equations(bf16_bwd.jaxpr))
+    assert not runtime_conds(bf16_eqns), runtime_conds(bf16_eqns)
+    float_cats = [e for e in bf16_eqns if e.primitive is jax.lax.concatenate_p
+                  and isinstance(e.outvars[0].aval, ShapedArray)
+                  and jnp.issubdtype(e.outvars[0].aval.dtype, jnp.floating)]
+    assert not float_cats, float_cats
+    assert runtime_conds(list(equations(f16_bwd.jaxpr)))
+    # Wide base accumulation through `_plus_prior`: `1 + 2^-12` from base minus `1` from adapter preserves
+    # `2^-12` (never rounded to `1 - 1 = 0`) in both forward and input-cotangent VJP for bfloat16.
+    eps = 2.0 ** -12
+    c_rows = jnp.zeros((8, 16), jnp.bfloat16).at[0, 0].set(1.0).at[0, 1].set(eps)
+    c_kernel = jnp.zeros((16, 12), jnp.bfloat16).at[0, 0].set(1.0).at[1, 0].set(1.0).at[0, 1].set(1.0)
+    c_a = jnp.zeros((16, 4), jnp.bfloat16).at[0, 0].set(1.0)
+    c_b = jnp.zeros((4, 12), jnp.bfloat16).at[0, 0].set(-2.0)
+    c_dy = jnp.zeros((8, 12), jnp.bfloat16).at[0, 0].set(1.0).at[0, 1].set(eps)
+    c_out, c_pull = jax.vjp(_adapted, c_rows, c_kernel, c_a, c_b)
+    (c_drows, *_) = c_pull(c_dy)
+    assert float(c_out[0, 0]) == eps and float(c_drows[0, 0]) == eps, (
+        float(c_out[0, 0]), float(c_drows[0, 0]))
+    if jax.default_backend() == "cpu":
+        from dew.nn.kernels.lowered import reached_operations, typed
+
+        sm103_shapes = ((128, 128), (128, 128), (128, 16), (16, 128))
+        with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+            lowered = jax.jit(jax.value_and_grad(lambda *xs: jnp.sum(_adapted(*xs)), argnums=(0, 1, 2, 3))
+                              ).lower(*(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in sm103_shapes))
+            lowered.compile()
+
+        def _banned(op):
+            if op.name == "stablehlo.case":
+                return (op.name, ())
+            if op.name == "stablehlo.concatenate":
+                out_types = typed(op.results)
+                if any(kind in ("bf16", "f16", "f32", "f64") for _, kind in out_types):
+                    return (op.name, out_types)
+            return None
+
+        banned = reached_operations(lowered, _banned)
+        assert not banned, banned
+        # `default_matmul_precision('highest')` + named `grouped_matmul='rime'` keeps `low_rank`'s wide
+        # `base` storage separate from the caller's accumulation contract (`summed_as=(out_dtype,)`): never
+        # refused as promoted output precision.
+        with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+              jax.default_matmul_precision("highest"),
+              generation.chosen(grouped_matmul="rime", low_rank="fused")):
+            hi_low = jax.jit(jax.value_and_grad(lambda *xs: jnp.sum(_adapted(*xs)), argnums=(0, 1, 2, 3))
+                             ).lower(*(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in sm103_shapes))
+            hi_low.compile()
 
 
 def _adapted(rows, kernel, a, b):
@@ -1059,7 +1121,7 @@ def _paired_draws(salt: int):
 
 
 def test_a_packed_products_formed_rows_hold_every_order():
-    """`gemm._FORMED_ROWS`: a formed prologue's rows as a packed matrix's product multiplies them (row
+    """`gemm.formed_rows`: a formed prologue's rows as a packed matrix's product multiplies them (row
     16680), the value its producer formed, its derivatives the prologue's of the rows and its side's rows at
     every order; the prologue a SwiGLU (`activations.gated_hook`) of the gate's rows beside the up's."""
     from dew.nn import activations
@@ -1068,7 +1130,7 @@ def test_a_packed_products_formed_rows_hold_every_order():
 
     def formed(gate, up):
         applied = jax.lax.stop_gradient(hook(gate, up))
-        return gemm._FORMED_ROWS(hook, jnp.dtype(jnp.float32), gate, (up,), applied)
+        return gemm.formed_rows(hook, jnp.dtype(jnp.float32), gate, (up,), applied)
 
     def plain(gate, up):
         return jax.nn.silu(gate) * up
@@ -1276,11 +1338,12 @@ def test_an_expert_routes_combine_holds_every_order(kernel, started):
                         taking=BOUND_ORDERS)
 
 
-def test_an_exchanges_slot_sums_hold_every_order():
+@pytest.mark.parametrize("kernel", ROUTED_KERNELS)
+def test_an_exchanges_slot_sums_hold_every_order(kernel):
     """`expert_routes._slot_sums`, a combined exchange's pairs' sums (each landed row's slots weighed and
     summed, `moe._exchange_combined`), bound with its reverse: each slot's cotangent and its weight's read at
     its row, no scatter; a row of fewer slots than the table's width padded with the place past the slots,
-    and a slot of no row (the round's padding) taking none."""
+    and a slot of no row (the round's padding) taking none: on each of its kernels (`ROUTED_KERNELS`)."""
     from dew.nn import expert_routes
 
     # Five slots over three rows of at most two: row 0 slots 3 and 0, row 1 slot 4, row 2 slot 1; slot 2 none.
@@ -1296,8 +1359,43 @@ def test_an_exchanges_slot_sums_hold_every_order():
         held = jnp.concatenate([projected, jnp.zeros((1, 4), projected.dtype)])
         return jnp.einsum("rkd,rk->rd", held[table], jnp.append(weights, 0.0)[table])
 
-    assert_contract(summed, operands, directions, cotangent, "an exchange's slot sums", plain_fn=plain,
-                    taking=BOUND_ORDERS)
+    with generation.assumed("sm90", interpreted=kernel != "rime"), generation.chosen(routed_sum=kernel):
+        assert_contract(summed, operands, directions, cotangent, "an exchange's slot sums", plain_fn=plain,
+                        taking=BOUND_ORDERS)
+    if kernel == "rime":
+        from dew.nn.kernels import combined, routed
+
+        # Decomp matches native post-sum `initial` (`[-32, 2^-21]` + `initial=32` -> 0.0, same as
+        # `weighted_slots`) and masks OOB route contributions even with nonfinite weight / `against`.
+        init_rows = jnp.asarray([[-32.0], [2.0**-21]], jnp.bfloat16)
+        init_tbl = jnp.asarray([[0, 1]], jnp.int32)
+        init_w = jnp.asarray([[1.0, 1.0]], jnp.float32)
+        init_v = jnp.asarray([[32.0]], jnp.float32)
+        got_init = routed.gather_sum(init_rows, init_tbl, init_w, initial=init_v, dtype=jnp.float32)
+        ref_init = combined.weighted(init_rows, init_tbl, init_w, init_v, out_dtype=jnp.float32)
+        np.testing.assert_array_equal(np.asarray(got_init), np.asarray(ref_init))
+
+        oob_rows = jnp.asarray([[1.5, -2.0], [3.0, 4.0]], jnp.bfloat16)
+        oob_tbl = jnp.asarray([[-1, 0, 2]], jnp.int32)
+        oob_w = jnp.asarray([[jnp.nan, 0.5, jnp.inf]], jnp.float32)
+        got_oob = routed.gather_sum(oob_rows, oob_tbl, oob_w, dtype=jnp.float32)
+        np.testing.assert_array_equal(np.asarray(got_oob), np.asarray([[0.75, -1.0]], np.float32))
+        dr_sum, dw_sum = jax.grad(
+            lambda r_in, w_in: jnp.sum(routed.gather_sum(r_in, oob_tbl, w_in, dtype=jnp.float32)),
+            argnums=(0, 1))(oob_rows, oob_w)
+        np.testing.assert_array_equal(np.asarray(dr_sum, np.float32),
+                                      np.asarray([[0.5, 0.5], [0.0, 0.0]], np.float32))
+        np.testing.assert_array_equal(np.asarray(dw_sum, np.float32),
+                                      np.asarray([[0.0, -0.5, 0.0]], np.float32))
+        oob_ag = jnp.asarray([[jnp.nan, 1.0]], jnp.bfloat16)
+        oob_dtbl = jnp.asarray([[-1, 2]], jnp.int32)
+        got_dot = routed.gather_dot(oob_rows, oob_dtbl, oob_ag, dtype=jnp.float32)
+        np.testing.assert_array_equal(np.asarray(got_dot), np.asarray([[0.0, 0.0]], np.float32))
+        dr_dot, da_dot = jax.grad(
+            lambda r_in, a_in: jnp.sum(routed.gather_dot(r_in, oob_dtbl, a_in, dtype=jnp.float32)),
+            argnums=(0, 1))(oob_rows, oob_ag)
+        np.testing.assert_array_equal(np.asarray(dr_dot, np.float32), np.zeros((2, 2), np.float32))
+        np.testing.assert_array_equal(np.asarray(da_dot, np.float32), np.zeros((1, 2), np.float32))
 
 
 COMBINED_FORMS = ("rows", "gathered", "named", "initial")

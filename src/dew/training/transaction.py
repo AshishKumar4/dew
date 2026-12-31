@@ -25,9 +25,8 @@ import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import optax
-from flax import linen, struct
+from flax import struct
 from flax.training import dynamic_scale as dynamic_scale_lib
-from jax.typing import DTypeLike
 from typing_extensions import TypeVar
 
 from dew._cache import outside_pricing
@@ -56,7 +55,6 @@ from dew.nn.inspection import (
 )
 from dew.nn.kernels.options import abstract_signature, owned_program, trace_context
 from dew.nn.moe import fixed_routers
-from dew.nn.numerics import Numerics
 from dew.nn.precision import at_least_fp32, widened
 from dew.nn.programs import called, computed
 from dew.nn.protocols import COPIES, GATHERED_COPY, UPDATE_SCOPE
@@ -96,7 +94,7 @@ Effects = TypeVar("Effects", default=None)
 
 @dataclasses.dataclass(frozen=True)
 class PassesProgress[L, E]:
-    """A custom training step (`TrainerAdvanced(step=)`) that passes the run's progress to a model that reads
+    """A custom training step (`Trainer(step=)`) that passes the run's progress to a model that reads
     it (`dew.nn.progress`, `Progress(state.updates)`), as the objective's own loss does: `make`, its
     factory, wrapped. A custom step not so declared refuses such a model, which it would otherwise
     train at the run's end."""
@@ -114,7 +112,7 @@ def refuse_unpassed_progress[L, E](objective: Objective[L, E], *, passes: bool) 
     `PassesProgress`) over a module of `objective`'s that reads it (`Objective.progress_readers`): it
     would train the module at the run's end."""
     for module in () if passes else objective.progress_readers()[:1]:
-        raise ValueError(f"a custom training step (TrainerAdvanced(step=)) passes a {type(module).__name__}, "
+        raise ValueError(f"a custom training step (Trainer(step=)) passes a {type(module).__name__}, "
                          "which reads the run's progress (dew.nn.progress), none unless it says it does: "
                          "pass Progress(state.updates) as the model's progress= and wrap the step's factory "
                          "in dew.training.PassesProgress, or it trains at the run's end")
@@ -127,12 +125,13 @@ class Committed:
     `norm` is optax.global_norm of the gradient passed to the optimizer, each
     leaf widened as it reads it, before its transforms such as clipping. Accumulation takes
     the pooled gradient at the window's commit, never each microbatch's
-    norm. `tokens` is the real tokens the commit's update trained on, the
+    norm; None where the step states none (a custom step's own update,
+    `Trainer`'s `step`). `tokens` is the real tokens the commit's update trained on, the
     window's accepted microbatches', as two uint32 words. Rejected attempts
     and partial windows contribute zero to all three; the loop sums them on
     device until its logging tick.
     """
-    norm: jax.Array
+    norm: jax.Array | None
     count: jax.Array
     tokens: jax.Array
     inspected: Summaries | None = None
@@ -156,12 +155,17 @@ class Committed:
     """Post-`DeviceStep` learner admission verdict (`Objective.admit_device`, row 18804): scalar bool `True`
     when every microbatch of the step passed admission, `False` when rejected before transaction effects,
     and `None` when no `DeviceStep` runs device admission."""
+    kept: jax.Array | None = None
+    """Whether the call's attempt was kept, its update's window not dropped, where the step owns the clocks
+    that say when an update ends (a custom step's admission, `Trainer`'s `step`), apart from the commits
+    it made (`count`: none at a call before its update's last); None where its window's closing call's
+    commits say (`dew.training.contest.kept_of`)."""
 
     @classmethod
     def counted(cls, applied, norm, tokens, inspected, **details) -> Committed:
         """Only an applied update contributes its norm, tokens and inspected values."""
         none = jnp.zeros((2,), jnp.uint32)
-        return cls(jnp.where(applied, norm, 0.), applied.astype(jnp.int32),
+        return cls(None if norm is None else jnp.where(applied, norm, 0.), applied.astype(jnp.int32),
                    none if tokens is None else jnp.where(applied, tokens, none),
                    stacked(inspected, applied), **details)
 
@@ -898,52 +902,6 @@ def compact_qk(tree, calls: bool = False):
     return folded(compacted) if calls and isinstance(compacted, Mapping) else compacted
 
 
-def loss_scale(dynamic_scale: bool | dynamic_scale_lib.DynamicScale) -> dynamic_scale_lib.DynamicScale | None:
-    """The dynamic loss scale a trainer's `dynamic_scale` asks for: Flax's at its defaults for True,
-    the one given (its growth interval and factors), or none."""
-    if isinstance(dynamic_scale, dynamic_scale_lib.DynamicScale):
-        return dynamic_scale
-    return dynamic_scale_lib.DynamicScale() if dynamic_scale else None
-
-
-def stated_compute[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> str | None:
-    """The one compute dtype every module `objective` trains states as its own (a Flax module's `dtype`
-    field): a model computes in the dtype it was built with, a field of its own no trainer sets. None where
-    one states none (Flax's None, its compute inferred from its inputs and parameters together, or a
-    module that takes no dtype, computing as it is written), or they state several: no reading of a
-    module's own fields establishes what its submodules compute in."""
-    stated = {jnp.dtype(dtype).name if (dtype := _own(entry.module, "dtype")) is not None else None
-              for entry in objective.program_key() if entry.trained}
-    return next(iter(stated)) if len(stated) == 1 else None
-
-
-def _own(module: linen.Module, name: str) -> DTypeLike | None:
-    """The dtype `module` states in its own field `name` (`dtype`, `param_dtype`); None where it states
-    none."""
-    return next((getattr(module, field.name) for field in dataclasses.fields(module) if field.name == name),
-                None)
-
-
-def numerics_read[LossT, EffectsT](objective: Objective[LossT, EffectsT],
-                                   numerics: Numerics) -> tuple[bool, str | None]:
-    """Whether a trainer under `numerics` scales its loss dynamically and the dtype it stores the parameters
-    it draws fresh in (`TrainerAdvanced.numerics`): the one resolution of both, a run config's among them
-    (`dew.config.RunConfig.trained_numerics`). Refused unless every module `objective` trains states the
-    numerics' compute dtype as its own (`stated_compute`): the trainer cannot set it, and the loss would be
-    scaled for a compute the model may not run."""
-    stated, compute = stated_compute(objective), jnp.dtype(numerics.dtypes.compute).name
-    if stated != compute:
-        raise ValueError(f"the run's numerics compute in {compute}, which every module it trains states as "
-                         f"its own dtype (dtype={compute}); "
-                         + ("they state none, or several" if stated is None else f"they compute in {stated}"))
-    # Each module's storage as its own field states it, unknown where it states none (a wrapper's, whose
-    # submodules draw as they are written): the numerics' dtype is applied to every fresh leaf then.
-    owned = [_own(entry.module, "param_dtype") for entry in objective.program_key() if entry.trained]
-    drawn = numerics.dtypes.params if None in owned else numerics.drawn_dtype(
-        [dtype for dtype in owned if dtype is not None])
-    return numerics.scales_loss(), drawn
-
-
 def _advance_scale(scale: dynamic_scale_lib.DynamicScale, finite: jax.Array):
     # Flax's growth comparison uses the incoming streak, including at restart.
     grow = scale.fin_steps == scale.growth_interval
@@ -1193,7 +1151,7 @@ class Transaction:
         self.handed = handed
         self.tables = tables
         # Whether a step with no loss scale whose loss or gradient is not finite is skipped (the run's opt-in,
-        # `TrainerAdvanced(skip_nonfinite=True)`): else it is taken as it is formed and the run stops at its
+        # `Trainer(skip_nonfinite=True)`): else it is taken as it is formed and the run stops at its
         # next log, naming it (training.md, a step that is not finite).
         self.skip = skip
         self.record = record

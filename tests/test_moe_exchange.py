@@ -1696,7 +1696,7 @@ def test_an_fsdp_step_exchanges_its_experts_rows_and_gathers_no_bank(spec):
     from dew.nn.backbones.decoder_block import Mixture
     from dew.objectives.lm import LMObjective
     from dew.telemetry.instrumentation import hlo_instructions
-    from dew.training import Layout, Trainer, TrainerAdvanced
+    from dew.training import Layout, Trainer
 
     batch = {"text": jax.random.randint(jax.random.key(16509), (8, 17), 0, 64)}
 
@@ -1705,7 +1705,7 @@ def test_an_fsdp_step_exchanges_its_experts_rows_and_gathers_no_bank(spec):
                                   max_seq_len=16, mixture=Mixture(experts=8, top_k=2, dispatch=dispatch))
         trainer = Trainer(LMObjective(model, 16), optax.sgd(1.0), key=jax.random.key(0),
                           mesh=spec.build(jax.devices()[:8]), checkpoints=None, tracker=None,
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                          layout=Layout(min_shard=1))
         params = leaves_by_path(trainer.fit(batch, steps=1, log_every=100).variables["params"])
         banks = {tuple(np.shape(leaf)[-2:]) for path, leaf in params.items()
                  if "experts" in path and np.ndim(leaf) >= 3}
@@ -2002,3 +2002,122 @@ def test_expert_lora_dropout_authoritative_vma_and_unchecked_replicas():
     _assert_checked_fsdp_initial_excluded(rng)
     _assert_checked_fsdp_initial_excluded(rng, varying_banks=True)
     _assert_sparse_mlp_global_lora_dropout(rng)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_combined_exchange_with_fewer_shards_than_top_k_packs_pairs_and_routes_gather_sum_on_sm103():
+    """On `shards=2 < top_k=8` (row 21593), `_exchange_combined` packs pairs to `[tokens, shards]` and caps
+    `landing` at `shards * min(count, share)` (4x smaller than `slots`), passes `Gathered` into expert GEMMs,
+    routes both `_slot_sums` and `_combined_routes` to `rime.gather_row` (`gather_sum`) on `sm103`, and
+    matches global dispatch forward and backward (with `initial` and capacity drops) on 2 devices."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from kernel_compile import Expected, lowered_for
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import Layout
+
+    shards, count, top_k, num_experts, width, hidden = 2, 1024, 8, 8, 256, 64
+    ex_layer = ExpertMLP(num_experts=num_experts, hidden_features=hidden, out_features=width,
+                         dtype=jnp.bfloat16, dispatch="exchange")
+    x_s = jax.ShapeDtypeStruct((shards * count, width), jnp.bfloat16)
+    w_s = jax.ShapeDtypeStruct((shards * count, top_k), jnp.float32)
+    i_s = jax.ShapeDtypeStruct((shards * count, top_k), jnp.int32)
+    init_s = jax.ShapeDtypeStruct((shards * count, width), jnp.bfloat16)
+    vars_s = nn.unbox(jax.eval_shape(ex_layer.init, jax.random.key(0), x_s, w_s, i_s))
+    axes_s = boxed_axes(jax.eval_shape(ex_layer.init, jax.random.key(0), x_s, w_s, i_s))
+    layout = Layout(min_shard=1)
+
+    def sm103_step(v, x_in, w_in, idx_in, init_in):
+        out = jnp.asarray(ex_layer.apply(v, x_in, w_in, idx_in, initial=init_in))
+        return jnp.sum(out.astype(jnp.float32))
+
+    placed = Expected((("expert", shards),),
+                      (P("expert", None, None),
+                       P("expert", None), P("expert", None), P("expert", None), P("expert", None)),
+                      frozenset())
+    with (generation.assumed("sm103"), nn.logical_axis_rules(DEFAULT_RULES),
+          placing(layout), boxed(axes_s)):
+        low_auto = lowered_for(jax.value_and_grad(sm103_step, argnums=(0, 1, 2, 4)),
+                               (vars_s, x_s, w_s, i_s, init_s), "sm103", placed)
+        with generation.chosen(routed_sum="rime"):
+            low_rime = lowered_for(jax.value_and_grad(sm103_step, argnums=(0, 1, 2, 4)),
+                                   (vars_s, x_s, w_s, i_s, init_s), "sm103", placed)
+        # Direct selector contract (row 21645): unweighted pulls follow SM-wave occupancy on XLA `sm103`,
+        # weighted/initial forward combines stay on XLA under default auto and route to Rime when explicit.
+        from dew.nn.kernels import routed as routed_k
+
+        r_s = jax.ShapeDtypeStruct((2048, width), jnp.bfloat16)
+        t_big = jax.ShapeDtypeStruct((1024, 2), jnp.int32)
+        t_tiny = jax.ShapeDtypeStruct((1, 2), jnp.int32)
+        w_big = jax.ShapeDtypeStruct((1024, 2), jnp.float32)
+        init_big = jax.ShapeDtypeStruct((1024, width), jnp.bfloat16)
+        assert routed_k.routed_kernel(r_s, t_big, output=jnp.bfloat16) == "rime"
+        assert routed_k.routed_kernel(r_s, t_tiny, output=jnp.bfloat16) == "xla"
+        assert routed_k.routed_kernel(r_s, t_big, w_big, output=jnp.bfloat16) == "xla"
+        assert routed_k.routed_kernel(r_s, t_big, w_big, initial=init_big, output=jnp.bfloat16) == "xla"
+        with generation.chosen(routed_sum="rime"):
+            assert routed_k.routed_kernel(r_s, t_big, w_big, initial=init_big, output=jnp.bfloat16) == "rime"
+    # On XLA `sm103`, weighted forward combines stay on XLA by default while unweighted backward pulls still
+    # use `rime.gather_row`; explicit `routed_sum="rime"` lowers both weighted combines to `rime.gather_row`.
+    auto_weighted = [c for c in kernel_calls(low_auto, unrun=True)
+                     if c.kind == "rime" and c.name == "gather_row"
+                     and 'kind = "gather_sum"' in c.config and 'has_weights = true' in c.config]
+    assert not auto_weighted, auto_weighted
+    rime_weighted = [c for c in kernel_calls(low_rime, unrun=True)
+                     if c.kind == "rime" and c.name == "gather_row"
+                     and 'kind = "gather_sum"' in c.config and 'has_weights = true' in c.config]
+    table_shapes = {c.signature[0][1][0] for c in rime_weighted}
+    assert (shards * count, top_k) in table_shapes, (table_shapes, rime_weighted)
+    assert (count, shards) in table_shapes, (table_shapes, rime_weighted)
+    comp = low_auto.compile()
+    r2a_rows = [int(np.prod(each.dims[:-1])) for each in hlo_instructions(comp).values()
+                if each.op == "ragged-all-to-all" and each.element in ("bf16", "f32")
+                and len(each.dims) == 2 and each.dims[-1] == width]
+    assert r2a_rows and max(r2a_rows) <= shards * count, r2a_rows
+
+    # 2-device CPU fwd+bwd parity vs global dispatch (`shards=2 < top_k=8`, with `initial` + drops).
+    cpu_mesh = MeshSpec(expert=2).build(jax.devices()[:2])
+    rng = np.random.default_rng(21593)
+    tok = 16
+    x_a = jnp.asarray(rng.normal(size=(shards * tok, 16)) * 0.2, jnp.bfloat16)
+    w_a = jnp.asarray(jax.nn.softmax(rng.normal(size=(shards * tok, top_k)), axis=-1), jnp.float32)
+    idx_a = jnp.asarray(rng.integers(0, 16, size=(shards * tok, top_k)), jnp.int32)
+    init_a = jnp.asarray(rng.normal(size=(shards * tok, 16)) * 0.2, jnp.bfloat16)
+    cot_a = jnp.asarray(rng.normal(size=(shards * tok, 16)), jnp.float32)
+    for cap in (None, 0.75):
+        ex = ExpertMLP(num_experts=16, hidden_features=12, out_features=16, dtype=jnp.bfloat16,
+                       dispatch="exchange", capacity_factor=cap)
+        gl = ExpertMLP(num_experts=16, hidden_features=12, out_features=16, dtype=jnp.bfloat16,
+                       dispatch="global", capacity_factor=cap)
+        base_v = nn.unbox(ex.init(jax.random.key(3), x_a, w_a, idx_a))
+        ex_axes = boxed_axes(jax.eval_shape(ex.init, jax.random.key(3), x_a, w_a, idx_a))
+
+        def run_mode(layer, *, _axes=ex_axes, _vars=base_v):
+            def loss_fn(v, xi, wi, ii, ini, ci):
+                out = jnp.asarray(layer.apply(v, xi, wi, ii, initial=ini))
+                return jnp.sum(out.astype(jnp.float32) * ci), out
+
+            with (jax.set_mesh(cpu_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+                  placing(layout), boxed(_axes)):
+                v_sh = jax.tree.map(jax.device_put, _vars, layout.shardings(cpu_mesh, _vars))
+                sh_row = NamedSharding(cpu_mesh, P("expert", None))
+                return jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1, 2, 4), has_aux=True))(
+                    v_sh, jax.device_put(x_a, sh_row), jax.device_put(w_a, sh_row),
+                    jax.device_put(idx_a, sh_row), jax.device_put(init_a, sh_row),
+                    jax.device_put(cot_a, sh_row))
+
+        (got_l, got_o), got_g = run_mode(ex)
+        (ref_l, ref_o), ref_g = run_mode(gl)
+        assert_rows_near(np.asarray(got_o, np.float32), np.asarray(ref_o, np.float32),
+                         f"21593 cap={cap} out", scaled=2e-2)
+        assert_rows_near(np.asarray([[got_l]], np.float32), np.asarray([[ref_l]], np.float32),
+                         f"21593 cap={cap} loss", scaled=2e-2)
+        for pos, (gg, rg) in enumerate(zip(jax.tree.leaves(got_g), jax.tree.leaves(ref_g), strict=True)):
+            assert_rows_near(np.asarray(gg, np.float32).reshape(-1, gg.shape[-1]),
+                             np.asarray(rg, np.float32).reshape(-1, rg.shape[-1]),
+                             f"21593 cap={cap} grad[{pos}]", scaled=3e-2)

@@ -117,7 +117,7 @@ from dew.data.mixing import (
     mixed_indexed,
 )
 from dew.data.ordering import PassWindows, Places, Skipping, WindowShuffle
-from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, moving
+from dew.data.passes import Cut, Drawn, IndexedStream, Passes, barren_bound, joined_moves, moved
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
@@ -172,7 +172,7 @@ from dew.data.pipeline import (
     members_held,
     namespaced,
 )
-from dew.data.plan import PASSES, STREAM_PASSES, Manifest
+from dew.data.plan import PASSES, STREAM_DRAWS, STREAM_PASSES, Manifest
 from dew.data.readers import WorkerMirrors
 from dew.data.shards import _Sequential, bounded as shards_bounded, bounded_places, cut, fills, streamed
 from dew.data.sources import base
@@ -944,7 +944,7 @@ def _repeated(rows: Rows, epochs: int | None, name: str, loading: Loading, *, re
     `advancing` (`Passes`), as an indexed repeat draws them, and replay the first otherwise. An endless
     repeat of a pass that holds nothing is refused, as it would read nothing forever: an indexed pass by
     its length, a stream's when a pass ends without a row and nothing before the repeat drops one, or none
-    before it may make another row on a later pass (`certain`, `dew.data.passes.moving`): a share whose
+    before it may make another row on a later pass (`certain`, `dew.data.passes.moved`): a share whose
     records a filter or a rejecting step keeps none of, which read on forever. A pass a step emptied that
     may yield rows next time (a fetch that failed for now, a draw, `varying` naming those steps) is read
     on, saying so at each empty pass after the first: the share, the passes so far and those steps. Every
@@ -1112,7 +1112,7 @@ class _Build:
                                                          repr=False)
     """Each shuffle this build and its copies lowered over indexed rows, by its pipeline (`id`) and its place
     in it: an order that reads the rows' pass, which a stream's repeat moves on where it advances
-    (`dew.data.passes.moving`)."""
+    (`dew.data.passes.moved`)."""
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
     """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
     reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
@@ -1365,7 +1365,7 @@ class _Build:
             streams = [_as_iter(parent, build.loading) for build, parent, _ in members]
             rows = _Sequential(pygrain.MapDataset.range(len(streams)), streams.__getitem__, self.loading)
         if self.share_repeat == 0 or (self.share_repeat and not isinstance(rows, pygrain.MapDataset)):
-            rows = self.repeated(rows, None, _name(pipeline))
+            rows = self.repeated_after(rows, None, pipeline, 0, _name(pipeline))
         return rows
 
     def combined(self, pipeline: Pipeline, partition: DataPartition, positioned: bool) -> Rows:
@@ -1649,7 +1649,27 @@ class _Build:
         if self.share_repeat != at + 1:
             return rows
         self.noted["passes"] = PASSES
-        return self.repeated(rows, None, _name(pipeline))
+        return self.repeated_after(rows, None, pipeline, at + 1, _name(pipeline))
+
+    def repeated_after(self, rows: Rows, epochs: int | None, pipeline: Pipeline, at: int, name: str) -> Rows:
+        """`rows`, read through `pipeline`'s first `at` steps, repeated (`repeated`), written or a share's
+        own (`share_repeat`): a stream's passes replay its first (`PassesIterator`) but for their own pass of
+        the indexed rows under it where they advance, so only a step that varies, or then a cut past a
+        shuffle of those rows, may make another row on a later pass (`moved`), the chains it reads in place
+        of a store among them (`joined_moves`), and a pass that yields none is certain to repeat where every
+        pass is empty where the first is (`Moves.empties`: row 21532's review, a join's own repeat, which no
+        step writes, was certain whatever its members did; row 21596, a join's members filtered before its
+        cut were read as a pass a later one might fill)."""
+        joined = joined_moves(pipeline, self.reordered_at, advancing=self.advancing)
+        moves = moved(pipeline.stages[:at], advancing=self.advancing, reordered=self.reordered_at(pipeline),
+                      joined=joined)
+        certain = not moves.empties
+        return self.repeated(rows, epochs, name, certain=certain, varying=() if certain else moves.varying)
+
+    def reordered_at(self, pipeline: Pipeline) -> frozenset[int]:
+        """The places in `pipeline`'s steps of the shuffles this build lowered over its indexed rows
+        (`reordering`)."""
+        return frozenset(place for owner, place in self.reordering if owner == id(pipeline))
 
     @property
     def advancing(self) -> bool:
@@ -1657,6 +1677,14 @@ class _Build:
         (`dew.data.plan.STREAM_PASSES`): not where the position it reads on from names no such rule
         (`unnamed`), whose passes replay the first, as the Dew that saved it read them."""
         return "stream_passes" not in self.unnamed
+
+    def counts_draws(self) -> bool:
+        """Whether a draw over a stream counts on past a repeat's pass (`STREAM_DRAWS`), which it then names:
+        not where the position it reads on from names no such rule, whose passes drew as the first did; a
+        read's own repeat names it too (`advancing` is a written repeat's; the review of row 21652's fix)."""
+        counts = "stream_draws" not in self.unnamed
+        self.noted.update({"stream_draws": STREAM_DRAWS} if counts else {})
+        return counts
 
     def repeated(self, rows: Rows, epochs: int | None, name: str, *, certain: bool = True,
                  barren: bool = False, varying: tuple[str, ...] = ()) -> Rows:
@@ -1956,16 +1984,8 @@ class _Build:
         if isinstance(stage, Shuffle) and (blocks := stage.block_shards) is not None:
             return self.block_shuffle(rows, stage, blocks, pipeline, partition)
         if isinstance(stage, Repeat):
-            # A stream's passes replay its first (`PassesIterator`) but for their own pass of the indexed rows
-            # under it where they advance: only a step that varies, or then a cut past a shuffle, may make
-            # another row on a later pass.
-            before = pipeline.stages[:at]
-            named = moving(before, advancing=self.advancing,
-                           reordered={place for owner, place in self.reordering if owner == id(pipeline)})
-            certain = not any(_drops(written) for written in before) or not named
-            varying = () if certain else named
             share = f"{_name(pipeline)} (share {partition.index} of {partition.count})"
-            return self.repeated(rows, stage.epochs, share, certain=certain, varying=varying)
+            return self.repeated_after(rows, stage.epochs, pipeline, at, share)
         if isinstance(stage, Shuffle) and counted and (hold := self.held(pipeline, at)) is not None:
             # Each example's count waits for every unit holding a piece of it (`dew.data.completion`): a row
             # before the batch, a batch after it; an indexed order's in place, a window's table at a time.
@@ -2147,6 +2167,8 @@ class _Build:
         seed = None if drawn is None else self.stage_seed(pipeline, at + drawn, partition)
         rows = _through(rows, run, _name(pipeline), _label(pipeline), self.loading, seed=seed,
                         unplaced=unplaced)
+        if seed is not None and isinstance(rows, pygrain.IterDataset) and self.counts_draws():
+            rows = Drawn(rows)  # Its draws over a stream counted on past a repeat's pass.
         if not marked and any(_drops(stage) for stage in run):
             rows = self.accepted(_as_iter(rows, self.loading), _name(pipeline), _label(pipeline),
                             streak=streak, rows=_counts_rows(pipeline, at + len(run)),

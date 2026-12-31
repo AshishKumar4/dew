@@ -721,7 +721,7 @@ def test_a_joint_head_preserves_its_ternary_projections_and_calibration(tmp_path
     from dew.nn.kernels.formats import TernaryWeights
     from dew.quantization import QUANTIZATION
     from dew.state import TrainState
-    from dew.training import Trainer, TrainerAdvanced
+    from dew.training import Trainer
 
     fixtures = Path(__file__).parent / "fixtures" / "hf"
     tokenizer = HFTokenizer(str(fixtures / "qwen38-dense-tiny"), local_files_only=True)
@@ -767,7 +767,7 @@ def test_a_joint_head_preserves_its_ternary_projections_and_calibration(tmp_path
     trained = deciding(variables=variables)
     hosted = Layout(min_shard=1, tolerance=1.0, host_parameters=("params/backbone/embed_tokens/embedding",))
     placed = Trainer(trained, optax.sgd(0.1), key=3, mesh=MeshSpec(fsdp=3).build(jax.devices()[:3]),
-                     advanced=TrainerAdvanced(layout=hosted)).place()[0]
+                     layout=hosted).place()[0]
 
     def rows(tree) -> int:
         return tree["params"]["backbone"]["embed_tokens"]["embedding"].shape[0]

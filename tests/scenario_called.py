@@ -22,7 +22,7 @@ from dew.data import Memory
 from dew.distributed.placement import Layout, MeshSpec
 from dew.nn.kernels.generation import run_precision
 from dew.nn.numerics import numerics_of
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 STEPS = 3
 """A scenario run's steps, every scenario's (tests/test_scenario_runs.py's `settings`)."""
@@ -132,7 +132,7 @@ def jepa_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, float]:
     tracker = RecordingTracker()
     trainer = jepa_trainer(
         cell, MeshSpec(fsdp=cell["devices"]), tracker=tracker, checkpoints=ran.checkpoints(Path(root)),
-        advanced=TrainerAdvanced(layout=Layout(min_shard=256), data_resume=ran.data_resume))
+        layout=Layout(min_shard=256), data_resume=ran.data_resume)
     with run_precision(numerics_of(cell["precision"])):
         trainer.fit(rows.read(cell["read"]).batch(8), steps=STEPS, log_every=1, stop=ran.stop,
                     resume=ran.resume, **ran.cadence)
@@ -172,7 +172,7 @@ def quantized_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, flo
     tracker = RecordingTracker()
     trainer = Trainer(LMObjective(source.model, 8, variables=jax.device_get(source.variables)),
                       optax.adam(1e-3), key=jax.random.key(0), tracker=tracker,
-                      advanced=TrainerAdvanced(data_resume=ran.data_resume),
+                      data_resume=ran.data_resume,
                       checkpoints=ran.checkpoints(Path(root)))
     rows = np.random.default_rng(1).integers(3, 30, (8, 9)).astype(np.int32)
     trainer.fit(Memory([{"text": row} for row in rows]).batch(8), steps=STEPS, log_every=1, stop=ran.stop,

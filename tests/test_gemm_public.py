@@ -198,9 +198,10 @@ def normed_plain(sizes_of: tuple[int, ...], x, mean_square, weight, cotangent, w
 @pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
 def test_a_kernel_gradient_of_normed_rows_is_the_normed_rows_own(route, grouped):
-    """A kernel gradient (`gemm.gemm_t`) of rows an RMS norm's apply forms as its prologue (a `[rows]` mean
-    square, a `[depth]` weight), dense and over groups some of which are empty: on par with the normed rows'
-    own product (check 1, against float64), on XLA's route whichever route the call names."""
+    """A reverse pass's kernel gradient (`gemm.gemm_t`, `derived`) of rows an RMS norm's apply forms as its
+    prologue (a `[rows]` mean square, a `[depth]` weight), dense and over groups some of which are empty: on
+    par with the normed rows' own product (check 1, against float64), on XLA's route whichever route the call
+    names."""
     from reference_error import assert_as_exact
 
     from dew.nn.kernels.hooks import Hook, Side
@@ -213,9 +214,10 @@ def test_a_kernel_gradient_of_normed_rows_is_the_normed_rows_own(route, grouped)
         prologue = Hook(_normed, (Side(mean_square, ("rows",)), Side(weight, ("depth",))))
         with _routed(route), generation.routes() as found:
             gradient = gemm.gemm_t(x, cotangent, sizes, prologue=prologue, out_dtype=jnp.float32,
-                                   precision=DEFAULT)
-        # Rime's GEMMs take no prologue on a kernel gradient yet: a call naming Rime hands off to XLA's,
-        # the name kept on its route, which this pins until Rime admits it (then its route is Rime's).
+                                   precision=DEFAULT, derived=True)
+        # Rime's GEMMs take no prologue on a kernel gradient yet: a reverse pass's call naming Rime hands off
+        # to XLA's, the name kept on its route, which this pins until Rime admits it (then its route is
+        # Rime's).
         admitted = {(each.kernel, each.forced) for each in found if each.choice == "grouped_matmul"}
         assert admitted == {("xla", route)}, found
         return gradient

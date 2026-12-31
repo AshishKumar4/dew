@@ -4,10 +4,11 @@ facts, folded through its stages in the order they run, each step that knows wha
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TypeGuard
 
-from dew._records import JSON, integer, record
+from dew._records import JSON, integer, record, strings
+from dew.batch import POSITIONS_FIELD, SEGMENTS_FIELD
 from dew.data.pipeline import (
     Artifact,
     Combined,
@@ -33,6 +34,10 @@ from dew.data.pipeline import (
     runs,
 )
 from dew.data.sources.base import COUNTED, beneath, counted, stated
+
+UNSHAPED = "unshaped"
+"""The facts' list of the fields records hold of no fixed shape (`unshaped`), beside `fields`, which maps
+each field of a fixed shape to it."""
 
 IMAGE_FIELDS = ("jpg", "png", "image")
 """The fields a record holds its image in by convention (docs/design/data.md, the steps), the first a step's
@@ -62,15 +67,7 @@ def folded(pipeline: Pipeline) -> Mapping[str, object]:
     changes records and doesn't say how (`Declares`) leaves their fields unknown, so `fields` goes; the
     rest stays."""
     source = pipeline.source
-    if isinstance(source, Combined):
-        held = [folded(child) for child in source.pipelines]
-        facts = merge_facts(held)
-        if isinstance(source, Concatenated):
-            # A join holds its members' records one after another: each count every member states, added
-            # (`counted`), and none of a count one of them leaves unstated.
-            facts = {**{name: value for name, value in facts.items() if name not in COUNTED}, **counted(held)}
-    else:
-        facts = dict(stated(source))
+    facts = combined_facts(source) if isinstance(source, Combined) else dict(stated(source))
     for stage in pipeline.stages:
         if isinstance(stage, TokenBudget):
             # Its batch is rows of the one length the chain's rows hold, where it is whole rows of it.
@@ -80,6 +77,18 @@ def folded(pipeline: Pipeline) -> Mapping[str, object]:
             facts = facts if rows is None else {**facts, "batch": rows}
         else:
             facts = _after(stage, facts)
+    return facts
+
+
+def combined_facts(source: Combined) -> Mapping[str, object]:
+    """The facts a combination's records hold before its own stages: its corpora's merged (`merge_facts`),
+    and, of a join, which holds its members' records one after another, each count every member states added
+    (`counted`), none of a count one of them leaves unstated. The one fold of a combination's facts, every
+    reader's (`folded`, `dew.data.balance`; row 21657: the balance merged a join's counts as a mixture's)."""
+    held = [folded(child) for child in source.pipelines]
+    facts = merge_facts(held)
+    if isinstance(source, Concatenated):
+        facts = {**{name: value for name, value in facts.items() if name not in COUNTED}, **counted(held)}
     return facts
 
 
@@ -108,11 +117,52 @@ def row_lengths(pipeline: Pipeline) -> frozenset[int | None]:
 
 
 def fields_past(stage: Stage, fields: Collection[str]) -> frozenset[str] | None:
-    """The fields records holding `fields` hold past `stage`, as its facts say (`_after`): an order, a
-    selection or a placement keeps them, a step that declares what it makes says which; None where it changes
-    records without saying how, which leaves their fields unknown."""
+    """The fields records holding `fields` hold past `stage` as the readings of a balance's fields before
+    `WorkBalance.CARRIED` read them (`_after`), each given among `fields` with None for its shape and one
+    left of no fixed shape read as gone; None where it changes records without saying how. What a position
+    naming such a reading restores by alone (`declared_opaquely`; row 21559's review)."""
     held = _after(stage, {"fields": dict.fromkeys(fields)}).get("fields")
     return frozenset(held) if isinstance(held, Mapping) else None
+
+
+def facts_past(stage: Stage, facts: Mapping[str, object]) -> Mapping[str, object] | None:
+    """The facts of records `facts` states past `stage` (`_after`): an order, a selection or a placement keeps
+    them, a step that declares what it makes says what; None where it changes records without saying how,
+    which leaves their fields unknown."""
+    after = _after(stage, facts)
+    return after if isinstance(after.get("fields"), Mapping) else None
+
+
+def facts_through(facts: Mapping[str, object], stages: Iterable[Stage]) -> Mapping[str, object]:
+    """The facts of records `facts` states past each of `stages` in turn (`_after`)."""
+    for stage in stages:
+        facts = _after(stage, facts)
+    return facts
+
+
+def seeded(facts: Mapping[str, object], names: Iterable[str]) -> Mapping[str, object]:
+    """`facts` of records holding `names` alone: each of the shape `facts` state of it, the others held of no
+    fixed shape (`UNSHAPED`), none promised a shape no stage stated (row 21559's review)."""
+    shapes = record(facts.get("fields", {}), "fields")
+    names = tuple(names)
+    return _holding(facts, {name: shapes[name] for name in names if name in shapes},
+                    (name for name in names if name not in shapes))
+
+
+def declared_opaquely(stage: Stage) -> bool:
+    """Whether `stage` says what it makes by code of the program's own (`Declares`, a class outside Dew),
+    which an earlier reading of a balance's fields (`fields_past`) gives its fields with None for their
+    shapes, a protocol Dew's own steps read and one of the program's own may not (row 21559's review)."""
+    if isinstance(stage, _KEEPS):
+        return False
+    step = stage if _declares(stage) else _declaring(stage)
+    return step is not None and not type(step).__module__.startswith("dew.")
+
+
+def fields_held(facts: Mapping[str, object]) -> tuple[str, ...]:
+    """The fields `facts` say records hold: each of a fixed shape (`fields`), then each of none
+    (`UNSHAPED`)."""
+    return (*record(facts.get("fields", {}), "fields"), *_unshaped(facts))
 
 
 def _after(stage: Stage, facts: Mapping[str, object]) -> Mapping[str, object]:
@@ -123,7 +173,7 @@ def _after(stage: Stage, facts: Mapping[str, object]) -> Mapping[str, object]:
     declaring = _declaring(stage)
     if declaring is not None:
         return declaring.declared(facts)
-    return {name: value for name, value in facts.items() if name != "fields"}
+    return {name: value for name, value in facts.items() if name not in ("fields", UNSHAPED)}
 
 
 def _declaring(stage: Stage) -> Declares | None:
@@ -160,12 +210,14 @@ def merge_facts(facts: Iterable[Mapping[str, object]], *,
     conflicted: set[str] = set()
     stated_slots: list[Mapping[str, object]] = []
     shapes: list[Mapping[str, object]] = []
+    members: list[frozenset[str]] = []  # The fields each holds.
     for given in facts:
         shapes.append(record(given.get("fields", {}), "fields"))
+        members.append(frozenset(fields_held(given)))
         for key, value in given.items():
             if key == "slots":
                 stated_slots.append(record(value, "slots"))
-            elif key == "fields":
+            elif key in ("fields", UNSHAPED):
                 continue
             elif key in measured:
                 combined[key] = max(integer(value, key), integer(combined.get(key, 0), key))
@@ -186,7 +238,10 @@ def merge_facts(facts: Iterable[Mapping[str, object]], *,
     slots = largest_bounds(stated_slots)
     shaped = ({name: shape for name, shape in shapes[0].items()
                if all(other.get(name) == shape for other in shapes[1:])} if shapes else {})
-    return {**shared, **({"slots": slots} if slots else {}), **({"fields": shaped} if shaped else {})}
+    # A field every member holds, in no shape all of them state alike, is held of no fixed shape.
+    unfixed = sorted(frozenset.intersection(*members) - frozenset(shaped)) if members else []
+    return {**shared, **({"slots": slots} if slots else {}), **({"fields": shaped} if shaped else {}),
+            **({UNSHAPED: unfixed} if unfixed else {})}
 
 
 def largest_bounds(stated: Iterable[Mapping[str, object]]) -> dict[str, JSON]:
@@ -205,23 +260,65 @@ def largest_bounds(stated: Iterable[Mapping[str, object]]) -> dict[str, JSON]:
 
 def shaped(facts: Mapping[str, object], field: str, shape: list[int | None]) -> Mapping[str, object]:
     """`facts` with `field` holding arrays of `shape`."""
-    return {**facts, "fields": {**record(facts.get("fields", {}), "fields"), field: shape}}
+    fields = {**record(facts.get("fields", {}), "fields"), field: shape}
+    return _holding(facts, fields, (name for name in _unshaped(facts) if name != field))
 
 
 def unshaped(facts: Mapping[str, object], *names: str) -> Mapping[str, object]:
-    """`facts` without a shape for `names`, fields a step replaces with values of no fixed shape."""
+    """`facts` with `names` held of no fixed shape (`UNSHAPED`): fields a step makes or replaces with values
+    of no fixed shape, which the records still hold (row 21559: a field left with no shape was read as gone).
+    A step that drops a field says so apart (`removed`)."""
     fields = record(facts.get("fields", {}), "fields")
-    return {**facts, "fields": {name: shape for name, shape in fields.items() if name not in names}}
+    return _holding(facts, {name: shape for name, shape in fields.items() if name not in names},
+                    dict.fromkeys((*_unshaped(facts), *names)))
+
+
+def removed(facts: Mapping[str, object], *names: str) -> Mapping[str, object]:
+    """`facts` without `names`, fields a step drops from its records (one it reads and makes others of)."""
+    fields = record(facts.get("fields", {}), "fields")
+    return _holding(facts, {name: shape for name, shape in fields.items() if name not in names},
+                    (name for name in _unshaped(facts) if name not in names))
+
+
+def projected_fields(facts: Mapping[str, object],
+                     project: Callable[[Mapping[str, object]], Mapping[str, object]]) -> Mapping[str, object]:
+    """`facts` as a column step that keeps, renames or removes fields (`project`, over a mapping of each
+    field) leaves them: those of a fixed shape and those of none (`UNSHAPED`) projected as one, so a rename
+    onto a field overwrites it whichever it held."""
+    marked = {**dict.fromkeys(_unshaped(facts), _UNFIXED), **record(facts.get("fields", {}), "fields")}
+    after = project(marked)
+    return _holding(facts, {name: shape for name, shape in after.items() if shape is not _UNFIXED},
+                    (name for name, shape in after.items() if shape is _UNFIXED))
+
+
+_UNFIXED = object()
+"""A field of no fixed shape as `projected_fields` projects it beside the shapes of the others."""
+
+
+def _unshaped(facts: Mapping[str, object]) -> tuple[str, ...]:
+    """The fields `facts` hold of no fixed shape (`UNSHAPED`)."""
+    return strings(facts.get(UNSHAPED, []), UNSHAPED)
+
+
+def _holding(facts: Mapping[str, object], fields: Mapping[str, object],
+             unfixed: Iterable[str]) -> Mapping[str, object]:
+    """`facts` holding `fields` and `unfixed` (`UNSHAPED`), none of the latter where it is empty."""
+    names = list(unfixed)
+    rest = {key: value for key, value in facts.items() if key != UNSHAPED}
+    return {**rest, "fields": dict(fields), **({UNSHAPED: names} if names else {})}
 
 
 def windowed(facts: Mapping[str, object], seq_len: int, fields: Sequence[str], *, packed: bool,
-             along: Sequence[tuple[str, int]] = ()) -> Mapping[str, object]:
+             along: Sequence[tuple[str, int]] = (), laid: Sequence[str] = ()) -> Mapping[str, object]:
     """The facts of token rows of `seq_len` inputs and one more token, their targets, along `fields`,
-    and of the fields `along` axes of their own, each its own length. A row holds those alone:
-    a window's other fields are no record's, so their shapes go."""
+    and of the fields `along` axes of their own, each its own length, and the segment ids and positions of
+    the fields `laid` out, each as long as its field. A row holds those alone: a window's other fields are
+    no record's, so their shapes go."""
     shapes = {name: [seq_len + 1] for name in fields}
     shapes.update({name: [length] for name, length in along})
-    return {**facts, "seq_len": seq_len, "packed": packed, "fields": shapes}
+    shapes.update({f"{name}_{part}": shapes[name] for name in laid
+                   for part in (SEGMENTS_FIELD, POSITIONS_FIELD)})
+    return _holding({**facts, "seq_len": seq_len, "packed": packed}, shapes, ())
 
 
 def resized(facts: Mapping[str, object], field: str, height: int, width: int) -> Mapping[str, object]:

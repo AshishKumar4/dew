@@ -59,7 +59,7 @@ from .kernels.formats import (
 )
 from .numerics import LowPrecision, refuse_recipe
 from .parameters import drawn_types, stored_param
-from .precision import accumulated, biased, exact_products, float32_dot_general
+from .precision import accumulated, biased, float32_dot_general, plainly_summed
 from .sharding import contracted_alike, declared
 
 QWIX = importlib.util.find_spec("qwix") is not None
@@ -247,6 +247,14 @@ def captures_any_method(module: nn.Module) -> bool:
                 or any(method is each for each in PRE_CALL_CAPTURES))
 
 
+def uncached_flax_hooks(module: nn.Module) -> bool:
+    """Whether active Flax interception (`nn.intercept_methods`), caller-owned capture filtering
+    (`captures_any_method`), or a callable `mutable` filter prevents reusing cached trace-time
+    shape/read probes (`CausalTransformer.residual_dtype`, `loop_gathering.read_dtypes`)."""
+    return (intercepting() or captures_any_method(module)
+            or (module.scope is not None and callable(module.scope.mutable)))
+
+
 def observed(module: nn.Module) -> bool:
     """Whether a caller keeps `module`'s own calls' outputs as Flax captures a module's (its
     `intermediates` collection open and the capture's filter, `capture_intermediates`', taking its call;
@@ -288,6 +296,20 @@ def refuse_rule(what: str, op: str) -> None:
     if _ruled(op):
         raise RuleRefused(f"{what}'s kernel is packed (a checkpoint's codes, served as they are), and a "
                           "quantization rule owns its product: load it without packed_weights")
+
+
+def trained_rule(op: str) -> bool:
+    """Whether a Qwix rule that quantizes training matches `op` at the module calling (`_ruled`), whose
+    provider then forms the product: a serving one's forms only the products it names, and none of a mixture's
+    (`ragged_dot`)."""
+    if not QWIX:
+        return False
+    from qwix import QtRule
+
+    from dew.nn.qwix_rules import qwix_rule
+
+    rule = qwix_rule(op)
+    return isinstance(rule, QtRule) and rule.weight_qtype is not None
 
 
 def _ruled(op: str = "dot_general") -> bool:
@@ -664,20 +686,25 @@ class Dense(_LinearEnvelope, nn.Dense):
                     return None
                 kept = None if bias is None else columns_of(bias, spans, -1)
                 return self._over_codes(self._coded, inputs, matrix.columns(spans), form, kept)
+            read = functools.partial(Dense._columns, spans=spans)
             if isinstance(matrix, (MxFp8Bank, Fp8Bank)):
-                kernel = _tied_decoded(matrix, inputs, self.dtype or jnp.bfloat16)
-            elif not isinstance(matrix, Bf16Window) or _windowed(self, depth, bias):
-                # The packed product of the columns' codes and scales (`columns`), each column's its own.
-                kept = None if bias is None else columns_of(bias, spans, -1)
-                return self._over_codes(self._packed, inputs, matrix.columns(spans), kept,
-                                        sum(end - start for start, end in spans))
-            else:
+                return self._over_values(read, inputs, matrix, bias, self.dtype or jnp.bfloat16)
+            if isinstance(matrix, Bf16Window) and not _windowed(self, depth, bias):
                 # A window multiplied as its kernel (`_windowed`), decoded, as its whole call decodes it.
-                kernel = _tied_decoded(matrix, inputs)
-        elif form is not None:
+                return self._over_values(read, inputs, matrix, bias)
+            # The packed product of the columns' codes and scales (`columns`), each column's its own.
+            kept = None if bias is None else columns_of(bias, spans, -1)
+            return self._over_codes(self._packed, inputs, matrix.columns(spans), kept,
+                                    sum(end - start for start, end in spans))
+        if form is not None:
             return None
-        else:
-            kernel = nn.meta.unbox(self.get_variable("params", "kernel"))
+        return self._columns(inputs, nn.meta.unbox(self.get_variable("params", "kernel")), bias, spans)
+
+    @nn.nowrap
+    def _columns(self, inputs: Array, kernel, bias: Array | None,
+                 spans: Sequence[tuple[int, int]]) -> jax.Array | None:
+        """`read_columns`' product of `kernel`'s columns in `spans`: a wrapper's where one owns the layer's
+        product (`intercepted`), else the layer's own."""
         if intercepted():
             return self._wrapped_columns(inputs, kernel, bias, spans)
         return self._own_columns(inputs, kernel, bias, spans)
@@ -759,16 +786,43 @@ class Dense(_LinearEnvelope, nn.Dense):
             # multiplies them as its kernel, promoted as any (its dtype not bfloat16, its own
             # `dot_general`'s: a float32 result, the run's recipe's, its bias stored fp32), once the format
             # admits its window (`Bf16Window.admitted`, as every reader of it asks), decoded for this product
-            # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
-            kernel = _tied_decoded(kernel, inputs)
+            # alone (`_over_values`), as every decoded matrix is (`declared.held_values`).
+            return self._over_values(Dense._multiplied, inputs, kernel, bias)
         if INPUT_ROWS.value is not None and isinstance(kernel, Fp8Bank):
-            return self._over_codes(self._coded, inputs, kernel, INPUT_ROWS.value, fetched(bias))
-        # Else a product of FP8 rows takes a matrix (`coded_rows.rows_dot_general`).
+            # A release's codes own the layer's product whichever arithmetic forms its sums, a rule or the
+            # run's recipe over it refused first (row 21635): a launch over the codes where the layer's
+            # product states no sums of its own (`plainly_summed`); else the codes decoded in its dtype for
+            # that product, a product of FP8 rows taking a matrix (`coded_rows.rows_dot_general`), which may
+            # make anything of its sums, run as the codes' owner's.
+            if plainly_summed(self.dot_general):
+                return self._over_codes(self._coded, inputs, kernel, INPUT_ROWS.value, fetched(bias))
+            return self._over_codes(functools.partial(self._over_values, Dense._multiplied), inputs, kernel,
+                                    bias, self.dtype or jnp.bfloat16)
         rounds = INPUT_ROWS.value is not None and isinstance(kernel, WORD_PACKED_FORMATS)
         if rounds or isinstance(kernel, (MxFp8Bank, Fp8Bank)):
-            kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
+            return self._over_values(Dense._multiplied, inputs, kernel, bias, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
             return self._over_codes(self._packed, inputs, kernel, fetched(bias))
+        return self._multiplied(inputs, kernel, bias)
+
+    @nn.nowrap
+    def _over_values[Out](self, product: Callable[..., Out], inputs: Array, matrix, bias: Array | None,
+                          *dtype) -> Out:
+        """The layer's own `product(layer, inputs, kernel, bias)` (`_multiplied`, or `_columns` of some of its
+        columns) of a packed kernel `matrix` decoded (in `dtype`, its own where none) for that product alone
+        (`_tied_decoded`), inside it and again inside its derivative (`nn.checkpoint`, as
+        `declared.held_values` holds a `gemm`'s): its derivative holds the matrix as it is packed, never its
+        values, which a scanned run training adapters over a frozen packed layer stacked every layer's of
+        (row 21651). Run forward alone, its own program."""
+        def made(layer: Dense, inputs: Array, matrix, bias: Array | None) -> Out:
+            return product(layer, inputs, _tied_decoded(matrix, inputs, *dtype), bias)
+
+        return nn.checkpoint(made)(self, inputs, matrix, bias)
+
+    @nn.nowrap
+    def _multiplied(self, inputs: Array, kernel, bias: Array | None) -> jax.Array:
+        """The layer's own product of its `kernel` (its parameter, or a packed one decoded) and its `bias`,
+        promoted as flax promotes them, a delayed-scaling NVFP4 recipe's rows at its history's scale."""
         stored = bias
         inputs, kernel, bias = _promoted(self, inputs, kernel, bias)
         dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
@@ -793,13 +847,15 @@ class Dense(_LinearEnvelope, nn.Dense):
     @nn.nowrap
     def _coded(self, inputs: Array, matrix: Fp8Bank, form: str, bias: Array | None) -> jax.Array:
         """The layer over an FP8 release's own codes, its input's rows rounded to `form` as the release
-        declares (`coded_rows.fp8_linear_product`), rounded as the layer's product rounds (`sums_of`), its
-        bias added to the rounded product, as vLLM adds it."""
+        declares (`coded_rows.fp8_linear_product`), rounded as the layer's product rounds (`sums_of`), at the
+        precision it declares, its `dot_general`'s policy's where it states one (row 21634), its bias added to
+        the rounded product, as vLLM adds it."""
         from .coded_rows import fp8_linear_product, sums_of
 
         rows = jnp.asarray(inputs, self.dtype or jnp.bfloat16)
         sums = sums_of(self.dot_general, form, rows.dtype, self.precision)
-        out = fp8_linear_product(rows, form, matrix, self.kernel_axes, out_dtype=sums.rounded_to)
+        out = fp8_linear_product(rows, form, matrix, self.kernel_axes, out_dtype=sums.rounded_to,
+                                 precision=sums.precision)
         out = sums.settled(out)
         return out if bias is None else biased(out, jnp.asarray(bias, out.dtype))
 
@@ -826,13 +882,13 @@ class Dense(_LinearEnvelope, nn.Dense):
         # The rows counted, not inferred: a packed matrix of no depth takes inputs of no width.
         rows = jnp.reshape(inputs, (math.prod(jnp.shape(inputs)[:-1]), width))
         if isinstance(matrix, Bf16Window):
-            summed = window_product(rows, matrix, out_dtype=jnp.float32)
+            summed = window_product(rows, matrix, out_dtype=jnp.float32, precision=self.precision)
         elif isinstance(matrix, TernaryWeights):
             # Frozen, its scale too: the product differentiates in its scale (`ternary_weight_product`).
             frozen = dataclasses.replace(matrix, scale=jax.lax.stop_gradient(matrix.scale))
-            summed = ternary_weight_product(rows, frozen, out_dtype=jnp.float32)
+            summed = ternary_weight_product(rows, frozen, out_dtype=jnp.float32, precision=self.precision)
         elif isinstance(matrix, NvFp4):
-            summed = nvfp4_product(rows, matrix, out_dtype=jnp.float32)
+            summed = nvfp4_product(rows, matrix, out_dtype=jnp.float32, precision=self.precision)
         else:
             raise TypeError(f"{self.name} received unsupported packed format {type(matrix).__name__}")
         if bias is not None and isinstance(matrix, Bf16Window):
@@ -877,19 +933,21 @@ def _held(leaf: jax.Array | np.ndarray | None, shape: tuple[int, ...]) -> bool:
 
 
 def _windowed(layer: nn.Dense, width: int, bias: Array | None) -> bool:
-    """Whether `layer`'s product over a `width`-deep bfloat16 window is the window's (`gemm.window_product`:
-    bfloat16 operands' exact products summed in fp32, as every precision level and a whole-product algorithm
-    states them, `precision.exact_products`, the layer's and the run's, which the window's dot reads; an
-    algorithm narrowing them, F16_F16_F32's, is the layer's own): its dtype bfloat16 under flax's own
-    promotion (`promote_dtype`), which rounds inputs, kernel and bias there; its product Dense's own, no
-    `dot_general` or `dot_general_cls` of its own; no low-precision recipe of the run's taking it in its
-    role (`projections.recipe_takes`, which a delayed-scaling one's amax history follows: the recipe's
-    product and its history's, row 13699); and its `bias` not stored fp32, which Dense adds to its product
-    summed in fp32 under the tangent its 16-bit products declare (`_widened`, row 13701)."""
+    """Whether `layer`'s product over a `width`-deep bfloat16 window is the window's (`gemm.window_product`):
+    its dtype bfloat16 under flax's own promotion (`promote_dtype`), which rounds inputs, kernel and bias
+    there; its product Dense's own, no `dot_general` or `dot_general_cls` of its own, at a precision the
+    window's product takes (`window.window_takes`, as `gemm`'s call of a window asks it: its own arithmetic,
+    or a declared one its selector resolves before any decode, a launch named for it refusing it, row
+    21625); no low-precision recipe of the run's taking it in its role (`projections.recipe_takes`, which a
+    delayed-scaling one's amax history follows: the recipe's product and its history's, row 13699); and its
+    `bias` not stored fp32, which Dense adds to its product summed in fp32 under the tangent its 16-bit
+    products declare (`_widened`, row 13701)."""
+    from .kernels._gemm.window import window_takes
+
     return (layer.dtype is not None and jnp.dtype(layer.dtype) == jnp.bfloat16
             and layer.promote_dtype is promote_dtype and layer.dot_general is None
             and layer.dot_general_cls is None
-            and all(exact_products(stated, jnp.bfloat16) for stated in (layer.precision, None))
+            and window_takes(jnp.bfloat16, layer.precision, jnp.bfloat16)
             and not projections.recipe_takes(width, layer.features)
             and not (bias is not None and jnp.dtype(bias.dtype) == jnp.float32))
 

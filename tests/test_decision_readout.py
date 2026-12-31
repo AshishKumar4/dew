@@ -25,6 +25,7 @@ from dew.decision.layout import Labels, SegmentLayout
 from dew.decision.model import DecisionModel
 from dew.decision.objective import DecisionObjective
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.numerics import Dtypes, Numerics
 from dew.nn.protocols import EXIT_PASSES, EXITS
 
 LABELS = Labels(variants=("{}",))
@@ -221,7 +222,7 @@ def test_an_accumulated_decision_loop_on_two_fsdp_shards_steps_as_one_device_doe
     from dew.distributed.batches import shard_batch
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.protocols import GATHERED_COPY
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
 
     def objective(wide=False, **terms):
         dtype = jnp.float64 if wide else jnp.float32
@@ -237,8 +238,8 @@ def test_an_accumulated_decision_loop_on_two_fsdp_shards_steps_as_one_device_doe
     def train(devices, seed=0, wide=False, **terms):
         mesh = MeshSpec(fsdp=devices).build(jax.devices()[:devices])
         return Trainer(objective(wide, **terms), optax.sgd(.01), mesh=mesh, key=int(seed), accumulation=2,
-                       split=1, advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.),
-                                                       param_dtype="float64" if wide else None))
+                       split=1, layout=Layout(min_shard=1, tolerance=1.),
+                       numerics=Numerics(Dtypes(params="float64")) if wide else None)
 
     steps = {}
 

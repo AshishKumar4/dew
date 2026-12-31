@@ -30,7 +30,7 @@ from . import gemm_xla, generation, selection, targets
 from ._gemm.hooks import NO_HOOKS, Hooks
 from .generation import INHERENT
 from .grouped_cells import Kind, Made
-from .grouped_rows import gather_rows, group_offsets
+from .grouped_rows import Gather, gather_rows, group_offsets
 
 PORTABLE_STAGE = selection.Refusal(
     'stage', "an explicit portable product (grouped_matmul='xla') runs no stage in a launch", row=INHERENT)
@@ -91,8 +91,10 @@ class GroupedCase:
     required: tuple[generation.Choice, ...] = ()
     """The stages its launch must run (`required`)."""
     derived: bool = False
-    """Whether a reverse pass asks for the product (`gemm`'s input gradients, every kernel gradient): a role
-    its dispatch carries, which a primal's product of the same orientation does not (`_rime_direction`)."""
+    """Whether a reverse pass asks for the product (`gemm`'s input gradients and kernel gradients, a stated
+    reverse's `gemm_t`): a role its dispatch carries, which a primal's product of the same orientation or kind
+    does not, a transposed product a caller asks for of its own (`gemm_t`'s `derived`) among them
+    (`_rime_direction`)."""
     explicit: bool = False
     """Whether the call or a reused `Route.forced` explicitly named Rime's GEMMs (`explicit=true` on
     `rime.gemm`, keeping plain BF16 products on Rime where auto defers to XLA)."""
@@ -127,24 +129,28 @@ class GroupedCase:
 _Need = selection.Requirement[GroupedCase]
 """A requirement of a `GroupedCase`."""
 
+DECLARATION = _Need('declaration', lambda case: case.explicit or not case.product.declared_alone,
+                    lambda case: f"{case.product.refusal}: the portable product computes the declaration",
+                    row='ledger 1295', kind='handoff')
+"""A declaration the call states for the kernels, whatever its role: one they refuse for the declaration
+alone (`Product.declared_alone`) a hand-off to the portable product where no call names them, asked before
+a derivative's hand-off (`RIME`) so an unnamed call says that, and a named one's refusal raised
+(`SUPPORTS`' 'product')."""
+
 SUPPORTS = (
     _Need('capability', lambda case: case.placed, "the kernels need a CUDA GPU of sm80 or later",
           row=INHERENT),
     _Need('placement', lambda case: case.whole,
           "a mesh axis splits the operands, or a shard_map that checks varying axes holds them, and the "
           "kernels see whole arrays", row='ledger 1306'),
-    _Need('declaration', lambda case: case.explicit or not case.product.declared_alone,
-          lambda case: f"{case.product.refusal}: the portable product computes the declaration",
-          row='ledger 1295', kind='handoff'),
     _Need('product', lambda case: case.product.refusal is None, lambda case: case.product.refusal or '',
           row='ledger 1295'),
     _Need('extents', lambda case: 0 not in case.extents, "the call has no rows, depth or width",
           row=INHERENT),
 )
 """What every launch needs of a grouped product: a GPU that runs it, whole operands, a product the kernels
-compute exactly on the target (its declaration's refusal; one of the declaration alone,
-`Product.declared_alone`, a hand-off to the portable product where no call names the kernels), and some
-extent on each axis (a product of no rows, depth or width is XLA's program, its sum of nothing)."""
+compute exactly on the target (its declaration's refusal, a named call's raised), and some extent on each
+axis (a product of no rows, depth or width is XLA's program, its sum of nothing)."""
 
 
 def _drawn(case: GroupedCase) -> bool:
@@ -181,6 +187,14 @@ def _two_part(case: GroupedCase) -> bool:
     args, _ = case.stated
     return (len(args) > 5 and args[5] is not None and not (len(args) > 9 and args[9])
             and args[5].shape == args[1].shape and args[5].dtype == args[1].dtype)
+
+
+def _needs_routed_prologue_a(gathered: bool, prologue_a: str | None) -> bool:
+    """Whether a gathered grouped GEMM's translated A-prologue reads row coordinates or row-addressed sides,
+    requiring `routed_prologue_a=True` so Rime indexes routed slots `[0, M_out)` rather than source rows."""
+    from dew._rime import hooks as rime_hooks
+
+    return gathered and prologue_a is not None and rime_hooks.reads_rows(prologue_a)
 
 
 def _rime_unfit(case: GroupedCase) -> str | None:
@@ -229,6 +243,9 @@ def _rime_unfit(case: GroupedCase) -> str | None:
         return "epilogue operands without an epilogue hook"
     if case.kind.dense and (banked or case.gathered or case.scattered):
         return "a dense product of a bank's matrix, or gathered or scattered rows"
+    if (_needs_routed_prologue_a(case.gathered, None if prologue is None else prologue.text)
+            and not _rime_composites.ROUTED_PROLOGUE_A):
+        return "a row-addressed routed prologue on gathered rows without Rime routed_prologue_a support"
     return None
 
 
@@ -412,6 +429,58 @@ def _rime_gemv(case: GroupedCase, sm: str) -> RimeLaunch:
     return paired if paired.quote.beats(single.quote) else single
 
 
+def gather_for_tgmm(op: jax.Array, tbl) -> jax.Array | None:
+    """Gather 2D `op` along an in-range `Gather` table via `routed.gather_sum` (`rime.gather_row`,
+    `routes=1`) when `routed_kernel` selects Rime and grouped matmuls are not forced portable; else None."""
+    from dew.nn.kernels import routed
+
+    if names_portable() or not (isinstance(tbl, Gather) and tbl.in_range):
+        return None
+    rows = jnp.asarray(gather_rows(tbl), jnp.int32)
+    if op.ndim == 2 and op.shape[0] > 0 and op.shape[1] > 0 and rows.ndim == 1 and rows.shape[0] > 0:
+        table = rows[:, None]
+        if routed.routed_kernel(op, table) == 'rime':
+            return routed.gather_sum(op, table)
+    return None
+
+
+def k_parts_eligible() -> bool:
+    """Whether the current target, Rime schema (`K_PARTS`), and `grouped_matmul` choice allow `k_parts=2`."""
+    return (_rime_composites.K_PARTS and rows_dispatch.target_sm() is not None
+            and selection.forced(generation.Choice.GROUPED_MATMUL) in (None, RIME.name))
+
+
+def k_parted_plan(a0, w0, a1, w1, group_sizes, *, out_dtype, first=None,
+                  precision=None) -> RimeLaunch | None:
+    """Plan `a0 @ w0^T + a1 @ w1^T` as one Blackwell TMA `rime.grouped_gmm(..., k_parts=2)` launch when the
+    loaded Rime schema declares `k_parts` and Rime's planner admits it; else None."""
+    from dew.nn.kernels.product import declared
+    from dew.nn.sharding import launched_whole
+
+    if not k_parts_eligible():
+        return None
+    sm = rows_dispatch.target_sm()
+    assert sm is not None
+    if (a0.ndim != 2 or a1.shape != a0.shape or w0.ndim != 3 or w1.shape != w0.shape
+            or a0.dtype != a1.dtype or w0.dtype != w1.dtype or a0.dtype != w0.dtype
+            or w0.shape[2] != a0.shape[1] or a0.shape[1] == 0
+            or (first is None and w0.shape[0] == 1 and group_sizes.shape[0] > 1)):
+        return None
+    if not launched_whole(a0, w0, a1, w1, group_sizes, *(() if first is None else (first,))):
+        return None
+    product = declared(a0.dtype, precision, outputs=(out_dtype,), operands=(a0.dtype, w0.dtype))
+    if product.refusal is not None or product.promoted:
+        return None
+
+    def launch(a0_in, w0_in, a1_in, w1_in, sizes_in, first_in):
+        return _rime_composites.grouped_gmm(
+            a0_in, w0_in, group_offsets(sizes_in), a1=a1_in, w1=w1_in,
+            b_layout="nk", output_dtype=out_dtype, first=first_in)
+
+    planned = RimeLaunch.planned(sm, launch, (a0, w0, a1, w1, group_sizes, first))
+    return planned if planned.quote.reason is None else None
+
+
 def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, tuple]:
     """`plan`'s launch at `case`'s operands for the target `sm`, `(launch, operands)`: a function of the
     call's array operands (abstract ones where a planner traces it, `jax.eval_shape(launch, *operands)`),
@@ -469,8 +538,19 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
         summed = narrow and _rime_composites.tgmm_parts(sm, rows, steps, args[2].shape[0],
                                                        gather_mode='none') > 1
 
+        def _rime_gathered(operands: tuple, tbls: tuple) -> tuple:
+            out = []
+            for op, tbl in zip(operands, tbls, strict=True):
+                if tbl is None:
+                    out.append(op)
+                elif (fast := gather_for_tgmm(op, tbl)) is not None:
+                    out.append(fast)
+                else:
+                    out.append(gemm_xla.gathered((op,), (tbl,))[0])
+            return tuple(out)
+
         def gradient(tokens, cotangent, sizes, tables, ep_sides):
-            made = plan(*gemm_xla.gathered((tokens, cotangent), tables), group_offsets(sizes), *ep_sides,
+            made = plan(*_rime_gathered((tokens, cotangent), tables), group_offsets(sizes), *ep_sides,
                         output_dtype=jnp.float32 if summed else out_dtype, hook=hook, whole=case.kind.dense)
             return as_stated(made.astype(out_dtype))
 
@@ -485,7 +565,8 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
         made = plan(tokens, other, group_offsets(sizes), *gathered, *sides, w1=paired_w, epilogue=ep_mode,
                     output_dtype=out_dtype, b_layout=b_layout,
                     gather_mode='gathered_rows' if gathered else 'none', first=first, scatter=scatter,
-                    hook=hook, prologue_a=prologue_a)
+                    hook=hook, prologue_a=prologue_a,
+                    routed_prologue_a=_needs_routed_prologue_a(bool(gathered), prologue_a))
         return as_stated(made)
 
     return grouped, (tokens, other, paired, args[2], gather, sides, first, scatter)
@@ -494,7 +575,10 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
 def _rime_direction(case: GroupedCase) -> bool:
     """A primal's product, or a derivative's Rime's GEMMs take (`GroupedCase.rime`): a reverse pass's other
     products (`GroupedCase.derived`, its dispatch's role) are the ordinary products' where a call names Rime,
-    as a vector's transpose is (`_drawn`); a primal's product Rime does not take still refuses."""
+    as a vector's transpose is (`_drawn`), whatever Rime refuses it for (its target, its operands' split,
+    its product); a primal's product Rime does not take still refuses, a transposed product asked for of its
+    own among them (`gemm_t`'s `derived`). Asked after `DECLARATION` alone (`RIME`), so an unnamed call's
+    declaration hands it to the portable product as that, whatever its role."""
     return not case.derived or isinstance(case.rime, RimeLaunch)
 
 
@@ -510,13 +594,15 @@ def product_cases(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_
     held = matrix.shape if matrix.ndim == 3 else (1, *matrix.shape)
     matrices = abstract(held)
     sizes = jax.ShapeDtypeStruct((matrices.shape[0],), jnp.int32)
+    # Each gradient a reverse pass's, as `gemm`'s reverse asks for it (`GroupedCase.derived`).
     calls = (gmm_call(rows, matrices, sizes, out_dtype=out_dtype, trans_rhs=False, interpret=False,
                       promoted=product.promoted, dense=dense),
              gmm_call(abstract((rows.shape[0], width)), matrices, sizes, out_dtype=rows.dtype,
                       trans_rhs=True, interpret=False, promoted=product.promoted, dense=dense),
              tgmm_call(rows, abstract((rows.shape[0], width)), sizes, out_dtype=matrix.dtype, interpret=False,
                        promoted=product.promoted, dense=dense))
-    forward, gradient, kernel = (grouped_case(*call, product=product, whole=whole) for call in calls)
+    forward, gradient, kernel = (grouped_case(*call, product=product, whole=whole, derived=derived)
+                                 for call, derived in zip(calls, (False, True, True), strict=True))
     return forward, gradient, kernel
 
 
@@ -563,6 +649,7 @@ APART = Apart()
 XLA = selection.Kernel[GroupedCase]('xla', (), generic=True, portable=True)
 
 RIME = selection.Kernel[GroupedCase]('rime', (
+    DECLARATION,
     _Need('direction', _rime_direction,
           "a derivative Rime's GEMMs do not take (an input gradient reading its matrix the other way, a "
           "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
@@ -618,7 +705,8 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
                  explicit: bool | None = None) -> GroupedCase:
     """The `GroupedCase` of `launches` called with `arguments` and `options` (`gmm_call`, `tgmm_call`), its
     kind of call as they state it: a kernel gradient (exactly summed or not) from `tgmm_call`'s, an input
-    gradient or a forward from `gmm_call`'s, dense or grouped; and whether a GPU kernel runs on its target
+    gradient or a forward from `gmm_call`'s, dense or grouped, a reverse pass's where `derived` whatever its
+    kind (`GroupedCase.derived`); and whether a GPU kernel runs on its target
     (`placed`: a CUDA GPU's from compute capability 8.0, never a CPU's, which interprets a GPU's only as the
     GPU it states, `generation.assumed`)."""
     gradient = launches is _TGMMS
@@ -647,7 +735,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
     named = selection.forced(generation.Choice.GROUPED_MATMUL) == RIME.name if explicit is None else explicit
     return GroupedCase(placed, whole, product, target, kind, (rows, depth, width), paired=paired or beside,
                        groups=arguments[2].shape[0], stated=(arguments, options), required=required(stages),
-                       derived=derived or gradient, explicit=named)
+                       derived=derived, explicit=named)
 
 
 def route_scope(selected: generation.Route | None):

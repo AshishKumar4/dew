@@ -7,20 +7,28 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import flax.linen as nn
 import jax
+import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
+from affine_run import BATCH, FEATURES, Counting, Regression
 from model_support import attending
+from recording import RecordingTracker
 
 from dew.data import Loading, Memory
 from dew.data.dataset import Loader
 from dew.data.pipeline import DeviceStep, Pipeline
+from dew.distributed.batches import shard_batch
 from dew.inputs import Field, InputSpec
+from dew.objectives.base import Aux
 from dew.objectives.supervised import Supervised
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
+from dew.training.compiler import host_admitted
+from dew.training.contest import dropped, kept_of
 from dew.training.observe import Observe
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +51,222 @@ key = trainer.key
 print(json.dumps({"built": built, "read": backend_open()}))
 """
 """A fresh process that builds a trainer from a seed, then reads its key."""
+
+
+class _EvenAdmitted(Regression):
+    """`Regression` admitting only the batches whose rows say they are an even one (`Counting`'s `index`), a
+    check the step makes on each batch (`Objective.clocked_admission`)."""
+
+    @property
+    def clocked_admission(self):
+        return lambda batch, updates: batch["index"][0] % 2 == 0
+
+
+class _Admitted(Regression):
+    """`Regression` checking each batch it trains on and admitting every one, as a run that trains admits
+    only the batches it may (a refused one ends it)."""
+
+    @property
+    def clocked_admission(self):
+        return lambda batch, updates: batch["index"][0] >= 0
+
+
+def _own_update(objective, optimizer):
+    """A custom step (`Trainer(step=)`) whose every call is its own update, its loss its batch's
+    mean."""
+    del objective, optimizer
+
+    def step(state, batch):
+        stepped = state.replace(microstep=state.microstep + 1, updates=state.updates + 1)
+        return stepped, jnp.mean(batch["x"]), Aux({})
+    return step
+
+
+def _counted_batch(trainer: Trainer, rows: int, position: int) -> dict:
+    """A batch of `rows` rows read at `position`, each row counting 3 real tokens (`dew.batch.TOKENS`), placed
+    on `trainer`'s mesh."""
+    from dew.batch import TOKENS
+
+    x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
+    held = np.stack([np.full(rows, 3, np.uint32), np.zeros(rows, np.uint32)], axis=1)
+    given = {"x": x, "y": 2 * x[:, :2], "index": np.full((rows,), position), TOKENS: held}
+    return shard_batch(trainer.device_mesh, given)
+
+
+def _update_of_two_calls(objective, optimizer):
+    """A custom step (`Trainer(step=)`) that owns its clocks: an update of two calls, committed at the
+    second, which alone advances its state's `updates`."""
+    del objective, optimizer
+
+    def step(state, batch):
+        microstep = state.microstep + 1
+        closes = (microstep % 2 == 0).astype(state.updates.dtype)
+        stepped = state.replace(microstep=microstep, updates=state.updates + closes)
+        return stepped, jnp.mean(batch["x"]), Aux({})
+    return step
+
+
+class _CountedRegression(Regression):
+    """`Regression` counting three real tokens a row (`Objective.counts_tokens`), its calls judged by no
+    device verdict (`Objective.admit_device`)."""
+
+    counts_tokens = True
+
+    def scored_tokens(self, batch):
+        return np.full(len(batch["x"]), 3, np.int64)
+
+
+class _CountedAdmitted(_CountedRegression):
+    """`_CountedRegression`, every call admitted by a device verdict (`Objective.clocked_admission`)."""
+
+    @property
+    def clocked_admission(self):
+        return lambda batch, updates: batch["index"][0] >= 0
+
+
+@pytest.mark.parametrize("objective", [_CountedRegression, _CountedAdmitted], ids=["unjudged", "admitted"])
+def test_a_custom_steps_token_budget_ends_its_fit_at_the_update_reaching_it_and_its_resume_counts_on(
+        tmp_path, objective):
+    """A custom step whose update is two calls (`_update_of_two_calls`), each row three real tokens, fit to a
+    budget a token past one update's, then resumed to a token past two: each fit ends at the call whose
+    update reaches its budget, its tokens committed as each update commits, never mid-update, whether or not a
+    device verdict judges its calls (row 21656: unjudged, its calls stated no commit, each charged its tokens
+    as it ran, and the budget ended the fit at an update's first call)."""
+    from dew.checkpoints import Checkpoints
+
+    def fitted(tokens: int):
+        trainer = Trainer(objective(), optax.sgd(0.1), key=jax.random.key(0),
+                          checkpoints=Checkpoints(str(tmp_path / "run")),
+                          step=_update_of_two_calls)
+        return trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=10,
+                           max_tokens=tokens)
+
+    update = 2 * 3 * BATCH
+    state = fitted(update + 1)
+    assert (int(state.step), int(state.updates)) == (4, 2), state.step
+    state = fitted(2 * update + 1)
+    assert (int(state.step), int(state.updates)) == (6, 3), state.step
+
+
+def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_keep_every_contested_call(
+        monkeypatch):
+    """A custom step whose update is two calls, committed at the second (`_update_of_two_calls`), every
+    batch admitted, contested by two plans that each run it: each call states the commits its state counts
+    past the state it read, none at the first of an update and one at its second, the update's real tokens,
+    both its batches', committed at its second call alone, the first's held waiting in the state till then
+    (`TrainState.deferred`), and its attempt kept (`Committed.kept`), so the contest drops none of its calls
+    and times every one (row 21597: every admitted call stated a commit, two for each update and its tokens
+    twice; its review: a call that committed none was read as a window dropped; row 21618: a call stated its
+    tokens committed before its update was, which a token budget ended a run at)."""
+    from test_contest import _Compiled, _held, _noted
+
+    from dew.training import contest as contests
+    from dew.training.contest import Contest, Contestant
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(contests, "time", SimpleNamespace(perf_counter=lambda: clock.now))
+    trainer = Trainer(_Admitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None,
+                      step=_update_of_two_calls)
+    rows = BATCH * jax.device_count()
+
+    def batch(position: int) -> dict:
+        return _counted_batch(trainer, rows, position)
+
+    state = trainer.place()[0]
+    step, read = trainer.compile(state, batch(0)), []
+
+    def timed(seconds: float):
+        def stepping(state, batch, /, sampled: bool = False):
+            clock.now += seconds
+            stepped = step(state, batch, sampled=sampled)
+            read.append((stepped[-1], np.asarray(stepped[0].deferred).tolist()))
+            return stepped
+        return stepping
+
+    plans = tuple(Contestant(_Compiled(name), timed(seconds), 1, 1, name)
+                  for name, seconds in (("plan", 2.0), ("challenger", 1.0)))
+    contest = Contest(plans, _noted([]), lambda state, window: (state, None), apart=False)
+    _held(contest, 2)
+    at = []
+    with host_admitted():
+        for position in range(4):
+            state, *_ = contest(state, batch(position))
+            at.append(contest.at)
+    assert [int(each.count) for each, _ in read] == [0, 1, 0, 1] and int(state.updates) == 2, read
+    update = [[0, 0], [2 * 3 * rows, 0]] * 2
+    assert [np.asarray(each.tokens).tolist() for each, _ in read] == update, read
+    assert [waiting for _, waiting in read] == [[3 * rows, 0], [0, 0]] * 2, read
+    assert not any(dropped(kept_of(each)) for each, _ in read) and at == [1, 2, 3, 4], at
+
+
+@pytest.mark.parametrize("kept", ["earlier", "current"])
+def test_a_restored_custom_steps_calls_charge_their_tokens_as_the_checkpoint_kept_them(tmp_path, kept):
+    """A custom step whose update is two calls (`_update_of_two_calls`), every batch admitted, resumed from a
+    checkpoint of its state: one an earlier Dew wrote, which kept no tokens waiting (`TrainState.deferred`),
+    reads on charging each call's tokens as it runs, as it was kept (`earlier`); one this Dew wrote charges
+    an update's tokens, both its batches', at the call that commits it (`current`). Neither is refused, and
+    neither charges a batch twice (row 21618's review: a restored state without the record was refused)."""
+    from dew.checkpoints import Checkpoints
+
+    def trainer() -> Trainer:
+        return Trainer(_Admitted(), optax.sgd(0.1), key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(tmp_path / "run")),
+                       step=_update_of_two_calls)
+
+    rows = BATCH * jax.device_count()
+    first = trainer()
+    state = first.place()[0]
+    saved = dataclasses.replace(state, step=state.step + 1)
+    saved = dataclasses.replace(saved, deferred=None) if kept == "earlier" else saved
+    first.checkpoints.save(1, saved)
+    first.checkpoints.wait()
+    resumed = trainer()
+    state = resumed.place()[0]
+    assert (state.deferred is None) == (kept == "earlier"), state.deferred
+
+    def batch(position: int) -> dict:
+        return _counted_batch(resumed, rows, position)
+
+    step, charged = resumed.compile(state, batch(0)), []
+    with host_admitted():
+        for position in range(2):
+            state, *_, committed = step(state, batch(position))
+            charged.append((int(committed.count), np.asarray(committed.tokens).tolist()))
+    each = [3 * rows, 0]
+    expected = [(0, each), (1, each)] if kept == "earlier" else [(0, [0, 0]), (1, [6 * rows, 0])]
+    assert charged == expected, charged
+
+
+def test_a_custom_steps_admitted_call_commits_its_own_update_and_states_no_gradient_norm():
+    """A custom step (`Trainer(step=)`) whose objective admits only its even batches: an admitted call
+    commits its own update and states no gradient norm, which a contest reads as no window dropped; a refused
+    one commits none, its state as it was; and a run of such calls, each admitted, logs no gradient norm
+    (row 21525: every call stated no commit, which a contest read as a window dropped and the run's counts
+    as none)."""
+    trainer = Trainer(_EvenAdmitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None,
+                      step=_own_update)
+    rows = BATCH * jax.device_count()
+
+    def batch(position: int) -> dict:
+        x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
+        return shard_batch(trainer.device_mesh,
+                           {"x": x, "y": 2 * x[:, :2], "index": np.full((rows,), position)})
+
+    state = trainer.place()[0]
+    step, read = trainer.compile(state, batch(0)), []
+    # Called as a fit calls it, its batch admitted on the host already, so the step's own verdict decides.
+    with host_admitted():
+        for position in range(4):
+            state, *_, committed = step(state, batch(position))
+            read.append((int(committed.count), committed.norm, bool(committed.admitted),
+                         dropped(kept_of(committed))))
+    assert read == [(1, None, True, False), (0, None, False, True)] * 2 and int(state.updates) == 2, read
+    tracker = RecordingTracker()
+    Trainer(_Admitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None, tracker=tracker,
+            step=_own_update).fit(
+        Loader(lambda partition: Counting(rows), None, None, rows), steps=4, log_every=1)
+    logged = [scalars for _, scalars in tracker.scalars if "train/loss" in scalars]
+    assert logged and not any("train/grad_norm" in scalars for scalars in logged), logged
 
 
 def test_a_trainer_opens_no_backend_until_its_key_is_read():
@@ -259,8 +483,8 @@ def test_a_step_built_with_its_evaluations_needs_their_room_beside_the_state_onc
             objective.ema = EMASpec(decay=optax.constant_schedule(0.9))
         trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0),
                           mesh=MeshSpec().build(gpus("sm90")),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD,
-                                                                 host=("ema",) if average == "host" else ())))
+                          layout=Layout(min_shard=TINY_SHARD,
+                                        host=("ema",) if average == "host" else ()))
         if scale is None:
             return trainer, compile_ahead(trainer, batch)
         scored = scale * BATCH

@@ -10,6 +10,7 @@ import contextlib
 import dataclasses
 import functools
 import threading
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -594,6 +595,24 @@ def test_a_requests_first_draw_is_read_alone_and_a_calls_together(decode_steps, 
     server.run()
     assert heard == read
     assert_drawn_alone([ticket], flow_task("sampled"), [((1, 2, 3, 4, 5, 6, 7), 10)])
+
+
+def test_a_result_that_misstates_its_count_or_its_stop_is_not_what_its_request_draws_alone():
+    """Requests of two budgets, whose lone draws share the larger and are cut back (`drew_first`): the results
+    of calls of their own budgets pass, and one of the right tokens fails where it counts a draw past its
+    budget, says a stop ended it, or both."""
+    lone, requests = flow_task("sampled"), [((1, 2, 3), 3), ((5, 6), 5)]
+    results = [lone(padded(prompt), budget, key=key).host() for key, (prompt, budget) in enumerate(requests)]
+
+    def held(*made) -> None:
+        assert_drawn_alone([SimpleNamespace(result=lambda each=each: each) for each in made], lone, requests)
+
+    held(*results)
+    for at, result in enumerate(results):
+        past, stopped = {"lengths": result.lengths + 1}, {"terminated": ~result.terminated}
+        for misstated in (past, stopped, past | stopped):
+            with pytest.raises(AssertionError):
+                held(*results[:at], dataclasses.replace(result, **misstated), *results[at + 1:])
 
 
 def test_a_prompt_continuing_a_row_its_draft_stopped_draws_as_it_draws_alone():

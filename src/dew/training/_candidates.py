@@ -63,7 +63,7 @@ from dew.nn.sharding import Link, Schedule, spread_axes, spread_over, stacked_ax
 from dew.objectives.base import head_fused_of, head_tile_of
 from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
-from dew.state import TrainState, apart, taken, together
+from dew.state import Count, TrainState, apart, taken, together
 from dew.telemetry.instrumentation import Origins, entry_weights
 from dew.training._lowering import Routed, kernel_report, routed
 from dew.training._windows import window_shapes
@@ -203,7 +203,7 @@ class StepSettings[LossT, EffectsT]:
     lower_for: str | GpuTarget | None
     state_mesh: Mesh
     skip_nonfinite: bool = False
-    """Whether a step with no loss scale that is not finite is skipped (`TrainerAdvanced(skip_nonfinite=)`),
+    """Whether a step with no loss scale that is not finite is skipped (`Trainer(skip_nonfinite=)`),
     else taken as formed (`Transaction.skip`)."""
     ns_group: int | None = None
     """The stacks of one shape the step's Newton-Schulz joins at a time where the run states none, its plan's
@@ -1047,11 +1047,33 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
 
         def run(state, batch, part, tokens, closes=None, whole=None, admitted=None):
             advanced, loss, aux = custom(state, batch)
-            if admitted is None:
-                return advanced, loss, aux, None
-            kept = jax.tree.map(lambda new, old: jnp.where(admitted, new, old), advanced, state)
-            return kept, loss, aux, Committed.counted(
-                jnp.zeros((), jnp.bool_), jnp.asarray(0.0, jnp.float32), None, None, admitted=admitted)
+            # A call no device verdict judges (`Objective.admit_device`) is admitted, and counted as an
+            # admitted call is, its verdict stated as none (row 21656: it stated no commit, so a call before
+            # its update's last charged its tokens as it ran, and a token budget ended a fit mid-update).
+            accepted = jnp.asarray(a=True) if admitted is None else admitted
+            kept = advanced if admitted is None else jax.tree.map(
+                lambda new, old: jnp.where(admitted, new, old), advanced, state)
+            # Where admitted, the updates it committed, as many as its state counts past the one it read
+            # (`TrainState.updates`: it owns its clocks, an update of several calls committed at its last),
+            # and its attempt kept, whether or not it committed (`Committed.kept`); no gradient norm stated.
+            # Its batch's tokens (`tokens`, the whole batch it reads, unsplit) wait with its update's earlier
+            # calls' (`TrainState.deferred`) till a call commits it, stated committed then, all of them (row
+            # 21525: it stated none committed, which a contest read as a window dropped; row 21597: an update
+            # of two calls counted at both; row 21618: its tokens stated committed before its update, which a
+            # run's token budget ended it at).
+            commits = jnp.where(accepted, advanced.updates - state.updates, 0).astype(jnp.int32)
+            none = jnp.zeros((2,), jnp.uint32)
+            given = jnp.where(accepted, tokens, none)
+            if state.deferred is None:
+                # A state holding no record of tokens waiting, a checkpoint's an earlier Dew wrote or one a
+                # program built, reads on by the accounting it was kept under: each admitted call's tokens
+                # charged as it runs, none held back to charge again (the review of row 21618).
+                return kept, loss, aux, Committed(None, commits, given, admitted=admitted, kept=accepted)
+            window = Count.add(state.deferred, given)
+            committing = commits > 0
+            kept = dataclasses.replace(kept, deferred=jnp.where(committing, none, window))
+            return kept, loss, aux, Committed(None, commits, jnp.where(committing, window, none),
+                                              admitted=admitted, kept=accepted)
 
         body = run
     body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh)

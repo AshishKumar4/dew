@@ -247,7 +247,7 @@ def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path, monk
     from test_trainer import make_trainer
 
     from dew.config.trainer import TrainerConfig
-    from dew.training import RunProfile, TrainerAdvanced, profiling
+    from dew.training import RunProfile, profiling
 
     def held(profiler):
         with profiler:
@@ -273,7 +273,7 @@ def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path, monk
 
     monkeypatch.setattr(jax.profiler, "start_trace", unavailable)
     with caplog.at_level(logging.WARNING, logger=profiling.__name__):
-        state = make_trainer(advanced=TrainerAdvanced(profile=requested)).fit(dataset(), steps=4)
+        state = make_trainer(profile=requested).fit(dataset(), steps=4)
     assert len(starts) == 1 and active_profile() is None and int(state.updates) == 4
     assert any(row.name == profiling.__name__ and row.levelno == logging.WARNING for row in caplog.records)
 
@@ -319,3 +319,23 @@ def test_a_profiled_runs_cleanup_removes_its_raw_traces_whole_and_chunked(tmp_pa
     record: dict = {}
     attach_xplane_profile(record, tmp_path, steps=1)
     assert "error" in record["profile"] and not trace_files(tmp_path)
+
+
+def test_a_captures_reports_export_into_a_reports_directory_that_stands_already(tmp_path):
+    """A capture whose reports directory stands already, as an export of it again or an NFS client's stale
+    lookup of it leaves it, exports its reports into it: making it raises no `FileExistsError` (row 21655:
+    a run's profile raised one at its tenth step)."""
+    session = tmp_path / "plugins" / "profile" / "2026_12_31_00_00_00"
+    session.mkdir(parents=True)
+    (session / "host.xplane.pb").write_bytes(b"")
+    (tmp_path / "reports").mkdir()
+
+    class Converter:
+        def xspace_to_tool_names(self, hosts):
+            return ["overview_page"]
+
+        def xspace_to_tool_data(self, hosts, tool, options):
+            return '{"exported": true}', "application/json"
+
+    profile._reports(tmp_path, Converter(), {})
+    assert json.loads((tmp_path / "reports" / "overview_page.json").read_text()) == {"exported": True}

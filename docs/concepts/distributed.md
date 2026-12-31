@@ -59,7 +59,7 @@ Each `MeshSpec` field sets how many devices one axis gets, and the `data` axis g
 
 | Axis | `MeshSpec` field | Splits |
 |---|---|---|
-| `diloco` | `diloco` | DiLoCo's replica groups (`TrainerAdvanced(diloco=DiLoCo(every))`): each group trains its own copy of the model on its own batch rows, and the groups average every `every` updates |
+| `diloco` | `diloco` | DiLoCo's replica groups (`Trainer(diloco=DiLoCo(every))`): each group trains its own copy of the model on its own batch rows, and the groups average every `every` updates |
 | `data` | (the remainder) | Batch rows; parameters are replicated over it |
 | `expert` | `expert` | The expert dimension of mixture-of-experts layers, and batch rows |
 | `fsdp` | `fsdp` | Parameter dimensions the layout assigns to it, and batch rows |
@@ -88,7 +88,7 @@ print(dict(MeshSpec(fsdp=4, sequence=2).build().shape))
 `Trainer(mesh=...)`, `Checkpoints.variables(mesh=...)`, `dew.pipeline(..., mesh=...)` and `Pretrained.load(..., mesh=...)` also take a `jax.sharding.Mesh` you build yourself, with axes of any names. `Layout.rules` maps the model's logical axes onto them, and `Layout(data_axes=...)` names the axes a batch's rows split over, which the run's data shares, its batch placement and its row counts read (`dew.mesh.batch_axes` under the layout's rules, which the trainer puts in context). A rule that names an axis the mesh lacks is refused by name, except Dew's own role axes, which a mesh without them treats as size 1. The data and stage axes never hold a parameter. The expert exchange, sequence-parallel attention, the pipeline and the tensor-parallel heuristics run on the axes named `expert`, `sequence`, `stage` and `tensor`; any other axis, a second fsdp level or a context axis, holds parameters and rows as your rules place them.
 
 ```python
-from dew.training import Layout, TrainerAdvanced
+from dew.training import Layout
 
 from jax.sharding import AxisType
 
@@ -96,7 +96,7 @@ mesh = jax.make_mesh((2, 2, 2), ("replica", "zero", "zero2"), axis_types=(AxisTy
 layout = Layout(rules={"embed": ("zero", "zero2"), "mlp": "zero", "vocab": "zero"},
                 data_axes=("replica", "zero", "zero2"))
 trainer = Trainer(LMObjective(model, seq_len=64), OptimConfig(lr=1e-3), key=0,
-                  mesh=mesh, advanced=TrainerAdvanced(layout=layout))
+                  mesh=mesh, layout=layout)
 trainer.fit(data, steps=2, log_every=2)
 ```
 
@@ -146,7 +146,7 @@ So where the tensor axis's link is fast enough, these projections run on each te
 
 `dew.nn.sharding.down_projection` decides for each projection while the step is traced. It spreads when the link can move those extra bytes in no more time than the device, running at its peak rate, would take for the FLOPs saved. The peak rate is the fastest the device can run those FLOPs, so at any real utilisation they take at least that long, and spreading cannot slow the step. The trainer measures the link once per mesh with an all-gather over the tensor axis (`dew.training.distributed.link_bandwidth`). Every process uses the lowest figure in the pool, so they all compile the same program. For each axis it measured, `StepCompiled` records that figure and whether a projection spread.
 
-At DeepSeek-V3's widths in bf16, with 16384 tokens per microbatch, an RTX 3090 needs 20.3 GB/s. On 4x RTX 3090 (PCIe 3.0, one host), the all-gather over the NVLink pair moved 31.0 GB/s, so that pair spreads; the PCIe pair moved 5.8 GB/s, so it does not. An H100 SXM needs 283 GB/s, under NVLink 4's nominal 450 GB/s per direction. No spread step has been timed on NVLink or on a TPU. Nothing is measured on a device that the peak table in `dew.telemetry.instrumentation` does not name, a CPU among them, so there the projections stay on every token. To decide for such devices, or as another machine would, state the link: `Trainer(..., advanced=TrainerAdvanced(links={"tensor": Link(bytes_per_second, flops_per_second)}))`, with `Link` from `dew.nn.sharding`, or on a run `--diagnostics.links '{"tensor": {"bytes_per_second": 4.5e11, "flops_per_second": 9.9e14}}'`, and the same rule weighs it. To keep these projections on every token whatever the link, map `activation_spread` to the sequence axis alone in your rules.
+At DeepSeek-V3's widths in bf16, with 16384 tokens per microbatch, an RTX 3090 needs 20.3 GB/s. On 4x RTX 3090 (PCIe 3.0, one host), the all-gather over the NVLink pair moved 31.0 GB/s, so that pair spreads; the PCIe pair moved 5.8 GB/s, so it does not. An H100 SXM needs 283 GB/s, under NVLink 4's nominal 450 GB/s per direction. No spread step has been timed on NVLink or on a TPU. Nothing is measured on a device that the peak table in `dew.telemetry.instrumentation` does not name, a CPU among them, so there the projections stay on every token. To decide for such devices, or as another machine would, state the link: `Trainer(..., links={"tensor": Link(bytes_per_second, flops_per_second)})`, with `Link` from `dew.nn.sharding`, or on a run `--diagnostics.links '{"tensor": {"bytes_per_second": 4.5e11, "flops_per_second": 9.9e14}}'`, and the same rule weighs it. To keep these projections on every token whatever the link, map `activation_spread` to the sequence axis alone in your rules.
 
 The sequence axis has the same problem with a cross-attention's context, such as SD's 77 text tokens. The sequence axis does not divide a length like that, so every sequence shard projects the whole context into keys and values. On a CPU mesh under `sequence=4`, before the split below, that made the conditional UNet's step cost 1.57 times one device's FLOPs. `dew.nn.sharding.split_positions` decides by the same rule, using the sequence axis's measured link. Where splitting pays, each shard projects its share of the positions, padded with zero rows to a multiple of the shard count.
 

@@ -982,17 +982,26 @@ class WorkBalance:
     none, which dealt its windows by the earlier work, deals the rest of its order by that work too, and names
     none (`dew.data.plan.SINCE`, `dew.data.balance.earlier_work`)."""
 
-    CARRIED: ClassVar[str] = "projected-layouts"
+    CARRIED: ClassVar[str] = "stated-fields"
     """How a balance naming no field names the token field it reads its rows' work along, and the columns of
     its layout it reads: by the name the rows reach the batch holding it, or its layout, under, past every
     column step, each column projected as the step projects a record (`rename_columns`, `remove_columns`,
     `select_columns`: `dew.data.balance.arriving_work`), reading those of its own layout's columns that reach
-    the batch (`dew.data.balance.RowWork.layout`), where an earlier Dew read a pack's field by the name it was
+    the batch (`dew.data.balance.RowWork.layout`); past every step that states its facts, the fields it holds
+    as the rows' facts state them, one it leaves of no fixed shape among them (`dew.data.facts.UNSHAPED`), a
+    token field it makes from a column of another name that field (row 21559). Where an earlier Dew read a
+    pack's field by the name it was
     packed under, and its layout by whatever columns the batch held under its name. Recorded in the plan of
     such a balanced read wherever it reads otherwise than a position naming no rule would (its
     `balance_fields` rule): a read restored to a saved position naming none reads as the Dew that saved it
     did, a pack's field by that earlier name where the rows still hold it, else as `ARRIVING` reads, and names
     none (`dew.data.plan.SINCE`, `dew.data.balance.unmarked_field`)."""
+
+    LAYOUTS: ClassVar[str] = "projected-layouts"
+    """`CARRIED`'s reading as the Dew that recorded it before row 21559 read it, past a step that states its
+    facts each field given it with None for its shape and one it left of no fixed shape gone, a token field it
+    made from a column of another name of no origin. A read restored to a position naming it reads on so, and
+    names it (`dew.data.plan.EARLIER`)."""
 
     ARRIVING: ClassVar[str] = "arriving-names"
     """`CARRIED`'s reading as the Dew that first recorded it read it, each column projected alone, so a column
@@ -1101,10 +1110,12 @@ class Pack:
         return aligned(element, self.fields, tuple(name for name, _ in self.along))
 
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
-        """Rows of `seq_len` tokens along `fields`, the last of them a target: `seq_len - 1` inputs."""
+        """Rows of `seq_len` tokens along `fields`, the last of them a target: `seq_len - 1` inputs, and the
+        segment ids and positions of the fields it lays out (`segmented`), each as long as its field."""
         from dew.data.facts import windowed
 
-        return windowed(facts, self.seq_len - 1, self.fields, packed=True, along=self.along)
+        return windowed(facts, self.seq_len - 1, self.fields, packed=True, along=self.along,
+                        laid=self.segmented())
 
     def segmented(self) -> tuple[str, ...]:
         """The fields its windows state segment ids and positions of: the first token field, whose layout
@@ -1599,7 +1610,9 @@ class Dataset:
         the record's place in the run's order, its epoch included: the same in
         every read mode and reader for one order, and on resume; a different
         shuffle draws differently, and a read cut per share (one that drops
-        records, or a streamed one) keys it by the record's place in its share."""
+        records, or a streamed one) keys it by the record's place in its share,
+        counted on through every pass of a repeat, written or the read's own
+        (`dew.data.plan.STREAM_DRAWS`)."""
         for step in steps:
             if _declares_rejects(step):
                 raise TypeError(f"{_named_step(step)} drops records; apply it with random_filter_map")

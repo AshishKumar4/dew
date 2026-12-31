@@ -22,6 +22,7 @@ declaring the masks it reads (`reads`), can be self_attn without changes to the
 block, and that is where a linear-attention mixer goes.
 """
 
+import collections
 import dataclasses
 import functools
 import math
@@ -32,9 +33,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
+from flax.core import FrozenDict
 from flax.traverse_util import unflatten_dict
 from flax.typing import Dtype, PrecisionLike
 
+from dew import _cache, _facts
 from dew._records import JSON, NUMBERS, ROUNDS, RUNS, TRAINS
 from dew.batch import Variables, leaves_by_path, merge
 from dew.layout import Coordinates, cached_coordinates, prefix_sum, token_coordinates
@@ -47,12 +50,13 @@ from dew.nn.continuum import (
     level_parameters,
     with_level_parameters,
 )
-from dew.nn.dense import Dense, pre_call_capture
+from dew.nn.dense import Dense, intercepted, pre_call_capture, uncached_flax_hooks
 from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
 from ..attention_residuals import AttentionResiduals, shifted_input
 from ..block_draft import BlockDrafter, MarkovBlockDraft, fewest_passes
+from ..coded_rows import ExpertForms, expert_forms, expert_projections, layer_forms, projection_forms
 from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass, message_modules
 from ..dex import DexStart, DifferentialExtension, HeadOutputs, LayerDex, folded
@@ -117,6 +121,7 @@ from .decoder_block import (
     RematPolicy,
     decoder_norm,
     feedforward_factories,
+    forward_module_key,
     residual_normed,
 )
 from .decoder_cache import named_caches, trunk_cache
@@ -151,6 +156,16 @@ _INTERMEDIATES = "intermediates"
 """The collection flax's `capture_intermediates` fills."""
 _FINAL = "final_residual"
 """The collection the forward sows its stack's output into (`layer_state`)."""
+_RESIDUAL_DTYPE: collections.OrderedDict = collections.OrderedDict()
+
+
+def _residual_key_tree(tree):
+    """Hashable type signature for `CausalTransformer.residual_dtype` cache keys."""
+    leaves, structure = jax.tree.flatten(tree)
+    return structure, tuple(
+        (leaf.shape, leaf.dtype, leaf.sharding) if isinstance(leaf, jax.ShapeDtypeStruct)
+        else jax.typeof(leaf) if isinstance(leaf, jax.Array | np.ndarray)
+        else _facts.stated(leaf) for leaf in leaves)
 
 
 
@@ -992,8 +1007,7 @@ class CausalTransformer(LinearProducts):
                 kind=kinds[layer_type],
                 routed=index in sparse,
                 hash_routed=index in hashed,
-                expert_inputs=(None if self.mixture is None or index not in sparse
-                               else self.mixture.inputs_at(index)),
+                expert_inputs=None if index not in sparse else self.layer_inputs(index),
                 width=(2 * widths[index] if self.use_double_wide_mlp and index in sharing
                        else widths[index]),
                 sparsity=0.0 if sparsity is None else sparsity[index],
@@ -1072,7 +1086,7 @@ class CausalTransformer(LinearProducts):
         ple = self.per_layer_input_dim
         spec = specs[index]
         # A routed layer's router, hash-routed or not, keeps its rows of change (`Loop.router_deltas`).
-        passed: dict[str, int | str] = {"pass_rows": spec.pass_rows} if spec.pass_rows else {}
+        passed: dict[str, int | ExpertForms] = {"pass_rows": spec.pass_rows} if spec.pass_rows else {}
         if spec.expert_inputs is not None:
             passed["expert_inputs"] = spec.expert_inputs
         return DecoderBlock(
@@ -1862,21 +1876,40 @@ class CausalTransformer(LinearProducts):
         """Promote a scan's carry once, based on an abstract call to its first layer. Keep the
         same mutable collections and use a private copy of incoming KV publications. A bank
         answers from its shape without fetching a weight."""
+        from dew.nn.kernels.options import trace_context as kernel_trace_context
+
         layer = self.layers[first]
         streams = x.streams if isinstance(x, Carried) else x
         assert self.scope is not None, "a bound decoder's stack"
         opened = self.scope.mutable
-        with generation.probing():
-            output = jax.eval_shape(lambda held: layer.apply(
-                held, x, mutable=opened, rngs={'params': jax.random.key(0)},
+        held = self.layer_shapes((first,))[0]
+        kv_in = (layer_store(kv_store, self.specs[first], first) if kv_store is not None
+                 else ({} if self.opens_store else None))
+        per_layer_slice = None if per_layer_input is None else per_layer_input.layer(first)
+
+        def made() -> jnp.dtype:
+            output = jax.eval_shape(lambda held_vars: layer.apply(
+                held_vars, x, mutable=opened, rngs={'params': jax.random.key(0)},
                 train=train, decode=decode,
-                kv_store=(layer_store(kv_store, self.specs[first], first) if kv_store is not None
-                          else ({} if self.opens_store else None)),
-                per_layer_input=None if per_layer_input is None else per_layer_input.layer(first),
-                attention_metadata=attention_metadata), self.layer_shapes((first,))[0])
-        output = output if opened is False else output[0]
-        output = output.streams if isinstance(output, Carried) else output
-        return jnp.result_type(streams.dtype, output.dtype)
+                kv_store=None if kv_in is None else dict(kv_in),
+                per_layer_input=per_layer_slice,
+                attention_metadata=attention_metadata), held)
+            output = output if opened is False else output[0]
+            output = output.streams if isinstance(output, Carried) else output
+            return jnp.result_type(streams.dtype, output.dtype)
+
+        with generation.probing(), generation.drawing():
+            if uncached_flax_hooks(self):
+                return made()
+            canonical = layer.clone(parent=None) if intercepted() else layer.clone(parent=None, name="layer")
+            layer_key = forward_module_key(canonical)
+            if layer_key is None:
+                return made()
+            writable = repr(sorted(opened) if isinstance(opened, list | tuple | set | frozenset) else opened)
+            key = (layer_key, self.scan_keys[first], _residual_key_tree(held), _residual_key_tree(x),
+                   writable, train, decode, _residual_key_tree(kv_in), _residual_key_tree(per_layer_slice),
+                   _residual_key_tree(attention_metadata), kernel_trace_context(facts_apart=True))
+            return _cache.holding(_RESIDUAL_DTYPE, key, made, 64)
 
     @nn.nowrap
     def layer_shapes(self, layers: Sequence[int] | None = None) -> tuple[dict, ...]:
@@ -2060,20 +2093,41 @@ class CausalTransformer(LinearProducts):
         return self.clone(kv_cache=layout)
 
     @property
-    def expert_inputs(self) -> str | tuple[str | None, ...] | None:
-        """The format its experts round their input rows to (`Mixture.expert_inputs`), None without any."""
+    def expert_inputs(self) -> ExpertForms | tuple[ExpertForms, ...]:
+        """The formats its experts round their input rows to (`Mixture.expert_inputs`), None without any."""
         return None if self.mixture is None else self.mixture.expert_inputs
 
     @nn.nowrap
-    def with_expert_inputs(self, forms: Mapping[int, str]) -> Self:
-        """The same decoder, the routed layers `forms` names rounding their experts' input rows to its format
-        each and every other's as they are (`Mixture.expert_inputs`, `RoundsExperts`)."""
+    def layer_inputs(self, index: int) -> ExpertForms:
+        """The formats the routed layer at `index` rounds its experts' inputs to, in one spelling over its
+        experts' own projections (`coded_rows.layer_forms`), whichever its mixture states them in: what its
+        layer's spec holds, so like layers run as one (`scan_plan`), and what its release reads
+        (`projection_inputs`)."""
+        return None if self.mixture is None else layer_forms(self.mixture.inputs_at(index),
+                                                             expert_projections(self.mlp))
+
+    @nn.nowrap
+    def projection_inputs(self) -> Mapping[int, FrozenDict[str, str]]:
+        """Each routed layer's experts' projections' input formats by name (`coded_rows.projection_forms`),
+        the layers that round none apart, read from its one spelling (`layer_inputs`)."""
+        projections = expert_projections(self.mlp)
+        forms = {index: projection_forms(self.layer_inputs(index), projections)
+                 for index in self.sparse_layers}
+        return {index: each for index, each in forms.items() if each}
+
+    @nn.nowrap
+    def with_expert_inputs(self, forms: Mapping[int, str | Mapping[str, str | None] | None]) -> Self:
+        """The same decoder, the routed layers `forms` names rounding their experts' input rows to its formats
+        each (`coded_rows.expert_forms`: one for every projection or each projection's own, as a mixture holds
+        them) and every other's as they are (`Mixture.expert_inputs`, `RoundsExperts`)."""
         if self.mixture is None:
             if not forms:
                 return self
             raise ValueError(f"layers {sorted(forms)} round their experts' inputs, and this decoder has none")
-        each = {forms.get(index) for index in self.sparse_layers} or {None}
-        stated = each.pop() if len(each) == 1 else tuple(map(forms.get, range(self.num_layers)))
+        held = {index: expert_forms(form) for index, form in forms.items()}
+        each = [held.get(index) for index in self.sparse_layers] or [None]
+        alike = all(form == each[0] for form in each)
+        stated = each[0] if alike else tuple(map(held.get, range(self.num_layers)))
         return self.clone(mixture=dataclasses.replace(self.mixture, expert_inputs=stated))
 
     @nn.nowrap

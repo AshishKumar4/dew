@@ -49,15 +49,16 @@ from dew.data import Loading, Phase, Tokens, phases
 from dew.data.dataset import DataPartition, Loader
 from dew.distributed.batches import shard_batch
 from dew.inference.images import Images
+from dew.nn.numerics import Numerics
 from dew.telemetry.records import RECORD_TYPES, EvaluationFailed
-from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 from dew.training.evaluation import Evaluation
 
 # The test model's parameters are far below the production shard threshold, so
 # the threshold is lowered; at the production value fsdp > 1 would replicate
 # every parameter.
 TINY = 256
-SHARDED = TrainerAdvanced(layout=Layout(min_shard=TINY))
+SHARDED = Layout(min_shard=TINY)
 
 
 def global_images(count: int = BATCH) -> np.ndarray:
@@ -100,7 +101,7 @@ def build_trainer(name, checkpoint_base, fsdp=1, tracker=None, local_dir=None,
     `codec` where given (`dew.checkpoints.PlaneCodec`)."""
     return Trainer(
         make_objective(), optax.adam(1e-3), key=jax.random.key(0),
-        mesh=MeshSpec(fsdp=fsdp), advanced=SHARDED,
+        mesh=MeshSpec(fsdp=fsdp), layout=SHARDED,
         checkpoints=Checkpoints(str(checkpoint_dir(checkpoint_base, name)), keep=4,
                                 local_directory=local_dir, local_every=local_every, codec=codec),
         tracker=tracker)
@@ -365,7 +366,7 @@ def token_trainer(name, checkpoint_base, fsdp: int, seq_len: int, **options):
                          max_seq_len=seq_len)
     return Trainer(
         LMObjective(model, seq_len), optax.sgd(0.1), key=jax.random.key(0),
-        mesh=MeshSpec(fsdp=fsdp), advanced=SHARDED,
+        mesh=MeshSpec(fsdp=fsdp), layout=SHARDED,
         **{"checkpoints": Checkpoints(str(checkpoint_dir(checkpoint_base, name)), keep=4), **options})
 
 
@@ -865,7 +866,7 @@ def mode_legacy_clocks(args) -> dict:
     spec = dataclasses.replace(CLOCKED, read_at=TimeReads(18))
     trainer = Trainer(LMObjective(decoder("attention", steps=9, messages=spec), seq_len=12), optax.sgd(0.1),
                       key=jax.random.key(0), mesh=MeshSpec(fsdp=args.fsdp_size),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1)),
+                      layout=Layout(min_shard=1),
                       checkpoints=Checkpoints(str(checkpoint_dir(args.run_dir, args.name)),
                                               local_directory=args.local_dir, local_every=1))
     placed, _, _ = trainer.place()
@@ -1078,7 +1079,7 @@ def _profiled_fit(args, profile_dir: Path, phase: str, observe=None) -> dict:
 
     loader = indexed_loader(args.records, BATCH // args.processes)
     trainer = Trainer(make_objective(), optax.adam(1e-3), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(profile=ProfileWindow(str(profile_dir), steps=2, warmup=0)))
+                      profile=ProfileWindow(str(profile_dir), steps=2, warmup=0))
     error, step = None, None
     try:
         step = int(trainer.fit(Loader(lambda partition: iter(loader), None, batch=BATCH, records=None),
@@ -1191,7 +1192,7 @@ def mode_validate(args) -> dict:
     objective, batch = text_to_image(args)
     scored = ScoreRecorder()
     trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0),
-                      mesh=MeshSpec(fsdp=args.fsdp_size), advanced=SHARDED,
+                      mesh=MeshSpec(fsdp=args.fsdp_size), layout=SHARDED,
                       checkpoints=None, tracker=scored)
     data = Loader(train=lambda partition: iter([batch] * args.steps), val=lambda partition: iter([batch]),
                    records=BATCH * args.steps, batch=BATCH)
@@ -1237,7 +1238,7 @@ def mode_tracked(args) -> dict:
     batch = {"image": global_images()[mine],
              "label": np.arange(BATCH, dtype=np.int32)[mine]}
     trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0),
-                      mesh=MeshSpec(fsdp=args.fsdp_size), advanced=SHARDED,
+                      mesh=MeshSpec(fsdp=args.fsdp_size), layout=SHARDED,
                       checkpoints=None, tracker=Drawing())
     data = Loader(train=lambda partition: iter([batch] * args.steps), val=lambda partition: iter([batch]),
                    records=BATCH * args.steps, batch=BATCH)
@@ -1266,7 +1267,7 @@ def pipeline_trainer(stage: int, microbatches, fsdp: int):
                          num_heads=4, num_kv_heads=2, mlp_features=64, max_seq_len=SEQ_LEN)
     return Trainer(LMObjective(model, SEQ_LEN), optax.adam(1e-3), key=jax.random.key(0),
                    mesh=MeshSpec(fsdp=fsdp, stage=stage), microbatches=microbatches,
-                   advanced=SHARDED, checkpoints=None, tracker=None)
+                   layout=SHARDED, checkpoints=None, tracker=None)
 
 
 def pipeline_losses(trainer, rows, steps: int):
@@ -1371,7 +1372,7 @@ def mode_evaluation_clocks(args) -> dict:
     """With different local clocks all ranks must draw evaluation noise and report on root's clock."""
     objective, batch = text_to_image(args)
     trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
-                      advanced=SHARDED, checkpoints=None, tracker=None)
+                      layout=SHARDED, checkpoints=None, tracker=None)
     state, _, _ = trainer.place()
     data = Loader(train=lambda partition: iter([batch]), val=lambda partition: iter([batch]),
                   records=BATCH, batch=BATCH)
@@ -1383,7 +1384,7 @@ def mode_evaluation_clocks(args) -> dict:
 
 def mode_training_contract(args) -> dict:
     """A rejected shard, and the checkpoint its dropped window leaves, in a real pool."""
-    from test_training_transactions import SHORT_SCALE, Tiny
+    from test_training_transactions import Tiny
 
     class Rows(Tiny):
         def loss(self, variables, batch, step):
@@ -1391,11 +1392,11 @@ def mode_training_contract(args) -> dict:
 
     checkpoints = Checkpoints(args.run_dir)
     def build():
-        return Trainer(Rows(composite=True), optax.adamw(.03, weight_decay=.1), key=jax.random.PRNGKey(9),
-                       accumulation=2, advanced=TrainerAdvanced(dynamic_scale=SHORT_SCALE),
-                       checkpoints=checkpoints)
-    trainer = build()
-    state, _, _ = trainer.place()
+        trainer = Trainer(Rows(composite=True), optax.adamw(.03, weight_decay=.1), key=jax.random.PRNGKey(9),
+                          accumulation=2, numerics=Numerics(loss_scaling="dynamic"), checkpoints=checkpoints)
+        state = trainer.place()[0]  # its scale grows every finite update: the back-off and regrowth both land
+        return trainer, dataclasses.replace(state, scale=state.scale.replace(growth_interval=1))
+    trainer, state = build()
     rank, processes = jax.process_index(), jax.process_count()
     per_process = 8 // processes
     begin, end = rank * per_process, (rank + 1) * per_process
@@ -1416,8 +1417,7 @@ def mode_training_contract(args) -> dict:
             checkpoints.save(2, state, None, {"loss": float(as_numpy(loss))})
     checkpoints.wait()
     uninterrupted = as_numpy(state)
-    resumed_trainer = build()
-    restored, _, _ = resumed_trainer.place()
+    resumed_trainer, restored = build()
     step = resumed_trainer.compile(restored, data[2])
     for batch in data[2:]:
         restored, *_ = step(restored, batch)
@@ -1455,7 +1455,7 @@ def mode_replicated_rollout(args) -> dict:
     rollout = RolloutScheduler.sampled(objective, reward, groups=2, max_new_tokens=4,
                                        sampling=Sampling(temperature=0.8, top_k=5, pad_token_id=12))
     trainer = Trainer(objective, optax.sgd(0.01), key=jax.random.key(5), mesh=MeshSpec(tensor=processes),
-                      advanced=dataclasses.replace(SHARDED, rollout=rollout))
+                      layout=SHARDED, rollout=rollout)
     state, _, _ = trainer.place()
     partition = DataPartition.of(trainer.device_mesh)
     packed = rollout(state, rollout_prompts(), jax.random.key(9), objective=objective)
@@ -1554,7 +1554,7 @@ def mode_rollout(args) -> dict:
                                        groups=2, max_new_tokens=4, sampling=sampling, log=records.append)
     trainer = Trainer(objective, optax.sgd(0.01), key=jax.random.key(5),
                       mesh=MeshSpec(fsdp=args.fsdp_size),
-                      advanced=dataclasses.replace(SHARDED, rollout=rollout))
+                      layout=SHARDED, rollout=rollout)
     state, _, _ = trainer.place()
     facts = sharding_facts(state.variables)
     began = time.monotonic()
@@ -1865,7 +1865,7 @@ def mixed_validity_trainer(fsdp: int):
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=32, num_layers=4,
                          num_heads=4, num_kv_heads=2, mlp_features=64, max_seq_len=SEQ_LEN)
     return Trainer(LMObjective(model, SEQ_LEN), optax.sgd(MIXED_RATE), key=jax.random.key(0),
-                   mesh=MeshSpec(fsdp=fsdp), advanced=SHARDED,
+                   mesh=MeshSpec(fsdp=fsdp), layout=SHARDED,
                    checkpoints=None, tracker=None)
 
 
@@ -2178,7 +2178,7 @@ def mode_host_training(args) -> dict:
     for name, host in (("resident", ()), ("host", ("variables",))):
         trainer = SeparateLanes(Coupled(), optax.chain(optax.clip_by_global_norm(.5), optax.sgd(.1)),
                           key=jax.random.key(0), mesh=MeshSpec(fsdp=2),
-                          advanced=TrainerAdvanced(layout=Layout(host=host, min_shard=1, tolerance=1.)))
+                          layout=Layout(host=host, min_shard=1, tolerance=1.))
         state, _, _ = trainer.place()
         batch = shard_batch(trainer.device_mesh, {"x": local})
         state, loss, _, _, _, _ = trainer.compile(state, batch)(state, batch)

@@ -1314,9 +1314,6 @@ class Evaluator[L, E]:
     """A training step's microbatch, its rows over every data share (the run's batch over its split,
     `Trainer._evaluator`): what each validation batch is scored a part at a time in (`Evaluation.run`); None,
     a batch whole."""
-    survives: bool = True
-    """Whether the run goes on past one of its evaluation's failure (`survived`), the step unscored, or ends
-    there (`TrainerAdvanced(evaluation_faults="raise")`)."""
 
     def midway(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                links: Mapping[str, Link], names: Sequence[str] | None, *, examples: int | None
@@ -1324,8 +1321,8 @@ class Evaluator[L, E]:
         """A step's midway evaluation (`evaluation`) into `run` (its evaluation, the suites it scored, its
         seconds): whether it scored, and the run's state back (`apart`). A failure (`Exception`: a device
         refusing a program, the evaluation's memory, a metric, its data), which every process meets alike,
-        as each of an evaluation's failures is agreed before its next collective, ends the run where it
-        says so (`survives`); else the run trains on once every device of the mesh still answers a
+        as each of an evaluation's failures is agreed before its next collective, never ends the run (row
+        21655): it trains on once every device of the mesh still answers a
         collective (`_answering`; one that does not ends the run, its failure the cause), the failure said
         whole (its traceback logged, shown, counted to the tracker, `evaluation/failures`, handed to it and to
         the run's end, `EvaluationFailed`) and the step
@@ -1452,19 +1449,19 @@ class Evaluator[L, E]:
 
     def survived[T](self, run: FitRun, step: int, phase: Phase, evaluate: Callable[[], T]) -> T | None:
         """`evaluate`, one of the run's evaluations (`phase`) at `step`: what it returns, or None where it
-        failed (`Exception`) and the run goes on past it (`survives`, `_survived`). Every process agrees its
+        failed (`Exception`), which the run goes on past (`_survived`). Every process agrees its
         outcome before any goes on, tagged by the evaluation and its step (`agreed_outcome`): a failure one
         process met past the evaluation's last collective (a metric finishing on the host, its read's cleanup)
         fails it on every process alike, each going on past its own failure or its peer's; a fatal one (an
-        interrupt, an exit, or any where the run does not go on past one) is raised on every process, never
-        one process training on while another stops or scores."""
+        interrupt, an exit) is raised on every process, never one process training on while another stops or
+        scores."""
         failure: BaseException | None = None
         try:
             evaluated = evaluate()
         except BaseException as raised:
             failure, evaluated = raised, None
         outcome = f"the {phase} evaluation at step {step}"
-        if (gone_past := agreed_outcome(failure, phase=outcome, survives=self.survives)) is None:
+        if (gone_past := agreed_outcome(failure, phase=outcome)) is None:
             return evaluated
         self._survived(gone_past, run, step, phase)
         return None
@@ -1475,7 +1472,7 @@ class Evaluator[L, E]:
         """`warm` at `rung`, which the run then holds its warmed suites' programs compiled at
         (`FitRun.scored_compiled`), and
         whose failure (its compile's or admission's, agreed on every process as `admitting`
-        agrees it) the run trains past where `survives` says so, as a midway evaluation's (`midway`): kept
+        agrees it) the run trains past, as a midway evaluation's (`midway`): kept
         for the run's next wait for its evaluations (`FitRun.wait_for_evaluation`), which says it on every
         process past the devices' answer (`_survived`), the evaluation then compiling its programs itself.
         A warm beside training runs off the loop's thread, which says nothing and runs no collective. It
@@ -1493,8 +1490,6 @@ class Evaluator[L, E]:
             else:
                 run.scored_compiled(rung, frozenset(batches))
         except Exception as failure:
-            if not self.survives:
-                raise
             run.warm_failed = functools.partial(self._survived, failure, run, run.current, "warm")
 
     def _survived(self, failure: Exception, run: FitRun, step: int, phase: Phase) -> None:

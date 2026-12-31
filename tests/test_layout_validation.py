@@ -28,7 +28,7 @@ from dew.mesh import LayoutRefused, spec_axes
 from dew.objectives.lm import LMObjective
 from dew.optim import Adam, OptimConfig
 from dew.registry import models
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 
 pytestmark = pytest.mark.mesh
 
@@ -69,7 +69,7 @@ def fine_tune(mesh, layout, accumulation=1, optimizer=None):
     microbatch a pipeline stage where the mesh has stages."""
     model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
     return Trainer(LMObjective(model, SEQ_LEN, ema_decay=0.999), optimizer or optax.adam(1e-3),
-                   key=jax.random.key(0), mesh=mesh, advanced=TrainerAdvanced(layout=layout),
+                   key=jax.random.key(0), mesh=mesh, layout=layout,
                    accumulation=accumulation,
                    split=1)
 
@@ -158,7 +158,7 @@ def test_a_fit_whose_whole_state_overflows_its_devices_is_refused_before_it_init
     whole = max(fine_tune(mesh(), layout, accumulation).validate(step_batch()).device_bytes.values())
     model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
     run = Trainer(Watched(model, SEQ_LEN, ema_decay=0.999), optax.adam(1e-3), key=jax.random.key(0),
-                  mesh=mesh(), advanced=TrainerAdvanced(layout=layout),
+                  mesh=mesh(), layout=layout,
                   accumulation=accumulation,
                   split=1)
     INITIALIZED.clear()
@@ -198,7 +198,7 @@ def test_the_check_before_placing_reads_a_run_in_the_splits_its_plan_may_take():
         model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
         trainer = Trainer(LMObjective(model, SEQ_LEN, ema_decay=0.999), optax.adam(1e-3),
                           key=jax.random.key(0), mesh=mesh() if limit is None else holding(mesh(), limit),
-                          advanced=TrainerAdvanced(layout=layout), split=split)
+                          layout=layout, split=split)
         return max(trainer.validate(step_batch()).device_bytes.values())
 
     whole = peak(1)

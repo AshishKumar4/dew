@@ -9,12 +9,16 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from flax.typing import PrecisionLike
 
 from dew._rime.composites import packing
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, gemm_words, xla_products
+from dew.nn.kernels._gemm.declared import declared_product
 from dew.nn.kernels.axes import GROUPS, depth_blocks
 from dew.nn.kernels.formats import WINDOW as LAYOUT, Bf16Window, window_bits
+from dew.nn.kernels.product import declared, packed_declared
+from dew.nn.precision import stated_algorithm
 from dew.nn.sharding import launched_whole
 
 WINDOW_ROW = "ledger 5387"
@@ -58,6 +62,22 @@ WINDOW = gemm_words.word_packed_op("the decoded matrix's XLA product", WINDOW_RO
 dot."""
 
 
+def window_takes(compute, precision: PrecisionLike, out_dtype) -> bool:
+    """Whether a window's product (`window_product`) is the one a call asks of rows multiplied in `compute`
+    under `precision` into `out_dtype`: its rows bfloat16, as it rounds them, and either its own arithmetic
+    (each product exact, fp32 sums none promoted, an algorithm stated by neither the call nor the run, whose
+    dot is the run's: `product.declared`) or one the call declares that its own is not
+    (`product.packed_declared`), which its selector resolves before any decode, a launch named for it refusing
+    it and its values' product taking it (row 21625). Elsewhere (rows of another dtype, an fp32 output's
+    promoted sums, a precision level stated over a run's algorithm) the call's matrix is its decoded one, as
+    `gemm` and a `Dense` multiply it."""
+    if jnp.dtype(compute) != jnp.dtype(jnp.bfloat16):
+        return False
+    if packed_declared(precision, out_dtype) is not None:
+        return True
+    return not declared(compute, precision, outputs=(out_dtype,)).promoted and stated_algorithm(None) is None
+
+
 @jax.checkpoint
 def _decoded_dot(rows: jax.Array, window: Bf16Window, group_sizes: jax.Array | None) -> jax.Array:
     """The window's decoded matrix's XLA dot (`xla_products.decoded_dot`), decoded here and again in its
@@ -67,18 +87,28 @@ def _decoded_dot(rows: jax.Array, window: Bf16Window, group_sizes: jax.Array | N
 
 
 def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | None = None, *,
-                   out_dtype=None, interpret_on_cpu: bool = False) -> jax.Array:
+                   out_dtype=None, precision: PrecisionLike = None, interpret_on_cpu: bool = False
+                   ) -> jax.Array:
     """`lhs @ window` for a lossless bfloat16 window (`formats.Bf16Window`, row 5387: `[depth, width]`
     dense, or `[groups, depth, width]` grouped by `group_sizes`): `lhs` rounded to bfloat16, each product of
     a decoded weight (its stored bits again) exact, summed in fp32 and rounded once to `out_dtype` (`lhs`'s
     where None); read where it lies by Rime's GEMM where the selector takes it (`WINDOW`), else the
-    decoded matrix's XLA dot (`xla_products.decoded_dot`). Frozen: its gradient is the rows' alone."""
+    decoded matrix's XLA dot (`xla_products.decoded_dot`). Frozen: its gradient is the rows' alone. A
+    `precision` declaring another arithmetic (a dot algorithm stated, `product.packed_declared`) is the
+    ordinary product under it of the rows rounded alike and the decoded weights, both bfloat16, as a layer
+    over its kernel multiplies them, decoded inside it and its derivative (`declared.declared_product`, row
+    21626), which Rime's read, named for it, refuses."""
+    out_dtype = lhs.dtype if out_dtype is None else out_dtype
+    said = packed_declared(precision, out_dtype)
     rows = lhs.astype(jnp.bfloat16)
     meta = jnp.asarray(window.meta)
     dense, words, sizes, bank, rime = gemm_words.word_packed(
         WINDOW, WINDOW_READ, window, lhs, group_sizes, meta,
         lambda words, sizes: launched_whole(lhs, window, group_sizes), name="window_product",
-        interpret_on_cpu=interpret_on_cpu)
+        interpret_on_cpu=interpret_on_cpu, declared=said)
+    if said is not None:
+        return declared_product(rows, window.admitted(), None if dense else sizes, out_dtype=out_dtype,
+                                precision=precision, compute=jnp.bfloat16, interpret_on_cpu=interpret_on_cpu)
     if rime:
         value, pulled, portable = gemm_words.word_packed_rules(WINDOW_READ, bank, interpret_on_cpu,
                                                                dense=dense)
@@ -89,4 +119,4 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
         product = _decoded_dot
         operands = (window, None if dense else sizes)
     summed = gemm._interpreted(product, interpret_on_cpu, rows, *operands)
-    return summed.astype(lhs.dtype if out_dtype is None else out_dtype)
+    return summed.astype(out_dtype)

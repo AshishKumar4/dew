@@ -15,9 +15,10 @@ import numpy as np
 from process_support import serve_mode, worker_parser
 
 
-def fitted(checkpoints, objective, steps=6) -> tuple[int, list[int]]:
+def fitted(checkpoints, objective, steps=6, handed=False) -> tuple[int, list[int]]:
     """Two processes' fit of `objective`, an affine regression, for `steps` steps, saving every step to
-    `checkpoints`: the step it ended at and the skips this process's tracker received."""
+    `checkpoints`, from the trainer's initial state handed it where `handed`: the step it ended at and the
+    skips this process's tracker received."""
     import jax
     import optax
     from recording import RecordingTracker
@@ -35,7 +36,8 @@ def fitted(checkpoints, objective, steps=6) -> tuple[int, list[int]]:
     tracker = RecordingTracker()
     trainer = Trainer(objective, optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
                       tracker=tracker)
-    state = trainer.fit(Loader(lambda partition: rows(), None, None, 8), steps=steps, checkpoint_every=1)
+    state = trainer.fit(Loader(lambda partition: rows(), None, None, 8), steps=steps, checkpoint_every=1,
+                        state=trainer.initial_state() if handed else None)
     return int(state.step), [record.step for _, record in tracker.artifacts
                              if isinstance(record, CheckpointSkipped)]
 
@@ -150,9 +152,9 @@ def local_backend_full(args) -> dict:
     """One process copying each of four steps to its host's own disk, step 2's copy written as TensorStore
     writes one, natively, onto a disk that refuses a file past 256 KiB (`RLIMIT_FSIZE`, as a full disk refuses
     a write) and states no room (`Stated`), its state a mebibyte of noise no codec shrinks below that. Reports
-    what the copy's writer raised, the step the run ended at and the local skips its tracker received. As
-    `local_open_refused`, step 2's copy finds its writer failing as it is reached, with a `ValueError`, no
-    write of the copy begun: reports what the run raised."""
+    what the copy's writer raised, the step the run ended at, the local skips its tracker received and what
+    each failed on. As `local_open_refused`, step 2's copy finds its writer failing as it is reached, with a
+    `ValueError`, no write of the copy begun."""
     import resource
     import signal
 
@@ -160,9 +162,8 @@ def local_backend_full(args) -> dict:
     import optax
     from affine_run import BATCH, Counting, Regression
     from recording import RecordingTracker
-    from room_support import Stated
+    from room_support import Roomed, Stated
 
-    from dew.checkpoints import Checkpoints
     from dew.data.dataset import Loader
     from dew.telemetry.records import CheckpointSkipped
     from dew.training import Trainer
@@ -176,7 +177,7 @@ def local_backend_full(args) -> dict:
 
     opening_refused = args.mode == "local_open_refused"
 
-    class Filling(Checkpoints):
+    class Filling(Roomed):
         _saving = 0
 
         def save_local(self, step, *options, **named):
@@ -222,16 +223,13 @@ def local_backend_full(args) -> dict:
     try:
         state = trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4,
                             checkpoint_final=False)
-    except Exception as failure:
-        if not opening_refused:
-            raise
-        return {"failed": type(failure).__name__}
     finally:
         signal.signal(signal.SIGXFSZ, ignored)
         resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    skips = [record for _, record in tracker.artifacts if isinstance(record, CheckpointSkipped)]
     return {"raised": raised, "step": int(state.step),
-            "skips": [[record.directory, record.step] for _, record in tracker.artifacts
-                      if isinstance(record, CheckpointSkipped)], "local": str(root)}
+            "skips": [[skip.directory, skip.step] for skip in skips],
+            "causes": [skip.cause.split(":")[0] for skip in skips], "local": str(root)}
 
 
 def skewed_commit(args) -> dict:
@@ -303,6 +301,123 @@ def skewed_commit(args) -> dict:
     finally:
         handler.async_save, _commits.OPTIONS.timeout_secs = write, deadline
     return {"committed": checkpoints.committed(), "steps": steps}
+
+
+def late_plan(args) -> dict:
+    """Two processes saving step 1 of a fit's state, then publishing a late score for it
+    (`Checkpoints.scored`), process 1's read of the published scores the run's retention is planned by
+    failing with an I/O error (`late_plan`) or an interrupt landing there (`late_plan_interrupted`), or, the
+    score published by a fresh handle on the run, process 1's read of the step's record failing with an I/O
+    error (`late_read`): reports what the late score raised, whether the process then holds a plan to cut its
+    steps to, and, the run going on, the steps committed once step 2's save landed, else whether it
+    closed."""
+    import dataclasses
+    import errno
+    from unittest import mock
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+    from etils import epath
+
+    from dew.checkpoints import Checkpoints
+    from dew.checkpoints._published import SCORES
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    run = str(args.out.parent / "run")
+    paths = type(epath.Path(run))
+    glob = paths.glob
+
+    class Reading(Checkpoints):
+        """Checkpoints whose read of a step's record fails on process 1 once `failing`."""
+
+        failing = False
+
+        def _cache_step(self, *given):
+            if self.failing and jax.process_index() == 1:
+                raise OSError(errno.EIO, "Input/output error reading a step's record")
+            return super()._cache_step(*given)
+
+    def globbing(path, *given):
+        # Process 1's read of the published scores, as the run's retention is planned with them.
+        if args.mode != "late_read" and jax.process_index() == 1 and path.name == SCORES:
+            if args.mode == "late_plan_interrupted":
+                raise KeyboardInterrupt
+            raise OSError(errno.EIO, "Input/output error reading the published scores")
+        return glob(path, *given)
+
+    # A fresh handle on the run, opened before the step it scores landed, so its score reads the step's
+    # record itself (`late_read`).
+    reading = Reading(run, keep=10)
+    reading.kept()
+    checkpoints = Checkpoints(run, keep=10)
+    checkpoints.save(1, state)
+    checkpoints.wait()
+    scoring = reading if args.mode == "late_read" else checkpoints
+    reading.failing = True
+    raised = None
+    with mock.patch.object(paths, "glob", globbing):
+        try:
+            scoring.scored(1, {"val/loss": 1.0})
+        except BaseException as ended:  # the late score's outcome is the report
+            raised = type(ended).__name__
+    planned = scoring._plan is not None
+    reading.failing = False
+    reading.close()
+    if raised is not None:
+        checkpoints.close()
+        return {"raised": raised, "planned": planned, "closed": True}
+    checkpoints.save(2, dataclasses.replace(state, step=state.step + 1))
+    checkpoints.wait()
+    scored = {kept.step: "val/loss" in kept.metrics for kept in checkpoints.kept()}
+    report = {"raised": raised, "planned": planned, "committed": checkpoints.committed(), "scored": scored[1]}
+    checkpoints.close()
+    return report
+
+
+def unswept(args) -> dict:
+    """Two processes' run beside a frozen base (`Based`), saving every step into one shared directory, where
+    process 0's listing of the frozen store fails with an I/O error as step 3's save sweeps it
+    (`unswept_store`), or, a collection no step references left there, its deletion of it fails so
+    (`undeleted_orphan`). Reports the steps each process skipped and what each failed on, those the
+    directory holds and the step the run ended at."""
+    import errno
+    from unittest import mock
+
+    import jax
+    from etils import epath
+    from test_checkpoint_room import Based
+
+    from dew.checkpoints import FROZEN_STORE, Checkpoints
+
+    saving, run = [0], str(args.out.parent / "run")
+    paths = type(epath.Path(run))
+    iterdir, rmtree = paths.iterdir, paths.rmtree
+
+    class Saving(Checkpoints):
+        def save(self, step, *options, **named):
+            saving[0] = step
+            if args.mode == "undeleted_orphan" and step == 3 and jax.process_index() == 0:
+                (epath.Path(run) / FROZEN_STORE / "orphan").mkdir()
+            super().save(step, *options, **named)
+
+    def failing(path, held, name: str):
+        if jax.process_index() == 0 and saving[0] == 3 and path.name == name:
+            raise OSError(errno.EIO, f"Input/output error on {path}")
+        return held(path)
+
+    unlisted = args.mode == "unswept_store"
+    with mock.patch.object(paths, "iterdir", lambda path: failing(path, iterdir, FROZEN_STORE if unlisted
+                                                                  else "")), \
+            mock.patch.object(paths, "rmtree", lambda path, *given, **asked: failing(
+                path, lambda at: rmtree(at, *given, **asked), "" if unlisted else "orphan")):
+        checkpoints = Saving(run, keep=10)
+        steps, _ = fitted(checkpoints, Based(), steps=4)
+    return {"skipped": checkpoints.skipped, "committed": checkpoints.committed(), "steps": steps,
+            "causes": [skip.cause.split(":")[0] for skip in checkpoints.skips]}
 
 
 def unclearable(args) -> dict:
@@ -727,20 +842,27 @@ def _own_local(args):
 
 def refused_write(args) -> dict:
     """Two processes, each with a local directory of its own, copying a step and waiting for it, then the
-    next, process 0's writer refusing it past the save's admission as process 1 writes its whole copy, a
-    replica of every shard: reports what each save raised, whether a second handle on the run's directories
-    then reads the first step as the latest, before any wait, and whether the pool does once a wait settled
-    the write. As `refused_withdrawal`, process 1's withdrawal of its copy fails as the refused save ends,
-    and the wait withdraws it (the review of the swept reads' fix: that copy stood, and a handle read the
-    refused save from it; a withdrawal failing on one process left the write in flight there alone)."""
+    next, process 0's writer refusing it with an I/O error past the save's admission as process 1 writes its
+    whole copy, a replica of every shard: reports what each save raised, whether a second handle on the
+    run's directories then reads the first step as the latest, before any wait, and whether the pool does
+    once a wait settled the write, then whether the next step's save lands and leaves no copy of the refused
+    one. As `refused_withdrawal`, process 1's withdrawal of its whole copy fails with an I/O error as it
+    renames the copy out of its step's place, the refused save ending; the report says too whether any
+    withdrawn copy's directory is left on a process once the wait settled it (the review of the swept reads'
+    fix: that copy stood, and a handle read the refused save from it; a withdrawal failing on one process
+    left the write in flight there alone; row 21511: a deletion failing on one process left its whole replica
+    for a fresh handle to read; the review of row 21655's fix: a rename failing left the copy readable in its
+    place; a refusal its storage made is skipped, one of the program's code raised, `_room.faulted`)."""
     import contextlib
     import dataclasses
+    import errno
     from unittest import mock
 
     import jax
     import optax
     import orbax.checkpoint as ocp
     from affine_run import BATCH, Counting, Regression
+    from etils import epath
 
     from dew.data.dataset import Loader
     from dew.training import Trainer
@@ -750,34 +872,213 @@ def refused_write(args) -> dict:
     checkpoints, first = _own_local(args), int(state.step)
     checkpoints.save_local(first, state, None)
     checkpoints.wait()
-    save, reload, refusals = ocp.CheckpointManager.save, ocp.CheckpointManager.reload, []
+    root = epath.Path(checkpoints.local_path)
+    paths = type(root)
+    save, rename, refusals = ocp.CheckpointManager.save, paths.rename, []
 
     def saving(manager, *given, **asked):
         if jax.process_index() == 0:
-            raise RuntimeError("writer refused")
+            raise OSError(errno.EIO, "Input/output error: the writer refused the save")
         return save(manager, *given, **asked)
 
-    def reloading(manager) -> None:
-        # The withdrawal's reload alone, the save refused by then (`Unlanded.withdrawn`).
+    def renaming(path, *given, **asked):
+        # The withdrawal's rename alone, the save refused by then (`Unlanded.withdrawn`).
         refused = checkpoints._local_unlanded is not None and checkpoints._local_unlanded.withdrawn
         if args.mode == "refused_withdrawal" and jax.process_index() == 1 and refused and not refusals:
             refusals.append(True)
-            raise RuntimeError("reload refused")
-        reload(manager)
+            raise OSError(errno.EIO, "Input/output error renaming a withdrawn copy")
+        return rename(path, *given, **asked)
 
     raised = None
     try:
         with mock.patch.object(ocp.CheckpointManager, "save", saving), \
-                mock.patch.object(ocp.CheckpointManager, "reload", reloading):
+                mock.patch.object(paths, "rename", renaming):
             checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
     except Exception as failure:  # the refusal's outcome is the report
         raised = type(failure).__name__
     with contextlib.closing(_own_local(args)) as other:
         before = other.latest == first
     checkpoints.wait()
-    report = {"raised": raised, "before": before, "first": checkpoints.latest == first}
+    left = sorted(entry.name for entry in root.iterdir() if "withdrawn" in entry.name)
+    report = {"raised": raised, "before": before, "first": checkpoints.latest == first, "left": left,
+              "skipped": [skip.step for skip in checkpoints.skips]}
+    checkpoints.save_local(first + 2, dataclasses.replace(state, step=state.step + 2), None)
+    checkpoints.wait()
+    report.update(next=checkpoints.latest == first + 2, stray=(root / str(first + 1)).exists())
     checkpoints.close()
     return report
+
+
+def failed_write(args) -> dict:
+    """Two processes, each with a local directory of its own, copying a step and waiting for it, then the
+    next, both submissions passing, process 0's writer failing with an I/O error as it publishes its copy
+    while process 1 publishes its whole copy, a replica of every shard: reports what the waits raised,
+    whether a second handle on the run's directories then reads the first step as the latest, whether any
+    withdrawn copy's directory is left, and whether the pool reads the first step once a further wait settled
+    nothing more (row 21615: the wait raised before the save was withdrawn, and process 1's finished copy
+    stood for a fresh handle to read). As `cancelled_failed_write`, process 1's first landing is cancelled
+    as process 0's writer's failure is found, and the next wait settles the save (its review: the failure,
+    raised by the writer once, was lost to the cancelled round, and the next wait found the write landed)."""
+    import contextlib
+    import dataclasses
+    import errno
+    from unittest import mock
+
+    import jax
+    import optax
+    import orbax.checkpoint as ocp
+    from affine_run import BATCH, Counting, Regression
+    from etils import epath
+
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints, first = _own_local(args), int(state.step)
+    checkpoints.save_local(first, state, None)
+    checkpoints.wait()
+    root = epath.Path(checkpoints.local_path)
+    renamed = ocp.path.atomicity.AtomicRenameTemporaryPath
+    finalize, waited, cancelled = renamed.finalize, ocp.CheckpointManager.wait_until_finished, []
+
+    async def publishing(path) -> None:
+        # The rename that publishes a copy, Orbax's, beneath the local tier's own (`Published`).
+        if jax.process_index() == 0:
+            raise OSError(errno.EIO, "Input/output error publishing a local copy")
+        await finalize(path)
+
+    def waiting(manager) -> None:
+        if args.mode == "cancelled_failed_write" and jax.process_index() == 1 and not cancelled:
+            cancelled.append(True)
+            raise KeyboardInterrupt
+        waited(manager)
+
+    raised = []
+    with mock.patch.object(renamed, "finalize", publishing), \
+            mock.patch.object(ocp.CheckpointManager, "wait_until_finished", waiting):
+        checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
+        for _ in range(2 if args.mode == "cancelled_failed_write" else 1):
+            try:
+                checkpoints.wait()
+            except BaseException as failure:  # each wait's outcome is the report
+                raised.append(type(failure).__name__)
+    with contextlib.closing(_own_local(args)) as other:
+        before = other.latest == first
+    left = sorted(entry.name for entry in root.iterdir() if "withdrawn" in entry.name)
+    checkpoints.wait()
+    report = {"raised": raised, "before": before, "left": left, "first": checkpoints.latest == first,
+              "skipped": [skip.step for skip in checkpoints.skips]}
+    checkpoints.close()
+    return report
+
+
+def three_failures(args) -> dict:
+    """Three processes, each with a local directory of its own, copying a step and waiting for it, then the
+    next, rank 0's writer failing with an I/O error as it publishes its copy, rank 1's finding no room as it
+    publishes and its clearing of the partial write failing with an I/O error, while rank 2 publishes its
+    whole copy: reports what the waits raised, whether a second handle on the run's directories then reads
+    the first step as the latest, whether any withdrawn copy's directory is left, whether the pool reads the
+    first step, the steps skipped and whether this process's clearing failed (row 21658)."""
+    import contextlib
+    import dataclasses
+    from unittest import mock
+
+    import jax
+    import optax
+    import orbax.checkpoint as ocp
+    from affine_run import Counting, Regression
+    from etils import epath
+
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    # Two rows of each process's, a batch the three processes' devices split alike.
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(2), None, None, 6), steps=1)
+    checkpoints, first = _own_local(args), int(state.step)
+    checkpoints.save_local(first, state, None)
+    checkpoints.wait()
+    root = epath.Path(checkpoints.local_path)
+    renamed, paths = ocp.path.atomicity.AtomicRenameTemporaryPath, type(root)
+    finalize, rmtree, rank, clearing = renamed.finalize, paths.rmtree, jax.process_index(), []
+
+    async def publishing(path) -> None:
+        # The rename that publishes a copy, Orbax's, beneath the local tier's own (`Published`).
+        if rank == 0:
+            raise OSError(errno.EIO, "Input/output error publishing a local copy")
+        if rank == 1:
+            raise OSError(errno.ENOSPC, "No space left on device publishing a local copy")
+        await finalize(path)
+
+    def deleting(path, *given, **asked) -> None:
+        # Rank 1's clearing of what its write left, a temporary name of Orbax's.
+        if rank == 1 and ocp.path.atomicity_types.TMP_DIR_SUFFIX in path.name:
+            clearing.append(path.name)
+            raise OSError(errno.EIO, f"Input/output error clearing {path}")
+        rmtree(path, *given, **asked)
+
+    raised = []
+    with mock.patch.object(renamed, "finalize", publishing), mock.patch.object(paths, "rmtree", deleting):
+        checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
+        try:
+            checkpoints.wait()
+        except BaseException as failure:  # the wait's outcome is the report
+            raised.append(type(failure).__name__)
+    with contextlib.closing(_own_local(args)) as other:
+        before = other.latest == first
+    left = sorted(entry.name for entry in root.iterdir() if "withdrawn" in entry.name)
+    checkpoints.wait()
+    report = {"raised": raised, "before": before, "left": left, "first": checkpoints.latest == first,
+              "skipped": [skip.step for skip in checkpoints.skips], "clearing_failed": bool(clearing)}
+    checkpoints.close()
+    return report
+
+
+def blind_rank(args) -> dict:
+    """Two processes sharing a checkpoint directory, rank 1 reading the mark process 0 writes there as absent
+    (`os.path.exists`, as an NFS client caching its lookup reads it) until the fit's third save: a four-step
+    fit saving every step, from the trainer's initial state handed it, which checks the directory as it starts
+    (`_room.preflight`). Reports whether that check warned this process, the steps committed, the steps this
+    process's tracker heard skipped, what each skip failed on and the step the run ended at."""
+    import logging
+    import os
+    from unittest import mock
+
+    import jax
+    from affine_run import Regression
+
+    from dew.checkpoints import Checkpoints
+
+    exists, seeing = os.path.exists, [False]
+
+    def looked(path) -> bool:
+        if not seeing[0] and jax.process_index() == 1 and ".dew-shared-" in os.fspath(path):
+            return False
+        return exists(path)
+
+    class Seeing(Checkpoints):
+        def save(self, step, *options, **named):
+            seeing[0] = seeing[0] or step >= 3
+            super().save(step, *options, **named)
+
+    class Heard(logging.Handler):
+        """The functions whose warnings the checkpoints' room logged."""
+
+        def __init__(self) -> None:
+            super().__init__(logging.WARNING)
+            self.heard: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.heard.append(record.funcName)
+
+    checkpoints, heard = Seeing(str(args.out.parent / "run"), keep=10), Heard()
+    logging.getLogger("dew.checkpoints._room").addHandler(heard)
+    with mock.patch.object(os.path, "exists", looked):
+        steps, reported = fitted(checkpoints, Regression(), steps=4, handed=True)
+    return {"warned": "preflight" in heard.heard, "committed": checkpoints.committed(),
+            "reported": reported, "causes": [skip.cause.split(":")[0] for skip in checkpoints.skips],
+            "steps": steps}
 
 
 def replica_local(args) -> dict:
@@ -893,9 +1194,9 @@ def first_local_full(args) -> dict:
 
 def refused_local(args) -> dict:
     """Two processes whose copy of a one-step fit to their hosts' own disks rank 1 is refused the writer of
-    (no permission to make its local directory), rank 0 having handed Orbax its own: every process raises
-    it, and the pool's own save of that step through the same handle after lands on every process. Reports
-    what each process raised and the steps the pool committed."""
+    (no permission to make its local directory), rank 0 having handed Orbax its own: every process skips it,
+    and the pool's own save of that step through the same handle after lands on every process. Reports what
+    each process raised, the steps the pool committed and the local steps it skipped."""
     import jax
     import optax
     from affine_run import BATCH, Counting, Regression
@@ -924,9 +1225,9 @@ def refused_local(args) -> dict:
         raised = type(failure).__name__
     checkpoints.save(1, state)
     checkpoints.wait()
-    committed = checkpoints.committed()
+    committed, skipped = checkpoints.committed(), [skip.step for skip in checkpoints.skips]
     checkpoints.close()
-    return {"raised": raised, "committed": committed}
+    return {"raised": raised, "committed": committed, "skipped": skipped}
 
 
 def _local_run(args):
@@ -938,17 +1239,35 @@ def _local_run(args):
     from affine_run import Regression
 
     from dew.checkpoints import Checkpoints
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
 
     checkpoints = Checkpoints(str(args.out.parent / "run"), local_directory=str(args.out.parent / "local"),
                               local_every=1)
     return checkpoints, Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), mesh=MeshSpec(fsdp=2),
-                                checkpoints=checkpoints, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                                checkpoints=checkpoints, layout=Layout(min_shard=1))
+
+
+def _held_digest(state) -> str:
+    """A digest of the shards of `state`'s weights this process holds."""
+    import hashlib
+
+    import jax
+    import numpy as np
+
+    digest = hashlib.sha256()
+    for leaf in jax.tree.leaves(state.variables):
+        for shard in leaf.addressable_shards:
+            digest.update(np.ascontiguousarray(np.asarray(shard.data)).tobytes())
+    return digest.hexdigest()[:16]
 
 
 def replace_local(args) -> dict:
-    """Two processes copying step 2 of a fit to their own disks (`_local_run`), then copying it again over the
-    first copy, both landing: reports the two saves' ids and this process's local directory."""
+    """Two processes copying step 2 of a fit to their own disks (`_local_run`), then copying a step 2 of other
+    weights over the first copy, both landing: reports the two saves' ids, a digest of the shards of each
+    one's weights this process holds, and this process's local directory."""
+    import dataclasses
+
+    import jax
     from affine_run import BATCH, Counting
 
     from dew.data.dataset import Loader
@@ -959,28 +1278,35 @@ def replace_local(args) -> dict:
                         checkpoint_final=False)
     checkpoints.wait()
     first = checkpoints.local_save(2)
-    checkpoints.save_local(2, state, None)
+    other = dataclasses.replace(state, variables=jax.tree.map(lambda leaf: leaf + 1, state.variables))
+    checkpoints.save_local(2, other, None)
     checkpoints.wait()
-    return {"first": first, "second": checkpoints.local_save(2), "local": checkpoints.local_path}
+    return {"first": first, "second": checkpoints.local_save(2), "local": checkpoints.local_path,
+            "weights": [_held_digest(state), _held_digest(other)]}
 
 
 def reread_local(args) -> dict:
     """Two processes opening the local copies `replace_local` wrote, as a test left them: the step the pool
-    reads, its save's id, the save in step 2's place on this process's disk once it was read, and the
-    directory the run names as the one it reads, below the local directory."""
+    reads, its save's id, the save in step 2's place on this process's disk once it was read, the directory
+    the run names as the one it reads, below the local directory, and a digest of the shards of the weights
+    this process restores of step 2 (`_held_digest`)."""
     from etils import epath
 
     from dew.checkpoints._step_records import step_header
 
-    checkpoints, _ = _local_run(args)
+    checkpoints, trainer = _local_run(args)
     latest, save = checkpoints.latest, checkpoints.local_save(2)
     header = step_header(epath.Path(checkpoints.local_path) / "2")
     source = Path(checkpoints.source(2)).relative_to(checkpoints.local_directory or "")
+    restored, _ = checkpoints.restore(trainer.place()[0], 2)
     return {"latest": latest, "save": save, "source": source.as_posix(),
-            "placed": None if header is None else (header.custom_metadata or {}).get("save")}
+            "placed": None if header is None else (header.custom_metadata or {}).get("save"),
+            "weights": _held_digest(restored)}
 
 
 MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_full": one_process_full,
+         "unswept_store": unswept, "undeleted_orphan": unswept, "late_plan": late_plan,
+         "late_plan_interrupted": late_plan, "late_read": late_plan,
          "replace_local": replace_local, "reread_local": reread_local,
          "first_local_full": first_local_full, "only_local_full": first_local_full,
          "refused_local": refused_local,
@@ -993,9 +1319,10 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "late_interrupt": late_interrupt, "cut_commit": cut_commit, "room_interrupt": room_interrupt,
          "write_settling": write_interrupt, "write_submitting": write_interrupt,
          "settled_interrupt": settled_interrupt, "refused_write": refused_write,
-         "refused_withdrawal": refused_write,
+         "refused_withdrawal": refused_write, "failed_write": failed_write,
+         "cancelled_failed_write": failed_write,
          "skewed_commit": skewed_commit,
-         "late_commit_write": skewed_commit}
+         "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank}
 
 
 def main(argv=None) -> None:

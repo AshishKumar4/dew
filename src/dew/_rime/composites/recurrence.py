@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 import jax
 import jax.numpy as jnp
 
-from .common import AttrInput, CompositeOut, _emit, _take_optional
+from .common import AttrInput, CompositeOut, _emit, _emit_working, _take_optional, zero_work
 
 
 def recurrence_step(q: jax.Array, k: jax.Array, v: jax.Array, *extra: jax.Array,
@@ -134,10 +134,10 @@ def depthwise_conv1d_fwd(x: jax.Array, weight: jax.Array, *, bias: jax.Array | N
     int32."""
     pieces = whole_conv(x) if pieces is None else pieces
     ops = [a for a in (x, weight, bias, state_in, valid, documents) if a is not None]
-    return _emit("rime.depthwise_conv1d_fwd", _conv_fwd_of(pieces), *ops, has_bias=bias is not None,
-                 has_silu=has_silu, has_state_in=state_in is not None, has_state_out=has_state_out,
-                 accurate=accurate, uses_pdl=uses_pdl,
-                 **_conv_attrs(pieces, x, valid, documents, norm_eps))
+    return _emit_working("rime.depthwise_conv1d_fwd", _conv_fwd_of(pieces), zero_work, *ops,
+                         has_bias=bias is not None, has_silu=has_silu, has_state_in=state_in is not None,
+                         has_state_out=has_state_out, accurate=accurate, uses_pdl=uses_pdl,
+                         **_conv_attrs(pieces, x, valid, documents, norm_eps))
 
 
 def _depthwise_conv1d_bwd_decomp(*operands: jax.Array, pieces: ConvPieces, has_bias: bool, has_silu: bool,
@@ -189,7 +189,7 @@ def depthwise_conv1d_bwd(x: jax.Array, weight: jax.Array, dy: jax.Array | Sequen
     pieces = whole_conv(x) if pieces is None else pieces
     dys = [dy] if isinstance(dy, jax.Array) else list(dy)
     ops = [a for a in (x, weight, *dys, bias, state_in, d_state_out, valid, documents) if a is not None]
-    return _emit("rime.depthwise_conv1d_bwd", _conv_bwd_of(pieces), *ops, has_bias=bias is not None,
-                 has_silu=has_silu, has_state_in=state_in is not None, has_state_out=d_state_out is not None,
-                 accurate=accurate, uses_pdl=uses_pdl,
-                 **_conv_attrs(pieces, x, valid, documents, norm_eps))
+    return _emit_working("rime.depthwise_conv1d_bwd", _conv_bwd_of(pieces), zero_work, *ops,
+                         has_bias=bias is not None, has_silu=has_silu, has_state_in=state_in is not None,
+                         has_state_out=d_state_out is not None, accurate=accurate, uses_pdl=uses_pdl,
+                         **_conv_attrs(pieces, x, valid, documents, norm_eps))

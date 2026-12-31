@@ -15,6 +15,7 @@ import jax
 from dew._cache import carried
 from dew._coordination import Produced, agreed_same, produced
 from dew._records import JSON, json_value
+from dew.checkpoints._room import preflight
 from dew.data.compile import fitted
 from dew.data.dataset import Loader
 from dew.data.handed import Handed
@@ -276,6 +277,15 @@ def resume_admitted[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", loader
             return admitted(stream, resumed)
 
     return agreed_same("run data", admission, lambda settled: list(settled.differs))
+
+
+def preflighted[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]") -> None:
+    """The run's checkpoint directory checked as its fit starts, before its first step, whatever it starts
+    from, a state handed it or a resume (`dew.checkpoints._room.preflight`): every fault of it said, never the
+    run's end (row 21655: an unshared directory was found at the first save, two hours in, and ended the
+    run). A fit's alone: a resume's choice of step, which a compile ahead makes too, writes nothing."""
+    if trainer.checkpoints is not None:
+        preflight(trainer.checkpoints)
 
 
 def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "Resume") -> int | None:

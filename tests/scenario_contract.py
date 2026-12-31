@@ -25,10 +25,11 @@ from dew._cache import enable_compilation_cache
 from dew.checkpoints import Checkpoints, Keep
 from dew.config import TrainerConfig
 from dew.data.dataset import DataPartition
+from dew.nn.numerics import Dtypes, Numerics
 from dew.objectives.base import Step
 from dew.registry import to_record
 from dew.telemetry.instrumentation import compilation_cache_counts, count_compilation_cache
-from dew.training import Pause, Trainer, TrainerAdvanced
+from dew.training import Pause, Trainer
 
 
 def assert_steps_finite(scalars: Iterable[tuple[int, Mapping[str, float]]], label: str) -> None:
@@ -420,8 +421,8 @@ def first_steps(objective_of: Callable[[bool], object], laid: Callable[[str, int
     def trainer_of(rows: str, devices: int, split: int, wide: bool) -> Trainer:
         trainer = Trainer(objective_of(wide), optax.chain(stash(), optax.sgd(1e-3)), key=jax.random.key(0),
                           mesh=MeshSpec(fsdp=devices),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=min_shard),
-                                                   param_dtype="float64" if wide else None),
+                          layout=Layout(min_shard=min_shard),
+                          numerics=Numerics(Dtypes(params="float64")) if wide else None,
                           split=split, checkpoints=None, tracker=None)
         trainer.device_mesh = trainer.mesh.build(jax.devices()[:devices])
         return trainer

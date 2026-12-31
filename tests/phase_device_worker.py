@@ -45,7 +45,7 @@ from dew.data.pipeline import DeviceStep
 from dew.data.plan import DataResume
 from dew.data.staging import PhaseStaging
 from dew.objectives.base import Aux, Objective
-from dew.training import Checkpoints, Layout, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, Trainer
 
 RECORDS = 16
 """The records of each phase's corpus, two batches of them a pass."""
@@ -171,7 +171,7 @@ def runs(directory: Path, *, host: bool = False, stops=STOPS, tracker=None) -> d
 
     def trainer(name: str, tracked=None) -> Trainer:
         return Trainer(Pooled(), optax.sgd(RATE), key=jax.random.key(0), tracker=tracked,
-                       advanced=TrainerAdvanced(layout=layout),
+                       layout=layout,
                        checkpoints=Checkpoints(str(directory / name), keep=8))
 
     report = {"whole": trained(trainer("whole", tracker).fit(data, steps=STEPS, log_every=100,
@@ -240,7 +240,7 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     def trainer(name: str, tracked=None, resume: DataResume = "relaxed") -> Trainer:
         return Trainer(Committing(), optax.sgd(RATE), key=jax.random.key(0), tracker=tracked,
                        accumulation=accumulation, checkpoints=Checkpoints(str(directory / name), keep=16),
-                       advanced=TrainerAdvanced(data_resume=resume))
+                       data_resume=resume)
 
     def data(first: int, second: int, last: int = 3, between: int = 5, resume: DataResume = "relaxed"):
         return compile(token_phases(first, second, last, between), read="indexed", loading=READ,

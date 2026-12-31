@@ -36,7 +36,7 @@ from dew.objectives.lm.objective import Samples
 from dew.optim import AdamW, OptimConfig
 from dew.registry import models
 from dew.telemetry.compiles import Compiles
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 from dew.training.targets import AheadTarget
 
 VOCAB, SEQ_LEN, BATCH = 96, 16, 8
@@ -96,9 +96,8 @@ def fine_tune(mesh, *, ahead=None, width: int | None = None, split=1, remat=None
               **({} if remat is None else {"remat": remat}), **({} if dtype is None else {"dtype": dtype})}
     model = models.build("causal_transformer", vocab_size=vocab, **fields, num_kv_heads=2)
     return Trainer(LMObjective(model, SEQ_LEN, samples=samples), optax.adam(1e-3), key=jax.random.key(0),
-                   mesh=mesh, advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD), ahead=ahead,
-                                                       inspection=inspection, links=links),
-                   split=split, tracker=tracker, checkpoints=checkpoints)
+                   mesh=mesh, layout=Layout(min_shard=TINY_SHARD), ahead=ahead, inspection=inspection,
+                   links=links, split=split, tracker=tracker, checkpoints=checkpoints)
 
 
 def need_ahead(trainer, rows) -> int:
@@ -136,7 +135,7 @@ def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_p
                                   loop=loop, mixture=Mixture(experts=4, top_k=2))
         trainer = Trainer(LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), split=split,
                           mesh=MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2, 2**36)),
-                          advanced=TrainerAdvanced(layout=Layout()), checkpoints=None, tracker=None)
+                          layout=Layout(), checkpoints=None, tracker=None)
         rows = token_rows(37, 8, 17)
         with stepping_whole(), _targeted(trainer, rows, what="step", platforms=(frozenset({"gpu"}),)) as at:
             trainer._compiled_plan(at.start.abstract, step_batch(trainer, rows), None,
@@ -776,7 +775,7 @@ def test_a_split_step_takes_its_prepared_parts_where_their_companion_leaves_them
     model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
     trainer = Trainer(LMObjective(model, 7), optax.sgd(0.1),
                       mesh=MeshSpec(fsdp=devices).build(jax.devices()[:devices]),
-                      key=jax.random.key(0), split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                      key=jax.random.key(0), split=2, layout=Layout(min_shard=1))
     trainer.phase_passes.read(((_NoopDeviceStep(),),))
     batch, state = {"text": np.ones((4, 8), np.int32)}, trainer.place()[0]
     jax.monitoring.register_event_listener(heard)
@@ -810,7 +809,7 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
     """Rows 18939, 18941, 18949, 18951: verify (1) `split=2` + `DeviceStep` packages, validates, lowers
     (`lowered_for`), and pre-trace-restores `prepare` via `AheadOfTime.load_pretraced` and dispatches
     cleanly with 6-arg step + `prepare`; (2) abstract `_host_run` leaves `window_size` abstract."""
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced, compiler as compiler_mod
+    from dew.training import Layout, MeshSpec, Trainer, compiler as compiler_mod
     from dew.training._candidates import lowered_for
     from dew.training.ahead import AheadOfTime, BuildTarget, Executable, _companion_ahead, pretrace_key_for
 
@@ -869,7 +868,7 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
 
     def train(ahead):
         tr = Trainer(LMObjective(_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0), split=2,
-                     advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead))
+                     layout=Layout(min_shard=1), ahead=ahead)
         tr.phase_passes.read(((_NoopDeviceStep(),),))
         return tr
 
@@ -880,7 +879,7 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
     def policy(ahead):
         objective = GRPOObjective(_model(), 11, oprd_lambda=0.5, oprd_decay_steps=2)
         return Trainer(objective, optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0), split=3,
-                       advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead))
+                       layout=Layout(min_shard=1), ahead=ahead)
 
     # The policy needs a whole-step verdict although its packed rows need no device transform.
     old = np.zeros((3, 12), np.float32)
@@ -906,7 +905,7 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
     # Row 18951: abstract `_host_run` keeps `window_size` as `ShapeDtypeStruct` (no concrete `device_put`).
     host_tr = Trainer(LMObjective(_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0),
                       accumulation=2,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, host=("variables",))))
+                      layout=Layout(min_shard=1, host=("variables",)))
     abs_st = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), st)
     abs_batch = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), toks)
     _, held_abs, _ = host_tr._compiler._host_run(
@@ -920,7 +919,7 @@ def _check_compile_only_prepare_state_residency(make_model, one_mesh, toks, st, 
     from dew._devices import STATED_GPUS, StatedGpu
     from dew.distributed.placement import placed_bytes
     from dew.telemetry.instrumentation import CompiledMemory
-    from dew.training import Layout, Trainer, TrainerAdvanced, memory as memory_mod
+    from dew.training import Layout, Trainer, memory as memory_mod
     from dew.training.planning import PlanRefused
 
     state_bytes = placed_bytes(st, memory="device")
@@ -944,7 +943,7 @@ def _check_compile_only_prepare_state_residency(make_model, one_mesh, toks, st, 
     # Only preparation can miss. Compare the same step against both pools,
     # without asking for a separate training program for every remat policy.
     co_tr = Trainer(LMObjective(make_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0),
-                    split=2, remat="none", advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                    split=2, remat="none", layout=Layout(min_shard=1))
     co_tr.phase_passes.read(((_NoopDeviceStep(),),))
     abs_st = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=a.sharding), st)
     with pytest.MonkeyPatch.context() as mp:
@@ -1014,7 +1013,6 @@ def _check_prepare_code_pretrace_and_streaming(
     from dew.training import (
         Layout,
         Trainer,
-        TrainerAdvanced,
         compiler as compiler_mod,
         memory as memory_mod,
         streaming as streaming_mod,
@@ -1034,7 +1032,7 @@ def _check_prepare_code_pretrace_and_streaming(
         assert run.compiled.bytes == expected_code, (run.compiled.bytes, expected_code)
 
     adm_tr = Trainer(LMObjective(make_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0),
-                     split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead_split))
+                     split=2, layout=Layout(min_shard=1), ahead=ahead_split)
     adm_tr.phase_passes.read(((_NoopDeviceStep(),),))
     adm_tr._handed_ahead()
     assert adm_tr._compiler.ahead is ahead_split
@@ -1068,7 +1066,7 @@ def _check_prepare_code_pretrace_and_streaming(
 
     gpu_mesh = MeshSpec().build(list(generation.compile_only_gpus("sm90", 1, 80 * 2**30)))
     stream_tr = Trainer(LMObjective(make_model(), 7), optax.sgd(0.1), mesh=gpu_mesh, key=jax.random.key(0),
-                        split=2, advanced=TrainerAdvanced(layout=Layout(host=streaming_mod.STREAMED)))
+                        split=2, layout=Layout(host=streaming_mod.STREAMED))
     stream_start = stream_tr._started("never")
     abs_gpu_batch = placed_abstract(gpu_mesh, {"text": np.zeros((2, 8), np.int32)})
     prep_compiled = 0
@@ -1357,7 +1355,7 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
                              num_kv_heads=2)
         return Trainer(LMObjective(model, 7), b1_optim, mesh=cpu_mesh, key=jax.random.key(0),
                        checkpoints=checkpoints,
-                       advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead))
+                       layout=Layout(min_shard=1), ahead=ahead)
 
     short_tr = make_b1_trainer()
     with short_tr._compiler.recording_pretrace():
@@ -1588,7 +1586,7 @@ def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) 
     ckpt_tr = Trainer(
         LMObjective(models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2), 7),
         optax.sgd(0.1), mesh=cpu_mesh, checkpoints=ckpt, key=jax.random.key(0),
-        advanced=TrainerAdvanced(layout=Layout(min_shard=1)),
+        layout=Layout(min_shard=1),
     )
     ckpt_tr.fit(batch, steps=1, checkpoint_every=1, log_every=1)
     assert TrainerConfig(name="run1", checkpoint_dir=str(ckpt_root), resume="never").resumes() is False
@@ -1601,7 +1599,7 @@ def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) 
     empty_tr = Trainer(
         LMObjective(models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2), 7),
         optax.sgd(0.1), mesh=empty_gpu_mesh, checkpoints=empty_ckpt, key=jax.random.key(0),
-        advanced=TrainerAdvanced(layout=Layout(min_shard=1)),
+        layout=Layout(min_shard=1),
     )
     with pytest.raises(ValueError):
         compile_ahead(empty_tr, batch, resume="require")
@@ -1831,7 +1829,7 @@ from token_support import token_rows
 from dew.nn.kernels.generation import chosen, routes
 from dew.objectives.lm import LMObjective
 from dew.registry import models
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.training.ahead import compile_ahead
 
@@ -1845,7 +1843,7 @@ model = models.build(
     mixture={"experts": 4, "top_k": 2, "layers": (1,)})
 mesh = MeshSpec(fsdp=2).build(compile_only_gpus(sys.argv[1], 2, 2**36))
 trainer = Trainer(LMObjective(model, 512), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
-                  advanced=TrainerAdvanced(layout=Layout(min_shard=256)))
+                  layout=Layout(min_shard=256))
 with routes() as taken, chosen(attention="rime"):
     ahead = compile_ahead(trainer, token_rows(1024, 8, 513))
 print(json.dumps({"kernels": sorted({(route.choice, route.kernel) for route in taken})}))
@@ -2022,7 +2020,7 @@ def test_an_accumulating_step_holds_its_gradient_sum_and_no_other_buffer_a_param
     def ahead(accumulation: int, rows: int):
         trainer = Trainer(LMObjective(model, SEQ_LEN), OptimConfig(optimizer=AdamW(), lr=1e-3),
                           key=jax.random.key(0), mesh=MeshSpec().build(gpus(generation)),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)),
+                          layout=Layout(min_shard=TINY_SHARD),
                           accumulation=accumulation, split=1)
         trainer.validate(steps=8)
         return compile_ahead(trainer, token_rows(VOCAB, rows, SEQ_LEN + 1))
@@ -2171,7 +2169,7 @@ def latent(mesh, *, ahead=None, links=None, checkpoints=None):
                          mixer=MLAMixer(q_lora_rank=8, kv_lora_rank=8, qk_nope_head_dim=4,
                                         qk_rope_head_dim=4, v_head_dim=4))
     return Trainer(LMObjective(model, SEQ_LEN), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
-                   advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD), ahead=ahead, links=links),
+                   layout=Layout(min_shard=TINY_SHARD), ahead=ahead, links=links,
                    checkpoints=checkpoints)
 
 
@@ -2265,7 +2263,7 @@ def _cpu_fit(path, count, *, build):
         if saved is not None and inspection is not None:
             saved = dataclasses.replace(saved, pretrace_key=None)
         trainer = Trainer(Answering(), optax.sgd(.001), key=0, split=2, mesh=MeshSpec().build(devices),
-                          advanced=TrainerAdvanced(ahead=saved, inspection=inspection))
+                          ahead=saved, inspection=inspection)
         if build:
             with trainer_scope(trainer), ahead.stepping_whole():
                 plan = trainer._fit_plan(data, **fit)

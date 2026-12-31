@@ -16,6 +16,8 @@ from dew.nn import programs
 from dew.nn.dense import Dense
 from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.formats import Bf16Window
+from dew.nn.kernels.selection import KernelRefused
+from dew.nn.precision import FP32_SUMS
 
 
 def _drawn(shape, seed=5387) -> np.ndarray:
@@ -86,6 +88,47 @@ def _two_steps(seed: int = 5387) -> np.ndarray:
 def _flipped(form: bytes) -> bytes:
     """`form` with its first bit flipped: another encoder's digest."""
     return bytes([form[0] ^ 1, *form[1:]])
+
+
+def test_a_window_product_declaring_half_sums_takes_them():
+    """A window's product declaring half sums (F16_F16_F16) sums its weights' products as halves (row 21595):
+    rows of 2^12 through weights of one over 256 depths pass FP16's largest, by a Dense's product and by the
+    window's own, where their default sums are finite."""
+    half = jax.lax.DotAlgorithmPreset.F16_F16_F16
+    window = Bf16Window.of(np.ones((256, 64), jnp.bfloat16))
+    rows = jnp.full((4, 256), 2.0 ** 12, jnp.float32)
+    for declared, finite in ((None, True), (half, False)):
+        layer = Dense(64, dtype=jnp.float32, use_bias=False, precision=declared)
+        # As an accelerator sums fp32 products under a stated algorithm, where a test CPU's wide arithmetic
+        # sums them in float64 whatever it states (`dew.nn.precision.FP32_SUMS`).
+        with jax.default_matmul_precision(FP32_SUMS) if declared else contextlib.nullcontext():
+            dense = layer.apply({quantization.QUANTIZATION: {"kernel": window}}, rows)
+            product = gemm.window_product(rows, window, out_dtype=jnp.float32, precision=declared)
+        for out in (dense, product):
+            held = np.isfinite(np.asarray(out))
+            assert held.all() if finite else not held.any(), (declared, out)
+
+
+def test_a_window_declaring_an_algorithm_meets_its_selector_before_any_decode():
+    """A window's product declaring an algorithm its own launch does not compute meets its selector before
+    any decode (row 21625), so a run naming that launch is refused it: `gemm`'s, F32_F32_F32 into bf16,
+    whose bf16 products an ordinary launch over the decoded matrix would take, and a bfloat16 `Dense`'s,
+    F16_F16_F32, which it decoded first; neither runs Rime's ordinary GEMM over the weights made whole."""
+    window = Bf16Window.of(np.ones((256, 64), jnp.bfloat16))
+    rows = jnp.ones((8, 256), jnp.bfloat16)
+    calls = {
+        "gemm": lambda: gemm.gemm(rows, window, None, out_dtype=jnp.bfloat16, interpret_on_cpu=True,
+                                  precision=jax.lax.DotAlgorithmPreset.F32_F32_F32),
+        "dense": lambda: Dense(64, dtype=jnp.bfloat16, use_bias=False,
+                               precision=jax.lax.DotAlgorithmPreset.F16_F16_F32).apply(
+                                   {quantization.QUANTIZATION: {"kernel": window}}, rows),
+    }
+    for name, call in calls.items():
+        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"),
+              pytest.raises(KernelRefused) as refused):
+            jax.eval_shape(call)
+        assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
+            "grouped_matmul", "rime", "precision"), name
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])

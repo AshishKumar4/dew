@@ -173,3 +173,4 @@ def stored(module: nn.Module, name: str, value) -> bool:
     """Whether `value` is `module`'s parameter `name` itself, as its scope holds it: what a copy of it is
     the cast of, and a plan gives a copy where its reads narrow it (`NARROW_READ`)."""
     return module.has_variable('params', name) and meta.unbox(module.get_variable('params', name)) is value
+

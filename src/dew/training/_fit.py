@@ -9,13 +9,11 @@ import contextlib
 import dataclasses
 import datetime
 import functools
-import gc
 import hashlib
 import json
 import logging
 import math
 import os
-import sys
 import time
 import types
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -41,7 +39,7 @@ from dew._coordination import (
     participants,
     pool_size,
 )
-from dew._heap import started
+from dew._heap import settled
 from dew._interrupts import interrupts_kept, interrupts_landed, interrupts_let
 from dew._records import JSON, integers
 from dew.batch import (
@@ -93,7 +91,7 @@ from dew.telemetry.records import EvaluationFailed
 from dew.training._lowering import LaunchedStep, launched_step
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
-from dew.training.contest import Contest, branched, commits_of
+from dew.training.contest import Contest, branched, kept_of
 from dew.training.cooldown import Branch, Cooldowns
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
@@ -533,40 +531,14 @@ class FitPlan:
         return (split,) if split is not None and split in self.suites else ()
 
 
-_FULL: list[int] = []
-"""The process's allocated blocks after its last full collection (`_full`), none before its first."""
-
-
-def _full(phase: str, collection: Mapping[str, int]) -> None:
-    """Note the heap a full collection leaves (`_FULL`), the collector's own or one asked for."""
-    if phase == "stop" and collection["generation"] == 2:
-        _FULL[:] = [sys.getallocatedblocks()]
-
-
 def settled_heap(run: FitRun, *, compiled: bool = False) -> None:
-    """Collect the whole heap before a fit's steps where it has grown by a quarter since the last full
-    collection: after each compile of its step (`compiled`: its first, a ramp stage's, a phase's), and once
-    a fit whose step the process held (`FitRun.settled`). CPython runs one itself once the objects made
-    since outnumber a quarter of those kept (Modules/gcmodule.c: long_lived_pending < long_lived_total / 4),
-    and a compile makes millions, so the first after it walked them in the loop, 0.75-0.9 s at a 4B step
-    (row 6739; row 8760: a compile mid-fit too). Read against the last full collection, noted by a
-    collector hook this first call installs (`_full`, none at import: row 8761), not the compile: what a
-    plan's compile or an earlier fit made is pending too (rows 8511, 8545). A process that has run none
-    collects. A heap read below that collection's has freed what it held since, and its later growth is
-    counted from the lowest heap read: CPython's own count of what it promoted since grows by what is made
-    after a free too, so counting from the collection's heap would leave it to the collector among the
-    steps. A command's process ends the hold of its start here (`dew._heap.starting`)."""
+    """Settle the process's heap before a fit's steps (`dew._heap.settled`): after each compile of its step
+    (`compiled`: its first, a ramp stage's, a phase's; row 8760: a compile mid-fit too), and once a fit whose
+    step the process held (`FitRun.settled`)."""
     if run.settled and not compiled:
         return
     run.settled = True
-    started()
-    if _full not in gc.callbacks:
-        gc.callbacks.append(_full)
-    blocks = sys.getallocatedblocks()
-    if _FULL and blocks < _FULL[0]:
-        _FULL[:] = [blocks]
-    if not _FULL or blocks - _FULL[0] > _FULL[0] // 4:
-        gc.collect()
+    settled()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1088,7 +1060,7 @@ class FitRun:
         if contest is None or (owner := contest.owner()) is None or self.keyed_last == owner[1]:
             return
         if self.current - contest.opened_at == accumulation - 1:
-            self.awaiting, contest.closed_by = None, commits_of(committed)
+            self.awaiting, contest.closed_by = None, kept_of(committed)
 
     def placing(self, phases: PhasePasses) -> Reads:
         """What placement reads a batch's mask by (`shard_batch`'s `reads`): the mask of the step of the batch

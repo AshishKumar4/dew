@@ -1,6 +1,6 @@
 """A quantized source's bindings at load time, beside its weights' decoding (`dew.interop.codecs`): the
 input quantization its products compute under (`input_quantization`) and what a release states of it
-(`released_inputs`), and the weights a load serves packed (`Pretrained.load`'s `packed_weights`:
+(`release_rounding`), and the weights a load serves packed (`Pretrained.load`'s `packed_weights`:
 `packed_banks`, `with_banks`, `bank_axes`), an MXFP4, NVFP4 or MXFP8 source's experts and a ModelOpt source's
 W4A16_NVFP4 Linears."""
 
@@ -22,10 +22,11 @@ from jax.typing import DTypeLike
 from dew import _records
 from dew.interop import decoder_parts, hf_decoders, unread
 from dew.interop.codecs import QUANTIZATION_CONFIG, PackedWeight, SourceQuantization, inkling2_bank
-from dew.interop.loop_release import decoder_of, with_decoder
+from dew.interop.loop_release import decoder_of, unlooped, with_decoder
 from dew.interop.safetensors_io import LazyTensors
 from dew.interop.streaming import WeightLayout
 from dew.nn.backbones.layer_names import LAYERS
+from dew.nn.coded_rows import EXPERT_PROJECTIONS, ExpertForms, expert_forms
 from dew.nn.kernels.formats import PackedBank
 from dew.nn.protocols import RoundsExperts
 from dew.objectives.base import Variables
@@ -116,22 +117,26 @@ _LAYER = re.compile(r"\.layers\.(\d+)\.")
 
 
 class Rounded(NamedTuple):
-    """The input rows a model rounds as it runs, at scales formed of them: the format
-    (`dew.nn.coded_rows.row_format`) of each expert layer's, by its index, and of each Linear's, by its scope
-    in the stored variables, `/`-joined."""
+    """The input rows a model rounds as it runs, at scales formed of them: the formats of each expert layer's,
+    by its index (`dew.nn.coded_rows.expert_forms`: one for every projection, or each projection's own where
+    its release rounds some alone), and the format (`dew.nn.coded_rows.row_format`) of each Linear's, by its
+    scope in the stored variables, `/`-joined."""
 
-    experts: Mapping[int, str]
+    experts: Mapping[int, ExpertForms]
     linears: Mapping[str, str]
 
 
 def declared_rounding(layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
                       names: Collection[str]) -> Rounded:
     """The input rows a source's config declares rounded as its model runs (`SourceQuantization.input_rows`):
-    those of each weight it stores quantized, by its stored `names`, a routed expert's in its layer's format.
-    A layer it leaves dense reads its input as it is, whatever the scheme. Inkling 2 stores a layer's experts
-    as banks (`codecs.inkling2_bank`), whose layouts are each expert's, so its layer is the one its name
-    numbers: NVFP4 where it holds a factor an expert, else MXFP8 (vLLM's `Inkling2Experts` at 627372b04)."""
-    experts, linears = {}, {}
+    those of each weight it stores quantized, by its stored `names`, a routed expert's projection in its
+    format, one its layer's experts store as they are reading its rows as they are, and a layer whose every
+    projection rounds to one format holding that one. A layer it leaves dense reads its input as it is,
+    whatever the scheme. Inkling 2 stores a layer's experts as banks (`codecs.inkling2_bank`), whose layouts
+    are each expert's, so its layer is the one its name numbers: NVFP4 where it holds a factor an expert,
+    else MXFP8 (vLLM's `Inkling2Experts` at 627372b04)."""
+    experts: dict[int, ExpertForms] = {}
+    linears: dict[str, str] = {}
     if codec is None:
         return Rounded(experts, linears)
     declared, partners = codec.input_rows, codec.partners
@@ -145,19 +150,45 @@ def declared_rounding(layouts: tuple[WeightLayout, ...], codec: SourceQuantizati
             numbered = _LAYER.search(name)
             assert numbered is not None, f"{name} is a decoder layer's bank"
             experts[int(numbered[1])] = "nvfp4" if name + "_amax" in names else "mxfp8"
+    # Each expert layer's projections, every one its experts store, and the format each reads its rows in.
+    projections: dict[int, dict[str, str | None]] = {}
     for layout in layouts:
-        if (form := form_of(layout.name)) is None:
-            continue
+        form = form_of(layout.name)
         for path in layout.paths:
             if layout.expert_index is not None:
-                experts.update({int(part.removeprefix(LAYERS)): form for part in path
-                                if part.startswith(LAYERS)})
+                if (projection := _projection(layout.name, path, form)) is None:
+                    continue
+                for layer in (int(part.removeprefix(LAYERS)) for part in path if part.startswith(LAYERS)):
+                    held = projections.setdefault(layer, {}).setdefault(projection, form)
+                    if held != form:
+                        raise ValueError(f"layer {layer}'s experts store their {projection} as {held} and as "
+                                         f"{form} ({layout.name}): one projection's rows round to one format")
+            elif form is None:
+                continue
             elif path[-1] == "kernel":
                 if layout.concatenate not in (None, -1):
                     raise ValueError(f"{layout.name} splits its inputs among several Linears, and the blocks "
                                      "its config rounds them in lie across the split")
                 linears["/".join(path[1:-1])] = form
+    for layer, forms in projections.items():
+        # A layer whose every stored projection rounds to one format holds that one, else each its own.
+        alike = set(forms.values())
+        if (stated := alike.pop() if len(alike) == 1 else expert_forms(forms)) is not None:
+            experts[layer] = stated
     return Rounded(experts, linears)
+
+
+def _projection(name: str, path: tuple[str, ...], form: str | None) -> str | None:
+    """The expert projection (`EXPERT_PROJECTIONS`) whose kernel the stored weight `name` fills at `path`,
+    None for any other leaf of an expert's (a bias, a mixture's own projection); refused where its rows round
+    to `form` and it fills no one projection's kernel, whose rows no expert layer rounds apart."""
+    found = [part for part in path if part in EXPERT_PROJECTIONS]
+    if path[-1] == "kernel" and len(found) == 1:
+        return found[0]
+    if form is not None:
+        raise ValueError(f"{name} rounds its rows to {form} and fills {'/'.join(path)}, no one projection's "
+                         "kernel of an expert's MLP")
+    return None
 
 
 def rounded_inputs(model: nn.Module, variables: Variables, layouts: tuple[WeightLayout, ...],
@@ -197,11 +228,13 @@ def _keeps_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: 
                if isinstance(record := layer._dew_wrapper(), InputQuantization)]
     linears = {site: record.rows for record in records for site, kind in record.sites if kind == "fp8_rows"}
     scaled = {site: kind for record in records for site, kind in record.sites if kind != "fp8_rows"}
-    experts = stated = None
+    # Each routed layer's projections' formats as the experts read them, whichever spelling states them.
+    experts = stated = {}
     if isinstance(decoder, RoundsExperts):
-        experts, stated = decoder.expert_inputs, decoder.with_expert_inputs(declared.experts).expert_inputs
-    if experts is None and not linears and not scaled:
-        return stated is None and not declared.linears and not _input_scales(codec, names)
+        experts = decoder.projection_inputs()
+        stated = decoder.with_expert_inputs(declared.experts).projection_inputs()
+    if not experts and not linears and not scaled:
+        return not stated and not declared.linears and not _input_scales(codec, names)
     held = {"/".join(site): kind for kind, sites in _input_bindings(layouts, codec, names).values()
             for site in sites} if codec is not None and _input_scales(codec, names) else {}
     if (experts, linears, scaled) == (stated, declared.linears, held):
@@ -219,25 +252,39 @@ def _input_scales(codec: SourceQuantization | None, names: Collection[str]) -> f
     return frozenset(name for name in names if name.endswith(codec.input_suffix))
 
 
-def exported_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
-                      names: Collection[str]) -> nn.Module:
-    """`model` as its release's config alone reads back, no expert's inputs rounded: refused where no config
-    states what it rounds (`_keeps_rounding`), which `released_inputs` states beside it."""
-    _keeps_rounding(model, layouts, codec, names)
+class ReleaseRounding(NamedTuple):
+    """What a release of a model states of the input rows it rounds, decided once (`release_rounding`):
+    whether the model rounds those its source declares (`kept`; else none, its release stating the same
+    weights over inputs left as they are, `config`), and the model the release's tensors are translated from,
+    as its config alone reads it back, no expert's inputs rounded (`exported`)."""
+
+    kept: bool
+    exported: nn.Module
+
+    def config(self, config: Mapping[str, object]) -> Mapping[str, object]:
+        """The config the release publishes of its source's `config`: the source's where the model keeps its
+        rounding, else the same weights over inputs left as they are, so a load computes what the model does:
+        ModelOpt's `W4A16_NVFP4` (its FP8 states no such weights: refused), compressed-tensors groups of no
+        `input_activations`, or an fp8 format of no `activation_scheme`."""
+        return config if self.kept else _unrounded_config(config)
+
+
+def release_rounding(model: nn.Module, config: Mapping[str, object], layouts: tuple[WeightLayout, ...],
+                     codec: SourceQuantization | None, names: Collection[str]) -> ReleaseRounding:
+    """The rounding a release of `model` of `config` states (`ReleaseRounding`), of the model its release
+    translates (a residual-read loop's the decoder it repeats, `loop_release.unlooped`), refused where no
+    config states what it rounds (`_keeps_rounding`): one decision its tensors, its weights' codec and its
+    config read alike."""
+    model, _ = unlooped(model, config)
+    kept = _keeps_rounding(model, layouts, codec, names)
     decoder = decoder_of(model)
-    if not isinstance(decoder, RoundsExperts):
-        return model
-    return with_decoder(model, decoder.with_expert_inputs({}))
+    exported = (with_decoder(model, decoder.with_expert_inputs({})) if isinstance(decoder, RoundsExperts)
+                else model)
+    return ReleaseRounding(kept, exported)
 
 
-def released_inputs(config: Mapping[str, object], model: nn.Module, layouts: tuple[WeightLayout, ...],
-                    codec: SourceQuantization | None, names: Collection[str]) -> Mapping[str, object]:
-    """The config a release of `model` publishes of its source's `config`: the source's, or, where that
-    declares inputs rounded and the model rounds none, the same weights over inputs left as they are, so a
-    load computes what the model does: ModelOpt's `W4A16_NVFP4` (its FP8 states no such weights: refused),
-    compressed-tensors groups of no `input_activations`, or an fp8 format of no `activation_scheme`."""
-    if _keeps_rounding(model, layouts, codec, names):
-        return config
+def _unrounded_config(config: Mapping[str, object]) -> Mapping[str, object]:
+    """`config`'s quantization over inputs left as they are (`ReleaseRounding.config`)."""
     held = config if config.get(QUANTIZATION_CONFIG) is not None else _records.record(
         config["text_config"], "text_config")
     stated = dict(_records.record(held[QUANTIZATION_CONFIG], QUANTIZATION_CONFIG))
@@ -270,10 +317,10 @@ def requantized(codec: SourceQuantization | None, tensors: Mapping[str, np.ndarr
                 layouts: tuple[WeightLayout, ...], names: Collection[str],
                 specs: Mapping[str, jax.ShapeDtypeStruct]) -> Mapping[str, np.ndarray]:
     """`tensors` with the weights the source stored quantized, by their `names` and its stored tensors'
-    `specs`, encoded in `codec`, the format the release's own config states (`released_inputs`), beside the
-    input scales `values` hold: a tensor of the source's that format has none of (the scale of an input the
-    release leaves as it is) is no part of it. Each weight is encoded as its stored tensors are read, a group
-    at a time, from the values held."""
+    `specs`, encoded in `codec`, the format the release's own config states (`ReleaseRounding.config`),
+    beside the input scales `values` hold: a tensor of the source's that format has none of (the scale of an
+    input the release leaves as it is) is no part of it. Each weight is encoded as its stored tensors are
+    read, a group at a time, from the values held."""
     assert codec is not None, "a quantized source's release states its format"
     written = {part for name in names for part in (name, *codec.partners(name))}
     stored = {part: spec for part, spec in specs.items() if part in written}
@@ -447,14 +494,10 @@ def _kernel_of(layout: WeightLayout, bank: PackedBank) -> bool:
 
 
 def _selected_columns(bank: PackedBank, columns: np.ndarray) -> PackedBank:
-    """`bank`'s output columns `columns` (indices along its width), read off each plane its width lies on
-    (`leaf_axes`), any other as it is; of a bank of shapes alone (`weights=False`), its shapes."""
-    laid = bank.leaf_axes((*(None,) * (len(bank.shape) - 1), "width"))
-
+    """`bank`'s output columns `columns` (indices along its width, `along_width`); of a bank of shapes alone
+    (`weights=False`), its shapes."""
     def selected(held: PackedBank) -> PackedBank:
-        return dataclasses.replace(held, **{
-            name: getattr(held, name)[(*(slice(None),) * axes.index("width"), columns)]
-            for name, axes in laid.items() if "width" in axes})
+        return held.along_width(lambda leaf, axis: leaf[(..., columns, *(slice(None),) * (-axis - 1))])
 
     abstract = any(isinstance(plane, jax.ShapeDtypeStruct) for plane in jax.tree.leaves(bank))
     return jax.eval_shape(selected, bank) if abstract else selected(bank)

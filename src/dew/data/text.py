@@ -769,11 +769,10 @@ class Tokenize(grain.MapTransform):
 
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
         """Token ids of each document's length under "text", by `tokenizer`, `vocab_size` of them."""
-        from dew._records import record
-        from dew.data.facts import TEXT_FIELDS, conventional, unshaped
+        from dew.data.facts import TEXT_FIELDS, conventional, fields_held, removed, unshaped
 
-        fields = record(facts.get("fields", {}), "fields")
-        return {**unshaped(facts, conventional(fields, self.field, TEXT_FIELDS), "text"),
+        read = conventional(fields_held(facts), self.field, TEXT_FIELDS)
+        return {**unshaped(removed(facts, read), "text"),
                 "tokenizer": self.tokenizer,
                 "vocab_size": self.vocabulary.vocab_size,
                 "eos_id": self.vocabulary.eos_id if self.ends else None}

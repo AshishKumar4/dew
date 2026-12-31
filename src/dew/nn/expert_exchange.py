@@ -247,6 +247,15 @@ class Landed(NamedTuple):
     grouped: jax.Array
 
 
+def landed_places(places: jax.Array | None, rows: int, landed: Landed, *,
+                  axes: tuple[str, ...]) -> jax.Array | None:
+    """Each of `rows` landed rows' place in the routed positions' order, `places` the sent rows' moved over
+    `landed`'s pieces as the rows are (`dew.nn.expert_rules.placed_rows`); None where the rows carry none."""
+    if places is None:
+        return None
+    return _ragged(places, jnp.zeros((rows,), places.dtype), landed.sent, landed.received, axes=axes)
+
+
 def _landed(counts: jax.Array, start, share: int, base: jax.Array | None = None, *,
             axes: tuple[str, ...]) -> Landed:
     """Where a round of `_exchange_shard` moves its rows, from the exchange's counts alone (`counts`,
@@ -307,34 +316,49 @@ def _token_pairs(experts: jax.Array, per_shard: int, shards: int, share: int, ro
     """The pairs of a device's slots `experts` (`[tokens, top_k]`, a dropped slot's the sentinel past every
     expert) over `shards` shards of `per_shard` experts (`TokenPairs`), each in the round of its peer's slots
     in the pairs before it over `share`: a pair moves whole in one round, and a round's pairs to one peer are
-    at most `share` tokens of at most `share` slots past the last one's first, in `rounds` rounds at most."""
+    at most `min(tokens, share)` tokens of at most `share` slots past the last one's first, in `rounds`
+    rounds at most. When `shards < top_k`, pair tables pack tightly to `[tokens, shards]` (`tokens * shards`
+    rows) instead of `[tokens, top_k]`."""
     count, top_k = experts.shape
-    slots = count * top_k
     # In 32 bits, a router's 16-bit ids times the tokens past 16.
     shard = jnp.minimum(experts // per_shard, shards).astype(jnp.int32)
-    same = shard[:, :, None] == shard[:, None, :]
-    first = jnp.argmax(same, axis=-1).astype(jnp.int32)
-    lead = (first == jnp.arange(top_k, dtype=jnp.int32)) & (shard < shards)
     token = jnp.arange(count, dtype=jnp.int32)[:, None]
-    places = jnp.arange(slots, dtype=jnp.int32)
-    order, keys = expert_order(
-        jnp.where(lead, shard * count + token, shards * count + places.reshape(count, top_k)).ravel(),
-        shards * count + slots)
+    if shards < top_k:
+        pair_k = shards
+        pair_slots = count * shards
+        peer_ids = jnp.arange(shards, dtype=jnp.int32)
+        per_pair = jnp.sum(shard[:, :, None] == peer_ids, axis=1, dtype=jnp.int32)
+        lead = per_pair > 0
+        places = jnp.arange(pair_slots, dtype=jnp.int32)
+        key = jnp.where(lead, peer_ids * count + token, pair_slots + places.reshape(count, shards))
+        key_limit = 2 * pair_slots
+        slot_pair_col = jnp.minimum(shard, shards - 1)
+    else:
+        pair_k = top_k
+        pair_slots = count * top_k
+        same = shard[:, :, None] == shard[:, None, :]
+        slot_pair_col = jnp.argmax(same, axis=-1).astype(jnp.int32)
+        lead = (slot_pair_col == jnp.arange(top_k, dtype=jnp.int32)) & (shard < shards)
+        per_pair = jnp.where(lead, jnp.sum(same, axis=-1), 0).astype(jnp.int32)
+        places = jnp.arange(pair_slots, dtype=jnp.int32)
+        key = jnp.where(lead, shard * count + token, shards * count + places.reshape(count, top_k))
+        key_limit = shards * count + pair_slots
+    order, keys = expert_order(key.ravel(), key_limit)
     inverse = _inverted(order)
     # A pair's key is its shard's token, each other slot's past every shard's.
     peer = jnp.minimum(jax.lax.div(keys, jnp.asarray(count, keys.dtype)), shards)
     base, _ = ExpertOrder(order, peer).runs(shards)
     kept = jnp.minimum(peer, shards - 1)
     # Each pair's slots, and its peer's slots in the pairs before it: the peer's past its run's start.
-    many = jnp.where(lead, jnp.sum(same, axis=-1), 0).astype(jnp.int32).ravel()[order]
+    many = per_pair.ravel()[order]
     before = jnp.cumsum(many) - many
     paired = peer < shards
-    start = before[jnp.minimum(base[kept], slots - 1)]
+    start = before[jnp.minimum(base[kept], pair_slots - 1)]
     round_ = jnp.where(paired, (before - start) // share, rounds).astype(jnp.int32)
-    placed = inverse.reshape(count, top_k)[token, first]
+    placed = inverse.reshape(count, pair_k)[token, slot_pair_col]
     return TokenPairs(order, inverse, peer, places - base[kept], round_, base,
-                  jnp.where(shard < shards, round_[placed], rounds), placed, lead,
-                  jnp.max(jnp.where(paired, round_ + 1, 0)))
+                      jnp.where(shard < shards, round_[placed], rounds), placed, lead,
+                      jnp.max(jnp.where(paired, round_ + 1, 0)))
 
 
 def _largest(first: tuple[jax.Array, ...], second: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
@@ -700,6 +724,11 @@ class ExchangeRows(NamedTuple):
         cut = projected.reshape(self.shards, self.held, *projected.shape[1:])[:, :self.taken]
         return cut.reshape(self.rows, *projected.shape[1:])
 
+    def lay(self, operand: jax.Array) -> jax.Array:
+        """`operand`, rows as the dispatch's, laid out as the map takes them (`laid_out`), its padding
+        zero."""
+        return _laid(operand, self.shards, self.taken, self.held)
+
 
 def _split_at_both(spec: P, extent: int) -> P:
     """`spec` splitting rows it divides with its rows' leading axes kept in turn while they divide `extent`
@@ -751,16 +780,19 @@ def laid_out(operands: Rows, shards: int, taken: int, held: int, sentinel: int) 
     """`operands` whose rows lie in `shards` leading shards, each taking `taken` rows in turn, padded once to
     `held` a shard (`ExchangeRows`), its routes' padding to the `sentinel`: past the rows where they fill no
     `shards` of `taken` (each shard then taking `held`), else each shard's where it lies, so none moves."""
-    def laid(operand: jax.Array, value: int = 0) -> jax.Array:
-        rows, tail = operand.shape[0], ((0, 0),) * (operand.ndim - 1)
-        if rows < shards * taken:
-            return jnp.pad(operand, ((0, shards * taken - rows), *tail), constant_values=value)
-        if held == taken:
-            return operand
-        grid = operand.reshape(shards, taken, *operand.shape[1:])
-        return jnp.pad(grid, ((0, 0), (0, held - taken), *tail),
-                       constant_values=value).reshape(shards * held, *operand.shape[1:])
-
     x, indices, input_weights, initial = operands
-    return (laid(x), laid(indices, sentinel), None if input_weights is None else laid(input_weights),
-            None if initial is None else laid(initial))
+    return (_laid(x, shards, taken, held), _laid(indices, shards, taken, held, sentinel),
+            None if input_weights is None else _laid(input_weights, shards, taken, held),
+            None if initial is None else _laid(initial, shards, taken, held))
+
+
+def _laid(operand: jax.Array, shards: int, taken: int, held: int, value: int = 0) -> jax.Array:
+    """One of `laid_out`'s operands laid out, its padding `value`."""
+    rows, tail = operand.shape[0], ((0, 0),) * (operand.ndim - 1)
+    if rows < shards * taken:
+        return jnp.pad(operand, ((0, shards * taken - rows), *tail), constant_values=value)
+    if held == taken:
+        return operand
+    grid = operand.reshape(shards, taken, *operand.shape[1:])
+    return jnp.pad(grid, ((0, 0), (0, held - taken), *tail),
+                   constant_values=value).reshape(shards * held, *operand.shape[1:])

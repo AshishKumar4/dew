@@ -242,7 +242,8 @@ def _reports(directory: Path, converter: _Converter, metadata: dict[str, JSON]) 
     records: list[JSON] = []
     metadata["reports"] = records
     reports = directory / "reports"
-    reports.mkdir()
+    # Made where it stands already: an export of the capture again, or an NFS client's stale lookup of it.
+    reports.mkdir(parents=True, exist_ok=True)
     if not paths:
         failures.append(RuntimeError("JAX capture produced no native XPlane files"))
     sessions = sorted({path.parent for path in paths})

@@ -1767,7 +1767,7 @@ def _opened(run: nn.Module, call: Callable, spec: LayerSpec, probed: list[tuple[
         variables = {**read, **state} if cache is None else {**read, **state, 'cache': cache}
         # A provider writes its keys and values into the store it is given: the
         # abstract run writes into a copy, so nothing it traces leaves it.
-        with generation.probing():
+        with generation.probing(), generation.drawing():
             _, changed, _ = jax.eval_shape(lambda variables: call(
                 None if store is None else dict(store), variables, {}, None, hidden, per_layer_slice,
                 opened=True), variables)

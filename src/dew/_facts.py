@@ -90,7 +90,7 @@ def _stated_deps() -> tuple[type, type, type]:
 
 
 def _plain(members: tuple) -> bool:
-    return all(map(_PLAIN.__contains__, map(type, members)))
+    return not members or all(map(_PLAIN.__contains__, map(type, members)))
 
 
 _LAST_STATED_RULES: tuple[tuple, tuple] | None = None
@@ -137,9 +137,15 @@ def stated(value) -> Hashable:
     holding itself, which no contents state, by itself (`Same`). A plain value (`_PLAIN`), an `Enum`, and a
     flat tuple of plain values state themselves wherever they sit, told before any part is walked."""
     top = type(value)
-    if top in _PLAIN or (top is tuple and _plain(value)) or isinstance(value, enum.Enum):
+    if top in _PLAIN:
+        return value
+    if top is tuple and _plain(value):
+        return value
+    if isinstance(value, enum.Enum):
         return value
     jax_array, same_cls, gpu_target = _stated_deps()
+    if top is gpu_target:
+        return value._rime_handle
 
     # Keep each part alive while walking the graph. Its index becomes readable once
     # stated, so a back edge to an unfinished part still means the object itself.
@@ -448,6 +454,12 @@ def _declared[**Question, Answer](reader: Callable[Question, Answer], scope: Sco
     if located is not None:
         _LOCATED[name] = (located, reader)
 
+    zero_key: Hashable = (name, ((), ()))
+    raw_reader: Callable[..., Answer] = reader
+
+    def zero_ask() -> Hashable:
+        return stated(raw_reader())
+
     @functools.wraps(reader)
     def read(*question: Question.args, **named: Question.kwargs) -> Answer:
         answer = reader(*question, **named)
@@ -455,7 +467,23 @@ def _declared[**Question, Answer](reader: Callable[Question, Answer], scope: Sco
             return answer
         held = stated(answer)
         if located is None:
-            key, answered = _key(name, question, named), ((lambda: stated(reader(*question, **named))), held)
+            if not question and not named:
+                key, ask = zero_key, zero_ask
+            else:
+                key = _key(name, question, named)
+
+                def ask() -> Hashable:
+                    return stated(reader(*question, **named))
+            already = True
+            for each in recordings:
+                prev = each.reads.get(key)
+                if prev is None or (prev[1] is not held and (
+                        type(prev[1]) is not type(held) or prev[1] != held)):
+                    already = False
+                    break
+            if already:
+                return answer
+            answered = (ask, held)
             with interrupts_held(), _LOCK:
                 for each in recordings:
                     each.reads[key] = answered

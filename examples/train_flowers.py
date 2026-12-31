@@ -28,7 +28,7 @@ from dew.nn.backbones import SimpleDiT
 from dew.objectives.diffusion import DiffusionObjective
 from dew.optim import OptimConfig
 from dew.sampling import Heun
-from dew.training import ProfileWindow, TrainerAdvanced, prepare_process
+from dew.training import ProfileWindow, prepare_process
 
 
 @dataclass
@@ -70,8 +70,8 @@ def main(config: Config, data: Dataset | Loader | None = None):
         OptimConfig(lr=2e-4),
         key=jax.random.key(0),
         checkpoints=Checkpoints(str(config.output / "checkpoints")),
-        advanced=TrainerAdvanced(profile=ProfileWindow(str(config.output / "profile"), steps=config.profile)
-                                 if config.profile else None),
+        profile=(ProfileWindow(str(config.output / "profile"), steps=config.profile) if config.profile
+                 else None),
     )
     state = trainer.fit(
         data,

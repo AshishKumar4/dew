@@ -931,8 +931,9 @@ def _rows_of(number, output, lead: int | None, uniform: set[int]) -> tuple | Non
 
 def _keyed(value) -> Hashable:
     """An equation's parameters, or a literal's value, as `_Numbering` keys them: one key wherever they
-    compute alike in this process (`rime.canonical_parameter_key`), a part it cannot digest by itself."""
-    digest, held = _rime.canonical_parameter_key(value, domain="dew.stages.v1")
+    compute alike in this process (`rime.canonical_parameter_key`, `own=False` so live device arrays keep
+    process-local identity without D2H), a part it cannot digest by itself."""
+    digest, held = _rime.canonical_parameter_key(value, domain="dew.stages.v1", own=False)
     return digest, tuple(map(Same, held))
 
 

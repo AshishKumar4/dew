@@ -1,4 +1,5 @@
 """The narrow copies of the parameters the forward reads (`dew.training.narrow`)."""
+import dataclasses
 import gc
 
 import jax
@@ -11,8 +12,8 @@ from map_judge import drawing
 from placement_parity import layouts_agree, x64
 
 from dew.nn.kernels.generation import chosen
+from dew.nn.numerics import Dtypes, Numerics
 from dew.optim import Optax, OptimConfig
-from dew.training import TrainerAdvanced
 from dew.training.narrow import narrowed
 
 ADAM_3 = OptimConfig(optimizer=Optax('optax:adam'), lr=1e-3)
@@ -33,8 +34,9 @@ def _decoder(*, remat=None, rows=8, seed=0, dtype=jnp.bfloat16, precision=None):
 
 
 def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8,
-             remat=None, longer=None, seed=0, dynamic_scale=False):
-    """Alternate two real batch shapes where requested, with a float64 truth for numerical comparisons."""
+             remat=None, longer=None, seed=0, unit_scale=False):
+    """Alternate two real batch shapes where requested, with a float64 truth for numerical comparisons, the
+    loss scaled dynamically from a scale of one where `unit_scale` asks (its state's `DynamicScale`)."""
     from dew.batch import TEXT_KEY
     from dew.training import Layout, MeshSpec, Trainer
 
@@ -45,14 +47,15 @@ def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8
                                              jnp.int32)}
     with chosen(narrow_copies='on' if copies else 'off', layer_scan='plain'):
         trainer = Trainer(objective, optimizer, key=jax.random.key(seed), mesh=MeshSpec(),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
-                                                   param_dtype="float64" if wide else None,
-                                                   dynamic_scale=dynamic_scale),
-                          accumulation=accumulation,
-                          split=split)
+                          layout=Layout(min_shard=1, tolerance=1.0), accumulation=accumulation, split=split,
+                          numerics=Numerics(Dtypes(params="float64") if wide else Dtypes(),
+                                            loss_scaling="dynamic" if unit_scale else "auto"))
         # A configured optimizer built over the run's updates, as a fit builds it.
         trainer._horizon(steps // accumulation)
         state = trainer.initial_state()
+        if unit_scale:
+            unit = state.scale.replace(scale=jnp.ones_like(state.scale.scale))
+            state = dataclasses.replace(state, scale=unit)
         batches = [batch, long] if long else [batch]
         programs = [trainer.compile(state, inputs) for inputs in batches]
     losses = []
@@ -132,7 +135,7 @@ def test_a_fit_whose_state_fits_but_not_with_its_copies_trains_without_them(monk
         # temporaries to leave room past twice the window's accumulator beside it (`room.placeable_beside`).
         objective, batch = _decoder(remat="full", rows=16)
         return Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
-                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)), accumulation=2,
+                       layout=Layout(min_shard=1, tolerance=1.0), accumulation=2,
                        split=1), batch
 
     def streamed() -> Loader:
@@ -242,7 +245,7 @@ def test_a_fresh_fit_whose_placed_pool_holds_its_step_in_two_microbatches_splits
         # Measured through the same fit and default stack as the run below.
         objective, _ = _decoder(remat="full", rows=rows)
         trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=device,
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)), split=split)
+                          layout=Layout(min_shard=1, tolerance=1.0), split=split)
         with chosen(narrow_copies='off'):
             trainer.fit(stream, steps=1)
         probe = trainer.plan["probes"][0]
@@ -252,7 +255,7 @@ def test_a_fresh_fit_whose_placed_pool_holds_its_step_in_two_microbatches_splits
     assert two < one, (one, two)
     objective, batch = _decoder(remat="full", rows=rows)
     run = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=device,
-                  advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                  layout=Layout(min_shard=1, tolerance=1.0))
     with chosen(narrow_copies='off'):
         state = max(run.validate(batch).device_bytes.values())
     total = 2 * (state + one)
@@ -374,7 +377,7 @@ def test_a_fit_over_a_state_holding_a_packed_collection_of_attribute_leaves_step
     objective = Reading(plain.model, seq_len=8, pad_id=0, variables=variables)
     with chosen(narrow_copies="on"):
         trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                          layout=Layout(min_shard=1, tolerance=1.0))
         state = trainer.fit(Loader(train=lambda partition: repeated_token_batch(64, 8, 9), val=None,
                                    records=None, batch=8), steps=1)
     assert int(state.step) == 1
@@ -414,7 +417,7 @@ def test_a_step_over_a_state_holding_a_frozen_collection_reads_copies_of_the_par
     objective = LMObjective(plain.model, seq_len=8, pad_id=0, variables=variables)
     with chosen(narrow_copies="on"):
         trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                          layout=Layout(min_shard=1, tolerance=1.0))
         state = trainer.initial_state()
         frozen = jax.tree.map(np.asarray, state.variables[FROZEN])
         stepped, *_ = trainer.compile(state, batch)(state, batch)
@@ -555,7 +558,7 @@ def test_a_decoder_whose_lookup_and_head_read_one_table_steps_through_its_copy()
     objective, batch = _decoder(precision="default")
     with chosen(narrow_copies="on"):
         trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                          layout=Layout(min_shard=1, tolerance=1.0))
         state = trainer.initial_state()
         stepped, *_ = trainer.compile(state, batch)(state, batch)
     copies = _copies_of(stepped)
@@ -583,7 +586,7 @@ def test_a_parameter_the_steps_projection_computes_anew_is_planned_no_copy():
     with chosen(narrow_copies="on"):
         trainer = Trainer(Clipped(objective.model, seq_len=8, pad_id=0), optax.adam(1e-3),
                           key=jax.random.key(0), mesh=MeshSpec(),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                          layout=Layout(min_shard=1, tolerance=1.0))
         state = trainer.initial_state()
         stepped, *_ = trainer.compile(state, batch)(state, batch)
     copies = held_copies(stepped.compute)
@@ -712,7 +715,6 @@ def test_a_step_taking_its_gradients_at_its_copies_trains_as_one_taking_them_at_
     master (`at_copies` takes none under a scale) and holds no copies, its products casting the masters
     themselves (check 1)."""
     from flax import linen as nn
-    from flax.training.dynamic_scale import DynamicScale
 
     from dew.optim import AdamW, Muon
     from dew.training.narrow import at_copies, held_copies, program_reads
@@ -730,8 +732,7 @@ def test_a_step_taking_its_gradients_at_its_copies_trains_as_one_taking_them_at_
                      (chained.variables, chained.compute, jax.tree.leaves(chained.opt_state)))
 
     def run(copies, seed):
-        state, losses, _ = _trained(config, copies=True, seed=int(seed),
-                                    dynamic_scale=False if copies else DynamicScale(scale=1.0))
+        state, losses, _ = _trained(config, copies=True, seed=int(seed), unit_scale=not copies)
         # Its moments held in float32 whatever its parameters' dtype (`OptimConfig`'s), so no float64 truth
         # of them: the hand-off arms above hold them bit for bit.
         return {"state": state.variables, "losses": losses}
@@ -768,7 +769,7 @@ def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alo
                               loop=Loop(2, layers=(1, 3), remat=True, gathered=True))
     trainer = Trainer(LMObjective(model, 64), OptimConfig(optimizer=AdamW(), lr=1e-3).build(4), key=0,
                       mesh=MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8, 2**36)),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1)), split=1)
+                      layout=Layout(min_shard=1), split=1)
     compile_ahead(trainer, token_rows(vocabulary, 8, 65))
     gathered = [(shape, element) for op in between_devices(trainer.executable)
                 if collective(op.op) == "all-gather" and not op.op.endswith("-start")

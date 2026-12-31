@@ -190,12 +190,13 @@ from dew.training.restoring import (
     resuming,
 )
 from dew.training.rollout import PassDrawing, Rollout, _reported, _rollout_metrics, passes_drawn
+from dew.training.run_numerics import Stated, numerics_read
 from dew.training.runtime import PreemptionNotice, signal_wake, waited
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal, ema_fields
-from dew.training.startup import Startup, resumed_step, run_data
+from dew.training.startup import Startup, preflighted, resumed_step, run_data
 from dew.training.tracker import Tracker
-from dew.training.transaction import loss_scale, numerics_read, traced_loss
+from dew.training.transaction import traced_loss
 
 _log = logging.getLogger(__name__)
 
@@ -231,69 +232,8 @@ def _custom_step_refusal(step, record: bool, inspection, rollout: Rollout | None
                          "that draws each batch at the run's count (PassDrawing, the RL scheduler) trains "
                          "at it")
     if step is not None and (record or inspection is not None):
-        raise ValueError("a custom step builds its own Steps, which TrainerAdvanced(record=True) cannot "
-                         "reach, and commits no update an inspection reads: build Step(record=True), report "
-                         "its arrays")
-
-
-@dataclasses.dataclass(frozen=True)
-class TrainerAdvanced(Generic[Loss, Effects]):
-    """What a `Trainer` sets beyond its everyday settings: where its state lives, how it steps, what it
-    measures, inspects or compiles ahead, each the trainer's default where unset."""
-
-    layout: Layout | None = None
-    """Where the state lives (`Layout`), whose rules name the mesh's axes (`Layout.data_axes` its rows');
-    None, the run's layout chooser decides (`dew.training.streaming.laid_start`)."""
-    rollout: Rollout | None = None
-    """Runs once per batch read, before the step and outside replay."""
-    data_resume: DataResume = "relaxed"
-    """How a resume treats its data: "relaxed" starts it again where its plan differs, "exact" refuses."""
-    skip_nonfinite: bool = False
-    """Skip a step that is not finite, which a run otherwise takes and stops at (training.md)."""
-    evaluation_faults: Literal["continue", "raise"] = "continue"
-    """An evaluation's failure (a midway, warm, cooldown or final one): "continue" goes on past it, said, the
-    step unscored; "raise" ends the run (`dew.training.evaluation.Evaluator.survived`)."""
-    step: Callable[[Objective[Loss, Effects], optax.GradientTransformation], StepFn] | None = None
-    """Replaces the built-in transaction. A custom step then owns the clocks, the scaler, the EMA and the
-    mutable writes, and the compiled wrapper owns only the attempted-step counter; it passes a model that
-    reads the run's progress it (`PassesProgress`)."""
-    dynamic_scale: bool | dynamic_scale_lib.DynamicScale = False
-    """Scale the loss dynamically, as a float16 compute needs (`loss_scale`)."""
-    profile: ProfileWindow | None = None
-    """The steps a profiler traces (`ProfileWindow`)."""
-    lower_for: str | GpuTarget | None = None
-    """A CUDA generation the first step is lowered for in place of compiling it (`_lowering.Lowered`), or a
-    GPU's own target (`generation.gpu_target()`: an attached GH200's SKU, its facts its own, where a
-    generation names its canonical GPU's: the kernel tuner's, `tools/kernel_picks.py`)."""
-    ahead: AheadOfTime | None = None
-    """A step compiled ahead (`dew.training.ahead`), run as the first step where it is that program; one
-    compiled without its GPU kind's tuned choices (`AheadOfTime.tuned`) is not run: the run compiles its
-    step as without it, said once (`AheadOfTime.runnable`)."""
-    tune_kernels: bool = False
-    """Opts in to the tuner (`dew.nn.kernels.tuning_run.tune`), else each launch takes its derived config. It
-    measures each of Dew's own launches that declares variants to time (`KernelOp`); tokamax's flash kernel
-    runs at tokamax's heuristic config, which it does not measure."""
-    record: bool = False
-    """Each step returns in its metrics what each evaluation sampled or passed (`taken_record`)."""
-    links: Mapping[str, Link] | None = None
-    """An axis's `Link` by name, in place of measuring it (`_links`)."""
-    inspection: Inspection | None = None
-    """What the run watches at its sampled steps (`dew.training.inspection`)."""
-    param_dtype: str | None = None
-    """The dtype fresh parameters are stored in (Flax's `param_dtype`); None, each module's own."""
-    diloco: DiLoCo | None = None
-    """Trains the mesh's diloco groups apart, every few updates averaged (`dew.training.diloco`)."""
-    phase_passes: Sequence[int] | None = None
-    """A looped model's count of passes a phase of the run's data (`dew.training.phase_passes`)."""
-    sampled_passes: SampledPasses | None = None
-    """A looped model's pass count drawn per microbatch (`dew.training.phase_passes`)."""
-    numerics: Numerics | None = None
-    """The run's numerics (`dew.nn.numerics.Numerics`), a run config's `trainer.precision`: every program
-    the trainer traces runs under its products, forms, low-precision recipe and outputs
-    (`generation.run_precision`), its entry points' and a step compiled ahead's (`trainer_scope`), the
-    parameters it draws fresh are stored in its `dtypes.params` and its `loss_scaling` scales the loss
-    (`numerics_read`); a model it trains computing in another dtype than its `dtypes.compute` is refused.
-    It states what `param_dtype` and `dynamic_scale` state, so it is set without them."""
+        raise ValueError("a custom step builds its own Steps, which a recording trainer cannot reach, and "
+                         "commits no update an inspection reads: build Step(record=True), report its arrays")
 
 
 def _objective_axes(objective: Objective[Loss, Effects]) -> Callable[[], dict[tuple[str, ...], LogicalAxes]]:
@@ -304,7 +244,54 @@ def _objective_axes(objective: Objective[Loss, Effects]) -> Callable[[], dict[tu
 
 
 class Trainer(Generic[Loss, Effects]):
-    """Runs an `Objective`: gradients, sharding, EMA, checkpoints and logging."""
+    """Runs an `Objective`: gradients, sharding, EMA, checkpoints and logging.
+
+    `optimizer` is an optimizer's spec (`Muon()`, `AdamW(b2=0.95)`), run at `lr`, or along `schedule`, its
+    peak `lr` where it names none, its gradient's norm clipped to `clip` where that is above 0
+    (`OptimConfig`, which each `fit` builds over its updates); an `OptimConfig`, which states those
+    itself; or an optax transformation, which states its own rate. The run steps the objective's
+    (`Objective.optimizer`), made from it. One optimizer update adds up `accumulation` batches, or the
+    batches of `update_tokens` tokens, a whole number of the data's token batches, which `fit` reads its
+    steps from; neither named, one batch (`UpdateBatch`). `split` is the microbatches each step's batch
+    is read in, its rows split evenly, and `remat` what the step recomputes, each "auto", the planner's
+    (`compile`), by default; under a mesh of pipeline stages `microbatches` is those the stages feed, a
+    multiple of them, None one a stage (`FitPolicy`). `mesh` is a `MeshSpec` or a native
+    `jax.sharding.Mesh` of any axes, and `layout` where the state lives on it (`Layout`), whose rules
+    name its axes (`Layout.data_axes` its rows'); None, the run's layout chooser decides
+    (`dew.training.streaming.laid_start`).
+
+    `numerics` are the run's (`dew.nn.numerics.Numerics`, a run config's `trainer.precision`): every
+    program the trainer traces runs under their products, forms, low-precision recipe and outputs
+    (`generation.run_precision`), its entry points' and a step compiled ahead's (`trainer_scope`), the
+    parameters it draws fresh are stored in their `dtypes.params` and their `loss_scaling` scales the
+    loss, each at the compute dtype the model states as its own (`numerics_read`); None, the model's
+    own, its loss unscaled. `checkpoints` takes the run's saves, `tracker` its numbers and artifacts,
+    `profile` the steps a profiler traces (`ProfileWindow`) and `inspection` what the run watches at its
+    sampled steps (`dew.training.inspection`). `rollout` runs once per batch read, before the step and
+    outside replay. `step` replaces the built-in transaction: a custom step then owns the clocks, the
+    scaler, the EMA and the mutable writes, and the compiled wrapper owns only the attempted-step
+    counter; it passes a model that reads the run's progress it (`PassesProgress`). `diloco` trains the
+    mesh's diloco groups apart, every few updates averaged (`dew.training.diloco`). A looped model runs
+    `phase_passes`' count of passes a phase of the run's data, or `sampled_passes`' drawn per
+    microbatch (`dew.training.phase_passes`). `data_resume` is how a resume treats its data: "relaxed"
+    starts it again where its plan differs, "exact" refuses. `skip_nonfinite` skips a step that is not
+    finite, which a run otherwise takes and stops at (training.md). `ahead` is a step compiled ahead
+    (`dew.training.ahead`), run as the first step where it is that program; one compiled without its
+    GPU kind's tuned choices (`AheadOfTime.tuned`) is not run: the run compiles its step as without
+    it, said once (`AheadOfTime.runnable`). `links` states an axis's `Link` by name in place of
+    measuring it (`_links`): for devices no peak table names, or to decide as another machine would.
+
+    A run's launcher alone sets the rest: `_lower_for`, a CUDA generation the first step is lowered for
+    in place of compiling it (`_lowering.Lowered`; `dew lower`'s check), or a GPU's own target
+    (`generation.gpu_target()`, `tools/kernel_picks.py`); `_tune_kernels`, measuring each of Dew's own
+    launches that declares variants to time (`dew.nn.kernels.tuning_run.tune`,
+    `--diagnostics.tune-kernels`), else each launch takes its derived config; `_record`, each step
+    returning in its metrics what each evaluation sampled or passed (`taken_record`,
+    `tools/layout_parity.py`); and `_stated`, what a run config's record states of its model's dtypes
+    (`Stated`), which `numerics` are read at where its modules establish no one compute
+    (`numerics_read`).
+
+    """
 
     _examples: int | None = None  # the bound of a run on the examples clock (`TrainState.consumed`)
     layout: Layout
@@ -332,59 +319,44 @@ class Trainer(Generic[Loss, Effects]):
         remat: Remat = "auto",
         microbatches: int | None = None,
         mesh: MeshSpec | Mesh = _DEFAULT_MESH,
+        layout: Layout | None = None,
+        numerics: Numerics | None = None,
         checkpoints: Checkpoints | None = None,
         tracker: Tracker | None = None,
-        advanced: TrainerAdvanced[Loss, Effects] | None = None,
+        profile: ProfileWindow | None = None,
+        inspection: Inspection | None = None,
+        rollout: Rollout | None = None,
+        step: Callable[[Objective[Loss, Effects], optax.GradientTransformation], StepFn] | None = None,
+        diloco: DiLoCo | None = None,
+        phase_passes: Sequence[int] | None = None,
+        sampled_passes: SampledPasses | None = None,
+        data_resume: DataResume = "relaxed",
+        skip_nonfinite: bool = False,
+        ahead: AheadOfTime | None = None,
+        links: Mapping[str, Link] | None = None,
+        _lower_for: str | GpuTarget | None = None,
+        _tune_kernels: bool = False,
+        _record: bool = False,
+        _stated: Stated | None = None,
     ):
-        """Hold everything a run needs, without opening any of it.
-
-        The mesh, the compiled step and the capabilities' resources come into being in `fit`, so constructing
-        a Trainer allocates nothing.
-
-        `optimizer` is an optimizer's spec (`Muon()`, `AdamW(b2=0.95)`), run at `lr`, or along `schedule`, its
-        peak `lr` where it names none, its gradient's norm clipped to `clip` where that is above 0
-        (`OptimConfig`, which each `fit` builds over its updates); an `OptimConfig`, which states those
-        itself; or an optax transformation, which states its own rate. The run steps the objective's
-        (`Objective.optimizer`), made from it. One optimizer update adds up `accumulation` batches, or the
-        batches of `update_tokens` tokens, a whole number of the data's token batches, which `fit` reads its
-        steps from; neither named, one batch (`UpdateBatch`). `split` is the microbatches each step's batch
-        is read in, its rows split evenly, and `remat` what the step recomputes, each "auto", the planner's
-        (`compile`), by default; under a mesh of pipeline stages `microbatches` is those the stages feed, a
-        multiple of them, None one a stage (`FitPolicy`). `mesh` is a `MeshSpec` or a native
-        `jax.sharding.Mesh` of any axes. `advanced` holds the rest, what a run sets where it lays its state
-        out, steps, measures or inspects otherwise than by default (`TrainerAdvanced`)."""
-        advanced = TrainerAdvanced() if advanced is None else advanced
-        if isinstance(optimizer, OptimizerSpec):
-            optimizer = OptimConfig(optimizer=optimizer, lr=lr, schedule=schedule, clip=clip)
-        elif lr is not None or schedule is not None or clip:
-            raise ValueError(f"lr, schedule and clip set an optimizer spec's run (Trainer(objective, Muon(), "
-                             f"lr=3e-4)); {type(optimizer).__name__} states its own")
+        """Hold everything a run needs, without opening any of it: the mesh, the compiled step and the
+        capabilities' resources come into being in `fit`, so constructing a Trainer allocates nothing. Its
+        arguments are the class's (`Trainer`)."""
         update = UpdateBatch(batches=accumulation, tokens=update_tokens)
         fit = FitPolicy(split=split, remat=remat, microbatches=microbatches)
-        layout, rollout, step, record = advanced.layout, advanced.rollout, advanced.step, advanced.record
-        inspection, diloco, sampled_passes = advanced.inspection, advanced.diloco, advanced.sampled_passes
-        dynamic_scale, links, data_resume = advanced.dynamic_scale, advanced.links, advanced.data_resume
-        param_dtype, self.numerics = advanced.param_dtype, advanced.numerics
-        if self.numerics is not None:
-            if param_dtype is not None or dynamic_scale is not False:
-                raise ValueError("a run's numerics name its parameter dtype and loss scaling: set "
-                                 "TrainerAdvanced's numerics, or its param_dtype and dynamic_scale")
-            dynamic_scale, param_dtype = numerics_read(objective, self.numerics)
+        # The run's numerics at the compute its model states, whether they scale its loss and the dtype its
+        # fresh parameters are stored in (`numerics_read`); none, the model's own: unscaled, each module's
+        # parameters as it draws them.
+        scaled, self._drawn, self._masters = False, None, None
+        if numerics is not None:
+            numerics, scaled, self._drawn, self._masters = numerics_read(objective, numerics, _stated)
+        self.numerics = numerics
         # The objective as handed, which a fit runs but where it resumes a step that binds a copy for it
         # (`PhasePasses.bound`, `Objective.resumed`).
         self.objective = self.stated_objective = objective
         self._admitted_training: str | None = None
         self._resumed_objectives: dict[str, Objective[Loss, Effects]] = {}
-        # A config's groups take what the objective draws fresh (`OptimConfig.claiming`); a built one keys.
-        self._given = optimizer if isinstance(optimizer, optax.GradientTransformation) else None
-        if isinstance(optimizer, optax.GradientTransformation):
-            given = objective.optimizer(optimizer)
-            # A transformation built by a layer-wise config that the objective runs as given (`layerwise`).
-            self._layerwise = layerwise(given)
-            self._config, self._optimizer = None, declaring(given, _objective_axes(objective))
-        else:
-            self._layerwise = False
-            self._config, self._optimizer = optimizer.claiming(*objective.fresh_trained()), None
+        self._optimizing(objective, optimizer, lr, schedule, clip)
         from dew.nn.inputs import seed_of
         # A seed's key is made when first read, after `fit` readies the process (`key`).
         self.seed, self._given_key, self._key = seed_of(key), key, None
@@ -395,33 +367,32 @@ class Trainer(Generic[Loss, Effects]):
         self.split = stated = fit.stated_split
         # How a resume treats its data (`DataResume`): relaxed starts it again where its plan differs.
         self.data_resume: DataResume = data_resume
-        self.skip_nonfinite, self.survives = advanced.skip_nonfinite, advanced.evaluation_faults == "continue"
-        self._microbatches, self._loss_scale = fit.microbatches, loss_scale(dynamic_scale)
-        self.dynamic_scale = self._loss_scale is not None
-        # A loss scale stated by a flag alone is a value a step's trace can be kept by (`_step_key`).
-        self._scaled = dynamic_scale if isinstance(dynamic_scale, bool) else None
+        self.skip_nonfinite = skip_nonfinite
+        # Flax's dynamic loss scale at its defaults, as PyTorch's GradScaler's, where the numerics scale.
+        self._microbatches, self.dynamic_scale = fit.microbatches, scaled
+        self._loss_scale = dynamic_scale_lib.DynamicScale() if scaled else None
         self.checkpoints = checkpoints
         self.tracker, self.step, self.rollout = tracker, step, rollout
-        _custom_step_refusal(step, record, inspection, rollout, sampled_passes)
+        _custom_step_refusal(step, _record, inspection, rollout, sampled_passes)
         _refuse_two_remats(objective, fit)
-        self.record = record
+        self._record = _record
         self.records: list[Recorded] = []
-        self.profile = advanced.profile
-        self.lower_for, self.tune_kernels = advanced.lower_for, advanced.tune_kernels
-        self.inspection, self.param_dtype, self.diloco = inspection, param_dtype, diloco
-        self.phase_passes = PhasePasses.of(objective, advanced.phase_passes, sampled_passes)
+        self.profile = profile
+        self._lower_for, self._tune_kernels = _lower_for, _tune_kernels
+        self.inspection, self.diloco = inspection, diloco
+        self.phase_passes = PhasePasses.of(objective, phase_passes, sampled_passes)
         # The key each state a placement or a compiled step made draws its pass counts under (`passes_words`):
         # each placement binds its own lineage, never the last one's (row 17806).
         self._pass_draws = DrawBindings()
         # The later data phases' steps of the fit in progress, planned off its loop (`LaterPlans`).
         self._later: LaterPlans | None = None
         if diloco is not None:
-            diloco.admits(() if layout is None else layout.host, record)
+            diloco.admits(() if layout is None else layout.host, _record)
         # Where the fit ladder stands and the links its traces read (`StepCompiler`), and what the last
         # compile found (`Compiled`), which `plan`, `memory`, `executable`, `step_flops` and `links` read.
         # A step compiled ahead is taken once the process is readied (`_handed_ahead`): constructing a trainer
         # opens no backend.
-        self._ahead_handed = advanced.ahead
+        self._ahead_handed = ahead
         self._compiler = StepCompiler(objective, links, None, self.phase_passes, fit.remat,
                                       run=None if checkpoints is None else checkpoints.directory)
         self._compiled: Compiled | None = None
@@ -438,6 +409,27 @@ class Trainer(Generic[Loss, Effects]):
         self._given_layout = Layout() if layout is None else layout
         self._laid_out(self._given_layout)
 
+    def _optimizing(self, objective: Objective[Loss, Effects],
+                    optimizer: OptimizerSpec | OptimConfig | optax.GradientTransformation,
+                    lr: float | None, schedule: ScheduleBase | None, clip: float):
+        """Take the run's optimizer (`Trainer`'s `optimizer`, `lr`, `schedule` and `clip`): a config's groups
+        take what the objective draws fresh (`OptimConfig.claiming`); a built transformation keys, made the
+        objective's (`Objective.optimizer`)."""
+        if isinstance(optimizer, OptimizerSpec):
+            optimizer = OptimConfig(optimizer=optimizer, lr=lr, schedule=schedule, clip=clip)
+        elif lr is not None or schedule is not None or clip:
+            raise ValueError(f"lr, schedule and clip set an optimizer spec's run (Trainer(objective, Muon(), "
+                             f"lr=3e-4)); {type(optimizer).__name__} states its own")
+        self._given = optimizer if isinstance(optimizer, optax.GradientTransformation) else None
+        if isinstance(optimizer, optax.GradientTransformation):
+            given = objective.optimizer(optimizer)
+            # A transformation built by a layer-wise config that the objective runs as given (`layerwise`).
+            self._layerwise = layerwise(given)
+            self._config, self._optimizer = None, declaring(given, _objective_axes(objective))
+        else:
+            self._layerwise = False
+            self._config, self._optimizer = optimizer.claiming(*objective.fresh_trained()), None
+
     @property
     def optimizer(self) -> optax.GradientTransformation:
         """The optimizer the run's steps commit with, once built over its length
@@ -449,8 +441,8 @@ class Trainer(Generic[Loss, Effects]):
         compile reads them from."""
         return StepSettings(self.objective if objective is None else objective, self._optimizer, self.layout,
                             self.device_mesh, self.accumulation, self.step, self.dynamic_scale, self.diloco,
-                            self.tune_kernels, self.inspection, self.microbatches, self.record,
-                            self.lower_for, self.state_mesh, self.skip_nonfinite, self._compiler.ns_group,
+                            self._tune_kernels, self.inspection, self.microbatches, self._record,
+                            self._lower_for, self.state_mesh, self.skip_nonfinite, self._compiler.ns_group,
                             self._config if self._config is not None else self._given,
                             gathered=self._compiler.gathered, loop_gathered=self._compiler.loop_gathered)
 
@@ -490,7 +482,7 @@ class Trainer(Generic[Loss, Effects]):
         initialized = initializer(init_key)
         # The state's trees as dicts of its own, whichever Flax container they came in, so its placement,
         # updates, written-back collections (`write_back`) and restores share one structure.
-        params = drawn_in(owned_dicts(unboxed(initialized)), self.param_dtype, self.objective, self.numerics)
+        params = drawn_in(owned_dicts(unboxed(initialized)), self._drawn, self.objective, self._masters)
         if "params" not in params:
             raise ValueError(
                 f"the objective's tree has no params collection, only {sorted(params)}; "
@@ -516,7 +508,7 @@ class Trainer(Generic[Loss, Effects]):
             ema=jax.tree.map(transferred_copy, ema_fields(self.objective, params)),
             key=run_key,
             consumed=Count.examples(self._shape.examples),
-            deferred=waiting(opt_state))
+            deferred=waiting(opt_state, owned=self.step is not None))
         return state if not self.diloco else self.diloco.started(state, self.device_mesh)
 
     def _as_step(self, state: TrainState) -> TrainState:
@@ -628,22 +620,21 @@ class Trainer(Generic[Loss, Effects]):
         decorator's callable, so a trainer given one traced its step at every fit and every plan's rung
         again); its links the candidate's key's (row 6022). None where a value states none of it: an
         objective that states no trace, a custom step, a device step or a setting compared by identity
-        (`frozen_value`), a loss scale given built, stated links, a run measuring its kernels' configs, or a
+        (`frozen_value`), stated links, a run measuring its kernels' configs, or a
         key that hashes by nothing (a module whose field holds a mapping)."""
         from dew.objectives.base import UNKEYED, frozen_value, stated_trace
 
         stated = stated_trace(objective)
-        if (stated is None or self.step is not None or self._scaled is None or compiler.stated_links
-                or self.tune_kernels):
+        if stated is None or self.step is not None or compiler.stated_links or self._tune_kernels:
             return None
         settings = frozen_value((self._config, compiler.phase_passes.device, self.layout, self.inspection,
-                                 self.param_dtype, self.diloco))
+                                 self._drawn, self._masters is None, self.diloco))
         if settings is UNKEYED:
             return None
         given = None if self._given is None else Held(self._given)
         key = (type(objective), stated, settings, self.mesh, given, self._shape.updates,
-               self._shape.examples, self._microbatches, self.accumulation, self.split, self._scaled,
-               self.lower_for, compiler.narrow, self.record, self.skip_nonfinite, self.phase_passes.sampled)
+               self._shape.examples, self._microbatches, self.accumulation, self.split, self.dynamic_scale,
+               self._lower_for, compiler.narrow, self._record, self.skip_nonfinite, self.phase_passes.sampled)
         try:
             hash(key)
         except TypeError as unhashable:
@@ -1057,7 +1048,7 @@ class Trainer(Generic[Loss, Effects]):
             run.other += time.perf_counter() - began
         background = (jax.process_count() == 1 and self.rollout is None
                       and active_profile() is None and not self.phase_passes.phased
-                      and not self.tune_kernels and not pgle_runs() and self.profile is None)
+                      and not self._tune_kernels and not pgle_runs() and self.profile is None)
         if background and plan.evaluates_midway and (batches := run.validation_shapes) is not None:
             began = time.perf_counter()
             evaluated = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
@@ -1275,6 +1266,7 @@ class Trainer(Generic[Loss, Effects]):
         def fitting(scope: contextlib.ExitStack, admitted: Resumed | None) -> TrainState:
             if resume == "require" and (self.checkpoints is None or state is not None):
                 raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
+            preflighted(self)
             plan = None
             if admitted is None:
                 self._admitted_training = None
@@ -1891,7 +1883,7 @@ class Trainer(Generic[Loss, Effects]):
     def _compiles_beside(self) -> bool:
         """Whether a start compiles beside its plan: none ahead, host-mastered, guided or retargeted."""
         return not (self._compiler.ahead is not None or self.host_master
-                    or pgle_runs() or self.lower_for is not None)
+                    or pgle_runs() or self._lower_for is not None)
 
     def _whole_validated(self, state: TrainState, batch: Batch, split: int) -> Validation:
         """`Layout.validate` of the whole state reading `batch` in `split` microbatches (no narrow copies)."""
@@ -2181,8 +2173,8 @@ class Trainer(Generic[Loss, Effects]):
     def _landed_first(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position, *,
                       due: bool, full: bool) -> None:
         """The saves due at a step, landed before either midway evaluation, a cooldown branch, or final
-        evaluation can join warmup or fail (`evaluation_faults="raise"`, rows 17617, 17773, 17837): a
-        persistent one where `due`, whole where `full`, and a local cadence's, kept local (`_saves`)."""
+        evaluation can join warmup or fail (rows 17617, 17773, 17837): a persistent one where `due`, whole
+        where `full`, and a local cadence's, kept local (`_saves`)."""
         if self.checkpoints is not None and (due or run.local_due):
             self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=full)
             saves_landed(self, self.checkpoints, run.current)
@@ -2351,7 +2343,7 @@ class Trainer(Generic[Loss, Effects]):
         """The run's evaluations (`Evaluator`), over what this trainer states of them."""
         return Evaluator(self.objective, self.layout, self.device_mesh, self.state_mesh, self.microbatches,
                          self.accumulation, self._display, self.tracker, self.checkpoints is not None,
-                         self._shape.microbatch, self.survives)
+                         self._shape.microbatch)
 
     def _consumed(self, *intervals: Interval) -> int | None:
         """The examples a run on the examples clock had consumed, as its host counted them over `intervals`
@@ -2377,7 +2369,7 @@ class Trainer(Generic[Loss, Effects]):
             declared_tokenizer(self._artifact(), self.objective.run_tokenizer())
             given = {"a rollout (rollout=)": _rollout_admitted(self.rollout),
                      "a custom step (step=)": self.step, "a tracker (tracker=)": self.tracker,
-                     "recording each step's draws (record=True)": self.record or None}
+                     "recording each step's draws (_record=True)": self._record or None}
             self.checkpoints.python_run(unrecorded_parts(
                 type(self.objective).__name__, stated, optimized=self._config is not None,
                 seeded=self.seed is not None, mesh=self.mesh, given=given))

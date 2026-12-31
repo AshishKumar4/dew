@@ -21,7 +21,7 @@ from dew.data import Memory
 from dew.gauss_newton import gauss_newton
 from dew.objectives.base import Step
 from dew.objectives.residuals import Residuals
-from dew.training import Layout, Trainer, TrainerAdvanced
+from dew.training import Layout, Trainer
 
 LAYOUT = Layout(min_shard=1, tolerance=1.0)
 
@@ -96,7 +96,7 @@ def gauss_newton_arm(rows: int, features: int, accumulation: int, optimizer=None
     weights, of a draw's `rows` rows read in `accumulation` microbatches of an accumulation window: its
     weights after it, its bias last where it has one."""
     trainer = Trainer(LeastSquares(features, bias=bias), optimizer or gauss_newton(damping=1e-3), key=0,
-                      advanced=TrainerAdvanced(layout=LAYOUT), accumulation=accumulation)
+                      layout=LAYOUT, accumulation=accumulation)
     template = jax.tree.map(jnp.copy, trainer.initial_state())
     compiled = []
 

@@ -8,7 +8,7 @@ import json
 import threading
 from collections import defaultdict
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypedDict
 
 import pytest
 
@@ -159,6 +159,35 @@ class Shifted:
 
 def shifted(facts):
     return Shifted(facts["widest"])
+
+
+def test_a_join_holds_unshaped_the_fields_every_member_holds_in_no_shape_in_common():
+    """A join's facts (`concat`): a field every member holds of no fixed shape, a tokenizer's ids, is held of
+    no fixed shape (`unshaped`), its fields mapping each to its shape untouched; one a member lacks is no
+    field of the join (row 21559: a field of no fixed shape was dropped as gone)."""
+    from dew.data import concat, text
+
+    tokenized = [Memory([{"text": "ab" * index}], identity=f"t{index}").map(text.tokenize())
+                 for index in (1, 2)]
+    joined = concat(tokenized).facts()
+    assert joined["unshaped"] == ["text"] and "text" not in joined.get("fields", {}), joined
+    assert "unshaped" not in concat([tokenized[0], Memory([{"y": 1}], identity="y")]).facts()
+
+
+def test_a_steps_fields_read_now_hold_what_it_leaves_unshaped_and_read_earlier_as_an_earlier_dew_did():
+    """The fields records hold past a tokenizer: given them as their facts state them (`facts_past`,
+    `seeded`), a field of no stated shape held of none, every field it holds, its ids under `text`, of no
+    fixed shape, among them; given them as the readings before `WorkBalance.CARRIED` gave them
+    (`fields_past`), as those read them, its ids gone (row 21559: a tokenizer's ids read as no field, and a
+    balanced read of them refused)."""
+    from dew.data import text
+    from dew.data.facts import facts_past, fields_held, fields_past, seeded
+
+    (tokenizing,) = Pipeline(Memory([{"text": "ab"}])).map(text.tokenize()).stages
+    past = facts_past(tokenizing, seeded({"fields": {"label": [2]}}, ["text", "label"]))
+    assert past is not None and set(fields_held(past)) == {"text", "label"}, past
+    assert past["fields"] == {"label": [2]} and past["unshaped"] == ["text"], past
+    assert fields_past(tokenizing, ["text", "label"]) == {"label"}
 
 
 def test_two_stores_measured_whole_under_their_holdouts_are_read_at_once(tmp_path):
@@ -474,6 +503,45 @@ def test_a_generated_step_resumes_on_its_deciding_fields_including_keys_and_sequ
     _label_resume(labelled({1: (2, 5)}), labelled({1: (2, 5)}, lambda _: None), 7,
                   [(labelled({"1": (2, 5)}), 0), (labelled({1: [2, 5]}), 2),
                    (labelled({1: WeightedLabel(2, 5)}), 2)])
+
+
+class TypedLabel(TypedDict):
+    label: int
+    weight: int
+
+
+@dataclasses.dataclass(frozen=True)
+class DataLabel:
+    label: int
+    weight: int
+
+
+@dataclasses.dataclass(frozen=True)
+class NamedRecord:
+    def __call__(self, row):
+        return {"x": row["x"] + WeightedLabel(2, 5).label}
+
+
+@dataclasses.dataclass(frozen=True)
+class TypedRecord:
+    def __call__(self, row):
+        return {"x": row["x"] + TypedLabel(label=2, weight=5)["label"]}
+
+
+@dataclasses.dataclass(frozen=True)
+class DataRecord:
+    def __call__(self, row):
+        return {"x": row["x"] + DataLabel(2, 5).label}
+
+
+@pytest.mark.parametrize("step", [NamedRecord, TypedRecord, DataRecord])
+def test_a_step_making_a_record_of_a_class_its_annotations_declare_resumes_exactly(step):
+    """A step that makes a record of a class whose annotations declare its fields, a named tuple, a typed
+    dict or a dataclass, resumes exactly where its read was saved, on Python 3.12 and 3.14 alike: on 3.14 the
+    provider a library made around the class body's annotations is Python's machinery, as 3.12's
+    `__annotations__` is (row 21653: a named tuple's provider was read as the program's code, the namespace
+    of its class body walked and its cell refused, so the step had no identity on 3.14)."""
+    _label_resume(step(), step(), 2, [])
 
 
 @dataclasses.dataclass(frozen=True)

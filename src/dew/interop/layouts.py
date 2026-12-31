@@ -1003,7 +1003,7 @@ def unwritten_products(variables: Mapping[str, object],
     from dew.quantization import INPUT_SCALES
 
     # The scales a target of `codec` stores; one that states none may state its input rows rounded, which its
-    # release's config then says (`quantized_loads.released_inputs`).
+    # release's config then says (`quantized_loads.ReleaseRounding.config`).
     unstored = () if codec is not None and codec.input_scale_dtype is not None else tuple(
         leaf for kind, leaf in INPUT_SCALES.items() if codec is None or kind != "fp8_rows")
     packed = variables.get(QUANTIZATION)

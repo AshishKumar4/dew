@@ -1,5 +1,5 @@
-"""LoRA's adapted product as one GEMM template product over the depth the rank extends (`low_rank`, Appendix C
-row 26, ledger 1304), supporting both dense and grouped MoE adapters, and its selector (`LOW_RANK`)."""
+"""LoRA's adapted product with base/adapter `prior=` epilogue fusion (`low_rank`, ledger 1304), supporting
+both dense and grouped MoE adapters, and its selector (`LOW_RANK`)."""
 
 from __future__ import annotations
 
@@ -11,14 +11,17 @@ import jax.numpy as jnp
 from flax.typing import PrecisionLike
 from jax.custom_derivatives import zero_from_primal
 
+from dew.mesh import explicit_placement, mesh_axes, spec_axes
+from dew.nn.contracted import partial_contraction, replicated_over
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
-from dew.nn.kernels.gemm import gemm_t, joined_depths
+from dew.nn.kernels.gemm import gemm, gemm_t
+from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.numerics import refuse_recipe
 from dew.nn.precision import EXACT_FLOAT32, at_least_fp32
 from dew.nn.precision_values import effective_precision
 from dew.nn.programs import dot_arithmetic
-from dew.nn.sharding import excess_axes, summed_to
+from dew.nn.sharding import excess_axes, mapped_part, spec_partitions, summed_to, typed_mesh
 
 LOW_RANK_ROW = 'ledger 1304'
 """The adapted product's fused form (docs/design/kernel-templates.md, Appendix C row 26)."""
@@ -26,12 +29,14 @@ LOW_RANK_ROW = 'ledger 1304'
 @dataclasses.dataclass(frozen=True)
 class LowRankCase:
     """An adapted projection as its selector reads it: whether the run's recipe takes it
-    (`projections.recipe_takes`), its operands' dtype as the layer promotes them, and whether every device
-    reads them whole (`launched_whole`)."""
+    (`projections.recipe_takes`), its operands' dtype as the layer promotes them, whether every device
+    reads them whole (`launched_whole`), and whether base `kernel` and `b` share Explicit column sharding
+    with unsharded depth (`column_sharding`)."""
 
     quantized: bool
     dtype: jnp.dtype
     whole: bool = True
+    column_sharded: bool = False
 
 
 LOW_RANK: selection.Op[LowRankCase] = selection.Op(generation.Choice.LOW_RANK, (
@@ -46,41 +51,99 @@ LOW_RANK: selection.Op[LowRankCase] = selection.Op(generation.Choice.LOW_RANK, (
             "large x·A overflows and B's zeros make NaN; apart the update stays the adapter's", LOW_RANK_ROW,
             kind='measured'),
         selection.Requirement(
-            'sharding', lambda case: case.whole,
-            "a mesh axis or its operands' placement splits them (an Explicit axis over a contracted depth): "
-            "the base product and the update apart partition them, which one joined product reads whole",
+            'sharding', lambda case: case.whole or case.column_sharded,
+            "an Explicit axis splits the contracted depth or mismatches kernel/B column sharding: "
+            "the base product and the update apart partition it",
             LOW_RANK_ROW),
         selection.Requirement(
             'recipe', lambda case: not case.quantized,
             "the run's low-precision recipe takes this projection: its base product is the recipe's, the "
             "update apart", LOW_RANK_ROW)), portable=True),
     selection.Kernel('xla', (), generic=True, portable=True)))
-"""An adapted projection's selector (`low_rank`'s caller, `dew.lora`, `LowRankCase`): one template product
-over the depth the rank extends (`low_rank`), its rounding one product's, on a GPU for a bf16 or fp32 adapter
-wherever the recipe takes none of it; else its base product and its update apart, the adapter's own
-program."""
+"""An adapted projection's selector (`low_rank`'s caller, `dew.lora`, `LowRankCase`): base GEMM + rank GEMM
+with co-located `plus_prior` epilogue on a GPU for a bf16 or fp32 adapter (whole or column-sharded Explicit
+TP) wherever the recipe takes none of it; else its base product and its update apart."""
+
+
+def column_sharding(x: jax.Array, kernel: jax.Array, a: jax.Array, b: jax.Array,
+                    bias: jax.Array | None = None) -> tuple[str, ...] | None:
+    """Column-sharding Explicit mesh axes shared by 2D `kernel` and `b` when depth is unsharded and `x` is
+    whole over those axes (allowing per-shard base+rank GEMMs with co-located `plus_prior`), preserving
+    unrelated Explicit reduction metadata such as `reduced={'fsdp'}` from `Loop(gathered=True)` (21649)."""
+    if kernel.ndim != 2 or a.ndim != 2 or b.ndim != 2:
+        return None
+    k_p, b_p = explicit_placement(jax.typeof(kernel)), explicit_placement(jax.typeof(b))
+    if k_p is None or b_p is None:
+        return None
+    k_parts, b_parts = spec_partitions(k_p.spec, 2), spec_partitions(b_p.spec, 2)
+    col_axes = mesh_axes(k_parts[1])
+    if not col_axes or k_parts[0] is not None or b_parts[0] is not None or mesh_axes(b_parts[1]) != col_axes:
+        return None
+    col_set = frozenset(col_axes)
+    if any(not col_set.isdisjoint(p.spec.reduced | p.spec.unreduced) for p in (k_p, b_p)):
+        return None
+    if ((a_p := explicit_placement(jax.typeof(a))) is not None
+            and (not col_set.isdisjoint(a_p.spec.reduced | a_p.spec.unreduced)
+                 or not col_set.isdisjoint(spec_axes(a_p.spec)))):
+        return None
+    if ((x_p := explicit_placement(jax.typeof(x))) is not None
+            and (x_p.spec.reduced or x_p.spec.unreduced
+                 or spec_partitions(x_p.spec, x.ndim)[-1] is not None
+                 or not col_set.isdisjoint(spec_axes(x_p.spec)))):
+        return None
+    if (bias is not None and (bias_p := explicit_placement(jax.typeof(bias))) is not None
+            and (not col_set.isdisjoint(bias_p.spec.reduced | bias_p.spec.unreduced)
+                 or mesh_axes(spec_partitions(bias_p.spec, 1)[0]) not in ((), col_axes))):
+        return None
+    return col_axes
+
+
+def _can_split_prior(dtype: jnp.dtype, precision: PrecisionLike, wide: jnp.dtype) -> bool:
+    """Whether splitting `[lhs, t] @ [kernel; b]` into base GEMM + `plus_prior` epilogue preserves the
+    declared dot arithmetic (False when the declared algorithm accumulates narrower than `wide`, e.g.
+    `F16_F16_F16`, or permits imprecise accumulation)."""
+    algo = dot_arithmetic(effective_precision(precision), dtype, dtype)
+    return algo is None or (algo.accumulation_bits >= jnp.finfo(wide).bits and not algo.imprecise)
+
+
+def _col_spec(operand: jax.Array, col_axes: tuple[str, ...]) -> jax.sharding.PartitionSpec:
+    """Explicit placement of `operand` projected onto the column-sharded TP axes `col_axes`."""
+    placed = explicit_placement(jax.typeof(operand))
+    return jax.sharding.PartitionSpec() if placed is None else mapped_part(placed.spec, col_axes)
 
 
 def low_rank(lhs: jax.Array, kernel: jax.Array, a: jax.Array, b: jax.Array, scale,
              group_sizes: jax.Array | None = None, *, out_dtype, precision: PrecisionLike = None,
              interpret_on_cpu: bool = False) -> jax.Array:
-    """`lhs · kernel + scale · (lhs · a) · b`, LoRA's adapted product (Appendix C row 26, strategy (b)), for
-    both dense (`group_sizes=None`: `kernel [depth, width]`, `a [depth, rank]`, `b [rank, width]`) and
-    grouped MoE (`group_sizes [G]`: `kernel [G, depth, width]`, `a [G, depth, rank]`, `b [G, rank, width]`):
-    one template product over the extended depth via `gemm.joined_depths` (zero-copy `chained` walk when
-    Mosaic takes it, row 1304), forward and reverse, computing a frozen kernel's gradient only when
-    perturbed."""
+    """`lhs · kernel + scale · (lhs · a) · b`, LoRA's adapted product (ledger 1304), for both dense
+    (`group_sizes=None`: `kernel [depth, width]`, `a [depth, rank]`, `b [rank, width]`) and grouped MoE
+    (`group_sizes [G]`: `kernel [G, depth, width]`, `a [G, depth, rank]`, `b [G, rank, width]`): keeps the
+    base GEMM at aligned depth and fuses the base sum into the rank-wide adapter GEMM's store epilogue
+    (`plus_prior`) when declared dot arithmetic allows splitting (or keeps one joined contraction for
+    narrow-accumulator presets like `F16_F16_F16`), running per-shard on column-sharded Explicit TP."""
     refuse_recipe("an adapter's fused product (`gemm.low_rank`)", *kernel.shape[-2:])
-    return _low_rank(lhs, kernel, a, b, jnp.asarray(scale, jnp.float32),
-                     None if group_sizes is None else group_sizes.astype(jnp.int32), out_dtype, precision,
-                     interpret_on_cpu)
+    scale_f32 = jnp.asarray(scale, jnp.float32)
+    sizes = None if group_sizes is None else group_sizes.astype(jnp.int32)
+    compute_dt = jnp.dtype(lhs.dtype)
+    col_axes = () if sizes is not None else (column_sharding(lhs, kernel, a, b) or ())
+    return _low_rank(lhs, kernel, a, b, scale_f32, sizes, compute_dt, out_dtype, precision,
+                     interpret_on_cpu, col_axes)
+
+
+def plus_prior(acc: jax.Array, prior: jax.Array) -> jax.Array:
+    """Add base `prior` to GEMM accumulator `acc` in `acc.dtype` before one rounding."""
+    return acc + prior.astype(acc.dtype)
+
+
+def prior_hook(prior: jax.Array) -> Hook:
+    """Store epilogue adding row/column-aligned `prior` to a GEMM's accumulator (`plus_prior`)."""
+    return Hook(plus_prior, (Side(prior, ('rows', 'columns')),))
 
 
 def _rank_product(lhs: jax.Array, factor: jax.Array, scale: jax.Array, precision: PrecisionLike,
                   group_sizes: jax.Array | None = None) -> jax.Array:
-    """`scale · (lhs · factor)`, summed and kept in at least fp32 (dense or grouped by `group_sizes`): the
-    rank-wide operand an adapted product appends to its depth, rounded once to `lhs`'s dtype where it is
-    appended (`_extended`)."""
+    """`scale · (lhs · factor)`, summed and kept in at least fp32 (dense or grouped by `group_sizes`),
+    rounded once to `lhs`'s dtype where the adapter product reads it (`_extended`)."""
     wide = at_least_fp32(lhs.dtype)
     if group_sizes is None:
         summed = jnp.dot(lhs, factor.astype(lhs.dtype), precision=precision, preferred_element_type=wide)
@@ -90,32 +153,102 @@ def _rank_product(lhs: jax.Array, factor: jax.Array, scale: jax.Array, precision
     return scale.astype(wide) * summed
 
 
-def _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu):
-    """`low_rank`'s value and its appended operand `t`, in at least fp32: `[lhs | t] · [kernel ; b]`, `t`
-    rounded once to `lhs`'s dtype where it joins the depth (`gemm.joined_depths`)."""
-    t = _rank_product(lhs, a, scale, precision, group_sizes)
-    out = joined_depths(((lhs, kernel), (t.astype(lhs.dtype), b)), group_sizes, out_dtype=out_dtype,
-                        precision=precision, interpret_on_cpu=interpret_on_cpu)
+def _extended(lhs, kernel, a, b, scale, group_sizes, compute_dtype, out_dtype, precision, interpret_on_cpu,
+              col_axes: tuple[str, ...] = ()):
+    """`low_rank`'s value and its rank projection `t`, in at least fp32: base `lhs · kernel` at aligned
+    depth kept in `wide` with `t · b` adding it via `plus_prior` when `_can_split_prior` holds, or one joined
+    contraction `[lhs, t] @ [kernel; b]` when the declared dot arithmetic requires single accumulation. When
+    `col_axes` is non-empty, `t` runs once on the outer mesh and only the column-sharded base+adapter GEMMs
+    run inside `shard_map(col_axes)`."""
+    lhs_c = lhs.astype(compute_dtype)
+    wide = at_least_fp32(compute_dtype, out_dtype)
+    t = _rank_product(lhs_c, a, scale, precision, group_sizes)
+    t_c = t.astype(compute_dtype)
+
+    def combine(l_in, k_in, t_in, b_in):
+        if _can_split_prior(compute_dtype, precision, wide):
+            base = gemm(l_in, k_in.astype(compute_dtype), group_sizes, out_dtype=wide, precision=precision,
+                        summed_as=(out_dtype,), interpret_on_cpu=interpret_on_cpu)
+            return gemm(t_in, b_in.astype(compute_dtype), group_sizes, out_dtype=out_dtype,
+                        precision=precision, epilogue=prior_hook(base), interpret_on_cpu=interpret_on_cpu)
+        joined_lhs = jnp.concatenate([l_in, t_in], axis=-1)
+        joined_rhs = jnp.concatenate([k_in.astype(compute_dtype), b_in.astype(compute_dtype)], axis=-2)
+        return gemm(joined_lhs, joined_rhs, group_sizes, out_dtype=out_dtype, precision=precision,
+                    interpret_on_cpu=interpret_on_cpu)
+
+    if not col_axes:
+        return combine(lhs_c, kernel, t_c, b), t
+    col_part: str | tuple[str, ...] = col_axes[0] if len(col_axes) == 1 else col_axes
+    out_spec = jax.sharding.PartitionSpec(*(None,) * (lhs.ndim - 1), col_part)
+    with typed_mesh(kernel):
+        out = jax.shard_map(
+            combine,
+            in_specs=(_col_spec(lhs_c, col_axes), _col_spec(kernel, col_axes),
+                      _col_spec(t_c, col_axes), _col_spec(b, col_axes)),
+            out_specs=out_spec, axis_names=set(col_axes), check_vma=False,
+        )(lhs_c, kernel, t_c, b)
     return out, t
 
 
-def _gradients(precision, interpret_on_cpu, operands, t, live, cotangent) -> tuple:
+def _input_gradient(lhs, kernel, a, group_sizes, dy, scaled, compute_dtype, work, wide,
+                    precision, at_work, interpret_on_cpu, col_axes: tuple[str, ...]) -> jax.Array:
+    """`d_lhs` for `_gradients`, running the column-sharded base contraction inside `shard_map(col_axes)`
+    with one fp32 `psum` when `col_axes` is non-empty and fusing `plus_prior` into the rank projection."""
+    adapter_matrix = a.astype(compute_dtype)
+    split_lhs = _can_split_prior(work, at_work, wide)
+    held = None
+    if work == jnp.float16:
+        size, limits = jnp.abs(scaled), jnp.finfo(work)
+        held = jnp.all((size == 0) | ((size <= limits.max) & (size >= limits.tiny)))
+
+    def update_lhs(dtype):
+        p_ad = _kept(precision) if jnp.dtype(dtype).itemsize >= 4 else precision
+        if split_lhs:
+            return gemm(scaled.astype(dtype), adapter_matrix.astype(dtype), group_sizes,
+                        transpose_rhs=True, out_dtype=lhs.dtype, precision=p_ad,
+                        epilogue=prior_epilogue, interpret_on_cpu=interpret_on_cpu)
+        dy_w = replicated_over(dy, col_axes)[0] if col_axes else dy
+        k_w = replicated_over(kernel, col_axes)[0] if col_axes else kernel
+        j_lhs = jnp.concatenate([dy_w.astype(dtype), scaled.astype(dtype)], axis=-1)
+        j_rhs = jnp.concatenate([k_w.astype(compute_dtype).astype(dtype),
+                                 adapter_matrix.astype(dtype)], axis=-1)
+        return gemm(j_lhs, j_rhs, group_sizes, transpose_rhs=True, out_dtype=lhs.dtype,
+                    precision=p_ad, interpret_on_cpu=interpret_on_cpu)
+
+    if split_lhs:
+        kernel_w = kernel.astype(compute_dtype).astype(work)
+        if col_axes:
+            dy_p = explicit_placement(jax.typeof(dy))
+            assert dy_p is not None
+            out_sharding = jax.sharding.NamedSharding(
+                dy_p.mesh, jax.sharding.PartitionSpec(*spec_partitions(dy_p.spec, dy.ndim)[:-1], None))
+            d_lhs_base = partial_contraction(
+                lambda d_s, k_s: gemm(d_s, k_s, None, transpose_rhs=True, out_dtype=wide,
+                                      precision=at_work, summed_as=(compute_dtype,),
+                                      interpret_on_cpu=interpret_on_cpu),
+                (dy, kernel_w), summed=col_axes, out=out_sharding, requested=frozenset(), always=True,
+            )
+            assert d_lhs_base is not None
+        else:
+            d_lhs_base = gemm(dy, kernel_w, group_sizes, transpose_rhs=True, out_dtype=wide,
+                              precision=at_work, summed_as=(compute_dtype,),
+                              interpret_on_cpu=interpret_on_cpu)
+        prior_epilogue = prior_hook(d_lhs_base)
+    return (update_lhs(work) if held is None
+            else jax.lax.cond(held, lambda: update_lhs(work), lambda: update_lhs(wide)))
+
+
+def _gradients(compute_dtype, precision, interpret_on_cpu, col_axes, operands, t, live, cotangent) -> tuple:
     """The adapted product's first reverse order (`_launched`'s `pulled`): each live operand's cotangent
     (`live`, their positions), the others never formed (a frozen kernel's gradient never computed), `t` the
     forward's appended operand (`_extended`)."""
     lhs, kernel, a, b, scale, group_sizes = operands
+    lhs_c = lhs.astype(compute_dtype)
     wants_lhs, wants_kernel, wants_a, wants_b, wants_scale = (index in live for index in range(5))
-    # Every product takes the cotangent at its own precision where it is wider than the rows (an fp32
-    # output's of fp16 rows), the rows' dtype otherwise, as the plain product's input and kernel gradients
-    # do (`gemm._worked`): an fp32 cotangent past fp16's largest rounded to fp16 first would be inf.
-    work = jnp.promote_types(cotangent.dtype, lhs.dtype)
+    work = jnp.promote_types(cotangent.dtype, compute_dtype)
     dy = cotangent.astype(work)
-    wide = at_least_fp32(lhs.dtype)
-    # The cotangent of `t` before its scale, dy · bᵀ (b as the forward multiplied it, in the rows' dtype),
-    # summed wide, and after it: the scale taken before any product with it, as the adapter's own program
-    # takes it (a product near float32's largest that the scale brings back in range never overflows first).
-    matrix = b.astype(lhs.dtype).astype(work)
-    # A product of the cotangent's width at a precision fp32 operands take (`_kept`), where it is fp32's.
+    wide = at_least_fp32(compute_dtype)
+    matrix = b.astype(compute_dtype).astype(work)
     at_work = _kept(precision) if jnp.dtype(work).itemsize >= 4 else precision
     if group_sizes is None:
         through = xla_products.xla_dot(dy, matrix, transposed=True, precision=at_work,
@@ -125,69 +258,42 @@ def _gradients(precision, interpret_on_cpu, operands, t, live, cotangent) -> tup
                                               preferred_element_type=wide, transposed=True)
     scaled = scale.astype(wide) * through
     d_lhs = d_kernel = d_a = d_b = d_scale = None
-    # Narrow rows' products take narrow operands where no digit is lost (row 1304: fp32 operands at an exact
-    # precision made the factors' gradients the fused training's loss, growing with the rank);
-    # `held`, whether the scaled update's cotangent is a normal value of the narrow width or zero, else the
-    # input gradient's product of it takes the wide operands.
     narrow = jnp.dtype(work).itemsize < 4
-    held = None
-    if narrow and wants_lhs:
-        size, limits = jnp.abs(scaled), jnp.finfo(work)
-        held = jnp.all((size == 0) | ((size <= limits.max) & (size >= limits.tiny)))
     if wants_lhs:
-        # The matrices as the forward multiplied them, in the rows' dtype, joined with the cotangents at the
-        # cotangent's width; where the scaled update's cotangent (`scaled`, wide) is no normal value of that
-        # width but zero (past fp16's largest at 2**16 or below its least normal, bf16's top binade), at
-        # fp32, at a precision fp32 operands take (`_kept`): the narrow product is the fast one
-        # every call in range takes.
-        matrices = (kernel.astype(lhs.dtype), a.astype(lhs.dtype))
+        d_lhs = _input_gradient(lhs, kernel, a, group_sizes, dy, scaled, compute_dtype, work,
+                                wide, precision, at_work, interpret_on_cpu, col_axes)
 
-        def joined(dtype):
-            wide_operands = jnp.dtype(dtype).itemsize >= 4
-            return joined_depths(((dy.astype(dtype), matrices[0]), (scaled.astype(dtype), matrices[1])),
-                                 group_sizes, transpose_rhs=True, out_dtype=lhs.dtype,
-                                 precision=_kept(precision) if wide_operands else precision,
-                                 interpret_on_cpu=interpret_on_cpu)
-
-        d_lhs = (joined(work) if held is None
-                 else jax.lax.cond(held, lambda: joined(work), lambda: joined(wide)))
-
-    # A replicated operand's gradient inside a checked `shard_map` is each device's partial over the rows it
-    # holds, summed over the axes the rows vary over and the operand does not (`sharding.summed_to`), each
-    # partial kept wide until the sum is formed and rounded once to the operand's dtype.
     def formed_in(operand):
         summed = excess_axes(dy, operand) or excess_axes(lhs, operand)
         return jnp.promote_types(wide, operand.dtype) if summed else operand.dtype
 
+    def _unreduced_for(operand: jax.Array) -> frozenset[str]:
+        placed = explicit_placement(jax.typeof(operand))
+        return placed.spec.reduced if placed is not None else frozenset()
+
     if wants_kernel:
-        d_kernel = gemm_t(lhs.astype(work), dy, group_sizes, out_dtype=formed_in(kernel), precision=at_work,
-                          interpret_on_cpu=interpret_on_cpu)
+        d_kernel = gemm_t(lhs_c.astype(work), dy, group_sizes, out_dtype=formed_in(kernel),
+                          precision=at_work, unreduced=_unreduced_for(kernel),
+                          interpret_on_cpu=interpret_on_cpu, derived=True)
         d_kernel = d_kernel[0] if group_sizes is None else d_kernel
-    # The factors' gradients from `scaled` (the rank-wide product's cotangent) and from `t` as the forward
-    # multiplied it, rounded to the rows' dtype: `b`'s under narrow rows a narrow product summed in fp32 (the
-    # adapter apart's), else fp32 operands at a precision they take (`_kept`).
     kept = _kept(precision)
 
     def factor(left, right, dtype, at, operand):
+        unreduced = _unreduced_for(operand)
         if group_sizes is None:
-            return jnp.dot(left.T.astype(dtype), right.astype(dtype), precision=at,
-                           preferred_element_type=wide)
+            return xla_products.xla_dot(left.T.astype(dtype), right.astype(dtype), precision=at,
+                                        preferred_element_type=wide, unreduced=unreduced)
         return gemm_t(left.astype(dtype), right.astype(dtype), group_sizes,
-                      out_dtype=formed_in(operand), precision=at,
-                      interpret_on_cpu=interpret_on_cpu)
+                      out_dtype=formed_in(operand), precision=at, unreduced=unreduced,
+                      interpret_on_cpu=interpret_on_cpu, derived=True)
 
     if wants_a:
-        # fp32 operands whatever the rows' width: `scaled` rounded to the rows'
-        # dtype loses a cancellation its fp32 sum keeps, and a sum split into narrow terms rounds each term's
-        # sum apart, off the one fp32 sum at a bf16 tie (row 1304's review).
-        d_a = factor(lhs, scaled, wide, kept, a)
+        d_a = factor(lhs_c, scaled, wide, kept, a)
     if wants_b:
-        # `t` holds the scale already: tᵀ · dy is the factor's gradient whole; `t` in the rows' dtype is the
-        # operand the forward multiplied, in range wherever that product was.
-        rank = t.astype(lhs.dtype)
+        rank = t.astype(compute_dtype)
         d_b = factor(rank, dy, work, precision, b) if narrow else factor(rank, dy, wide, kept, b)
     if wants_scale:
-        d_scale = jnp.sum(through * _rank_product(lhs, a, jnp.ones((), wide), precision, group_sizes))
+        d_scale = jnp.sum(through * _rank_product(lhs_c, a, jnp.ones((), wide), precision, group_sizes))
     gradients = tuple(None if d is None else summed_to(d, operand).astype(operand.dtype) for d, operand in
                       zip((d_kernel, d_a, d_b, d_scale), (kernel, a, b, scale), strict=True))
     d_lhs, gradients = with_gradients_formed(d_lhs, gradients)
@@ -211,36 +317,55 @@ def _kept(precision: PrecisionLike) -> PrecisionLike:
     return EXACT_FLOAT32 if narrow else precision
 
 
-def _low_rank(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu):
-    return _launched(jnp.dtype(out_dtype), precision, interpret_on_cpu)(lhs, kernel, a, b, scale, group_sizes)
+def _low_rank(lhs, kernel, a, b, scale, group_sizes, compute_dtype, out_dtype, precision, interpret_on_cpu,
+              col_axes: tuple[str, ...] = ()):
+    return _launched(jnp.dtype(compute_dtype), jnp.dtype(out_dtype), precision, interpret_on_cpu, col_axes)(
+        lhs, kernel, a, b, scale, group_sizes)
 
 
 @functools.cache
-def _launched(out_dtype, precision: PrecisionLike, interpret_on_cpu: bool):
+def _launched(compute_dtype, out_dtype, precision: PrecisionLike, interpret_on_cpu: bool,
+              col_axes: tuple[str, ...] = ()):
     """The adapted product at its statics, bound by its meaning (`derivatives.bind`'s launch): its value the
     fused launch's (`_extended`), its first reverse order its own (`_gradients`, reading the forward's `t`),
     every other derivative, forward mode's among them (a target's JVP through an adapted layer), XLA's of its
-    meaning, the same joined product in JAX's arithmetic."""
+    meaning, matching the declared dot arithmetic."""
     def value(lhs, kernel, a, b, scale, group_sizes):
-        return _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu)[0]
+        return _extended(lhs, kernel, a, b, scale, group_sizes, compute_dtype, out_dtype, precision,
+                         interpret_on_cpu, col_axes)[0]
 
     def forward(lhs, kernel, a, b, scale, group_sizes):
-        return _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu)
+        return _extended(lhs, kernel, a, b, scale, group_sizes, compute_dtype, out_dtype, precision,
+                         interpret_on_cpu, col_axes)
 
     def pulled(saved, operands, cotangent, live):
-        return _gradients(precision, interpret_on_cpu, operands, saved, live, cotangent)
+        return _gradients(compute_dtype, precision, interpret_on_cpu, col_axes, operands, saved, live,
+                          cotangent)
 
     def meaning(lhs, kernel, a, b, scale, group_sizes):
-        wide = at_least_fp32(lhs.dtype)
-        t = _rank_product(lhs, a, scale, precision, group_sizes)
-        rows = jnp.concatenate([lhs, t.astype(lhs.dtype)], axis=-1)
-        matrix = jnp.concatenate([kernel.astype(lhs.dtype), b.astype(lhs.dtype)], axis=-2)
+        lhs_c = lhs.astype(compute_dtype)
+        wide = at_least_fp32(compute_dtype)
+        t = _rank_product(lhs_c, a, scale, precision, group_sizes)
+        if _can_split_prior(compute_dtype, precision, wide):
+            if group_sizes is None:
+                base = jnp.dot(lhs_c, kernel.astype(compute_dtype), precision=precision,
+                               preferred_element_type=wide)
+                delta = jnp.dot(t.astype(compute_dtype), b.astype(compute_dtype), precision=precision,
+                                preferred_element_type=wide)
+            else:
+                base = xla_products.xla_ragged_dot(lhs_c, kernel.astype(compute_dtype), group_sizes,
+                                                   precision=precision, preferred_element_type=wide)
+                delta = xla_products.xla_ragged_dot(t.astype(compute_dtype), b.astype(compute_dtype),
+                                                    group_sizes, precision=precision,
+                                                    preferred_element_type=wide)
+            return (base + delta).astype(out_dtype)
+        joined_lhs = jnp.concatenate([lhs_c, t.astype(compute_dtype)], axis=-1)
+        joined_rhs = jnp.concatenate([kernel.astype(compute_dtype), b.astype(compute_dtype)], axis=-2)
         if group_sizes is None:
-            out = jnp.dot(rows, matrix, precision=precision, preferred_element_type=wide)
-        else:
-            out = xla_products.xla_ragged_dot(rows, matrix, group_sizes, precision=precision,
-                                              preferred_element_type=wide)
-        return out.astype(out_dtype)
+            return xla_products.xla_dot(joined_lhs, joined_rhs, precision=precision,
+                                        preferred_element_type=wide).astype(out_dtype)
+        return xla_products.xla_ragged_dot(joined_lhs, joined_rhs, group_sizes, precision=precision,
+                                           preferred_element_type=wide).astype(out_dtype)
 
     return bind(Statement("test_an_adapted_product_holds_every_reverse_order", meaning=meaning),
                 Realization(value, launch=True, forward=forward, pulled=pulled))

@@ -957,9 +957,16 @@ def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_
     complete = (windows.live[:, None] & (ends[:, None] <= slots + 1)
                 & (windows.document[:, None] == docs[..., None]))
     expected = jnp.max(jnp.where(complete, ends[:, None], 0), axis=-1)
-    found = _tail_starts(windows, ends, docs, jnp.broadcast_to(jnp.arange(1, length + 1), docs.shape))
+    places = jnp.broadcast_to(jnp.arange(1, length + 1), docs.shape)
+    found = _tail_starts(windows, ends, docs, places)
     assert np.asarray(expected).any(), expected
     np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+    from dew.nn.programs import equations
+
+    traced = jax.make_jaxpr(_tail_starts)(windows, ends, docs, places).jaxpr
+    scans = [eqn for eqn in equations(traced)
+             if eqn.primitive.name == "scan" and eqn.params.get("length") == ends.shape[1].bit_length()]
+    assert len(scans) == 2 and all(eqn.params.get("unroll") == 1 for eqn in scans), scans
 
 
 @pytest.mark.parametrize("length", [32768, 131072])
@@ -1097,7 +1104,7 @@ def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_sha
                                     "one row's entries along sequence"])
 def test_a_top_k_mask_of_scores_split_by_rows_and_queries_keeps_both_on_their_devices(layout):
     """`top_k_keys` of scores whose queries an Explicit sequence axis splits, alone or beside rows an Explicit
-    data axis splits (row 21505), traced with no mesh set (its rows mapped by `sparse_selection._rows_held`,
+    data axis splits (row 21505), traced with no mesh set (its rows mapped by `sharding.row_shards`,
     every leading dimension named): each device searches its own rows and queries, the mask placed as the
     scores are, the scores and the keep mask never gathered over the queries, and the unplaced call's bit for
     bit; and one row of entries `[T]` the sequence axis splits, its k chosen among them all, never each
@@ -1131,7 +1138,7 @@ def test_a_top_k_mask_of_scores_split_by_rows_and_queries_keeps_both_on_their_de
 @pytest.mark.parametrize("layout", ["scores along data beside a keep along tensor", "heads along tensor"])
 def test_a_top_k_mask_within_an_active_mesh_lays_its_operands_alike_and_keeps_every_leading_split(layout):
     """Row 21519: `top_k_keys` within an active Explicit mesh of data and tensor (`jax.set_mesh`), as outside
-    one (`sparse_selection._rows_held`): scores `[B, Q, T]` whose rows data splits beside a keep whose rows
+    one (`sharding.row_shards`): scores `[B, Q, T]` whose rows data splits beside a keep whose rows
     tensor splits, laid alike at the scores' split (the first splitting them), or scores `[B, Q, H, T]` whose
     rows data splits and heads tensor splits: each device searches its own rows and heads, the mask placed
     as the scores are, and the unplaced call's bit for bit."""

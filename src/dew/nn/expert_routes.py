@@ -21,13 +21,13 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
 from dew._records import scoped
-from dew.mesh import logical_spec, mesh_axes, spec_axes
+from dew.mesh import STAGE_AXIS, logical_spec, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
 from .kernels.combined import Combined, summed_routes, weighted
-from .kernels.routed import gather_dot, routed_kernel, routes_summed
-from .precision import at_least_fp32, widened
+from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
+from .precision import at_least_fp32, rounded_operand, widened
 from .sharding import checked, explicit_placement, mapped_part, spec_partitions, varying, with_partitions
 
 
@@ -36,10 +36,20 @@ def _permutation(*, padded: bool):
     direction, named by the row count and filled with zero."""
     mode = "fill" if padded else "promise_in_bounds"
 
+    def meaning(x, permutation, inverse):
+        del inverse
+        if not x.shape[0]:
+            return jnp.zeros((*permutation.shape, *x.shape[1:]), x.dtype)
+        return x.at[permutation].get(mode=mode, fill_value=0, wrap_negative_indices=False)
+
     def rows(x, permutation, inverse):
         del inverse
         if not x.shape[0]:
             return jnp.zeros((*permutation.shape, *x.shape[1:]), x.dtype)
+        if padded and x.ndim == 2 and x.shape[1] > 0 and permutation.ndim == 1 and permutation.shape[0] > 0:
+            table = permutation[:, None]
+            if routed_kernel(x, table) == 'rime':
+                return gather_sum(x, table)
         return x.at[permutation].get(mode=mode, fill_value=0, wrap_negative_indices=False)
 
     def pulled(saved, operands, cotangent, live):
@@ -47,7 +57,7 @@ def _permutation(*, padded: bool):
         return tuple(rows(cotangent, operands[2], operands[1]) if index == 0
                      else zero_from_primal(operands[index]) for index in live)
 
-    return bind(Statement("test_an_expert_permutation_holds_every_order", meaning=rows),
+    return bind(Statement("test_an_expert_permutation_holds_every_order", meaning=meaning),
                 Realization(rows, pulled=pulled))
 
 
@@ -301,6 +311,18 @@ def _slot_sums(projected: jax.Array, weights: jax.Array, rows: jax.Array, table:
     return _slot_summed(projected, weights, rows, table)
 
 
+def _slot_sums_value(projected: jax.Array, weights: jax.Array, rows: jax.Array, table: jax.Array
+                     ) -> jax.Array:
+    """`_slot_sums`' value: delegates to `rime.gather_row` (`gather_sum`, whose built-in bounds check drops
+    sentinel slots >= `projected.shape[0]` without copying a zero row) when `ROUTED` chooses `'rime'`."""
+    del rows
+    slot_weights = jnp.append(weights, jnp.zeros((), weights.dtype))[table]
+    if routed_kernel(projected, table, slot_weights, output=projected.dtype) == 'rime':
+        return gather_sum(projected, table, slot_weights, dtype=projected.dtype)
+    held = jnp.concatenate([projected, jnp.zeros((1, projected.shape[-1]), projected.dtype)])
+    return weighted(held, table, slot_weights)
+
+
 def _slot_sums_meaning(projected: jax.Array, weights: jax.Array, rows: jax.Array, table: jax.Array
                        ) -> jax.Array:
     """`_slot_sums`' meaning: the table's slots' rows weighed and summed, a place past the slots none."""
@@ -328,10 +350,16 @@ def _slot_sums_pulled(saved, operands, cotangent, live) -> tuple:
 
 
 _slot_summed = bind(Statement("test_an_exchanges_slot_sums_hold_every_order", meaning=_slot_sums_meaning),
-                    Realization(_slot_sums_meaning, pulled=_slot_sums_pulled))
+                    Realization(_slot_sums_value, pulled=_slot_sums_pulled))
 
 
-class Gathered(NamedTuple):
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=("tokens", "rows", "slots", "scales", "by_token", "weights"),
+    meta_fields=("token_dtype",),
+)
+@dataclasses.dataclass(frozen=True)
+class Gathered:
     """Expert-sorted rows read where they lie: row `i` is `tokens[rows[i]]`, slot `slots[i]`, times
     `scales[i]` where a dispatch scales its input (Llama 4's `scale_inputs`: each slot's routing weight)
     (`_sorted_locally`'s slots, for a project that takes them: `expert_dispatch`'s `gathered_project`). The
@@ -345,7 +373,8 @@ class Gathered(NamedTuple):
     token's rows (the gather's inverse), where the dispatch states it: the rows' cotangent read at them and
     summed back into each token wide (`gemm.gemm`'s `gathered`, `routed.routes_summed`), no scatter of its
     routes' rows into it (row 16705). `weights` are the rows' routing weights where the projection takes them
-    into its hidden rows (`WeighsHidden`)."""
+    into its hidden rows (`WeighsHidden`). `token_dtype`, when set, records the original narrow token dtype
+    after `expert_shares._widened` widens `tokens` for fp32 gradient reduction across shards."""
 
     tokens: jax.Array
     rows: jax.Array
@@ -353,6 +382,7 @@ class Gathered(NamedTuple):
     scales: jax.Array | None = None
     by_token: jax.Array | None = None
     weights: jax.Array | None = None
+    token_dtype: jnp.dtype | None = None
 
 
 @runtime_checkable
@@ -381,13 +411,19 @@ def weighed_by(project: Callable, weights: jax.Array) -> tuple[jax.Array | None,
 
 
 def gathered(x: jax.Array | Gathered) -> jax.Array:
-    """`x`'s rows, gathered where they are `Gathered`, each times its scale in the tokens' dtype."""
+    """`x`'s rows, gathered where they are `Gathered`, each times its scale rounded in the original token
+    dtype (preserving straight-through fp32 gradients when widened for sharded reduction)."""
     if not isinstance(x, Gathered):
         return x
     # Rows stating each token's routes (`Gathered.by_token`) gathered with their reverse (`_routes`): no
     # scatter of the rows' cotangent into the tokens.
     rows = x.tokens[x.rows] if x.by_token is None else _routes(x.tokens, x.rows, x.by_token)
-    return rows if x.scales is None else rows * x.scales[:, None].astype(rows.dtype)
+    if x.scales is None:
+        return rows
+    orig_dt = jnp.dtype(rows.dtype) if x.token_dtype is None else x.token_dtype
+    scales = x.scales if jnp.can_cast(x.scales.dtype, orig_dt) else rounded_operand(x.scales, orig_dt)
+    scaled = rows * scales[:, None].astype(rows.dtype)
+    return scaled if jnp.can_cast(scaled.dtype, orig_dt) else rounded_operand(scaled, orig_dt)
 
 
 def _whole_rows(x: jax.Array | Gathered | formats.MxFp8, compute: Dtype) -> jax.Array:
@@ -406,7 +442,7 @@ def _rows_at(x: jax.Array | Gathered | formats.MxFp8, order: jax.Array, slots: j
         return Gathered(x, order, slots, by_token=placed[:, None])
     return Gathered(x.tokens, x.rows[order], slots, None if x.scales is None else x.scales[order],
                     None if x.by_token is None else placed[x.by_token],
-                    None if x.weights is None else x.weights[order])
+                    None if x.weights is None else x.weights[order], token_dtype=x.token_dtype)
 
 
 def expert_axes(experts: int, mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None
@@ -458,6 +494,39 @@ def exchanged() -> tuple[str, ...]:
     """The mesh axes the expert exchange tracing runs over (`expert_axes`), none outside one: what
     `dew.nn.moe`'s map of it binds (`_cache.EXCHANGED`)."""
     return _cache.EXCHANGED.value
+
+
+def rows_split() -> tuple[str, ...]:
+    """The mesh axes the expert dispatch tracing splits the routed rows over, none outside one: what
+    `dew.nn.moe`'s map binds (`_cache.ROWS_SPLIT`)."""
+    return _cache.ROWS_SPLIT.value
+
+
+def rows_over() -> tuple[str, ...]:
+    """The manual mesh axes an expert's routed rows lie split over where a product of them is traced, over
+    which a statistic of its rows is one, as a Dense's over its batch: those an enclosing map splits the rows
+    over (`row_placement`'s varying ones, a checked map's exactly), then those the dispatch's own map splits
+    them over, in its order (`rows_split`); neither a pipeline's stage, whose devices run other layers, nor
+    the exchange's (`exchanged`), whose devices hold other experts (row 21633)."""
+    split = rows_split()
+    outer = tuple(axis for axis in row_placement().varying if axis not in split)
+    return tuple(axis for axis in (*outer, *split) if axis != STAGE_AXIS and axis not in exchanged())
+
+
+def row_order(spec: jax.sharding.PartitionSpec, shape: tuple[int, ...],
+              mesh: jax.sharding.AbstractMesh) -> tuple[str, ...] | None:
+    """The mesh axes `spec` splits routed positions of `shape` over, in the order whose devices' row-major
+    index orders their slices of the positions' row-major order, where each device's slice is one run of it:
+    no dimension before the outermost split one holds more than one position, and none after the innermost
+    one is split. None where a slice is several runs (a sequence split under several batch rows each device
+    holds)."""
+    axes = [mesh_axes(entry) for entry in spec_partitions(spec, len(shape))]
+    held = [size // math.prod(mesh.shape[axis] for axis in each)
+            for size, each in zip(shape, axes, strict=True)]
+    runs = any(all(held[at] == 1 for at in range(outer))
+               and all(held[at] == shape[at] for at in range(outer + 1, len(shape)))
+               for outer in range(len(shape)))
+    return tuple(axis for each in axes for axis in each) if runs else None
 
 
 class RowPlacement(NamedTuple):
@@ -516,6 +585,52 @@ def with_row_axes(varying: Iterable[str] = (), *, replicated: Iterable[str] = ()
         return
     with scoped(_ROW_PLACEMENT, merged):
         yield
+
+
+@contextlib.contextmanager
+def rows_placed(positions: jax.sharding.PartitionSpec) -> Iterator[None]:
+    """Within the block, the placement over the manual axes of the map enclosing it of every expert layer's
+    routed positions (its input's leading dimensions: `P("data", "sequence")` for rows `[batch, sequence,
+    width]` a map splits so), as the map's `in_specs` lay its input, an entry past them unread: what a
+    quantization rule tiling each expert's rows in their positions' order reads (`global_positions`), which a
+    map that splits the positions into several runs a device states, as it alone knows them (row 21633). A
+    context JAX keys its traces on (`_cache.ROWS_PLACED`): a step traced under one placement, or none, is
+    traced again under another."""
+    with _cache.ROWS_PLACED(new_value=positions):
+        yield
+
+
+def global_positions(shape: tuple[int, ...], varying: tuple[str, ...]) -> jax.Array:
+    """Each routed position's place (`shape`, the positions an enclosing map varying over `varying` hands this
+    device) in the row-major order of every position of the map's (int32 `shape`): as its stated placement
+    lays them (`rows_placed`); stated none, where one axis splits them and every dimension but the last holds
+    one position here, its devices in their order, each one run of the positions whichever dimension it
+    splits; their own order where no axis does. Refused where the map splits them otherwise and states
+    nothing: the order its devices' runs stand in is no device order's (row 21633)."""
+    from dew.mesh import LayoutRefused
+
+    split = tuple(axis for axis in varying if axis != STAGE_AXIS)
+    held, stated = math.prod(shape), _cache.ROWS_PLACED.value
+    if stated is None:
+        if not split:
+            return jnp.arange(held, dtype=jnp.int32).reshape(shape)
+        if len(split) == 1 and all(size == 1 for size in shape[:-1]):
+            first = jax.lax.axis_index(split[0]) * held
+            return (first + jnp.arange(held, dtype=jnp.int32)).reshape(shape)
+        raise LayoutRefused(f"a quantization rule tiles each expert's rows in their positions' order, and an "
+                            f"enclosing map splits the positions {shape} over {split}, in an order no device "
+                            "order tells: state it, dew.nn.moe.rows_placed(P(...)) as the map's in_specs lay "
+                            "them")
+    sizes = jax.sharding.get_abstract_mesh().shape
+    places = jnp.zeros((), jnp.int32)
+    entries = spec_partitions(stated, len(shape))[:len(shape)]
+    for at, (size, entry) in enumerate(zip(shape, entries, strict=True)):
+        axes = mesh_axes(entry)
+        start = jax.lax.axis_index(axes) * size if axes else 0
+        coordinate = (start + jnp.arange(size, dtype=jnp.int32)).reshape(
+            [size if each == at else 1 for each in range(len(shape))])
+        places = places * size * math.prod(sizes[axis] for axis in axes) + coordinate
+    return jnp.broadcast_to(places, shape).astype(jnp.int32)
 
 
 class RowRun(NamedTuple):

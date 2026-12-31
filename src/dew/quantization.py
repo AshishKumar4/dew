@@ -183,7 +183,8 @@ class Quantization:
 
     The first rule whose regex fully matches a module's `/`-joined scope path
     wins. `'.*mlp.*'` quantizes the feed-forward blocks and leaves attention
-    in fp32; the default quantizes every matmul of the wrapped methods."""
+    in fp32; the default quantizes every matmul of the wrapped methods, each expert's of a mixture among
+    them, as a Dense's of its rows and matrix (`dew.nn.expert_rules`)."""
     calibration: str = "absmax"
     """The weight calibration method, in the form Qwix parses (`absmax,0.8`,
     for example). Dew keeps no copy of its grammar: Qwix refuses a method it
@@ -872,18 +873,10 @@ def packed_values(matrix: PackedBank) -> jax.Array:
     product rounded once, a subnormal among them and an overflow an infinity (`float_bits.owed_product`). The
     one decode of a packed matrix's values, a Linear's applied kernel's (`LinearProducts.applied_kernel`, row
     11740) and an export's (`decoded_packed`)."""
-    from dew.nn.float_bits import owed_product
-    from dew.nn.kernels.bits import NVFP4_OWED
     from dew.nn.kernels.formats import NvFp4
 
-    if not isinstance(matrix, NvFp4):
-        return matrix.admitted().decoded(jnp.float32)
-    # Its words read once the format admits them (`NvFp4.admitted`), an export's and a Linear's alike.
-    # A tensor scale one a matrix, or one a column (`NvFp4.columned`), against its values' [..., depth,
-    # width].
-    scale = jnp.asarray(matrix.scale, jnp.float32)
-    scale = scale[..., None, :] if matrix.columned else scale[..., None, None]
-    return owed_product(matrix.admitted().decoded(), scale, round(math.log2(NVFP4_OWED)))
+    # Its words read once the format admits them, an export's and a Linear's alike (`NvFp4.values`).
+    return matrix.values() if isinstance(matrix, NvFp4) else matrix.admitted().decoded(jnp.float32)
 
 
 def decoded_packed(variables: Variables) -> Variables:
@@ -2146,18 +2139,6 @@ def _providers() -> tuple[type, type]:
             each call (`dew.nn.qwix_rules._stack`)."""
             return ()
 
-        def ragged_dot(self, lhs, rhs, group_sizes, precision=None, preferred_element_type=None,
-                       group_offset=None, *, out_sharding=None):
-            # Qwix 0.1.8's takes no output sharding (qwix/_src/providers/qt.py:201-208), which a ragged
-            # product on a mesh with Explicit axes names (`grouped_matmul.ragged_placement`): a product no
-            # rule quantizes passes it to JAX's own, and a quantized one is constrained to it.
-            if not self._matched("ragged_dot"):
-                return jax.lax.ragged_dot(lhs, rhs, group_sizes, precision=precision,
-                                          preferred_element_type=preferred_element_type,
-                                          group_offset=group_offset, out_sharding=out_sharding)
-            out = super().ragged_dot(lhs, rhs, group_sizes, precision, preferred_element_type, group_offset)
-            return _honoured(out, None, out_sharding)
-
     return QtProvider, _serving_provider()
 
 
@@ -2267,7 +2248,7 @@ def _rules(spec: Quantization, training: bool) -> list:
             "bwd_qtype": None if spec.bwd_qtype is None else _qtype(spec.bwd_qtype),
             "bwd_stochastic_rounding": spec.bwd_stochastic_rounding}
     if spec.weight_only:
-        fields["op_names"] = ("dot_general", "einsum", "dot")
+        fields["op_names"] = ("dot_general", "einsum", "dot", "ragged_dot")
     return [rule(module_path=pattern, weight_qtype=_qtype(spec.dtype),
                  act_qtype=None if spec.weight_only else _qtype(spec.dtype),
                  tile_size=spec.tile_size, weight_calibration_method=spec.calibration, **fields)

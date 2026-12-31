@@ -720,10 +720,10 @@ def upstream_precision(dtype) -> bool:
 def _port_precision(case) -> bool:
     """Whether the run's declaration admits a port's products for a call of `case.dtype`, or Rime's chunked
     launches', which multiply as the upstream does (16-bit operands whole into fp32 sums, fp32 ones in TF32)
-    (`upstream_precision`). Off a CUDA GPU (`cuda_at_least(8, 0)`) the port's kernels interpret and Rime's
-    launches lower to their meaning, their products exact under any declaration (`fla_gdn._dot`'s `exact`:
-    an fp32 product summed in float64 and rounded once)."""
-    return not cuda_at_least(8, 0) or upstream_precision(case.dtype)
+    (`upstream_precision`). Off a CUDA GPU (`generation.rime_at_least(8, 0)`) the port's kernels interpret
+    and Rime's launches lower to their meaning, their products exact under any declaration (`fla_gdn._dot`'s
+    `exact`: an fp32 product summed in float64 and rounded once)."""
+    return not generation.rime_at_least(8, 0) or upstream_precision(case.dtype)
 
 _PORT_PRECISION = ("a product precision the run declares that the port's products, or Rime's chunked "
                    "launches', do not compute: above the default for fp32 operands, whose products they take "

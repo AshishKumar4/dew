@@ -46,7 +46,7 @@ from dew.objectives.rl import (
 from dew.objectives.rl.rollout import Reward
 from dew.sampling import Sampling
 from dew.state import TrainState
-from dew.training import Checkpoints, Layout, Rollout, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, Rollout, Trainer
 
 
 @dataclasses.dataclass(frozen=True)
@@ -160,7 +160,7 @@ class Recipe:
                 objective,
                 self.optimizer,
                 key=jax.random.fold_in(self.key, index),
-                advanced=TrainerAdvanced(layout=self.layout, rollout=rollout),
+                layout=self.layout, rollout=rollout,
                 checkpoints=Checkpoints(f"{self.directory}/{stage.name}"),
             )
             print(f"Stage {index + 1}/{len(self.stages)}: {stage.name} "

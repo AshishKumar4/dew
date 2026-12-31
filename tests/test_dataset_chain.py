@@ -3,6 +3,7 @@
 import collections
 import contextlib
 import dataclasses
+import hashlib
 import itertools
 from dataclasses import dataclass
 from pathlib import Path
@@ -718,6 +719,132 @@ def test_a_repeated_concatenation_reads_its_shuffled_member_on_where_a_cut_or_a_
     assert len(member) == 3 * size and len(set(passes)) == 3, read
 
 
+def test_a_repeated_pack_past_a_shuffle_reads_on_past_an_empty_pass_a_later_pack_fills():
+    """Shuffled indexed documents packed into windows of 16 tokens, filtered of every window whose documents
+    some window of the first pass holds together, repeated endlessly: the first pass is empty, and the next,
+    packing its own pass's order of the documents, groups some otherwise, which the repeat reads on to (row
+    21596's review: a pack groups its documents in their order, so a filter past it may drop every window
+    of a pass and keep a later one's)."""
+    lengths = [4 + index % 5 for index in range(16)]
+    packed = Memory([{"text": np.full(length, 10 + index, np.int32)}
+                     for index, length in enumerate(lengths)]).shuffle(seed=3).pack(16, fields=("text",))
+
+    def held(batch) -> tuple[frozenset[int], int]:
+        tokens = [int(each) for each in np.asarray(batch["text"])[0] if 10 <= int(each) < 26]
+        return frozenset(tokens), len(tokens)
+
+    def read(chain: Pipeline, count: int) -> list[tuple[frozenset[int], int]]:
+        data = compile(chain.repeat().batch(1), read="indexed", seed=0, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            return [held(batch) for batch in itertools.islice(stream, count)]
+
+    # The first two passes' windows, each pass all the documents' tokens.
+    passes: list[set[frozenset[int]]] = [set(), set()]
+    tokens = 0
+    for documents, count in read(packed, 64):
+        if tokens < 2 * sum(lengths):
+            passes[tokens // sum(lengths)].add(documents)
+        tokens += count
+    first, later = passes
+    assert later - first, passes
+    named = hashlib.sha256(repr(sorted(map(sorted, first))).encode()).hexdigest()[:12]
+    kept = packed.filter(lambda row: held({"text": np.asarray(row["text"])[None]})[0] not in first,
+                         reason="first", identity=f"other-than-{named}@1")
+    ((documents, _),) = read(kept, 1)
+    assert documents in later - first, (documents, passes)
+
+
+def test_a_repeated_batched_expansion_past_a_shuffle_reads_on_past_a_pass_whose_groups_it_empties():
+    """Shuffled indexed rows read two at a time by a batched expansion (`flat_map(batched=True)`), which
+    makes one row of a pair no group of the first pass held and none of one it did, repeated endlessly: the
+    first pass makes none, and the next, grouping its own pass's order of the rows, makes some, which the
+    repeat reads on to (row 21596's review: the expansion's groups are its rows' order's, so one may make
+    none of a pass's and some of a later one's)."""
+    rows = Memory([{"i": np.int64(index)} for index in range(8)]).shuffle(seed=3)
+
+    def read(banned: frozenset[frozenset[int]], count: int) -> list[frozenset[int]]:
+        named = hashlib.sha256(repr(sorted(map(sorted, banned))).encode()).hexdigest()[:12]
+
+        def paired(columns: dict) -> dict:
+            pair = frozenset(int(each) for each in columns["i"])
+            return {"i": [] if pair in banned else [sum(int(each) << (8 * at) for at, each in
+                                                          enumerate(sorted(pair)))]}
+
+        chain = rows.flat_map(paired, batched=True, batch_size=2, identity=f"paired-{named}@1")
+        data = compile(chain.repeat().batch(1), read="indexed", seed=0, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            return [frozenset({int(value) & 0xFF, int(value) >> 8})
+                    for value in (_held(batch)[0] for batch in itertools.islice(stream, count))]
+
+    held = read(frozenset(), 8)
+    first, later = set(held[:4]), set(held[4:])
+    assert later - first, held
+    assert read(frozenset(first), 1)[0] in later - first, held
+
+
+def test_an_endless_join_whose_shuffled_member_is_cut_to_none_is_refused_at_its_first_empty_pass():
+    """A concatenation of shuffled indexed rows cut to none and an expansion filtered of every row, filtered
+    past the join and repeated endlessly: no pass holds a row, whatever order the shuffle reads the rows in,
+    so every pass is as empty as the first, and the repeat refuses it there (row 21617: the shuffle's order,
+    read past the cut to none as other rows each pass, left the repeat uncertain, and the read went on for
+    ever)."""
+    shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3).take(0)
+    halved = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(
+        _halves, identity="halves@1").filter(lambda row: False, reason="none", identity="none@1")
+    joined = concat([shuffled, halved]).filter(lambda row: True, reason="valid", identity="valid@1")
+    data = compile(joined.repeat().batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream, pytest.raises(ValueError):
+        next(stream)
+
+
+def test_a_repeated_native_step_past_a_cut_to_none_reads_on_past_an_empty_pass_its_shuffle_fills():
+    """Shuffled indexed rows cut to none, then a Grain step of the program's own that makes rows of its own
+    whatever it reads, shuffling them itself (`Pipeline.grain`), cut to their first and filtered of the first
+    pass's row, repeated endlessly: the first pass is empty, and a later one, reading the native step's rows
+    on their next pass, keeps another, which the repeat reads on to (row 21617's review: the cut to none was
+    read as leaving every pass past it empty, the native step's rows among them, and the repeat refused the
+    read at its first empty pass)."""
+    import grain.python as pygrain
+
+    def made(rows):
+        own = pygrain.MapDataset.source([{"i": np.int64(100 + index)} for index in range(8)]).shuffle(seed=5)
+        return own if isinstance(rows, pygrain.MapDataset) else own.to_iter_dataset()
+
+    def read(dropped: int | None, count: int) -> list[int]:
+        chain = (Memory([{"i": np.int64(index)} for index in range(8)]).shuffle(seed=3).take(0)
+                 .grain(made, identity="made@1").take(1))
+        if dropped is not None:
+            chain = chain.filter(lambda row: int(row["i"]) != dropped, reason="first",
+                                 identity=f"other-than-{dropped}@1")
+        data = compile(chain.repeat().batch(1), read="indexed", seed=0, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            return [_held(batch)[0] for batch in itertools.islice(stream, count)]
+
+    passes = read(None, 8)
+    later = [row for row in passes[1:] if row != passes[0]]
+    assert later and read(passes[0], 1) == later[:1], passes
+
+
+@pytest.mark.parametrize("repeat", ["written", "unwritten"])
+def test_an_endless_join_dropping_every_row_before_its_cut_is_refused_at_its_first_empty_pass(repeat):
+    """A concatenation of shuffled indexed rows and an expansion, which streams, each filtered of every row,
+    cut to its first row and repeated endlessly, its repeat written or the training read's own: every pass
+    drops the same rows before the cut, whatever order the shuffle reads them in, so every pass is as empty
+    as the first, and the repeat refuses it there (row 21596: the member's shuffle and filter, read with the
+    cut past the join, left the repeat uncertain, and the read went on for ever past its empty passes)."""
+    def none(chain: Pipeline) -> Pipeline:
+        return chain.filter(lambda row: False, reason="none", identity="none@1")
+
+    shuffled = none(Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3))
+    halved = none(Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(
+        _halves, identity="halves@1"))
+    joined = concat([shuffled, halved]).take(1)
+    chain = joined.repeat() if repeat == "written" else joined
+    data = compile(chain.batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream, pytest.raises(ValueError):
+        next(stream)
+
+
 def test_an_endless_stream_whose_window_shuffle_a_cut_follows_is_refused_at_its_first_empty_pass():
     """A stream (an expansion) shuffled in a window, cut to its first row and filtered of every row, repeated
     endlessly: its window draws each pass as it drew the first, and no step under it reads the indexed rows'
@@ -731,10 +858,99 @@ def test_an_endless_stream_whose_window_shuffle_a_cut_follows_is_refused_at_its_
         next(stream)
 
 
+@pytest.mark.parametrize("filtered", ["after", "within", "within_unwritten"])
+def test_a_repeated_join_reads_on_past_an_empty_pass_its_shuffled_member_fills(filtered):
+    """A concatenation of shuffled indexed rows and an expansion, which streams, repeated endlessly, and
+    filtered of the row its first pass reads first: past the join, cut to that one row (`after`), or within
+    the shuffled member, cut to its first row, the expansion filtered of every row (`within`), its repeat
+    written or the training read's own (`within_unwritten`). The first pass is empty, and the next, reading
+    its own pass of the shuffled rows, keeps another, which the repeat reads on to (row 21532: the shuffle,
+    inside the joined member, was no step of the chain the cut and the repeat were written in, and the
+    repeat refused the read at its empty first pass; its review: a member's filter, no step of that chain,
+    left the repeat, written or not, certain every pass would be as empty as the first)."""
+    shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3)
+    halved = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(_halves,
+                                                                                   identity="halves@1")
+
+    def joined(dropped: int | None) -> Pipeline:
+        def kept(chain: Pipeline) -> Pipeline:
+            return chain if dropped is None else chain.filter(
+                lambda row: int(row["i"]) != dropped, reason="first", identity=f"other-than-{dropped}@1")
+
+        if filtered == "after":
+            return kept(concat([shuffled, halved]).take(1))
+        return concat([kept(shuffled.take(1)), halved.filter(lambda row: False, reason="none",
+                                                            identity="none@1")])
+
+    def read(dropped: int | None, count: int) -> list[int]:
+        chain = joined(dropped) if filtered == "within_unwritten" else joined(dropped).repeat()
+        data = compile(chain.batch(1), read="indexed", seed=0, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            return [_held(batch)[0] for batch in itertools.islice(stream, count)]
+
+    first, second = read(None, 2)
+    assert first != second and read(first, 1) == [second], (first, second)
+
+
+def _drawn(row, rng):
+    return {**row, "draw": np.int64(rng.integers(0, 1 << 30))}
+
+
+def _drawn_rows(batches) -> list[tuple[int, int]]:
+    """Each batch's row and its draw (`_drawn`)."""
+    return [(int(np.asarray(batch["i"])[0]), int(np.asarray(batch["draw"])[0])) for batch in batches]
+
+
+def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repeat_does():
+    """Two rows given a draw each (`random_map`), repeated, read as a stream and by index, the repeat written
+    or the read's own: each read draws each pass anew, every one alike, the rows' places counted on through
+    the passes, and the stream, its repeat written or the read's own, restored to a position it saved in its
+    first pass reads on through the next pass as though it never stopped (row 21652: a written repeat of a
+    stream drew every pass's rows as its first pass drew them; its review: the read's own repeat refused the
+    draws' rule its position named)."""
+    def chain(written: bool) -> Pipeline:
+        drawn = Memory([{"i": np.int64(index)} for index in range(2)]).random_map(_drawn, identity="drawn@1")
+        return (drawn.repeat() if written else drawn).batch(1)
+
+    def read(mode: str, *, written: bool) -> list[tuple[int, int]]:
+        with contextlib.closing(compile(chain(written), read=mode, seed=0, loading=READ).train(
+                DataPartition())) as stream:
+            return _drawn_rows(itertools.islice(stream, 6))
+
+    streamed = read("streamed", written=True)
+    assert streamed[2:4] != streamed[:2], streamed
+    assert streamed == read("streamed", written=False) == read("indexed", written=True), streamed
+    for written in (True, False):
+        data = compile(chain(written), read="streamed", seed=0, loading=READ)
+        with positioned(data.train) as stream:
+            next(stream)
+            saved = stream.get_state()
+        with positioned(data.train, state=saved) as resumed:
+            assert _drawn_rows(itertools.islice(resumed, 5)) == streamed[1:], written
+
+
+def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_anew():
+    """A join of two streams read in turn, the first giving its two rows a draw each, repeated as written:
+    each pass opens the first afresh past the draws it counted, so its rows draw anew each pass, and the read
+    restored to a position it saved in its first pass reads on through the next as though it never stopped
+    (row 21652: a joined member opened again each pass drew its rows as its first pass drew them)."""
+    drawn = Memory([{"i": np.int64(index)} for index in range(2)]).random_map(_drawn, identity="drawn@1")
+    kept = Memory([{"i": np.int64(10 + index), "draw": np.int64(0)} for index in range(2)])
+    data = compile(concat([drawn, kept]).repeat().batch(1), read="streamed", seed=0, loading=READ)
+    with positioned(data.train) as stream:
+        read = _drawn_rows(itertools.islice(stream, 8))
+    assert [row for row, _ in read] == [0, 1, 10, 11] * 2 and read[4:6] != read[:2], read
+    with positioned(data.train) as stream:
+        next(stream)
+        saved = stream.get_state()
+    with positioned(data.train, state=saved) as resumed:
+        assert _drawn_rows(itertools.islice(resumed, 7)) == read[1:]
+
+
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
                                   "two_fields_carried", "overwritten", "overwritten_validity",
                                   "renamed_overwritten", "inventoried", "masked_apart", "run_packed",
-                                  "renamed_alone", "labels_left"])
+                                  "renamed_alone", "labels_left", "dropped_text", "unmasked", "drawn_stream"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
@@ -751,7 +967,15 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     field alone left of three, which it read in the columns its packs made, naming no rule (row 21470: read
     as an earlier Dew took a pack's columns to be, its second field's segment ids); a run's packed stream
     repeated before its batch, each pass of which main 32634ba0f read in its first's order
-    (`dew.data.plan.STREAM_PASSES`, row 21235). Each reads on the batches that main read next, whole where it
+    (`dew.data.plan.STREAM_PASSES`, row 21235); and a pack whose `text` a step of the program's own drops,
+    filtering the fields its facts map, which main 117412657 read by `x` and named so
+    (`WorkBalance.PROJECTED`; row 21559's review: the restored reading gave the step its fields apart from
+    that mapping, and read the dropped `text`); and rows whose mask a step of the program's own leaves of no
+    fixed shape, which main 517d5a7d0 read as gone, dealing the rows by the size of `tokens`, and named so
+    (`WorkBalance.LAYOUTS`; row 21559's review: the facts-aware reading kept the mask under that name); and a
+    stream given a draw a row and repeated as written, each pass of which main 7cb5d7ee3 drew as its first
+    (`dew.data.plan.STREAM_DRAWS`, row 21652). Each
+    reads on the batches that main read next, whole where it
     recorded them (`WHOLE`), and a position it saves past the first reads on the rest alike, naming the rule
     it was read by."""
     import saved_share_reads

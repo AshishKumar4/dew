@@ -13,7 +13,6 @@ from recording import bits
 
 from dew.objectives.rl.control import ActorCritic, ControlPPOObjective, ControlRollout
 from dew.rl.env import Batched, TimeLimit, TimeStep
-from dew.training import TrainerAdvanced
 
 
 @struct.dataclass
@@ -58,7 +57,7 @@ def test_a_control_run_resumed_from_its_checkpoint_ends_as_the_run_that_never_st
     def trained(directory, steps, rollout):
         local = {"local_directory": str(directory / "local"), "local_every": 1} if where == "local" else {}
         trainer = Trainer(objective, optax.adam(3e-3), key=jax.random.key(5), accumulation=accumulation,
-                          advanced=TrainerAdvanced(rollout=rollout),
+                          rollout=rollout,
                           checkpoints=Checkpoints(str(directory / "run"), keep=Keep(latest=8), **local))
         # A local run keeps its local checkpoint alone, so the resume reads it; a run of two steps to an
         # update saves where it ends alone, at the update before the step it stops inside.
@@ -152,7 +151,7 @@ def test_a_control_run_rolled_back_inside_an_update_rewinds_its_simulator_with_i
 
     def trained(directory, steps, rollout):
         trainer = Trainer(objective, optax.adam(3e-3), key=jax.random.key(5), accumulation=2,
-                          advanced=TrainerAdvanced(rollout=rollout),
+                          rollout=rollout,
                           checkpoints=Checkpoints(str(directory / "run"), keep=Keep(latest=8)))
         return trainer.fit(idle(), steps=steps, log_every=1)
 

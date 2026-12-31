@@ -292,16 +292,15 @@ On a CPU with performance and efficiency cores, such as Intel's hybrid parts, XL
 
 The grace period has to cover one step and one checkpoint write. When `dew launch` is told to stop a pool, it waits 300 seconds before it kills the ranks, and a second signal kills them at once ([Training on several nodes](multi-node.md)).
 
-## A full disk
+## When a save fails
 
-When the disk fills up, the run keeps training by default (`Checkpoints(directory, faults="continue")`). The save removes its partial files. If there is still not enough room, it deletes older checkpoints, oldest first, and tries once more. It never deletes the newest checkpoint a resume can read, anything newer, or the frozen store the checkpoints share. If the second try also fails:
+A checkpoint save that fails never ends a run, whatever its storage does: a full disk, a directory some hosts do not see, a stale NFS handle, a missing permission, a read-only filesystem or a timeout. Every process agrees what each one's save failed on, so the pool recovers together. Only a failure of the code, such as a `TypeError`, or an interrupt ends the run.
 
-- A save in the middle of the run is skipped. The tracker receives `CheckpointSkipped` with the step, and `Checkpoints.skipped` lists it.
-- The run's last save waits for room, for up to `wait` seconds (3600 by default). It tries again when space appears, and otherwise after 15 seconds, then twice as long each time, up to 10 minutes. After you free space you can make it try at once: press Enter at its terminal, or send SIGUSR1 to process 0 with the `kill` command it prints. Windows has no SIGUSR1. With `wait=0` the save raises instead.
+- A full disk or quota first clears the save's partial files, then deletes older checkpoints, oldest first, and tries again. It never deletes the newest checkpoint a resume can read, anything newer, or the frozen store the checkpoints share. A quota that the free space does not show deletes nothing.
+- A save in the middle of the run that still fails is skipped. Its partial files are cleared where the storage allows. The log says what it failed on, on which processes, and what fixes it. The tracker receives `CheckpointSkipped` with the step, the cause, the processes and the remedy, and `Checkpoints.skips` lists it. The local copy is written as usual. For any failure other than a full disk, the next save opens the store again and checks its directory again, so a mount or a permission fixed while the run trains is picked up.
+- The run's last save is tried again, with its trained state held in memory, for up to `wait` seconds (3600 by default; `TrainerConfig.checkpoint_wait`). It tries again when space appears after a full disk, and otherwise after 15 seconds, then twice as long each time, up to 10 minutes. After you fix the storage you can make it try at once: press Enter at its terminal, or send SIGUSR1 to process 0 with the `kill` command it prints. Windows has no SIGUSR1. To save it elsewhere, type a directory before pressing Enter, or set `DEW_CHECKPOINT_RESCUE_DIR` before the run; the last save then goes there. When the wait ends, or at once with `wait=0`, the run writes its local copy, where it keeps one, and then raises the failure.
 
-A full disk or quota is an `OSError` with `ENOSPC` or `EDQUOT`, or a storage error while the directory has less room than the save needs plus 64 MiB. A host's local copies are judged by the same rule, on that host's own disk. Any other failure, such as a missing permission or a read-only filesystem, is raised at once. When one process of a pool runs out of room, all of them recover together. A quota that the free space does not show deletes nothing.
-
-`faults="raise"` ends the run at the first save that is short of room and deletes nothing.
+Every run checks its checkpoint directory before its first step. On a pool, each process must see a file process 0 writes there. A process that does not, and each process reading the directory through an NFS mount without `lookupcache=none`, is named in a warning with the fix, such as remounting with `-o lookupcache=none`. The run trains on, and each save is skipped until the directory is fixed.
 
 ## A run that outlives its Colab runtime
 

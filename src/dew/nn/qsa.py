@@ -342,16 +342,20 @@ def _tail_starts_of_rows(live, document, ends, docs, places) -> jax.Array:
     live = jnp.sum(live, axis=1, dtype=jnp.int32)[:, None]
 
     def counted(before: Callable[[jax.Array, jax.Array], jax.Array]) -> jax.Array:
-        # The live windows a prefix of, those `before` holds of: binary search, each step a gather a query.
+        # The live windows a prefix of, those `before` holds of: binary search via `fori_loop` so the body
+        # traces once instead of unrolling `entries.bit_length()` gather/where steps in Python (row 20727).
         lo, hi = jnp.zeros((batch, length), jnp.int32), jnp.broadcast_to(live, (batch, length))
-        for _ in range(entries.bit_length()):
-            mid = (lo + hi) // 2
+
+        def step(_, state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+            lo_s, hi_s = state
+            mid = (lo_s + hi_s) // 2
             at = jnp.minimum(mid, entries - 1)
             taken = before(jnp.take_along_axis(document, at, axis=1),
                            jnp.take_along_axis(ends, at, axis=1))
-            active = lo < hi
-            lo, hi = jnp.where(active & taken, mid + 1, lo), jnp.where(active & ~taken, mid, hi)
-        return lo
+            active = lo_s < hi_s
+            return jnp.where(active & taken, mid + 1, lo_s), jnp.where(active & ~taken, mid, hi_s)
+
+        return jax.lax.fori_loop(0, entries.bit_length(), step, (lo, hi))[0]
 
     lower = counted(lambda document, end: document < docs)
     upper = counted(lambda document, end: (document < docs) | ((document == docs) & (end <= places)))

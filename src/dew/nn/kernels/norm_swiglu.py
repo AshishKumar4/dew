@@ -1008,6 +1008,73 @@ def blend_kernel(implementation: str, lanes, mixing, rate, total, *,
     return _selected(MEMORY_BLEND, case, implementation), plan
 
 
+def streaming_working_bytes() -> int:
+    """Per-device widened working-set budget for streaming FP32 row reductions, derived from the active
+    target's L2 cache (`GpuTarget.l2_bytes`, else memory fraction) so widened chunks stay cache-resident."""
+    target = generation.gpu_target()
+    if target.l2_bytes is not None and target.l2_bytes > 0:
+        return int(target.l2_bytes)
+    if target.memory is not None and target.memory > 0:
+        return max(1 << 20, int(target.memory) // 2048)
+    return 64 << 20
+
+
+def streaming_row_chunk(local_rows: int, row_bytes: int, *, chunk_bytes: int | None = None) -> int:
+    """Bounded row chunk size for `local_rows` rows of `row_bytes` widened bytes each under `chunk_bytes`
+    (`streaming_working_bytes()` by default)."""
+    budget = streaming_working_bytes() if chunk_bytes is None else chunk_bytes
+    chunk_rows = max(1, budget // max(1, row_bytes))
+    return local_rows if local_rows <= chunk_rows else chunk_rows
+
+
+def _mix_rate_gradients(flat, flat_lanes, flat_mixing, flat_rate, flat_total, size: int, width: int, *,
+                        chunk_bytes: int | None = None):
+    """Mixing and rate cotangents for `memory_blend` in FP32, scanning over `streaming_row_chunk` slices."""
+    precision = exact_float32(None)
+    wide = functools.partial(jnp.einsum, precision=precision, preferred_element_type=jnp.float32)
+    matrices = flat_mixing.reshape(-1, size, size).astype(jnp.float32)
+    rates_f32 = flat_rate.astype(jnp.float32)
+    fp32_inputs = declares_fp32_products(precision)
+
+    def mix_rate_chunk(f_c, l_c, m_c, r_c, t_c):
+        # The mixing gradient contracts two narrow operands. An fp32 result alone still lets
+        # a GPU sum a bf16 dot in tensor-core order when the run requests fp32 products.
+        if fp32_inputs:
+            f_c, l_c = f_c.astype(jnp.float32), l_c.astype(jnp.float32)
+        dmix_c = (1 - r_c)[..., None] * wide('itd,jtd->tij', f_c, l_c)
+        mixed_c = wide('tij,jtd->itd', m_c, l_c)
+        drate_c = wide('itd,itd->ti', f_c, t_c.astype(jnp.float32)[None] - mixed_c)
+        return dmix_c, drate_c
+
+    rows_n = flat_total.shape[0]
+    chunk_rows = streaming_row_chunk(rows_n, size * width * 4, chunk_bytes=chunk_bytes)
+    if rows_n <= chunk_rows:
+        return mix_rate_chunk(flat, flat_lanes, matrices, rates_f32, flat_total)
+    n_full = rows_n // chunk_rows
+    full = n_full * chunk_rows
+
+    def step(_, index):
+        start = index * chunk_rows
+        return (), mix_rate_chunk(
+            jax.lax.dynamic_slice_in_dim(flat, start, chunk_rows, axis=1),
+            jax.lax.dynamic_slice_in_dim(flat_lanes, start, chunk_rows, axis=1),
+            jax.lax.dynamic_slice_in_dim(matrices, start, chunk_rows, axis=0),
+            jax.lax.dynamic_slice_in_dim(rates_f32, start, chunk_rows, axis=0),
+            jax.lax.dynamic_slice_in_dim(flat_total, start, chunk_rows, axis=0),
+        )
+
+    _, (dmix_blk, drate_blk) = jax.lax.scan(step, (), jnp.arange(n_full))
+    dmixing = dmix_blk.reshape(full, size, size)
+    drate = drate_blk.reshape(full, size)
+    if full < rows_n:
+        dmix_t, drate_t = mix_rate_chunk(
+            flat[:, full:, :], flat_lanes[:, full:, :], matrices[full:],
+            rates_f32[full:], flat_total[full:])
+        dmixing = jnp.concatenate([dmixing, dmix_t], axis=0)
+        drate = jnp.concatenate([drate, drate_t], axis=0)
+    return dmixing, drate
+
+
 def memory_blend(lanes, mixing, rate, total, portable, *, plan: BlendPlan | None):
     """Cross-pass memory blend, Rime's launches (`rime.mhc_stream_mix`), consuming the `BlendPlan` priced by
     `blend_kernel` directly without rebuilding placement (row 21293)."""
@@ -1028,19 +1095,8 @@ def memory_blend(lanes, mixing, rate, total, portable, *, plan: BlendPlan | None
         flat = cotangent.reshape(flat_lanes.shape)
         dlanes, dtotal = _rime_rows.rime_memory_blend_bwd(
             flat_mixing, flat_rate, flat, size, lanes.dtype, total.dtype)
-        # The matrix's and the rates' cotangents, sums over the features in fp32: each lane's cotangent
-        # against every lane, and against the total less its mixed lanes, subtracted before the sum (a
-        # difference of the two sums cancels).
-        precision = exact_float32(None)
-        wide = functools.partial(jnp.einsum, precision=precision, preferred_element_type=jnp.float32)
-        # The mixing gradient contracts two narrow operands. An fp32 result alone still lets
-        # a GPU sum a bf16 dot in tensor-core order when the run requests fp32 products.
-        if declares_fp32_products(precision):
-            flat, flat_lanes = flat.astype(jnp.float32), flat_lanes.astype(jnp.float32)
-        matrices = flat_mixing.reshape(-1, size, size).astype(jnp.float32)
-        dmixing = (1 - flat_rate.astype(jnp.float32))[..., None] * wide('itd,jtd->tij', flat, flat_lanes)
-        mixed = wide('tij,jtd->itd', matrices, flat_lanes)
-        drate = wide('itd,itd->ti', flat, flat_total.astype(jnp.float32)[None] - mixed)
+        dmixing, drate = _mix_rate_gradients(flat, flat_lanes, flat_mixing, flat_rate, flat_total,
+                                             size, width)
         return (dlanes.reshape(lanes.shape), dmixing.reshape(mixing.shape), drate.reshape(rate.shape),
                 dtotal.reshape(total.shape))
 

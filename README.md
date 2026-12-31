@@ -502,7 +502,6 @@ This example keeps training the same decoder and rewards stories that mention a 
 ```python
 from dew.objectives.rl import GRPOObjective, RolloutScheduler
 from dew.data.dataset import Loader
-from dew.training import TrainerAdvanced
 
 prompt = tokenizer.encode("Once upon a time, there was a little")
 prompt_batch = {
@@ -548,7 +547,7 @@ rl_state = Trainer(
     rl_objective,
     optax.adamw(1e-4),
     key=jax.random.key(3),
-    advanced=TrainerAdvanced(rollout=rollout),
+    rollout=rollout,
 ).fit(rl_data, steps=20, log_every=10)
 ```
 

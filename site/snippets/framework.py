@@ -89,7 +89,6 @@ def grpo():
     from dew.objectives.rl import GRPOObjective, RolloutScheduler
     from dew.optim import OptimConfig
     from dew.sampling import Sampling
-    from dew.training import TrainerAdvanced
 
     def reward(completion, record):
         tokens = [int(token) for token in completion.split()]
@@ -105,8 +104,7 @@ def grpo():
     rollout = RolloutScheduler.sampled(objective, reward, groups=4, max_new_tokens=8,
                                        sampling=Sampling(temperature=1.0))
     tracker = LocalTracker("tracking")
-    trainer = Trainer(objective, OptimConfig(lr=1e-3), key=0, advanced=TrainerAdvanced(rollout=rollout),
-                      tracker=tracker)
+    trainer = Trainer(objective, OptimConfig(lr=1e-3), key=0, rollout=rollout, tracker=tracker)
     state = trainer.fit(data, steps=150, log_every=1)
     tracker.close()
     # End snippet: grpo
@@ -302,13 +300,12 @@ def profile():
     from dew.nn.backbones import CausalTransformer
     from dew.objectives.lm import LMObjective
     from dew.optim import OptimConfig
-    from dew.training import TrainerAdvanced
 
     data = Hub("winglian/tiny-shakespeare").shuffle(0).repeat().pipe(presets.lm, "byte", seq_len=64, batch=8)
     model = CausalTransformer(vocab_size=256, emb_features=32, num_layers=1, num_heads=2,
                               mlp_features=64, max_seq_len=128)
     trainer = Trainer(LMObjective(model, seq_len=64), OptimConfig(lr=1e-3), key=0,
-                      advanced=TrainerAdvanced(profile=ProfileWindow("profile", steps=2, wait=True)))
+                      profile=ProfileWindow("profile", steps=2, wait=True))
     trainer.fit(data, steps=5)
     # End snippet: profile
     assert any(Path("profile").rglob("*.xplane.pb"))

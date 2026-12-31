@@ -15,6 +15,8 @@ from .common import (
     SCHEMA,
     AttrInput,
     CompositeOut,
+    Work,
+    WorkRule,
     _dtype_from_tag,
     _dtype_tag,
     _emit,
@@ -23,9 +25,8 @@ from .common import (
     _logistic_f32,
     _silu_f32,
     _take_optional,
-    bounded_products_work,
     planning_target,
-    products_work,
+    zero_work,
 )
 
 
@@ -222,8 +223,8 @@ def row_norm_fwd(x: jax.Array, *, kind: str = "rmsnorm", weight: jax.Array | Non
     element program `hook` (an activation's, before the one cast) where given."""
     ops = [a for a in (x, weight, bias, branch, inject, gate, total) if a is not None]
     decomp = _row_norm_fwd_of(None if out_dtype is None else jnp.dtype(out_dtype))
-    return _emit(
-        "rime.row_norm_fwd", decomp, *ops,
+    return _emit_working(
+        "rime.row_norm_fwd", decomp, zero_work, *ops,
         kind=kind, residual=residual, gate_form=gate_form, gate_activation=gate_activation,
         has_weight=weight is not None, has_bias=bias is not None,
         weight_offset=weight_offset, after_cast=after_cast, inverse_rounded=inverse_rounded,
@@ -371,8 +372,8 @@ def row_norm_bwd(x: jax.Array, dy: jax.Array, stat0: jax.Array, *, stat1: jax.Ar
         if (weight is not None or has_bias)
         else 1
     )
-    return _emit(
-        "rime.row_norm_bwd", _row_norm_bwd_of(groups), *ops,
+    return _emit_working(
+        "rime.row_norm_bwd", _row_norm_bwd_of(groups), zero_work, *ops,
         kind=kind, residual=residual, gate_form=gate_form, gate_activation=gate_activation,
         has_weight=weight is not None, has_bias=has_bias, weight_offset=weight_offset,
         after_cast=after_cast, inverse_rounded=inverse_rounded, weight_first=weight_first,
@@ -413,8 +414,9 @@ def gated_read(up: jax.Array, streams: jax.Array, d_read: jax.Array | None = Non
     """Emit `rime.gated_read` over `[R, ways * D]` rows: the read in `out_dtype`, or given its cotangent
     `d_read` (`[R, D]`), the cotangents of `up` and of the streams."""
     decomp = _gated_read_of(None if out_dtype is None else jnp.dtype(out_dtype))
-    return _emit("rime.gated_read", decomp, up, streams, *(() if d_read is None else (d_read,)), ways=ways,
-                 backward=d_read is not None, accurate=accurate, uses_pdl=uses_pdl)
+    return _emit_working("rime.gated_read", decomp, zero_work, up, streams,
+                         *(() if d_read is None else (d_read,)), ways=ways,
+                         backward=d_read is not None, accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _swiglu_decomp(*operands: jax.Array, layout: str, backward: bool, accurate: bool,
@@ -449,8 +451,8 @@ def swiglu(*operands: jax.Array, layout: str = "apart", backward: bool = False,
            accurate: bool | None = None, uses_pdl: bool = False) -> CompositeOut:
     """Emit `rime.swiglu` (`layout='apart'|'packed'`, forward or backward): apart, a gate and up of any two
     of fp32, bf16 and fp16, their product in the dtype they promote to and each gradient in its operand's."""
-    return _emit("rime.swiglu", _swiglu_decomp, *operands, layout=layout, backward=backward,
-                 accurate=accurate, uses_pdl=uses_pdl)
+    return _emit_working("rime.swiglu", _swiglu_decomp, zero_work, *operands, layout=layout,
+                         backward=backward, accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _mhc_collapsed_norm_decomp(*operands: jax.Array, streams: int, backward: bool, has_weight: bool,
@@ -496,6 +498,14 @@ def _collapsed_of(out_dtype: jnp.dtype | None,
     return functools.partial(_mhc_collapsed_norm_decomp, _out_dtype=out_dtype, _groups=groups)
 
 
+def _mhc_collapsed_norm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
+                             backward: bool = False, **attrs: AttrInput) -> Work:
+    del decomposition, attrs
+    rows, sd = operands[0].shape
+    flops = float((4 if backward else 2) * rows * sd)
+    return Work(flops, flops, bounded=False)
+
+
 def mhc_collapsed_norm(streams_in: jax.Array, pre: jax.Array, *rest: jax.Array, streams: int,
                        backward: bool = False, has_weight: bool = True, weight_offset: bool = False,
                        after_cast: bool = False, has_read_cotangent: bool = False, weight_first: bool = False,
@@ -509,9 +519,10 @@ def mhc_collapsed_norm(streams_in: jax.Array, pre: jax.Array, *rest: jax.Array, 
         if (backward and has_weight)
         else (1 if backward else None)
     )
-    return _emit(
+    return _emit_working(
         "rime.mhc_collapsed_norm",
         _collapsed_of(None if out_dtype is None else jnp.dtype(out_dtype), groups),
+        _mhc_collapsed_norm_work,
         streams_in, pre, *rest, streams=streams, backward=backward, has_weight=has_weight,
         weight_offset=weight_offset, after_cast=after_cast, has_read_cotangent=has_read_cotangent,
         weight_first=weight_first, inverse_rounded=inverse_rounded, epilogue_hook=epilogue_hook,
@@ -553,14 +564,22 @@ def _stream_mix_of(branch_dtype: jnp.dtype | None) -> Callable[..., CompositeOut
     return functools.partial(_mhc_stream_mix_decomp, _branch_dtype=branch_dtype)
 
 
+def _mhc_stream_mix_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
+                         streams: int, **attrs: AttrInput) -> Work:
+    del decomposition, attrs
+    rows, sd = operands[0].shape
+    flops = float(2 * rows * streams * sd)
+    return Work(flops, flops, bounded=False)
+
+
 def mhc_stream_mix(*operands: jax.Array, kind: str = "mhc_residual_mix", streams: int = 4,
                    backward: bool = False, branch_dtype: DTypeLike | None = None,
                    uses_pdl: bool = False) -> CompositeOut:
     """Emit `rime.mhc_stream_mix` (`kind='mhc_residual_mix'|'memory_blend'`); a backward's branch cotangent
     in `branch_dtype` (the forward's branch's), else the lanes'."""
     decomp = _stream_mix_of(None if branch_dtype is None else jnp.dtype(branch_dtype))
-    return _emit("rime.mhc_stream_mix", decomp, *operands,
-                 kind=kind, streams=streams, backward=backward, uses_pdl=uses_pdl)
+    return _emit_working("rime.mhc_stream_mix", decomp, _mhc_stream_mix_work, *operands,
+                         kind=kind, streams=streams, backward=backward, uses_pdl=uses_pdl)
 
 
 def _sinkhorn_fwd_f32(logits_3d: jax.Array, iters: int, eps: float) -> jax.Array:
@@ -598,8 +617,8 @@ def _sinkhorn_decomp(*operands: jax.Array, dim: int, iters: int, backward: bool,
 def sinkhorn(*operands: jax.Array, dim: int, iters: int, backward: bool = False,
              eps: float = 1e-6, accurate: bool | None = None, uses_pdl: bool = False) -> jax.Array:
     """Emit `rime.sinkhorn` over `[R, H*H]` flattened square matrices."""
-    return _emit("rime.sinkhorn", _sinkhorn_decomp, *operands, dim=dim, iters=iters,
-                 backward=backward, eps=float(eps), accurate=accurate, uses_pdl=uses_pdl)
+    return _emit_working("rime.sinkhorn", _sinkhorn_decomp, zero_work, *operands, dim=dim, iters=iters,
+                         backward=backward, eps=float(eps), accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _mixed_read(src: jax.Array | None, q_rows: jax.Array, starts_rows: jax.Array, bias_rows: jax.Array | None,
@@ -755,23 +774,26 @@ def _row_map_decomp(*sides: jax.Array, program: str, outputs: str | None = None,
 def row_map(*sides: jax.Array, program: str, outputs: str | None = None, aliases: str | None = None,
             accurate: bool | None = None, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.row_map` (`_row_map_decomp`'s outputs) of its element `program` over `sides`."""
-    return _emit("rime.row_map", _row_map_decomp, *sides, program=program, outputs=outputs,
-                 aliases=aliases, accurate=accurate, uses_pdl=uses_pdl)
+    return _emit_working("rime.row_map", _row_map_decomp, zero_work, *sides, program=program,
+                         outputs=outputs, aliases=aliases, accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array | float | None,
                          tiled_scales: bool, accurate: bool, scale_group_blocks: int = 1,
-                         slices: tuple[int, ...] = ()) -> tuple[jax.Array, jax.Array]:
+                         slices: tuple[int, ...] = (), ceil_pow2_scale: bool = False
+                         ) -> tuple[jax.Array, jax.Array]:
     """fp32 `src`'s codes and scale bytes (uint8) blocked along its last axis by Dew's one rule of each
     format: MXFP8's (`mx_quantize.coded`, four blocks a power-of-two scale where `scale_group_blocks` is
-    4, `mx_quantize.grouped_coded`), NVFP4's at `tensor_scale` (`nvfp4_quantize.coded`, or
+    4, `mx_quantize.grouped_coded`, or one that saturates none where `ceil_pow2_scale`,
+    `mx_quantize.raised_coded`), NVFP4's at `tensor_scale` (`nvfp4_quantize.coded`, or
     `nvfp4_quantize.sliced_coded` for multi-term residual `slices`, Transformer Engine's arithmetic unless
     `accurate`); the scales in their block-scale tiles where `tiled_scales`."""
     from dew.nn.kernels import formats, mx_quantize, nvfp4_quantize
 
     if format == "mxfp8":
-        grouped = scale_group_blocks == 4
-        codes, scales = mx_quantize.grouped_coded(src) if grouped else mx_quantize.coded(src)
+        coded = (mx_quantize.raised_coded if ceil_pow2_scale
+                 else mx_quantize.grouped_coded if scale_group_blocks == 4 else mx_quantize.coded)
+        codes, scales = coded(src)
     else:
         ts = jnp.asarray(tensor_scale, jnp.float32).reshape(())
         if slices and tuple(slices) != (0,):
@@ -793,14 +815,17 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
                            rounded_to: str | None = None, dynamic_tensor_scale: bool = False,
                            prologue: str | None = None, input_parts: int = 1,
                            decoded_dtype: str | None = None, kept_dtype: str | None = None,
-                           scale_group_blocks: int = 1,
-                           slices: tuple[int, ...] = ()) -> tuple[jax.Array, ...]:
+                           scale_group_blocks: int = 1, slices: tuple[int, ...] = (),
+                           per_row_46_mae: bool = False,
+                           ceil_pow2_scale: bool = False) -> tuple[jax.Array, ...]:
     """`rime.block_quantize`: the source `x` (its rows past `live` zeros, each value first rounded to
     `rounded_to`) through its `prologue` where given (an element program of its `input_parts` column parts
     side by side, its sides the operands after the tensor scale; its output kept in `kept_dtype`),
     quantized along its last axis (along its rows with `transpose`, the codes written
     transposed; in both where `dual_orientation`): its codes and scale bytes (`_quantize_blocks_f32`), or
-    with `decoded_dtype` each code times its block's scale in that dtype in the source's layout. A batch
+    with `decoded_dtype` each code times its block's scale in that dtype in the source's layout. With
+    `per_row_46_mae` each row takes a scale of its own in place of a tensor's (`bits.nvfp4_rows_coded`): its
+    NVFP4 codes two a byte, its blocks' E4M3 scales and the rows' fp32 ones. A batch
     `[B, rows, depth]` lays its tiled scales `[B, rows / 128, depth / 128, 512]`, each tile's bytes in the
     order a matrix's `[32, 16]` holds them."""
     from dew._rime import hooks
@@ -817,7 +842,8 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
     if rounded_to is not None:
         xf = xf.astype(_dtype_from_tag(rounded_to)).astype(jnp.float32)
     quantize = functools.partial(_quantize_blocks_f32, format=format, tensor_scale=ts_eff, accurate=accurate,
-                                 scale_group_blocks=scale_group_blocks, slices=slices)
+                                 scale_group_blocks=scale_group_blocks, slices=slices,
+                                 ceil_pow2_scale=ceil_pow2_scale)
     if dual_orientation:
         return (*quantize(xf, tiled_scales=tiled_scales),
                 *quantize(jnp.swapaxes(xf, -2, -1), tiled_scales=tiled_scales_col))
@@ -832,11 +858,18 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
         src = stored.astype(jnp.float32)
     else:
         src = xf
+    if per_row_46_mae:
+        from dew.nn.kernels import bits, formats, nvfp4_quantize
+
+        raw, blocks, by_row = bits.nvfp4_rows_coded(src)
+        return (nvfp4_quantize.packed(raw), formats.scales_tiled(blocks) if tiled_scales else blocks, by_row,
+                *(() if kept is None else (kept,)))
     if decoded_dtype is not None:
         from dew.nn.kernels import mx_quantize
 
         # Blocked along the rows where `transpose`, laid back as the source lies.
-        decoded = functools.partial(mx_quantize.decoded, dtype=_dtype_from_tag(decoded_dtype))
+        decoded = functools.partial(mx_quantize.decoded, dtype=_dtype_from_tag(decoded_dtype),
+                                    raised=ceil_pow2_scale)
         return ((jnp.swapaxes(decoded(jnp.swapaxes(src, -2, -1)), -2, -1) if transpose else decoded(src)),)
     codes, scales = quantize(jnp.swapaxes(src, -2, -1) if transpose else src, tiled_scales=tiled_scales)
     return (codes, scales, kept) if kept is not None else (codes, scales)
@@ -850,11 +883,12 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
                    tensor_scale_buf: jax.Array | None = None,
                    prologue: str | None = None, input_parts: int = 1, decoded_dtype: DTypeLike | None = None,
                    kept_dtype: DTypeLike | None = None, scale_group_blocks: int = 1,
-                   slices: tuple[int, ...] = (),
+                   slices: tuple[int, ...] = (), per_row_46_mae: bool = False, ceil_pow2_scale: bool = False,
                    accurate: bool | None = None, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.block_quantize` (`format='mxfp8'|'nvfp4'`, 2D/3D, single or dual orientation, a prologue
     program's output of its `sides` where given, decoded where `decoded_dtype`, single-pass residual NVFP4
-    terms where `slices` is non-default)."""
+    terms where `slices` is non-default, NVFP4 at each row's own scale where `per_row_46_mae`, MXFP8 at scales
+    that saturate none where `ceil_pow2_scale`)."""
     ops: list[jax.Array] = [x]
     if live is not None:
         ops.append(jnp.asarray(live, dtype=jnp.int32).reshape(1))
@@ -863,8 +897,8 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
     rt_tag = (rounded_to if isinstance(rounded_to, str)
               else (_dtype_tag(rounded_to) if rounded_to is not None else None))
     norm_slices = tuple(int(i) for i in slices)
-    return _emit(
-        "rime.block_quantize", _block_quantize_decomp, *ops, *sides, format=format,
+    return _emit_working(
+        "rime.block_quantize", _block_quantize_decomp, zero_work, *ops, *sides, format=format,
         tensor_scale=float(tensor_scale) if (tensor_scale is not None and tensor_scale_buf is None) else None,
         transpose=transpose, tiled_scales=tiled_scales,
         dual_orientation=True if dual_orientation else None,
@@ -878,7 +912,8 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
         kept_dtype=None if kept_dtype is None else _dtype_tag(jnp.dtype(kept_dtype)),
         scale_group_blocks=scale_group_blocks if scale_group_blocks > 1 else None,
         slices=norm_slices if (norm_slices and norm_slices != (0,)) else None,
-        accurate=accurate, uses_pdl=uses_pdl)
+        per_row_46_mae=True if per_row_46_mae else None,
+        ceil_pow2_scale=True if ceil_pow2_scale else None, accurate=accurate, uses_pdl=uses_pdl)
 
 
 def router(logits: jax.Array, *bias: jax.Array, meaning: Callable[..., tuple[jax.Array, ...]],
@@ -887,7 +922,7 @@ def router(logits: jax.Array, *bias: jax.Array, meaning: Callable[..., tuple[jax
     balancing bias `[E]` float32: its results the chosen weights and experts `[T, top_k]`, the scores `[T,
     E]` and with `emit_counts` each expert's count of the chosen slots `[E]` int32. Its decomposition is its
     caller's `meaning`, the router's own arithmetic (`dew.nn.kernels.router.RouterForm`)."""
-    return _emit("rime.router", meaning, logits, *bias, **attrs)
+    return _emit_working("rime.router", meaning, zero_work, logits, *bias, **attrs)
 
 
 def _gather_row_decomp(*operands: jax.Array, kind: str, routes: int, has_weights: bool,
@@ -898,19 +933,23 @@ def _gather_row_decomp(*operands: jax.Array, kind: str, routes: int, has_weights
     f32."""
     del uses_pdl
     rows, table = operands[0], operands[1]
-    gathered = rows[table].astype(jnp.float32)  # [T, K, D]
+    in_bounds = (table >= 0) & (table < rows.shape[0])
+    safe_table = jnp.where(in_bounds, table, 0)
+    gathered = jnp.where(in_bounds[..., None], rows[safe_table].astype(jnp.float32), 0.0)  # [T, K, D]
     if kind == "gather_dot":
-        against = operands[2].astype(jnp.float32)  # [T, D]
-        dots = jnp.sum(gathered * against[:, None, :], axis=-1)
+        against = jnp.where(in_bounds[..., None], operands[2].astype(jnp.float32)[:, None, :], 0.0)
+        dots = jnp.sum(gathered * against, axis=-1)
         return dots if _out_dtype is None else dots.astype(_out_dtype)
     (weights_opt, init_opt), _ = _take_optional(operands, 2, has_weights, has_initial)
-    acc = (init_opt.astype(jnp.float32) if init_opt is not None
-           else jnp.zeros((table.shape[0], rows.shape[1]), dtype=jnp.float32))
+    acc = jnp.zeros((table.shape[0], rows.shape[1]), dtype=jnp.float32)
     for route in range(routes):
         term = gathered[:, route, :]
         if weights_opt is not None:
-            term = term * weights_opt[:, route].astype(jnp.float32)[:, None]
+            w_r = jnp.where(in_bounds[:, route], weights_opt[:, route].astype(jnp.float32), 0.0)
+            term = term * w_r[:, None]
         acc = acc + term
+    if init_opt is not None:
+        acc = acc + init_opt.astype(jnp.float32)
     return acc.astype(rows.dtype if _out_dtype is None else _out_dtype)
 
 
@@ -931,11 +970,11 @@ def gather_row(rows: jax.Array, table: jax.Array, *, kind: str = "gather_sum",
     if kind == "gather_dot":
         if against is None:
             raise ValueError("gather_row(kind='gather_dot') requires `against`")
-        return _emit("rime.gather_row", decomp, rows, table, against, kind=kind,
-                     routes=routes, has_weights=False, has_initial=False, uses_pdl=uses_pdl)
+        return _emit_working("rime.gather_row", decomp, zero_work, rows, table, against, kind=kind,
+                             routes=routes, has_weights=False, has_initial=False, uses_pdl=uses_pdl)
     ops = [a for a in (rows, table, weights, initial) if a is not None]
-    return _emit("rime.gather_row", decomp, *ops, kind=kind, routes=routes,
-                 has_weights=weights is not None, has_initial=initial is not None, uses_pdl=uses_pdl)
+    return _emit_working("rime.gather_row", decomp, zero_work, *ops, kind=kind, routes=routes,
+                         has_weights=weights is not None, has_initial=initial is not None, uses_pdl=uses_pdl)
 
 
 def _top_k_mask_decomp(*operands: jax.Array, top_k: int, uses_pdl: bool, has_keep: bool = False,
@@ -969,9 +1008,9 @@ def top_k_mask(scores: jax.Array, keep: jax.Array | None = None, *, top_k: int, 
                uses_pdl: bool = False) -> jax.Array:
     """Emit `rime.top_k_mask` over `[R, V]` logits/scores (optional `U8` keep mask & `U8` output)."""
     ops = (scores, keep.astype(jnp.uint8)) if keep is not None else (scores,)
-    return _emit("rime.top_k_mask", _top_k_mask_decomp, *ops, top_k=top_k,
-                 has_keep=True if keep is not None else None,
-                 mask_output=True if mask_output else None, uses_pdl=uses_pdl)
+    return _emit_working("rime.top_k_mask", _top_k_mask_decomp, zero_work, *ops, top_k=top_k,
+                         has_keep=True if keep is not None else None,
+                         mask_output=True if mask_output else None, uses_pdl=uses_pdl)
 
 
 def _packed_bits_decomp(*operands: jax.Array, uses_pdl: bool) -> jax.Array:
@@ -992,8 +1031,9 @@ def packed_bits(chosen: jax.Array, entry: jax.Array, own: jax.Array | None = Non
                 documents: tuple[jax.Array, jax.Array] | None = None, *, uses_pdl: bool = False) -> jax.Array:
     """Emit `rime.packed_bits` (`_packed_bits_decomp`'s words) of a selection `chosen` `[B, Q, T]`."""
     rest = (*(() if own is None else (own,)), *(() if documents is None else documents))
-    return _emit("rime.packed_bits", _packed_bits_decomp, chosen.astype(jnp.uint8), entry.astype(jnp.int32),
-                 *(each.astype(jnp.int32) for each in rest), uses_pdl=uses_pdl)
+    return _emit_working("rime.packed_bits", _packed_bits_decomp, zero_work,
+                         chosen.astype(jnp.uint8), entry.astype(jnp.int32),
+                         *(each.astype(jnp.int32) for each in rest), uses_pdl=uses_pdl)
 
 
 def _indexer_scores_decomp(query: jax.Array, keys: jax.Array, *rest: jax.Array, scale: float,
@@ -1023,6 +1063,19 @@ def _indexer_scores_of(chunk: int) -> Callable[..., jax.Array]:
     return functools.partial(_indexer_scores_decomp, _chunk=chunk)
 
 
+@functools.cache
+def _indexer_scores_work(chunk: int) -> WorkRule:
+    """O(1) `WorkRule` for `rime.indexer_scores` over `[B, S, H, D]` queries and `[B, chunk, D]` keys."""
+    def work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
+             has_live: bool = False, **attrs: AttrInput) -> Work:
+        del decomposition, attrs
+        batch, seq, heads, dim = operands[0].shape
+        flops = float(2 * batch * seq * heads * chunk * dim)
+        return Work(flops, flops, bounded=bool(has_live))
+
+    return work
+
+
 def indexer_scores(query: jax.Array, keys, scale: float, *, live: jax.Array | None = None,
                    offset: jax.Array | int = 0, window_count: int | None = None,
                    uses_pdl: bool = False) -> jax.Array:
@@ -1035,15 +1088,15 @@ def indexer_scores(query: jax.Array, keys, scale: float, *, live: jax.Array | No
 
     paged = isinstance(keys, PagedEntries)
     total = keys.count if paged else keys.shape[1]
+    chunk = total if window_count is None else window_count
     stated = not (isinstance(offset, int) and offset == 0)
     operands = (query, *((keys.pool, keys.table.astype(jnp.int32)) if paged else (keys,)),
                 *(() if live is None else (live.astype(jnp.int32),)),
                 *((jnp.asarray(offset, jnp.int32).reshape(-1),) if stated else ()))
-    # A call reading its rows' live keys alone works the most they take (`bounded_products_work`: Rime skips
-    # each tile past a row's live count), one of fixed keys its decomposition's products.
+    # A call reading its rows' live keys alone works the most they take (Rime skips each tile past a row's
+    # live count), one of fixed keys its decomposition's products.
     return _emit_working("rime.indexer_scores",
-                         _indexer_scores_of(total if window_count is None else window_count),
-                         products_work if live is None else bounded_products_work, *operands,
+                         _indexer_scores_of(chunk), _indexer_scores_work(chunk), *operands,
                          scale=float(scale), paged=True if paged else None,
                          has_live=True if live is not None else None, has_offset=True if stated else None,
                          total_keys=total, per=keys.per if paged else None, size=keys.size if paged else None,
@@ -1064,8 +1117,8 @@ def _packed_slot_bits_decomp(slots: jax.Array, count: jax.Array, query_ids: jax.
 def packed_slot_bits(slots: jax.Array, count: jax.Array, documents: tuple[jax.Array, jax.Array], *,
                      uses_pdl: bool = False) -> jax.Array:
     """Emit `rime.packed_slot_bits` (`_packed_slot_bits_decomp`'s words) of kept cache `slots` `[B, Q, K]`."""
-    return _emit("rime.packed_slot_bits", _packed_slot_bits_decomp,
-                 *(each.astype(jnp.int32) for each in (slots, count, *documents)), uses_pdl=uses_pdl)
+    return _emit_working("rime.packed_slot_bits", _packed_slot_bits_decomp, zero_work,
+                         *(each.astype(jnp.int32) for each in (slots, count, *documents)), uses_pdl=uses_pdl)
 
 
 def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, reverse: bool, uses_pdl: bool,
@@ -1128,8 +1181,8 @@ def chunked_prefix_scan(first: jax.Array, *rest: jax.Array, op: str = "add", rev
     """
     extra = [x for x in (addend, zero_mask) if x is not None]
     threads = threads_per_block or SCHEMA["scan_default_threads"]
-    return _emit(
-        "rime.chunked_prefix_scan", _chunked_prefix_scan_decomp, first, *rest, *extra,
+    return _emit_working(
+        "rime.chunked_prefix_scan", _chunked_prefix_scan_decomp, zero_work, first, *rest, *extra,
         op=op, reverse=reverse, uses_pdl=uses_pdl, threads_per_block=threads,
         input_scale=float(input_scale), has_addend=addend is not None, has_zero_mask=zero_mask is not None,
     )

@@ -17,6 +17,7 @@ import collections
 import concurrent.futures.thread
 import contextlib
 import contextvars
+import errno
 import hashlib
 import itertools
 import json
@@ -28,7 +29,7 @@ import threading
 import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 
@@ -138,14 +139,58 @@ def broadcast_from_process_zero(value):
     return from_every_process(value if jax.process_index() == participants()[0] else None)[0]
 
 
+class Look(NamedTuple):
+    """What one process found looking for the mark process 0 wrote in a shared directory
+    (`seen_by_every_process`): whether it saw it, the NFS mount it reads the directory through where that
+    mount caches lookups (`cached_lookups`), which may hide a file another host wrote, and, where it could
+    not read its mounts to tell, why (`unread`): a diagnostic, which never decides whether it saw."""
+
+    seen: bool
+    cached: str | None
+    unread: str | None = None
+
+    @classmethod
+    def told(cls, said: JSON) -> Look:
+        match said:
+            case [bool() as seen, None | str() as cached, None | str() as unread]:
+                return cls(seen, cached, unread)
+        raise ValueError(f"{said!r}: this is no process's look at a shared directory")
+
+
 def seen_by_every_process(directory: str) -> list[bool]:
     """Whether each process of the pool, in rank order, finds a file process 0 writes in the local
     `directory` (made if absent): whether they all read it as one directory, on a filesystem they
-    share, rather than each on a disk of its own."""
+    share, rather than each on a disk of its own (`looked_by_every_process`)."""
+    return [look.seen for look in looked_by_every_process(directory)]
+
+
+def looked_by_every_process(directory: str) -> list[Look]:
+    """What each process of the pool, in rank order, finds of a file process 0 writes in the local
+    `directory` (made if absent): whether it sees it, and the mount it reads it through that caches
+    lookups."""
     return together("the shared directory's look", lambda: _seen(directory))
 
 
-def _seen(directory: str) -> list[bool]:
+def cached_lookups(directory: str, mounts: str = "/proc/mounts") -> str | None:
+    """The mount point of the NFS mount `directory` lies on (Linux's `mounts`, by the longest mount point
+    that holds its real path) where it caches lookups, as an NFS client does unless mounted
+    `lookupcache=none`: a name it looked up and found absent reads as absent until the cache ages, whatever
+    another host has written since (row 21655: a peer missed the mark process 0 wrote, and a run's first
+    save, two hours in, refused the directory as unshared); None for any other mount, or off Linux."""
+    if not sys.platform.startswith("linux"):
+        return None
+    real = os.path.realpath(directory)
+    with open(mounts) as table:
+        held = [line.split() for line in table]
+    # A mount point's spaces are written as octal escapes.
+    found = [(fields[1].replace("\\040", " "), fields[2], fields[3].split(",")) for fields in held]
+    holding = [mount for mount in found
+               if real == mount[0] or real.startswith(mount[0].rstrip("/") + "/")]
+    point, kind, options = max(holding, key=lambda mount: len(mount[0]))
+    return point if kind.startswith("nfs") and "lookupcache=none" not in options else None
+
+
+def _seen(directory: str) -> list[Look]:
     mark = os.path.join(directory, f".dew-shared-{broadcast_from_process_zero(os.urandom(8).hex())}")
 
     def written() -> None:
@@ -157,27 +202,54 @@ def _seen(directory: str) -> list[bool]:
     # Process 0's write agreed, so a write it cannot make (a read-only or full disk) raises on every
     # process rather than leaving them waiting for a mark that never lands (row 12176); its removal alike.
     agreed("the shared directory's mark", written)
-    _revalidated(directory)
-    seen = from_every_process(os.path.exists(mark))
+
+    def looked() -> Look:
+        # Its mounts read apart from the mark: a table it cannot read says why, and the look stands.
+        try:
+            cached, unread = cached_lookups(directory), None
+        except OSError as unreadable:
+            cached, unread = None, f"{type(unreadable).__name__}: {unreadable}"
+        return Look(_sees(mark, directory), cached, unread)
+
+    # Agreed, so a process whose look fails otherwise fails it on every one, none gathering alone.
+    _, seen = agreed_values("the shared directory's look", looked, lambda look: [*look])
     agreed("the shared directory's mark removed",
            lambda: os.remove(mark) if jax.process_index() == participants()[0] else None)
-    return seen
+    return [Look.told(look) for look in seen]
+
+
+def _sees(mark: str, directory: str) -> bool:
+    """Whether this process finds `mark` in `directory`, looked for past a revalidation of the directory
+    (`_revalidated`), and again past a second where the first missed it: a client's lookup of a name it
+    cached absent can outlive one listing."""
+    _revalidated(directory)
+    if os.path.exists(mark):
+        return True
+    _revalidated(directory)
+    return os.path.exists(mark)
 
 
 def _revalidated(directory: str) -> None:
-    """`directory` and every directory above it opened, from the root down: an NFS client checks a directory's
-    attributes against its server's at its open (close-to-open consistency) and, where it changed, looks its
-    names up again, so a lookup it cached before the directory was moved aside and another made under its
-    path, or before a file was written in it, is not read in place of the server's (a run directory moved
-    and remade on the server: a peer read the old one until remounted with `lookupcache=none`). A
-    directory it may not open is passed: the lookup below reads it as it stands."""
+    """`directory` and every directory above it listed, from the root down: an NFS client reads a directory's
+    entries from its server at a listing (`READDIR`), which drops the names it cached absent there, where
+    opening it alone checks its attributes and keeps them (row 21655: a peer, mounted with the default
+    `lookupcache=all`, missed the mark process 0 wrote), so a lookup it cached before the directory was
+    moved aside and another made under its path, or before a file was written in it, is not read in place of
+    the server's. A listing that finds the directory gone or its handle stale (`ENOENT`, `ESTALE`) is made
+    once more, the lookup of it renewed by the first; a directory it may not list is passed, as one still
+    gone: the lookup below reads it as it stands."""
     path = os.path.abspath(directory)
     for depth in range(1, len(path.split(os.sep)) + 1):
         ancestor = os.sep.join(path.split(os.sep)[:depth]) or os.sep
-        try:
-            os.close(os.open(ancestor, os.O_RDONLY | os.O_DIRECTORY))
-        except OSError as unopened:
-            _log.debug("the shared directory's ancestor %s is not revalidated: %s", ancestor, str(unopened))
+        for again in (False, True):
+            try:
+                os.listdir(ancestor)
+            except OSError as unlisted:
+                if not again and unlisted.errno in (errno.ENOENT, errno.ESTALE):
+                    continue
+                _log.debug("the shared directory's ancestor %s is not revalidated: %s", ancestor,
+                           str(unlisted))
+            break
 
 
 def agreed[T](phase: str, operation: Callable[[], T]) -> T:
@@ -224,7 +296,7 @@ def agreed_values[T](phase: str, operation: Callable[[], T],
         word = json.dumps(said(held[0]))
     except BaseException as failure:
         error = _unheard(failure)
-    if len(participants()) == 1:
+    if len(participants()) == 1 and _ROUND_TRANSPORT.get() is None:
         if error is not None:
             raise error
         words = [word]
@@ -262,6 +334,18 @@ def agreed_count[T](phase: str, operation: Callable[[], T], counted: Callable[[T
     count = agree_process_phase(error, phase=phase, available=held is not None and counted(held[0]))
     assert held is not None
     return held[0], count
+
+
+def agreed_from_process_zero(phase: str, read: Callable[[], JSON]) -> JSON:
+    """`read`, process 0's alone (the pool's first participant), every rank told what it read in one
+    agreement (`agreed_values`), as `broadcast_from_process_zero` tells a value, but with its failure:
+    process 0 raises its own, every other rank a `PeerFailure`, none left waiting at a later meeting process 0
+    never comes to (the review of row 21655's fix: a listing process 0 failed before its broadcast stranded
+    its peers)."""
+    owner = participants()[0]
+    _, told = agreed_values(phase, lambda: read() if jax.process_index() == owner else None,
+                            lambda value: value)
+    return told[0]
 
 
 def agreed_same[T](phase: str, find: Callable[[], T], said: Callable[[T], JSON] | None = None) -> T:
@@ -409,6 +493,39 @@ def _place() -> str:
     return f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
 
 
+_ROUND_TRANSPORT: contextvars.ContextVar[Callable[[str, str], list[str]] | None] = contextvars.ContextVar(
+    "dew_agreement_round", default=None)
+"""The round transport this context's agreements exchange words through (`round_through`), None the pool's."""
+
+
+@contextlib.contextmanager
+def round_through(exchange: Callable[[str, str], list[str]]) -> Iterator[None]:
+    """Within the block, this context's agreements exchange words through `exchange(phase, word)` instead
+    of the pool's coordination service while preserving `_agree`'s ranked outcome and failure propagation."""
+    token = _ROUND_TRANSPORT.set(exchange)
+    try:
+        yield
+    finally:
+        _ROUND_TRANSPORT.reset(token)
+
+
+_READY_CLIENT: contextvars.ContextVar[Any] = contextvars.ContextVar("dew_ready_client", default=None)
+"""The client this context's waits for a ready process go through (`ready_through`), None the pool's."""
+
+
+@contextlib.contextmanager
+def ready_through(client) -> Iterator[None]:
+    """Within the block, this context's waits for the pool's first ready process (`first_ready`) tell,
+    hear and forget it through `client`, an object answering the jax.distributed client's key-value calls,
+    such as one that observes or holds the pool's own as it speaks: the process's client and every other
+    agreement stay as they are."""
+    token = _READY_CLIENT.set(client)
+    try:
+        yield
+    finally:
+        _READY_CLIENT.reset(token)
+
+
 def first_ready(ready: Callable[[], bool], changed: Notice, *, phase: str) -> None:
     """Return on every process of a pool once `ready` holds on one of them, all waiting here together, at one
     place among their agreements. A process that waited by itself for work of its own would hold one that goes
@@ -418,8 +535,9 @@ def first_ready(ready: Callable[[], bool], changed: Notice, *, phase: str) -> No
     the service takes or refuses is the wait's, and no caller's who gave the work (row 19768). A process that
     fails here ends the others' wait, and none returns before they agree none failed (`agreed`): each raises
     otherwise, where a peer that went on would meet the failed one at nothing after (row 19778). As patient as
-    an agreement (`agreement_patience`), and told as `phase`'s once past the first of `watched_seconds`."""
-    client, key = _client(), f"dew/ready/{_place()}"
+    an agreement (`agreement_patience`), and told as `phase`'s once past the first of `watched_seconds`. The
+    word goes through the pool's client, or the one this context names (`ready_through`)."""
+    client, key = _READY_CLIENT.get() or _client(), f"dew/ready/{_place()}"
     heard: Produced[str] = Produced()
 
     def listen() -> None:
@@ -457,7 +575,7 @@ def first_ready(ready: Callable[[], bool], changed: Notice, *, phase: str) -> No
             telling.cancel()
 
     agreed(phase, waited)
-    _forgotten(key)
+    _forgotten(key, client)
 
 
 def agree_process_phase(error: BaseException | None, *, phase: str,
@@ -563,9 +681,10 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
     cancelled = error is not None and not isinstance(error, Exception)
     word = f"= {word}" if error is None else (
         f"{CANCELLED if cancelled else '! '}{_shown(f'{type(error).__name__}: {error}')}")
+    transport = _ROUND_TRANSPORT.get()
     with interrupts_held():
-        published = error is not None and publish_failure(error, f"phase {phase}")
-        words = _round(word, phase, published=published)
+        published = error is not None and transport is None and publish_failure(error, f"phase {phase}")
+        words = _round(word, phase, published=published) if transport is None else transport(phase, word)
         failed = [rank for rank, said in enumerate(words) if said.startswith("!")]
         if not failed:
             return [said[2:] for said in words]
@@ -618,15 +737,15 @@ def _round(word: str, phase: str, *, published: bool = False) -> list[str]:
     if published:
         withdraw_failure()
     client.wait_at_barrier(f"{directory}/read", patience, ranks)
-    _forgotten(directory)
+    _forgotten(directory, _client())
     return [said[f"{directory}/{index}"] for index in ranks]
 
 
-def _forgotten(key: str) -> None:
-    """Have the first participant delete `key` after every reader has finished."""
+def _forgotten(key: str, client) -> None:
+    """Have the first participant delete `key` through `client` after every reader has finished."""
     if jax.process_index() == participants()[0]:
         try:
-            _client().key_value_delete(key)
+            client.key_value_delete(key)
         except jax.errors.JaxRuntimeError as refused:
             _log.warning("the coordination service keeps %s, which every process has read: %s", key,
                          str(refused))

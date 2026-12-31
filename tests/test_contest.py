@@ -28,8 +28,9 @@ from dew.data.compile import compile
 from dew.data.dataset import Loader
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_signature, shard_batch
+from dew.nn.numerics import Numerics
 from dew.state import Open, TrainState, update_open
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced, contest as contests
+from dew.training import Layout, MeshSpec, Trainer, contest as contests
 from dew.training._fit import FitRun, signature_digest
 from dew.training.budget import Pause
 from dew.training.compiler import CompiledStep, StepCompiler
@@ -122,9 +123,12 @@ def _run(contest: Contest, calls: int, state=None) -> tuple[SimpleNamespace, lis
 
 class _Run:
     """A fit's run as a contest reads it (`dew.training._fit.FitRun`): its steps, what each launches and runs
-    beside its batch, each one's split, and the challengers' compiles it attempted."""
+    beside its batch, each one's split, and the challengers' compiles it attempted; a fresh run of unstated
+    steps, which admits a deferred challenger's contest (`contest.admitted`)."""
 
     def __init__(self):
+        self.steps: int | None = None
+        self.checkpointed = False
         self.compiled, self.launched, self.programs, self.splits = CodeBounded(), {}, set(), {}
         self.challenged, self.keyed_last, self.reads = 0, "signature", {}
         self.awaiting: Contest | None = None
@@ -366,7 +370,7 @@ def test_a_rejected_closing_attempts_update_and_the_next_one_are_told_apart_at_o
     another at the same count of updates, which the read of the update a state stands in (`update_open`,
     `Open.at`) tells from the one dropped by the step each window began at (row 21449)."""
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=1, accumulation=2,
-                      checkpoints=None, advanced=TrainerAdvanced(dynamic_scale=True))
+                      checkpoints=None, numerics=Numerics(loss_scaling="dynamic"))
     state, batch = trainer.place()[0], functools.partial(_scaled_batch, trainer, overflowing=1)
     step, opened = trainer.compile(state, batch(0)), []
     for position in range(3):
@@ -386,8 +390,8 @@ def test_a_sampled_contests_update_a_rejection_dropped_counts_for_neither_plan(m
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(contests, "time", SimpleNamespace(perf_counter=lambda: clock.now))
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=1, accumulation=2,
-                      checkpoints=None, advanced=TrainerAdvanced(dynamic_scale=True,
-                                                                 inspection=Inspection(every=1)))
+                      checkpoints=None, numerics=Numerics(loss_scaling="dynamic"),
+                      inspection=Inspection(every=1))
     state, batch = trainer.place()[0], functools.partial(_scaled_batch, trainer, overflowing=5)
     step = trainer.compile(state, batch(0))
 
@@ -423,7 +427,7 @@ def test_a_prepared_plan_takes_a_batch_as_one_of_one_part_where_its_prepare_alon
 
     def planned(split: int):
         trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=split, mesh=mesh,
-                          checkpoints=None, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                          checkpoints=None, layout=Layout(min_shard=1))
         trainer.device_mesh = mesh.build(jax.devices()[:2])
         trainer.phase_passes.read(((_Featured(),),))
         x = np.ones((8, FEATURES), np.float32)
@@ -496,44 +500,14 @@ def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower
         assert run.compiled.values() == [(contest, settled[0][0])]
 
 
-def test_a_deferred_challengers_compile_is_the_fits_own_and_recorded_as_a_compile(faked):
-    """A deferred challenger decided where the plan's updates alone have run, at the fit's compile boundary
-    before its next call (`contest.challenger_compiled`), its compile finding a plan the contest lets go:
-    its seconds the compile's, its record a compile's (`StepCompiled`) under the challenger's own signature,
-    counted among the run's compiles though it made no entry of its steps; none at the calls after it (row
-    21452: compiled inside the step's call, its seconds read as the step's, no compile recorded)."""
-    ran, settled = [], []
-    challenger = _contestant(faked, 1.0, "challenger", ran, 1, 4)
-
-    def compile_finer(state, batch):
-        faked.now += 5.0
-        return Attempted(challenger.compiled, None)
-
-    contest = Contest((_contestant(faked, 2.0, "plan", ran, 1, 2),), _noted(settled), faked.lay,
-                      Deferred(1.5, compile_finer, lambda: True))
-    run = _held(contest, 1)
-    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0))
-    # Its batches placed whole while its challenger's reads are unknown (`contest.placing`).
-    signature = batch_signature({"x": np.zeros((8, FEATURES), np.float32)})
-    run.reads = {trainer.phase_passes.key(signature): (False,)}
-    contests.placing(trainer, run, signature)
-    assert run.reads == {}, run.reads
-    state, _ = _run(contest, len(ALONE))
-    made = run.compiled.made
-    compiled = contests.challenger_compiled(trainer, run, "signature", state, None)
-    assert compiled is not None and compiled.seconds == 5.0, compiled
-    assert compiled.signature == signature_digest(("signature", 1)) and run.challenged == 1, compiled
-    assert run.compiled.made == made and settled[0][2].by == "its challenger's compile", settled
-    assert contests.challenger_compiled(trainer, run, "signature", state, None) is None
-    assert contests.unproven(run) is None
-
-
 def test_a_fits_compile_boundary_decides_a_due_challenger_as_one_of_its_compiles(faked):
     """A fit's compile boundary (`Trainer._compiled_for`) over the step its run holds for a batch, a contest
     whose plan's updates alone have run and whose challenger it decides there (`Contest.due`): its compile,
     which finds a plan the contest lets go, is one of the run's compiles (`FitRun.compiles`), its seconds the
     interval's compiling, its record a `StepCompiled` under the challenger's signature (row 21452: compiled
-    inside the step's call, its seconds read as the step's, no compile recorded nor counted)."""
+    inside the step's call, its seconds read as the step's, no compile recorded nor counted); the boundary
+    after it decides and compiles nothing, no entry made of the run's steps, nor any challenger's first run
+    awaited."""
     from dew.telemetry.records import StepCompiled
     from dew.training.interval import Interval
     from dew.training.startup import Startup
@@ -555,12 +529,14 @@ def test_a_fits_compile_boundary_decides_a_due_challenger_as_one_of_its_compiles
     contest.held(run, key)
     run.compiled.hold(key, (contest, contest.counted), 1)
     _run(contest, len(ALONE))
-    compiles = run.compiles
-    trainer._compiled_for(run.compiled, state, batch, run, interval)
+    compiles, made = run.compiles, run.compiled.made
+    for _ in range(2):
+        trainer._compiled_for(run.compiled, state, batch, run, interval)
     reported = [value for _, value in tracker.artifacts if isinstance(value, StepCompiled)]
     assert run.compiles == compiles + 1 and interval.compiling == 5.0, (run.compiles, interval.compiling)
     assert [(each.seconds, each.signature) for each in reported] == [(5.0, signature_digest((key, 1)))]
-    assert settled[0][2].by == "its challenger's compile", settled
+    assert settled[0][2].by == "its challenger's compile" and run.compiled.made == made, settled
+    assert contests.unproven(run) is None
 
 
 def test_a_challengers_first_run_is_awaited_at_its_own_first_call(faked):
@@ -577,6 +553,37 @@ def test_a_challengers_first_run_is_awaited_at_its_own_first_call(faked):
         state, _ = _run(contest, 1, state)
     # The challenger's own compile, whose fit its first run reports (row 21508: the plan's was).
     assert awaited == [None, plans[1].compiled, *[None] * (len(ORDER) - 2)], awaited
+
+
+def test_a_deferred_contest_settling_on_its_plan_uncompiled_places_its_batches_as_its_plan_reads():
+    """A fit's plan contested beside a challenger held deferred (`Deferral`): its batches are placed whole
+    while it is undecided (`placing`), and once it settles on its plan with no compile, its plan's updates
+    too few to time when it decides, they are placed as the plan's step reads them again (row 21560: placed
+    whole for the rest of the run, its prefetch copying every leaf the step never read)."""
+    from dew.training.distributed import step_reads
+
+    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None)
+    x = np.ones((8 * jax.device_count(), FEATURES), np.float32)
+    batch = shard_batch(trainer.device_mesh, {"x": x, "y": 2 * x[:, :2]})
+    state = trainer.place()[0]
+    trainer.compile(state, batch)
+    compiled = trainer._compiled
+    assert compiled is not None and compiled.planned is not None
+    deferring = dataclasses.replace(compiled.planned, deferral=Deferral(2, {}, 1.0))
+    run = _Run()
+    contest = contests.contested(trainer, dataclasses.replace(compiled, planned=deferring), run, batch).step
+    assert isinstance(contest, Contest)
+    _held(contest, 1, run)
+    signature = batch_signature(batch)
+    key = trainer.phase_passes.key(signature)
+    assert trainer.executable is not None
+    read = step_reads(trainer.executable, signature)
+    # A mask its plan's step published before, which a deferral's unknown reads must not keep.
+    run.reads[key] = tuple(not each for each in read)
+    contests.placing(trainer, run, signature)
+    assert key not in run.reads, run.reads
+    assert contest.decided(state, batch) is None and contest.taken is not None
+    assert run.reads[key] == read, run.reads
 
 
 def test_a_deferred_challenger_its_search_refuses_leaves_the_run_on_its_plan(faked):
@@ -623,7 +630,7 @@ def test_a_fit_admits_the_contests_its_steps_left_hold_and_none_outside_one():
 
     def inspected(every: int, accumulation: int = 1) -> Trainer:
         return Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), accumulation=accumulation,
-                       advanced=TrainerAdvanced(inspection=Inspection(every=every)))
+                       inspection=Inspection(every=every))
 
     # Every update sampled, each timed as the one dispatch it is; every second one, the others alone timed,
     # half the steps left (row 21447: no sampled update was timed, and a contest never ended).
@@ -690,20 +697,39 @@ def test_a_run_sampling_every_update_times_each_plan_over_its_sampled_updates(fa
     assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
 
 
-def test_a_search_under_autopgle_holds_no_challenger_beside_the_plan_it_guides():
-    """Under JAX's AutoPGLE a search admits one plan, which it guides (`Planned.guided`): on devices that
-    run steps it times none against another (`FitSearch.timed`), holding no challenger a contest could take
-    unguided (row 21307)."""
+def test_a_search_under_autopgle_holds_no_challenger_nor_deferral_beside_the_plan_it_guides():
+    """Under JAX's AutoPGLE a search admits one plan, which it guides (`Planned.guided`): on devices that run
+    steps it times none against another (`FitSearch.timed`), so its reprice (`repricing.attempted`), asked
+    a place where the fit admits a deferred contest, holds none uncompiled beside the plan (`Deferral`) and
+    reprices it by its estimate, as a compile-only search does; without AutoPGLE the same walk holds it
+    uncompiled with its floor (row 21307: a contest could take a challenger the guide never guided; the
+    review of its witness: one reading the property alone stayed green whatever the reprice did with it)."""
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0))
     search = FitSearch(lambda *args, **kwargs: pytest.fail("the search lowers nothing here"),
                        lambda _: None, trainer.objective, trainer.device_mesh, xla_defaults=False,
                        narrow=True, ns_group=None, base=None, resumed=None,
                        contests=Contests(challenged=True, deferred=True))
-    assert search.timed
+    fit, place, asked = object(), object(), []
+    priced = Priced(None, 2, 0.0, Floor(1.0, 1.0, 0.0))
+
+    def order():
+        yield place, 4
+
+    def walked(timed: bool) -> Deferral | None:
+        # The walk as a search on attached GPUs takes it, `timed` as the search reads it, each place dearer
+        # than the fit by its estimate, so an untimed walk compiles none.
+        walk = SimpleNamespace(timed=timed, contests=search.contests, folded={}, deferral=None,
+                               rung_now=lambda: fit, at=asked.append, current=lambda: {"place": "asked"},
+                               cheaper=lambda split, priced: False)
+        assert attempted(walk, order(), [], priced) == (2 if timed else None)
+        assert asked[-1] is fit
+        return walk.deferral
+
+    assert search.timed and walked(search.timed) == Deferral(4, {"place": "asked"}, 4.0)
     enabled = jax.config.jax_enable_pgle
     jax.config.update("jax_enable_pgle", val=True)
     try:
-        assert not search.timed
+        assert not search.timed and walked(search.timed) is None
     finally:
         jax.config.update("jax_enable_pgle", val=enabled)
 
@@ -743,7 +769,7 @@ def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_s
 
     def planned(split: int, min_shard: int):
         trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=split, mesh=mesh,
-                          checkpoints=None, advanced=TrainerAdvanced(layout=Layout(min_shard=min_shard)))
+                          checkpoints=None, layout=Layout(min_shard=min_shard))
         trainer.device_mesh = mesh.build(jax.devices()[:2])
         x = np.ones((8, FEATURES), np.float32)
         trainer.compile(trainer.place()[0], shard_batch(trainer.device_mesh, {"x": x, "y": 2 * x[:, :2]}))
@@ -888,7 +914,7 @@ def test_a_phased_runs_contest_settled_in_another_phase_keeps_its_own_plan_and_a
     def fitted(directory: str, **fit) -> tuple[Trainer, TrainState]:
         trainer = Trainer(phase_device_worker.Pooled(), optax.sgd(0.125), key=jax.random.key(0),
                           checkpoints=Checkpoints(str(tmp_path / directory)),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                          layout=Layout(min_shard=1, tolerance=1.0))
         return trainer, trainer.fit(data, steps=steps, log_every=100, checkpoint_every=8, **fit)
 
     with monkeypatch.context() as patched:
@@ -931,7 +957,7 @@ class _Bucketed:
 
         trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=split,
                           accumulation=self.accumulation, checkpoints=Checkpoints(str(self.directory)),
-                          advanced=TrainerAdvanced(dynamic_scale=self.scaled))
+                          numerics=Numerics(loss_scaling="dynamic") if self.scaled else None)
         loader = Loader(lambda partition: Replaying(batch_at), None, batch=self.wide, records=None,
                         batches=(self.wide, self.narrow))
         every = 2 * self.accumulation
@@ -985,7 +1011,7 @@ def test_an_update_whose_first_attempt_was_rejected_runs_on_at_the_split_it_open
 
 
 def test_a_resumed_lowering_lowers_the_step_at_the_split_its_checkpoint_states(tmp_path):
-    """A run lowered for a GPU alone (`TrainerAdvanced.lower_for`) that resumes a checkpoint saved at four
+    """A run lowered for a GPU alone (`Trainer`'s `_lower_for`) that resumes a checkpoint saved at four
     microbatches lowers its step at four, the split the checkpoint states of its program and its state's
     window was laid out at (`StepCompiler.resolved`), as the run resumed stating four lowers it, not as the
     run resumed stating one does: each of the three lowers over the one restored state."""
@@ -998,7 +1024,7 @@ def test_a_resumed_lowering_lowers_the_step_at_the_split_its_checkpoint_states(t
     def trainer(split: int | Literal["auto"], lowered: bool) -> Trainer:
         return Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=split,
                        checkpoints=Checkpoints(str(tmp_path / "run")),
-                       advanced=TrainerAdvanced(lower_for="sm90" if lowered else None))
+                       _lower_for="sm90" if lowered else None)
 
     def lowered(split: int | Literal["auto"]) -> str:
         with pytest.raises(Lowered) as raised:

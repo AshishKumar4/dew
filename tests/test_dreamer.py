@@ -16,7 +16,6 @@ from dew.objectives.rl.dreamer import DreamerRollout, DreamerV3Objective, WorldM
 from dew.objectives.rl.tssm import TSSM
 from dew.rl.distributions import symexp, twohot_bins, twohot_loss, twohot_mean
 from dew.rl.env import Batched, TimeLimit, TimeStep
-from dew.training import TrainerAdvanced
 
 
 @struct.dataclass
@@ -222,7 +221,7 @@ def test_even_twohot_bins_space_supports_evenly_and_dreamer_validates_bounds_and
     rollout = DreamerRollout(four_obj, Batched(TimeLimit(Target(2), episode_length=20), 4), capacity=64,
                              batch=4, length=8, train_ratio=24.0, prefill=12)
     trainer = Trainer(four_obj, optax.adam(1e-3), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(rollout=rollout),
+                      rollout=rollout,
                       checkpoints=None, tracker=None)
     state = trainer.initial_state()
     rollout(state, {}, jax.random.key(1), objective=four_obj)

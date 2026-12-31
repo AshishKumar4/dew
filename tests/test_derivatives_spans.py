@@ -380,13 +380,12 @@ def test_a_declared_backwards_raw_product_is_one_program_within_its_call_and_pas
     np.testing.assert_array_equal(np.asarray(past), np.asarray(whole))
 
 
-def test_a_quantized_model_a_declared_backward_differentiates_computes_under_its_own_provider():
-    """A declared derivative whose backward differentiates a model Qwix quantizes by a provider of its own (a
-    separately quantized child, its product a declared derivative's forward): the backward runs with Qwix's
-    dispatch suspended for the providers it began within, none here (`dew._cache.unintercepted`), and the
-    child's provider, entered within it, intercepts its own products (`dew._cache.suspending`), so the
-    child's value is its quantized one, as called on its own, never the whole product's (row 21483)."""
-    qwix = pytest.importorskip("qwix")
+def _differentiated_child(provider):
+    """A child model `provider` quantizes (`qwix.quantize_model`), its product a declared derivative's
+    forward, beside the product itself and a declared derivative whose backward differentiates the child
+    (rows 21483, 21386)."""
+    import qwix
+
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Protected
 
@@ -405,13 +404,47 @@ def test_a_quantized_model_a_declared_backward_differentiates_computes_under_its
         def __call__(self, x):
             return inner(x)
 
-    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
-    child = qwix.quantize_model(Child(), qwix.QtProvider([rule]))
+    child = qwix.quantize_model(Child(), provider)
     outer = derivatives.declared_derivative(
         Protected(), lambda x: x, lambda x: (x, None),
         lambda saved, cotangent: (jax.vjp(lambda x: child.apply({}, x), cotangent)[0],))
+    return product, child, outer
+
+
+def test_a_quantized_model_a_declared_backward_differentiates_computes_under_its_own_provider():
+    """A declared derivative whose backward differentiates a model Qwix quantizes by a provider of its own (a
+    separately quantized child, its product a declared derivative's forward): the backward runs with Qwix's
+    dispatch suspended for the providers it began within, none here (`dew._cache.unintercepted`), and the
+    child's provider, entered within it, intercepts its own products (`dew._cache.suspending`), so the
+    child's value is its quantized one, as called on its own, never the whole product's (row 21483)."""
+    qwix = pytest.importorskip("qwix")
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    product, child, outer = _differentiated_child(qwix.QtProvider([rule]))
     x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
     (within,) = jax.vjp(outer, x)[1](x)
+    alone = child.apply({}, x)
+    np.testing.assert_array_equal(np.asarray(within), np.asarray(alone))
+    assert not np.array_equal(np.asarray(alone), np.asarray(product(x))), alone
+
+
+def test_a_model_reusing_its_callers_provider_a_declared_backward_differentiates_computes_its_own_quantized():
+    """A declared derivative whose backward differentiates a model Qwix quantizes by the very provider the
+    model around the call is quantized by (one `QtProvider` instance, `qwix.quantize_model` of each): the
+    backward suspends that provider's dispatch (`dew._cache.unintercepted`), and the child's explicit call
+    of its scope resumes it while it runs (Qwix's `wrap_func_intercepted`, post11), its token naming the
+    re-entry so Dew's suspension holds no more within it (`dew._cache.suspending`): the child's value is its
+    quantized one, as called on its own, never the whole product's (row 21386)."""
+    qwix = pytest.importorskip("qwix")
+    provider = qwix.QtProvider([qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)])
+    product, child, outer = _differentiated_child(provider)
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return jax.vjp(outer, x)[1](x)[0]
+
+    x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
+    within = qwix.quantize_model(Parent(), provider).apply({}, x)
     alone = child.apply({}, x)
     np.testing.assert_array_equal(np.asarray(within), np.asarray(alone))
     assert not np.array_equal(np.asarray(alone), np.asarray(product(x))), alone
@@ -1706,6 +1739,37 @@ def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
     assert np.array_equal(np.asarray(val_cached), np.asarray(val_fresh))
     assert np.array_equal(np.asarray(grad_cached), np.asarray(grad_fresh))
 
+    # Keyword-default (`gemm`), `functools.partial` (`row_norm_fwd`), and precision-scoped (`attention`)
+    # composites all seal and hit `_cached_span_statement`; mutable partial args are rejected by the guard.
+    import functools
+
+    from dew._stated import library_function
+
+    assert derivatives._pure_function_guard(
+        functools.partial(composites.rows._row_norm_fwd_decomp, _out_dtype=jnp.dtype(jnp.bfloat16)),
+        library_function,
+    ) is not None
+    assert derivatives._pure_function_guard(
+        functools.partial(composites.rows._row_norm_fwd_decomp, _out_dtype={"mutable": 1}),
+        library_function,
+    ) is None
+    w = jnp.ones((8, 8), jnp.bfloat16)
+    qkv = jnp.ones((1, 4, 8), jnp.bfloat16)
+    norm_scale = jnp.ones((8,), jnp.bfloat16)
+    jax.clear_caches()
+    span_hits_before = derivatives._cached_span_statement.cache_info().hits
+    with generation.assumed("sm103"):
+        def multi_composites(x, weight, scale, q):
+            g = composites.gemm(x, weight) + composites.gemm(x, weight)
+            n = (composites.row_norm_fwd(x, weight=scale, out_dtype=jnp.bfloat16)[0]
+                 + composites.row_norm_fwd(x, weight=scale, out_dtype=jnp.bfloat16)[0])
+            a1 = composites.attention_surface(q, q, q, layout="bhsd", mask="causal", scale=0.25)[0]
+            a2 = composites.attention_surface(q, q, q, layout="bhsd", mask="causal", scale=0.25)[0]
+            return g, n, a1 + a2
+
+        jax.eval_shape(multi_composites, arr, w, norm_scale, qkv)
+    assert derivatives._cached_span_statement.cache_info().hits >= span_hits_before + 3
+
     factor = 1.0
     nested_box = ({"scale": 1.0},)
 
@@ -1942,10 +2006,11 @@ def test_stated_named_leaf_and_record_caches_collect_reloaded_modules():
     import weakref
 
     from dew import _stated
-    from dew.nn import activations
+    from dew.nn import activations, derivatives
     from dew.nn.kernels import formats
 
     _stated._named_function_entry.cache_clear()
+    derivatives._cached_span_statement.cache_clear()
     before_fn_hits = _stated._named_function_entry.cache_info().hits
     probe_mat = jnp.ones((32, 32), jnp.bfloat16)
     jax.make_jaxpr(lambda x: formats.MxFp8.quantized(x))(probe_mat)
@@ -1988,3 +2053,63 @@ def test_stated_named_leaf_and_record_caches_collect_reloaded_modules():
     old_mod_ref, old_fn_ref, old_cls_ref = _run_module_reload()
     gc.collect()
     assert old_mod_ref() is None and old_fn_ref() is None and old_cls_ref() is None
+
+    _check_partial_span_cache_and_order(activations)
+
+
+def _check_partial_span_cache_and_order(activations):
+    """`bound_span` / `functools.partial` over pure library functions and sealed composites hit
+    `_cached_span_statement` across fresh partial instances, preserve keyword/frozenset iteration order
+    through `marked` on a warm cache, and keep distinct sealed closures sharing `__code__` apart."""
+    import functools
+    import sys
+
+    from dew._stated import library_function
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import KernelGlue
+
+    jax.clear_caches()
+    bound_fn = derivatives.bound_span(KernelGlue(), activations._dispatched_gated)
+    probe_x = jnp.ones((4, 8), jnp.bfloat16)
+    hits0 = derivatives._cached_span_statement.cache_info().hits
+    jax.make_jaxpr(lambda g, u: bound_fn(
+        g, u, activation="swiglu", implementation="auto", axes=None, packed=False))(probe_x, probe_x)
+    jax.make_jaxpr(lambda g, u: bound_fn(
+        g, u, activation="swiglu", implementation="auto", axes=None, packed=False))(probe_x[:2], probe_x[:2])
+    assert derivatives._cached_span_statement.cache_info().hits > hits0
+
+    def _ordered_kw(z, **kw):
+        weight = sum(val * (pos + 1) for pos, val in enumerate(kw.values()))
+        return z * weight
+
+    order_mod = "_dew_probe_partial_order_mod"
+    _, ordered_fn = _frozen_lib_function(order_mod, "ordered_kw", _ordered_kw)
+    try:
+        one_x = jnp.ones((2,), jnp.float32)
+        run_ab = jax.jit(lambda z: derivatives.marked(
+            KernelGlue(), functools.partial(ordered_fn, a=1.0, b=4.0))(z))
+        run_ba = jax.jit(lambda z: derivatives.marked(
+            KernelGlue(), functools.partial(ordered_fn, b=4.0, a=1.0))(z))
+        val_ab = run_ab(one_x)
+        val_ba = run_ba(one_x)
+        assert float(val_ab[0]) == 9.0 and float(val_ba[0]) == 6.0, (val_ab, val_ba)
+        hits_before = derivatives._cached_span_statement.cache_info().hits
+        val_ab2 = jax.jit(lambda z: derivatives.marked(
+            KernelGlue(), functools.partial(ordered_fn, a=1.0, b=4.0))(z))(jnp.ones((3,), jnp.float32))
+        assert float(val_ab2[0]) == 9.0
+        assert derivatives._cached_span_statement.cache_info().hits > hits_before
+    finally:
+        sys.modules.pop(order_mod, None)
+
+    def _make_sealed(scale: float):
+        def _wrapped(z):
+            return z * scale
+        derivatives.seal_span(_wrapped, (activations._dispatched_gated,))
+        return _wrapped
+
+    s_one, s_two = _make_sealed(2.0), _make_sealed(5.0)
+    g_one = derivatives._pure_function_guard(functools.partial(s_one), library_function, allow_sealed=True)
+    g_two = derivatives._pure_function_guard(functools.partial(s_two), library_function, allow_sealed=True)
+    assert g_one is not None and g_two is not None and g_one != g_two
+    assert (derivatives._cached_span_statement(functools.partial(s_one), "Protected", g_one)
+            != derivatives._cached_span_statement(functools.partial(s_two), "Protected", g_two))

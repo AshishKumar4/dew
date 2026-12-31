@@ -1058,8 +1058,8 @@ its layers in a DiLoCo run (its groups' copies stack apart) and one keeping ever
 (`Layout(stage_local=False)`)."""
 
 
-def _advanced(store: str) -> dict:
-    """The fields of a `TrainerAdvanced` keeping its state in `store` (`STORES`)."""
+def _settings(store: str) -> dict:
+    """The `Trainer` settings keeping its state in `store` (`STORES`)."""
     from dew.training import DiLoCo
 
     return {"stacked": {}, "diloco": {"diloco": DiLoCo(every=2)},
@@ -1081,7 +1081,7 @@ def test_a_trainers_step_scans_its_decoders_runs_where_its_state_stores_them_sta
     from dew.config import Diagnostics
     from dew.kernels import Kernels
     from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.training import Trainer, TrainerAdvanced
+    from dew.training import Trainer
 
     model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
                               max_seq_len=SEQ_LEN + 1)
@@ -1089,7 +1089,7 @@ def test_a_trainers_step_scans_its_decoders_runs_where_its_state_stores_them_sta
 
     def compiled(scope: bool | None = None) -> tuple[int, bool]:
         trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0),
-                          mesh=MeshSpec(), advanced=TrainerAdvanced(**_advanced(store)))
+                          mesh=MeshSpec(), **_settings(store))
         trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
         with contextlib.nullcontext() if scope is None else stacked(scope):
             state = trainer._as_step(trainer.initial_state())
@@ -1107,7 +1107,7 @@ def test_a_trainers_step_scans_its_decoders_runs_where_its_state_stores_them_sta
 
 
 def test_a_rollout_run_keeps_its_state_on_its_layers_and_a_call_follows_its_store():
-    """A run sampling its rollouts from its state (`TrainerAdvanced.rollout`) keeps it on its layers, where
+    """A run sampling its rollouts from its state (`Trainer(rollout=)`) keeps it on its layers, where
     a decode's scan of a stacked store copies every layer out of it for a kernel XLA has no FFI handler for
     (row 19991; the default's head review: its sampler read the trainer's stacked state). Within a trainer's
     scope a call follows the store it is bound to (`decoder_stages.scanned`): a store on its layers runs them
@@ -1118,7 +1118,7 @@ def test_a_rollout_run_keeps_its_state_on_its_layers_and_a_call_follows_its_stor
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.rl import GRPOObjective, RolloutScheduler
     from dew.sampling import Sampling
-    from dew.training import Trainer, TrainerAdvanced
+    from dew.training import Trainer
     from dew.training.distributed import trainer_scope
 
     model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
@@ -1129,7 +1129,7 @@ def test_a_rollout_run_keeps_its_state_on_its_layers_and_a_call_follows_its_stor
 
     def stacks(given) -> bool:
         policy = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(),
-                         advanced=TrainerAdvanced(rollout=given))
+                         rollout=given)
         policy.device_mesh = MeshSpec().build(jax.devices()[:1])
         params = policy._as_step(policy.initial_state()).variables["params"]
         return any(key.key == "stages" for path, _ in jax.tree_util.tree_leaves_with_path(params)
@@ -1217,3 +1217,195 @@ def test_a_trainers_stacked_state_resumes_a_checkpoint_on_its_layers_and_reads_b
                                      jax.tree.leaves(read.variables["params"]), strict=True):
             assert_rows_near(np.atleast_2d(np.asarray(got)), np.atleast_2d(np.asarray(want)),
                              jax.tree_util.keystr(path), scaled=2.0 ** -14)
+
+
+def _check_one_pass_grouping(tokens, x):
+    """Row 21662: `_one_pass` reuses `spanned.first_pass_runs`, so `block_size=1` over alternating layers and
+    `steps=1` (no offsets formed) leave their spans plain instead of forcing `SCANNED_SPAN`."""
+    from dew.nn import programs
+    from dew.nn.backbones import loop_gathering
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    for loop_cfg in (
+        Loop(3, layers=(2, 6), step_norm=False,
+             rule=ResidualReads(block_size=1, read_at=TimeReads(knots=3)), gathered=True),
+        Loop(1, layers=(2, 6), step_norm=False,
+             rule=ResidualReads(block_size=2, read_at=TimeReads(knots=3)), gathered=True),
+    ):
+        alt = CausalTransformer(
+            vocab_size=VOCAB, emb_features=32, num_layers=6, num_heads=2, mlp_features=64,
+            max_seq_len=SEQ_LEN + 1, dtype="bfloat16",
+            layer_types=("linear_attention", "full_attention") * 3, loop=loop_cfg,
+        )
+        alt_vars = alt.init(jax.random.key(0), tokens)
+
+        def check_plain(mod):
+            traced = jax.make_jaxpr(
+                lambda h: loop_gathering._one_pass(
+                    mod, h, span=(2, 6), train=True,
+                    inputs={"per_layer_input": None, "attention_metadata": None}, store={})
+            )(x)
+            assert not any(eq.primitive.name == "scan" for eq in programs.equations(traced.jaxpr))
+            return x
+
+        alt.apply(alt_vars, method=check_plain)
+
+
+def _check_warmed_to_intercepted_gathered_reads(model, tokens):
+    """Warm `loop_gathering._READS` on a 2-device FSDP gathered loop (narrowing FP32 masters to BF16), then
+    verify a Flax `nn.intercept_methods` interceptor reading a matrix in FP32 bypasses `_READS` and receives
+    FP32 from `_gathered_params` rather than a prematurely narrowed BF16 copy."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones import loop_gathering
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout, MeshSpec
+
+    gathered_m = model.clone(
+        num_layers=4, layer_types=("linear_attention", "full_attention") * 2,
+        loop=Loop(3, layers=(0, 4), step_norm=False,
+                  rule=ResidualReads(block_size=2, read_at=TimeReads(knots=3)), gathered=True),
+    )
+    variables = gathered_m.init(jax.random.key(0), tokens)
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    layout = Layout(min_shard=1)
+    axes = boxed_axes(variables)
+    unboxed = nn.unbox(variables)
+    with boxed(axes):
+        sh = layout.shardings(mesh, unboxed)
+    v_sh = jax.device_put(unboxed, sh)
+    t_sh = jax.device_put(tokens, NamedSharding(mesh, P("fsdp", None)))
+    loop_gathering._READS.clear()
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout), boxed(axes):
+        jax.eval_shape(lambda v, t: gathered_m.apply(v, t, train=True), v_sh, t_sh)
+        assert len(loop_gathering._READS) >= 1
+        seen_dtypes: list[jnp.dtype] = []
+
+        def read_master_fp32(next_fun, args, kwargs, context):
+            out = next_fun(*args, **kwargs)
+            if context.method_name == "__call__" and context.module.name == "q_proj":
+                kernel = context.module.get_variable("params", "kernel")
+                seen_dtypes.append(jnp.dtype(kernel.dtype))
+                return out + (jnp.sum(kernel.astype(jnp.float32)) * 0.0).astype(out.dtype)
+            return out
+
+        with nn.intercept_methods(read_master_fp32):
+            jax.eval_shape(lambda v, t: gathered_m.apply(v, t, train=True), v_sh, t_sh)
+    assert len(seen_dtypes) >= 2 and all(dt == jnp.float32 for dt in seen_dtypes), seen_dtypes
+
+
+@pytest.mark.mesh(devices=2)
+def test_scanned_read_dtypes_parity_and_cached_residual_dtype():
+    """`loop_gathering.read_dtypes` scans homogeneous `ResidualReads` spans via `SCANNED_SPAN` with exact
+    `PassReads` parity against an unrolled pass, and `CausalTransformer.residual_dtype` caches under
+    `generation.drawing()` across like layers while separating layer indices when `INTERCEPTED` is active."""
+    from dew import _cache
+    from dew.nn.backbones import causal_transformer, loop_gathering
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels import generation
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    model = CausalTransformer(
+        vocab_size=VOCAB, emb_features=32, num_layers=6, num_heads=2, mlp_features=64,
+        max_seq_len=SEQ_LEN + 1, dtype="bfloat16",
+        layer_types=("linear_attention", "full_attention") * 3,
+        loop=Loop(3, layers=(2, 6), step_norm=False,
+                  rule=ResidualReads(block_size=2, read_at=TimeReads(knots=3)), gathered=True),
+    )
+    tokens = jnp.ones((2, SEQ_LEN), jnp.int32)
+    variables = model.init(jax.random.key(0), tokens)
+    x = jnp.ones((2, SEQ_LEN, 32), jnp.bfloat16)
+
+    def probe_both(mod):
+        loop_gathering._READS.clear()
+        scanned_reads = loop_gathering.read_dtypes(
+            mod, x, {"per_layer_input": None, "attention_metadata": None}, span=(2, 6), train=True, store={})
+        orig_one_pass = loop_gathering._one_pass
+        try:
+            loop_gathering._READS.clear()
+            loop_gathering._one_pass = (
+                lambda m, h, *, span, train, inputs, store: m.stack(
+                    h, span=span, train=train, decode=False, kv_store=store, **inputs))
+            unrolled_reads = loop_gathering.read_dtypes(
+                mod, x, {"per_layer_input": None, "attention_metadata": None},
+                span=(2, 6), train=True, store={})
+        finally:
+            loop_gathering._one_pass = orig_one_pass
+        assert scanned_reads == unrolled_reads, (scanned_reads, unrolled_reads)
+
+        causal_transformer._RESIDUAL_DTYPE.clear()
+        eval_calls: list[bool] = []
+        orig_eval = jax.eval_shape
+
+        def counting_eval(*args, **kwargs):
+            eval_calls.append(generation.draws())
+            return orig_eval(*args, **kwargs)
+
+        jax.eval_shape = counting_eval
+        try:
+            d2 = mod.residual_dtype(x, train=True, decode=False, per_layer_input=None, first=2)
+            after_first = len(eval_calls)
+            assert after_first >= 1 and all(eval_calls), eval_calls
+            d4 = mod.residual_dtype(x, train=True, decode=False, per_layer_input=None, first=4)
+            assert d2 == d4 and len(eval_calls) == after_first
+            assert len(causal_transformer._RESIDUAL_DTYPE) == 1
+            with _cache.INTERCEPTED(new_value=True):
+                d2_int = mod.residual_dtype(x, train=True, decode=False, per_layer_input=None, first=2)
+                after_int2 = len(eval_calls)
+                d4_int = mod.residual_dtype(x, train=True, decode=False, per_layer_input=None, first=4)
+                after_int4 = len(eval_calls)
+                d4_int_hit = mod.residual_dtype(x, train=True, decode=False, per_layer_input=None, first=4)
+            assert d2_int == d4_int == d4_int_hit == d2
+            assert after_int2 > after_first and after_int4 > after_int2 and len(eval_calls) == after_int4
+            assert len(causal_transformer._RESIDUAL_DTYPE) == 3 and all(eval_calls)
+        finally:
+            jax.eval_shape = orig_eval
+        # Verify `_one_pass` scans via `SCANNED_SPAN` under default auto scan and stays plain (zero `scan`
+        # equations) under `generation.chosen(layer_scan="plain")`, with identical `PassReads`.
+        from dew.nn import programs
+
+        auto_traced = jax.make_jaxpr(
+            lambda h: loop_gathering._one_pass(
+                mod, h, span=(2, 6), train=True,
+                inputs={"per_layer_input": None, "attention_metadata": None}, store={})
+        )(x)
+        assert any(eq.primitive.name == "scan" for eq in programs.equations(auto_traced.jaxpr))
+        with generation.chosen(layer_scan="plain"):
+            plain_traced = jax.make_jaxpr(
+                lambda h: loop_gathering._one_pass(
+                    mod, h, span=(2, 6), train=True,
+                    inputs={"per_layer_input": None, "attention_metadata": None}, store={})
+            )(x)
+            assert not any(eq.primitive.name == "scan" for eq in programs.equations(plain_traced.jaxpr))
+            loop_gathering._READS.clear()
+            plain_reads = loop_gathering.read_dtypes(
+                mod, x, {"per_layer_input": None, "attention_metadata": None},
+                span=(2, 6), train=True, store={})
+        assert plain_reads == scanned_reads, (plain_reads, scanned_reads)
+        # An external Flax `nn.intercept_methods` interceptor bypasses `_RESIDUAL_DTYPE` so it observes
+        # every call and any dtype change rather than returning a stale cached dtype.
+        intercepted_calls: list[str] = []
+
+        def widen_layer(next_fun, args, kwargs, context):
+            out = next_fun(*args, **kwargs)
+            if context.method_name == "__call__" and context.module.name == "layers_2":
+                intercepted_calls.append(context.module.name)
+                return out.astype(jnp.float32)
+            return out
+
+        with nn.intercept_methods(widen_layer):
+            d2_w1 = mod.residual_dtype(x, train=True, decode=False, per_layer_input=None, first=2)
+            d2_w2 = mod.residual_dtype(x, train=True, decode=False, per_layer_input=None, first=2)
+        assert d2_w1 == d2_w2 == jnp.float32 and len(intercepted_calls) == 2, (
+            d2_w1, d2_w2, intercepted_calls)
+        return x
+
+    model.apply(variables, method=probe_both)
+    _check_one_pass_grouping(tokens, x)
+    _check_warmed_to_intercepted_gathered_reads(model, tokens)

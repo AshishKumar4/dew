@@ -8,7 +8,7 @@ import dataclasses
 import functools
 import hashlib
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import ClassVar, Literal, NamedTuple, Self, overload
 
 import jax
@@ -17,7 +17,7 @@ import numpy as np
 import rime as _rime
 from jax.typing import DTypeLike
 
-from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fields
+from dew.nn.float_bits import exact_power2, largest_magnitude, owed_product, quiet_nan, raw_fields
 from dew.nn.kernels import bits, generation, product as formats_of
 from dew.nn.precision import at_least_fp32, rounded_operand
 from dew.nn.sharding import placed_alike, whole_first
@@ -257,9 +257,14 @@ class _Packed:
         tensor scale a matrix), its form its own. Each column's codes and scales are its own alone, so the
         product of it is those columns of its own product, exactly (row 15047: a packed projection's members
         read apart, `dew.nn.dense.column_product`)."""
+        return self.along_width(lambda leaf, axis: columns_of(leaf, spans, axis))
+
+    def along_width(self, read: Callable[[jax.Array, int], jax.Array | np.ndarray]) -> Self:
+        """This matrix, or each of this bank's, with `read(field, axis)` in place of every field its width
+        lies on, along `axis` from the field's end (`leaf_axes`), and any other field as it is."""
         laid = self.leaf_axes((*(None,) * (len(self.shape) - 1), "width"))
         return dataclasses.replace(self, **{
-            name: columns_of(getattr(self, name), spans, axes.index("width") - len(axes))
+            name: read(getattr(self, name), axes.index("width") - len(axes))
             for name, axes in laid.items() if "width" in axes})
 
     @property
@@ -380,6 +385,16 @@ class NvFp4(_Packed):
         """Its values (`stage_values`) depth-major, `[..., depth, width]`, for a caller that holds a matrix
         so."""
         return jnp.swapaxes(self.stage_values(), -1, -2)
+
+    def values(self) -> jax.Array:
+        """Its values in float32 (`[..., depth, width]`): each code times its block's scale and its tensor
+        scale (one a matrix, or one a column, `columned`), the exact product rounded once, a subnormal among
+        them and an overflow an infinity (`float_bits.owed_product` of `decoded`'s, which owe
+        `bits.NVFP4_OWED`)."""
+        held = self.admitted()
+        scale = jnp.asarray(held.scale, jnp.float32)
+        scale = scale[..., None, :] if held.columned else scale[..., None, None]
+        return owed_product(held.decoded(), scale, round(math.log2(bits.NVFP4_OWED)))
 
     @property
     def shape(self) -> tuple[int, ...]:
