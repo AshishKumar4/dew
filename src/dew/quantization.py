@@ -64,7 +64,7 @@ import re
 import sys
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -1309,6 +1309,25 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     return straight_through(x, jnp.where(zero, jnp.zeros_like(rounded), rounded))
 
 
+class SiteCall(NamedTuple):
+    """What an `InputQuantization` makes of a Linear's call: its input's `quantizer`, and whether its product
+    is its `frozen` FP8 kernel's; neither where it leaves the call alone."""
+
+    quantizer: InputQuantizer | None
+    frozen: bool
+
+    @property
+    def untouched(self) -> bool:
+        return self.quantizer is None and not self.frozen
+
+    @property
+    def rounds(self) -> str | None:
+        """The format the call's input rows round to where that is all that is made of it, else None."""
+        if self.frozen or self.quantizer is None or self.quantizer.kind != "fp8_rows":
+            return None
+        return self.quantizer.rows
+
+
 @dataclasses.dataclass(frozen=True)
 class InputQuantization:
     """The quantization at a model's Linear sites: a checkpoint's input
@@ -1379,6 +1398,10 @@ class InputQuantization:
         scale = module.get_variable(QUANTIZATION, INPUT_SCALES[held[0]])
         return InputQuantizer(fetched(scale), held[0], self.e4m3_scale, self.format, self.rows)
 
+    def made_of(self, module: nn.Module) -> SiteCall:
+        """What the bound Linear `module`'s call becomes under this record."""
+        return SiteCall(self.quantizer(module), module.has_variable(QUANTIZATION, FROZEN_FP8[0]))
+
     def joined(self, model: nn.Module) -> nn.Module:
         """`model` computing under this record's frozen FP8 sites, and under
         the input quantization it already computes under, if any: one
@@ -1446,11 +1469,10 @@ class InputQuantization:
                 rounding = (*INPUT_SCALES.values(), FROZEN_FP8[0]) if kwargs.get("input_scales", True) else (
                     FROZEN_FP8[0],)
                 return next_fun(*args, **kwargs) or any(path[-1] in rounding for path in held)
-            calls = context.method_name in ("__call__", "_linear")
-            quantizer = record.quantizer(module) if calls else None
-            frozen = calls and module.has_variable(QUANTIZATION, FROZEN_FP8[0])
-            if quantizer is None and not frozen:
+            if (context.method_name not in ("__call__", "_linear")
+                    or (made := record.made_of(module)).untouched):
                 return next_fun(*args, **kwargs)
+            quantizer, frozen = made
             if not _linear_site(context, "/".join(module.path)):
                 return next_fun(*args, **kwargs)
             # A Linear's input arrives first or by its parameter's name.
@@ -1460,8 +1482,8 @@ class InputQuantization:
                 raise ValueError(f"{'/'.join(module.path)} holds an input scale or a frozen FP8 kernel, "
                                  "which a Linear contracting its input's trailing axis alone reads, a frozen "
                                  "kernel's in no batches of its own")
-            if quantizer is not None and quantizer.kind == "fp8_rows" and not frozen:
-                with rounding_rows(module, quantizer.rows):
+            if (form := made.rounds) is not None:
+                with rounding_rows(module, form):
                     return next_fun(*args, **kwargs)
             if quantizer is not None:
                 inputs = quantizer.qdq(inputs).astype(inputs.dtype)
@@ -1471,13 +1493,11 @@ class InputQuantization:
                 return next_fun(inputs, *args[1:], **kwargs)
             return next_fun(**{**kwargs, "inputs": inputs})
 
-        def rounds(module: nn.Module) -> str | None:
-            quantizer = record.quantizer(module)
-            if quantizer is None or quantizer.kind != "fp8_rows":
-                return None
-            return None if module.has_variable(QUANTIZATION, FROZEN_FP8[0]) else quantizer.rows
+        def reads(module: nn.Module, form: str | None) -> tuple[bool, str | None]:
+            made = record.made_of(module)
+            return (True, form) if made.untouched else (made.rounds is not None, made.rounds)
 
-        interceptor = RowsInterceptor(quantize_inputs, rounds)
+        interceptor = RowsInterceptor(quantize_inputs, reads)
 
         class InputQuantized(base):
             _dew_input_quantization: ClassVar[bool] = True
