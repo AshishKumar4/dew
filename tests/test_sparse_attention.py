@@ -1091,6 +1091,30 @@ def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_sha
     assert mask.sharding.is_equivalent_to(NamedSharding(mesh, rows), mask.ndim)
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_top_k_mask_of_scores_split_by_query_alone_keeps_its_queries_on_their_devices():
+    """`top_k_keys` of one row of scores whose queries an Explicit sequence axis splits, traced with no mesh
+    set (its rows mapped by `sharding.row_shards`): no axis splits the rows, so no map runs and the scores
+    and the keep mask stay as they lie, the mask split by query as the scores are, never gathered whole to
+    every device, and the unplaced call's bit for bit."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import generation
+    from dew.nn.sparse_selection import top_k_keys
+
+    rng = np.random.default_rng(21481)
+    scores = rng.integers(-3, 4, (1, 8, 160)).astype(np.float32) / 2
+    keep = rng.random(scores.shape) < 0.6
+    mesh = jax.make_mesh((2,), ("sequence",), (AxisType.Explicit,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, PartitionSpec(None, "sequence", None))
+    with generation.chosen(top_k="xla"):
+        alone = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
+        mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(jax.device_put(scores, split),
+                                                         jax.device_put(keep, split))
+    np.testing.assert_array_equal(np.asarray(mask), np.asarray(alone))
+    assert mask.sharding.is_equivalent_to(split, mask.ndim), mask.sharding
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_selections_bits_are_placed_as_its_queries_on_an_explicit_data_and_sequence_mesh():
     """`selected_bits` packed by XLA's program (`generation.chosen(selected_bits="xla")`) of a selection whose

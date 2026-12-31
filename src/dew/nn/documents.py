@@ -181,20 +181,27 @@ def holds_keys(segment_ids: CrossDocuments) -> jax.Array:
 
 def aligned_places(segment_ids: CrossDocuments) -> jax.Array:
     """Each query's place among its document's keys under causality or a window, `[B, Q]`: a document's
-    query of rank r among its Q queries sits at rank K - Q + r among its K keys (`CrossDocuments`). Its rank
-    and its document's count read every query of its row, derived over each row's queries whole
-    (`mesh.whole_along`: a sort takes no split dimension) and laid back as the queries lie (`placed_like`),
-    each device's own queries' ranks alone."""
+    query of rank r among its Q queries sits at rank K - Q + r among its K keys (`CrossDocuments`), its
+    document's keys counted (`held_keys`) and its rank read (`query_ranks`)."""
     queries, _ = document_ids(segment_ids)
+    return held_keys(segment_ids) + query_ranks(queries)
+
+
+def query_ranks(queries: jax.Array) -> jax.Array:
+    """Each query's rank among its document's queries less their count, `[B, Q]`: r - Q for a document's
+    query of rank r among its Q (`aligned_places`). Its rank and its document's count read every query of its
+    row, derived over each row's queries whole (`mesh.whole_along`: a sort takes no split dimension), its
+    rows as they lie, and laid back as the queries lie (`placed_like`), each device's own queries' ranks
+    alone."""
     whole = whole_along(queries, 1)
     order = query_order(whole)
     ordered = jnp.take_along_axis(_padding_last(whole), order, axis=-1)
     first = searched_rows(ordered, ordered, "left")
     count = searched_rows(ordered, ordered, "right") - first
-    # A query's rank among its document's queries and their count, put back in the queries' order.
+    # A query's rank among its document's queries less their count, put back in the queries' order.
     placed = rows_put(jnp.zeros_like(order), (jnp.arange(whole.shape[0])[:, None], order),
                       jnp.arange(whole.shape[-1])[None, :] - first - count)
-    return held_keys(segment_ids) + placed_like(placed, queries)
+    return placed_like(placed, queries)
 
 
 def cross_document_mask(segment_ids: CrossDocuments, *, causal: bool,
