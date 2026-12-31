@@ -372,6 +372,17 @@ def destination(device=None) -> GpuTarget:
     return gpu_target() if device is None or assumption() is not None else device_target(device)
 
 
+def own_device(devices: Sequence):
+    """The first of `devices` (a mesh's, a call's) this process holds, else their first: the device a key
+    every process of a pool shares resolves its target from (`target_key`, `target_flags`), each process its
+    own, whose facts its own driver reports (`runtime_facts`), never one process its device's and the others
+    the table's of a device another holds (row 21791)."""
+    import jax
+
+    rank = jax.process_index()
+    return next((device for device in devices if device.process_index == rank), devices[0])
+
+
 def target_key(device=None) -> str:
     """What a trace here, or one on `device`, derives its launches for, as a key across processes states it:
     a GPU's facts (`destination`'s), its own or an assumed one's, by their digest; any other platform by its

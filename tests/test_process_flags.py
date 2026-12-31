@@ -366,3 +366,32 @@ def test_a_pool_is_sized_for_nccl_where_its_process_opens_xla_cuda_alone(platfor
         py_paths.append(str(tmp_path))
     env = {**os.environ, "JAX_PLATFORMS": platforms, "PYTHONPATH": os.pathsep.join(py_paths)}
     assert _printed(SIZED, env) is sized
+
+
+def test_a_pool_whose_peer_opens_no_xla_cuda_joins_at_its_barrier_though_this_process_is_sized():
+    """A pool's join route is agreed before any process enters a collective (`communicators.joined`): a
+    process holding a sizing whose peer opens no XLA CUDA backend (here a stated peer's word) meets it at the
+    default backend's barrier, as the peer does, and enters no CUDA collective the peer would never meet
+    (row 21790)."""
+    from dew import _coordination, communicators
+
+    met = []
+    needs = communicators.Needs({}, {}, {}, {}, {}, 0.)
+    communicators.hold(communicators.Sizing(needs, 0.95, 0.9, {}, {}))
+    try:
+        with _coordination.round_through(lambda phase, word: [word, "= false"]):
+            communicators.joined(lambda: met.append("barrier"))
+    finally:
+        communicators.hold(None)
+    assert met == ["barrier"]
+
+
+def test_a_shared_keys_target_is_read_of_this_processs_own_device():
+    """A key every process of a pool shares (a restart's, a kept step's, a rung's) resolves its target from
+    the device this process holds among a mesh's (`generation.own_device`), whichever is first: over two
+    hosts' compile-only H100s laid the second host's first, this process's (row 21791)."""
+    from dew.nn.kernels import generation
+
+    first, second = generation.compile_only_gpus("sm90", 2, hosts=2)
+    assert (first.process_index, second.process_index) == (0, 1)
+    assert generation.own_device((second, first)) is first

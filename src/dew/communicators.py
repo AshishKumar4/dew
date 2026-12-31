@@ -48,6 +48,7 @@ import jax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from dew import _pool, _xla_flags
+from dew._coordination import agreed_values
 from dew._builds import dew_cache_dir
 from dew._cache import keep, kept_beside, read_kept
 from dew._code import code_digest
@@ -633,20 +634,24 @@ def held() -> Sizing | None:
 
 
 def joined(barrier: Callable[[], None]) -> None:
-    """Meet the pool's other processes: a sized process (`held`) by the process group's first collective on
-    CUDA's devices (`_across_processes`), whose communicators it measures, allocator growth excluded, and
-    holds; another by `barrier`, which JAX's default backend runs."""
-    sizing = _HELD
-    if sizing is None:
+    """Meet the pool's other processes by one route every process takes, agreed before any enters a
+    collective (row 21790): where each opens XLA's CUDA backend (`opens_xla_gpu`), the process group's first
+    collective on CUDA's devices (`_across_processes`), whose communicators a sized process (`held`)
+    measures, allocator growth excluded, and holds; where any does not, `barrier`, which JAX's default
+    backend runs. A process's own sizing, which another may lack (a platform allocator, a GPU whose memory
+    is unread), decides its accounting alone, never the route."""
+    _, opened = agreed_values("the pool's join", opens_xla_gpu, bool)
+    if not all(opened):
         barrier()
         return
     # CUDA's devices, ordered by rank, the ones NCCL's groups join, whatever backend JAX opens first (a CPU
     # selected first runs `barrier` there and makes no communicator of them; row 21767).
     devices = jax.devices("cuda")
     local = [device for device in devices if device.process_index == jax.process_index()]
-    before = _free(local)
+    sizing, before = _HELD, _free(local)
     _across_processes(devices)
-    hold(_RESIDENT.joined(sizing, _assignment(devices), jax.process_count(), before, _free(local)))
+    if sizing is not None:
+        hold(_RESIDENT.joined(sizing, _assignment(devices), jax.process_count(), before, _free(local)))
 
 
 def _across_processes(devices: Sequence) -> None:
