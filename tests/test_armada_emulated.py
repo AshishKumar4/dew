@@ -270,7 +270,7 @@ def test_a_lane_records_each_unit_on_the_inputs_it_ran_before_the_next_one_runs(
         if named[2]:
             source.write_text(source.read_text() + "\n# changed by the second unit\n")
         report(files[0])
-        return ci.Processes((0, "", False, "", set(), set(), {}), [], [], 1, [f"{FILE}::test_e"], {})
+        return ci.Processes(ci.Finished(0, opened=set()), [], [], 1, [f"{FILE}::test_e"], {})
 
     def epoch(python, name, held, *rest) -> str:
         events.append(f"recorded {name}")
@@ -307,7 +307,7 @@ def test_a_red_unit_revokes_its_greens_though_no_verdict_of_it_can_be_written(ci
 
     def ran(base, env_of, recycle, root, ends, grace, files, *rest):
         report(files[0], failed=True)
-        return ci.Processes((1, "boom", False, "", set(), set(), {}), [], [], 1, [f"{FILE}::test_e"], {})
+        return ci.Processes(ci.Finished(1, "boom", opened=set()), [], [], 1, [f"{FILE}::test_e"], {})
 
     def full(*rest, **named) -> None:
         raise OSError("ENOSPC")

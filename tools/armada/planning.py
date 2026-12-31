@@ -167,7 +167,8 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
 
 def _answered(work: Callable[[list[tuple[str, str]]], tuple], some: list[tuple[str, str]],
               answer: Path, stops: set[signal.Signals], mask: set[int | signal.Signals]) -> NoReturn:
-    """A forked process's whole life: `work` over `some`, pickled at `answer`; its error told where it raised.
+    """A forked process's whole life: `work` over `some`, pickled at `answer`; its error told where it raised,
+    if anything reads it.
     It ends at one of `stops` where it stands, `mask` its signals' again: an interrupt raised here, as in the
     plan, would come out in the plan's own code, which ends the other processes and takes their answers."""
     code = 1
@@ -178,10 +179,12 @@ def _answered(work: Callable[[list[tuple[str, str]]], tuple], some: list[tuple[s
         answer.write_bytes(pickle.dumps(work(some)))
         code = 0
     finally:
-        if code:
-            traceback.print_exc()
-        sys.stderr.flush()
-        os._exit(code)
+        try:
+            if code:
+                traceback.print_exc()
+            sys.stderr.flush()
+        finally:
+            os._exit(code)
 
 
 def looking(token: str) -> tuple[float, int]:
