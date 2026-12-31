@@ -186,6 +186,7 @@ from dew.checkpoints._step_records import (
     EARLIER_WINDOW,
     Selected,
     _check_shared,
+    any_step,
     counted_processes,
     gather_positions,
     position_table,
@@ -1224,11 +1225,11 @@ class Checkpoints:
         a model's alone (a weights-only save, which no resume reads) among them, which a run started
         afresh would write beside. A trainer refuses, under "auto" too, a directory whose steps none of
         which resumes are another run's (`dew.training.Trainer`'s one check of it, row 9019)."""
-        latest = self.latest
+        latest = None if resume == "never" else self.latest
         if resume == "require" and latest is None:
             raise ValueError(f"resume='require' continues a run, and {self.directory} holds no checkpoint "
                              "to continue")
-        held = None if resume != "never" else latest if latest is not None else self._newest(None, None)
+        held = None if resume != "never" else any_step(self)
         if held is not None:
             raise ValueError(f"resume={resume!r} starts a run afresh here, and {self.directory} holds a step "
                              f"at {held}{'' if latest is not None else ' that no run resumes'}; give the new "

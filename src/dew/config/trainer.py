@@ -497,7 +497,8 @@ class TrainerConfig:
             checkpoints = self.checkpoints(name)
         # The choice made inside the one scope whose close, as the fit places its state, lets its saves go.
         with (interrupts_held_but() as let, checkpoints,
-              chose(checkpoints, None if read is None else read.selected) as (scope, selected)):
+              chose(checkpoints, None if read is None else read.selected, fresh=self.resume == "never")
+              as (scope, selected)):
             reading = ResumeRead(checkpoints, selected) if read is None else read
             scope.callback(_READING.reset, _READING.set(reading))
             return let(lambda: work(reading))
