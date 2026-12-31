@@ -160,7 +160,7 @@ def test_turned_forked_adds_large_slots_stay_finite_under_first_decay():
     turns `(0, pi/4)` and decays `(1/4, 1)` on the portable route (Rime's launches take no added slot):
     rotating the opening sum into the document's last-token frame produces `sqrt(2) * M > FLT_MAX` before
     the walk applies the decay unless the rotated load carries a power-of-two scale
-    (`chunked_launch.TURN_LOAD_SCALE`, `recurrence_forked._opened_scaled`). It stays finite and matches
+    (`forked_documents.TURN_LOAD_SCALE`, `recurrence_forked._opened_scaled`). It stays finite and matches
     float64 `document_by_document` under check 1."""
     base = narrowed_draw(TURNED, 0)[0]
     assert base.state is not None and base.turn is not None

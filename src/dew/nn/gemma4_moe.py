@@ -96,6 +96,8 @@ class Gemma4Experts(nn.Module):
     implementation: str = 'auto'
     dispatch: str = 'auto'
     capacity_factor: float | None = None
+    expert_inputs: str | None = None
+    """The format its experts round their input rows to (`ExpertMLP.input_format`)."""
     norm_eps: float = 1e-6
     scale_offset: bool = False
     scale_after_cast: bool = False
@@ -125,7 +127,7 @@ class Gemma4Experts(nn.Module):
             num_experts=self.num_experts, hidden_features=self.hidden_features,
             out_features=self.out_features, activation=self.activation,
             implementation=self.implementation, dispatch=self.dispatch,
-            capacity_factor=self.capacity_factor, dtype=self.dtype,
+            capacity_factor=self.capacity_factor, input_format=self.expert_inputs, dtype=self.dtype,
             precision=self.precision, name='experts')(norm('experts_input_norm')(x), weights, indices)
         return norm('mlp_branch_norm')(mlp_out) + norm('experts_output_norm')(routed)
 

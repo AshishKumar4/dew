@@ -12,6 +12,7 @@ import contextvars
 import dataclasses
 import functools
 import json
+import logging
 import operator
 import threading
 import weakref
@@ -41,6 +42,7 @@ from dew.distributed.placement import (
 )
 from dew.held_updates import holds_back
 from dew.mesh import bound_rules
+from dew.nn.backbones.decoder_block import forward_module_key
 from dew.nn.backbones.loop_gathering import planned_gathering
 from dew.nn.kernels.generation import Route, assumed, gpu_mesh
 from dew.nn.kernels.options import (
@@ -51,12 +53,14 @@ from dew.nn.kernels.options import (
     laid_lowering,
     owned_program,
     program_key,
+    trace_context,
 )
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.programs import calls_the_host, traced_as
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over, stacked_axes, stored_at
+from dew.objectives.base import head_fused_of, head_tile_of
 from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
 from dew.state import TrainState, apart, taken, together
@@ -90,6 +94,7 @@ from dew.training.narrow import (
     stored_root,
 )
 from dew.training.planning import splits
+from dew.training.repricing import Contests
 from dew.training.stages import StageLocal
 from dew.training.staging import fetched_state
 from dew.training.transaction import (
@@ -244,6 +249,8 @@ class Stepping[LossT, EffectsT]:
     shape: RunShape
     validation: Callable[[TrainState], Validation]
     admitting: _cache.Carried
+    contests: Contests = dataclasses.field(default_factory=Contests)
+    """The contests the fit running the step admits of its plans (`dew.training.contest.admitted`)."""
     """The trace states the compile this step is made in stood in (`_cache.carried`), which every admission
     of its batches is made under (`dew.training.compiler.admit_batch`): its compile's, its AutoPGLE trial's
     inside the search, and each call's after, whatever the caller holds then, so its verdict's program is
@@ -471,30 +478,83 @@ def copies_narrow(settings: StepSettings, state: TrainState) -> bool:
 
 
 def step_weights(executable: jax.stages.Compiled) -> Origins:
-    """The origins of a compiled step's entry parameters (`entry_weights`), read off the arguments it traced
-    (`_candidate`: the state apart from its frozen trees, those trees, the batch and the microbatch's part):
-    the model's variables are the state's own (`variables`), its narrow copies (`compute`), its replicas'
-    (`ReplicaState.variables`) and its frozen trees; its optimizer's state, averages, sums, counters, key
-    and scale, the batch and the part are not. Every origin unknown for an executable over other
-    arguments."""
+    """The origins of the entry parameters of a compiled program of a step's plan (`entry_weights`,
+    `Planned.inventory`), read off the arguments it traced in their layout (`Planned.dispatch`): a step's,
+    sampled or not, the state apart from its frozen trees, those trees, the batch and the microbatch's
+    part, a prepared step's its prepared microbatch and admission between; a commit's the state, its frozen
+    trees and the step's loss, verdict and admission; a prepare's the batch and the update count. The
+    model's variables are a state's own (`variables`), its narrow copies (`compute`), its replicas'
+    (`ReplicaState.variables`) and the frozen trees that follow it; its optimizer's state, averages, sums,
+    counters, key and scale and every other argument are not (row 21453: a prepared step's six arguments
+    read as unknown, its gathers of rows as its weights'). Every origin unknown for keyword arguments,
+    which no program of a plan takes."""
     arguments, keywords = jax.tree.unflatten(executable.in_tree, range(executable.in_tree.num_leaves))
-    if keywords or len(arguments) != 4 or not isinstance(arguments[0], TrainState):
+    if keywords:
         return lambda number, element: None
-    moving, held, batch, part = arguments
-    marks = jax.tree.map(lambda _: False, moving)
-    variables = {"variables": jax.tree.map(lambda _: True, moving.variables),
-                 "compute": jax.tree.map(lambda _: True, moving.compute)}
-    if moving.inner is not None:
-        variables["inner"] = dataclasses.replace(marks.inner, variables=jax.tree.map(lambda _: True,
-                                                                                     moving.inner.variables))
-    leaves = [*jax.tree.leaves(dataclasses.replace(marks, **variables)), *[True] * len(jax.tree.leaves(held)),
-              *[False] * len(jax.tree.leaves((batch, part)))]
+    leaves: list[bool] = []
+    for index, argument in enumerate(arguments):
+        if isinstance(argument, TrainState):
+            leaves.extend(jax.tree.leaves(_state_weights(argument)))
+        else:  # The frozen trees follow the state they were split from (`apart`).
+            held = index > 0 and isinstance(arguments[index - 1], TrainState)
+            leaves.extend([held] * len(jax.tree.leaves(argument)))
     return entry_weights(executable, leaves)
+
+
+def _state_weights(state: TrainState) -> TrainState:
+    """`state`'s leaves marked True where they are the model's variables (`step_weights`), False else."""
+    marks = jax.tree.map(lambda _: False, state)
+    variables = {"variables": jax.tree.map(lambda _: True, state.variables),
+                 "compute": jax.tree.map(lambda _: True, state.compute)}
+    if state.inner is not None:
+        variables["inner"] = dataclasses.replace(marks.inner, variables=jax.tree.map(lambda _: True,
+                                                                                     state.inner.variables))
+    return dataclasses.replace(marks, **variables)
+
+
+_log = logging.getLogger(__name__)
 
 
 def objective_rung(objective) -> str:
     """The head and rematerialization a search put the objective at, independent of compile options."""
     return json.dumps(rung_record(objective, xla_defaults=False, narrow=True), sort_keys=True)
+
+
+def forward_loss_key(objective) -> Hashable:
+    """Canonical key for `StepCompiler.loss_shaped` (`self._loss_shapes`), collapsing only backward-only
+    remat distinctions while preserving every forward-affecting remat choice, head setting, and `repr=False`
+    model field."""
+    entries = objective.program_key()
+    modules = tuple(forward_module_key(entry.module) for entry in entries)
+    if any(key is None for key in modules):
+        return ("rung", objective_rung(objective), tuple(id(entry.module) for entry in entries))
+    return ("stated", head_tile_of(objective), head_fused_of(objective),
+            tuple((key, entry.trained) for key, entry in zip(modules, entries, strict=True)))
+
+
+def loss_shaped_stepping(
+    objective, stepping: Stepping, schedule: Schedule,
+    traced: dict[Hashable, tuple[tuple, bool]],
+    trunks: collections.OrderedDict[Hashable, tuple],
+) -> Stepping:
+    """Wrap `stepping.loss_shape` so shape-only loss traces cache by `forward_loss_key` and replay
+    `LMObjective._trunk` via `caching_trunks` across `head_tile` changes."""
+    from dew.objectives.lm.chunked import caching_trunks
+
+    def loss_shape(view, rows, window: int, split: int, *, held=stepping.loss_shape) -> tuple:
+        key = (window, split, forward_loss_key(objective), DeviceStep.identity_of(stepping.device),
+               trace_context(), _shaped(view), _shaped(rows))
+        if key not in traced:
+            before, schedule.pipelined = schedule.pipelined, False
+            with caching_trunks(trunks):
+                shapes = held(view, rows, window, split)
+            traced[key] = shapes, schedule.pipelined
+            schedule.pipelined = before or schedule.pipelined
+        shapes, pipelined = traced[key]
+        schedule.pipelined = schedule.pipelined or pipelined
+        return shapes
+
+    return dataclasses.replace(stepping, loss_shape=loss_shape)
 
 
 def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
@@ -747,18 +807,17 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     lower = Routed(functools.partial(
         lambda *arguments: noted(lambda: kept_trace(*arguments).lower(lowering_platforms=platforms)),
         *step_args))
-    from dew.nn.kernels import tuning_run
+    mode = "off"
+    if settings.tune_kernels:
+        from dew.nn.kernels.tuning_run import tuning_mode
 
-    live_mesh = (
-        mesh is None
-        and platforms is None
-        and isinstance(replicated.mesh, Mesh)
-        and not deviceless(replicated.mesh.devices.flat[0])
-    )
-    mode = tuning_run.tuning_mode(tune_kernels=settings.tune_kernels, physical=live_mesh)
+        mode = tuning_mode(physical=mesh is None and platforms is None and isinstance(replicated.mesh, Mesh)
+                           and not deviceless(replicated.mesh.devices.flat[0]))
     traced = None
     if mode != "off":
-        lowered, kernels = tuning_run.tune(lower, measure=mode == "physical"), lower.report()
+        from dew.nn.kernels.tuning_run import tune
+
+        lowered, kernels = tune(lower, measure=mode == "physical"), lower.report()
     else:
         # The tuner is off: each launch takes its derived config, nothing settled or read.
         made, found = routed(lambda: noted(lambda: kept_trace(*step_args)))
@@ -890,14 +949,10 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     # does not identify a unique place for the accumulated gradient.
     if (root := stored_root(state.variables, variables)) is None:
         return None
-    if root:
-        # A replayed loss may call the same decoder with different exits. Its readers
-        # need different matrices. A saved ordinary sum must also keep its layout.
-        held = state.window
-        if not shared or (held is not None and held.gradient is not None and all(
-                g.ndim == p.ndim for g, p in zip(jax.tree.leaves(held.gradient),
-                                                jax.tree.leaves(state.variables["params"]), strict=True))):
-            return None
+    if root and not shared:
+        # A replayed loss may call the same decoder with different exits. Its readers need different
+        # matrices. A window holding sums laid out otherwise is relaid as the step's (`_windows.relaid`).
+        return None
     # Read where the decoder's parameters are stored (`stored_at`), retaining non-`axes` shards (row 17651).
     with stored_at(*root):
         paths = tuple(

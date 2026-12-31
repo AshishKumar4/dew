@@ -25,7 +25,7 @@ from jax.extend import core
 from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
-from dew import _cache, _facts
+from dew import _cache, _devices, _facts
 from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
@@ -135,7 +135,7 @@ calls splash's mask descriptor cannot carry.
 Rime's forms, a softcap, sinks and dropout, on Rime's native launch on a GPU and its meaning in XLA
 elsewhere, which walks the keys a block at a time. 'auto' takes the reference Rime's launches are measured
 behind on a GPU generation where it takes the call (FlashAttention on an A100 and an H100, cuDNN on a B200 and
-a B300: `attention_kernels.MEASURED_REFERENCES`), else Rime's where its plan admits the call's launches
+a B300: `attention_kernels.REFERENCES`), else Rime's where its plan admits the call's launches
 (`attention_kernels._attention_preferred`, `RIME_SUPPORTS`). 'flash_inference' and
 'cudnn_inference' run FlashAttention's or cuDNN's forward for a call no derivative is taken of and Rime's
 for one differentiated (`attention_kernels.primal_alone`): every kernel the attention selector holds is
@@ -704,25 +704,28 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
         hooks = None if prologues is None else tuple(
             _sided(hook, site, prologue_sides) for site, hook in zip(sites, prologues, strict=True))
         gate = None if output is None else _sided(output, "output", prologue_sides)
+        # Rime's launch gates its output (`_rime_gate`); any other entrywise hook its output takes past it.
+        launched_gate = (_rime_gate(gate.fn, gate.sides) if gate is not None and isinstance(gate.fn, Gated)
+                         else None)
+        if (quantized or decoding) and hooks is not None:
+            # Neither the quantized launch nor the decode's takes a prologue: their operands prologued here.
+            query = prologued(query, hooks[0].fn, hooks[0].sides)
+            key = prologued(key, hooks[1].fn, hooks[1].sides)
         if quantized:
             from . import attention_quantized
 
             # A quantized model's products on Rime's quantized launch (A3), of its prologued operands.
-            if hooks is not None:
-                query = prologued(query, hooks[0].fn, hooks[0].sides)
-                key = prologued(key, hooks[1].fn, hooks[1].sides)
             out = attention_quantized.attend(query, key, value, spans, bias=form, softcap=softcap, fill=fill)
             return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
         if decoding:
-            if hooks is not None:
-                query = prologued(query, hooks[0].fn, hooks[0].sides)
-                key = prologued(key, hooks[1].fn, hooks[1].sides)
             keyed = in_key and (hooks is None or hooks[1].fn is None)
             cache = composites.DecodeCache(key, None if keyed else value,
                                            value_dim=value.shape[-1] if keyed else None)
             out = attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap,
-                                        precision=precision)
-            return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
+                                        precision=precision, gate=launched_gate)
+            if gate is not None and launched_gate is None:
+                out = output_hooked_rows(out, gate.fn, gate.sides)
+            return out.astype(value.dtype)
         fused, keyed = {}, in_key
         if hooks is not None:
             launched = rime_prologues(hooks[0], hooks[1], query, key)
@@ -730,9 +733,6 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
             keyed = in_key and _values_kept(launched, value.shape[-1])
             fused = {"prologue": launched.prologue, "key_angles": launched.key_angles,
                      "key_rope": launched.key_rope, "scale": query.shape[-1] ** -0.5 * launched.factor}
-        # Rime's launch gates its output (`_rime_gate`); any other entrywise hook its output takes past it.
-        launched_gate = (_rime_gate(gate.fn, gate.sides) if gate is not None and isinstance(gate.fn, Gated)
-                         else None)
         width, products = value.shape[-1] if keyed else None, products_precision(query.dtype, precision)
         rounded = (gate is None or launched_gate is not None) and value.dtype == query.dtype
         if key_sources is not None and spans.bits is None and spans.lengths is None:
@@ -1319,7 +1319,7 @@ def _jax_nn_algorithm(dtype, precision) -> jax.lax.DotAlgorithmPreset | None:
     if not asks_default_precision(precision, dtype=dtype):
         return None
     if (dtype == jnp.bfloat16 and bf16_dot_runs()) or (
-            dtype == jnp.float16 and generation.placed_platform() == 'gpu'):
+            dtype == jnp.float16 and _devices.is_gpu(generation.placed_platform())):
         return own_preset(dtype)
     return None
 
@@ -1431,20 +1431,21 @@ def _scaled_dot_product_attention_body(
     value, in_key = _value_of(key, value)
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
+    # One form of the documents before any placement reads which side each lies on (`query_axes`).
+    segment_ids = _documents_of(segment_ids, key_segment_ids)
     shards = sequence_shards()
     if shards == 1:
         # Whole sequences, which an Explicit mesh may have typed split over its sequence axis: its prologues'
         # sides too, which a route taking none applies beside its queries and keys.
-        (query, key, value, mask, bias, (query_prologue, key_prologue), segment_ids, key_segment_ids,
-         block_groups, image_groups, key_valid, key_runs, places, query_slots) = whole_sequence_operands(
+        (query, key, value, mask, bias, (query_prologue, key_prologue), segment_ids, block_groups,
+         image_groups, key_valid, key_runs, places, query_slots) = whole_sequence_operands(
             query, key, value, mask, bias, (query_prologue, key_prologue), segment_ids=segment_ids,
-            key_segment_ids=key_segment_ids, block_groups=block_groups, image_groups=image_groups,
-            key_valid=key_valid, key_runs=key_runs, places=places, query_slots=query_slots)
+            block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+            places=places, query_slots=query_slots)
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)
     words = _dropping(dropout_rate, deterministic, dropout_rng)
-    segment_ids = _documents_of(segment_ids, key_segment_ids)
     # Every row- and head-scoped id the call's, before any route, fold or split reads it.
     check_rows(query.shape, {name: ids for name, ids in {
         "segment_ids": segment_ids, "key_value_seq_lengths": key_value_seq_lengths,
@@ -2170,8 +2171,8 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
         else:
             mask = with_documents(mask, segment_ids)
         # cuDNN takes the documents it runs no packed sequences of as their mask, an additive bias
-        # (`kernel_for_materialized_mask`): a cache's aligned ones as it took a cache's mask, a call's own
-        # unbounded ones where cuDNN is named.
+        # (`kernel_for_materialized_mask`), only where it is named: aligned ones or a call's own unbounded
+        # ones, which automatic selection keeps compact (`attention_kernels.CUDNN_SUPPORTS`' documents).
         segment_ids = None
 
     def reference(query, key, value, bias, sinks, mask, segment_ids):
@@ -2276,7 +2277,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
     when a selector asks its plan, of the very launches the call's dispatch makes of its operands,
     `prologues` and `output_hook` (`AttentionCase.declined`, `_rime_declined`): a quantized model's launch,
     or the attention launch; unless `planned` is False, a call whose caller plans the launches it runs
-    itself (a work list's, `KVStore.attends_rows`), or runs none of Rime's (a masked call's), whose case
+    itself (a work list's, `KVStore.list_refusal`), or runs none of Rime's (a masked call's), whose case
     asks Rime's planner nothing (`_planned_by_its_caller`)."""
     tpu = named == "tpu" or generation.backend() == "tpu"
     if tpu:

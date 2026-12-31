@@ -103,7 +103,8 @@ class Primed:
             cold = tempfile.TemporaryDirectory(prefix="dew-cold-child-")
             options["cache_dir"] = self._owned.enter_context(cold)
         self._process = self._owned.enter_context(owned_group(
-            [sys.executable, "-c", f"{prelude}\n{waits}{body}"], env=fresh_environment(**options),
+            [sys.executable, "-c", f"import rare_collection\n{prelude}\nrare_collection.freeze_imports()\n"
+             f"{waits}{body}"], env=fresh_environment(**options),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         self._called = False
 
@@ -1290,24 +1291,69 @@ def refusal(error: BaseException) -> dict:
     return {"type": kind, "phase": getattr(error, "phase", None), "named": named and getattr(error, named)}
 
 
+SEEN_WITHIN = 60.0
+"""The seconds a sweep gives the main thread to block in a wait of Dew's, or to go on (`seen_waiting`)."""
+
+
+def seen_waiting[T](matched: Callable[[threading.Condition], T | None], over: threading.Event) -> T | None:
+    """What `matched` first gives of the condition the main thread blocks on in a wait of Dew's
+    (`dew._waits`), watched from another thread, as it was seen; None once `over` is set, where the main
+    thread went on without such a wait, or past `SEEN_WITHIN`, where it did neither: it blocks where nothing
+    tells it of an interrupt."""
+    from dew import _waits
+
+    ends = time.monotonic() + SEEN_WITHIN
+    while not over.wait(0.001) and time.monotonic() < ends:
+        for wake in _waits._WAKES[-1:]:
+            if (on := wake._on) is not None and (found := matched(on)) is not None:
+                return found
+    return None
+
+
+def once_waiting(act: Callable[[], object], over: threading.Event, *past: threading.Condition) -> bool:
+    """`act()`, from another thread, once the main thread blocks on a condition other than `past`, or goes on
+    without (`seen_waiting`): what a wait is for happens as it blocks, and never where it is skipped. Whether
+    it did either: where neither came in time, `act` ends a wait of another kind, which its test fails."""
+    waited = seen_waiting(lambda on: None if on in past else on, over) is not None or over.is_set()
+    act()
+    return waited
+
+
+RESTED_AFTER = 1000
+"""The events of other functions' frames in a row past which `an_interrupt_at` rests its profile: about what
+resting it once costs, so a call that makes few is never slower for it and one that makes millions pays for
+these alone."""
+
+
 @contextlib.contextmanager
-def an_interrupt_at(landing: int, *functions: Callable[..., object], left: threading.Event | None = None,
-                     handler: Callable[[int, FrameType | None], None] = signal.default_int_handler,
-                     from_held: bool = False, once: bool = False) -> Iterator[list[int]]:
+def an_interrupt_at(landing: int, *functions: Callable[..., object],
+                    handler: Callable[[int, FrameType | None], None] = signal.default_int_handler,
+                    from_held: bool = False, once: bool = False) -> Iterator[list[int]]:
     """A SIGINT raised at the `landing`-th event of `functions`' own frames, Python's own handler taking it,
     where Python runs a signal's handler: as a call one makes begins, as a builtin one calls begins (where
     one pending runs, `signal.signal` among them) and returns, and on each backward jump, a loop's back edge
     (`sys.monitoring`'s JUMP, raised as the jump's own). The events are counted in the list it gives, so a
-    block that saw no more than `landing` ran whole; `left` is set as a frame of the first of `functions`
-    returns or raises. The program's handler is `handler` within the block, Python's own by default. With
-    `from_held`, the events count from the first in an interrupt hold (`dew._interrupts.interrupts_held`): one
-    landing sooner is as one landing before the call. `once`, each place in the code counts the first time the
-    block reaches it: a block that makes its calls over and over is swept over what they are, not how many."""
+    block that saw no more than `landing` ran whole. The program's handler is `handler` within the block,
+    Python's own by default. With `from_held`, the events count from the first in an interrupt hold
+    (`dew._interrupts.interrupts_held`): one landing sooner is as one landing before the call. `once`, each
+    place in the code counts the first time the block reaches it: a block that makes its calls over and over
+    is swept over what they are, not how many.
+
+    The calls are read off a profile, which Python runs at every call of the thread: a fit swept at its reads
+    ran it at each call of its traces and lowerings. It rests past `RESTED_AFTER` events of other frames,
+    until the call of `functions`' frames they run in ends or one of `functions` begins within it, before
+    either of which none of its events is theirs."""
     from dew._interrupts import _Interrupts
 
     codes = {function.__code__ for function in functions}
     calls, counting = [0], not from_held
     met: set[tuple[str, CodeType, int]] = set()
+    monitoring, on, thread = sys.monitoring, sys.monitoring.events, threading.get_ident()
+    others, dropped = 0, False
+    # The calls the profile rests in, by their frames' identities (each its frame's until it ends), a call
+    # that rests within another's last; and their codes, whose ends are watched for.
+    resting: list[int] = []
+    watched: set[CodeType] = set()
 
     def counted(event: str, code: CodeType, offset: int) -> None:
         nonlocal counting
@@ -1320,11 +1366,47 @@ def an_interrupt_at(landing: int, *functions: Callable[..., object], left: threa
             signal.raise_signal(signal.SIGINT)
 
     def interrupting(frame: FrameType, event: str, _: object) -> None:
-        if left is not None and event == "return" and frame.f_code is functions[0].__code__:
-            left.set()
+        nonlocal others, dropped
+        if event not in ("call", "c_call", "c_return"):
+            return
         caller = frame.f_back if event == "call" else frame
-        if event in ("call", "c_call", "c_return") and caller is not None and caller.f_code in codes:
-            counted(event, caller.f_code, caller.f_lasti)
+        if caller is not None and caller.f_code in codes:
+            others = 0
+            try:
+                counted(event, caller.f_code, caller.f_lasti)
+            except BaseException:
+                dropped = True  # Python runs a profile that raised no more.
+                raise
+            return
+        others += 1
+        if others >= RESTED_AFTER and event != "c_return" and frame.f_code not in codes:
+            rested(frame)
+
+    def rested(frame: FrameType) -> None:
+        # The call of theirs this frame runs in, none where none of theirs is under way.
+        while frame.f_back is not None and frame.f_back.f_code not in codes:
+            frame = frame.f_back
+        if frame.f_back is not None and id(frame) not in resting:
+            resting.append(id(frame))
+            if frame.f_code not in watched:
+                watched.add(frame.f_code)
+                monitoring.set_local_events(tool, frame.f_code, on.PY_RETURN | on.PY_YIELD)
+        sys.setprofile(None)
+
+    def woken() -> None:
+        nonlocal others
+        others = 0
+        if not dropped and sys.getprofile() is None:
+            sys.setprofile(interrupting)
+
+    def began(code: CodeType, *_: object) -> None:
+        if code in codes and threading.get_ident() == thread:
+            woken()
+
+    def ended(*_: object) -> None:
+        if resting and threading.get_ident() == thread and id(sys._getframe(1)) == resting[-1]:
+            resting.pop()
+            woken()
 
     def jumped(code: CodeType, offset: int, destination: int) -> None:
         # A backward jump, where Python runs a signal's handler (`JUMP_BACKWARD`'s periodic check): raised
@@ -1332,20 +1414,41 @@ def an_interrupt_at(landing: int, *functions: Callable[..., object], left: threa
         if destination < offset:
             counted("jump", code, offset)
 
-    monitoring = sys.monitoring
     tool = next(each for each in range(6) if monitoring.get_tool(each) is None)
     monitoring.use_tool_id(tool, "an interrupt sweep")
-    monitoring.register_callback(tool, monitoring.events.JUMP, jumped)
+    events = {on.JUMP: jumped, on.PY_START: began, on.PY_RESUME: began, on.PY_THROW: began,
+              on.PY_RETURN: ended, on.PY_YIELD: ended, on.PY_UNWIND: ended}
+    for event, called in events.items():
+        monitoring.register_callback(tool, event, called)
     for code in codes:
-        monitoring.set_local_events(tool, code, monitoring.events.JUMP)
+        monitoring.set_local_events(tool, code, on.JUMP | on.PY_START | on.PY_RESUME)
+    # A throw into a frame and a raise out of one are no code's own events, and each comes seldom.
+    monitoring.set_events(tool, on.PY_THROW | on.PY_UNWIND)
     previous = signal.signal(signal.SIGINT, handler)
     sys.setprofile(interrupting)
     try:
         yield calls
     finally:
         sys.setprofile(None)
-        for code in codes:
+        monitoring.set_events(tool, 0)
+        for code in codes | watched:
             monitoring.set_local_events(tool, code, 0)
-        monitoring.register_callback(tool, monitoring.events.JUMP, None)
+        for event in events:
+            monitoring.register_callback(tool, event, None)
         monitoring.free_tool_id(tool)
         signal.signal(signal.SIGINT, previous)
+
+
+def interrupted_at(landing: int, functions: Sequence[Callable[..., object]], called: Callable[..., object],
+                   *given, **named) -> bool:
+    """`called(*given, **named)`, an interrupt landing at the `landing`-th event of `functions`' own frames
+    (`an_interrupt_at`): whether it ended the call, as it does wherever it landed, and nothing else does."""
+    with an_interrupt_at(landing, *functions) as calls:
+        try:
+            called(*given, **named)
+        except KeyboardInterrupt:
+            interrupted = True
+        else:
+            interrupted = False
+    assert interrupted == (calls[0] > landing)
+    return interrupted

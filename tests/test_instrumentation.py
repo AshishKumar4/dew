@@ -26,7 +26,7 @@ import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
 from jax.sharding import NamedSharding, PartitionSpec as P
-from process_support import an_interrupt_at
+from process_support import SEEN_WITHIN, an_interrupt_at, interrupted_at, once_waiting, seen_waiting
 from recording import RecordingTracker
 
 from dew._cache import autotune_dir
@@ -239,26 +239,71 @@ class TickGatedTracker(RecordingTracker):
 
 
 def test_a_programs_modules_are_read_once_within_a_plans_block_and_kept_by_none_past_it():
-    """A compiled program's modules are read from XLA once within a plan's block (`modules_held`), however
-    many of its readers ask, nested blocks sharing the outermost's; a program the block drops (a fit
-    search's probe) is let go with its modules; past it each read takes its own and none is kept beside the
-    program, whose module copies a live trainer or server would otherwise hold for as long as it runs (row
-    20292)."""
+    """A compiled program's modules, entry-argument map, and active walked module are shared within a plan's
+    block (`modules_held`), nested blocks sharing the outermost's; probes drop with their reads and decoded
+    proto graphs (at most one decoded module held at a time), concurrent workers sharing the context never
+    race, and past the block each read takes its own (row 20292)."""
+    import concurrent.futures
+    import contextvars
     import weakref
 
     compiled = jax.jit(lambda x: x * 2).lower(jnp.ones(4)).compile()
+    other = jax.jit(lambda x: x * 3).lower(jnp.ones(4)).compile()
     with hlo.modules_held():
         with hlo.modules_held():
             first = hlo.compiled_modules(compiled)
         assert first and hlo.compiled_modules(compiled) is first
+        assert hlo.entry_arguments(compiled) == (0,)
+        first_walk = hlo.walked_module(compiled)
+        assert first_walk is not None and hlo.walked_module(compiled) is first_walk
+        walk_ref = weakref.ref(first_walk)
+        del first_walk
+        # Walking another candidate evicts the prior decoded proto graph immediately.
+        assert hlo.walked_module(other) is not None
+        gc.collect()
+        assert walk_ref() is None
         probe = jax.jit(lambda x: x + 1).lower(jnp.ones(4)).compile()
-        assert hlo.compiled_modules(probe)
+        assert hlo.compiled_modules(probe) and hlo.walked_module(probe) is not None
+        assert hlo.entry_arguments(probe) == (0,)
         dropped = weakref.ref(probe)
         del probe
         gc.collect()
         assert dropped() is None
+        # Dropping a walked probe on a worker thread while another thread looks up `walked_module` never
+        # deadlocks, and concurrent workers copying `modules_held` (as `_count` does) never race.
+        transient = [jax.jit(lambda x, k=idx: x + k).lower(jnp.ones(4)).compile() for idx in range(4)]
+
+        def _worker(slot: int) -> tuple[int, tuple[int | None, ...] | None]:
+            exe = transient[slot]
+            read = (len(hlo.compiled_modules(exe)), hlo.entry_arguments(exe))
+            assert hlo.walked_module(exe) is not None
+            transient[slot] = compiled
+            del exe
+            return read
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(contextvars.copy_context().run, _worker, idx) for idx in range(4)]
+            for _ in range(8):
+                assert hlo.walked_module(compiled) is not None
+            assert all(fut.result() == (1, (0,)) for fut in futs)
+        exit_walk = hlo.walked_module(compiled)
+        assert exit_walk is not None
+        exit_walk_ref = weakref.ref(exit_walk)
+        del exit_walk
+    # Leaving `modules_held` clears the last decoded proto graph synchronously without waiting for GC.
+    assert exit_walk_ref() is None
     assert hlo.compiled_modules(compiled) is not first
     assert hlo.compiled_modules(compiled) is not hlo.compiled_modules(compiled)
+    assert hlo.entry_arguments(compiled) == (0,)
+    from dew.telemetry import instrumentation
+
+    m = jnp.ones((32, 32))
+    dot_exe = jax.jit(lambda a, b: jnp.tanh(a @ b + a @ b)).lower(m, m).compile()
+    lean, lean_entry = instrumentation._read(dot_exe, described=False)
+    full, full_entry = instrumentation._read(dot_exe, described=True)
+    assert lean_entry == full_entry and instrumentation.hlo_flops(dot_exe).hardware > 0
+    assert set(lean[lean_entry].counted) == {n for n, op in full[full_entry].instructions.items()
+                                             if op.op in instrumentation._COUNTED_OPS or op.called}
 
 
 def test_a_programs_memory_analysis_is_read_once_within_a_plans_block(monkeypatch):
@@ -505,14 +550,7 @@ def test_an_interrupt_at_each_call_of_a_counts_ask_ends_its_count_once_and_leave
     landing = 0
     while True:
         compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
-        with an_interrupt_at(landing, counting, begun_behind) as calls:
-            try:
-                counting(compiled)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, (counting, begun_behind), counting, compiled)
         waited = threading.Thread(target=work_finished, daemon=True)
         waited.start()
         waited.join(60)
@@ -553,15 +591,8 @@ def test_an_interrupt_at_each_call_of_a_wait_for_work_leaves_later_work_free_to_
         released.clear()
         counting(jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile())
         threading.Timer(0.5, released.set).start()
-        with an_interrupt_at(landing, work_finished) as calls:
-            try:
-                work_finished()
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
+        interrupted = interrupted_at(landing, (work_finished,), work_finished)
         released.set()
-        assert interrupted == (calls[0] > landing)
         later = threading.Thread(target=counted, daemon=True)
         later.start()
         later.join(60)
@@ -606,14 +637,7 @@ def test_an_interrupt_at_each_point_of_the_programs_end_wait_leaves_no_work_runn
     landing = 0
     while True:
         counts = [counting(begun(1.0)), counting(begun(0.3))]
-        with an_interrupt_at(landing, _coordination._drained) as calls:
-            try:
-                _coordination._wait_for_work()
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, (_coordination._drained,), _coordination._wait_for_work)
         assert all(count.done() for count in counts), f"an interrupt at the wait's {landing} let one run on"
         if not interrupted:
             break
@@ -632,14 +656,7 @@ def test_an_interrupt_as_the_programs_end_begins_its_wait_leaves_the_work_to_the
     landing = 0
     while True:
         counts = [counting(begun(1.0)), counting(begun(0.3))]
-        with an_interrupt_at(landing, _coordination._wait_for_work) as calls:
-            try:
-                _coordination._wait_for_work()
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, (_coordination._wait_for_work,), _coordination._wait_for_work)
         _coordination._wait_for_work()
         assert all(count.done() for count in counts), f"an interrupt at the wait's {landing} let one go"
         if not interrupted:
@@ -677,6 +694,11 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
     def built() -> None:
         compiler.kept_after(build)
 
+    def ended_in_turn(older: Produced[None], newer: Produced[None], over: threading.Event,
+                      waited: list[bool]) -> None:
+        waited.append(once_waiting(lambda: older.set_exception(Uncounted()), over))
+        waited.append(once_waiting(lambda: newer.set_result(None), over, older._end._changed))
+
     sweep = (built, StepCompiler.kept_after, interrupts_let, build, StepCompiler.steps_kept,
              inspect.unwrap(interrupts_held))
     landing = 0
@@ -686,8 +708,9 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
         older.set_running_or_notify_cancel()
         newer.set_running_or_notify_cancel()
         work[:] = [older, newer]
-        threading.Timer(0.3, older.set_exception, (Uncounted(),)).start()
-        threading.Timer(1.0, newer.set_result, (None,)).start()
+        over, waited = threading.Event(), list[bool]()
+        ending = threading.Thread(target=ended_in_turn, args=(older, newer, over, waited), daemon=True)
+        ending.start()
         began.clear()
         raised: BaseException | None = None
         with an_interrupt_at(landing, *sweep) as calls:
@@ -697,12 +720,17 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
                 raised = error
             # The interrupt kept, its traceback with it: the program's handler back all the same.
             assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        # Read before `over` ends what no drain waited for.
+        drained = older.done() and newer.done()
+        over.set()
+        ending.join(60)
+        assert waited == [True, True], f"the drain at {landing} waited where no interrupt reaches it"
         interrupted = calls[0] > landing
         assert not compiler._keeps, f"an interrupt at the build's {landing} left its work to the next"
         if not began:
             assert isinstance(raised, KeyboardInterrupt)
         else:
-            assert older.done() and newer.done(), f"an interrupt at the build's {landing} let work run on"
+            assert drained, f"an interrupt at the build's {landing} let work run on"
             if not interrupted:
                 assert isinstance(raised, Uncounted)
             elif any(note.startswith("Kept step failed") for note in getattr(raised, "__notes__", ())):
@@ -738,14 +766,7 @@ def test_an_interrupt_at_each_point_of_a_read_of_a_count_leaves_its_thread_free_
         program = begun(0.5)
         sweep = (step_flops, Produced.result, Produced.ended, _End.waited, futures.Future.result,
                  futures.Future.add_done_callback)
-        with an_interrupt_at(landing, *sweep) as calls:
-            try:
-                step_flops(program)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, sweep, step_flops, program)
         waited = threading.Thread(target=work_finished, daemon=True)
         waited.start()
         waited.join(60)
@@ -792,14 +813,9 @@ def test_an_interrupt_at_each_point_of_a_saves_compile_ahead_leaves_its_compile_
         held = options.program(lambda v, landing=landing: v * 2 + landing)
         release.clear()
         launches[0] = 0
-        with an_interrupt_at(landing, _state_trees.compile_ahead, begun.compiling) as calls:
-            try:
-                _state_trees.compile_ahead(key, lambda held=held: held, x, what="a test's program")
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, (_state_trees.compile_ahead, begun.compiling),
+                                     _state_trees.compile_ahead, key, lambda held=held: held, x,
+                                     what="a test's program")
         published = _state_trees._AHEAD.get((jax.config.jax_compilation_cache_dir, key))
         running = any(each.name == "dew-compile-ahead" for each in threading.enumerate())
         assert running == (published is not None), f"an interrupt at the save's {landing} hid its compile"
@@ -829,7 +845,7 @@ def test_an_interrupt_at_each_point_of_a_programs_first_compile_leaves_a_later_c
     (row 20854's review: from Python 3.14 one landing as the compile point's lock was taken left it taken,
     and every later call waited for ever; one landing between a settling's commits left an executable kept
     whose reservation was gone, and the next call raised)."""
-    from dew.nn.kernels import compiling, options
+    from dew.nn.kernels import admission, compiling, options
     from dew.nn.kernels.options import OuterProgram
 
     def called(held: OuterProgram, x: jax.Array, ran: list[jax.Array]) -> None:
@@ -837,19 +853,12 @@ def test_an_interrupt_at_each_point_of_a_programs_first_compile_leaves_a_later_c
 
     x = jnp.ones((4, 4))
     sweep = (OuterProgram._kept_for, OuterProgram._reserved, OuterProgram._settle, OuterProgram._released,
-             compiling.xla_compiled, inspect.unwrap(compiling.CompileSlots.held),
+             compiling.xla_compiled, inspect.unwrap(admission.CompileSlots.held),
              inspect.unwrap(compiling.InFlight.compiling))
     landing = 0
     while True:
         held, ran = options.program(lambda v, landing=landing: v * 3 + landing), []
-        with an_interrupt_at(landing, *sweep) as calls:
-            try:
-                held(x)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, sweep, held, x)
         later = threading.Thread(target=called, args=(held, x, ran), daemon=True)
         later.start()
         later.join(60)
@@ -867,34 +876,45 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
     other still holds the slot, where it landed before the wait blocked, and leaves the slots as they were
     once the other lets its slot go: a compile on a thread of its own takes it, nothing counted waiting or
     held (row 20854's review: a wait let in as it handed off the slots' lock, from Python 3.14, left the
-    lock let go, and its block's end raised for a lock it no longer held, its count of waits off)."""
-    from dew.nn.kernels import compiling
+    lock let go, and its block's end raised for a lock it no longer held, its count of waits off). The other
+    compile holds its slot until `let_go` frees it, so a wait that outlasts an interrupt is said before
+    anything else ends it (row 21490)."""
+    from dew.nn.kernels import admission
 
-    def took(slots: compiling.CompileSlots, taken: threading.Event, release: threading.Event) -> None:
+    def took(slots: admission.CompileSlots, taken: threading.Event, release: threading.Event) -> None:
         with slots.held():
             taken.set()
-            release.wait(60)
+            release.wait()
 
-    def let_go(release: threading.Event, over: threading.Event, calls: list[int], gated: list[int | None]
-               ) -> None:
-        # Once the wait blocks on its gate, the event it got there at; the slot let go only where the wait
-        # has not ended by itself, an interrupt before it having landed there.
-        while not compiling._GATES and not over.is_set():
-            time.sleep(0.001)
-        gated.append(calls[0] if compiling._GATES else None)
-        if not over.wait(5):
-            release.set()
+    def let_go(slots: admission.CompileSlots, release: threading.Event, over: threading.Event,
+               calls: list[int], landing: int, gated: list[int | None], overdue: threading.Event) -> None:
+        # The event the wait blocked on its gate at, None where the compile went on without blocking, or was
+        # never seen to block there.
+        ends = time.monotonic() + SEEN_WITHIN
+        at = seen_waiting(
+            lambda on: calls[0] if on is admission._CHANGED and slots._waiting > 0 else None, over)
+        gated.append(at)
+        # The slot let go at once where no interrupt landed before the wait blocked, which nothing else would
+        # end; where one did it ends the wait itself. A wait that ends by neither in time is overdue before
+        # the slot is let go.
+        if (at is None or landing < at) and not over.wait(max(0.0, ends - time.monotonic())):
+            overdue.set()
+        release.set()
 
     landing = 0
     while True:
-        slots = compiling.CompileSlots(lambda: 1)
-        taken, release, over, gated = threading.Event(), threading.Event(), threading.Event(), []
+        slots = admission.CompileSlots(lambda: 1)
+        taken, release, over, overdue = (threading.Event() for _ in range(4))
+        gated: list[int | None] = []
         other = threading.Thread(target=took, args=(slots, taken, release), daemon=True)
         other.start()
         assert taken.wait(60)
-        waits = (inspect.unwrap(compiling.CompileSlots.held), compiling._waited_for)
+        waits = (inspect.unwrap(admission.CompileSlots.held), admission.CompileSlots.acquire,
+                 admission._waited_for)
         with an_interrupt_at(landing, *waits) as calls:
-            threading.Thread(target=let_go, args=(release, over, calls, gated), daemon=True).start()
+            letting = threading.Thread(
+                target=let_go, args=(slots, release, over, calls, landing, gated, overdue), daemon=True)
+            letting.start()
             try:
                 with slots.held():
                     pass
@@ -904,14 +924,16 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
                 interrupted = False
             held_through = not release.is_set()
             over.set()
-        release.set()
+        letting.join(60)
+        (at,) = gated
+        assert not overdue.is_set(), f"the wait at {landing} ended only as the other compile let its slot go"
         assert interrupted == (calls[0] > landing)
         # One raised before the wait blocked lands there, the other compile still holding its slot; the
         # uninterrupted compile blocked on its gate until the slot was let go.
-        if interrupted and gated and gated[0] is not None and landing < gated[0]:
-            assert held_through, f"an interrupt at {landing} waited for the other compile's slot"
+        if at is not None and landing < at:
+            assert interrupted and held_through, f"an interrupt at {landing} waited for the other's slot"
         if not interrupted:
-            assert gated[0] is not None and not held_through, "the compile took the slot without waiting"
+            assert at is not None and not held_through, "the compile took the slot without waiting"
         other.join(60)
         later = threading.Thread(target=took, args=(slots, threading.Event(), release), daemon=True)
         later.start()
@@ -1178,9 +1200,9 @@ def test_an_interrupt_kept_as_a_compile_begins_lands_at_its_wait_for_a_slot_anot
     and leaves the slots as they were (the review of row 20854's head: kept by the outer hold alone, it
     waited for that hold's end, the compile blocked until the other let its slot go)."""
     from dew._interrupts import interrupts_held
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission
 
-    slots, taken, release = compiling.CompileSlots(lambda: 1), threading.Event(), threading.Event()
+    slots, taken, release = admission.CompileSlots(lambda: 1), threading.Event(), threading.Event()
 
     def took() -> None:
         with slots.held():
@@ -1239,14 +1261,7 @@ def _each_interrupt_leaves_a_later_call_free(called: Callable[[], object], *func
     reservation) would hold it for ever."""
     landing = 0
     while True:
-        with an_interrupt_at(landing, *functions) as calls:
-            try:
-                called()
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, functions, called)
         later = threading.Thread(target=called, daemon=True)
         later.start()
         later.join(60)
@@ -1439,14 +1454,7 @@ def test_an_interrupt_at_each_point_of_a_schemas_first_read_leaves_it_free_to_re
         files = [descriptor_pb2.FileDescriptorProto(
             name=f"interrupted_{landing}.proto", package=f"interrupted{landing}",
             message_type=[descriptor_pb2.DescriptorProto(name="Read")]).SerializeToString()]
-        with an_interrupt_at(landing, hlo.schema) as calls:
-            try:
-                hlo.schema(files)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, (hlo.schema,), hlo.schema, files)
         read: list[hlo.Schema] = []
         later = threading.Thread(target=read_again, args=(files, read), daemon=True)
         later.start()
@@ -1493,14 +1501,7 @@ def test_an_interrupt_at_each_point_of_a_lowerings_export_leaves_the_earlier_or_
         exporting = (Lowered.write, Lowered._published, _files.swapped, *nested, _records.scoped.__wrapped__,
                      _files._Swap.prepared, _files._Swap.committed, _files._Swap.given_back,
                      _files._made_mode, _files._keeps_folder_group, _files._removed)
-        with an_interrupt_at(landing, *exporting) as calls:
-            try:
-                later.write(directory)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, exporting, later.write, directory)
         assert held(directory) in (before, whole), f"an interrupt at {landing} left {sorted(held(directory))}"
         left = [path.name for path in tmp_path.iterdir() if path.is_dir() and path.name.startswith(".dew-")]
         assert not left and descriptors() <= opened, f"an interrupt at {landing} left {left}"
@@ -1535,14 +1536,7 @@ def test_an_interrupt_at_each_point_of_a_staged_write_publishes_it_whole_or_not_
     landing = 0
     while True:
         directory = tmp_path / f"cache-{landing}"
-        with an_interrupt_at(landing, *writing) as calls:
-            try:
-                write(directory)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, writing, write, directory)
         written = sorted(path.name for path in directory.iterdir()) if directory.exists() else None
         assert written in (None, ["merges.txt", "vocab.json"]), f"an interrupt at {landing} left {written}"
         left = [path.name for path in tmp_path.iterdir() if path.name.startswith(".")]
@@ -1595,14 +1589,8 @@ def test_an_interrupt_at_each_call_of_a_rung_records_write_leaves_the_next_write
     while True:
         record = tmp_path / f"rung-{landing}.json"
         pending: Produced[StepFlops | None] = Produced()
-        with an_interrupt_at(landing, rungs.kept_counted) as calls:
-            try:
-                rungs.kept_counted(record, {"step": "x"}, {"split": 1}, None, pending)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, (rungs.kept_counted,), rungs.kept_counted, record,
+                                     {"step": "x"}, {"split": 1}, None, pending)
         later: Produced[StepFlops | None] = Produced()
         written = rungs.kept_counted(record, {"step": "x"}, {"split": 2}, None, later)
         pending.set_result(None)
@@ -1624,26 +1612,25 @@ def test_an_interrupt_at_each_point_of_a_traces_fact_records_and_held_values_lea
     from dew import _cache, _facts, jit
     from dew.nn import activations, norms
 
-    def stream(by: float) -> Callable[[jax.Array, jax.Array], jax.Array]:
-        """A program of its own, its trace cold."""
-        def normed(x: jax.Array, scale: jax.Array) -> jax.Array:
+    def stream(by: float, landing: int) -> Callable[[jax.Array, jax.Array], jax.Array]:
+        """A program of its own, its trace cold: keyed by the landing it is of, which no operation of it
+        reads, so it compiles as the last of its `by` did, from the cache."""
+        def normed(x: jax.Array, scale: jax.Array, _of: int = landing) -> jax.Array:
             return by * norms.stream_rms_normalized(x, None, scale, 1e-6, jnp.float32, scale_offset=False,
                                                     scale_after_cast=False, fp32_statistics=True,
                                                     activation=activations.silu)[1]
         return normed
 
     x, scale = jnp.ones((4, 128), jnp.float32), jnp.ones((128,), jnp.float32)
+
+    def traced(landing: int) -> None:
+        jit(stream(1.0, landing))(x, scale)
+
     landing = 0
     while True:
-        with an_interrupt_at(landing, _cache.holding, _facts.copied, _facts.replay, _facts.x64) as calls:
-            try:
-                jit(stream(landing + 1.0))(x, scale)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
-        assert float(jit(stream(-1.0 - landing))(x, scale).sum()) < 0
+        interrupted = interrupted_at(landing, (_cache.holding, _facts.copied, _facts.replay, _facts.x64),
+                                     traced, landing)
+        assert float(jit(stream(-1.0, landing))(x, scale).sum()) < 0
         if not interrupted:
             break
         landing += 1
@@ -1686,14 +1673,7 @@ def test_an_interrupt_at_each_point_of_the_tables_a_compile_reads_leaves_their_l
               kept_lowerings.hooked_program, AlgebraNode.__new__, Resident.watch, Resident.ran)
     landing = 0
     while True:
-        with an_interrupt_at(landing, *tables) as calls:
-            try:
-                used(landing)
-            except KeyboardInterrupt:
-                interrupted = True
-            else:
-                interrupted = False
-        assert interrupted == (calls[0] > landing)
+        interrupted = interrupted_at(landing, tables, used, landing)
         apart = threading.Thread(target=used, args=(-1 - landing,), daemon=True)
         apart.start()
         apart.join(60)

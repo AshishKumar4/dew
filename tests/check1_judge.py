@@ -22,10 +22,11 @@ from dew.parity import (
     _exact,
     _judgement,
     _verdict,
-    judged_weighed,
     site_tails,
     staged_site,
+    still_undecided,
 )
+from dew.parity_stages import looks
 
 SWITCHED: list[dict] = []
 """The sites decided onto YNNPACK's fusions (`_ynn_decided`) since the last test's report took them: each its
@@ -52,8 +53,9 @@ def stages_log() -> str | None:
 
 def _logged(path: str | None, label: str, stage: int, verdict: str, narrow_leaves: list[str],
             ynn: str | None = None, exact: bool | None = None, look: int | None = None,
-            looks: list[tuple[int, list[Finding]]] = ()) -> None:
-    """A judgement's line in the stages log at `path` (`stages_log`), none where None."""
+            looks: list[tuple[int, list[Finding]]] = (), drawn: int | None = None) -> None:
+    """A judgement's line in the stages log at `path` (`stages_log`), none where None: its `look`, and the
+    units of its site's plan it has `drawn` by then (`Verdict.offset`)."""
     if path:
         # Each look judged and what it left undecided (`staged_site`'s `looked`): a site's ratio and bound
         # look by look, which says why it stopped where it did.
@@ -61,7 +63,7 @@ def _logged(path: str | None, label: str, stage: int, verdict: str, narrow_leave
                                                 "message": each.message} for each in findings]}
                      for at, findings in looks]
         judged(path, label=label, stage=stage, look=look, verdict=verdict, narrow_leaves=narrow_leaves,
-               ynn=ynn, exact=exact, looks=undecided)
+               ynn=ynn, exact=exact, looks=undecided, drawn=drawn)
 
 
 def _with_mode(findings: list, refused: str | None) -> list:
@@ -89,6 +91,8 @@ class Verdict:
     powers: tuple[int, ...]
     library: bool
     defers_to: str | None = None
+    offset: int = 0
+    """Where its units start in the plan's, a weighed check's past its unweighted one's (`record_units`)."""
 
 
 def _narrow(draws: _Draws) -> list[str]:
@@ -97,7 +101,8 @@ def _narrow(draws: _Draws) -> list[str]:
 
 
 def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Callable[[], str | None], *,
-              evaluated: int | None = None, at: tuple[int, ...] | None = None) -> None:
+              evaluated: int | None = None, at: tuple[int, ...] | None = None, asked=list,
+              on: str = "") -> None:
     """The site's check 1 over its references' draws (`parity.staged_site`, `drawn_for(index)` the draws
     against reference `index`, judged under `verdict.labels[index]` from its declared seeds' looks, its
     factors to `verdict.powers[index]`), the site stopping at one look for every reference, so a comparison
@@ -107,7 +112,9 @@ def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Calla
     its reference's on some leaves, and the arms' YNNPACK mode (`mode`, read once they have run); a
     GateFailure where any leaf is over, else an Inconclusive where any is left unresolved. `evaluated`, the
     draws a judge's pool holds, every rule but the ratio's read over them all; `at`, the looks in place of
-    the site's (`_passes_alone`)."""
+    the site's (`_passes_alone`); `asked`, the undecided findings a weighed check is to decide, read by
+    their leaves' names under the verdict's labels; `on`, what ends its labels in the log alone, a host
+    class's name, so its findings keep the names `asked` places them by."""
     overs, unresolveds = [], []
     # Each look's findings and each reference's exactness are the stages log's alone, read once: kept and
     # computed only where it takes them (`staged_site`'s `looked`).
@@ -116,13 +123,13 @@ def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Calla
     found, look, draws = staged_site([drawn_for(index) for index in range(len(verdict.labels))],
                                      verdict.seeds, verdict.labels, verdict.powers,
                                      deferring=verdict.defers_to is not None, evaluated=evaluated, at=at,
-                                     looked=looked)
+                                     looked=looked, asked=asked)
     stage = 2 if look > verdict.seeds else 1
     for index, (named, (over, unresolved)) in enumerate(zip(verdict.labels, found, strict=True)):
         if looked is not None:
             exact = None if verdict.library and not index else _exact(draws[index].theirs)
-            _logged(path, named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look,
-                    [(at, findings[index]) for at, findings in looked])
+            _logged(path, f"{named}{on}", stage, _verdict(over, unresolved), narrow_leaves, mode(), exact,
+                    look, [(at, findings[index]) for at, findings in looked], drawn=verdict.offset + look)
         overs += over
         unresolveds += unresolved
     if overs:
@@ -176,7 +183,7 @@ def _pooled_draws(label: str, references: int, pieces: list | None = None):
     return drawn_for, refused
 
 
-def _judged_pooled(label: str, verdict: Verdict) -> None:
+def _judged_pooled(label: str, verdict: Verdict, asked=list) -> None:
     """A judge's verdict on site `label` (POOL): its map tasks' pooled draws (`_pooled_draws`) judged by
     `verdict`, the leaves of narrow rows read off its first draw. Where that verdict leaves a pool its map
     tasks drew on several host classes undecided (Inconclusive), each class is judged alone over its own
@@ -184,20 +191,25 @@ def _judged_pooled(label: str, verdict: Verdict) -> None:
     one arithmetic's, which a pool of classes is not (a site on par on each of two host classes alone can
     be Inconclusive pooled when scalar ulp-sized errors shift between classes). A class short of its stage's
     draws, or not passing alone, keeps the pooled verdict; a pooled decided failure (GateFailure) is the
-    site's, never judged by class."""
+    site's, never judged by class. `asked`, the undecided findings a weighed check is to decide, of the pool
+    and of each class alike."""
     records = pool_records(label)
     assert records is not None, "a judge pools its map tasks' records (POOL)"
+    if verdict.offset and not records:
+        # A weighed check's draws, made once the site is left undecided at its last look (`costs.waves_of`).
+        ask_later(label, 0, looks(verdict.seeds)[0])
     pieces, past = pooled(label, records)
     drawn_for, refused = _pooled_draws(label, len(verdict.labels), pieces)
     try:
         # Every draw its map tasks evaluated read by every rule but the ratio's, which reads its looks'. A
         # pool its own judgement fails fails as it is; one it passes, or leaves undecided, fails where a
         # range it read past does (`_hard_past`), a decided failure outranking an undecided pool.
-        _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused, evaluated=pieces[-1][1])
+        _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused, evaluated=pieces[-1][1],
+                  asked=asked)
     except Inconclusive:
         deferred = _hard_past(label, verdict, drawn_for, pieces[-1][1], past)
         classes = _by_class(label, len(verdict.labels), pieces)
-        if len(classes) < 2 or not all(_passes_alone(host, drawn, held, verdict, refused)
+        if len(classes) < 2 or not all(_passes_alone(host, drawn, held, verdict, refused, asked)
                                        for host, (drawn, held) in classes.items()):
             raise
         logger.info("%s: undecided pooled over host classes %s, each passing alone", label, sorted(classes))
@@ -224,17 +236,15 @@ def _hard_past(label: str, verdict: Verdict, drawn_for, held: int, past: list) -
     for index, (named, power) in enumerate(zip(verdict.labels, verdict.powers, strict=True) if past else ()):
         every = functools.reduce(_Draws.joined, (payload["draws"][index] for _, _, payload in past),
                                  drawn_for(index)(0, held))
-        over, unresolved = _judgement(every, named, site_tails(verdict.seeds), ratio_rule=_no_ratio,
-                                      power=power, deferring=verdict.defers_to is not None)
+        # No leaf's ratio left to find: the pool's own judgement reads each seed's once.
+        over, unresolved = _judgement(every, named, site_tails(verdict.seeds), power=power,
+                                      deferring=verdict.defers_to is not None,
+                                      ratios=dict.fromkeys(range(len(every.names))))
         found += over
         deferred += unresolved
     if found:
         raise GateFailure(found)
     return deferred
-
-
-def _no_ratio(*_, **__) -> None:
-    """No ratio's finding (`_hard_past`): the pool's own judgement reads each seed's ratio once."""
 
 
 def _by_class(label: str, references: int, pieces: list) -> dict[str, tuple[Callable, int]]:
@@ -264,18 +274,19 @@ def _by_class(label: str, references: int, pieces: list) -> dict[str, tuple[Call
     return {host: read(host, payloads) for host, payloads in classes.items()}
 
 
-def _passes_alone(host: str, drawn_for: Callable, held: int, verdict: Verdict, refused) -> bool:
+def _passes_alone(host: str, drawn_for: Callable, held: int, verdict: Verdict, refused, asked=list) -> bool:
     """Whether one host class's draws (`_by_class`, `held` of them) pass `verdict`'s check on their own,
-    every draw the class holds judged at one look (`staged_site`'s `at`), its labels named with the class
-    (its findings and its stage lines, `_logged`): a class holding fewer than the site's declared seeds
-    (`verdict.seeds`), or any draw left undecided past them, does not (row 15169: judged on its first
-    stage's prefix, a class passed with a fault on a later draw of its own unread)."""
+    every draw the class holds judged at one look (`staged_site`'s `at`), its stage lines named with the
+    class (`_logged`): a class holding fewer than the site's declared seeds (`verdict.seeds`), or any draw
+    left undecided past them, does not (row 15169: judged on its first stage's prefix, a class passed with a
+    fault on a later draw of its own unread). `asked`, the undecided findings a weighed check is to decide:
+    a class is held to no leaf its pool is not, and fails on any it finds over."""
     if held < verdict.seeds:
         return False
-    named = dataclasses.replace(verdict, labels=tuple(f"{label} on {host}" for label in verdict.labels))
     try:
         # One look at every draw the class holds, its whole budget there.
-        _verdicts(drawn_for, named, _narrow(drawn_for(0)(0, 1)), lambda: refused, at=(held,))
+        _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused, at=(held,), asked=asked,
+                  on=f" on {host}")
     except (GateFailure, Inconclusive, PoolRefused):
         return False
     return True
@@ -304,6 +315,6 @@ def judged_from_records(test: str) -> bool:
         except Inconclusive as undecided:
             if verdict.defers_to is None:
                 raise
-            judged_weighed(undecided, label,
-                           functools.partial(_judged_pooled, verdict.defers_to, verdicts[verdict.defers_to]))
+            _judged_pooled(verdict.defers_to, verdicts[verdict.defers_to],
+                           functools.partial(still_undecided, undecided.findings, label))
     return True

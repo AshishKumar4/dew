@@ -43,6 +43,30 @@ NO_HOOK = Hook()
 """No hook at a site."""
 
 
+@dataclasses.dataclass(frozen=True)
+class Prepared:
+    """A template hook as every launch takes it (`tuning.KernelOp.prepared`): its `source`, a function of a
+    tile and its side tiles. Equal, hashed, keyed (`tuning.program`, `value_json.held_key`) and stored
+    (`value_json.encoded`) as its source, so an op holding it compares, keys and stores as one holding the
+    source. Pickled as its source (`__reduce__`): a stored truth holds no closure."""
+
+    source: Callable
+
+    def __call__(self, *args, **kwargs):
+        return self.source(*args, **kwargs)
+
+    def __reduce__(self):
+        return (prepared, (self.source,))
+
+
+def prepared(hook):
+    """`hook` as every template launch takes it, explicit or inferred (`tuning.KernelOp.prepared`): a prepared
+    hook as it is, None as None."""
+    if hook is None or isinstance(hook, Prepared):
+        return hook
+    return Prepared(hook)
+
+
 class Kind(tuple, enum.Enum):
     """Hook side-operand layout vocabulary (`hooks.Side.axes`)."""
 
@@ -205,9 +229,7 @@ def epilogue_hook[F: Callable](fn: F) -> F:
 
 
 def declared_entrywise(fn: Callable | None) -> bool:
-    """Whether `fn`, an output hook's function (or a prepared one's source, `tuning.Prepared`), is declared
+    """Whether `fn`, an output hook's function (or a prepared one's source, `Prepared`), is declared
     entrywise at every extent (`epilogue_hook`)."""
-    from dew.nn.kernels import tuning
-
-    fn = fn.source if isinstance(fn, tuning.Prepared) else fn
+    fn = fn.source if isinstance(fn, Prepared) else fn
     return fn is not None and _EPILOGUE_HOOKS.get(id(fn)) is fn

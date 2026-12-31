@@ -1,9 +1,9 @@
 """Dew's stored kernel picks (`tuning.KernelOp.get_autotuning_cache`): each launch measured on GPUs of one
-model, its derived config and the times of the configs that ran, in Dew's own JSON (`tuning.encoded`,
-`tuning.decoded`), one store a GPU model, jaxlib and jax beside XLA's own (`dew._cache.kernel_picks_path`),
-merged under a file lock or a bucket's conditional write (`_store`). What a launch's selection reads of them
-(`_stored_picks`) and what the opt-in tuner writes (`tuning_run`), below both: a selection loads no tuner,
-so no key of a launch's stored decisions holds the tuner's measuring code."""
+model, its derived config and the times of the configs that ran, in Dew's own JSON (`value_json`), one store a
+GPU model, jaxlib and jax beside XLA's own (`dew._cache.kernel_picks_path`), merged under a file lock or a
+bucket's conditional write (`_store`). What a launch's selection reads of them (`_stored_picks`) and what the
+opt-in tuner writes (`tuning_run`), below both: a selection loads no tuner, so no key of a launch's stored
+decisions holds the tuner's measuring code."""
 
 from __future__ import annotations
 
@@ -21,19 +21,8 @@ from dew import _cache, _records
 from dew._files import is_uri, write_atomically
 from dew._records import JSON
 from dew.nn.kernels import tuning
-from dew.nn.kernels.tuning import (
-    KernelOp,
-    Timings,
-    Unreadable,
-    _field,
-    _identity,
-    _launch_key,
-    _LaunchKey,
-    _pairs,
-    _Picks,
-    decoded,
-    encoded,
-)
+from dew.nn.kernels.tuning import KernelOp, Timings, _identity, _launch_key, _LaunchKey, _Picks
+from dew.nn.kernels.value_json import Unreadable, decoded, encoded, keyed_pairs, read_field
 
 _log = logging.getLogger(__name__)
 
@@ -81,11 +70,12 @@ def _timing(fields: dict[str, JSON]) -> tokamax.BenchmarkData:
         raise Unreadable(f"a stored timing's metadata is no mapping: {metadata!r}")
     peak = fields["peak_memory_mb"]
     return tokamax.BenchmarkData(
-        compile_time_ms=_field(_records.number, fields["compile_time_ms"], "compile_time_ms"),
-        lower_time_ms=_field(_records.number, fields["lower_time_ms"], "lower_time_ms"),
-        evaluation_times_ms=_field(_records.numbers, fields["evaluation_times_ms"], "evaluation_times_ms"),
+        compile_time_ms=read_field(_records.number, fields["compile_time_ms"], "compile_time_ms"),
+        lower_time_ms=read_field(_records.number, fields["lower_time_ms"], "lower_time_ms"),
+        evaluation_times_ms=read_field(_records.numbers, fields["evaluation_times_ms"],
+                                       "evaluation_times_ms"),
         metadata=metadata,
-        peak_memory_mb=None if peak is None else _field(_records.number, peak, "peak_memory_mb"))
+        peak_memory_mb=None if peak is None else read_field(_records.number, peak, "peak_memory_mb"))
 
 
 _TIMING_FIELDS = frozenset(_timing_json(tokamax.BenchmarkData(
@@ -108,7 +98,7 @@ def _timings_json(timings: Timings) -> list[JSON]:
 def _timings(entries: JSON) -> Timings:
     """The timings `_timings_json` wrote (`_timing`); `Unreadable` where they are not."""
     measured = Timings()
-    for config, fields in _pairs(entries):
+    for config, fields in keyed_pairs(entries):
         if not isinstance(fields, dict) or set(fields) != _TIMING_FIELDS:
             raise Unreadable(f"a stored timing is not this checkout's: {fields!r}")
         measured[config] = _timing(fields)

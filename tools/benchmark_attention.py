@@ -27,7 +27,7 @@ import tokamax
 import tyro
 
 from dew.nn.attention import AttentionImpl, attention_case
-from dew.nn.attention_kernels import ATTENTION, TRITON_NARROWEST
+from dew.nn.attention_kernels import ATTENTION, TRITON_NARROWEST, reference_for
 from dew.nn.flops import attention_flops
 from dew.nn.kernels import generation
 from dew.nn.kernels.options import program
@@ -126,13 +126,15 @@ def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sin
                 raise NotImplementedError("jax_cudnn takes only a left window")
 
         def upstream(q, k, v):
-            padded = one_head_width(q, k, v)[2] if v.shape[-1] < q.shape[-1] else v
+            # Dew's one head width at the query's own scale, as its cuDNN call runs (`one_head_width`).
+            q, k, padded, scale = one_head_width(q, k, v)
             if implementation == "jax_cudnn":
-                y = jax.nn.dot_product_attention(q, k, padded, is_causal=causal, local_window_size=local,
-                                                 implementation="cudnn")
+                y = jax.nn.dot_product_attention(q, k, padded, scale=scale, is_causal=causal,
+                                                 local_window_size=local, implementation="cudnn")
             else:
-                y = tokamax.dot_product_attention(q, k, padded, is_causal=causal, local_window_size=local,
-                                                  logits_soft_cap=softcap, implementation="triton")
+                y = tokamax.dot_product_attention(q, k, padded, scale=scale, is_causal=causal,
+                                                  local_window_size=local, logits_soft_cap=softcap,
+                                                  implementation="triton")
             return y[..., :v.shape[-1]]
 
         return upstream
@@ -148,11 +150,10 @@ def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sin
 
 
 def lowering_target(implementation: str, config: BenchmarkConfig, head_dim: int, value_dim: int):
-    """Select a trace device for one supported row before allocating its inputs."""
-    if value_dim > head_dim and implementation not in ("reference", "rime"):
-        raise NotImplementedError(f"{implementation} cannot pad a {head_dim}-wide query to "
-                                  f"{value_dim} value columns without changing the scale")
-    if implementation == "tokamax_triton" and head_dim < TRITON_NARROWEST:
+    """Select a trace device for one supported row before allocating its inputs: Dew's arms take the
+    production selector's route for any query and value widths, an upstream one runs at their one head width
+    (`one_head_width`)."""
+    if implementation == "tokamax_triton" and max(head_dim, value_dim) < TRITON_NARROWEST:
         raise NotImplementedError(f"tokamax_triton requires at least {TRITON_NARROWEST} query columns")
     if implementation not in ("triton", "tokamax_triton"):
         return contextlib.nullcontext()
@@ -165,15 +166,13 @@ def lowering_target(implementation: str, config: BenchmarkConfig, head_dim: int,
 
 
 def _vendor_order(facts, config):
+    """The vendor kernels Rime's is timed against, its generation's reference for the call's phase and width
+    first (`attention_kernels.reference_for`, the one owner of that rule), the other after it; cuDNN first
+    on a generation measured against none."""
     device = capability(generation.device_generation())
-    # The RTX PRO 6000 prefill grid favors FlashAttention-2 at d64 and d256 and cuDNN at d128.
-    # Training has its own FlashAttention-2 comparison.
-    g4 = ("g4" in generation.gpu_target().aliases and (facts.rows, facts.queries) in ((1, 4096), (2, 8192))
-          and (facts.heads, facts.kv_heads) == (32, 8) and facts.head_dim == facts.value_dim
-          and facts.head_dim in (64, 128, 256) and config.sliding_window is None
-          and not (config.forward_only and facts.head_dim == 128))
-    flash_first = g4 or (device is not None and device[0] in (8, 9))
-    return ("flash", "cudnn") if flash_first else ("cudnn", "flash")
+    phase = "forward" if config.forward_only else "training"
+    best = None if device is None else reference_for(device, facts, phase=phase)
+    return ("flash", "cudnn") if best is not None and best.name == "flash" else ("cudnn", "flash")
 
 
 def _vendor(query, key, value, config, causal, sinks, groups, runs):

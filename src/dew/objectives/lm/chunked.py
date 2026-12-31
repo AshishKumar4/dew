@@ -34,16 +34,21 @@ chunks, the default tile runs the head forward and backward in 250 ms holding
 chunks.
 """
 
+import collections
+import contextlib
 import contextvars
 import dataclasses
 import functools
+import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Hashable, Iterator
 from typing import TYPE_CHECKING, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
+from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
 from jax.ad_checkpoint import checkpoint_name
+from jax.core import Tracer, eval_jaxpr
 from jax.custom_derivatives import zero_from_primal
 from jax.sharding import NamedSharding, PartitionSpec as P
 
@@ -189,6 +194,100 @@ def templated_heads[T](trace: Callable[[], T]) -> tuple[T, bool]:
         traced = trace()
     return traced, bool(templated) and all(templated)
 
+
+_log = logging.getLogger(__name__)
+_TRUNK_CACHE: contextvars.ContextVar[collections.OrderedDict[Hashable, tuple] | None] = _cache.untraced(
+    contextvars.ContextVar("lm_loss_shape_trunks", default=None))
+_TRUNK_EFFECTS = (NamedAxisEffect, InternalMutableArrayEffect)
+
+
+@contextlib.contextmanager
+def caching_trunks(cache: collections.OrderedDict[Hashable, tuple]) -> Iterator[None]:
+    """Reuse `LMObjective._trunk` traces via `eval_jaxpr` across head-tile changes inside `_loss_shape`."""
+    with scoped(_TRUNK_CACHE, cache):
+        yield
+
+
+def cached_trunk(objective, params, prepared, inputs, *, train: bool, rngs, opened: list[str], packing,
+                 layers, progress, model, depths: bool, watched: bool):
+    """Run `objective._trunk_raw` once per `(canonical model, inputs, context)` inside `caching_trunks`,
+    replaying its closed jaxpr via `eval_jaxpr` so changing `head_tile` never retraces the backbone."""
+    cache = _TRUNK_CACHE.get()
+    if cache is None:
+        return objective._trunk_raw(params, prepared, inputs, train=train, rngs=rngs, opened=opened,
+                                    packing=packing, layers=layers, progress=progress, model=model,
+                                    depths=depths, watched=watched)
+    from dew.nn.backbones.decoder_block import forward_module_key
+    from dew.nn.kernels import options as kernel_options
+    from dew.nn.sharding import _SCHEDULE
+
+    target_model = objective.model if model is None else model
+    model_key = forward_module_key(target_model)
+    if model_key is None:
+        return objective._trunk_raw(params, prepared, inputs, train=train, rngs=rngs, opened=opened,
+                                    packing=packing, layers=layers, progress=progress, model=model,
+                                    depths=depths, watched=watched)
+    leaves, in_tree = jax.tree.flatten((params, prepared, inputs, rngs, packing, progress))
+    dyn_pos = tuple(i for i, leaf in enumerate(leaves) if isinstance(leaf, jax.Array))
+    dyn_vals = [leaves[i] for i in dyn_pos]
+    static_leaves = tuple(None if isinstance(leaf, jax.Array) else leaf for leaf in leaves)
+    key: Hashable = (model_key, train, tuple(opened), tuple(layers), depths, watched, in_tree,
+                     dyn_pos, static_leaves, tuple(jax.typeof(v) for v in dyn_vals),
+                     kernel_options.trace_context(facts_apart=True))
+    try:
+        hash(key)
+    except TypeError as unhashable:
+        _log.debug("trunk replay key unhashable; tracing directly: %s", str(unhashable))
+        return objective._trunk_raw(params, prepared, inputs, train=train, rngs=rngs, opened=opened,
+                                    packing=packing, layers=layers, progress=progress, model=model,
+                                    depths=depths, watched=watched)
+    schedule = _SCHEDULE.get()
+    fresh: dict[str, tuple] = {}
+
+    def made():
+        before = False if schedule is None else schedule.pipelined
+        if schedule is not None:
+            schedule.pipelined = False
+        out_meta: list[tuple] = []
+
+        def traced_fn(*arrays):
+            filled = list(static_leaves)
+            for pos, leaf_array in zip(dyn_pos, arrays, strict=True):
+                filled[pos] = leaf_array
+            p_in, prep_in, inp_in, rng_in, pack_in, prog_in = jax.tree.unflatten(in_tree, filled)
+            out = objective._trunk_raw(p_in, prep_in, inp_in, train=train, rngs=rng_in, opened=opened,
+                                       packing=pack_in, layers=layers, progress=prog_in, model=model,
+                                       depths=depths, watched=watched)
+            out_leaves, out_tree = jax.tree.flatten(out)
+            arr_pos = tuple(i for i, leaf in enumerate(out_leaves) if isinstance(leaf, jax.Array))
+            out_meta.append((out_tree, tuple(None if isinstance(leaf, jax.Array) else leaf
+                                             for leaf in out_leaves), arr_pos))
+            return [out_leaves[i] for i in arr_pos]
+
+        closed = jax.make_jaxpr(traced_fn)(*dyn_vals)
+        pipelined = False if schedule is None else schedule.pipelined
+        if schedule is not None:
+            schedule.pipelined = before or pipelined
+        traced_trunk = (closed, out_meta[0], pipelined)
+        fresh["traced"] = traced_trunk
+        holdable = (not any(isinstance(c, Tracer) for c in closed.consts)
+                    and all(isinstance(eff, _TRUNK_EFFECTS) for eff in closed.effects))
+        return traced_trunk if holdable else None
+
+    held = _cache.holding(cache, key, made, 8)
+    taken = fresh.get("traced") or held
+    if taken is None:
+        return objective._trunk_raw(params, prepared, inputs, train=train, rngs=rngs, opened=opened,
+                                    packing=packing, layers=layers, progress=progress, model=model,
+                                    depths=depths, watched=watched)
+    closed, (out_tree, out_static, arr_pos), pipelined = taken
+    if schedule is not None:
+        schedule.pipelined = schedule.pipelined or pipelined
+    replayed = eval_jaxpr(closed.jaxpr, closed.consts, *dyn_vals)
+    restored = list(out_static)
+    for pos, leaf_array in zip(arr_pos, replayed, strict=True):
+        restored[pos] = leaf_array
+    return jax.tree.unflatten(out_tree, restored)
 
 
 def _observed[P: jax.lax.PrecisionLike | None](product: P) -> P:

@@ -12,10 +12,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.layout import document_firsts, document_starts, prefix_max
+from dew.mesh import whole_along
 from dew.nn.precision import widened
 
 from .scatter import gather_positions
-from .sharding import placed_alike, row_shards, rows_put
+from .sharding import placed_alike, placed_like, row_shards, rows_put
 from .visibility import visible
 
 
@@ -152,10 +153,18 @@ def query_order(ids: jax.Array) -> jax.Array:
     return jnp.argsort(_padding_last(ids), axis=-1, stable=True)
 
 
+def searched_ids(segment_ids) -> tuple[jax.Array, jax.Array]:
+    """The query's and the key's ids (`document_ids`), the keys' whole over the keys where an Explicit axis
+    splits them (`mesh.whole_along`), which a search or a sort in their order reads along; the queries' as
+    they lie."""
+    queries, keys = document_ids(segment_ids)
+    return queries, whole_along(keys, 1)
+
+
 def held_keys(segment_ids: CrossDocuments) -> jax.Array:
     """How many keys each query's document holds in its row, `[B, Q]`, searched in the keys'
     ascending order (`CrossDocuments`), which needs no sort."""
-    queries, keys = document_ids(segment_ids)
+    queries, keys = searched_ids(segment_ids)
     ordered, wanted = _padding_last(keys), _padding_last(queries)
     return searched_rows(ordered, wanted, "right") - searched_rows(ordered, wanted, "left")
 
@@ -164,7 +173,7 @@ def holds_keys(segment_ids: CrossDocuments) -> jax.Array:
     """Whether each query's document holds any key in its row, `[B, Q]`, whatever order the keys stand
     in: the keys sorted first (`held_keys` reads them in ascending order), a padding query (0) holding
     none."""
-    queries, keys = document_ids(segment_ids)
+    queries, keys = searched_ids(segment_ids)
     ordered, wanted = jnp.sort(_padding_last(keys), axis=-1), _padding_last(queries)
     found = searched_rows(ordered, wanted, "right") > searched_rows(ordered, wanted, "left")
     return (queries != 0) & found
@@ -172,16 +181,27 @@ def holds_keys(segment_ids: CrossDocuments) -> jax.Array:
 
 def aligned_places(segment_ids: CrossDocuments) -> jax.Array:
     """Each query's place among its document's keys under causality or a window, `[B, Q]`: a document's
-    query of rank r among its Q queries sits at rank K - Q + r among its K keys (`CrossDocuments`)."""
+    query of rank r among its Q queries sits at rank K - Q + r among its K keys (`CrossDocuments`), its
+    document's keys counted (`held_keys`) and its rank read (`query_ranks`)."""
     queries, _ = document_ids(segment_ids)
-    order = query_order(queries)
-    ordered = jnp.take_along_axis(_padding_last(queries), order, axis=-1)
+    return held_keys(segment_ids) + query_ranks(queries)
+
+
+def query_ranks(queries: jax.Array) -> jax.Array:
+    """Each query's rank among its document's queries less their count, `[B, Q]`: r - Q for a document's
+    query of rank r among its Q (`aligned_places`). Its rank and its document's count read every query of its
+    row, derived over each row's queries whole (`mesh.whole_along`: a sort takes no split dimension), its
+    rows as they lie, and laid back as the queries lie (`placed_like`), each device's own queries' ranks
+    alone."""
+    whole = whole_along(queries, 1)
+    order = query_order(whole)
+    ordered = jnp.take_along_axis(_padding_last(whole), order, axis=-1)
     first = searched_rows(ordered, ordered, "left")
     count = searched_rows(ordered, ordered, "right") - first
-    # A query's rank among its document's queries and their count, put back in the queries' order.
-    placed = rows_put(jnp.zeros_like(order), (jnp.arange(queries.shape[0])[:, None], order),
-                      jnp.arange(queries.shape[-1])[None, :] - first - count)
-    return held_keys(segment_ids) + placed
+    # A query's rank among its document's queries less their count, put back in the queries' order.
+    placed = rows_put(jnp.zeros_like(order), (jnp.arange(whole.shape[0])[:, None], order),
+                      jnp.arange(whole.shape[-1])[None, :] - first - count)
+    return placed_like(placed, queries)
 
 
 def cross_document_mask(segment_ids: CrossDocuments, *, causal: bool,
@@ -193,7 +213,7 @@ def cross_document_mask(segment_ids: CrossDocuments, *, causal: bool,
     document's first key, the keys running in ascending id order."""
     # Elementwise over the keys' ranks, not the spans' sorted search, which takes no batch-sharded ids
     # under explicit sharding (test_parallelism_matrix's data4_explicit).
-    _, keys = document_ids(segment_ids)
+    _, keys = searched_ids(segment_ids)
     ordered = _padding_last(keys)
     key_rank = jnp.arange(keys.shape[-1])[None, :] - searched_rows(ordered, ordered, "left")
     keep = document_mask(segment_ids) & visible(aligned_places(segment_ids)[:, :, None], key_rank[:, None, :],

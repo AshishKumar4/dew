@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from interop_support import NVFP4_QDQ_CASES, assert_same_stored_tensors
+from interop_support import NVFP4_QDQ_CASES, assert_same_stored_tensors, nvfp4_qdq_case
 from model_support import attending
 from recorded_runs import assert_arms_as_recorded
 
@@ -224,6 +224,37 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
     np.testing.assert_array_equal(served(reread.variables, tokens), changed)
     with pytest.raises(ValueError):
         Pretrained.load(source, dtype="float32", packed_weights=True)
+
+
+@attending("reference")
+@pytest.mark.parametrize("stated", ["uniform", "table", "compressed-tensors"])
+def test_a_w4a4_source_loaded_on_its_weights_alone_saves_those(stated, tmp_path):
+    """A W4A4 source, ModelOpt's under one algorithm or a layer table, or compressed-tensors', loaded with
+    `unrounded_inputs` reads no input scale, and saves as the same weights with none stored, in its format's
+    words for them: a load of the release computes what it does, where the source's own load quantizes its
+    inputs."""
+    if stated == "compressed-tensors":
+        source, _ = nvfp4_qdq_case("unrounded")
+    else:
+        source = _w4a16_qwen3(tmp_path / "source", activations=True)
+    if stated == "table":
+        config = json.loads((source / "config.json").read_text())
+        config["quantization_config"].update(quant_algo="MIXED_PRECISION", quantized_layers={
+            "model.layers.0.mlp": {"quant_algo": "NVFP4", "group_size": 16}})
+        (source / "config.json").write_text(json.dumps(config))
+    alone = Pretrained.load(source, dtype="bfloat16", unrounded_inputs=True)
+    alone.save(tmp_path / "alone")
+    written, source_names = set(read_weights(tmp_path / "alone")), set(read_weights(source))
+    dropped = source_names - written
+    assert written < source_names and all(
+        name.endswith((".input_scale", ".input_global_scale")) for name in dropped), dropped
+    reread, rounding = (Pretrained.load(each, dtype="bfloat16") for each in (tmp_path / "alone", source))
+    vocab = json.loads((source / "config.json").read_text())["vocab_size"]
+    tokens = jax.random.randint(jax.random.key(0), (2, 8), 0, vocab)
+    logits, again, rounded = (np.asarray(each.model.apply(each.variables, tokens))
+                              for each in (alone, reread, rounding))
+    np.testing.assert_array_equal(again, logits)
+    assert not np.array_equal(rounded, logits)
 
 
 @attending("reference")
@@ -645,11 +676,11 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
     decodes as transformers' module reads it (`rows.to(scale.dtype) * scale`, unscaled where it stores no
     scale), a linear of the same name ending its block format's, as transformers keeps it an FP8Linear; its
     write-back is the stored bytes (`requantize`), under a zero scale too, and a change under a zero scale,
-    which no code holds, is refused."""
+    which no code holds, is refused. A load that serves the release's codes packs the linear alone."""
     import ml_dtypes
     import torch
 
-    from dew.interop import codecs
+    from dew.interop import codecs, quantized_loads
 
     rng = np.random.default_rng(15635)
     table = "model.layers.1.ple.ple_embedding.ngram_embedding"
@@ -663,11 +694,13 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
     blocks = dict(zip((f"{linear}.weight", f"{linear}.weight_scale_inv"), codecs.quantize_fp8_blocks(weight),
                       strict=True))
     config = {"quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128],
+                                      "activation_scheme": "dynamic",
                                       "modules_to_convert": ["ple.ple_embedding.ngram_embedding"]}}
     for scale in (np.asarray([1.0078125], ml_dtypes.bfloat16), np.asarray([0.0], ml_dtypes.bfloat16), None):
         stored = {**shards, **({} if scale is None else {f"{table}.weight_scale": scale}), **blocks}
         codec = codecs.source_quantization(config)
         assert codec is not None and set(codec.names(stored)) == {*shards, f"{linear}.weight"}
+        assert set(quantized_loads.packed_banks(stored, codec, slots=None)[1]) == {f"{linear}.weight"}
         multiplier = None if scale is None else torch.from_numpy(scale.view(np.uint16)).view(torch.bfloat16)
         for name, shard in shards.items():
             rows = torch.from_numpy(shard.view(np.uint8)).view(torch.float8_e4m3fn)
@@ -680,14 +713,49 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
                 if part in stored}
         loaded = dict.fromkeys(codec.names(stored), "float32")
         export = codecs.source_quantization(config, grid=kept, loaded=loaded)
-        written = export.requantize({name: decoded[name] for name in shards}, tuple(shards),
+        written = export.requantize({name: decoded[name] for name in loaded}, tuple(loaded),
                                     {part: stored[part] for part in stored})
-        assert_same_stored_tensors(written, {name: stored[name] for name in written})
+        assert_same_stored_tensors(written, stored)
         if scale is not None and float(scale[0]) == 0:
             changed = {name: np.ones_like(decoded[name]) for name in shards}
             # The write-back encodes each tensor as it is read (`LazyTensors`): refused at the read.
             with pytest.raises(ValueError):
                 dict(export.requantize(changed, tuple(shards), {part: stored[part] for part in stored}))
+
+
+@pytest.mark.parametrize("loaded", ["bfloat16", "float32"])
+@pytest.mark.parametrize("powers", [False, True])
+def test_an_fp8_weights_unedited_blocks_are_written_back_as_their_source_stored_them(powers, loaded):
+    """One value edited in an FP8 weight of nine blocks is written back in a fresh block, and the other eight
+    are the source's bytes, whatever dtype the load kept them in: a block under a zero scale among them, whose
+    codes no decoded value states, or scales stored as E8M0 bytes. A load that read no values casts every
+    block, its scales in the source's dtype."""
+    from dew.interop import codecs
+    from dew.interop.unread import Unread
+
+    rng = np.random.default_rng(0xF8B0)
+    name, parts = "w.weight", ("w.weight", "w.weight_scale_inv")
+    codes, scales = codecs.quantize_fp8_blocks(rng.standard_normal((300, 260), np.float32), ue8m0=powers)
+    if powers:
+        scales = (scales.view(np.uint32) >> 23).astype(np.uint8)
+    else:
+        scales[0, 1] = 0
+    source = dict(zip(parts, (codes, scales), strict=True))
+    held = codecs.fp8_blocks(ue8m0=powers).decode(source, name).astype(np.dtype(loaded))
+    held[270, 150] = 9  # past every other value of its block, so its scale moves too
+    made = codecs.fp8_blocks(ue8m0=powers, grid=source, loaded={name: loaded}).encode(name, held)
+    written, stated = (made[part] for part in parts)
+    edited, block = (slice(256, 300), slice(128, 256)), (2, 1)
+    same, kept = written.view(np.uint8) == codes.view(np.uint8), stated == scales
+    assert not same[edited].all() and not kept[block]
+    same[edited], kept[block] = True, True
+    assert same.all() and kept.all() and stated.dtype == scales.dtype
+    fresh = codecs.quantize_fp8_blocks(held[edited], ue8m0=powers)
+    np.testing.assert_array_equal(written[edited].view(np.uint8), fresh[0].view(np.uint8))
+    unread = {part: Unread(tensor.shape, tensor.dtype) for part, tensor in source.items()}
+    recast = codecs.fp8_blocks(ue8m0=powers, grid=unread, loaded={name: loaded}).encode(name, held)
+    assert {part: (each.shape, each.dtype) for part, each in recast.items()} == {
+        part: (each.shape, each.dtype) for part, each in source.items()}
 
 
 @pytest.mark.mesh(devices=2)
@@ -830,6 +898,39 @@ def _direct_shapes(source, wide):
         live = wide if dtype == "float32" else Pretrained.load(source, dtype=dtype, packed_weights=True)
         assert jax.tree.map(lambda x: (x.shape, x.dtype), shapes.variables) == jax.tree.map(
             lambda x: (x.shape, x.dtype), live.variables)
+
+
+@pytest.mark.parametrize("chunks", [None, 4], ids=["whole", "interleaved"])
+def test_a_fused_fp8_weight_gives_each_linear_its_own_columns(chunks):
+    """A weight stored fused along its outputs gives each of its Linears the columns of codes the dense load
+    restores of its values, its members side by side or interleaved. A load of shapes alone does so at an
+    extent no host holds, as it forms nothing of the weight's."""
+    from dew.interop.quantized_loads import with_banks
+    from dew.interop.streaming import WeightLayout
+    from dew.interop.unread import Unread
+    from dew.nn.kernels.formats import Fp8Bank
+    from dew.quantization import QUANTIZATION
+
+    def bound(bank, depth, widths):
+        names = [f"proj_{at}" for at in range(len(widths))]
+        layout = WeightLayout("fused.weight", tuple(("params", name, "kernel") for name in names),
+                              (sum(widths), depth), transpose=(1, 0), concatenate=-1, chunks=chunks)
+        leaves = {name: {"kernel": Unread((depth, width), np.float32)}
+                  for name, width in zip(names, widths, strict=True)}
+        held = with_banks({"params": leaves}, (layout,), {"fused.weight": bank})[QUANTIZATION]
+        return layout, [held[name]["kernel"] for name in names]
+
+    rng, widths = np.random.default_rng(0xF5ED), (64, 32, 96)
+    bank = Fp8Bank(rng.integers(-8, 9, (192, 256)).astype(jnp.float8_e4m3fn),
+                   rng.uniform(1, 2, (2, 192)).astype(np.float32))
+    layout, members = bound(bank, 256, widths)
+    restored = layout.restored(np.asarray(bank.decoded()).T, [(256, width) for width in widths])
+    for member, kernel in zip(members, restored, strict=True):
+        np.testing.assert_array_equal(member.decoded(), kernel)
+    shape, extent = jax.ShapeDtypeStruct, 1 << 20
+    unread = Fp8Bank(shape((extent, extent), jnp.float8_e4m3fn), shape((extent // 128, extent), jnp.float32))
+    _, members = bound(unread, extent, (extent // 2, extent // 2))
+    assert [member.shape for member in members] == [(extent, extent // 2)] * 2
 
 
 def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stores():

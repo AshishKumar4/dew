@@ -3,6 +3,7 @@ shape, and the links of its mesh's axes, and the compile of its step from what t
 (`StepSettings`) and reads (`Stepping`), its result one value (`Compiled`)."""
 from __future__ import annotations
 
+import collections
 import contextlib
 import contextvars
 import dataclasses
@@ -28,7 +29,6 @@ from dew._interrupts import interrupts_held
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
 from dew.data.dataset import rows_of
-from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature, prefetched_bytes
 from dew.distributed.host import released
 from dew.distributed.placement import Validation, allocation, link_topology, placed_shapes
@@ -69,19 +69,18 @@ from dew.training._candidates import (
     Stepping,
     _arguments,
     _rows_share,
-    _shaped,
     as_placed,
     candidate_for,
     copies_narrow,
     forget,
     forget_program,
     head_templated,
+    loss_shaped_stepping,
     lowered_for,
-    objective_rung,
     split_preparation,
 )
 from dew.training._lowering import KernelReport, Lowered, routed
-from dew.training._windows import allocated_window, laid_out, resumed_stepping, window_shapes
+from dew.training._windows import allocated_window, laid_out, resumed_stepping, window_for, window_shapes
 from dew.training.ahead import handed as handed_ahead, pretrace_key_for, reproducing, stepping_whole
 from dew.training.distributed import (
     link_axes,
@@ -289,11 +288,10 @@ def held_beside(candidate: Candidate, current: TrainState, window: int,
         copies = narrowing(candidate.copies, candidate.shardings.compute, handed)
         current = dataclasses.replace(current, compute=copies(current.variables))
     if (expected := candidate.new_window(current)) is not None:
-        # The window, and with it the split, is the state's from here on, built over the one it replaces (a
-        # window laid out for another split, or a ramp's stage's of other shapes), the moving state alone
-        # placed (the frozen tree stays the arrays the run holds).
-        pending = allocated_window(expected, candidate.shardings.window,
-                                   current.window if donor is None else donor)
+        # The window, and with it the split, is the state's from here on (`window_for`: its own relaid, or
+        # one built over a window laid out for another split, or a ramp's stage's of other shapes), the
+        # moving state alone placed (the frozen tree stays the arrays the run holds).
+        pending = window_for(current, expected, candidate.shardings, donor)
         made = dataclasses.replace(current.with_window(pending),
                                    window_size=jax.device_put(np.int32(window)))
         moving, frozen = apart(made)
@@ -538,7 +536,7 @@ class HostRun:
         if current.window is None and self.empty is not None:
             allocated, self.empty = self.empty, None
         else:
-            allocated = allocated_window(pending, self.placement.window, current.window)
+            allocated = window_for(current, pending, self.placement)
         return dataclasses.replace(current.with_window(allocated),
                                    window_size=jax.device_put(np.int32(self.window)))
 
@@ -964,6 +962,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         # The loss's shape-only traces (`loss_shaped`), until the next plan is made: the run's fit check's
         # (`Trainer._whole_validated`) and its plan's candidates' read one trace.
         self._loss_shapes: dict[Hashable, tuple[tuple, bool]] = {}
+        self._loss_trunks: collections.OrderedDict[Hashable, tuple] = collections.OrderedDict()
         self._plan_traces: PlanTraces = {}
         # Pre-trace cache metadata, recorded where a build packages its step or a run keeps its own
         # (`recording_pretrace`, row 18880), and any pre-trace AOT plan admitted during `Trainer._opened`
@@ -1612,6 +1611,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         finally:
             # Neither loss shapes nor option-only replays outlive a search.
             self._loss_shapes.clear()
+            self._loss_trunks.clear()
             self._plan_traces.clear()
         if (name is not None and self._last_pretrace is not None
                 and time.perf_counter() - began >= jax.config.jax_persistent_cache_min_compile_time_secs):
@@ -1857,31 +1857,10 @@ class StepCompiler[L, E](Ladder[L, E]):
         return run
 
     def loss_shaped(self, stepping: Stepping, schedule: Schedule) -> Stepping:
-        """`stepping` whose loss's shape-only trace (`Trainer._loss_shape`) is made once for what decides
-        it: the window and split, the objective's rung, the device steps its batch runs (`Stepping.device`,
-        by their objects), the trace's context (`options.trace_context`) and the state's and batch's types;
-        read again by the run's fit check and its plan's candidates (a
-        candidate lowered again past a spilled kernel, `Relowered`, or at its narrow copies). Kept until the
-        next plan is made (`_planned`). Row 6320: nine identical traces of one start (LF-PROMO3); the fit
-        check's and the plan's were two of a CPU start's. Each trace is kept with
-        what it told the `schedule` it ran under, whether a pipeline ran (`Schedule.pipelined`), which a read
-        of it tells the schedule it is read under: a stage axis is refused where no pipeline ran
-        (`StageLocal.refuse_unpipelined`), and a kept trace runs nothing."""
-        traced = self._loss_shapes
-
-        def loss_shape(view, rows, window: int, split: int, *, held=stepping.loss_shape) -> tuple:
-            key = (window, split, objective_rung(self.objective), DeviceStep.identity_of(stepping.device),
-                   trace_context(), _shaped(view), _shaped(rows))
-            if key not in traced:
-                before, schedule.pipelined = schedule.pipelined, False
-                shapes = held(view, rows, window, split)
-                traced[key] = shapes, schedule.pipelined
-                schedule.pipelined = before or schedule.pipelined
-            shapes, pipelined = traced[key]
-            schedule.pipelined = schedule.pipelined or pipelined
-            return shapes
-
-        return dataclasses.replace(stepping, loss_shape=loss_shape)
+        """`stepping` whose loss's shape-only trace (`Trainer._loss_shape`) is cached by `forward_loss_key`
+        and replays `LMObjective._trunk` across `head_tile` changes (`loss_shaped_stepping`). Kept until the
+        next plan is made (`_planned`)."""
+        return loss_shaped_stepping(self.objective, stepping, schedule, self._loss_shapes, self._loss_trunks)
 
     def _plan_policy(self, policy: tuple, mesh: Mesh) -> tuple:
         return policy, tuple(sorted(placed_figures(mesh, self._calibrated[mesh]).items()))
@@ -1899,9 +1878,9 @@ class StepCompiler[L, E](Ladder[L, E]):
             if kept:
                 self._plans = {**{key: plan for key, plan in self._plans.items() if key[0] != layout}, **held}
 
-    def keep_plan(self, key: tuple[str, Hashable], rung: dict[str, JSON], split: int, policy: tuple) -> None:
-        """Keep this process's plan of the step under `key` (`plan_key`: its batch's layout and program, read
-        where its step was compiled, its phase's, whichever phase the run is in when it is kept)."""
+    def keep_plan(self, key: tuple[str, Hashable], rung: JSON, split: int, policy: tuple | None) -> None:
+        """Keep a plan of the step under `key` (`plan_key`: its batch's layout and program, its phase's): this
+        process's search's, under its `policy`, else (None) one replayed as a checkpoint's (`contest`)."""
         layout, passes = key
         # This process's plan of the step, in place of a resumed checkpoint's rung for its layout.
         self._plans.pop((layout, None), None)
@@ -2001,12 +1980,12 @@ class StepCompiler[L, E](Ladder[L, E]):
                 gathered_for(candidate.copies), hosted=stepping.resting(candidate.shardings)),
             self.objective, mesh, self.xla_defaults, self.narrow, self.ns_group,
             None if self._base_rung is None else self._base_rung[0].tile, resumed,
-            remat=self.remat, relaid=settings.diloco is None, ahead=self.ahead,
+            remat=self.remat, relaid=settings.diloco is None, contests=stepping.contests, ahead=self.ahead,
             provisional=provisional, stated_remat=stated, executables=self._executables,
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
-            pipelined=self.pipelined, tuned=settings.tune_kernels,
+            pipelined=self.pipelined, tuned=settings.tune_kernels, accumulation=settings.accumulation,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
             frontier=frontier, links=self._calibrated[mesh], known=self._known)
         self._known = {}

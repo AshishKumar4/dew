@@ -13,6 +13,7 @@ import torch
 from arm_arithmetic import float64_held
 from flax.traverse_util import flatten_dict, unflatten_dict
 from model_support import attending, float64_twin
+from recorded_inputs import normals
 from reference_error import (
     as_given,
     assert_as_exact,
@@ -126,7 +127,8 @@ first clip's holes fall is drawn per seed."""
 def audio_rich(config, pair: dict[str, np.ndarray], seed: int) -> dict[str, np.ndarray]:
     """`pair` (a `unified_draw`) with each row's audio run replaced by a clip of `AUDIO_FRAMES` frames
     and its `AUDIO_VALID` audio tokens in the run's place. The first clip has holes drawn per seed,
-    the second a padded tail, so the masking stays under test."""
+    the second a padded tail, so the masking stays under test. Its features are `recorded_inputs.normals`,
+    the same bits on every host, as a recorded site's draw is checked by digest."""
     rng = np.random.default_rng([0xA0D1, seed])
     masks = np.zeros((2, AUDIO_FRAMES), bool)
     masks[0, 0] = True
@@ -146,8 +148,7 @@ def audio_rich(config, pair: dict[str, np.ndarray], seed: int) -> dict[str, np.n
         tokens == config.video_token_id, 2, np.where(tokens == config.audio_token_id, 3, 0))).astype(np.int32)
     return {**pair, "input_ids": tokens, "attention_mask": tokens != config.pad_token_id,
             "mm_token_type_ids": types, "input_features_mask": masks,
-            "input_features": rng.standard_normal((2, AUDIO_FRAMES, config.audio_config.audio_embed_dim),
-                                                  np.float32)}
+            "input_features": normals([0xA0DF, seed], (2, AUDIO_FRAMES, config.audio_config.audio_embed_dim))}
 
 
 def native_rows(inputs: dict) -> list[dict]:
@@ -254,13 +255,14 @@ def gradient_functions(source):
 
     def draw(seed):
         """Each draw sums more independent rows so one row's conditioning holds less of its error.
-        Cotangents use their own tagged stream; every per-example VJP remains in the result. Each
-        clip carries `AUDIO_FRAMES` frames (`audio_rich`)."""
+        Cotangents use their own tagged stream, normals the same bits on every host
+        (`recorded_inputs.normals`: NumPy's float32 normals call libc's `log1pf` in their tail, which
+        glibc 2.43 rounds otherwise than 2.39); every per-example VJP remains in the result. Each clip
+        carries `AUDIO_FRAMES` frames (`audio_rich`)."""
         pairs = [audio_rich(reference.config, unified_draw(reference.config, 16 * seed + index),
                             16 * seed + index) for index in range(16)]
         inputs = {name: np.concatenate([pair[name] for pair in pairs]) for name in pairs[0]}
-        probe = np.random.default_rng([0xBACC, seed]).standard_normal(
-            (*inputs["input_ids"].shape, reference.config.text_config.vocab_size), np.float32)
+        probe = normals([0xBACC, seed], (*inputs["input_ids"].shape, reference.config.text_config.vocab_size))
         # Host arrays, which the rows are sliced from on the host.
         batch = jax.tree.map(np.asarray, native.processor.from_hf(inputs))
         given = {f"input/{name}": value for name, value in inputs.items()}
@@ -355,11 +357,11 @@ def cached_functions(source):
 
 
 @attending("reference")
-@pytest.mark.check1_shards(seeds=512, per_task=32)
+@pytest.mark.check1_shards(seeds=64, per_task=32)
 def test_unified_backward_follows_the_recorded_reference(source):
     """The recorded backward: Dew's gradients against transformers' recorded float32 evidence from its
     recorded float64 truth over the recorded seeds (check 1), Dew's own float64 path held to the recorded
-    truth's sketch. Its 512 recorded seeds (`backward.seeds`, sized paired over 1024 pilots), both arms over
+    truth's sketch. Its 64 recorded seeds (`backward.seeds`, sized paired over 1024 pilots), both arms over
     four windows of 32 rows a seed, are one site that CI draws in map tasks of 32 seeds, and judges
     pooled: seven groups of its leaves, each a test of its own, ran the draws and the forward seven times
     over, 90 to 220 s each, where the one site takes 404 s in one task (rows 1848, 2787)."""

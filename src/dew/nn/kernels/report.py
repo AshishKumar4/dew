@@ -156,15 +156,16 @@ def _submitted(aside: Aside, key: _Certificate, work: Callable[[], lowerings.Res
 
 
 def _pool(aside: Aside) -> ThreadPoolExecutor:
-    """The compile threads of `aside`'s block (`compile_threads`), opened here at the first launch it
-    certifies."""
+    """The compile threads of `aside`'s block (`admission.compile_threads`), opened here at the first launch
+    it certifies."""
+    from dew.nn.kernels import admission
     from dew.nn.kernels.options import pallas_backends_imported
 
     with guarded():
         if aside.opened is None:
             # Every Pallas backend imported before its threads trace beside this one.
             pallas_backends_imported()
-            aside.opened = ThreadPoolExecutor(compiling.compile_threads(), thread_name_prefix="dew-certify")
+            aside.opened = ThreadPoolExecutor(admission.compile_threads(), thread_name_prefix="dew-certify")
         return aside.opened
 
 
@@ -423,7 +424,7 @@ def _verdict_key(identity: str, config: Hashable, context: "PriceContext | None"
     `verdict_store.stored_verdict`) before it traces: its code's provenance, as a stored decision's
     (`verdict_store.sealed_key`), the verdict fields and the CUDA assemblers its launch uses.
     A TPU needs no GPU binding. Only a sealed installation with known assemblers shares verdicts."""
-    from dew.nn.kernels.tuning import encoded
+    from dew.nn.kernels.value_json import encoded
 
     if context is None:
         return None
@@ -700,7 +701,7 @@ class _Site:
     calls: tuple
 
     def wire(self) -> str:
-        from dew.nn.kernels.tuning import encoded
+        from dew.nn.kernels.value_json import encoded
 
         return json.dumps([self.shared, encoded(self.config), self.calls], sort_keys=True)
 

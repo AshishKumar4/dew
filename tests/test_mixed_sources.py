@@ -300,6 +300,17 @@ def test_a_reads_identity_scores_are_sized_by_each_devices_tokens():
     assert not identity_products, identity_products
 
 
+def _query_all_reduces(compiled, target_shape: tuple[int, ...]) -> list[str]:
+    """Collective ops reducing an array of `target_shape` in `compiled`."""
+    from sharded import between_devices
+
+    from dew.telemetry.trace import collective
+
+    return [op.op for op in between_devices(compiled) if not op.op.endswith("-done")
+            and ({collective(op.op), *map(collective, op.fused)} & {"all-reduce", "reduce-scatter"})
+            for shape in op.shapes if tuple(shape) == target_shape]
+
+
 @pytest.mark.mesh(devices=2)
 def test_per_token_fixed_scores_sum_their_queries_copies_gradients_once_a_program():
     """A read's fixed sources scored ahead under per-token weights (`batched_fixed_scores`), three of them,
@@ -309,11 +320,9 @@ def test_per_token_fixed_scores_sum_their_queries_copies_gradients_once_a_progra
     rounding and the program sums it over the devices once, where each source's map had summed the queries
     whole (row 19779)."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
-    from sharded import between_devices
 
     from dew.nn import attention_residuals
     from dew.nn.sharding import as_replicas
-    from dew.telemetry.trace import collective
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
     rng = np.random.default_rng(19779)
@@ -341,10 +350,7 @@ def test_per_token_fixed_scores_sum_their_queries_copies_gradients_once_a_progra
         whole = jax.jit(jax.grad(functools.partial(loss, copies=False)))(*arguments)
     assert_rows_near(np.asarray(got).reshape(-1, width), np.asarray(whole).reshape(-1, width),
                      "the queries' copies' gradient", scaled=2e-5)
-    # Each moved operand of the queries' shape, an all-reduce combining several counted at each.
-    summed = [op.op for op in between_devices(compiled) if not op.op.endswith("-done")
-              and {collective(op.op), *map(collective, op.fused)} & {"all-reduce", "reduce-scatter"}
-              for shape in op.shapes if tuple(shape) == queries.shape]
+    summed = _query_all_reduces(compiled, queries.shape)
     assert len(summed) == 1, summed
 
 
@@ -636,18 +642,16 @@ def test_a_loop_over_rows_holds_a_trip_within_its_operands_bytes_and_reads_as_on
 
 
 def test_an_adapted_reads_reverse_over_a_b300s_tokens_walks_them_in_a_few_trips():
-    """An adapted read's reverse (`mixed_sources.adapter_inputs`, each token's row weights) over 65,536 bf16
-    tokens of six 2048-wide sources, compiled for a compile-only B300: its loop over the tokens
-    (`mixed_sources.over_row_tiles`) spans as many a trip as hold the trip's working set within its operands'
-    own bytes (`mixed_sources.fitting_tile`), at most three trips, where a wave of the GPU a trip ran it in
-    16, each behind its kernels' gaps."""
+    """An adapted read's reverse (`mixed_sources.adapter_inputs`) over 65,536 bf16 tokens of six 2048-wide
+    sources, compiled for a compile-only B300 across per-token, 1D global, and batch-row weights: its loop
+    over the tokens (`mixed_sources.over_row_tiles`) spans as many a trip as hold the trip's working set
+    within its operands' own bytes (`mixed_sources.fitting_tile`), at most three trips, keeping temporary
+    memory within `source_bytes` and emitting zero forward score or query-mix GEMMs."""
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import hlo_module
 
     lead, width, sources, rows = (2, 32768), 2048, 6, 2
-    tables = ((*lead, rows), (rows, width), (sources,), (rows, sources, width), (rows, sources))
-    specs = ((jax.ShapeDtypeStruct((*lead, width), jnp.bfloat16),) * sources,
-             *(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in tables))
+    source_bytes = sources * math.prod(lead) * width * 2
 
     def read(values, at, queries, starts, bias, known):
         shares, normed = mixed_sources.adapter_inputs(values, at, queries, starts=starts, bias=bias,
@@ -655,36 +659,46 @@ def test_an_adapted_reads_reverse_over_a_b300s_tokens_walks_them_in_a_few_trips(
                                                       dtype=jnp.bfloat16)
         return jnp.sum(jnp.sin(shares)) + jnp.sum(normed.astype(jnp.float32))
 
-    with generation.assumed("sm103"), refusals.scope():
-        executable = lowered_for(jax.grad(read, argnums=(0, 2, 3, 4, 5)), specs, "sm103").compile()
-    walked = hlo.walk(hlo_module(executable))
-    by_id = {inst.id: inst for comp in walked.computations for inst in comp.instructions}
-    ops = list(hlo.instructions(walked))
-    loops = [(op.proto.metadata.op_name, hlo.while_trips(op.proto.backend_config))
-             for op in ops if op.opcode == "while"]
-    assert all(trips is not None and trips.steps <= 3 for _, trips in loops), loops
-    stats = hlo.memory_analysis(executable)
-    source_bytes = sources * math.prod(lead) * width * 2
-    assert stats is not None and stats.temp_size_in_bytes <= source_bytes, (stats, source_bytes)
-    # Count reverse `[rows, tile] @ [tile, width] -> [rows, width]` query-gradient GEMMs separately from
-    # forward `[tile, width] @ [width, rows]` score GEMMs, and confirm the tiny-K `[tile, rows] @ [rows,
-    # width]` query-mix GEMM is fused elementwise (`knot_mix`).
-    rev_q_dots = [
-        (op.name, _dot_output_shape(op.proto))
-        for op in ops
-        if _is_knot_width_dot(op.proto, by_id, rows, width)
-        and len(_dot_output_shape(op.proto)) == 2
-        and set(_dot_output_shape(op.proto)) == {rows, width}
-    ]
-    assert 1 <= len(rev_q_dots) <= 2, rev_q_dots
-    q_mix_dots = [
-        (op.name, _dot_output_shape(op.proto))
-        for op in ops
-        if _is_knot_width_dot(op.proto, by_id, rows, width)
-        and len(_dot_output_shape(op.proto)) == 2
-        and width in _dot_output_shape(op.proto) and rows not in _dot_output_shape(op.proto)
-    ]
-    assert not q_mix_dots, q_mix_dots
+    for mode, at_shape in (("token", (*lead, rows)), ("1d", (rows,)), ("batch", (lead[0], 1, rows))):
+        tables = (at_shape, (rows, width), (sources,), (rows, sources, width), (rows, sources))
+        specs = ((jax.ShapeDtypeStruct((*lead, width), jnp.bfloat16),) * sources,
+                 *(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in tables))
+        with generation.assumed("sm103"), refusals.scope():
+            executable = lowered_for(jax.grad(read, argnums=(0, 2, 3, 4, 5)), specs, "sm103").compile()
+        walked = hlo.walk(hlo_module(executable))
+        by_id = {inst.id: inst for comp in walked.computations for inst in comp.instructions}
+        ops = list(hlo.instructions(walked))
+        loops = [(op.proto.metadata.op_name, hlo.while_trips(op.proto.backend_config))
+                 for op in ops if op.opcode == "while"]
+        assert len(loops) == 2, (mode, loops)
+        assert all(trips is not None and trips.steps <= 4 for _, trips in loops), (mode, loops)
+        stats = hlo.memory_analysis(executable)
+        assert stats is not None and stats.temp_size_in_bytes <= source_bytes, (mode, stats, source_bytes)
+        if mode == "token":
+            assert all(trips is not None and trips.steps <= 3 for _, trips in loops), loops
+            # Confirm forward scoring fuses elementwise in the single tiled pass (zero padded `[tile, width]
+            # @ [width, rows]` score GEMMs and zero tiny-K `[tile, rows] @ [rows, width]` query-mix GEMMs),
+            # while reverse keeps its `[rows, tile] @ [tile, width] -> [rows, width]` (or Split-K) GEMM.
+            knot_dots = [
+                (op.name, op.opcode, op.custom_call_target, _dot_output_shape(op.proto))
+                for op in ops
+                if _is_knot_width_dot(op.proto, by_id, rows, width)
+            ]
+            fwd_score_dots = [
+                (name, shape) for name, _, _, shape in knot_dots
+                if len(shape) == 2 and rows in shape and width not in shape
+            ]
+            assert not fwd_score_dots, fwd_score_dots
+            rev_q_dots = [
+                (name, shape) for name, _, _, shape in knot_dots
+                if len(shape) in (2, 3) and {rows, width}.issubset(shape)
+            ]
+            assert 1 <= len(rev_q_dots) <= 2, (rev_q_dots, knot_dots)
+            q_mix_dots = [
+                (name, shape) for name, _, _, shape in knot_dots
+                if len(shape) == 2 and width in shape and rows not in shape
+            ]
+            assert not q_mix_dots, q_mix_dots
 
 
 @pytest.mark.parametrize("sources", [6, 17], ids=["six sources", "a core read's seventeen"])
@@ -1180,30 +1194,43 @@ def _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, s
             assert not forced, (mode, forced)
 
     kn_np = np.einsum("rd,nd->rn", identities_np, keys_np)
-    for pre in (2, n):
-        fx_np = rng.normal(size=(b, s, pre)).astype(np.float32) * 0.3
+    for mode in ("scalar", "batch", "token"):
+        for pre in (2, n):
+            fx_np = rng.normal(size=(b, s, pre)).astype(np.float32) * 0.3
 
-        def inputs_loss(vals, at, q, st, bi, kn, fx):
-            sh, nm = mixed_sources.whole_adapter_inputs(
-                vals, at, q, starts=st, bias=bi, known=kn, valid=valid_np, norm_eps=1e-6, scaled=True,
-                dtype=vals[0].dtype, fixed_scores=fx)
-            return jnp.sum(jnp.sin(sh)) + jnp.sum(jnp.cos(nm.astype(jnp.float32)))
+            def inputs_loss(vals, at, q, st, bi, kn, fx):
+                sh, nm = mixed_sources.whole_adapter_inputs(
+                    vals, at, q, starts=st, bias=bi, known=kn, valid=valid_np, norm_eps=1e-6, scaled=True,
+                    dtype=vals[0].dtype, fixed_scores=fx)
+                return jnp.sum(jnp.sin(sh)) + jnp.sum(jnp.cos(nm.astype(jnp.float32)))
 
-        with rime_routes("sm103"):
-            got = jax.value_and_grad(inputs_loss, argnums=(0, 1, 2, 3, 5, 6))(
-                tuple(jnp.asarray(v) for v in vals_np), jnp.asarray(at_forms["token"]),
-                jnp.asarray(queries_np), jnp.asarray(starts_np), jnp.asarray(bias_np),
-                jnp.asarray(kn_np), jnp.asarray(fx_np))
-        with jax.enable_x64(new_val=True):
-            f64 = functools.partial(np.asarray, dtype=np.float64)
-            truth = jax.value_and_grad(inputs_loss, argnums=(0, 1, 2, 3, 5, 6))(
-                tuple(map(f64, vals_np)), f64(at_forms["token"]), f64(queries_np), f64(starts_np),
-                f64(bias_np), f64(kn_np), f64(fx_np))
-        for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
-            ga, ta = np.asarray(g, np.float64), np.asarray(t)
-            assert_rows_near(ga.reshape(-1, ga.shape[-1] if ga.ndim else 1),
-                             ta.reshape(-1, ta.shape[-1] if ta.ndim else 1),
-                             f"adapter_inputs fixed_scores pre={pre}", scaled=5e-5)
+            def inputs_ref_loss(vals, at, q, st, _bi, kn, fx):
+                # Differentiate portable forward ops directly (no `_adapted_pulled` custom VJP) so dropped
+                # query/weight/start cotangents cannot cancel between head and reference.
+                wide = vals[0].dtype
+                at_w = jnp.asarray(at, wide)
+                sh = mixed_sources._portable_shares(
+                    list(vals), q, lambda table: jnp.tensordot(at_w, table.astype(wide), axes=1),
+                    anchored=True, known=kn, valid=jnp.asarray(valid_np, wide), norm_eps=1e-6, scaled=True,
+                    fixed_scores=fx)
+                nm, _ = mixed_sources._normalized_stream(vals, st, 1e-6, wide, dtype=wide)
+                return jnp.sum(jnp.sin(sh)) + jnp.sum(jnp.cos(nm))
+
+            with rime_routes("sm103"):
+                got = jax.value_and_grad(inputs_loss, argnums=(0, 1, 2, 3, 5, 6))(
+                    tuple(jnp.asarray(v) for v in vals_np), jnp.asarray(at_forms[mode]),
+                    jnp.asarray(queries_np), jnp.asarray(starts_np), jnp.asarray(bias_np),
+                    jnp.asarray(kn_np), jnp.asarray(fx_np))
+            with jax.enable_x64(new_val=True):
+                f64 = functools.partial(np.asarray, dtype=np.float64)
+                truth = jax.value_and_grad(inputs_ref_loss, argnums=(0, 1, 2, 3, 5, 6))(
+                    tuple(map(f64, vals_np)), f64(at_forms[mode]), f64(queries_np), f64(starts_np),
+                    f64(bias_np), f64(kn_np), f64(fx_np))
+            for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
+                ga, ta = np.asarray(g, np.float64), np.asarray(t)
+                assert_rows_near(ga.reshape(-1, ga.shape[-1] if ga.ndim else 1),
+                                 ta.reshape(-1, ta.shape[-1] if ta.ndim else 1),
+                                 f"adapter_inputs {mode} fixed_scores pre={pre}", scaled=5e-5)
 
 
 def _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, starts_np, queries_np,
@@ -1350,6 +1377,44 @@ def _check_bf16_adapted_shift_grads(vals_np, anchor_np, at_forms, starts_np, que
             assert_rows_near(ga.reshape(-1, ga.shape[-1]), ta.reshape(-1, ta.shape[-1]),
                              f"bf16 _adapted_shift {form_name} {label}", scaled=2.0 ** -5)
 
+    # Cancelling opposite-sign BF16 sources: custom VJP recomputation (`_shift_adapter_tile`) must use the
+    # same `(Σ w*v) * inv` association as forward (`normalized_stream_tile`), keeping `dA` and `d_at`
+    # consistent with forward even where `Σ (w*inv)*v` accumulates start-rounding error under cancellation.
+    # Exact dyadic `c_b` (`d_low = 8.0`) and `c_at` keep `d_low` and `d_low * at` exact in BF16 so `dA`
+    # isolates `normed_c` rounding directly.
+    rng_c = np.random.default_rng(20922)
+    b_c, s_c, w_c = vals_np[0].shape
+    r_c, rk_c = queries_np.shape[0], a_np.shape[2]
+    big = jnp.full((b_c, s_c, w_c), 2048.0, jnp.bfloat16)
+    small = jnp.asarray(rng_c.normal(size=(b_c, s_c, w_c)).astype(np.float32) * 0.002, jnp.bfloat16)
+    c_vals = (big, (-big).astype(jnp.bfloat16), (-big).astype(jnp.bfloat16), small)
+    c_starts = jnp.array([1.0, 0.3, 0.7, 1.0], jnp.float32)
+    c_bias = jnp.asarray(bias_np[:, :4, :])
+    c_a = jnp.asarray(rng_c.normal(size=(r_c, w_c, rk_c)).astype(np.float32) * 0.2)
+    c_b = jnp.full((r_c, rk_c, w_c), 0.125, jnp.float32)
+    c_q = jnp.asarray(queries_np)
+    dyadic = np.array([[0.5, 0.25, 0.25], [0.25, 0.5, 0.25], [0.25, 0.25, 0.5]], dtype=np.float32)
+    c_at = jnp.asarray(dyadic[np.arange(b_c * s_c) % 3].reshape(b_c, s_c, r_c))
+
+    def cancel_loss(at_in, a_in, *, custom):
+        tables = attention_residuals.ReadTables(queries=c_q, bias=c_bias, adapter_a=a_in, adapter_b=c_b)
+        if custom:
+            out = attention_residuals._adapted_shift(
+                c_vals, at_in, None, c_starts, tables, None, norm_eps=1e-6, scaled=True,
+                shifted_partial=False, interpret=True)
+        else:
+            out = attention_residuals._formed_departure(
+                c_vals, c_starts, at_in, tables, norm_eps=1e-6, scaled=True, valid=None)
+        return jnp.sum(out.astype(jnp.float32))
+
+    with jax.default_matmul_precision("highest"), rime_routes("sm100"):
+        got_c = jax.grad(functools.partial(cancel_loss, custom=True), argnums=(0, 1))(c_at, c_a)
+        ref_c = jax.grad(functools.partial(cancel_loss, custom=False), argnums=(0, 1))(c_at, c_a)
+    for label, g_got, g_ref in zip(("d_at", "dA"), got_c, ref_c, strict=True):
+        ga, ta = np.asarray(g_got, np.float64), np.asarray(g_ref, np.float64)
+        assert_rows_near(ga.reshape(-1, ga.shape[-1]), ta.reshape(-1, ta.shape[-1]),
+                         f"bf16 cancelling _adapted_shift {label}", scaled=2.0 ** -7)
+
 
 def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
     """Rows 18901, 19476, 19479: `batched_fixed_scores` (1D, batch-row, and per-token weights),
@@ -1392,10 +1457,10 @@ def _dot_output_shape(inst) -> tuple[int, ...]:
 
 
 def _is_knot_width_dot(inst, by_id: dict, knots: int, width: int) -> bool:
-    """Whether HLO proto `inst` is a dot/cuBLAS contraction whose output or operand shapes carry both
-    `knots` and `width`."""
+    """Whether HLO proto `inst` is a dot, cuBLAS, or Stage-5 Rime contraction whose output or operand shapes
+    carry both `knots` and `width`."""
     target = inst.custom_call_target if inst.opcode == "custom-call" else ""
-    if not (inst.opcode == "dot" or target.startswith("__cublas")):
+    if not (inst.opcode == "dot" or target.startswith(("__cublas", "__rime$"))):
         return False
     dims = {d for shape in (_dot_output_shape(inst),
                             *(tuple(by_id[oid].shape.dimensions) for oid in inst.operand_ids
@@ -1403,32 +1468,85 @@ def _is_knot_width_dot(inst, by_id: dict, knots: int, width: int) -> bool:
     return knots in dims and width in dims
 
 
-def _innermost_while_bodies(walked) -> list[list]:
-    """Instructions inside each innermost `while` body (expanding non-`while` calls such as fusions), or the
-    entry computation when no `while` loop exists."""
-    comps = {comp.id: comp for comp in walked.computations}
+def _check_adapted_shift_pullback_ir(loss_fn, specs, *, width: int, knots: int, grouped: bool) -> None:
+    """Row 21302: grade `_shift_tile_pullback`'s query and knot-weight cotangent contractions by producer
+    and operand roles in the typed Jaxpr IR rather than heuristic HLO counts."""
+    from dew.nn import programs
 
-    def expand(comp_id: int) -> list:
-        found, seen = [], {comp_id}
-        stack = [comp_id]
+    closed = jax.make_jaxpr(
+        jax.value_and_grad(loss_fn, argnums=(0, 1, 2, 3, 5, 6, 7, 8)))(*specs)
+    tile_bodies = []
+    shape = programs.shape_of
+    for eqn in programs.equations(closed.jaxpr):
+        if eqn.primitive.name != "scan":
+            continue
+        body = eqn.params["jaxpr"].jaxpr
+        carry_n = len(eqn.params["ft_in"].update(eqn.invars).unpack()[1])
+        carry_shapes = [shape(var) for var in body.outvars[:carry_n]]
+        if (grouped and (width,) in carry_shapes) or (not grouped and (knots, width) in carry_shapes):
+            tile_bodies.append(body)
+    assert tile_bodies, ("missing reverse tile scan body in typed IR", grouped)
+    body = tile_bodies[-1]
+    producers = {var: eqn for eqn in body.eqns for var in eqn.outvars}
+
+    def upstream_matching(roots, predicate):
+        from jax._src import core as jax_core
+
+        matched, seen, stack = set(), set(), list(roots)
         while stack:
-            for inst in comps[stack.pop()].instructions:
-                found.append(inst)
-                if inst.opcode != "while":
-                    for cid in inst.called_computation_ids:
-                        if cid in comps and cid not in seen:
-                            seen.add(cid)
-                            stack.append(cid)
-        return found
+            var = stack.pop()
+            if not isinstance(var, jax_core.Var) or var in seen or var not in producers:
+                continue
+            seen.add(var)
+            eqn = producers[var]
+            if predicate(eqn):
+                matched.add(id(eqn))
+            else:
+                stack.extend(eqn.invars)
+        return matched
 
-    bodies = []
-    for comp in walked.computations:
-        for inst in comp.instructions:
-            if inst.opcode == "while" and inst.called_computation_ids:
-                body = expand(inst.called_computation_ids[0])
-                if not any(sub.opcode == "while" for sub in body):
-                    bodies.append(body)
-    return bodies or [expand(walked.entry_computation_id)]
+    if grouped:
+        q_roots = [var for var in body.outvars if shape(var) == (width,)]
+        assert q_roots, "missing grouped query carry in reverse tile scan body"
+        q_reduces = upstream_matching(
+            q_roots,
+            lambda eqn: (eqn.primitive.name == "reduce_sum" and tuple(eqn.params.get("axes", ())) == (0,)
+                         and len(shape(eqn.invars[0])) == 2 and shape(eqn.invars[0])[1] == width))
+        assert len(q_reduces) == 1, ("expected 1 collapsed q_acc column reduction in grouped pullback",
+                                     len(q_reduces))
+        knot_dots = [eqn for eqn in body.eqns if eqn.primitive.name == "dot_general"
+                     and (knots, width) in {shape(v) for v in (*eqn.invars, *eqn.outvars)}]
+        assert not knot_dots, knot_dots
+    else:
+        q_roots = [var for var in body.outvars if shape(var) == (knots, width)]
+        assert q_roots, "missing per-token query carry in reverse tile scan body"
+        q_grad_dots = upstream_matching(
+            q_roots,
+            lambda eqn: (eqn.primitive.name == "dot_general"
+                         and shape(eqn.outvars[0]) == (knots, width)
+                         and len(eqn.invars) == 2
+                         and any(len(shape(v)) == 2 and knots in shape(v) for v in eqn.invars)
+                         and any(len(shape(v)) == 2 and width in shape(v) for v in eqn.invars)))
+        assert len(q_grad_dots) == 1, ("expected 1 collapsed query-gradient dot feeding queries carry",
+                                       len(q_grad_dots))
+        w_roots = [var for var in body.outvars if len(shape(var)) == 2 and shape(var)[1] == knots]
+        assert w_roots, "missing per-token w_part output in reverse tile scan body"
+        # Distinguish `q_acc @ queries_w.T` from per-source `bias_w` dots by operand role: `queries_w`
+        # enters `body` directly as `[knots, width]`, whereas `bias_w` slices `[knots, sources, width]`.
+        q_operand_vars = {var for var in (*body.constvars, *body.invars) if shape(var) == (knots, width)}
+        for eqn in body.eqns:
+            if (eqn.primitive.name in ("transpose", "convert_element_type", "copy")
+                    and any(v in q_operand_vars for v in eqn.invars)):
+                q_operand_vars.update(eqn.outvars)
+        w_grad_dots = upstream_matching(
+            w_roots,
+            lambda eqn: (eqn.primitive.name == "dot_general"
+                         and len(shape(eqn.outvars[0])) == 2 and shape(eqn.outvars[0])[1] == knots
+                         and len(eqn.invars) == 2
+                         and any(v in q_operand_vars for v in eqn.invars)
+                         and any(shape(v) == (shape(eqn.outvars[0])[0], width) for v in eqn.invars)))
+        assert len(w_grad_dots) == 1, ("expected 1 collapsed knot-weight dot against queries_w",
+                                       len(w_grad_dots))
 
 
 def test_adapted_shift_sm103_contracts_2d_without_trk_reductions():
@@ -1437,11 +1555,10 @@ def test_adapted_shift_sm103_contracts_2d_without_trk_reductions():
     batch-row grouped, and `B=2` per-token weights): forward takes the native `rime_gemm_` shift-epilogue
     binary (checked directly on the forward executable and `generation.routes()`, not an unrelated reverse
     binary), every adapter contraction lowers as a 2D GEMM (checking both dot outputs and operands), no
-    non-contiguous `(0, 2)` `[T, knots, rank]` reduction is emitted, grouped pullbacks collapse `N`
-    per-source `q_part` column reductions into 1 (`<= sources + 1` `[tile, D] -> [D]` column reductions per
-    innermost loop body), per-token pullbacks collapse `1 + 2N` query/weight GEMMs into 2 (`<= 2 * sources
-    + 2` `(knots, width)` GEMMs per innermost loop body), zero registers spill, and every loop has a concrete
-    trip count `<= 4`."""
+    non-contiguous `(0, 2)` `[T, knots, rank]` reduction is emitted, typed reverse tile IR verifies exactly
+    one collapsed `q_acc` column reduction (grouped) and exactly one `[knots, tile] @ [tile, width]` query
+    dot plus one `[tile, width] @ [width, knots]` knot-weight dot (per-token), zero registers spill, and
+    every loop has a concrete trip count `<= 4`."""
     from dew.nn import attention_residuals
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import declined_launches, hlo_module
@@ -1508,16 +1625,445 @@ def test_adapted_shift_sm103_contracts_2d_without_trk_reductions():
         loops = [(op.proto.metadata.op_name, hlo.while_trips(op.proto.backend_config))
                  for op in ops if op.opcode == "while"]
         assert all(trips is not None and trips.steps <= 4 for _, trips in loops), loops
-        bodies = _innermost_while_bodies(walked)
-        if at_shape[1] == 1:
-            col_counts = [
-                sum(1 for inst in body
-                    if inst.opcode == "reduce" and tuple(inst.dimensions) == (0,)
-                    and tuple(inst.shape.dimensions) == (width,))
-                for body in bodies
-            ]
-            assert 1 <= max(col_counts) <= sources + 1, (b, s, col_counts)
+        _check_adapted_shift_pullback_ir(loss, specs, width=width, knots=knots, grouped=(at_shape[1] == 1))
+
+
+@pytest.mark.mesh(devices=2)
+def test_knot_mix_preserves_arbitrary_leading_and_trailing_explicit_axes():
+    """Row 21246: generalized `mixed_sources.knot_mix` preserves arbitrary leading row and trailing table
+    axes across 1D/2D/3D+2D contractions and Explicit TP head sharding without flattening or all-gathering
+    heads."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from sharded import between_devices
+
+    from dew.telemetry.trace import collective
+
+    rng = np.random.default_rng(21246)
+    w1 = rng.normal(size=(3,)).astype(np.float32)
+    t3 = rng.normal(size=(3, 5, 16)).astype(np.float32)
+    assert_rows_near(np.asarray(mixed_sources.knot_mix(jnp.asarray(w1), jnp.asarray(t3))).reshape(-1, 16),
+                     np.einsum("k,kld->ld", w1, t3).reshape(-1, 16), "knot_mix 1d x 3d", scaled=1e-6)
+    w2 = rng.normal(size=(7, 3)).astype(np.float32)
+    t2 = rng.normal(size=(3, 16)).astype(np.float32)
+    assert_rows_near(np.asarray(mixed_sources.knot_mix(jnp.asarray(w2), jnp.asarray(t2))),
+                     np.einsum("tk,kd->td", w2, t2), "knot_mix 2d x 2d", scaled=1e-6)
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    knots_np = rng.normal(size=(2, 4, 3)).astype(np.float32)
+    table_np = rng.normal(size=(3, 4, 8)).astype(np.float32)
+    ref = np.einsum("bsk,khd->bshd", knots_np, table_np)
+    with jax.set_mesh(mesh):
+        k_sh = jax.device_put(jnp.asarray(knots_np), NamedSharding(mesh, PartitionSpec()))
+        t_sh = jax.device_put(jnp.asarray(table_np), NamedSharding(mesh, PartitionSpec(None, "tensor", None)))
+        compiled = jax.jit(mixed_sources.knot_mix).lower(k_sh, t_sh).compile()
+        got = compiled(k_sh, t_sh)
+    assert_rows_near(np.asarray(got).reshape(-1, 8), ref.reshape(-1, 8),
+                     "knot_mix explicit head sharding", scaled=1e-6)
+    gathers = [op.op for op in between_devices(compiled) if not op.op.endswith("-done")
+               and ({collective(op.op), *map(collective, op.fused)} & {"all-gather"})]
+    assert not gathers, gathers
+
+
+def _assert_leaves_near(got, ref, label: str, *, scaled: float) -> None:
+    for pos, (got_leaf, ref_leaf) in enumerate(
+            zip(jax.tree.leaves(got), jax.tree.leaves(ref), strict=True)):
+        got_arr, ref_arr = np.asarray(got_leaf, np.float64), np.asarray(ref_leaf, np.float64)
+        assert_rows_near(got_arr.reshape(-1, got_arr.shape[-1] if got_arr.ndim else 1),
+                         ref_arr.reshape(-1, ref_arr.shape[-1] if ref_arr.ndim else 1),
+                         f"{label} leaf[{pos}] {got_arr.shape}", scaled=scaled)
+
+
+def _fixed_scores_ref(srcs, at, qs):
+    at_over = at if at.ndim == 1 else at[:, :, None, :] if at.ndim == 3 else at
+    factor = qs.shape[-1] ** -0.5
+    out = []
+    for src in srcs:
+        inv = jax.lax.rsqrt(jnp.mean(src * src, axis=-1, keepdims=True) + 1e-6)[..., 0]
+        if at.ndim == 1:
+            q_ld = jnp.einsum("r,lrd->ld", at, qs)
+            sc = jnp.einsum("...d,ld->l...", src, q_ld) * inv[None, ...] * factor
         else:
-            knot_counts = [sum(1 for inst in body if _is_knot_width_dot(inst, by_id, knots, width))
-                           for body in bodies]
-            assert sources <= max(knot_counts) <= 2 * sources + 2, (b, s, knot_counts)
+            dots = jnp.einsum("...d,lrd->l...r", src, qs)
+            sc = jnp.sum(dots * at_over[None, ...], axis=-1) * inv[None, ...] * factor
+        out.append(sc)
+    return jnp.sum(jnp.sin(jnp.stack(out, axis=-1)))
+
+
+def _check_batched_fixed_scores_parity_and_sharding(rng) -> None:
+    """Verify `batched_fixed_scores` `value_and_grad`, `jvp`, Auto FSDP and Explicit single-all-reduce
+    `Replicas`, and Explicit feature-split (both row-migratable and split-local) backward parity across
+    `1D`, `batch`, and `token` weight modes against exact float64 truth."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import attention_residuals
+    from dew.nn.sharding import as_replicas
+
+    batch, seq, streams, width, sites, knots, n_src = 2, 6, 4, 32, 5, 3, 3
+    srcs_np = tuple(rng.normal(size=(batch, seq, streams, width)).astype(np.float32) for _ in range(n_src))
+    q_np = rng.normal(size=(sites, knots, width)).astype(np.float32) * 0.2
+    a_np = rng.normal(size=(sites, knots, width, 4)).astype(np.float32) * 0.1
+    b_np = rng.normal(size=(sites, knots, 4, width)).astype(np.float32) * 0.1
+    at_modes = {
+        "1d": rng.uniform(size=(knots,)).astype(np.float32),
+        "batch": rng.uniform(size=(batch, 1, knots)).astype(np.float32),
+        "token": rng.uniform(size=(batch, seq, knots)).astype(np.float32),
+    }
+
+    def test_fn(srcs, at, qs, *, copies: bool = False):
+        tbl = attention_residuals.ReadTables(as_replicas(qs) if copies else qs, None,
+                                             jnp.asarray(a_np, qs.dtype), jnp.asarray(b_np, qs.dtype))
+        fx = attention_residuals.batched_fixed_scores(tbl, srcs, at, eps=1e-6, scaled=True)
+        assert fx is not None
+        return jnp.sum(jnp.sin(fx))
+
+    explicit_data = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    auto_fsdp = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
+    explicit_tp = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    for mode, at_np in at_modes.items():
+        with jax.default_matmul_precision("highest"):
+            got_vg = jax.value_and_grad(test_fn, argnums=(0, 1, 2))(
+                tuple(map(jnp.asarray, srcs_np)), jnp.asarray(at_np), jnp.asarray(q_np))
+            t_srcs = tuple(jnp.asarray(rng.normal(size=s.shape).astype(np.float32)) for s in srcs_np)
+            t_at = jnp.asarray(rng.normal(size=at_np.shape).astype(np.float32))
+            t_q = jnp.asarray(rng.normal(size=q_np.shape).astype(np.float32))
+            got_jvp = jax.jvp(test_fn, (tuple(map(jnp.asarray, srcs_np)), jnp.asarray(at_np),
+                                        jnp.asarray(q_np)), (t_srcs, t_at, t_q))
+        with jax.enable_x64(new_val=True):
+            f64 = functools.partial(np.asarray, dtype=np.float64)
+            ref_vg = jax.value_and_grad(_fixed_scores_ref, argnums=(0, 1, 2))(
+                tuple(map(f64, srcs_np)), f64(at_np), f64(q_np))
+            ref_jvp = jax.jvp(_fixed_scores_ref, (tuple(map(f64, srcs_np)), f64(at_np), f64(q_np)),
+                              (tuple(map(f64, t_srcs)), f64(t_at), f64(t_q)))
+        _assert_leaves_near(got_vg, ref_vg, f"batched_fixed_scores vg {mode}", scaled=2e-5)
+        assert_rows_near(np.asarray([[got_jvp[1]]], np.float64), np.asarray([[ref_jvp[1]]], np.float64),
+                         f"batched_fixed_scores jvp {mode}", scaled=2e-5)
+
+        for mesh_name, mesh, row_ax in (("explicit", explicit_data, "data"), ("auto", auto_fsdp, "fsdp")):
+            with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+                s_sh = tuple(jax.device_put(jnp.asarray(s), NamedSharding(mesh, PartitionSpec(row_ax)))
+                             for s in srcs_np)
+                a_spec = PartitionSpec() if mode == "1d" else PartitionSpec(row_ax)
+                a_sh = jax.device_put(jnp.asarray(at_np), NamedSharding(mesh, a_spec))
+                q_sh = jnp.asarray(q_np)
+                compiled = jax.jit(jax.grad(functools.partial(test_fn, copies=True), argnums=2)).lower(
+                    s_sh, a_sh, q_sh).compile()
+                got_rep = compiled(s_sh, a_sh, q_sh)
+                whole_q = jax.jit(jax.grad(test_fn, argnums=2))(s_sh, a_sh, q_sh)
+            assert_rows_near(np.asarray(got_rep).reshape(-1, width), np.asarray(whole_q).reshape(-1, width),
+                             f"batched_fixed_scores {mesh_name} replicas {mode}", scaled=2e-5)
+            summed = _query_all_reduces(compiled, q_np.shape)
+            assert len(summed) == 1, (mesh_name, mode, summed)
+
+        # Feature-split Explicit TP: rows divisible by tensor migrate to tiled `rows_per_shard` + `Replicas`.
+        with jax.set_mesh(explicit_tp), nn.logical_axis_rules(DEFAULT_RULES):
+            feat_sh = NamedSharding(explicit_tp, PartitionSpec(None, None, None, "tensor"))
+            s_tp = tuple(jax.device_put(jnp.asarray(s), feat_sh) for s in srcs_np)
+            a_tp = jax.device_put(jnp.asarray(at_np), NamedSharding(explicit_tp, PartitionSpec()))
+            q_tp = jax.device_put(jnp.asarray(q_np), NamedSharding(explicit_tp, PartitionSpec()))
+            tp_fn = jax.jit(jax.value_and_grad(functools.partial(test_fn, copies=True), argnums=(0, 1, 2)))
+            tp_compiled = tp_fn.lower(s_tp, a_tp, q_tp).compile()
+            got_tp = tp_compiled(s_tp, a_tp, q_tp)
+        _assert_leaves_near(got_tp, ref_vg, f"batched_fixed_scores explicit_tp {mode}", scaled=2e-4)
+        assert len(_query_all_reduces(tp_compiled, q_np.shape)) == 1, mode
+
+    # Unmovable Explicit feature split (`1 x 17 x 32` odd-token prompt on `tensor=2`, row 21299):
+    # tiles in place across all 3 modes (f32 + bf16) with feature-sharded queries and exact parity.
+    s_odd_f32 = tuple(rng.normal(size=(1, 17, width)).astype(np.float32) for _ in range(3))
+    odd_modes = {
+        "1d": rng.uniform(size=(knots,)).astype(np.float32),
+        "batch": rng.uniform(size=(1, 1, knots)).astype(np.float32),
+        "token": rng.uniform(size=(1, 17, knots)).astype(np.float32),
+    }
+    for src_dtype, tol in ((jnp.float32, 2e-4), (jnp.bfloat16, 2e-2)):
+        s_odd = tuple(jnp.asarray(s, src_dtype) for s in s_odd_f32)
+        for mode, at_odd in odd_modes.items():
+            with jax.default_matmul_precision("highest"):
+                ref_odd = jax.value_and_grad(test_fn, argnums=(0, 1, 2))(
+                    s_odd, jnp.asarray(at_odd), jnp.asarray(q_np))
+                t_s_odd = tuple(jnp.asarray(rng.normal(size=s.shape), src_dtype) for s in s_odd)
+                t_a_odd = jnp.asarray(rng.normal(size=at_odd.shape).astype(np.float32))
+                t_q_odd = jnp.asarray(rng.normal(size=q_np.shape).astype(np.float32))
+                ref_jvp_odd = jax.jvp(test_fn, (s_odd, jnp.asarray(at_odd), jnp.asarray(q_np)),
+                                      (t_s_odd, t_a_odd, t_q_odd))
+            with jax.set_mesh(explicit_tp), nn.logical_axis_rules(DEFAULT_RULES):
+                feat_odd = NamedSharding(explicit_tp, PartitionSpec(None, None, "tensor"))
+                rep_tp = NamedSharding(explicit_tp, PartitionSpec())
+                s_odd_tp = tuple(jax.device_put(s, feat_odd) for s in s_odd)
+                a_odd_tp = jax.device_put(jnp.asarray(at_odd), rep_tp)
+                q_odd_tp = jax.device_put(jnp.asarray(q_np), rep_tp)
+                odd_fn = jax.jit(jax.value_and_grad(functools.partial(test_fn, copies=True),
+                                                    argnums=(0, 1, 2)))
+                odd_compiled = odd_fn.lower(s_odd_tp, a_odd_tp, q_odd_tp).compile()
+                got_odd = odd_compiled(s_odd_tp, a_odd_tp, q_odd_tp)
+                got_jvp_odd = jax.jit(lambda srcs, at, qs, ts, ta, tq: jax.jvp(
+                    functools.partial(test_fn, copies=True), (srcs, at, qs), (ts, ta, tq)))(
+                    s_odd_tp, a_odd_tp, q_odd_tp,
+                    tuple(jax.device_put(ts, feat_odd) for ts in t_s_odd),
+                    jax.device_put(t_a_odd, rep_tp), jax.device_put(t_q_odd, rep_tp))
+            _assert_leaves_near(got_odd, ref_odd, f"batched_fixed_scores odd {src_dtype} {mode}",
+                                scaled=tol)
+            assert_rows_near(np.asarray([[got_jvp_odd[1]]], np.float64),
+                             np.asarray([[ref_jvp_odd[1]]], np.float64),
+                             f"batched_fixed_scores odd {src_dtype} jvp {mode}", scaled=tol)
+            assert not _query_all_reduces(odd_compiled, q_np.shape), (src_dtype, mode)
+
+
+def _check_batched_fixed_scores_mixed_mesh(rng) -> None:
+    """Verify `batched_fixed_scores` on a 4-device mixed Explicit+Auto mesh
+    (`MeshSpec(fsdp=2, explicit=("data",))` with 4 batch rows): `manual_map -> placed_for_map`
+    strips Auto `fsdp` before Explicit resharding and runs single-all-reduce `Replicas` across all 3 modes."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import attention_residuals
+    from dew.nn.sharding import as_replicas
+    from dew.training import MeshSpec
+
+    batch, seq, streams, width, sites, knots, n_src = 4, 4, 2, 32, 4, 3, 2
+    srcs_np = tuple(rng.normal(size=(batch, seq, streams, width)).astype(np.float32) for _ in range(n_src))
+    q_np = rng.normal(size=(sites, knots, width)).astype(np.float32) * 0.2
+    a_np = rng.normal(size=(sites, knots, width, 4)).astype(np.float32) * 0.1
+    b_np = rng.normal(size=(sites, knots, 4, width)).astype(np.float32) * 0.1
+    mixed = MeshSpec(fsdp=2, explicit=("data",)).build(jax.devices()[:4])
+
+    def loss(srcs, at, qs):
+        tbl = attention_residuals.ReadTables(as_replicas(qs), None, jnp.asarray(a_np), jnp.asarray(b_np))
+        fx = attention_residuals.batched_fixed_scores(tbl, srcs, at, eps=1e-6, scaled=True)
+        assert fx is not None
+        return jnp.sum(jnp.sin(fx))
+
+    for mode, at_shape in (("1d", (knots,)), ("batch", (batch, 1, knots)), ("token", (batch, seq, knots))):
+        at_np = rng.uniform(size=at_shape).astype(np.float32)
+        ref = jax.value_and_grad(_fixed_scores_ref, argnums=(0, 1, 2))(
+            tuple(map(jnp.asarray, srcs_np)), jnp.asarray(at_np), jnp.asarray(q_np))
+        with jax.set_mesh(mixed), nn.logical_axis_rules(DEFAULT_RULES):
+            s_sh = tuple(jax.device_put(jnp.asarray(s), NamedSharding(mixed, PartitionSpec("data")))
+                         for s in srcs_np)
+            a_spec = PartitionSpec() if mode == "1d" else PartitionSpec("data")
+            a_sh = jax.device_put(jnp.asarray(at_np), NamedSharding(mixed, a_spec))
+            q_sh = jax.device_put(jnp.asarray(q_np), NamedSharding(mixed, PartitionSpec()))
+            step = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))
+            compiled = step.lower(s_sh, a_sh, q_sh).compile()
+            got = compiled(s_sh, a_sh, q_sh)
+        _assert_leaves_near(got, ref, f"batched_fixed_scores mixed_mesh {mode}", scaled=2e-4)
+        assert len(_query_all_reduces(compiled, q_np.shape)) == 1, mode
+
+
+def _check_batched_fixed_scores_tp_and_wide_sm103(loss, *, width: int, sites: int, knots: int,
+                                                  n_src: int) -> None:
+    """Row 21299 + wide 1D/batch & JVP Blackwell memory controls: genuinely unmovable Explicit TP (`1 x 8193`
+    and odd-batch/odd-seq `3 x 2745` split on `tensor=2`) tiles in place across BF16 `token` (VJP & JVP) and
+    wide FP32 `1d` / `batch` (`batched=True, axis=1`, forward, VJP, & JVP) with zero untiled `[sites, ...,
+    knots]` or stacked `[n_src, tokens, D/2]` FP32 bank (~128 MiB per device)."""
+    from cold_compiles import uncached
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import attention_residuals
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.training import MeshSpec
+    from dew.training.live_buffers import assignment_of
+
+    odd_seq = 8193
+    tp2_gpu = MeshSpec(tensor=2, explicit=("tensor",)).build(compile_only_gpus("sm103", 2))
+    odd_feat = NamedSharding(tp2_gpu, PartitionSpec(None, None, "tensor"))
+    odd_rep = NamedSharding(tp2_gpu, PartitionSpec())
+    odd_srcs = tuple(jax.ShapeDtypeStruct((1, odd_seq, width), jnp.bfloat16, sharding=odd_feat)
+                     for _ in range(n_src))
+    odd_at = jax.ShapeDtypeStruct((1, odd_seq, knots), jnp.float32, sharding=odd_rep)
+    odd_q = jax.ShapeDtypeStruct((sites, knots, width), jnp.float32, sharding=odd_rep)
+    odd_a = jax.ShapeDtypeStruct((sites, knots, width, 4), jnp.bfloat16, sharding=odd_rep)
+    odd_b = jax.ShapeDtypeStruct((sites, knots, 4, width), jnp.bfloat16, sharding=odd_rep)
+
+    def fwd_scores(srcs, at, qs, a_m, b_m):
+        tbl = attention_residuals.ReadTables(qs, None, a_m, b_m)
+        fx = attention_residuals.batched_fixed_scores(tbl, srcs, at, eps=1e-6, scaled=True)
+        assert fx is not None
+        return fx
+
+    def jvp_scores(srcs, at, qs, a_m, b_m, t_srcs, t_at, t_qs):
+        return jax.jvp(lambda s, a, q: fwd_scores(s, a, q, a_m, b_m), (srcs, at, qs), (t_srcs, t_at, t_qs))
+
+    with (uncached(), compiling_for("sm103", tp2_gpu), jax.set_mesh(tp2_gpu),
+          nn.logical_axis_rules(DEFAULT_RULES)):
+        odd_compiled = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2))).trace(
+            odd_srcs, odd_at, odd_q, odd_a, odd_b).lower().compile()
+        odd_jvp_compiled = jax.jit(jvp_scores).trace(
+            odd_srcs, odd_at, odd_q, odd_a, odd_b, odd_srcs, odd_at, odd_q).lower().compile()
+    for label, comp in (("odd bf16 token vg", odd_compiled), ("odd bf16 token jvp", odd_jvp_compiled)):
+        ivs = assignment_of(comp).intervals()
+        assert ivs is not None
+        untiled_dots = [(iv.instruction, iv.shape) for iv in ivs
+                        if iv.dtype == "f32" and odd_seq in iv.shape and knots in iv.shape
+                        and sites in iv.shape]
+        assert not untiled_dots, (label, untiled_dots)
+        odd_full_wide = [(iv.instruction, iv.shape) for iv in ivs
+                         if iv.dtype == "f32" and odd_seq in iv.shape and (width // 2) in iv.shape]
+        assert not odd_full_wide, (label, odd_full_wide[:6])
+
+    wide_cases = (
+        # Both batch=3 and seq=2745 (= 5 * 549) are odd so tensor=2 cannot migrate onto either leading axis;
+        # `549` divides `2745` evenly so tiled `batched=True, axis=1` emits zero tail concatenate copy too.
+        ("wide f32 batch", (3, 2745, width), (3, 1, knots)),
+        ("wide f32 1d", (1, odd_seq, width), (knots,)),
+    )
+    for label, src_shape, at_shape in wide_cases:
+        w_srcs = tuple(jax.ShapeDtypeStruct(src_shape, jnp.float32, sharding=odd_feat) for _ in range(n_src))
+        w_at = jax.ShapeDtypeStruct(at_shape, jnp.float32, sharding=odd_rep)
+        stacked_elems = n_src * src_shape[0] * src_shape[1] * (width // 2)
+        with (uncached(), compiling_for("sm103", tp2_gpu), jax.set_mesh(tp2_gpu),
+              nn.logical_axis_rules(DEFAULT_RULES)):
+            w_fwd = jax.jit(fwd_scores).trace(w_srcs, w_at, odd_q, odd_a, odd_b).lower().compile()
+            w_vg = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2))).trace(
+                w_srcs, w_at, odd_q, odd_a, odd_b).lower().compile()
+            w_jvp = jax.jit(jvp_scores).trace(
+                w_srcs, w_at, odd_q, odd_a, odd_b, w_srcs, w_at, odd_q).lower().compile()
+        assert w_fwd.memory_analysis().temp_size_in_bytes < 64 * 1024 * 1024, (
+            label, "fwd", w_fwd.memory_analysis().temp_size_in_bytes)
+        assert w_vg.memory_analysis().temp_size_in_bytes < 96 * 1024 * 1024, (
+            label, "vg", w_vg.memory_analysis().temp_size_in_bytes)
+        assert w_jvp.memory_analysis().temp_size_in_bytes < 96 * 1024 * 1024, (
+            label, "jvp", w_jvp.memory_analysis().temp_size_in_bytes)
+        for kind, comp in (("fwd", w_fwd), ("vg", w_vg), ("jvp", w_jvp)):
+            ivs = assignment_of(comp).intervals()
+            assert ivs is not None
+            stacked = [(iv.instruction, iv.shape) for iv in ivs
+                       if iv.dtype == "f32" and math.prod(iv.shape) >= stacked_elems]
+            assert not stacked, (label, kind, stacked[:6])
+
+
+def _check_span_reads_coalesces_sublayer_fixed_scores(rng) -> None:
+    """`spanned.span_reads` with `sublayers=True` and `adapter_rank > 0` coalesces `loop_reads` and
+    `loop_mid_reads` into one `2 * L`-site `batched_fixed_scores` pass (halving fixed-source HBM reads and
+    RMS normalizations while holding float64 value/grad parity)."""
+    import dataclasses
+
+    from model_support import TINY_DECODER
+
+    from dew.nn import programs as dew_programs
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    layers, width = 5, TINY_DECODER["emb_features"]
+    rule = ResidualReads.loop_res(1, TimeReads(3), adapter_rank=4)
+    model = CausalTransformer(**{
+        "vocab_size": 37, **TINY_DECODER, "num_layers": layers, "dtype": jnp.float32,
+        "tie_embeddings": False, "loop": Loop(2, step_norm=False, rule=rule),
+    })
+    tokens = jnp.asarray(rng.integers(0, 37, size=(2, 12), dtype=np.int32))
+    variables = jax.jit(model.init)(jax.random.key(20922), tokens)
+
+    # Perturb zero-initialized loop queries and adapter_b so both `loop_reads` and `loop_mid_reads` fixed
+    # scores and their gradients are active and distinct.
+    activated: set[str] = set()
+
+    def activate(path, leaf):
+        names = tuple(getattr(key, "key", "") for key in path)
+        if any(name.startswith("loop_read_") for name in names) and any(
+                name.startswith(("query_", "adapter_b")) for name in names):
+            activated.update(name for name in names if name.startswith("loop_read_"))
+            return jnp.asarray(rng.normal(size=leaf.shape).astype(np.float32) * 0.25, leaf.dtype)
+        return leaf
+
+    params = jax.tree_util.tree_map_with_path(activate, variables["params"])
+    assert any(n.startswith("loop_read_mlp_") for n in activated), activated
+    assert any(n.startswith("loop_read_") and not n.startswith("loop_read_mlp_")
+               for n in activated), activated
+    rest = {k: v for k, v in variables.items() if k != "params"}
+
+    def step_loss(p):
+        logits = model.apply({"params": p, **rest}, tokens, train=True)
+        assert isinstance(logits, jax.Array)
+        return jnp.sum(jnp.sin(logits.astype(jnp.float32)))
+
+    traced = jax.make_jaxpr(step_loss)(params)
+    flat_tokens = int(math.prod(tokens.shape))
+    # Coalesced `batched_fixed_scores` emits tiled `[tile, width] @ [width, 2*layers] -> [tile, 2*layers]`
+    # fixed-source dots instead of two separate `[tile, layers]` dots.
+    fixed_dots: list[tuple[int, int]] = []
+    for eqn in dew_programs.equations(traced.jaxpr):
+        if eqn.primitive is not jax.lax.dot_general_p:
+            continue
+        out_sh = dew_programs.shape_of(eqn.outvars[0])
+        if (len(out_sh) == 2 and 0 < out_sh[0] <= flat_tokens and out_sh[1] in (layers, 2 * layers)
+                and any(dew_programs.shape_of(v) == (out_sh[0], width) for v in eqn.invars)):
+            fixed_dots.append((int(out_sh[0]), int(out_sh[1])))
+    assert any(cols == 2 * layers for _, cols in fixed_dots), fixed_dots
+    assert not any(cols == layers for _, cols in fixed_dots), fixed_dots
+
+    with jax.default_matmul_precision("highest"):
+        got_v, got_g = jax.value_and_grad(step_loss)(params)
+    with jax.enable_x64(new_val=True):
+        model_f64 = dataclasses.replace(model, dtype=jnp.float64)
+        p64 = jax.tree.map(lambda x: jnp.asarray(np.asarray(x, np.float64)), params)
+        r64 = jax.tree.map(lambda x: jnp.asarray(np.asarray(x, np.float64))
+                           if jnp.issubdtype(x.dtype, jnp.floating) else x, rest)
+
+        def step_loss_f64(p):
+            # Compare against the unspanned (`layer_scan="plain"`) route so `span_reads` coalescing/slicing
+            # is verified against an independent per-layer forward/reverse rather than itself.
+            with generation.chosen(layer_scan="plain"):
+                logits = model_f64.apply({"params": p, **r64}, tokens, train=True)
+            assert isinstance(logits, jax.Array)
+            return jnp.sum(jnp.sin(logits))
+
+        ref_v, ref_g = jax.value_and_grad(step_loss_f64)(p64)
+    assert_rows_near(np.asarray([[got_v]], np.float64), np.asarray([[ref_v]], np.float64),
+                     "span_reads coalesced sublayers value", scaled=2e-4)
+    _assert_leaves_near(got_g, ref_g, "span_reads coalesced sublayers grad", scaled=5e-4)
+
+
+@pytest.mark.mesh(devices=4)
+def test_batched_fixed_scores_streams_tiles_without_saved_fp32_sources():
+    """`batched_fixed_scores` uses a bound tiled pullback across `1D`, `batch`, and `token` modes
+    keeping float64 parity (value, grad, jvp), single-all-reduce `Replicas` on Auto FSDP, Explicit data,
+    mixed Explicit+Auto, row-migratable Explicit TP, and unmovable odd-token Explicit TP (row 21299),
+    coalesces `sublayers=True` attention and feed-forward queries in `spanned.span_reads`, and emits zero
+    full-width FP32 source buffers, untiled `[L, B, S, r]` intermediates, or stacked wide source banks in
+    compiled `sm103` forward, `value_and_grad`, and `jvp` HLO."""
+    from cold_compiles import uncached
+
+    from dew.nn import attention_residuals
+    from dew.training.live_buffers import assignment_of
+
+    rng = np.random.default_rng(21247)
+    _check_batched_fixed_scores_parity_and_sharding(rng)
+    _check_batched_fixed_scores_mixed_mesh(rng)
+    _check_span_reads_coalesces_sublayer_fixed_scores(rng)
+
+    batch, seq, streams, width, sites, knots, n_src = 2, 2048, 4, 2048, 16, 3, 4
+    full_elems = batch * seq * streams * width
+    src_specs = tuple(jax.ShapeDtypeStruct((batch, seq, streams, width), jnp.bfloat16) for _ in range(n_src))
+    q_spec = jax.ShapeDtypeStruct((sites, knots, width), jnp.float32)
+    a_spec = jax.ShapeDtypeStruct((sites, knots, width, 4), jnp.bfloat16)
+    b_spec = jax.ShapeDtypeStruct((sites, knots, 4, width), jnp.bfloat16)
+
+    def loss(srcs, at, qs, a_m, b_m):
+        tbl = attention_residuals.ReadTables(qs, None, a_m, b_m)
+        fx = attention_residuals.batched_fixed_scores(tbl, srcs, at, eps=1e-6, scaled=True)
+        assert fx is not None
+        return jnp.sum(jnp.sin(fx))
+
+    for mode, at_shape in (("1d", (knots,)), ("batch", (batch, 1, knots)), ("token", (batch, seq, knots))):
+        at_spec = jax.ShapeDtypeStruct(at_shape, jnp.float32)
+        with uncached():
+            compiled = lowered_for(
+                jax.value_and_grad(loss, argnums=(0, 1, 2)),
+                (src_specs, at_spec, q_spec, a_spec, b_spec), "sm103",
+            ).compile()
+        intervals = assignment_of(compiled).intervals()
+        assert intervals is not None
+        full_wide = [(iv.instruction, iv.shape) for iv in intervals
+                     if iv.dtype == "f32" and math.prod(iv.shape) >= full_elems]
+        assert not full_wide, (mode, full_wide[:6])
+        temp_bytes = compiled.memory_analysis().temp_size_in_bytes
+        # 4 bf16 sources = 268.4 MiB; parent materializes/saves >= 4 full f32 copies (> 650 MiB).
+        assert temp_bytes < 450 * 1024 * 1024, (mode, temp_bytes)
+
+    _check_batched_fixed_scores_tp_and_wide_sm103(loss, width=width, sites=sites, knots=knots, n_src=n_src)

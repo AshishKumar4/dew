@@ -377,13 +377,13 @@ def interrupted_close(args) -> dict:
 
     agree, interrupting = _coordination._round, []
 
-    def agreeing(word, phase):
+    def agreeing(word, phase, **options):
         if jax.process_index() != 1 or interrupting != [phase]:
-            return agree(word, phase)
+            return agree(word, phase, **options)
         interrupting.clear()
-        said = agree(word, phase) if phase == "training run" else None
+        said = agree(word, phase, **options) if phase == "training run" else None
         signal.raise_signal(signal.SIGINT)
-        return said or agree(word, phase)
+        return said or agree(word, phase, **options)
 
     report = {}
     _coordination._round = agreeing
@@ -445,8 +445,9 @@ def swept_pooled_read(args) -> dict:
     return {"swept": interrupt_sweep(args, call, *frames, once=True), "raised": raised_with}
 
 
-INTERRUPTED_STEPS = 256
-"""The steps of `interrupted_steps`' fits: more than a rank runs ahead of the other before both stop."""
+INTERRUPTED_STEPS = 64
+"""The steps of `interrupted_steps`' fits: more than a rank runs ahead of the other before both stop, a few,
+each step a collective that ends with the other's part of it."""
 
 
 def interrupted_steps(args) -> dict:
@@ -460,8 +461,8 @@ def interrupted_steps(args) -> dict:
     - `handled`: the third, the program's own handler raising nothing, and how often that ran;
     - `preempted`, in a pool running JAX's preemption service: the third, that service's notice reached at
       the next point on both;
-    then `whole`, a fit no interrupt lands in. Each beside whether a thread that answers outlived the fit; and
-    `words`, what the fits left at the coordination service."""
+    then `whole`, a fit no interrupt lands in, one trainer's all of them. Each beside whether a thread that
+    answers outlived the fit; and `words`, what the fits left at the coordination service."""
     import signal
     import threading
 
@@ -473,6 +474,7 @@ def interrupted_steps(args) -> dict:
     from dew.data.dataset import Loading
     from dew.training import Trainer
 
+    trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
     dispatched, stepping, reached = [], Trainer._run_step, multihost_utils.reached_preemption_sync_point
     interrupting: list[int] = []
 
@@ -485,7 +487,6 @@ def interrupted_steps(args) -> dict:
     def ended(*steps: int) -> dict:
         interrupting[:] = steps
         dispatched.clear()
-        trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
         data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
         raised = None
         try:

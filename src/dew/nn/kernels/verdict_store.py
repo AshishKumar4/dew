@@ -19,7 +19,7 @@ from dew._code import provenance_code
 from dew._files import is_uri, written_once
 from dew._records import JSON
 
-from . import tuning
+from . import tuning, value_json
 
 if TYPE_CHECKING:
     from dew.nn.kernels import assembled
@@ -60,16 +60,16 @@ def _record_path(directory: str, kind: str, key: str) -> str:
 
 def _read_record(directory: str, kind: str, key: str, key_field: str, value_field: str) -> _records.JSON:
     """The payload the record of `kind` for `key` holds, None where none is written (a record is never
-    removed, so one there is read); tuning.Unreadable where the record is not one of `key`'s."""
+    removed, so one there is read); value_json.Unreadable where the record is not one of `key`'s."""
     held = tuning._contents(_record_path(directory, kind, key))
     if held is None:
         return None
     try:
         entry = json.loads(held)
     except ValueError as error:
-        raise tuning.Unreadable(f"the {kind} record of {key!r} is not JSON: {error}") from error
+        raise value_json.Unreadable(f"the {kind} record of {key!r} is not JSON: {error}") from error
     if not isinstance(entry, dict) or entry.get(key_field) != key or value_field not in entry:
-        raise tuning.Unreadable(f"the {kind} record of {key!r} is another key's")
+        raise value_json.Unreadable(f"the {kind} record of {key!r} is another key's")
     return entry[value_field]
 
 
@@ -107,7 +107,7 @@ def _rebuilt[T](read: Callable[[], T], what: str, target: str) -> T | None:
     """Read a stored decision. An unreadable record leaves this checkout to decide it afresh."""
     try:
         return read()
-    except (OSError, tuning.Unreadable, RecursionError) as unread:
+    except (OSError, value_json.Unreadable, RecursionError) as unread:
         _log.warning("a %s stored for %s is not this checkout's, so it is decided again: %s", what, target,
                      str(unread))
         return None
@@ -120,7 +120,7 @@ def _verdict(target: str, key: str, measured: Verdict | None = None) -> Verdict 
         outcome, payload = None, None
         if measured is not None:
             outcome = REFUSED if any(binary.refused for binary in measured) else ACCEPTED
-            payload = tuning.encoded(measured)
+            payload = value_json.encoded(measured)
             _write_record(directory, outcome, key, *_VERDICT, payload)
         for kind in (REFUSED, ACCEPTED):
             if (raw := _stored_record(directory, kind, key)) is None:
@@ -129,11 +129,11 @@ def _verdict(target: str, key: str, measured: Verdict | None = None) -> Verdict 
                 return measured
             from dew.nn.kernels import assembled
 
-            kernels = tuning.decoded(raw)
+            kernels = value_json.decoded(raw)
             if not isinstance(kernels, tuple) or not all(isinstance(b, assembled.Binary) for b in kernels):
-                raise tuning.Unreadable("a certification must identify the binaries it judged")
+                raise value_json.Unreadable("a certification must identify the binaries it judged")
             if any(binary.refused for binary in kernels) != (kind == REFUSED):
-                raise tuning.Unreadable(f"the kernels do not support the {kind} verdict")
+                raise value_json.Unreadable(f"the kernels do not support the {kind} verdict")
             return kernels
         return None
 

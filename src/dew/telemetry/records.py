@@ -145,8 +145,8 @@ class FitStarted:
     Muon's matrices beside AdamW's vectors, lookups and filters); None for an optimizer that splits none."""
     compilation_cache: Mapping[str, JSON] | None = None
     """The persistent compilation cache the run's process reads as it starts (`dew._cache.kept_compilations`):
-    its directory and the executables it holds; None where it reads none. A resume whose cache holds none
-    compiles its programs again."""
+    its directory and whether it holds an executable; None where it reads none. A resume whose cache holds
+    none compiles its programs again."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -157,6 +157,21 @@ class AxisLink:
     (`dew.nn.sharding.down_projection`, `split_positions`)."""
     bytes_per_second: float | None
     spread: bool
+
+    @classmethod
+    def of(cls, links: Mapping[str, Linked]) -> dict[str, AxisLink]:
+        """Each axis's link of a compile's `links` (`dew.nn.sharding.Link`, by axis name) as its record."""
+        return {axis: cls(link.bytes_per_second, link.spread) for axis, link in links.items()}
+
+
+class Linked(typing.Protocol):
+    """A mesh axis's link as a compile states it (`dew.nn.sharding.Link`): what its record reads of it."""
+
+    @property
+    def bytes_per_second(self) -> float | None: ...
+
+    @property
+    def spread(self) -> bool: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -186,7 +201,8 @@ class StepLaunched:
     """The kernels a step a run compiled launches (`dew.training._lowering.KernelReport.record` of its
     executable, `realized`: each launch by what ran it, and the Rime composite it was planned as), read by
     its FLOP count's own read of its module and recorded once the run ends, by the digest of the batch
-    signature it was compiled for (`StepCompiled.signature`)."""
+    signature it was compiled for (`StepCompiled.signature`), each plan a contest ran by a digest of its own
+    (`dew.training.contest.Contest.launching`), which a profile window that ran it names."""
     signature: str
     kernels: JSON
 

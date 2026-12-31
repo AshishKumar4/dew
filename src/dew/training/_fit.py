@@ -92,7 +92,7 @@ from dew.telemetry.records import EvaluationFailed
 from dew.training._lowering import LaunchedStep, launched_step
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
-from dew.training.contest import Contest
+from dew.training.contest import Contest, branched
 from dew.training.cooldown import Branch, Cooldowns
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
@@ -591,6 +591,13 @@ class Asked:
                      self.evaluation or later.evaluation, self.branch or later.branch)
 
 
+def signature_digest(signature: Hashable) -> str:
+    """The digest of a step's batch signature (`batch_signature`, keyed by its phase's passes), which names
+    the step compiled for it in a run's records (`StepCompiled.signature`, `ProfileTraced.signature`; each
+    plan a contest runs its own, `dew.training.contest.Contest.launching`), computed once a compile."""
+    return hashlib.sha256(repr(signature).encode()).hexdigest()[:16]
+
+
 @dataclasses.dataclass
 class FitRun:
     """One `Trainer.fit` call's progress: what its loop carries from step
@@ -736,8 +743,11 @@ class FitRun:
     start_compiling: tuple[Start, Compiling | None] | None = None
     """The in-flight initializer, transferred to placement or dropped if the run changes layout."""
     signatures: dict[Hashable, str] = dataclasses.field(default_factory=dict)
-    """Each batch signature's digest the run compiled a step for (`signature_digest`),
-    computed as it compiled."""
+    """Each batch signature's digest the run compiled a step for (`signature_digest`), computed as it
+    compiled."""
+    challenged: int = 0
+    """The compiles of deferred challengers its contests attempted (`contest.challenger_compiled`), each
+    recorded as a compile whatever it found, none an entry of its steps (`compiled.made`)."""
     launched: dict[Hashable, LaunchedStep] = dataclasses.field(default_factory=dict)
     """What each step the run compiled launches, by its batch signature (`launched_step`), read beside its
     FLOP count and recorded as the run ends (`StepLaunched`)."""
@@ -1004,6 +1014,12 @@ class FitRun:
         """Whether it resumed a checkpoint's step (`resumed`; a fresh run's states none)."""
         return self.resumed is not None and self.resumed.step is not None
 
+    @property
+    def compiles(self) -> int:
+        """The compiles the fit made, each a `StepCompiled` record: each step its store held anew
+        (`compiled.made`) and each challenger's its contests attempted (`challenged`)."""
+        return self.compiled.made + self.challenged
+
     def hold_step(self, signature: Hashable, step: tuple, executable: jax.stages.Compiled | None,
                   planned: Planned | None, program: Hashable) -> None:
         """Hold `step`, compiled for `signature` running `program` (`PhasePasses.program`), charged the device
@@ -1044,13 +1060,14 @@ class FitRun:
         key, opened = signature, False
         if state.inner is not None or (held is not None and self.keyed_last == signature):
             pass  # The state the step it runs returned, or a DiLoCo group's.
-        elif isinstance(step, Contest) and step.taken is None:
+        elif isinstance(step, Contest) and step.taken is None and not branched():
             size = int(state.window_size)
-            opened = bool(update_open(state, "a contest's next update"))
-            key = signature if step.met(size, opened) else (signature, size // accumulation)
+            update = update_open(state, "a contest's next update")
+            opened = bool(update)
+            key = signature if step.met(size, update) else (signature, size // accumulation)
         else:
             split = (None if (stated := plan()) is None else stated.split) if held is None else (
-                step.running.planned.split if isinstance(step, Contest) else self.splits.get(signature))
+                step.plan.planned.split if isinstance(step, Contest) else self.splits.get(signature))
             if held is None or split is not None:
                 size = int(state.window_size)
                 bound = split is not None and size != split * accumulation

@@ -24,11 +24,12 @@ import selection_margins
 from architecture_cases import CASES, IDS, LM, SEQ_LEN, TEXT_FEATURES, TEXT_TOKENS, TEXT_VOCAB, VOCAB, Case
 from diffusion_stubs import StubText
 from flax import linen as nn
+from jax.sharding import NamedSharding, PartitionSpec
 from jepa_cases import MASK
 from map_judge import judging, sharded
 from recording import RecordingTracker
 from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, chain_roundings, widened
-from residual_orders import permuted, residual_width
+from residual_orders import moved, permuted, residual_axes, residual_width
 from sharded import split_axes
 from witnessed import witnessed
 
@@ -274,12 +275,12 @@ def reordered(state, order, axes):
     return state.replace(variables=permuted(state.variables, order, axes), ema=ema)
 
 
-def in_identity_order(stepped: dict, order, axes):
+def in_identity_order(stepped: dict, order, held):
     """A drawn step's variables, optimizer state and EMA (`drawn_steps`) with the residual stream's
     units taken back out of `order`: each tree that mirrors the parameters (the parameters, the EMA's,
     the optimizer's momentum) permuted by its inverse, so that every order of one draw is judged against
-    that draw's one truth (`ORBIT`). A permutation moves no leaf's RMS nor any row's, so a cell judged
-    at one order alone keeps its verdict."""
+    that draw's one truth (`ORBIT`), over the parameters' axes in `held` (`residual_axes`). A permutation
+    moves no leaf's RMS nor any row's, so a cell judged at one order alone keeps its verdict."""
     if not len(order):
         return stepped
     inverse = np.argsort(order)
@@ -288,8 +289,8 @@ def in_identity_order(stepped: dict, order, axes):
     def mirrors(node) -> bool:
         return jax.tree.structure(node) == params
 
-    return jax.tree.map(lambda node: permuted({"params": node}, inverse, axes)["params"] if mirrors(node)
-                        else node, stepped, is_leaf=mirrors)
+    return jax.tree.map(lambda node: moved(node, inverse, held) if mirrors(node) else node, stepped,
+                        is_leaf=mirrors)
 
 
 ORBIT = 4
@@ -323,6 +324,19 @@ step count (a count is the steps it runs, not a program), built once a process f
 case holds (`shared_setup`)."""
 
 
+def placing(trainer: Trainer, axes, start, placed):
+    """A draw's state from its order: a copy of `start`, as a step donates the state it is handed, in that
+    order and where `placed` lies (`_placed`), one program. `start` is held on the trainer's mesh, so a draw
+    moves nothing but its order there."""
+    resident = jax.device_put(start, NamedSharding(trainer.device_mesh, PartitionSpec()))
+
+    @functools.partial(jax.jit, out_shardings=jax.tree.map(lambda leaf: leaf.sharding, placed))
+    def ordered(held, order):
+        return _placed(trainer, axes, jax.tree.map(jnp.copy, held), order)
+
+    return functools.partial(ordered, resident)
+
+
 def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: int, *, exact: bool = False):
     """`steps` steps of a layout over the batch a draw gives, from `initial` in the residual order
     it gives (`reordered`), every step on the same rows, as `run_case`'s `fit` takes them, the step
@@ -332,9 +346,9 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
     (`in_identity_order`). `exact` runs one device in float64 from the state widened, the batch's
     samples widened (`wide`), built at its first call, so under the caller's float64. One device's
     trainer and step are the case's (`_ONE_DEVICE`), from its cached initial state (`case_setup`). Each
-    draw after an arm's first reorders a copy of `initial` and places it (`reordered`, `_as_step`) in one
-    program, where the first draw's lies: a draw doing so a leaf at a time spent a third of a Qwen3.5
-    cell's 964 steps' time on it."""
+    draw after an arm's first reorders a copy of `initial` and places it in one program, where the first
+    draw's lies (`placing`): a draw doing so a leaf at a time spent a third of a Qwen3.5 cell's 964 steps'
+    time on it. The parameters' residual axes are read once too, off the first draw's result."""
     one_device = mesh == MeshSpec() and devices == 1
     bound: list = []
 
@@ -357,23 +371,23 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
                 initial.opt_state) if jnp.issubdtype(leaf.dtype, jnp.floating))
             built.append(trainer)
         trainer = built[0]
-        axes = trainer.objective.parameter_axes
-        placing = functools.partial(_placed, trainer, axes)
-        # A copy each draw, as each step donates the state it is handed: the first placed as `fit` places
-        # it, every later one by one program putting it where the first lies.
-        start = widened_state(initial) if exact else jax.tree.map(jnp.copy, initial)
-        state = placing(start, order) if len(built) == 1 else built[1](start, jnp.asarray(order))
+        axes, first = trainer.objective.parameter_axes, len(built) == 1
         batch = shard_batch(trainer.device_mesh, prepare_counts(
             trainer.objective, wide(case, raw) if exact else raw, count_model=False))
-        if len(built) == 1:
-            built.extend([jax.jit(placing, out_shardings=jax.tree.map(lambda leaf: leaf.sharding, state)),
-                          trainer.compile(state, batch)])
+        if first:
+            # Placed as `fit` places it; every later draw's by one program putting it where this lies.
+            start = widened_state(initial) if exact else initial
+            state = _placed(trainer, axes, jax.tree.map(jnp.copy, start), order)
+            built.extend([placing(trainer, axes, start, state), trainer.compile(state, batch)])
+        else:
+            state = built[1](jnp.asarray(order))
         for _ in range(steps):
             state, *_ = built[2](state, batch)
         saved = trainer.stored(state)
-        return in_identity_order(
-            jax.device_get({name: getattr(saved, name) for name in ("variables", "opt_state", "ema")}), order,
-            axes)
+        found = jax.device_get({name: getattr(saved, name) for name in ("variables", "opt_state", "ema")})
+        if first:
+            built.append(residual_axes(found["variables"], len(order), axes) if len(order) else None)
+        return in_identity_order(found, order, built[3])
 
     return stepped
 

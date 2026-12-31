@@ -170,8 +170,6 @@ STARTS = S((1, 256), jnp.bool_)
 ROUTES = {
     "gated delta net, rime": (_gated_delta, GATED, Choice.GATED_DELTA_RULE, "rime"),
     "gated delta net, port": (_gated_delta, GATED, Choice.GATED_DELTA_RULE, "fla"),
-    "rated scan, rime": (_rated_narrow, RATED, Choice.SSD, "rime"),
-    "rated scan read wide, rime": (_rated, RATED, Choice.SSD, "rime"),
     "selective scan": (_selective, CHANNELS, Choice.SELECTIVE_SCAN, "rime"),
     "diagonal scan": (_diagonal, ((S((1, 256, 256), BF), S((1, 256, 256), F32)), (ROWS, ROWS)),
                       Choice.DIAGONAL_SCAN, "rime"),
@@ -183,7 +181,9 @@ ROUTES = {
 }
 """Each route through a `varying` requirement: its call, its operands and their placement over the map's rows
 (a rate's and a skip's replicated), and the kernel it names. A channel walk's documents alone
-may vary over the rows, its signals replicated: the walk varies with them."""
+may vary over the rows, its signals replicated: the walk varies with them. The rated scan trains on Rime's
+linear rule nowhere until its launches give each step's decay gradient its own (ledger 21335): its forward
+alone (`test_a_checked_maps_rated_scan_runs_its_forward_on_rime_and_is_refused_its_training`)."""
 
 
 def _training(call, shapes, specs, mesh, choice: Choice, kernel: str):
@@ -220,6 +220,28 @@ def test_a_checked_maps_call_trains_on_its_kernel_natively(route):
     assert _routes(found) == {(choice, kernel)}, found
 
 
+@pytest.mark.parametrize("call", [_rated_narrow, _rated], ids=["narrow", "read wide"])
+def test_a_checked_maps_rated_scan_runs_its_forward_on_rime_and_is_refused_its_training(call):
+    """The rated scan inside a checked `shard_map` naming Rime's linear rule, lowered for a compile-only H100
+    (`RATED`, its rate and skip replicated): its forward on Rime's launches natively, their results typed
+    as its operands vary, and a training step refused its gradient (`recurrence_chunk._trains_decay`,
+    ledger 21335), never handed Rime's known-wrong one."""
+    shapes, specs = RATED
+    mesh = _device("sm90")
+
+    def forward(*operands):
+        with generation.chosen(ssd="rime"):
+            return jax.lax.psum(call(*operands).astype(F32).sum(), "data")
+
+    mapped = jax.shard_map(forward, mesh=mesh, in_specs=specs, out_specs=P(), check_vma=True)
+    with compiling_for("sm90", mesh), generation.routes() as found:
+        jax.jit(mapped).trace(*shapes).lower()
+    assert _routes(found) == {(Choice.SSD, "rime")}, found
+    with compiling_for("sm90", mesh), pytest.raises(KernelRefused) as refused:
+        jax.jit(_training(call, shapes, specs, mesh, Choice.SSD, "rime")).trace(*shapes).lower()
+    assert refused.value.first.code == "gradient", refused.value
+
+
 @pytest.mark.mesh(devices=2)
 def test_an_interpreted_checked_maps_call_refuses_rime_named():
     """The gated delta net with Rime's launches named inside a checked `shard_map` over two CPU devices' rows,
@@ -234,13 +256,26 @@ def test_an_interpreted_checked_maps_call_refuses_rime_named():
     assert refused.value.first.code == "varying", refused.value
 
 
-@pytest.mark.parametrize(("name", "arm", "choice", "kernel"), [
-    ("nemotron-h-4b-ssd", "dew", Choice.SSD, "rime"),
-    ("nemotron-h-30b-ssd", "dew", Choice.SSD, "rime"),
-    ("kimi-linear-kda", "hand", Choice.GATED_DELTA_RULE, "fla"),
-    ("qwen3-next-gdn", "hand", Choice.GATED_DELTA_RULE, "fla"),
+def _rime_launches(program) -> set[str]:
+    """The Rime launches a traced program makes, each its composite's name (`composites.common._emit`)."""
+    from dew.nn.programs import equations
+
+    return {each.params["name"] for each in equations(program.jaxpr)
+            if each.primitive.name == "composite" and each.params["name"].startswith("rime.")}
+
+
+@pytest.mark.parametrize(("name", "arm", "choice", "kernel", "trains_on_rime"), [
+    ("nemotron-h-4b-ssd", "dew", Choice.SSD, "rime", False),
+    ("nemotron-h-30b-ssd", "dew", Choice.SSD, "rime", False),
+    ("kimi-linear-kda", "hand", Choice.GATED_DELTA_RULE, "fla", False),
+    ("qwen3-next-gdn", "hand", Choice.GATED_DELTA_RULE, "fla", False),
 ])
-def test_the_benchmark_runs_the_layers_kernel_from_host_operands(name, arm, choice, kernel):
+def test_the_benchmark_runs_the_layers_kernel_from_host_operands(name, arm, choice, kernel, trains_on_rime):
+    """Each benchmark cell's arm on an H100 from host operands: its forward's route `kernel` (the named port's
+    for a hand arm, the automatic choice's for Dew's), and its differentiated program read as it runs, apart
+    from the forward's choice (`recurrence_chunk._per_product` selects the forward first): Rime's launches
+    in it only where Rime trains the call (`trains_on_rime`; Mamba-2's rated scan on the portable math until
+    Rime's launches give each step's decay gradient its own, ledger 21335, row 21361)."""
     import dataclasses
 
     bench = load("benchmark_recurrence")
@@ -254,6 +289,10 @@ def test_the_benchmark_runs_the_layers_kernel_from_host_operands(name, arm, choi
             program, (outputs, grads) = jax.make_jaxpr(
                 bench.forward_backward(arms[arm]), return_shape=True)(cotangents, *inputs)
         assert (choice, kernel) in _routes(routes)
+        assert bool(_rime_launches(program)) == trains_on_rime, _rime_launches(program)
+        if kernel == "rime":
+            assert {"rime.recurrence_chunk_h", "rime.recurrence_chunk_o"} <= _rime_launches(
+                jax.make_jaxpr(arms[arm])(*inputs))
         if shape.kind == "kda":
             # Kimi's lower bound avoids a mask the size of all key decays,
             # in both the forward clamp and its transpose.

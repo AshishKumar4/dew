@@ -246,6 +246,7 @@ def dew_points(args):
     from dew.inference.serving import Server
     from dew.inference.serving_caches import DenseKV, PagedKV
     from dew.inference.tasks import TextGeneration
+    from dew.interop.loop_release import decoder_of
     from dew.interop.source_options import SourceOptions
     from dew.sampling import Sampling
     from dew.telemetry.compiles import Compiles
@@ -253,7 +254,7 @@ def dew_points(args):
 
     began = time.perf_counter()
     mesh = None if args.mesh is None else MeshSpec(**args.mesh)
-    options = SourceOptions(text_only=True) if args.text_only else None
+    options = SourceOptions(text_only=args.text_only, unrounded_inputs=args.weights_alone)
     task = dew.pipeline(args.model, mesh=mesh, dtype="bfloat16", param_dtype="bfloat16", options=options)
     if not isinstance(task, TextGeneration):
         raise ValueError(f"{args.model} loads a {type(task).__name__}, not a text generation it serves")
@@ -269,6 +270,7 @@ def dew_points(args):
              for axis in (entry if isinstance(entry, tuple) else (entry,)) if axis is not None}
     hardware = {"devices": [device.device_kind for device in jax.devices()], "jax": jax.__version__,
                 "load_seconds": load_seconds, "model_class": type(task.model).__name__,
+                "expert_inputs": getattr(decoder_of(task.model), "expert_inputs", None),
                 "weights": {"split_over": sorted(split), "devices": len(
                     {device for sharding in shardings for device in sharding.device_set})}}
     # No prefix reuse, as the engines run without it (vLLM's enable_prefix_caching=False): the timed
@@ -494,6 +496,9 @@ def main():
     parser.add_argument("--peak-run", type=int,
                         help="Dew: run slot count N of --slots alone, for its measured peak "
                              "(tools/peak_memory.py), writing nothing")
+    parser.add_argument("--weights-alone", action="store_true",
+                        help="serve a quantized release on its quantized weights alone, its products' "
+                             "inputs as they are, as vLLM runs its NVFP4 experts on an H100")
     parser.add_argument("--text-only", action="store_true",
                         help="Dew: load only the text backbone when benchmarking a multimodal checkpoint")
     parser.add_argument("--in-process-peak", action="store_true",

@@ -345,7 +345,6 @@ def test_a_gated_mlps_training_step_takes_its_gate_and_up_side_by_side_its_kerne
     input gradient one chained launch over both kernels where they lie, and no value of the step the two
     kernels stacked, nor their gradient unstacked from one (a B200's step at Qwen3.5-4B's widths spent 0.51
     ms unstacking it, beside 0.26 ms summing apart's input gradients); named apart, no chained launch."""
-    from dew.nn.kernels import tuning
     from dew.nn.programs import equations as every_equation
 
     layer = _gated_mlp()
@@ -355,7 +354,7 @@ def test_a_gated_mlps_training_step_takes_its_gate_and_up_side_by_side_its_kerne
 
     def step(*named):
         with (generation.assumed(target), generation.chosen(gated_mlp="apart", **dict(named)),
-              generation.routes() as routes, tuning.seen() as launches):
+              generation.routes() as routes, generation.seen() as launches):
             program = jax.make_jaxpr(_training_step(layer))(params, x)
         shapes = {tuple(getattr(var.aval, "shape", ())) for equation in every_equation(program.jaxpr)
                   for var in equation.outvars}
@@ -584,5 +583,367 @@ def test_linear_mixers_join_input_projections_under_fp8_recipe_with_apart_parity
 
     target_mod = "in_proj_qkv" if kind == "gdn" else "qkv_proj" if kind == "lightning" else "q_proj"
     _assert_mixer_lora_handoff(layer, params, x_val, cot, call, target_mod)
+
+
+def _extended_mixer_case(kind: str):
+    """Build `(layer, wide_layer, recipe, saved_products, x_shape)` for extended `side_by_side` mixers."""
+    from dew.nn.deepseek_v4 import DeepseekV4Attention
+    from dew.nn.mla import MultiHeadLatentAttention
+    from dew.nn.qsa import QSA
+
+    x_shape = (2, 32, 128)
+    if kind == "qsa":
+        ctx = MixerContext(emb_features=128, num_heads=4, num_kv_heads=4, head_dim=32, max_seq_len=32,
+                           dtype=jnp.bfloat16)
+        spec = QSA(indexer_n_heads=3, indexer_head_dim=32, indexer_budget=16, indexer_compress_ratio=2)
+        layer = CausalSelfAttention(ctx, qsa=spec)
+        return (layer, CausalSelfAttention(dataclasses.replace(ctx, dtype=jnp.float64), qsa=spec),
+                "blockwise_fp8", 3, x_shape)
+    if kind == "attn_gate":
+        ctx = MixerContext(emb_features=128, num_heads=4, num_kv_heads=4, head_dim=32, max_seq_len=32,
+                           output_gate=True, dtype=jnp.bfloat16)
+        layer = CausalSelfAttention(ctx, gate_projection="own")
+        wide = CausalSelfAttention(dataclasses.replace(ctx, dtype=jnp.float64), gate_projection="own")
+        return layer, wide, "blockwise_fp8", 3, x_shape
+    if kind == "k_eq_v":
+        ctx = MixerContext(emb_features=128, num_heads=4, num_kv_heads=4, head_dim=32, max_seq_len=32,
+                           k_eq_v=True, dtype=jnp.bfloat16)
+        layer = CausalSelfAttention(ctx)
+        return (layer, CausalSelfAttention(dataclasses.replace(ctx, dtype=jnp.float64)),
+                "blockwise_fp8", 1, x_shape)
+    if kind == "mla":
+        layer = MultiHeadLatentAttention(
+            emb_features=128, num_heads=4, max_seq_len=32, q_lora_rank=128, kv_lora_rank=96,
+            qk_nope_head_dim=32, qk_rope_head_dim=32, v_head_dim=32, output_gate=True, dtype=jnp.bfloat16)
+        return layer, layer.clone(dtype=jnp.float64), "blockwise_fp8", 2, x_shape
+    if kind == "deepseek_v4":
+        layer = DeepseekV4Attention(
+            emb_features=128, num_heads=4, head_dim=128, q_lora_rank=128, o_groups=2, o_lora_rank=32,
+            rope_dim=32, sliding_window=16, max_seq_len=32, dtype=jnp.bfloat16)
+        return layer, layer.clone(dtype=jnp.float64), "blockwise_fp8", 1, x_shape
+    layer = GatedDeltaNet(emb_features=128, num_k_heads=4, num_v_heads=16, head_k_dim=32, head_v_dim=32,
+                          fused_in_proj=True, dtype=jnp.bfloat16)
+    return layer, layer.clone(dtype=jnp.float64), "mxfp8", 1, x_shape
+
+
+@pytest.mark.parametrize("kind", ["qsa", "attn_gate", "k_eq_v", "mla", "deepseek_v4", "gdn_fused"])
+def test_attention_and_mla_mixers_join_extended_input_projections_under_fp8_recipe(kind):
+    """`CausalSelfAttention` (`qsa` `index_qk_proj`, `gate_proj`, `k_eq_v`), `MultiHeadLatentAttention`
+    (`q_a_proj, kv_a_proj_with_mqa, g_proj`), `DeepseekV4Attention` (`q_a_proj, kv_proj`), and
+    `GatedDeltaNet(fused_in_proj=True)` (`in_proj_qkvz, in_proj_ba`) join shared-input projections through
+    `joined.side_by_side_group` under FP8 recipes and hold Check 1 parity against `qkv='apart'`."""
+    from dew.nn.inputs import MixerCall
+    from dew.nn.numerics import LowPrecision, Numerics
+
+    layer, wide_layer, recipe, saved_products, x_shape = _extended_mixer_case(kind)
+    numerics = Numerics(low_precision=LowPrecision(recipe=recipe, roles=("mixer",)))
+    params = nn.unbox(layer.init(jax.random.key(0), jnp.zeros(x_shape, jnp.bfloat16)))
+    draw = drawing(params, x_shape, jnp.bfloat16)
+    under = functools.partial(_under_mixer_recipe, numerics)
+    _, x_val, cot = draw(0)
+
+    with row_joins("qkv", joins=False):
+        apart_n = recipe_products(recipe, under(layer.apply), params, x_val)
+    auto_n = recipe_products(recipe, under(layer.apply), params, x_val)
+    with row_joins("qkv"):
+        joined_n = recipe_products(recipe, under(layer.apply), params, x_val)
+    assert auto_n == joined_n == apart_n - saved_products, (kind, apart_n, auto_n, joined_n)
+    if kind == "qsa":
+        def run_cached(params_in, x_in):
+            return layer.apply(params_in, x_in, MixerCall(decode=True), mutable=["cache"])
+
+        with row_joins("qkv", joins=False):
+            apart_cached = recipe_products(recipe, under(run_cached), params, x_val)
+        assert recipe_products(recipe, under(run_cached), params, x_val) == apart_cached - saved_products
+
+    assert_joined_as_exact("qkv", under(with_gradients(layer.apply)), draw, with_gradients(wide_layer.apply),
+                           f"extended {kind} side_by_side under {recipe}",
+                           seeds=JOINED_SEEDS["recipe gates"])
+    if kind == "attn_gate":
+        _assert_mixer_lora_handoff(layer, params, x_val, cot, None, "gate_proj")
+
+
+def test_extended_side_by_side_guards_qsa_dce_unaligned_width_and_mla_overrides():
+    """`joinable_beside` preserves short-sequence QSA DCE, keeps QKV joined when an extra projection has
+    unaligned recipe width, and preserves custom `MultiHeadLatentAttention._output` overrides."""
+    from dew.nn.mla import MultiHeadLatentAttention
+    from dew.nn.numerics import LowPrecision, Numerics
+    from dew.nn.qsa import QSA
+
+    fp8 = Numerics(low_precision=LowPrecision(recipe="blockwise_fp8", roles=("mixer",)))
+    mxfp8 = Numerics(low_precision=LowPrecision(recipe="mxfp8", roles=("mixer",)))
+    under_fp8 = functools.partial(_under_mixer_recipe, fp8)
+    under_mx = functools.partial(_under_mixer_recipe, mxfp8)
+
+    # 1. Short-sequence uncached QSA (S <= budget) skips joining index_qk_proj so XLA keeps DCEing it.
+    qsa_layer, _, _, _, _ = _extended_mixer_case("qsa")
+    x_short = jnp.zeros((2, 16, 128), jnp.bfloat16)
+    qsa_params = nn.unbox(qsa_layer.init(jax.random.key(0), x_short))
+    with row_joins("qkv", joins=False):
+        short_apart = recipe_products("blockwise_fp8", under_fp8(qsa_layer.apply), qsa_params, x_short)
+    short_auto = recipe_products("blockwise_fp8", under_fp8(qsa_layer.apply), qsa_params, x_short)
+    assert short_auto == short_apart - 2, (short_apart, short_auto)
+
+    # 2. Unaligned QSA width (96) leaves index_qk_proj apart under blockwise_fp8 while keeping QKV joined,
+    #    and joins all four under mxfp8 (block 32).
+    attn_ctx = MixerContext(emb_features=128, num_heads=4, num_kv_heads=4, head_dim=32, max_seq_len=32,
+                            dtype=jnp.bfloat16)
+    unaligned = CausalSelfAttention(attn_ctx, qsa=QSA(indexer_n_heads=2, indexer_head_dim=32,
+                                                      indexer_budget=16, indexer_compress_ratio=2))
+    x_full = jnp.zeros((2, 32, 128), jnp.bfloat16)
+    unaligned_params = nn.unbox(unaligned.init(jax.random.key(0), x_full))
+    with row_joins("qkv", joins=False):
+        unaligned_fp8 = recipe_products("blockwise_fp8", under_fp8(unaligned.apply), unaligned_params, x_full)
+        unaligned_mx = recipe_products("mxfp8", under_mx(unaligned.apply), unaligned_params, x_full)
+    assert recipe_products("blockwise_fp8", under_fp8(unaligned.apply), unaligned_params, x_full) == (
+        unaligned_fp8 - 2)
+    assert recipe_products("mxfp8", under_mx(unaligned.apply), unaligned_params, x_full) == unaligned_mx - 3
+
+    # 3. Overridden MLA._output(self, attention, gating) keeps raw x (128 wide, not 256-wide g_proj(x))
+    #    as gating and still joins q_a_proj + kv_a_proj_with_mqa (-1).
+    seen_gating: list[tuple[int, ...]] = []
+
+    class _CustomOutputMLA(MultiHeadLatentAttention):
+        def _output(self, attention, gating):
+            seen_gating.append(tuple(gating.shape))
+            return super()._output(attention, gating) * jnp.asarray(2.0, attention.dtype)
+
+    mla_custom = _CustomOutputMLA(
+        emb_features=128, num_heads=4, max_seq_len=32, q_lora_rank=128, kv_lora_rank=96,
+        qk_nope_head_dim=32, qk_rope_head_dim=32, v_head_dim=64, output_gate=True, dtype=jnp.bfloat16)
+    x_mla = jax.random.normal(jax.random.key(3), x_full.shape, jnp.bfloat16)
+    mla_params = nn.unbox(mla_custom.init(jax.random.key(0), x_mla))
+    seen_gating.clear()
+    with row_joins("qkv", joins=False):
+        custom_apart = recipe_products("blockwise_fp8", under_fp8(mla_custom.apply), mla_params, x_mla)
+    custom_auto = recipe_products("blockwise_fp8", under_fp8(mla_custom.apply), mla_params, x_mla)
+    assert custom_auto == custom_apart - 1, (custom_apart, custom_auto)
+    seen_gating.clear()
+    out_custom = under_fp8(mla_custom.apply)(mla_params, x_mla)
+    assert seen_gating == [x_mla.shape] and np.all(np.isfinite(np.asarray(out_custom)))
+
+
+@pytest.mark.mesh(devices=2)
+def test_extended_side_by_side_tp_kernel_and_bias_placement_guards():
+    """Public `CausalSelfAttention.apply` under Explicit TP (mixed mesh with `placing(layout)` active) and
+    Auto TP joins TP-sharded QKV+gate (-3) while leaving replicated `index_qk_proj` apart, matches the
+    single-device output and gradients across forward/backward, and hands off cleanly when `k_eq_v=True,
+    attention_bias=True` pairs equal Explicit kernels with mismatched Explicit biases."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.numerics import LowPrecision, Numerics
+    from dew.nn.qsa import QSA
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout, MeshSpec
+
+    fp8 = Numerics(low_precision=LowPrecision(recipe="blockwise_fp8", roles=("mixer",)))
+    under_fp8 = functools.partial(_under_mixer_recipe, fp8)
+    x_full = jnp.zeros((2, 32, 128), jnp.bfloat16)
+
+    def sq_loss(layer, params_in, x_in):
+        out = under_fp8(layer.apply)(params_in, x_in)
+        assert isinstance(out, jax.Array)
+        return jnp.sum(out.astype(jnp.float32) ** 2), out
+
+    tp_ctx = MixerContext(emb_features=128, num_heads=8, num_kv_heads=8, head_dim=32, max_seq_len=32,
+                          output_gate=True, dtype=jnp.bfloat16)
+    tp_layer = CausalSelfAttention(
+        tp_ctx, gate_projection="own",
+        qsa=QSA(indexer_n_heads=3, indexer_head_dim=32, indexer_budget=16, indexer_compress_ratio=2))
+    mesh = MeshSpec(tensor=2, explicit=("tensor",)).build(jax.devices()[:2])
+    drawn = tp_layer.init(jax.random.key(0), x_full)
+    plain_params = nn.unbox(drawn)
+    x_host = jax.random.normal(jax.random.key(2), x_full.shape, jnp.bfloat16)
+    (_ref_val, ref_out), ref_grads = jax.jit(jax.value_and_grad(
+        functools.partial(sq_loss, tp_layer), argnums=0, has_aux=True))(plain_params, x_host)
+
+    col_sh, row_sh, rep_sh = (NamedSharding(mesh, P(None, "tensor")), NamedSharding(mesh, P("tensor", None)),
+                              NamedSharding(mesh, P()))
+
+    def place_tp(path, leaf):
+        names = tuple(getattr(key, "key", None) for key in path)
+        if names[-1] == "kernel" and names[-2] in ("q_proj", "k_proj", "v_proj", "gate_proj"):
+            return jax.device_put(leaf, col_sh)
+        return jax.device_put(leaf, row_sh if names[-1] == "kernel" and names[-2] == "o_proj" else rep_sh)
+
+    tp_params = jax.tree_util.tree_map_with_path(place_tp, plain_params)
+    x_tp = jax.device_put(x_host, rep_sh)
+    layout = Layout(min_shard=1)
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)), placing(layout):
+        with row_joins("qkv", joins=False):
+            tp_apart = recipe_products("blockwise_fp8", under_fp8(tp_layer.apply), tp_params, x_tp)
+        tp_auto = recipe_products("blockwise_fp8", under_fp8(tp_layer.apply), tp_params, x_tp)
+        assert tp_auto == tp_apart - 3, (tp_apart, tp_auto)
+        (val_tp, out_tp), grads_tp = jax.jit(jax.value_and_grad(
+            functools.partial(sq_loss, tp_layer), argnums=0, has_aux=True))(tp_params, x_tp)
+        assert np.isfinite(np.asarray(jax.device_get(val_tp)))
+        assert_rows_near(np.asarray(jax.device_get(out_tp), np.float64).reshape(-1, 128),
+                         np.asarray(ref_out, np.float64).reshape(-1, 128), "explicit TP output", scaled=1e-2)
+        for name in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"):
+            got_k = np.asarray(jax.device_get(grads_tp["params"][name]["kernel"]), np.float64)
+            ref_k = np.asarray(ref_grads["params"][name]["kernel"], np.float64)
+            assert np.all(np.isfinite(got_k)) and np.any(got_k != 0), name
+            assert_rows_near(got_k, ref_k, f"explicit TP {name}", scaled=1e-2)
+        idx_grad = np.asarray(jax.device_get(grads_tp["params"]["indexer"]["index_qk_proj"]["kernel"]),
+                              np.float64)
+        idx_ref = np.asarray(ref_grads["params"]["indexer"]["index_qk_proj"]["kernel"], np.float64)
+        assert np.all(np.isfinite(idx_grad)) and np.array_equal(idx_grad, idx_ref)
+
+    auto_mesh = MeshSpec(tensor=2).build(jax.devices()[:2])
+    auto_params = jax.device_put(plain_params, layout.shardings(auto_mesh, drawn))
+    with (jax.set_mesh(auto_mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
+          placing(layout)):
+        with row_joins("qkv", joins=False):
+            auto_apart = recipe_products("blockwise_fp8", under_fp8(tp_layer.apply), auto_params, x_host)
+        assert recipe_products("blockwise_fp8", under_fp8(tp_layer.apply), auto_params, x_host) == (
+            auto_apart - 3)
+        (val_auto, out_auto), grads_auto = jax.jit(jax.value_and_grad(
+            functools.partial(sq_loss, tp_layer), argnums=0, has_aux=True))(auto_params, x_host)
+        assert np.isfinite(np.asarray(jax.device_get(val_auto)))
+        assert_rows_near(np.asarray(jax.device_get(out_auto), np.float64).reshape(-1, 128),
+                         np.asarray(ref_out, np.float64).reshape(-1, 128), "auto TP output", scaled=1e-2)
+        assert all(np.all(np.isfinite(np.asarray(jax.device_get(grad))))
+                   for grad in jax.tree.leaves(grads_auto))
+
+    # Equal Explicit kernels (replicated) with mismatched Explicit biases (MQA: q bias on tensor, single-head
+    # k bias replicated) under `placing(layout)` must hand off cleanly instead of failing on bias concat.
+    biased_ctx = MixerContext(emb_features=128, num_heads=8, num_kv_heads=1, head_dim=128, max_seq_len=32,
+                              k_eq_v=True, attention_bias=True, attention_sinks=True, dtype=jnp.bfloat16)
+    biased_layer = CausalSelfAttention(biased_ctx)
+    biased_drawn = biased_layer.init(jax.random.key(4), x_full)
+    biased_plain = nn.unbox(biased_drawn)
+    (_, ref_b_out), _ = jax.jit(jax.value_and_grad(
+        functools.partial(sq_loss, biased_layer), argnums=0, has_aux=True))(biased_plain, x_host)
+    bias_sh = NamedSharding(mesh, P("tensor"))
+
+    def place_mismatched_bias(path, leaf):
+        names = tuple(getattr(key, "key", None) for key in path)
+        if names[-2:] == ("q_proj", "bias") or names[-1] == "sinks":
+            return jax.device_put(leaf, bias_sh)
+        if names[-2:] == ("o_proj", "kernel"):
+            return jax.device_put(leaf, row_sh)
+        return jax.device_put(leaf, rep_sh)
+
+    biased_params = jax.tree_util.tree_map_with_path(place_mismatched_bias, biased_plain)
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(biased_drawn)),
+          placing(layout)):
+        with row_joins("qkv", joins=False):
+            b_apart = recipe_products("blockwise_fp8", under_fp8(biased_layer.apply), biased_params, x_tp)
+        b_auto = recipe_products("blockwise_fp8", under_fp8(biased_layer.apply), biased_params, x_tp)
+        assert b_auto == b_apart, (b_apart, b_auto)
+        (val_b, out_b), grads_b = jax.jit(jax.value_and_grad(
+            functools.partial(sq_loss, biased_layer), argnums=0, has_aux=True))(biased_params, x_tp)
+        assert np.isfinite(np.asarray(jax.device_get(val_b)))
+        assert_rows_near(np.asarray(jax.device_get(out_b), np.float64).reshape(-1, 128),
+                         np.asarray(ref_b_out, np.float64).reshape(-1, 128), "mismatched bias output",
+                         scaled=1e-2)
+        assert all(np.all(np.isfinite(np.asarray(jax.device_get(grad))))
+                   for grad in jax.tree.leaves(grads_b))
+
+
+@pytest.mark.mesh(devices=4)
+def test_explicit_blockwise_fp8_partial_subset_multigroup_and_sm103_hlo():
+    """`xla_products.step_scaled` and `gemm.blockwise_fp8_kernel_gradient` keep compatible Explicit
+    contracting axes shard-local with `all-reduce` and zero `all-gather` on aligned TP, multi-group
+    uneven expert blocks, and partial-subset 6-block 2x2 contractions (verified on Blackwell `sm103` HLO)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from kernel_compile import compiling_for
+    from reference_error import assert_rows_near
+
+    from dew.nn.kernels import gemm, generation, xla_products
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import hlo_module
+    from dew.training import MeshSpec
+
+    def sm103_collectives(mesh_spec: MeshSpec, devices: int, fn, typed_args) -> tuple[int, int, int]:
+        gpu_mesh = mesh_spec.build(compile_only_gpus("sm103", devices))
+        specs = tuple(jax.ShapeDtypeStruct(val.shape, val.dtype, sharding=NamedSharding(gpu_mesh, spec))
+                      for val, spec in typed_args)
+        with compiling_for("sm103", gpu_mesh), jax.set_mesh(gpu_mesh), generation.chosen(blockwise_fp8="xla"):
+            compiled = jax.jit(fn).trace(*specs).lower().compile()
+        opcodes = [op.opcode for op in hlo.instructions(hlo.walk(hlo_module(compiled)))]
+        exchanges = sum(opcodes.count(code) for code in (
+            "all-gather", "all-to-all", "collective-permute", "reduce-scatter"))
+        return opcodes.count("all-gather"), opcodes.count("all-reduce"), exchanges
+
+    spec2 = MeshSpec(tensor=2, explicit=("tensor",))
+    spec_f = MeshSpec(fsdp=2, explicit=("fsdp",))
+    spec4 = MeshSpec(fsdp=2, tensor=2, explicit=("fsdp", "tensor"))
+    spec8 = MeshSpec(fsdp=2, tensor=4, explicit=("fsdp", "tensor"))
+    mesh2 = spec2.build(jax.devices()[:2])
+    mesh_f = spec_f.build(jax.devices()[:2])
+    mesh4 = spec4.build(jax.devices()[:4])
+    rng = np.random.default_rng(20922)
+
+    # 1. Aligned Explicit TP forward contraction (`K=256@tensor`, 2 blocks): parity + 0 exchanges, >=1 AR.
+    tok = jnp.asarray(rng.normal(size=(128, 256)) * 0.2, jnp.bfloat16)
+    ker = jnp.asarray(rng.normal(size=(1, 256, 128)) * 0.2, jnp.bfloat16)
+    sizes = jnp.asarray([128], jnp.int32)
+    rs = jnp.asarray(rng.uniform(0.5, 1.5, size=(2, 128)), jnp.float32)
+    cs = jnp.asarray(rng.uniform(0.5, 1.5, size=(1, 2, 1)), jnp.float32)
+    ref_fwd = xla_products.step_scaled(tok, ker, sizes, rs, cs)
+    fwd_specs = ((tok, P(None, "tensor")), (ker, P(None, "tensor", None)), (sizes, P()),
+                 (rs, P("tensor", None)), (cs, P(None, "tensor", None)))
+    with jax.set_mesh(mesh2):
+        got_fwd = jax.jit(xla_products.step_scaled)(
+            *(jax.device_put(val, NamedSharding(mesh2, spec)) for val, spec in fwd_specs))
+    assert_rows_near(np.asarray(jax.device_get(got_fwd), np.float64), np.asarray(ref_fwd, np.float64),
+                     "aligned Explicit TP step_scaled", scaled=1e-4)
+    ag_fwd, ar_fwd, ex_fwd = sm103_collectives(spec2, 2, xla_products.step_scaled, fwd_specs)
+    assert ag_fwd == 0 and ex_fwd == 0 and ar_fwd >= 1, (ag_fwd, ar_fwd, ex_fwd)
+
+    # 2. Multi-group blockwise_fp8_kernel_gradient with uneven group counts [1, 3] across Explicit fsdp=2:
+    #    group 1 spans both shards; owner partitioning keeps all blocks local (0 exchanges, >=1 all-reduce).
+    lhs_t = jnp.asarray(rng.normal(size=(128, 512)) * 0.2, jnp.float8_e4m3fn)
+    rhs_t = jnp.asarray(rng.normal(size=(128, 512)) * 0.2, jnp.float8_e4m3fn)
+    gblocks = jnp.asarray([1, 3], jnp.int32)
+    grs = jnp.asarray(rng.uniform(0.5, 1.5, size=(4, 128)), jnp.float32)
+    gcs = jnp.asarray(rng.uniform(0.5, 1.5, size=(4, 128)), jnp.float32)
+    grad_fn = functools.partial(gemm.blockwise_fp8_kernel_gradient, out_dtype=jnp.float32)
+    with generation.chosen(blockwise_fp8="xla"):
+        ref_mg = grad_fn(lhs_t, rhs_t, gblocks, grs, gcs)
+    mg_specs = ((lhs_t, P(None, "fsdp")), (rhs_t, P(None, "fsdp")), (gblocks, P()),
+                (grs, P("fsdp", None)), (gcs, P("fsdp", None)))
+    with jax.set_mesh(mesh_f), generation.chosen(blockwise_fp8="xla"):
+        got_mg = jax.jit(grad_fn)(
+            *(jax.device_put(val, NamedSharding(mesh_f, spec)) for val, spec in mg_specs))
+    assert_rows_near(np.asarray(jax.device_get(got_mg), np.float64).reshape(-1, 128),
+                     np.asarray(ref_mg, np.float64).reshape(-1, 128),
+                     "multi-group uneven Explicit kernel gradient", scaled=1e-4)
+    ag_mg, ar_mg, ex_mg = sm103_collectives(spec_f, 2, grad_fn, mg_specs)
+    assert ag_mg == 0 and ex_mg == 0 and ar_mg >= 1, (ag_mg, ar_mg, ex_mg)
+
+    # 3. Partial-subset 6-block contraction over Explicit 2x2: 4 does not divide 6, so one 2-way axis stays
+    #    shard-local (all-reduce present) and only the residual 2-way axis gathers.
+    tok6 = jnp.asarray(rng.normal(size=(128, 768)) * 0.2, jnp.bfloat16)
+    ker6 = jnp.asarray(rng.normal(size=(1, 768, 128)) * 0.2, jnp.bfloat16)
+    rs6 = jnp.asarray(rng.uniform(0.5, 1.5, size=(6, 128)), jnp.float32)
+    cs6 = jnp.asarray(rng.uniform(0.5, 1.5, size=(1, 6, 1)), jnp.float32)
+    ref6 = xla_products.step_scaled(tok6, ker6, sizes, rs6, cs6)
+    sub_specs = ((tok6, P(None, "fsdp")), (ker6, P(None, "tensor", None)), (sizes, P()),
+                 (rs6, P("fsdp", None)), (cs6, P(None, "tensor", None)))
+    with jax.set_mesh(mesh4):
+        got6 = jax.jit(xla_products.step_scaled)(
+            *(jax.device_put(val, NamedSharding(mesh4, spec)) for val, spec in sub_specs))
+    assert_rows_near(np.asarray(jax.device_get(got6), np.float64), np.asarray(ref6, np.float64),
+                     "partial-subset 6-block 2x2 step_scaled", scaled=1e-4)
+    _ag6, ar6, _ex6 = sm103_collectives(spec4, 4, xla_products.step_scaled, sub_specs)
+    assert ar6 >= 1, ar6
+
+    # 4. Aligned unequal two-axis P(("fsdp", "tensor")) on 8x sm103 (fsdp=2, tensor=4, K=1024, 8 blocks):
+    #    preserves typed axis order so zero payload exchange (no all-gather / all-to-all / permute) runs.
+    pair = ("fsdp", "tensor")
+    pair_specs = (
+        (jax.ShapeDtypeStruct((128, 1024), jnp.bfloat16), P(None, pair)),
+        (jax.ShapeDtypeStruct((1, 1024, 128), jnp.bfloat16), P(None, pair, None)),
+        (jax.ShapeDtypeStruct((1,), jnp.int32), P()),
+        (jax.ShapeDtypeStruct((8, 128), jnp.float32), P(pair, None)),
+        (jax.ShapeDtypeStruct((1, 8, 1), jnp.float32), P(None, pair, None)),
+    )
+    ag8, ar8, ex8 = sm103_collectives(spec8, 8, xla_products.step_scaled, pair_specs)
+    assert ag8 == 0 and ex8 == 0 and ar8 >= 1, (ag8, ar8, ex8)
 
 
