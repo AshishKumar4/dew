@@ -374,8 +374,9 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
     hidden = jnp.asarray((float(jnp.finfo(jnp.float32).min) - DEFAULT_MASK_VALUE) / 2, q.dtype)
     least = jnp.finfo(q.dtype).min
     if combined is not None:
-        # A key the call's own bias hides (-inf, an additive mask) is hidden as the mask hides one.
-        combined = jnp.where(combined == -jnp.inf, least, combined)
+        # A key the call's own bias hides (-inf, an additive mask) is one the mask hides.
+        shown = combined != -jnp.inf
+        mask = shown if mask is None else jnp.logical_and(mask, shown)
     if mask is not None:
         # A key the mask hides takes the dtype's least in place of the bias, never added to it.
         combined = jnp.where(jnp.broadcast_to(mask, rectangle),
