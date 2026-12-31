@@ -548,5 +548,41 @@ def gated_b_spec(
             jax.ShapeDtypeStruct((groups,), jnp.int32), other_is_gate)
 
 
+def share_extra(updates: tuple[LowRank | None, ...], sizes: jax.Array, hidden_axes: tuple[str, ...],
+                width_axes: tuple[str, ...]) -> tuple[tuple, tuple]:
+    """Pack `(values, specs)` for expert LoRA factors carried into `expert_shares.on_shares`: gate/up
+    replicate `a` and shard `b` along `hidden_axes`; down shards `a` along `hidden_axes` and `b` along
+    `width_axes`."""
+    from jax.sharding import PartitionSpec as P
+
+    values: list = []
+    specs: list = []
+    for index, update in enumerate(updates):
+        if update is None:
+            continue
+        if index < 2:
+            a_spec = P()
+            b_spec = P(*(None,) * (update.b.ndim - 1), hidden_axes or None)
+        else:
+            a_spec = P(*(None,) * (update.a.ndim - 2), hidden_axes or None, None)
+            b_spec = P(*(None,) * (update.b.ndim - 1), width_axes or None)
+        values.extend((update.a, update.b, update.key))
+        specs.extend((jax.tree.map(lambda _: a_spec, update.a), jax.tree.map(lambda _: b_spec, update.b),
+                      None if update.key is None else P()))
+    values.append(sizes)
+    specs.append(P())
+    return tuple(values), tuple(specs)
+
+
+def unpack_share_updates(updates: tuple[LowRank | None, ...], rest: tuple
+                         ) -> tuple[tuple[LowRank | None, ...], jax.Array]:
+    """Rebuild local `LowRank` updates and `sizes` from the packed `share_extra` operands."""
+    cursor = iter(rest)
+    local_updates = tuple(
+        None if update is None else LowRank(update.site, next(cursor), next(cursor), next(cursor))
+        for update in updates)
+    return local_updates, next(cursor)
+
+
 __all__ = ["LowRank", "LowRankSite", "PriorGated", "bank_axes", "gated_b_spec", "paired_gated_updates",
-           "prior_gated_product", "prior_product", "wide_combine"]
+           "prior_gated_product", "prior_product", "share_extra", "unpack_share_updates", "wide_combine"]

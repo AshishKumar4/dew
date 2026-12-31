@@ -31,6 +31,7 @@ from dew._pool import (
     XLA_GPU_PLATFORMS,
     answered,
     cuda_driver,
+    named_platforms,
     runs_on_gpu,
     slurm_tasks_here,
 )
@@ -281,6 +282,27 @@ def backend_open() -> bool:
     # test covers this path without opening a backend just to inspect it.
     bridge = sys.modules.get("jax._src.xla_bridge")
     return bridge is not None and bridge.backends_are_initialized()
+
+
+def opens_tpu() -> bool:
+    """Whether this process's JAX backend will be a TPU's: its platforms name `tpu` (JAX's live
+    `jax_platforms` where JAX is imported, else `JAX_PLATFORMS`), or name none on a Cloud TPU VM
+    (`cloud_tpu_vm`), where JAX opens the TPU. A CPU process compiling for compile-only GPUs opens none."""
+    from dew.clusters import cloud_tpu_vm
+
+    jax = sys.modules.get("jax")
+    named = named_platforms(jax.config.jax_platforms if jax is not None else os.environ.get("JAX_PLATFORMS"))
+    return "tpu" in named if named else cloud_tpu_vm(os.environ)
+
+
+def graph_loops() -> None:
+    """Have XLA's GPU compiler run a while loop as a CUDA command buffer's node (`WHILE` beside XLA's default
+    kinds), unless the run named the kinds or a TPU opens (`opens_tpu`): outside one, each trip's predicate is
+    read back to the host before the next trip launches, the GPU idle meanwhile (row 15421, row 21577).
+    `import dew` applies it before the backend opens, as `keep_roundings`."""
+    name = "xla_gpu_enable_command_buffer"
+    if not backend_open() and cuda_plugin() and not opens_tpu() and xla_flag(name) is None:
+        apply_xla_flags(f"--{name}=+WHILE")
 
 
 ASYNC_DISPATCH = "PJRT_GPU_ENABLE_ASYNC_DISPATCH"

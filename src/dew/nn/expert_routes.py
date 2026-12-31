@@ -26,7 +26,7 @@ from dew.mesh import logical_spec, mesh_axes, spec_axes
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
 from .kernels.combined import Combined, summed_routes, weighted
-from .kernels.routed import gather_dot, routed_kernel, routes_summed
+from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
 from .precision import at_least_fp32, rounded_operand, widened
 from .sharding import checked, explicit_placement, mapped_part, spec_partitions, varying, with_partitions
 
@@ -301,6 +301,18 @@ def _slot_sums(projected: jax.Array, weights: jax.Array, rows: jax.Array, table:
     return _slot_summed(projected, weights, rows, table)
 
 
+def _slot_sums_value(projected: jax.Array, weights: jax.Array, rows: jax.Array, table: jax.Array
+                     ) -> jax.Array:
+    """`_slot_sums`' value: delegates to `rime.gather_row` (`gather_sum`, whose built-in bounds check drops
+    sentinel slots >= `projected.shape[0]` without copying a zero row) when `ROUTED` chooses `'rime'`."""
+    del rows
+    slot_weights = jnp.append(weights, jnp.zeros((), weights.dtype))[table]
+    if routed_kernel(projected, table, slot_weights, output=projected.dtype) == 'rime':
+        return gather_sum(projected, table, slot_weights, dtype=projected.dtype)
+    held = jnp.concatenate([projected, jnp.zeros((1, projected.shape[-1]), projected.dtype)])
+    return weighted(held, table, slot_weights)
+
+
 def _slot_sums_meaning(projected: jax.Array, weights: jax.Array, rows: jax.Array, table: jax.Array
                        ) -> jax.Array:
     """`_slot_sums`' meaning: the table's slots' rows weighed and summed, a place past the slots none."""
@@ -328,7 +340,7 @@ def _slot_sums_pulled(saved, operands, cotangent, live) -> tuple:
 
 
 _slot_summed = bind(Statement("test_an_exchanges_slot_sums_hold_every_order", meaning=_slot_sums_meaning),
-                    Realization(_slot_sums_meaning, pulled=_slot_sums_pulled))
+                    Realization(_slot_sums_value, pulled=_slot_sums_pulled))
 
 
 @functools.partial(

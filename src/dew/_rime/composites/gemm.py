@@ -20,14 +20,12 @@ from .common import (
     Work,
     _dtype_from_tag,
     _dtype_tag,
-    _emit,
     _emit_inlined,
     _emit_working,
     _first_split,
     _silu_f32,
     _take_optional,
-    bounded_products_work,
-    products_work,
+    zero_work,
 )
 
 
@@ -253,6 +251,27 @@ def _parts_asked() -> int | None:
     return 1 if deterministic_ops_requested() else None
 
 
+def _scaled_width(operand: jax.ShapeDtypeStruct, axis: int, scale_mode: str,
+                  nvfp4_modes: tuple[str, ...]) -> int:
+    """Operand extent along `axis`, accounting for packed 2-per-byte NVFP4 uint8 storage."""
+    extent = operand.shape[axis]
+    return extent * 2 if scale_mode in nvfp4_modes and operand.dtype == jnp.uint8 else extent
+
+
+def _gemm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
+               scale_mode: str = "none", b_layout: str = "nk", b_parts: int = 1,
+               **attrs: AttrInput) -> Work:
+    del decomposition, attrs
+    a = operands[0]
+    m = a.shape[0]
+    k = _scaled_width(a, 1, scale_mode, ("block_scaled_nvfp4",))
+    b_axis = 1 if b_layout == "kn" else 0
+    b_modes = ("block_scaled_nvfp4", "nvfp4_w") if b_layout == "kn" else ()
+    n = sum(_scaled_width(operands[1 + i], b_axis, scale_mode, b_modes) for i in range(b_parts))
+    flops = float(2 * m * n * k)
+    return Work(flops, flops, bounded=False)
+
+
 def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = None,
          epilogue: str = "plain", scale_mode: str = "none", uses_pdl: bool = False,
          accurate: bool | None = None, b_layout: str = "nk", output_dtype: jnp.dtype | None = None,
@@ -272,8 +291,9 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = N
     # Rime infers an accumulator from the operands where none is stated.
     return _emit_inlined(
         "rime.gemm", _gemm_decomp, _gemm_inlined, a, b, *(() if b1 is None else (b1,)), *extra,
-        epilogue=epilogue, scale_mode=scale_mode, accumulate=False, uses_pdl=uses_pdl, accurate=accurate,
-        b_layout=("kn" if b_layout == "kn" else None), b_parts=(2 if b1 is not None else None),
+        work=_gemm_work, epilogue=epilogue, scale_mode=scale_mode, accumulate=False, uses_pdl=uses_pdl,
+        accurate=accurate, b_layout=("kn" if b_layout == "kn" else None),
+        b_parts=(2 if b1 is not None else None),
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
         has_a_tensor_scale=(True if has_a_tensor_scale else None),
         has_b_tensor_scale=(True if has_b_tensor_scale else None),
@@ -365,6 +385,26 @@ def _scatter_rows(value: jax.Array, rows_at: jax.Array, *, summed: bool = False)
     return jnp.zeros_like(value).at[index].set(value, unique_indices=True)
 
 
+def _grouped_gmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
+                      scale_mode: str = "none", gather_mode: str = "none", b_layout: str = "nk",
+                      b_parts: int = 1, **attrs: AttrInput) -> Work:
+    del decomposition, attrs
+    a = operands[0]
+    if gather_mode == "gathered_rows":
+        gather_slot = 2 + b_parts
+        if scale_mode != "none":
+            gather_slot += (0 if scale_mode in _WEIGHT_ONLY else 1) + b_parts
+        m = operands[gather_slot].shape[0]
+    else:
+        m = a.shape[0]
+    k = _scaled_width(a, 1, scale_mode, ("block_scaled_nvfp4",))
+    b_axis = 2 if b_layout == "kn" else 1
+    b_modes = ("block_scaled_nvfp4", "nvfp4_w") if b_layout == "kn" else ()
+    n = sum(_scaled_width(operands[1 + i], b_axis, scale_mode, b_modes) for i in range(b_parts))
+    flops = float(2 * m * n * k)
+    return Work(flops, flops, bounded=True)
+
+
 def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
                 w1: jax.Array | None = None, epilogue: str = "plain", scale_mode: str = "none",
                 gather_mode: str = "none", uses_pdl: bool = False, accurate: bool | None = None,
@@ -387,7 +427,7 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
         raise ValueError(f"Unsupported gather_mode: {gather_mode!r} (expected 'none' or 'gathered_rows')")
     # Its work its rows' products, each against its group's matrix, the most its groups' sizes take.
     return _emit_working(
-        "rime.grouped_gmm", _grouped_gmm_decomp, bounded_products_work, a, w,
+        "rime.grouped_gmm", _grouped_gmm_decomp, _grouped_gmm_work, a, w,
         *(() if w1 is None else (w1,)), group_offsets, *extra,
         *(() if first is None else (jnp.asarray(first, jnp.int32).reshape(1),)),
         *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)),
@@ -409,11 +449,20 @@ def _batched_gemm_decomp(a: jax.Array, b: jax.Array, *, uses_pdl: bool, accurate
                            preferred_element_type=jnp.float32).astype(out_dt)
 
 
+def _batched_gemm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
+                       **attrs: AttrInput) -> Work:
+    del decomposition, attrs
+    a, b = operands[0], operands[1]
+    flops = float(2 * a.shape[0] * a.shape[1] * b.shape[1] * a.shape[2])
+    return Work(flops, flops, bounded=False)
+
+
 def batched_gemm(a: jax.Array, b: jax.Array, *, uses_pdl: bool = False, accurate: bool | None = None,
                  output_dtype: jnp.dtype | None = None) -> jax.Array:
     """Emit `rime.batched_gemm` for `Y[B, M, N] = A[B, M, K] @ B[B, N, K]^T`."""
-    return _emit("rime.batched_gemm", _batched_gemm_decomp, a, b, uses_pdl=uses_pdl, accurate=accurate,
-                 output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
+    return _emit_working("rime.batched_gemm", _batched_gemm_decomp, _batched_gemm_work, a, b,
+                         uses_pdl=uses_pdl, accurate=accurate,
+                         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 
 def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_mode: str, accumulate: bool,
@@ -463,21 +512,37 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
     return dw.astype(out_dt)
 
 
+def _tgmm_work(operands: tuple[jax.ShapeDtypeStruct, ...], *, scale_mode: str = "none",
+               gather_mode: str = "none", bounded: bool) -> Work:
+    a, b = operands[0], operands[1]
+    if scale_mode in ("block_scaled_mxfp8", "block_scaled_nvfp4"):
+        a_rows = _scaled_width(a, 1, scale_mode, ("block_scaled_nvfp4",))
+        n, k = a.shape[0], b.shape[0]
+    else:
+        a_rows, n, k = a.shape[0], a.shape[1], b.shape[1]
+    if gather_mode in ("gathered_rows", "gathered_both"):
+        m = operands[3 + (2 if scale_mode != "none" else 0)].shape[0]
+    else:
+        m = a_rows
+    flops = float(2 * m * n * k)
+    return Work(flops, flops, bounded=bounded)
+
+
 def _whole_tgmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
-                     hook: str | None = None, **attrs: AttrInput) -> Work:
+                     scale_mode: str = "none", gather_mode: str = "none",
+                     **attrs: AttrInput) -> Work:
     """`rime.grouped_tgmm`'s work where its groups hold every row (`whole`, a dense kernel gradient's one
-    group): each row's product into its group's matrix once, its decomposition's over one group of every row
-    (whose masks take every row's product once a group, `_grouped_tgmm_decomp`), its rows' codes decoded
-    however laid or packed. Its epilogue program does no product."""
-    del hook
-    a, b, offsets, *rest = operands
-    return products_work(decomposition, (a, b, jax.ShapeDtypeStruct((2,), offsets.dtype), *rest), **attrs)
+    group): each row's product into its group's matrix once, its rows' codes decoded however laid."""
+    del decomposition, attrs
+    return _tgmm_work(operands, scale_mode=scale_mode, gather_mode=gather_mode, bounded=False)
 
 
 def _grouped_tgmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
-                       hook: str | None = None, **attrs: AttrInput) -> Work:
+                       scale_mode: str = "none", gather_mode: str = "none",
+                       **attrs: AttrInput) -> Work:
     """`_whole_tgmm_work`, the most its groups take where their sizes are data (a routed bank's)."""
-    return _whole_tgmm_work(decomposition, operands, hook=hook, **attrs)._replace(bounded=True)
+    del decomposition, attrs
+    return _tgmm_work(operands, scale_mode=scale_mode, gather_mode=gather_mode, bounded=True)
 
 
 def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
@@ -556,14 +621,22 @@ def _splitk_gemv_decomp(x: jax.Array, w: jax.Array, *, epilogue: str, routed: bo
     return _rounded_sums(acc, epilogue, out_dt)
 
 
+def _pair_nk_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
+                  **attrs: AttrInput) -> Work:
+    del decomposition, attrs
+    x, w = operands[0], operands[1]
+    flops = float(2 * x.shape[0] * w.shape[0] * x.shape[1])
+    return Work(flops, flops, bounded=False)
+
+
 def splitk_gemv(x: jax.Array, w: jax.Array, *, epilogue: str = "plain", requested_splits: int = 1,
                 uses_pdl: bool = False, accurate: bool | None = None,
                 output_dtype: jnp.dtype | None = None) -> jax.Array:
     """Emit `rime.splitk_gemv` for skinny-M dense `[N, K]` decode."""
     # Rime infers routes and an accumulator from the operands where neither is stated.
-    return _emit(
-        "rime.splitk_gemv", _splitk_gemv_decomp, x, w, epilogue=epilogue, routed=False, accumulate=False,
-        requested_splits=requested_splits, uses_pdl=uses_pdl,
+    return _emit_working(
+        "rime.splitk_gemv", _splitk_gemv_decomp, _pair_nk_work, x, w, epilogue=epilogue, routed=False,
+        accumulate=False, requested_splits=requested_splits, uses_pdl=uses_pdl,
         # A split's partials take no activation, whose forms its merge states (Rime refuses them here).
         accurate=accurate if requested_splits <= 1 else bool(accurate),
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
@@ -576,8 +649,8 @@ def _merge_gemv(partials: jax.Array, *, output_dtype: str, io_dtype: str, accura
 
 def splitk_gemv_merge(partials: jax.Array, *, io_dtype: jnp.dtype, output_dtype: jnp.dtype) -> jax.Array:
     """Sum a dense GEMV's [rows, splits, width] FP32 partials and round once to the output type."""
-    return _emit("rime.splitk_gemv_merge", _merge_gemv, partials,
-                 io_dtype=_dtype_tag(io_dtype), output_dtype=_dtype_tag(output_dtype))
+    return _emit_working("rime.splitk_gemv_merge", _merge_gemv, zero_work, partials,
+                         io_dtype=_dtype_tag(io_dtype), output_dtype=_dtype_tag(output_dtype))
 
 
 def _syrk_decomp(a: jax.Array, *, uses_pdl: bool, output_dtype: str | None = None) -> jax.Array:
@@ -586,12 +659,20 @@ def _syrk_decomp(a: jax.Array, *, uses_pdl: bool, output_dtype: str | None = Non
     return lax.dot_general(a, a, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32).astype(out_dt)
 
 
+def _syrk_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
+               **attrs: AttrInput) -> Work:
+    del decomposition, attrs
+    a = operands[0]
+    flops = float(2 * a.shape[0] * a.shape[0] * a.shape[1])
+    return Work(flops, flops, bounded=False)
+
+
 def syrk(a: jax.Array, *, uses_pdl: bool = False, output_dtype: jnp.dtype | None = None) -> jax.Array:
     """Emit `rime.syrk`: the symmetric `C[M, M] = A[M, K] @ A[M, K]^T`, its fp32 sums rounded once to
     `output_dtype` (`a`'s by default). Rime's kernel forms each tile on and below the diagonal once and
     stores its mirror too, so `C` is whole."""
-    return _emit("rime.syrk", _syrk_decomp, a, uses_pdl=uses_pdl,
-                 output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
+    return _emit_working("rime.syrk", _syrk_decomp, _syrk_work, a, uses_pdl=uses_pdl,
+                         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 
 def _linear_ce_decomp(*operands: jax.Array, has_bias: bool, round_logits: bool, emit_best: bool,
@@ -640,8 +721,8 @@ def linear_ce(x: jax.Array, w: jax.Array, targets: jax.Array, *, bias: jax.Array
     each as its softmax read it (rounded where `round_logits`, its bias added)."""
     tile_n = int(requested_tile_n) if requested_tile_n is not None else (128 if w.shape[0] >= 128 else 64)
     ops = [a for a in (x, w, targets, bias) if a is not None]
-    return _emit(
-        "rime.linear_ce", _linear_ce_decomp, *ops,
+    return _emit_working(
+        "rime.linear_ce", _linear_ce_decomp, _pair_nk_work, *ops,
         has_bias=bias is not None, round_logits=round_logits, emit_best=emit_best,
         accurate=accurate, uses_pdl=uses_pdl, requested_tile_n=tile_n,
         store_logits=True if store_logits else None)
@@ -677,7 +758,7 @@ def linear_ce_merge(in_m: jax.Array, in_l: jax.Array, in_t: jax.Array, in_r: jax
     ops: list[jax.Array] = [
         in_m, in_l, in_t, in_r, *((in_b,) if in_b is not None else ()), targets.astype(jnp.int32),
     ]
-    return _emit(
-        "rime.linear_ce_merge", _linear_ce_merge_decomp, *ops, vocab_size=vocab_size,
+    return _emit_working(
+        "rime.linear_ce_merge", _linear_ce_merge_decomp, zero_work, *ops, vocab_size=vocab_size,
         emit_best=in_b is not None, keep_oob_logsumexp=True if keep_oob_logsumexp else None,
         accurate=accurate, uses_pdl=uses_pdl)

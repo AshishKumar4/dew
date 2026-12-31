@@ -19,7 +19,6 @@ from .common import (
     AttrInput,
     Work,
     _dtype_tag,
-    _emit,
     _emit_working,
     _first_split,
     _logistic_f32,
@@ -27,6 +26,7 @@ from .common import (
     _take_optional,
     bounded_products_work,
     formed_accurate,
+    zero_work,
 )
 
 
@@ -747,19 +747,12 @@ def _stripped(found: tuple[jax.Array, ...], lead: int, taken: int) -> tuple[jax.
     return (*found[:lead], *found[lead + taken:])
 
 
-def _at_its_precision[**P, R](meaning: Callable[P, R]) -> Callable[P, R]:
-    """`meaning`, a decomposition, with its products at its launch's `precision` attribute: the run's at the
-    default, IEEE fp32's at the highest, whatever the run declares."""
-    @functools.wraps(meaning)
-    def computed(*args: P.args, **kwargs: P.kwargs) -> R:
-        highest = kwargs.get("precision") == "highest"
-        with jax.default_matmul_precision("highest") if highest else contextlib.nullcontext():
-            return meaning(*args, **kwargs)
-
-    return computed
+def _precision_scope(precision: str):
+    """Context setting IEEE fp32 matmuls when `precision == "highest"`, keeping decompositions pure
+    zero-closure module functions so `derivatives.seal_span` seals `rime.attention*` spans."""
+    return jax.default_matmul_precision("highest") if precision == "highest" else contextlib.nullcontext()
 
 
-@_at_its_precision
 def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: float, layout: str = "bhsd",
                     heads: int = 1, spans: bool = False, runs: int = 1, ids: bool = False, bits: bool = False,
                     sinks: str | None = None, initial: str | None = None, values: str = "value",
@@ -781,9 +774,29 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
     and the gate after V; a deterministic backward's two counters follow the queries' gradient. A forward's
     query prologue's operands follow every other input, as a backward's rotary angles do (the bias
     gradients' storage after them); a backward and a delta take the prologued queries and keys in their
-    places. Its products at the launch's `precision` (`_at_its_precision`)."""
+    places. Its products at the launch's `precision` (`_precision_scope`)."""
     # The portable delta uses the same score products as the backward, including single-key rows.
-    del accurate, uses_pdl, runs, precision, output_only
+    del accurate, uses_pdl, runs, output_only
+    with _precision_scope(precision):
+        return _surface_decomp_body(
+            operands, direction=direction, mask=mask, scale=scale, layout=layout, heads=heads, spans=spans,
+            ids=ids, bits=bits, sinks=sinks, initial=initial, values=values, value_dim=value_dim,
+            grads=grads, window_size=window_size, softcap=softcap, softcap_val=softcap_val, bias=bias,
+            bias_grads=bias_grads, fill=fill, dropout=dropout, drop_queries=drop_queries,
+            drop_keys=drop_keys, query_scales=query_scales, key_scales=key_scales, rounds=rounds, gate=gate,
+            output_scale=output_scale, keeps_ungated=keeps_ungated, keeps_prologued=keeps_prologued,
+            deterministic=deterministic, delta_form=delta_form, output_dtype=output_dtype, prologue=prologue)
+
+
+def _surface_decomp_body(
+    operands: tuple[jax.Array, ...], *, direction: str, mask: str, scale: float, layout: str, heads: int,
+    spans: bool, ids: bool, bits: bool, sinks: str | None, initial: str | None, values: str,
+    value_dim: int | None, grads: str, window_size: int, softcap: bool, softcap_val: float | None,
+    bias: str | None, bias_grads: bool, fill: float | None, dropout: float | None, drop_queries: bool,
+    drop_keys: bool, query_scales: bool, key_scales: bool, rounds: float | None, gate: str | None,
+    output_scale: float | None, keeps_ungated: bool, keeps_prologued: bool, deterministic: bool,
+    delta_form: str | None, output_dtype: str | None, prologue: dict[str, AttrInput],
+) -> tuple[jax.Array, ...]:
     forward = direction in ("forward", "fwd")
     in_key = values == "key"
     q, k = operands[0], operands[1]
@@ -1323,7 +1336,6 @@ def _initial(carried: Carried | None) -> str | None:
     return None if carried is None else ("carried" if carried.acc is None else "carried_values")
 
 
-@_at_its_precision
 def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_head_major_pages: bool = False,
                    sources: bool = False, spans: bool = False, ids: bool = False, bits: bool = False,
                    bias: str | None = None, sinks: str | None = None, initial: str | None = None,
@@ -1331,7 +1343,8 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
                    codes: str | None = None, values: str | None = None, value_dim: int | None = None,
                    softcap: bool = False, softcap_val: float | None = None,
                    requested_splits: int | None = None, gate: str | None = None,
-                   output_scale: float | None = None, **unread: AttrInput) -> tuple[jax.Array, jax.Array]:
+                   output_scale: float | None = None, precision: str = "default",
+                   **unread: AttrInput) -> tuple[jax.Array, jax.Array]:
     """`rime.attention_decode_direct`'s and `_split_kv`'s arithmetic in XLA (`DecodeCache`): each query of
     each batch row over its row's first `kv_lens` keys, within its `spans` where given, as
     `rime.attention`'s walk takes them (`_surface_forward_f32`). Direct (`requested_splits` None) its output
@@ -1340,9 +1353,25 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
     first split's), the sinks and carried state the merge's. Direct, an output `gate` after the carried state
     (`[B, T, H, Dv]` or a head's `[B, T, H, 1]`, `Gate`) gates its output in f32 before it is rounded once, as
     the merge's epilogue does (`attention_decode_split`'s derivative). Its products at the launch's
-    `precision` (`_at_its_precision`), so its declared tangent is the derivative of what the launch
+    `precision` (`_precision_scope`), so its declared tangent is the derivative of what the launch
     computes."""
     del unread
+    with _precision_scope(precision):
+        return _decode_decomp_body(
+            operands, scale=scale, page_size=page_size, kv_head_major_pages=kv_head_major_pages,
+            sources=sources, spans=spans, ids=ids, bits=bits, bias=bias, sinks=sinks, initial=initial,
+            kv_scales=kv_scales, codes=codes, values=values, value_dim=value_dim, softcap=softcap,
+            softcap_val=softcap_val, requested_splits=requested_splits, gate=gate,
+            output_scale=output_scale)
+
+
+def _decode_decomp_body(
+    operands: tuple[jax.Array, ...], *, scale: float, page_size: int, kv_head_major_pages: bool,
+    sources: bool, spans: bool, ids: bool, bits: bool, bias: str | None, sinks: str | None,
+    initial: str | None, kv_scales: str | None, codes: str | None, values: str | None,
+    value_dim: int | None, softcap: bool, softcap_val: float | None, requested_splits: int | None,
+    gate: str | None, output_scale: float | None,
+) -> tuple[jax.Array, jax.Array]:
     q, k = operands[:2]
     in_key = values == "key"
     v = None if in_key else operands[2]
@@ -1567,7 +1596,7 @@ def attention_decode_merge(partial_o: jax.Array, partial_lse: jax.Array, *, out_
     log-sum-exp `[B * H, T]`."""
     # `out_dtype` is the bridge's from `results[0].dtype` (no attribute).
     decomp = _merge_of(jnp.dtype(out_dtype))
-    return _emit("rime.attention_decode_merge", decomp, partial_o, partial_lse,
+    return _emit_working("rime.attention_decode_merge", decomp, zero_work, partial_o, partial_lse,
                  *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried)),
                  *(() if gate is None else (gate.values,)),
                  sinks=None if sinks is None else ("head" if sinks.ndim == 1 else "query"),
