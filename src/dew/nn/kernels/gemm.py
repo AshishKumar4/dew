@@ -1113,9 +1113,10 @@ MXFP8_BANK: selection.Op[PackedCase] = selection.Op(generation.Choice.GROUPED_MA
 
 
 def packed_declared(precision: PrecisionLike, out_dtype) -> str | None:
-    """Why a packed matrix's own product (bfloat16 rows times its values decoded exactly, each product
-    summed in fp32) computes no product a call declaring `precision` asks (`product.declared`), None where it
-    does: the declaration's refusal, or the dot algorithm it states."""
+    """Why a packed bank's own product (its rows times its values, each product exact and summed in fp32:
+    an NVFP4 matrix's, an FP8 release's codes', a coded expert layer's launches') computes no product a call
+    declaring `precision` asks (`product.declared`), None where it does: the declaration's refusal, or the
+    dot algorithm it states."""
     asked = declared(jnp.bfloat16, precision, outputs=(jnp.dtype(out_dtype),))
     if asked.refusal is not None:
         return str(asked.refusal)

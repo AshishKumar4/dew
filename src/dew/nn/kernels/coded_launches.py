@@ -17,7 +17,7 @@ import jax.numpy as jnp
 from dew._rime import composites, hooks, rows_dispatch
 from dew._rime.hooks import Program
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import formats, generation, grouped_matmul, product, selection
+from dew.nn.kernels import formats, generation, grouped_matmul, selection
 from dew.nn.kernels._gemm.hooks import Hooks
 from dew.nn.kernels.gemm import packed_declared
 from dew.nn.kernels.grouped_rows import as_groups, group_offsets
@@ -210,18 +210,6 @@ layer declares, else each product over the same rows' values by its own selector
 products apart, XLA's program) has them."""
 
 
-def _declared_refused(precision: jax.lax.PrecisionLike) -> str | None:
-    """Why the launches compute no product a layer declaring `precision` asks, None where they do: bfloat16
-    rows' codes multiplied, their sums in float32 rounded once to the layer's bfloat16 (a share's after
-    they are added over the devices): a packed product's refusals (`gemm.packed_declared`), and a
-    declaration promoting each depth step's sum, which the launches do not."""
-    if (refused := packed_declared(precision, jnp.bfloat16)) is not None:
-        return refused
-    if product.declared(jnp.bfloat16, precision, outputs=(jnp.dtype(jnp.bfloat16),)).promoted:
-        return "the layer asks each depth step's float32 sum added apart, which the launches do not"
-    return None
-
-
 def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes | None,
              weights: jax.Array | None, sizes: jax.Array, layer: jax.Array | None, banks: tuple,
              meaning: Callable[..., jax.Array], *, precision: jax.lax.PrecisionLike,
@@ -241,7 +229,7 @@ def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes 
     operands = (tokens, routes, weights, sizes, first, banks)
     if any(isinstance(bank, formats.NvFp4) and bank.columned for bank in banks):
         hidden = "a bank holds a factor a column, and the launches take one a matrix"
-    declared = _declared_refused(precision)
+    declared = packed_declared(precision, jnp.bfloat16)
     if isinstance(hidden, str):
         selection.select(CODED, Case(hidden, launched_whole(operands), declared))
         return None

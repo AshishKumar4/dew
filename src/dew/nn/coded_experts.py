@@ -51,7 +51,7 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
     stack = kernel.stack if isinstance(kernel, Layered) else kernel
     if isinstance(stack, formats.Fp8Bank):
         with _named(implementation):
-            out = fp8_experts_product(rounded, table, kernel, EXPERT_AXES[name], group_sizes)
+            out = fp8_experts_product(rounded, table, kernel, EXPERT_AXES[name], group_sizes, precision)
         return _scattered(out, scatter)
     coded = rounded.values
     project = functools.partial(expert_projection, dtype=compute, precision=precision,
@@ -88,12 +88,14 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
 
 
 def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKernel | Layered,
-                        axes: LogicalAxes, group_sizes: jax.Array) -> jax.Array:
+                        axes: LogicalAxes, group_sizes: jax.Array, precision: PrecisionLike = None
+                        ) -> jax.Array:
     """The `rounded` rows' product with an FP8 release's bank `kernel`, a scanned run's from its layer's first
     matrix on. Where mesh axes split the bank, each device codes and multiplies its share of the rows
     (`coded_rows.fp8_share`), and the shares' fp32 sums are added before their one rounding, as their parts of
     the rows' gradient are; a bank split another way (its experts) leaves the product to its selector over the
-    whole (`fp8_bank_product`). A quantization rule over the layer is refused (`dense.refuse_rule`)."""
+    whole (`fp8_bank_product`), each product the one the layer's `precision` declares. A quantization rule
+    over the layer is refused (`dense.refuse_rule`)."""
     from dew.nn.dense import refuse_rule
 
     refuse_rule("an expert layer", "ragged_dot")
@@ -109,7 +111,7 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
     if shares is None:
         bank, first = matrices(kernel, group_sizes.shape[0])
         return fp8_bank_product(rounded.x, rounded.codes, bank, group_sizes, first=first, out_dtype=compute,
-                                table=None if table is None else table.rows)
+                                table=None if table is None else table.rows, precision=precision)
     depth = shares.depth
 
     def shared(x, kernels, sizes, landed, bias) -> jax.Array:
@@ -122,7 +124,7 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
         bank, first = matrices(held, sizes.shape[0])
         own, codes, bank = fp8_share(tokens, rounded.form, compute, bank, depth)
         out = fp8_bank_product(own, codes, bank, sizes, table=rows, first=first,
-                               out_dtype=at_least_fp32(compute) if depth else compute)
+                               out_dtype=at_least_fp32(compute) if depth else compute, precision=precision)
         return summed_shares(out, depth, compute)
 
     x = rounded.x if table is None else table._replace(tokens=rounded.x)

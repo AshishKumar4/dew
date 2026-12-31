@@ -799,7 +799,8 @@ class Dense(_LinearEnvelope, nn.Dense):
 
         rows = jnp.asarray(inputs, self.dtype or jnp.bfloat16)
         sums = sums_of(self.dot_general, form, rows.dtype, self.precision)
-        out = fp8_linear_product(rows, form, matrix, self.kernel_axes, out_dtype=sums.rounded_to)
+        out = fp8_linear_product(rows, form, matrix, self.kernel_axes, out_dtype=sums.rounded_to,
+                                 precision=self.precision)
         out = sums.settled(out)
         return out if bias is None else biased(out, jnp.asarray(bias, out.dtype))
 
