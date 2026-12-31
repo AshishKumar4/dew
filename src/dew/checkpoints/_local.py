@@ -186,11 +186,9 @@ def _unkept_before_writing(checkpoints: Checkpoints) -> None:
     """`_unkept` of this process's local directory, before the thread waits on its local writer, whose
     publication takes the directory whole (`Published`): a lock the thread kept for its kept read left the
     publication, on Orbax's writer's thread, waiting on the thread waiting on it (row 21535: a save and its
-    wait, or a pinned-host save landing as it is written, inside `Checkpoints.standing`)."""
-    try:
-        stat = os.stat(checkpoints.local_path)
-    except FileNotFoundError:  # A directory its writer never made holds no lock of this thread's.
-        return
+    wait, or a pinned-host save landing as it is written, inside `Checkpoints.standing`). The writer open,
+    its directory stands (`Checkpoints._open_local`)."""
+    stat = os.stat(checkpoints.local_path)
     _unkept([(stat.st_dev, stat.st_ino)])
 
 
@@ -524,8 +522,9 @@ def landed(checkpoints: Checkpoints) -> None:
         """The bytes this process's disk had no room for, none where its copy landed, or where its writer
         never opened (`_set_aside`: its submission refused first), none in flight there."""
         interrupts_landed()  # What a held save or wait kept lands in its agreement.
-        _unkept_before_writing(checkpoints)
         local = checkpoints._local_manager
+        if local is not None:
+            _unkept_before_writing(checkpoints)
         failed = unlanded.lacking or (None if local is None else _lacking(
             checkpoints, lambda: interrupts_let(local.wait_until_finished), unlanded.size))
         if failed is None:
