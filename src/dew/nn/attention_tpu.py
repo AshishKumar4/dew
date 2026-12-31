@@ -329,12 +329,13 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
     The kernel walks whole blocks of queries and keys (`_flash_blocks`), so the call's
     are padded to them, a padded key hidden too. A hidden logit is half the room the
     kernel's own mask value (`DEFAULT_MASK_VALUE`, which it adds to each logit it masks
-    by causality or the documents) leaves below float32's least. A key the mask hides
-    takes the dtype's least in place of its bias, and a logit the kernel masks holds its
-    term no lower than the hidden logit, a key it sees keeping its bias: a logit hidden by
-    both stays finite, where the least plus the mask value overflowed to -inf, and a row
-    whose first key block was hidden whole by both (a padded query of a packed call, a
-    document whose first keys are invalid) took exp(-inf + inf) as its weights, NaN through
+    by causality or the documents) leaves below float32's least. A key the mask hides, or
+    its bias does (-inf, an additive mask), takes the dtype's least in place of its bias,
+    and a logit the kernel masks holds its term no lower than the hidden logit, a key it
+    sees keeping its bias: a logit hidden by both stays finite, where the least plus the
+    mask value overflowed to -inf, and a row whose first key block was hidden whole (a
+    padded query of a packed call, a document whose first keys are invalid, keys padded
+    on the left by an additive mask) took exp(-inf + inf) as its weights, NaN through
     every key's gradient. `sinks`, a logit of no
     value a head (`[H]`) or a query and head (`[B, Q, H]`), are one more key of zero
     values past the call's, its logit the sink (the kernel differentiates `ab`, so
@@ -371,10 +372,14 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         own = (query_ids[:, None, :, None] == key_ids[:, None, None, :]) & (query_ids[:, None, :, None] != 0)
         mask = own if mask is None else jnp.logical_and(mask, own)
     hidden = jnp.asarray((float(jnp.finfo(jnp.float32).min) - DEFAULT_MASK_VALUE) / 2, q.dtype)
+    least = jnp.finfo(q.dtype).min
+    if combined is not None:
+        # A key the call's own bias hides (-inf, an additive mask) is hidden as the mask hides one.
+        combined = jnp.where(combined == -jnp.inf, least, combined)
     if mask is not None:
         # A key the mask hides takes the dtype's least in place of the bias, never added to it.
         combined = jnp.where(jnp.broadcast_to(mask, rectangle),
-                             jnp.zeros((), q.dtype) if combined is None else combined, jnp.finfo(q.dtype).min)
+                             jnp.zeros((), q.dtype) if combined is None else combined, least)
     masked = None if combined is None or folded else _kernel_masked(segment_ids, causal, queries, keys)
     if masked is not None:
         # Where the kernel masks a logit itself, adding its mask value, the logit's own term held no lower
