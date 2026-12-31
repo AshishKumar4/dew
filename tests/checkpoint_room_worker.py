@@ -717,9 +717,12 @@ def settled_interrupt(args) -> dict:
 def refused_write(args) -> dict:
     """Two processes, each with a local directory of its own, copying a step and waiting for it, then the
     next, process 0's writer refusing it past the save's admission as process 1 writes its whole copy, a
-    replica of every shard: reports what each save raised and whether, once a wait drained the write on both,
-    the pool reads the first step, process 1's copy of the refused one withdrawn by its id (the review of the
-    swept reads' fix: that copy stood, and the pool read the refused save from it)."""
+    replica of every shard: reports what each save raised, whether the pool reads the first step once each
+    process's writer finished, before any wait, and, once a wait drained the write on both, again, process
+    1's copy of the refused one withdrawn by its id. As `refused_withdrawal`, process 1's withdrawal fails
+    at the first wait, which raises on both, and a second wait withdraws it (the review of the swept reads'
+    fix: that copy stood, and the pool read the refused save from it; a withdrawal failing on one process
+    left it in flight there alone)."""
     import contextlib
     import dataclasses
     from unittest import mock
@@ -748,8 +751,23 @@ def refused_write(args) -> dict:
             checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
     except Exception as failure:  # the refusal's outcome is the report
         raised = type(failure).__name__
+    checkpoints._open_local().wait_until_finished()
+    before = checkpoints.latest == first
+    reload, refusals, failed = ocp.CheckpointManager.reload, [], None
+
+    def reloading(manager) -> None:
+        if args.mode == "refused_withdrawal" and jax.process_index() == 1 and not refusals:
+            refusals.append(True)
+            raise RuntimeError("reload refused")
+        reload(manager)
+
+    with mock.patch.object(ocp.CheckpointManager, "reload", reloading):
+        try:
+            checkpoints.wait()
+        except Exception as failure:  # the withdrawal's failure is the report
+            failed = type(failure).__name__
     checkpoints.wait()
-    report = {"raised": raised, "first": checkpoints.latest == first}
+    report = {"raised": raised, "before": before, "failed": failed, "first": checkpoints.latest == first}
     checkpoints.close()
     return report
 
@@ -972,6 +990,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "late_interrupt": late_interrupt, "cut_commit": cut_commit, "room_interrupt": room_interrupt,
          "write_settling": write_interrupt, "write_submitting": write_interrupt,
          "settled_interrupt": settled_interrupt, "refused_write": refused_write,
+         "refused_withdrawal": refused_write,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 

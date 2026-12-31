@@ -28,7 +28,6 @@ from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 from dew._coordination import agreed, agreed_values, by_rank
 from dew._files import locked, unlocked
 from dew._interrupts import (
-    interrupts_firm,
     interrupts_held,
     interrupts_landed,
     interrupts_let,
@@ -289,14 +288,19 @@ class Held(NamedTuple):
 def held(checkpoints: Checkpoints) -> Held:
     """The local saves each process holds committed, in their steps' places or set aside, each listed as
     Orbax names a committed step, read without opening a manager there, which clears what a live write
-    holds as it opens (`cleanup_tmp_directories`, the writer's own alone)."""
+    holds as it opens (`cleanup_tmp_directories`, the writer's own alone). A save the pool refused
+    (`Unlanded.withdrawn`) is no process's from its refusal on, every process holding the same refusal,
+    until a wait withdraws it (the review of the swept reads' fix: one process's whole copy of a refused
+    save was read as the latest before any wait)."""
     root = epath.Path(checkpoints.local_path)
     places: dict[Copy, str] = {}
+    unlanded = checkpoints._local_unlanded
+    refused = unlanded.save if unlanded is not None and unlanded.withdrawn else None
 
     def found() -> None:
         for directory in (root, root / ASIDE):
             for step in ocp.step.standard_name_format().find_all(directory):
-                if (copy := _copy_at(step.path)) is not None:
+                if (copy := _copy_at(step.path)) is not None and (refused is None or copy.save != refused):
                     places[copy] = str(directory)
 
     def own() -> JSON:
@@ -508,9 +512,9 @@ def landed(checkpoints: Checkpoints) -> None:
         _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
         needed = max(integers(told, "the bytes each local save lacked"))
         if needed or unlanded.withdrawn:
-            # A save the pool did not take, skipped or refused, withdrawn on every process (`_withdrawn`).
-            with interrupts_firm():
-                _withdrawn(checkpoints, unlanded)
+            # A save the pool did not take, skipped or refused, withdrawn on every process or on none, its
+            # write in flight until a wait withdraws it (`_withdrawn`).
+            agreed("a local save withdrawn", lambda: _withdrawn(checkpoints, unlanded))
             checkpoints._local_written = None
         checkpoints._local_unlanded = None
         if needed:
@@ -525,9 +529,13 @@ def _withdrawn(checkpoints: Checkpoints, unlanded: Unlanded) -> None:
     read from it (the review of the swept reads' fix: one whole replica of a refused save was read as the
     latest)."""
     place = epath.Path(checkpoints.local_path) / str(unlanded.step)
-    if (copy := _copy_at(place)) is None or copy.save != unlanded.save:
-        return
-    interrupts_let_within(standing(checkpoints, moving=True), place.rmtree)
+
+    def withdrawing() -> None:
+        # Read and deleted under the move's one hold: no writer puts another save there between.
+        if (copy := _copy_at(place)) is not None and copy.save == unlanded.save:
+            place.rmtree()
+
+    interrupts_let_within(standing(checkpoints, moving=True), withdrawing)
     if checkpoints._local_manager is not None:
         checkpoints._local_manager.reload()
 
