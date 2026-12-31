@@ -211,6 +211,7 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
              if given else given)
     env = {**os.environ, "XLA_FLAGS": flags, "PYTHONPATH": os.pathsep.join(py_paths)}
     env.pop("DEW_XLA_POLICY_APPLIED", None)
+    env.pop("DEW_XLA_POLICY_FLAGS", None)
     env.pop("JAX_PLATFORMS", None)
     env.pop("CUDA_VISIBLE_DEVICES", None)
     done = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True, env=env,
