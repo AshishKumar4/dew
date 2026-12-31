@@ -52,6 +52,7 @@ from dew.checkpoints._room import MARGIN, need
 from dew.checkpoints._step_records import selecting, step_header
 from dew.config import RunConfig, TrainerConfig
 from dew.data.dataset import Loader
+from dew.state import TrainState
 from dew.telemetry.records import CheckpointSkipped
 from dew.training import Layout, Trainer, TrainerAdvanced
 
@@ -521,14 +522,10 @@ def test_a_kept_read_of_one_run_keeps_its_lock_through_another_runs_save_and_wai
         checkpoints.close()
 
 
-def test_a_kept_read_lets_its_lock_go_to_a_save_landed_through_another_name_of_its_directory(tmp_path):
-    """A kept read of a run's local saves (`Checkpoints.standing`) through one name of this process's local
-    directory lists step 2, which another handle wrote, then another handle of the run, whose local directory
-    for this process is a symlink to the read's, saves step 3 and waits for it: the landing lets the read's
-    lock and listing go, the directory one by its device and inode whatever it is named, so the save is
-    published and the read lists the saves again and finds it (row 21616's review: a landing let go the
-    holds and listings of its own name alone, and a save through another name of the read's directory waited
-    on the read's lock)."""
+def _aliased(tmp_path) -> tuple[TrainState, Checkpoints, Checkpoints]:
+    """A trained state, and two handles of one run whose local directories for this process are one
+    directory by two names, the second a symlink to the first, which holds the state's step 2 another handle
+    wrote."""
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
         Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
     own = f"process{jax.process_index()}"
@@ -538,8 +535,20 @@ def test_a_kept_read_lets_its_lock_go_to_a_save_landed_through_another_name_of_i
     writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "a"), local_every=1)
     writer.save_local(2, state, None)
     writer.wait()
-    read = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "a"), local_every=1)
-    alias = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "b"), local_every=1)
+    writer.close()
+    return (state, Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "a"), local_every=1),
+            Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "b"), local_every=1))
+
+
+def test_a_kept_read_lets_its_lock_go_to_a_save_landed_through_another_name_of_its_directory(tmp_path):
+    """A kept read of a run's local saves (`Checkpoints.standing`) through one name of this process's local
+    directory lists step 2, which another handle wrote, then another handle of the run, whose local directory
+    for this process is a symlink to the read's, saves step 3 and waits for it: the landing lets the read's
+    lock and listing go, the directory one by its device and inode whatever it is named, so the save is
+    published and the read lists the saves again and finds it (row 21616's review: a landing let go the
+    holds and listings of its own name alone, and a save through another name of the read's directory waited
+    on the read's lock)."""
+    state, read, alias = _aliased(tmp_path)
     assert read.local_path != alias.local_path
     assert os.stat(read.local_path).st_ino == os.stat(alias.local_path).st_ino
     found = []
@@ -564,17 +573,7 @@ def test_a_kept_read_lets_its_lock_go_to_a_save_another_thread_submitted_through
     submission identified, a name the waiting thread never took it by, so the save is published and the read
     lists it (the review of row 21616's fix: a landing let go the holds the waiting thread had taken by the
     save's own name alone, here none, and waited on its writer for ever)."""
-    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
-        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
-    own = f"process{jax.process_index()}"
-    (tmp_path / "a" / own).mkdir(parents=True)
-    (tmp_path / "b").mkdir()
-    (tmp_path / "b" / own).symlink_to(tmp_path / "a" / own, target_is_directory=True)
-    writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "a"), local_every=1)
-    writer.save_local(2, state, None)
-    writer.wait()
-    read = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "a"), local_every=1)
-    alias = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "b"), local_every=1)
+    state, read, alias = _aliased(tmp_path)
     listed, submitted, found = threading.Event(), threading.Event(), []
 
     def around_a_save_submitted_elsewhere() -> None:
