@@ -155,12 +155,14 @@ def query_order(ids: jax.Array) -> jax.Array:
 
 def holds_keys(segment_ids: CrossDocuments) -> jax.Array:
     """Whether each query's document holds any key in its row, `[B, Q]`, whatever order the keys stand in, a
-    padding query (0) holding none: the spans' own reads (`attention_masks.key_spans`, `reads`), one
-    placement of the two sides' ids, each device reading its own rows and queries (row 21521)."""
-    from dew.nn.attention_masks import key_spans, reads
+    padding query (0) holding none: the documents' own spans (`attention_masks.key_spans`), one placement of
+    the two sides' ids (row 21521), each query's interval its document's first key to one past its last,
+    empty where it has none, so no read searches them again."""
+    from dew.nn.attention_masks import key_spans
 
     queries, keys = document_ids(segment_ids)
-    return reads(key_spans(queries.shape[1], keys.shape[1], False, None, segment_ids=segment_ids))
+    spans = key_spans(queries.shape[1], keys.shape[1], False, None, segment_ids=segment_ids)
+    return spans.end > spans.start
 
 
 def query_ranks(queries: jax.Array) -> jax.Array:
