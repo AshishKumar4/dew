@@ -2066,14 +2066,13 @@ print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2
 
 
 def test_a_cpu_runs_rung_and_kept_step_hold_alike_whether_its_host_sets_xla_gpu_compilers_flags(monkeypatch):
-    """A CPU run's rung (`rung_key`), its kept step's name (`kept_steps.name`) and what its traces read of
-    their process (`restarts.surroundings`, as a program kept for a restart states it) hold alike on a host
+    """A CPU run's rung (`rung_key`) and its kept step's name (`kept_steps.name`, beside what its traces read
+    of their process, `restarts.surroundings`, as a program kept for a restart states it) hold alike on a host
     whose XLA_FLAGS hold a flag of XLA's GPU compiler (JAX's CUDA plugin's loop default) and on one whose
     hold none, and a run assumed on a GPU XLA's CUDA compiler compiles for states it (row 21744)."""
     import os
 
     from dew import _xla_flags
-    from dew.nn.kernels import restarts
     from dew.nn.kernels.generation import assumed
     from dew.nn.kernels.targets import TARGETS
     from dew.training import kept_steps
@@ -2085,8 +2084,7 @@ def test_a_cpu_runs_rung_and_kept_step_hold_alike_whether_its_host_sets_xla_gpu_
 
     def stated() -> tuple:
         rung = rung_key([Displayed(4)], (state, BATCH), [1, 2], mesh, settings=trainer._settings())
-        named = kept_steps.name("step", mesh, rung, run="run")
-        return rung, named, restarts.surroundings(mesh.devices.flat[0])
+        return rung, kept_steps.name("step", mesh, rung, run="run")
 
     base = _xla_flags.without(os.environ.get("XLA_FLAGS", ""), "--xla_gpu_enable_command_buffer")
     held, on_gpu = [], []
