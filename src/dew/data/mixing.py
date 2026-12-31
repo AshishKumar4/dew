@@ -537,7 +537,7 @@ def _draws(state: Parts, *, scoped: bool = False, passes: bool = False) -> Parts
 
 
 def _unopened(kept: Mapping[str, object], current: Mapping[str, object], found: Mapping[str, object]
-              ) -> dict[str, object]:
+              ) -> Mapping[str, object]:
     """For a program's Grain step's stream `current`, rewound to `kept`, whose draws' counts are `found`
     (`_draws`): where a part holding some of them stands unopened in `kept` (`_gaps`), the counts the step's
     input held (`INPUT_DRAWS`), where it lies within that part, and whether a count above the input stood
@@ -556,23 +556,27 @@ def _unopened(kept: Mapping[str, object], current: Mapping[str, object], found: 
     return held
 
 
-def _handing(state: object, found: object) -> object:
+def _handing(state: Parts | None, found: Parts) -> Parts:
     """`found`, the counts `state`'s marks carry (`_draws`), with each program's Grain step's stream's
     input's beside its own (`INPUT_DRAWS`), which that stream, opened at its start (an elastic order's
     restart, `drawn_start`), hands its input as the input opens (the review of row 21691's fix: a lazy
     iterator's input under an elastic order opened at its first pass each pass)."""
     if isinstance(state, Mapping) and isinstance(found, Mapping):
-        held = {key: _handing(state.get(key), part) for key, part in found.items()}
+        held: dict[str, object] = {
+            key: _handing(part, counted) if isinstance(part := state.get(key), Mapping | list | tuple)
+            and isinstance(counted, Mapping | list | tuple) else counted for key, counted in found.items()}
         entry = _input_at(state, ()) if COUNTS_NATIVE_DRAWS in state else None
         if entry is not None and (counts := _draws(entry[1], passes=True)) is not None:
             held[INPUT_DRAWS] = counts
         return held
-    if isinstance(state, list | tuple) and isinstance(found, list | tuple) and len(state) == len(found):
-        return [_handing(each, part) for each, part in zip(state, found, strict=True)]
+    if isinstance(state, list | tuple) and not isinstance(found, Mapping) and len(state) == len(found):
+        return [_handing(each, counted) if isinstance(each, Mapping | list | tuple)
+                and isinstance(counted, Mapping | list | tuple) else counted
+                for each, counted in zip(state, found, strict=True)]
     return found
 
 
-def _gaps(kept: object, found: object, path: tuple[str | int, ...]) -> Iterator[tuple[str | int, ...]]:
+def _gaps(kept: Parts | None, found: Parts, path: tuple[str | int, ...]) -> Iterator[tuple[str | int, ...]]:
     """The places in `kept` that hold no part where `found` holds counts beneath them."""
     if isinstance(found, Mapping):
         for key, part in found.items():
@@ -582,42 +586,41 @@ def _gaps(kept: object, found: object, path: tuple[str | int, ...]) -> Iterator[
                     yield from _gaps(held, part, (*path, key))
                 else:
                     yield (*path, key)
-    elif isinstance(found, list | tuple) and isinstance(kept, list | tuple) and len(found) == len(kept):
+    elif isinstance(kept, list | tuple) and len(found) == len(kept):
         for index, (held, part) in enumerate(zip(kept, found, strict=True)):
-            yield from _gaps(held, part, (*path, index))
+            if isinstance(part, Mapping | list | tuple):
+                within = held if isinstance(held, Mapping | list | tuple) else None
+                yield from _gaps(within, part, (*path, index))
 
 
-def _input_at(state: object, path: tuple[str | int, ...]) -> tuple[tuple[str | int, ...], Mapping] | None:
+def _input_at(state: Parts, path: tuple[str | int, ...]) -> tuple[tuple[str | int, ...], Parts] | None:
     """The place and position of the first stream beneath `state` marked as a Grain step's input
     (`DRAWN_INPUT`)."""
-    if isinstance(state, Mapping):
-        if path and DRAWN_INPUT in state:
-            return path, state
-        parts = state.items()
-    elif isinstance(state, list | tuple):
-        parts = enumerate(state)
-    else:
-        return None
-    return next((found for key, part in parts if (found := _input_at(part, (*path, key))) is not None), None)
+    if isinstance(state, Mapping) and path and DRAWN_INPUT in state:
+        return path, state
+    parts = state.items() if isinstance(state, Mapping) else enumerate(state)
+    return next((found for key, part in parts if isinstance(part, Mapping | list | tuple)
+                 and (found := _input_at(part, (*path, key))) is not None), None)
 
 
-def _at(state: object, path: tuple[str | int, ...]) -> object:
+def _at(state: Parts, path: tuple[str | int, ...]) -> Parts | None:
     """The part of `state` at `path`."""
+    held: object = state
     for key in path:
-        state = state[key] if isinstance(state, Mapping | list | tuple) else None
-    return state
+        held = (held.get(key) if isinstance(held, Mapping) else held[key]
+                if isinstance(held, list | tuple) and isinstance(key, int) else None)
+    return held if isinstance(held, Mapping | list | tuple) else None
 
 
-def _above(counts: object, inner: tuple[str | int, ...]) -> bool:
+def _above(counts: Parts | None, inner: tuple[str | int, ...]) -> bool:
     """Whether `counts` holds a count outside the part at `inner` (the input's place within them)."""
-    if not inner:
+    if not inner or counts is None:
         return False
+    within = _at(counts, inner[:1])
     if isinstance(counts, Mapping):
-        return any(key != inner[0] for key in counts) or _above(counts.get(inner[0]), inner[1:])
-    if isinstance(counts, list | tuple):
-        return any(part is not None and index != inner[0] for index, part in enumerate(counts)) or (
-            isinstance(inner[0], int) and inner[0] < len(counts) and _above(counts[inner[0]], inner[1:]))
-    return False
+        return any(key != inner[0] for key in counts) or _above(within, inner[1:])
+    return any(part is not None and index != inner[0] for index, part in enumerate(counts)) or _above(
+        within, inner[1:])
 
 
 def drawn_start(position: Mapping[str, object], start: Callable[[], Mapping[str, object]]

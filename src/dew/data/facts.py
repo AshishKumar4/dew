@@ -236,7 +236,7 @@ def merge_facts(facts: Iterable[Mapping[str, object]], *,
     return {**shared, **({"slots": slots} if slots else {}), **merged_fields(facts)}
 
 
-def merged_fields(facts: Sequence[Mapping[str, object]]) -> dict[str, object]:
+def merged_fields(facts: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
     """The fields several stores or corpora read together hold, as every join of them states them (a chain
     join's `merge_facts`, a store join's `dew.data.sources.concatenate.Concatenate`): each field's shape
     where every one of them states it alike, and a field every one holds in no shape they all state alike

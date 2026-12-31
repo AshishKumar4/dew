@@ -307,18 +307,20 @@ def drawn_native(rows: pygrain.MapDataset | pygrain.IterDataset,
     the rule, `dew.data.plan.NATIVE_PASSES`), its input, opened afresh within it, draws on from the counts a
     rewind hands it (row 21691), and each of Grain's conversions of indexed rows within it reads them a pass
     at a time as Dew's own do (`passing`, row 21695)."""
-    counts = isinstance(rows, pygrain.IterDataset) and ruled("native_draws")
-    given = Drawn(rows, DRAWN_INPUT) if counts else rows
+    given: pygrain.MapDataset | pygrain.IterDataset = rows
+    if isinstance(rows, pygrain.IterDataset) and ruled("native_draws"):
+        given = Drawn(rows, DRAWN_INPUT)
     made = function(given.seed(seed))
     if isinstance(made, pygrain.IterDataset) and ruled("native_passes"):
         made = passing(made, given)
     if not isinstance(made, pygrain.IterDataset) or not ruled("native_draws"):
         return made
-    opened = isinstance(given, Drawn) and ruled("native_passes")
-    return Drawn(made, COUNTS_NATIVE_DRAWS, input=given if opened else None, name=name)
+    opened = given if isinstance(given, Drawn) and ruled("native_passes") else None
+    return Drawn(made, COUNTS_NATIVE_DRAWS, input=opened, name=name)
 
 
-def passing(made: pygrain.IterDataset, given: object) -> pygrain.IterDataset:
+def passing(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset
+            ) -> pygrain.IterDataset:
     """`made`, a program's Grain step's stream over `given`, each of Grain's conversions of indexed rows
     within it (`MapDataset.to_iter_dataset`) read a pass at a time as Dew's own are (`IndexedStream`, with the
     conversion's read options), so a random map over those rows draws each pass anew, as Grain's repeat of
@@ -334,7 +336,8 @@ def passing(made: pygrain.IterDataset, given: object) -> pygrain.IterDataset:
     if all(new is old for new, old in zip(rebuilt, parents, strict=True)):
         return made
     copied = copy.copy(made)
-    copied._parents = tuple(rebuilt)
+    # Grain's datasets hold their parents as `_parents`, which their `parents` and `_parent` read.
+    vars(copied)["_parents"] = tuple(rebuilt)
     return copied
 
 
