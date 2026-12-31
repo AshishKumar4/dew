@@ -373,7 +373,7 @@ def test_an_explicit_calls_documents_are_read_on_each_devices_own_rows_as_off_an
     key, value = (jnp.asarray(rng.normal(size=(rows, keys, heads, 16)), jnp.float32) for _ in range(2))
     places = np.arange(keys)
     key_documents = np.where(places < 40, 1, 2)
-    laid = PartitionSpec(*(name if name in axes else None for name in ("data", "sequence")))
+    laid = PartitionSpec("data" if "data" in axes else None, *(("sequence",) if "sequence" in axes else ()))
     whole = PartitionSpec()
     named = {"causal": True}
     if read.startswith("documents"):

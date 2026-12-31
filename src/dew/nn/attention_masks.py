@@ -163,9 +163,9 @@ class KeySpans:
     state formed: a walk reading its bounds by position takes them whole, so no XLA op forms them; `reads`,
     the most keys any query sees where its bits or its window state one (`KeyBits.reads`), which the
     launches' stated work takes as its bound (`dew._rime.composites.attention_surface`'s `reads`). Each
-    array's `sides` names its leading dimensions (`_query_plan`'s, read by `_on_shards`): the bounds' and
-    query ids' rows and queries, the key ids' rows (their keys and a head's whole), the packed words' rows
-    and queries, the lengths' rows."""
+    array's `sides` names its leading dimensions (`sharding.row_shards`' sides, read by `_on_shards`): the
+    bounds' and query ids' rows and queries, the key ids' rows (their keys and a head's whole), the packed
+    words' rows and queries, the lengths' rows."""
 
     start: jax.Array = dataclasses.field(metadata={"sides": ("rows", "queries")})
     end: jax.Array = dataclasses.field(metadata={"sides": ("rows", "queries")})
@@ -448,11 +448,12 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     start, end = jnp.zeros_like(index), jnp.full_like(index, keys)
     # Each query's document's first key and one past its last, which bound a block's keys; 0 for padding.
     floor, bound = start, end
-    query_ids, key_ids = (None, None) if segment_ids is None else _sides_laid(plan, document_ids(segment_ids))
+    laid_ids = None if segment_ids is None else _sides_laid(plan, document_ids(segment_ids))
+    query_ids, key_ids = (None, None) if laid_ids is None else laid_ids
     positions = None if positions is None else _sides_laid(plan, positions)
     order, run_lo, run_hi = _runs(query_ids, key_ids, batch, queries, keys, plan)
     present = run_hi > run_lo
-    if segment_ids is not None:
+    if laid_ids is not None:
         # A document's first and last keys in document order are its smallest and largest key index.
         first = jnp.where(present, _indexed(order, run_lo, 0), 0)
         last = jnp.where(present, _indexed(order, run_hi - 1, -1) + 1, 0)
@@ -464,7 +465,7 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
             # A cross call's query sits at its rank among its document's keys, counted from the
             # document's first key (`documents.aligned_places`): its document's keys those of its run in
             # document order, read off the laid ids as every bound here is.
-            place = first + run_hi - run_lo + query_ranks(query_ids).astype(jnp.int32)
+            place = first + run_hi - run_lo + query_ranks(laid_ids[0]).astype(jnp.int32)
     if slots is not None:
         place = _laid(plan, jnp.broadcast_to(jnp.asarray(slots, jnp.int32), (batch, queries)))
         end = jnp.where(place < 0, 0, end)
@@ -789,7 +790,7 @@ def _query_plan(named: list) -> jax.sharding.NamedSharding | None:
     """The one placement of a call's bounds `[B, Q]`: its rows and its queries as the arrays `named` (each
     beside the name of each of its dimensions, `rows`, `queries` or None) lie on an Explicit mesh
     (`mesh.named_partitions`: an axis the rows take the queries take no more), None off one. Where `spans`
-    lays each query's index, slot and documents, and every read of `KeySpans` its arrays (`_on_shards`)."""
+    lays each query's index, slot and documents."""
     from dew.mesh import named_partitions
 
     found = named_partitions(named, ("rows", "queries"))

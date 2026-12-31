@@ -72,6 +72,7 @@ from dew.mesh import (
     logical_spec,
     merged_partitions,
     mesh_axes,
+    named_partitions,
     row_axes,
     spec_axes,
     spec_partitions,
@@ -1399,28 +1400,24 @@ def _read_none(anchor, zero: jax.Array) -> jax.Array:
 def row_shards[R](local: Callable[..., R], *operands, whole: tuple = (),
                   sides: Sequence[tuple[str | None, ...]] | None = None,
                   out: tuple[str | None, ...] = ("rows",)) -> R:
-    """`local(*operands, *whole)`, a map of a call's rows each to a row of its own beside arrays every row reads
-    `whole`, on each shard of its rows, and of its queries, where an Explicit axis splits an operand's
+    """`local(*operands, *whole)`, a map of a call's rows each to a row of its own beside arrays every row
+    reads `whole`, on each shard of its rows, and of its queries, where an Explicit axis splits an operand's
     (`manual_map`): its sorts, searches, gathers, scatters and iotas then read their own rows' entries alone,
-    where JAX's Explicit types would ask each to place its operands alike. Each array leaf of `operands` names
-    its leading dimensions by `sides` (in leaf order: `"rows"`, `"queries"` or None each; every leaf's leading
-    dimension its rows where None), and the result its dimensions by `out`.
-
-    One placement holds every leaf (`_first_splits`): each name split as the first leaf to split its
-    dimension splits it, so leaves split unlike are laid at the first's and none is copied whole to every
-    device; every other dimension, and one of a single entry (a row every row shares), whole. A single row is
-    broadcast to the rows the others hold where `local` reads them (`_each_rows`), on a shard to its own rows
-    alone, never a copy of the call's. `whole` on every shard. Off an Explicit mesh, `local` of the operands
-    as they are, their single rows broadcast."""
+    where JAX's Explicit types would ask each to place its operands alike. Each array leaf of `operands`
+    names its leading dimensions by `sides` (in leaf order: `"rows"`, `"queries"` or None each; its leading
+    one its rows where None), the result its own by `out`. One placement holds every leaf, each name split as
+    the first leaf splitting it splits it (`mesh.named_partitions`' `first`), every other dimension, and one
+    of a single entry, whole; a single row broadcast to the rows the others hold within the map
+    (`_each_rows`), on a shard to its own alone, and `whole` on every shard."""
     leaves, tree = jax.tree.flatten(operands)
     leaves = [jnp.asarray(leaf) for leaf in leaves]
-    names = [(*side, *(None,) * (leaf.ndim - len(side))) for leaf, side in zip(
-        leaves, [("rows",)] * len(leaves) if sides is None else sides, strict=True)]
-    found = _first_splits(list(zip(leaves, names, strict=True)), ("rows", "queries"))
+    names = [(*side, *(None,) * (leaf.ndim - len(side)))
+             for leaf, side in zip(leaves, sides or [("rows",)] * len(leaves), strict=True)]
+    found = named_partitions(list(zip(leaves, names, strict=True)), ("rows", "queries"), first=True)
     if found is None:
         return local(*_each_rows(jax.tree.unflatten(tree, leaves)), *whole)
     mesh, splits = found
-    held = dict(zip(("rows", "queries"), splits, strict=True))
+    held: dict[str | None, MeshAxes] = dict(zip(("rows", "queries"), splits, strict=True))
     specs = [jax.sharding.PartitionSpec(*(None if size == 1 else held.get(name)
                                           for name, size in zip(dims, leaf.shape, strict=True)))
              for leaf, dims in zip(leaves, names, strict=True)]
@@ -1437,26 +1434,6 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = (),
         return manual_map(shard, (*specs, *(every,) * len(whole)),
                           jax.sharding.PartitionSpec(*(held.get(name) for name in out)))(
             *leaves, *(jax.sharding.reshard(each, jax.sharding.NamedSharding(mesh, every)) for each in whole))
-
-
-def _first_splits(named: list[tuple[jax.Array, tuple[str | None, ...]]], names: tuple[str, ...]
-                  ) -> tuple[jax.sharding.Mesh | jax.sharding.AbstractMesh, tuple[MeshAxes, ...]] | None:
-    """Where an Explicit mesh places any of `named` (each an array beside the name of each of its
-    dimensions), the mesh and the axes each of `names` is split over: the first array's split of a dimension
-    of that name, past the axes an earlier name took (`row_shards`); None off one."""
-    placed = [explicit_placement(jax.typeof(leaf)) for leaf, _ in named]
-    mesh = next((each.mesh for each in placed if each is not None), None)
-    if mesh is None:
-        return None
-    stood = [dict(zip(dims, spec_partitions(each.spec, leaf.ndim), strict=True))
-             for (leaf, dims), each in zip(named, placed, strict=True) if each is not None]
-    splits, used = [], set()
-    for name in names:
-        axes = next((axes for axes in (mesh_axes(each.get(name)) for each in stood)
-                     if axes and not used & set(axes)), ())
-        used |= set(axes)
-        splits.append(None if not axes else axes[0] if len(axes) == 1 else axes)
-    return mesh, tuple(splits)
 
 
 def _each_rows[Rowed](arrays: Rowed) -> Rowed:
