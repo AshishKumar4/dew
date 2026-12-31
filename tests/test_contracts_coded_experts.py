@@ -1207,8 +1207,8 @@ def test_a_coded_layer_declaring_a_dot_algorithm_computes_it(form):
     if form != 'fp8_128':
         assert _rows_coded(_coded_layer_traced(form)[0]) == 2
         assert _rows_coded(graph) == 0
-        refused = [route for route in routes if route.refusal is not None and route.refusal.code == 'precision']
-        assert refused, routes
+        said = [route.refusal.code for route in routes if route.refusal is not None]
+        assert 'precision' in said, routes
     dots = [each for each in equations(graph) if each.primitive.name in ('dot_general', 'ragged_dot_general')]
     stated = [each for each in dots if algorithm in jax.tree.leaves(each.params.get('precision'))]
     assert len(stated) >= 3, [each.params.get('precision') for each in dots]
