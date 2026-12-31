@@ -1643,6 +1643,29 @@ def test_keys_of_another_width_than_their_queries_are_refused_before_routing(ent
         jax.eval_shape(attended, query, key, value)
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_sequence_split_call_of_unlike_head_widths_is_refused_before_its_masks_or_route(monkeypatch):
+    """A causal call of 64-wide queries beside 32-wide keys over a two-way sequence axis is refused before it
+    plans its shards' visibility (`attention._sequence_sharded`) or a kernel for a materialized mask
+    (`kernel_for_materialized_mask`): the body's first read refuses it, as the dispatch's does a direct call
+    (row 21684)."""
+    from jax.sharding import AxisType
+
+    from dew.mesh import SEQUENCE_AXIS
+
+    planned = []
+    monkeypatch.setattr(attention, "_sequence_sharded", lambda *args, **kwargs: planned.append("visibility"))
+    monkeypatch.setattr(attention, "kernel_for_materialized_mask",
+                        lambda *args, **kwargs: planned.append("kernel"))
+    query = jax.ShapeDtypeStruct((1, 32, 4, 64), jnp.bfloat16)
+    narrow = jax.ShapeDtypeStruct((1, 32, 2, 32), jnp.bfloat16)
+    mesh = jax.make_mesh((2,), (SEQUENCE_AXIS,), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    with jax.set_mesh(mesh), pytest.raises(ValueError):
+        jax.eval_shape(lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, causal=True), query,
+                       narrow, narrow)
+    assert not planned, planned
+
+
 @pytest.mark.gpu
 @pytest.mark.generations("sm90")
 def test_a_cudnn_call_of_values_wider_than_its_queries_is_the_unpadded_attention():
