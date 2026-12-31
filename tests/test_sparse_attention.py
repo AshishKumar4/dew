@@ -1093,31 +1093,38 @@ def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_sha
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("layout", ["queries along sequence alone",
-                                    "rows along data, queries along sequence"])
+                                    "rows along data, queries along sequence",
+                                    "one row's entries along sequence"])
 def test_a_top_k_mask_of_scores_split_by_rows_and_queries_keeps_both_on_their_devices(layout):
     """`top_k_keys` of scores whose queries an Explicit sequence axis splits, alone or beside rows an Explicit
     data axis splits (row 21505), traced with no mesh set (its rows mapped by `sharding.row_shards`, every
     leading dimension named): each device searches its own rows and queries, the mask placed as the scores
-    are, the scores and the keep mask never gathered over the queries, and the unplaced call's bit for bit."""
+    are, the scores and the keep mask never gathered over the queries, and the unplaced call's bit for bit;
+    and one row of entries `[T]` the sequence axis splits, its k chosen among them all, never each shard's
+    own k as though its entries were rows."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import generation
     from dew.nn.sparse_selection import top_k_keys
 
     rng = np.random.default_rng(21481)
-    alone = layout.endswith("alone")
-    scores = rng.integers(-3, 4, (1 if alone else 2, 8, 160)).astype(np.float32) / 2
+    shape, spec = {"queries along sequence alone": ((1, 8, 160), (None, "sequence", None)),
+                   "rows along data, queries along sequence": ((2, 8, 160), ("data", "sequence", None)),
+                   "one row's entries along sequence": ((160,), ("sequence",))}[layout]
+    scores = rng.integers(-3, 4, shape).astype(np.float32) / 2
     keep = rng.random(scores.shape) < 0.6
-    axes = ("sequence",) if alone else ("data", "sequence")
+    axes = ("data", "sequence") if "data" in spec else ("sequence",)
     mesh = jax.make_mesh((2,) * len(axes), axes, (AxisType.Explicit,) * len(axes),
                          devices=jax.devices()[:2 ** len(axes)])
-    split = NamedSharding(mesh, PartitionSpec(None if alone else "data", "sequence", None))
+    split = NamedSharding(mesh, PartitionSpec(*spec))
     with generation.chosen(top_k="xla"):
         unplaced = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
         mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(jax.device_put(scores, split),
                                                          jax.device_put(keep, split))
     np.testing.assert_array_equal(np.asarray(mask), np.asarray(unplaced))
-    assert mask.sharding.is_equivalent_to(split, mask.ndim), mask.sharding
+    # The entries a row chooses among come whole to each device; its leading dimensions stay as they lie.
+    laid = split if len(shape) > 1 else NamedSharding(mesh, PartitionSpec())
+    assert mask.sharding.is_equivalent_to(laid, mask.ndim), mask.sharding
 
 
 @pytest.mark.mesh(devices=4)

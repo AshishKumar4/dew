@@ -495,6 +495,33 @@ def test_a_group_table_split_unlike_the_documents_is_read_at_the_spans_one_place
         assert got.sharding.is_equivalent_to(laid, got.ndim), got.sharding
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_calls_validity_by_query_head_keeps_its_heads_split_beside_its_laid_documents():
+    """A causal call's key validity by query head `[B, H, K]` on an Explicit mesh of data and tensor, its rows
+    split over data and its heads over tensor, beside documents whose rows data splits and a scalar key
+    length: the validity is laid at the spans' placement with its heads as they lie (no axis of the plan's),
+    so its mask by head (`visibility_mask`) keeps each head shard's own, and is the call's off any mesh."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(21503)
+    rows, heads, length = 4, 4, 16
+    documents = jnp.asarray(np.sort(rng.integers(1, 4, (rows, length)), axis=1), jnp.int32)
+    valid = jnp.asarray(rng.random((rows, heads, length)) < 0.8)
+
+    def read(documents, valid):
+        return attention_masks.visibility_mask(length, length, True, None, segment_ids=documents,
+                                               key_value_seq_lengths=jnp.int32(12), key_valid=valid)
+
+    alone = read(documents, valid)
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), (AxisType.Explicit,) * 2)
+    with jax.set_mesh(mesh):
+        found = jax.jit(read)(jax.device_put(documents, NamedSharding(mesh, PartitionSpec("data"))),
+                              jax.device_put(valid, NamedSharding(mesh, PartitionSpec("data", "tensor"))))
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(alone))
+    laid = NamedSharding(mesh, PartitionSpec("data", "tensor"))
+    assert found.sharding.is_equivalent_to(laid, found.ndim), found.sharding
+
+
 @pytest.mark.parametrize("narrowing", ["causal", "causal window of 2", "window of 3"])
 @pytest.mark.parametrize("read", ["key spans", "key spans over runs of every key", "the dense mask"])
 def test_a_cross_calls_document_keys_count_in_index_order_past_other_keys_between_them(read, narrowing):

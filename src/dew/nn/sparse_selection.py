@@ -22,7 +22,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew._rime import composites, rows_dispatch
 from dew._rime.composites.common import _take_optional
-from dew.mesh import logical_spec
+from dew.mesh import logical_spec, whole_along
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.attention_masks import spans as key_spans
 from dew.nn.derivative_kinds import KernelGlue
@@ -470,8 +470,10 @@ def top_k_chosen(scores, keep, top_k: int) -> jax.Array:
     held = functools.partial(_top_k_held, found=found, top_k=count)
     if not automatic_axes():
         # Each leading entry a row of its own: every leading dimension named, so a split of any (rows along
-        # data beside queries along sequence) keeps its entries on their devices, none gathered.
-        leading = ("rows", *(f"dimension {axis}" for axis in range(1, scores.ndim - 1)))
+        # data beside queries along sequence) keeps its entries on their devices, none gathered; the entries
+        # each chooses among whole wherever an axis splits them (`mesh.whole_along`), never taken as rows.
+        leading = tuple("rows" if axis == 0 else f"dimension {axis}" for axis in range(scores.ndim - 1))
+        scores, keep = (whole_along(x, scores.ndim - 1) for x in (scores, keep))
         return row_shards(held, scores, keep, sides=(leading, leading), out=leading)
     # A mesh's automatic axes active map the search on each shard of the rows (`sharding.rows_on_mesh`): as
     # the order keys formed of both operands lie (scores split by row beside a `keep` split by query, or

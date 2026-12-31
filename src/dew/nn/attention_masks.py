@@ -557,7 +557,7 @@ def _coordinates_laid(plan: jax.sharding.NamedSharding | None, lengths, starts, 
     alike (row 21503)."""
     lengths, starts = (_coordinate_laid(plan, x, ("rows",)) for x in (lengths, starts))
     groups = tuple(_coordinate_laid(plan, x, ("rows", None)) for x in (block_groups, image_groups))
-    valid = _coordinate_laid(plan, valid, ("rows", None, None))
+    valid = _coordinate_laid(plan, valid, ("rows", "heads", None))
     if isinstance(runs, KeyBits):
         runs = dataclasses.replace(runs, words=_coordinate_laid(plan, runs.words, ("rows", None, "queries")))
     elif runs is not None:
@@ -804,12 +804,13 @@ def _named_ids(segment_ids, key_value_seq_lengths, key_value_seq_starts, block_g
     """A call's visibility coordinates whose dimensions name its rows, each beside the name of each of its
     dimensions (`_query_plan`'s): `rows` its first, `queries` a query side's (slots, a pair's query places
     and documents, runs of keys and packed bits' words), None every other (a key's, a head's, a run's, a
-    word's): a row's lengths and starts, every id of rank two or more, and a run list of rank three its
-    queries' alone."""
+    word's): a row's lengths and starts of rank one (a scalar every row's), every id of rank two or more, and
+    a run list of rank three its queries' alone."""
     documents = tuple(segment_ids) if isinstance(segment_ids, CrossDocuments) else (None, segment_ids)
     pair = places if isinstance(places, tuple) else (None, places)
     named: list[tuple[jax.Array, tuple[str | None, ...]]] = [
-        (x, ("rows",)) for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
+        (x, ("rows",)) for x in (key_value_seq_lengths, key_value_seq_starts)
+        if x is not None and jnp.ndim(x) >= 1]
     named.extend((x, ("rows", side, *(None,) * (jnp.ndim(x) - 2)))
                  for x, side in ((documents[0], "queries"), (documents[1], None), (block_groups, None),
                                  (image_groups, None), (key_valid, None), (query_slots, "queries"),
@@ -848,10 +849,22 @@ def _query_plan(named: list) -> jax.sharding.NamedSharding | None:
 
 def _spec_on(plan: jax.sharding.NamedSharding, x, names: tuple) -> jax.sharding.PartitionSpec:
     """The spec of `x` at `plan` (`_query_plan`) by its dimensions' `names`: its rows and queries as the plan
-    splits them, every other dimension, and one of a single entry (a row every row shares), whole."""
+    splits them; a dimension of another name (a query head's) as it lies where its axes are none of the
+    plan's; every other dimension, and one of a single entry (a row every row shares), whole."""
     held = dict(zip(("rows", "queries"), spec_partitions(plan.spec, 2), strict=True))
-    return jax.sharding.PartitionSpec(*(None if size == 1 else held.get(name)
-                                        for name, size in zip(names, jnp.shape(x), strict=True)))
+    taken = {axis for axes in held.values() for axis in mesh_axes(axes)}
+    placed = explicit_placement(jax.typeof(x))
+    stood = spec_partitions(placed.spec, jnp.ndim(x)) if placed is not None else (None,) * jnp.ndim(x)
+
+    def entry(name, size: int, own):
+        if size == 1 or name is None:
+            return None
+        if name in held:
+            return held[name]
+        return own if not taken & set(mesh_axes(own)) else None
+
+    return jax.sharding.PartitionSpec(*(entry(name, size, own) for name, size, own
+                                        in zip(names, jnp.shape(x), stood, strict=True)))
 
 
 def _laid(plan: jax.sharding.NamedSharding | None, x: jax.Array,
@@ -867,8 +880,9 @@ def _laid(plan: jax.sharding.NamedSharding | None, x: jax.Array,
 def _coordinate_laid(plan: jax.sharding.NamedSharding | None, x, names: tuple[str | None, ...]):
     """A call's coordinate `x` (None for none) at `plan` (`_laid`), its dimensions named by the leading
     `names` its rank holds, as `_named_ids` names them: a row's lengths `("rows",)`, a key side
-    `("rows", None)`, runs of keys `("rows", "queries", None, None)`; one of fewer dimensions than its rows
-    and a second (a key side every row shares, `[K]`, a scalar length) as it is."""
+    `("rows", None)`, a key side by query head `("rows", "heads", None)` (the heads as they lie, `_spec_on`),
+    runs of keys `("rows", "queries", None, None)`; one of fewer dimensions than its rows and a second (a key
+    side every row shares, `[K]`, a scalar length) as it is."""
     if x is None:
         return None
     x = jnp.asarray(x)
