@@ -220,9 +220,13 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
         return x, jnp.asarray(probe_fact())
 
     x_in = jnp.ones((2,), jnp.float32)
+    answered = []
     with options.collecting() as collected:
         for value in (1, True, 1):
             state[0] = value
-            read(x_in)
-    assert len(collected) == 2, collected
-    assert sorted(str(executable(x_in)[1].dtype) for executable in collected.values()) == ["bool", "int32"]
+            answered.append(str(read(x_in)[1].dtype))
+    assert answered == ["int32", "bool", "int32"], answered
+    # Two executables compiled, none again for the third call: a recompile of the first's program would
+    # replace its entry, keyed by its digest, and stand live beside it.
+    assert len(collected) == 2 and len(collected.live) == 2, (collected, collected.live)
+    assert [str(executable(x_in)[1].dtype) for executable in collected.values()] == ["int32", "bool"]

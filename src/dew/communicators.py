@@ -61,6 +61,7 @@ from dew._devices import (
     gpu_name,
     gpu_place,
     nccl_version,
+    platform_env,
     pool_bound,
     write_share,
 )
@@ -266,8 +267,9 @@ def measured(configured: Mapping, *, measure: Callable[[Mapping], Needs]) -> Nee
 
 def needs_of(gpus: int | None = None) -> Needs | None:
     """This host's measurement (`measured`), measured by a child process where the cache holds none; None on a
-    host of fewer than two GPUs, or in a process that asks JAX for no GPU, where no communicator is made."""
-    named = _pool.named_platforms(os.environ.get("JAX_PLATFORMS"))
+    host of fewer than two GPUs, or in a process that asks JAX for no GPU, where no communicator is made: its
+    live platform selection (`platform_env`, JAX's `jax_platforms` past JAX_PLATFORMS; row 21716)."""
+    named = _pool.named_platforms(platform_env().get("JAX_PLATFORMS"))
     asks_no_gpu = bool(named) and not named & _pool.XLA_GPU_PLATFORMS
     count = len(local_gpus() or ()) if gpus is None else gpus
     if count < 2 or asks_no_gpu:
@@ -281,10 +283,12 @@ def _child(configured: Mapping) -> Needs:
     `NCCL_DEBUG` log on its stdout) reaches none of it, where a reply read from the child's stdout was
     refused for any line printed after it (row 6497's 2xH100 start)."""
     began = time.perf_counter()
-    # The child opens the GPUs this process's JAX selects (`local_gpus`), which JAX reads from no environment.
+    # The child opens the GPUs this process's JAX selects (`local_gpus`), which JAX reads from no environment,
+    # on the platforms it selects live (`platform_env`), which a child reads from its environment alone.
     selected = jax.config.read("jax_cuda_visible_devices")
+    platforms = platform_env().get("JAX_PLATFORMS") or ""
     try:
-        with Isolated({"XLA_PYTHON_CLIENT_PREALLOCATE": "false"}) as child:
+        with Isolated({"XLA_PYTHON_CLIENT_PREALLOCATE": "false", "JAX_PLATFORMS": platforms}) as child:
             written = child.call(measure, selected)
     except IsolatedFailure as failed:
         raise RuntimeError(f"measuring NCCL's communicators on this host's GPUs failed ({failed}), so no "
