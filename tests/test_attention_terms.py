@@ -275,35 +275,55 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime(extent
 
 @pytest.mark.parametrize("form", ["fast", "accurate"])
 def test_a_bf16_relative_bias_layer_decodes_through_its_band_as_its_prefixes_compute(form):
-    """Row 20922: a bf16 layer's relative bias decoded step by step through its band on Rime, the band bf16 in
-    the run's fast forms and fp32 in its accurate ones (`attention_rime.band_dtype`), computes each step as
-    the reference computes each whole prefix in the same forms, against their float64 truth."""
+    """Row 20922: a bf16 layer over a single-document cache (`KVCache(documents=False)`, whose steps read
+    their keys by a work list) decoded step by step on Rime's routes, interpreted off a GPU (each launch's
+    composite meaning, `generation_support.rime_routes`), takes the listed band, bf16 in the run's fast forms
+    and fp32 in its accurate ones (`attention_rime.band_dtype`), and computes each step as the reference
+    computes each whole prefix in the same forms, against their float64 truth."""
+    from generation_support import rime_routes
+
+    from dew.nn.kv_cache import KVCache
     from dew.nn.numerics import Numerics
 
     spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=24)
-    prefill, length = 37, 42
+    prefill, length, capacity = 37, 42, 2048
     layer = CausalSelfAttention(MixerContext(
-        emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=2048,
-        qk_norm=False, dtype=jnp.bfloat16), nope=True, relative_bias=spec)
-    params = _weights(layer, jax.ShapeDtypeStruct((ROWS, prefill, FEATURES), jnp.bfloat16))
+        emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=capacity,
+        qk_norm=False, dtype=jnp.bfloat16, kv_cache=KVCache(documents=False)), nope=True, relative_bias=spec)
+    prompt = jax.ShapeDtypeStruct((ROWS, prefill, FEATURES), jnp.bfloat16)
+    token = jax.ShapeDtypeStruct((ROWS, 1, FEATURES), jnp.bfloat16)
+    params = _weights(layer, prompt)
+    forms = Numerics(forms=form)
+
+    def step(variables, x):
+        return layer.apply(variables, x, MixerCall(decode=True), mutable=["cache"])
+
+    # The listed band taken: a step's band staged at the bias's extent in the form's dtype, no dense bias.
+    with rime_routes("sm90"), generation.chosen(attention="rime"), generation.run_precision(forms):
+        _, opened = jax.eval_shape(step, params, token)
+        _, wrote = jax.eval_shape(step, {**params, **opened}, prompt)
+        program = jax.make_jaxpr(step)({**params, **wrote}, token)
+    staged = {(var.aval.shape, var.aval.dtype) for eqn in equations(program.jaxpr) for var in eqn.outvars
+              if isinstance(var.aval, ShapedArray)}
+    band = jnp.dtype(jnp.bfloat16 if form == "fast" else jnp.float32)
+    assert ((ROWS, HEADS, 1, spec.extent), band) in staged, staged
+    assert not any(shape[-1:] == (capacity,) and len(shape) == 4 for shape, _ in staged), staged
 
     def draw(seed):
         rng = np.random.default_rng([0x20922, seed])
         return _draw_weights(rng, params), rng.normal(size=(ROWS, length, FEATURES)).astype(np.float32)
 
-    def formed(run):
-        def within(*arguments):
-            with generation.run_precision(Numerics(forms=form)):
-                return run(*arguments)
-        return within
-
     def decoded(variables, x):
-        return decode_through(layer, variables, x, prefill)[0]
+        with rime_routes("sm90"), generation.run_precision(forms):
+            return decode_through(layer, variables, x, prefill)[0]
+
+    def prefixes(variables, x):
+        with generation.run_precision(forms):
+            return prefixes_forward(layer, prefill)(variables, x)
 
     wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
-    assert_as_exact(attending("rime")(formed(jax.jit(decoded))),
-                    attending("reference")(formed(prefixes_forward(layer, prefill))),
-                    draw, f"a bf16 relative bias decoded through its band, {form}", seeds=SEEDS,
+    assert_as_exact(attending("rime")(jax.jit(decoded)), attending("reference")(prefixes), draw,
+                    f"a bf16 relative bias decoded through its band, {form}", seeds=SEEDS,
                     truth_fn=attending("reference")(jax.jit(wide.apply)))
 
 
