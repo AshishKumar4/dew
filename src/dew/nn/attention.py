@@ -320,8 +320,7 @@ def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
         # Masks and biases broadcast over [B, H, Q, K]; only the last two
         # dimensions grow, and a padded query row or key column sees nothing.
         def pad_tail(x, fill):
-            return jnp.pad(x, ((0, 0),) * (x.ndim - 2) + ((0, q_pad), (0, kv_pad)),
-                           constant_values=fill)
+            return jnp.pad(x, ((0, 0),) * (x.ndim - 2) + ((0, q_pad), (0, kv_pad)), constant_values=fill)
         mask = None if mask is None else pad_tail(mask, fill=False)
         bias = None if bias is None else pad_tail(bias, 0)
     kv_lengths = key_value_seq_lengths
@@ -898,8 +897,7 @@ def weighted_values(equation, weights, value, *, precision=None) -> jax.Array:
     split = [jax.typeof(value).sharding.spec, jax.typeof(weights).sharding.spec]
     keys_split = any(len(spec) > axis and spec[axis] is not None
                      for spec, axis in zip(split, (value.ndim - 3, weights.ndim - 1), strict=True))
-    if (value.dtype != jnp.float32 or keys <= VALUE_BLOCK or keys_split
-            or sums_in_float64(weights, value)):
+    if (value.dtype != jnp.float32 or keys <= VALUE_BLOCK or keys_split or sums_in_float64(weights, value)):
         return float32_einsum(equation, weights, value, precision=precision)
 
     def whole(weights, value):
@@ -1426,7 +1424,8 @@ def _scaled_dot_product_attention_body(
         scale_logits, mask_fill: float | None, route: Route | None, deciding: list[Route] | None,
         query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None,
         context_named: bool = False, key_sources: int | None = None):
-    value, in_key = _value_of(query, key, value)
+    _one_head_width_refused(query, key)
+    value, in_key = _value_of(key, value)
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
     # One form of the documents before any placement reads which side each lies on (`query_axes`).
@@ -1518,12 +1517,15 @@ def dispatched_route(query, key, value, **call) -> Route:
     return decided[0]
 
 
-def _value_of(query: jax.Array, key: jax.Array, value) -> tuple[jax.Array, bool]:
-    """A call's value as an array, and whether it was given as its keys' leading columns (`KeyColumns`):
-    then their slice, within the keys' width. Its queries and keys share one head width, which every route's
-    logits contract, refused before any routes (row 21627: a kernel's padding read a narrower key's zeros)."""
+def _one_head_width_refused(query: jax.Array, key: jax.Array) -> None:
+    """Every entry's first read (the body's, the dispatch's): queries and keys of two head widths refused."""
     if query.shape[-1] != key.shape[-1]:
         raise ValueError(f"queries and keys share a head width, not {query.shape[-1]} and {key.shape[-1]}")
+
+
+def _value_of(key: jax.Array, value) -> tuple[jax.Array, bool]:
+    """A call's value as an array, and whether it was given as its keys' leading columns (`KeyColumns`):
+    then their slice, within the keys' width."""
     if not isinstance(value, KeyColumns):
         return value, False
     if not 0 < value.width <= key.shape[-1]:
@@ -1697,10 +1699,8 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
 
         from dew._rime.composites.common import xla_passthrough
 
-        out = xla_passthrough(
-            lambda q, k, v, *vis: forward_differentiable(
-                folded, folded_reference, q, k, v, *vis, primal_alone=True),
-            query, key, value, *held)
+        out = xla_passthrough(lambda q, k, v, *vis: forward_differentiable(
+            folded, folded_reference, q, k, v, *vis, primal_alone=True), query, key, value, *held)
     elif implementation == 'xla':
         # Its softmax takes the textbook derivative y (g - sum(y g)) (`jax.softmax_custom_jvp`, which jax
         # ships off), exactly zero for a query that reads one key, as torch's and the reference path's.
@@ -1798,6 +1798,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     An eligible output hook runs in the kernel's epilogue. All other paths apply it once
     after attention, including a call with no tiles.
     """
+    _one_head_width_refused(query, key)
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
@@ -2006,8 +2007,7 @@ def _prologues_kept(query, key, prologues: tuple[Hook | None, Hook | None] | Non
         shared = all(extent == 1 for side in pair[1].sides
                      for axis, extent in zip(side.axes, jnp.shape(side.value), strict=True)
                      if axis == "heads")
-        keep = (resolved == 'rime' and fill is None and shared
-                and primal_alone(resolved) is None
+        keep = (resolved == 'rime' and fill is None and shared and primal_alone(resolved) is None
                 and not (_cache.FORWARD_MODE_ATTENTION.value and reverse_only(resolved)))
     if keep:
         return query, key, pair, in_key
@@ -2293,11 +2293,10 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
                and (block_groups is not None or image_groups is not None))
     case = AttentionCase(
         queries=q_len, keys=kv_len, rows=math.prod(query.shape[:-3]), heads=query.shape[-2],
-        kv_heads=key.shape[-2],
         head_dim=query.shape[-1], value_dim=(key if value is None else value).shape[-1],
         dtype=jnp.dtype(query.dtype), key_dtype=jnp.dtype(key.dtype),
         value_dtype=jnp.dtype((key if value is None else value).dtype),
-        causal=bool(causal), window=sliding_window,
+        kv_heads=key.shape[-2], causal=bool(causal), window=sliding_window,
         documents=None if segment_ids is None else 'cross' if cross else 'own',
         aligned=cross and (causal or sliding_window is not None), max_segments=max_segments,
         lengths=key_value_seq_lengths is not None, starts=key_value_seq_starts is not None,
