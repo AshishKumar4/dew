@@ -114,21 +114,28 @@ _CHECK_LOOP_POLICY_HOLD = (
 
 
 def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_applied: str, tmp_path) -> None:
-    """Verify non-CUDA children skip `+WHILE`, strip inherited Dew-tagged `+WHILE` from both `XLA_FLAGS` and
-    `_UNPARSED` (`flags_hold` after `import jax`), and preserve unmarked pins, later caller overrides, and the
-    flags of a child that replaced XLA_FLAGS under a parent's provenance (row 21664)."""
-    for override in (
-        {"JAX_PLATFORMS": "cpu"},
-        {"JAX_PLATFORMS": "rime_cuda,cpu"},
-        {"JAX_PLATFORMS": "tpu"},
-        {"CUDA_VISIBLE_DEVICES": ""},
-        {"CUDA_VISIBLE_DEVICES": "-1"},
+    """Verify a TPU's and Rime's children skip `+WHILE` and strip inherited Dew-tagged `+WHILE` from both
+    `XLA_FLAGS` and `_UNPARSED` (`flags_hold` after `import jax`), while a child opening the CPU alone or
+    seeing no GPU, which XLA's CUDA compiler may compile for (`compiles_cuda`), holds it and computes on the
+    CPU under it (row 21720); and preserve unmarked pins, later caller overrides, and the flags of a child
+    that replaced XLA_FLAGS under a parent's provenance (row 21664)."""
+    for override, compiles in (
+        ({"JAX_PLATFORMS": "cpu"}, True),
+        ({"JAX_PLATFORMS": "rime_cuda,cpu"}, False),
+        ({"JAX_PLATFORMS": "tpu"}, False),
+        ({"CUDA_VISIBLE_DEVICES": ""}, True),
+        ({"CUDA_VISIBLE_DEVICES": "-1"}, True),
     ):
         child = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True,
                                env={**env, **override}, cwd=ROOT, check=False)
         assert child.returncode == 0, (override, child.stderr)
         got = json.loads(child.stdout.strip().splitlines()[-1])
-        assert got[0] == applied and got[2] is None and got[3] is None, (override, got)
+        held = (want_applied, "+WHILE", None) if compiles else (applied, None, None)
+        assert (got[0], got[2], got[3]) == held, (override, got)
+    computed = subprocess.run([sys.executable, "-c", COMPUTED_ON_THE_CPU], capture_output=True, text=True,
+                              env={**env, "JAX_PLATFORMS": "cpu"}, cwd=ROOT, check=False)
+    assert computed.returncode == 0, computed.stderr
+    assert json.loads(computed.stdout.strip().splitlines()[-1]) == ["+WHILE", 6.0, "cpu"]
 
     def _run_hold(extra: dict[str, str]) -> list:
         child = subprocess.run([sys.executable, "-c", _CHECK_LOOP_POLICY_HOLD], capture_output=True,
@@ -136,16 +143,17 @@ def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_app
         assert child.returncode == 0, (extra, child.stderr)
         return json.loads(child.stdout.strip().splitlines()[-1])
 
-    for override in (
-        {"JAX_PLATFORMS": "tpu"},
-        {"JAX_PLATFORMS": "cpu"},
-        {"JAX_PLATFORMS": "rime_cuda,cpu"},
-        {"CUDA_VISIBLE_DEVICES": ""},
+    for override, compiles in (
+        ({"JAX_PLATFORMS": "tpu"}, False),
+        ({"JAX_PLATFORMS": "cpu"}, True),
+        ({"JAX_PLATFORMS": "rime_cuda,cpu"}, False),
+        ({"CUDA_VISIBLE_DEVICES": ""}, True),
     ):
         assert _run_hold({
             **override, "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE",
             **_inherited("--xla_gpu_enable_command_buffer=+WHILE"),
-        }) == [applied, None, None, False, False], override
+        }) == ([want_applied, "+WHILE", None, True, False] if compiles
+               else [applied, None, None, False, False]), override
     assert _run_hold({
         "JAX_PLATFORMS": "tpu", "XLA_FLAGS": "--xla_gpu_enable_command_buffer=+WHILE",
     }) == [applied, "+WHILE", "+WHILE", True, False]
@@ -176,6 +184,15 @@ def _check_cuda_loop_policy_children(env: dict[str, str], applied: str, want_app
             applied, "+WHILE", "+WHILE", True, False], (written, replaced)
 
 
+COMPUTED_ON_THE_CPU = (
+    "import json, dew, jax, jax.numpy as jnp; "
+    "from dew._devices import xla_flag; "
+    "print(json.dumps([xla_flag('xla_gpu_enable_command_buffer'), float(jnp.arange(4.0).sum()), "
+    "jax.default_backend()]))"
+)
+"""A fresh process importing Dew, computing on its backend, and telling the CUDA loop flag it holds."""
+
+
 def _inherited(written: str) -> dict[str, str]:
     """The provenance a parent's Dew passes its children of the CUDA loop default it appended to the flags it
     wrote, `written` (`dew._devices.APPLIED`, `POLICY_FLAGS`)."""
@@ -190,9 +207,10 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
     (`dew._devices.APPLIED`), which a program's compiler options may take over (`run_flag`); a run that named
     one before importing Dew, Dew's own value though it is, keeps it its own (the pin's confirm review: an
     identical flag a caller exported read as Dew's, and a program's options turned every YNNPACK fusion
-    off). CUDA graph loop capture (`+WHILE`) applies only when opening XLA CUDA (`opens_cuda`), records its
+    off). CUDA graph loop capture (`+WHILE`) applies wherever XLA's CUDA compiler may compile
+    (`compiles_cuda`: a CPU-only process too, which may compile for a GPU; row 21720), records its
     provenance in `APPLIED` so child processes distinguish it from an explicit pin, and stays off under
-    `JAX_PLATFORMS=cpu`, `rime_cuda,cpu`, or `tpu` (rows 21577, 21637, 21659)."""
+    `rime_cuda,cpu` or `tpu` (rows 21577, 21637, 21659)."""
     from dew._devices import cuda_plugin
 
     py_paths = [str(ROOT / "src")]
@@ -222,6 +240,49 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
         want_applied, named, loops, loops_run, *provider]
     if not given:
         _check_cuda_loop_policy_children(env, applied, want_applied, tmp_path)
+
+
+BUILT_FOR_AN_H100 = (
+    "import json, dew; "
+    "from dew.nn.kernels.generation import built_target; "
+    "from dew.training.ahead import BuildTarget; "
+    "print(json.dumps(list(BuildTarget.built(built_target('sm90'), 1).flags)))"
+)
+"""A fresh process importing Dew and telling the flags a build of its programs for an H100 states."""
+
+
+def test_a_step_compiled_ahead_on_a_cpu_host_states_the_flags_its_gpu_run_holds(tmp_path):
+    """A CUDA build's flags (`BuildTarget.built`, which its loader holds against its own) in a process opening
+    the CPU alone, as a step compiled ahead on a CPU host is, are a process opening XLA's CUDA backend's, the
+    run loading it: Dew's CUDA loop default among both (`compiles_cuda`), where the CPU host's build left it
+    out and the GPU's run refused the build (row 21720). A CPU's or a TPU's build states none of XLA's GPU
+    compiler's flags, which decide nothing its programs compute (`computation_flags`)."""
+    from dew._devices import cuda_plugin
+    from dew.training.ahead import computation_flags
+
+    py_paths = [str(ROOT / "src")]
+    if not cuda_plugin():
+        stub = tmp_path / "jax_plugins" / "xla_cuda12"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text("")
+        py_paths.append(str(tmp_path))
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("JAX_PLATFORMS", "CUDA_VISIBLE_DEVICES", "XLA_FLAGS")
+           and not key.startswith("DEW_XLA_POLICY_")}
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (*py_paths, os.environ.get("PYTHONPATH"))))
+
+    def built(**selection: str) -> list[str]:
+        child = subprocess.run([sys.executable, "-c", BUILT_FOR_AN_H100], capture_output=True, text=True,
+                               env={**env, **selection}, cwd=ROOT, check=False)
+        assert child.returncode == 0, (selection, child.stderr)
+        return json.loads(child.stdout.strip().splitlines()[-1])
+
+    on_the_cpu, on_the_gpu = built(JAX_PLATFORMS="cpu"), built()
+    assert on_the_cpu == on_the_gpu and "--xla_gpu_enable_command_buffer=+WHILE" in on_the_gpu, (
+        on_the_cpu, on_the_gpu)
+    precision = "--xla_allow_excess_precision=false"
+    plugin = f"{precision} --xla_gpu_enable_libnvjitlink=false --xla_gpu_enable_command_buffer=+WHILE"
+    assert computation_flags(plugin, gpu=False) == computation_flags(precision, gpu=False) == (precision,)
 
 
 DISPATCH = """

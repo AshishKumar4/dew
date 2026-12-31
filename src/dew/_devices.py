@@ -370,7 +370,7 @@ def backend_open() -> bool:
 def platform_env() -> Mapping[str, str]:
     """The process environment with `JAX_PLATFORMS` overlaid by JAX's live `jax_platforms` where JAX is
     imported (`jax.config.update("jax_platforms", ...)` past the environment): the one platform selection a
-    process's setup (`opens_cuda`, `opens_tpu`) and its validation (`refuse_cpu_only_jax`) read."""
+    process's setup (`compiles_cuda`, `opens_tpu`) and its validation (`refuse_cpu_only_jax`) read."""
     jax = sys.modules.get("jax")
     if jax is None or jax.config.jax_platforms == os.environ.get("JAX_PLATFORMS"):
         return os.environ
@@ -387,22 +387,27 @@ def opens_tpu() -> bool:
     return "tpu" in named if named else cloud_tpu_vm(os.environ)
 
 
-def opens_cuda() -> bool:
-    """Whether this process's JAX backend will open XLA's CUDA plugin: the CUDA plugin is installed, the
-    process is not opening a TPU (`opens_tpu`), and the live platform and visibility policy leaves XLA's CUDA
-    backend open (`runs_on_gpu(..., XLA_GPU_PLATFORMS)`)."""
-    return cuda_plugin() and not opens_tpu() and runs_on_gpu(platform_env(), XLA_GPU_PLATFORMS)
+def compiles_cuda() -> bool:
+    """Whether XLA's CUDA compiler may compile this process's programs: JAX's CUDA plugin is installed and the
+    process opens neither a TPU (`opens_tpu`) nor Rime's PJRT plugin (its live platforms naming one,
+    `platform_env`), whether it opens XLA's CUDA backend or the CPU alone, which compiles for compile-only
+    GPUs (a step compiled ahead on a CPU host for the GPU a run loads it on; row 21720)."""
+    named = named_platforms(platform_env().get("JAX_PLATFORMS"))
+    return cuda_plugin() and not opens_tpu() and named.isdisjoint(RIME_PLATFORMS)
 
 
 def graph_loops() -> None:
     """Have XLA's GPU compiler run a while loop as a CUDA command buffer's node (`WHILE` beside XLA's default
-    kinds) when opening XLA's CUDA backend (`opens_cuda`), unless the run named the kinds: outside one, each
-    trip's predicate is read back to the host before the next trip launches, the GPU idle meanwhile
-    (row 15421, row 21577). Records provenance in `APPLIED` so child processes distinguish Dew's default from
-    an explicit user pin and strip inherited Dew defaults when settling a non-CUDA environment (row 21659)."""
+    kinds) wherever it may compile the process's programs (`compiles_cuda`), unless the run named the kinds:
+    outside one, each trip's predicate is read back to the host before the next trip launches, the GPU idle
+    meanwhile (row 15421, row 21577). XLA reads its flags once a process, so a CPU process compiling a step
+    ahead for a GPU compiles it as the GPU's run does, both holding the flag (row 21720); XLA's CPU compiler
+    reads none of it. Records provenance in `APPLIED` so child processes distinguish Dew's default from an
+    explicit user pin and strip inherited Dew defaults when settling a TPU's or Rime's environment
+    (row 21659)."""
     if backend_open():
         return
-    if opens_cuda():
+    if compiles_cuda():
         _apply_policy(_CUDA_POLICY)
     else:
         _strip_policy(_CUDA_POLICY)

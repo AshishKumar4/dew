@@ -727,7 +727,7 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
     return {
         "version": 1,
         "program": digest,
-        "xla_flags": " ".join(computation_flags()),
+        "xla_flags": " ".join(computation_flags(gpu=capability(target.generation) is not None)),
         "topology": topology_record,
         "autotune": autotune_digest(found),
         "links": link_records,
@@ -745,6 +745,9 @@ PHASE_FLAGS = (*DUMP_FLAGS, "--xla_gpu_load_autotune_results",
                "--xla_gpu_require_complete_aot_autotune_results", "--xla_gpu_per_fusion_autotune_cache_dir")
 """XLA_FLAGS of one phase's own (where a run dumps, what a build loads), which compute nothing a program
 does."""
+GPU_FLAGS = "--xla_gpu_"
+"""The prefix of XLA's GPU compiler's flags, which no other device's program reads (`computation_flags`)."""
+
 HOST_FLAGS = ("--xla_force_host_platform_device_count",)
 """XLA_FLAGS of a process's own host, which size its CPU client and compute nothing a program compiled in it
 does, its own devices compared apart (`BuildTarget`): JAX's compilation cache leaves them out of its key
@@ -752,15 +755,17 @@ too (jax/_src/cache_key.py, `xla_flags_to_exclude_from_cache_key`). A GPU tier p
 and its run the GPUs it holds, each its host devices (tests/lane_environment.py)."""
 
 
-def computation_flags(flags: str | None = None) -> tuple[str, ...]:
-    """The XLA flags, `XLA_FLAGS` by default, that decide what a program computes (Dew's rounding and
-    division, dew/__init__.py, among them): every one but a phase's own (`PHASE_FLAGS`) and its host's
-    (`HOST_FLAGS`), in their order, as XLA reads a flag given twice by its last value; text XLA reads past
-    them, which states nothing (a flags file's comment), none of them."""
+def computation_flags(flags: str | None = None, *, gpu: bool = True) -> tuple[str, ...]:
+    """The XLA flags, `XLA_FLAGS` by default, that decide what a program of a GPU (`gpu`) or of another
+    device computes (Dew's rounding and division, dew/__init__.py, among them): every one but a phase's own
+    (`PHASE_FLAGS`) and its host's (`HOST_FLAGS`), and for another device's none of XLA's GPU compiler's
+    (`GPU_FLAGS`), which decide nothing it computes, so its build holds alike on a host with JAX's CUDA
+    plugin and one without (row 21720); in their order, as XLA reads a flag given twice by its last value;
+    text XLA reads past them, which states nothing (a flags file's comment), none of them."""
     given = os.environ.get("XLA_FLAGS", "") if flags is None else flags
+    apart = (*PHASE_FLAGS, *HOST_FLAGS) if gpu else (*PHASE_FLAGS, *HOST_FLAGS, GPU_FLAGS)
     # Each flag read whole as XLA reads it (`dew._xla_flags`): a quoted dump path naming a flag is no flag.
-    return tuple(span for name, span in _xla_flags.spans(given)
-                 if name and not name.startswith((*PHASE_FLAGS, *HOST_FLAGS)))
+    return tuple(span for name, span in _xla_flags.spans(given) if name and not name.startswith(apart))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -855,7 +860,7 @@ class BuildTarget:
                              "a verifiable libtpu library on disk")
         return BuildTarget(target.generation, target.multiprocessors, devices,
                            importlib.metadata.version("jax"), importlib.metadata.version("jaxlib"),
-                           computation_flags(), platform.machine(), memory,
+                           computation_flags(gpu=cuda or rime is not None), platform.machine(), memory,
                            plugin=rime if rime is not None else plugin_builds() if cuda else "",
                            libraries=cuda_libraries() if cuda and rime is None else (),
                            topology=None if topology is None else topology_digest(topology), chips=chips,
