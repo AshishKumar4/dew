@@ -368,12 +368,18 @@ def test_decision_case_with_muon_and_loop_measures_and_compiles_ahead_through_th
     assert expected_flops > plain_flops
 
     ahead_dir = tmp_path / "ahead"
-    split = dataclasses.replace(roundtripped, mesh={"fsdp": 2})
+    split = dataclasses.replace(roundtripped, mesh={"fsdp": 2}, device_order=[1, 0])
     prepare = tool.BenchmarkConfig(cases=[split], dtype="float32", attention="xla", devices=2,
                                    compile_ahead=str(ahead_dir), generation="sm90", capacity_gib=80)
     assert tool.main(prepare) == []
     assert [path.name for path in ahead_dir.iterdir()] == [tool.ahead_name(split)]
-    assert AheadOfTime.load(ahead_dir / tool.ahead_name(split)).devices == 2
+    assert AheadOfTime.load(ahead_dir / tool.ahead_name(split)).executable.device_ids == (1, 0)
+    # A run on other devices refuses the step it is handed, never compiling its own in its place.
+    with pytest.raises(ValueError):
+        tool.measure(split, dataclasses.replace(prepare, compile_ahead=None, ahead=str(ahead_dir),
+                                                warmup=1, steps=1))
+    with pytest.raises(ValueError):
+        models.ahead_of(split, "sm90", 80 << 30, 2, "rime-cuda")
 
 
 def test_decision_measure_reports_actual_batch_geometry_and_refuses_media_or_conflicting_packing(

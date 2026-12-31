@@ -25,7 +25,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from dew import _cache, _keys
-from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
+from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, cuda_platform, is_gpu
 from dew._records import scoped
 from dew.nn.kernels.targets import (
     TARGETS,
@@ -586,7 +586,8 @@ def compile_only_gpus(generation: str, count: int = 1, memory: int | None = None
     stated = built_target(generation, multiprocessors).multiprocessors
     if count % hosts:
         raise ValueError(f"{count} GPUs are no whole count on each of {hosts} hosts")
-    devices = _compile_only_gpus(generation, count, memory, stated, held, device_kind, hosts, platform)
+    devices = _compile_only_gpus(generation, count, memory, stated, held, device_kind, hosts,
+                                 cuda_platform(platform))
     if memory is not None:
         STATED_GPUS.update(dict.fromkeys(devices, StatedGpu(memory, held)))
     return devices

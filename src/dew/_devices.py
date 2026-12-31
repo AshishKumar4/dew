@@ -157,6 +157,13 @@ CUDA_LOWERINGS = ('cuda', *RIME_PLATFORMS)
 plugin's (`rime_cuda`), which compile the same programs (`on_cuda`)."""
 
 
+def cuda_platform(name: str) -> str:
+    """`name`, one of `CUDA_LOWERINGS`; another is refused, never compiled for as XLA's CUDA backend."""
+    if name not in CUDA_LOWERINGS:
+        raise ValueError(f"a GPU's step compiles for one of {CUDA_LOWERINGS}, not {name!r}")
+    return name
+
+
 def cuda_lowering() -> str:
     """The platform of `CUDA_LOWERINGS` a step lowered for a GPU this process need not have is lowered for
     (`dew lower`'s check, `dew.training._candidates.lowered_for`): Rime's PJRT plugin's where it is this

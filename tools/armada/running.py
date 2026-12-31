@@ -378,8 +378,8 @@ class Finished(NamedTuple):
     """The data files it opened (`watched`), None where its group outlived the kill."""
     wrote: Set[str] = frozenset()
     """The checkout's files it wrote (`watched.changed`)."""
-    ended: float = 0.0
-    """When it ended, before what is read, stopped and removed after it."""
+    ended: float | None = None
+    """When it ended, before what is read, stopped and removed after it; None where no kill ended it."""
     evidence: Mapping[str, Any] = MappingProxyType({})
     """What a red row of it says of its evidence (`watched_pytest`)."""
 
@@ -481,10 +481,12 @@ def _say(message: str) -> None:
 
 
 def _run_group(command: list[str], environment: Mapping[str, str], deadline: float, grace: float,
-               pid: Path | None, spy: Path, console: _Console) -> tuple[int, str, bool, str, bool, float]:
+               pid: Path | None, spy: Path, console: _Console
+               ) -> tuple[int, str, bool, str, bool, float | None]:
     """Run and reap a pytest group: its exit, output, whether it passed `deadline`, how it stood then, whether
-    any of it outlived the kill, and when pytest itself ended, whatever it left running. Retain its pipe for
-    the artifact even when pytest captures nothing."""
+    any of it outlived the kill, and when pytest itself ended, whatever it left running and however long its
+    stop took, None where no kill ended it. Retain its pipe for the artifact even when pytest captures
+    nothing."""
     done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
                                  env=dict(environment))
     if pid is None:
@@ -493,10 +495,18 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
     finished, signal_end = os.pipe()
     reader = threading.Thread(target=console.relay, args=(done.stdout, finished))
     reader.start()
-    expired, dump, spent, ended = False, "", 0.0, 0.0
+    ended: list[float] = []
+
+    def leader_ended() -> None:
+        with contextlib.suppress(ChildProcessError):  # Reaped as it ended.
+            os.waitid(os.P_PID, done.pid, os.WEXITED | os.WNOWAIT)
+        ended.append(time.time())
+
+    watcher = threading.Thread(target=leader_ended, daemon=True)
+    watcher.start()
+    expired, dump, spent = False, "", 0.0
     try:
         done.wait(deadline)
-        ended = time.time()
     except subprocess.TimeoutExpired:
         # pytest as it stands at its deadline, before the interrupt below: its threads' activity, every
         # thread's stack and the host it stood on (`stalls.stood`), read within its grace, so a stalled
@@ -509,7 +519,8 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
         try:
             left = ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
                                         interrupt=signal.SIGINT, settle=ci.SETTLE)
-            ended = ended or time.time()
+            if done.returncode is not None:
+                watcher.join()
         finally:
             os.close(signal_end)
             reader.join()
@@ -519,7 +530,8 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
         message = f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL"
         dump += f"\n{message}"
         console.say(message)
-    return done.returncode, console.output.decode(errors="replace"), expired, dump, bool(left), ended
+    return (done.returncode, console.output.decode(errors="replace"), expired, dump, bool(left),
+            ended[0] if done.returncode is not None else None)
 
 
 def evidence_name(python: str, tests: list[str], group: str) -> str:
@@ -889,7 +901,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     **cause, **ci.asked(site), **ci.stopped(site)})
     _record_and_flush(
         python, rows, ran, out, log, common, network, began_in, recording,
-        (opened, set(wrote), written), ended, publish_by,
+        (opened, set(wrote), written), time.time() if ended is None else ended, publish_by,
         held_class, on_local_verdict,
     )
     return 0

@@ -306,7 +306,11 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
         writers.append(os.open(f"/proc/{process.pid}/fd/2", os.O_WRONLY))
         return process
 
+    stop, stopped = ci.child_groups.stop, []
     monkeypatch.setattr(ci.child_groups, "start", inherited)
+    monkeypatch.setattr(ci.child_groups, "stop",
+                        lambda *group, **how: (stop(*group, **how), stopped.append(time.time()))[0])
+    asked = time.time()
     try:
         ran = ci.watched_pytest(
             hanging, dict(os.environ), 1.0, ci.session.GRACE, marker, "3.12", "streamed", time.monotonic())
@@ -315,6 +319,8 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
             os.close(writer)
     [path] = ran.evidence["artifacts"]
     assert ran.expired and report in (tmp_path / "artifacts" / path).read_text()
+    # It ended when it did, past its deadline, and not once its group was seen gone.
+    assert asked + 1 < ran.ended < stopped[0]
 
 
 def test_a_launcher_that_stops_reading_cannot_hold_pytest_past_its_deadline(ci, tmp_path):
