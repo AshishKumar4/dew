@@ -198,7 +198,7 @@ def run_named(named: str, trust: tuple[str, ...]) -> RunConfig:
     """The run `named` names: a Python file's `run` (a run config or a function returning one), under
     the file's own name where it names none, or a `run.json`. What trains is what the record reads
     back as, so its run.json trains the same run; a chain the record cannot describe trains as Python
-    built it, and its run.json says why it can't be rebuilt (`RunConfig.unrecorded`)."""
+    built it, and its run.json says why it can't be rebuilt (`RunConfig._unrecorded_chains`)."""
     from dew.config import RunConfig
     from dew.registry import import_trusted
 
@@ -218,7 +218,7 @@ def run_named(named: str, trust: tuple[str, ...]) -> RunConfig:
         raise TypeError(f"{named}'s run is {built!r}, not a run config")
     if built.trainer.name is None:
         built = dataclasses.replace(built, trainer=dataclasses.replace(built.trainer, name=path.stem))
-    return built if built.unrecorded() else RunConfig.read(built.record(), trust=(*trust, path.stem))
+    return built if built._unrecorded_chains() else RunConfig.read(built.record(), trust=(*trust, path.stem))
 
 
 def run_held(named: str, trust: tuple[str, ...]) -> RunConfig:

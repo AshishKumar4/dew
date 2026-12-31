@@ -698,6 +698,30 @@ def _pytreedef_synthetic(tree, at: str, entry: _Entry) -> _rime.StatedNode:
     return _rime.StatedNode(_NK.TREE_NODE, b"", children)
 
 
+def _bound_in_module(source: types.ModuleType, parts: tuple[str, ...],
+                     function: types.FunctionType) -> bool:
+    """Whether `source` still binds `function` at `parts` (`qualname.split('.')`)."""
+    if len(parts) == 1:
+        return source.__dict__.get(parts[0]) is function
+    held: object = source
+    for part in parts:
+        held = getattr(held, part, None)
+    return held is function
+
+
+def live_function_module(function: types.FunctionType) -> types.ModuleType | None:
+    """Return the live defining module in `sys.modules` if `function` is still bound at its module qualname
+    (non-local, non-`__main__`), else None so reloaded or rebound functions never reuse stale cached keys."""
+    module, qualname = function.__module__, function.__qualname__
+    if (not isinstance(module, str) or not isinstance(qualname, str)
+            or module == "__main__" or "<locals>" in qualname):
+        return None
+    source = sys.modules.get(module)
+    if source is None or not _bound_in_module(source, tuple(qualname.split(".")), function):
+        return None
+    return source
+
+
 @jax_util.weakref_lru_cache(maxsize=4096, trace_context_in_key=False)
 def _named_function_entry(
     function: types.FunctionType,
@@ -707,18 +731,13 @@ def _named_function_entry(
     to the defining module and verifies the live module binding on every read so reloads or monkeypatches
     never retain old modules or serve stale leaves."""
     module, qualname, _ = identity
-    if module == "__main__" or "<locals>" in qualname or module not in sys.modules:
-        return None
     if _walked(module):
         return None
-    source = sys.modules[module]
-    parts = tuple(qualname.split("."))
-    held = source
-    for part in parts:
-        held = getattr(held, part, None)
-    if held is not function or not _has_coded_source(module):
+    source = live_function_module(function)
+    if source is None or not _has_coded_source(module):
         return None
-    return weakref.ref(source), parts, _rime.StatedLeaf(_NK.NAMED, f"{module}\0{qualname}".encode())
+    return (weakref.ref(source), tuple(qualname.split(".")),
+            _rime.StatedLeaf(_NK.NAMED, f"{module}\0{qualname}".encode()))
 
 
 def _custom_rule_node(wrapped_rule: tuple[str, Mapping], cur_at: str, entry: _Entry) -> _rime.StatedNode:
@@ -741,16 +760,9 @@ def _function_ask(cur: types.FunctionType, cur_at: str, entry: _Entry
         if cached_fn is not None:
             source_ref, parts, leaf = cached_fn
             source = source_ref()
-            if source is not None and sys.modules.get(module) is source:
-                if len(parts) == 1:
-                    if source.__dict__.get(parts[0]) is cur:
-                        return leaf
-                else:
-                    held = source
-                    for part in parts:
-                        held = getattr(held, part, None)
-                    if held is cur:
-                        return leaf
+            if (source is not None and sys.modules.get(module) is source
+                    and _bound_in_module(source, parts, cur)):
+                return leaf
     if _walked(module):
         return _walked_code(cur, cur_at, entry)
     if (wrapped_rule := _wrapping(cur, cur_at)) is not None:

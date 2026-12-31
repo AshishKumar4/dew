@@ -649,21 +649,36 @@ def test_a_trainer_reads_numerics_at_the_compute_its_model_states():
         assert trainer.initial_state().scale is not None
 
 
-def test_numerics_over_a_backbone_and_a_head_stating_none_run_as_given_and_keep_each_modules_storage():
+def test_numerics_over_a_backbone_and_a_head_stating_none_run_as_given_and_store_what_they_draw():
     """A backbone stating float32 compute and bfloat16 storage beside a head stating no compute (a decision
     objective's), so no one compute is established over them: the programs run under the numerics as given
     (as a run config's checkpoints record its precision), the loss scaled at the compute the stating backbone
-    states, float32 under `16-mixed` (none), and each module keeps the storage it draws in under float32
-    parameters, the backbone's bfloat16 and the head's float32 (`numerics_read`)."""
+    states, float32 under `16-mixed` (none), and every fresh parameter stored as the numerics state, float32,
+    the backbone's own bfloat16 among them, as where its compute is established (`numerics_read`)."""
     numerics = Numerics(DTYPE_PRESETS["16-mixed"])
     objective = _decided(nn.Dense(1, dtype=jnp.float32, param_dtype=jnp.bfloat16), numerics_reader([])(None))
     trainer = Trainer(objective, optax.sgd(.1), key=jax.random.key(0), numerics=numerics)
     assert trainer.numerics == numerics and not trainer.dynamic_scale
     state = trainer.initial_state()
     assert state.scale is None
-    params = state.variables["params"]
-    assert {leaf.dtype for leaf in jax.tree.leaves(params["model"])} == {jnp.dtype(jnp.bfloat16)}
-    assert {leaf.dtype for leaf in jax.tree.leaves(params["head"])} == {jnp.dtype(jnp.float32)}
+    assert {leaf.dtype for leaf in jax.tree.leaves(state.variables["params"])} == {jnp.dtype(jnp.float32)}
+
+
+def test_a_compute_named_by_an_alias_is_read_as_its_dtype():
+    """Numerics naming their compute by an alias (`'f4'`) of the dtype the model states compute in it named
+    as JAX names it, float32, which a checkpoint records; and numerics a trainer runs as given, alias and
+    all, resume a checkpoint recording the dtype canonically (`numerics_differs`): both name one dtype."""
+    from dew.registry import to_record
+    from dew.training.distributed import trainer_scope
+    from dew.training.startup import numerics_differs
+
+    aliased, read = Numerics(Dtypes(compute="f4")), numerics_reader([])
+    stated = Trainer(Fitted(read(jnp.float32)), optax.sgd(.1), key=jax.random.key(0), numerics=aliased)
+    assert stated.numerics.dtypes.compute == "float32"
+    given = Trainer(Fitted(read(None)), optax.sgd(.1), key=jax.random.key(0), numerics=aliased)
+    recorded = to_record(Numerics(Dtypes(compute="float32")), Numerics)
+    with trainer_scope(given):
+        assert numerics_differs({"numerics": recorded}) == []
 
 
 def _decided(backbone: nn.Module, head: nn.Module, held=None) -> Objective:
@@ -736,6 +751,46 @@ def test_a_run_records_dtypes_resolve_its_numerics_where_its_modules_establish_n
                         _stated=Stated("float32", stored=True))) == (wide, wide)
     assert kept(Trainer(stored, optax.sgd(.1), key=jax.random.key(0), numerics=true)) == (
         half_width, half_width)
+
+
+def test_a_resume_narrowing_a_decoders_masters_is_refused_and_one_storing_them_as_trained_resumes(tmp_path):
+    """A decoder trained in float32 masters under bf16-true, as a run config's record keeps them (`Stated`, a
+    storage its numerics never state), its layers stacked into a run as it trains and saved layer by layer,
+    every other parameter saved in bfloat16: a trainer handed those numerics alone stores them all in
+    bfloat16, and its resume, which would narrow the layers' masters as it read them, is refused past the
+    stages' layers (`_refuse_narrowed`); the run's own reading resumes them exactly as saved, the rest
+    widened whole."""
+    from test_host_training import decoder, tokens
+
+    from dew.objectives.lm import LMObjective
+    from dew.training.run_numerics import Stated
+
+    objective = LMObjective(decoder(), 8, head_chunks=1)
+    checkpoints, true = Checkpoints(str(tmp_path / "run")), Numerics(DTYPE_PRESETS["bf16-true"])
+
+    def built(stated: Stated | None = None) -> Trainer:
+        return Trainer(objective, optax.sgd(.1), key=jax.random.key(0), numerics=true,
+                       checkpoints=checkpoints, _stated=stated)
+
+    def outside(path, leaf):
+        # A layer's masters as trained, every other parameter narrow: only the layers' would narrow.
+        return leaf if "layers" in jax.tree_util.keystr(path) else leaf.astype(jnp.bfloat16)
+
+    kept = Stated("float32", stored=True)
+    trainer = built(kept)
+    state, _, _ = trainer.place()
+    batch = tokens()
+    state, *_ = trainer.compile(state, batch)(state, batch)
+    assert {leaf.dtype for leaf in jax.tree.leaves(state.variables["params"])} == {jnp.dtype(jnp.float32)}
+    params = jax.tree_util.tree_map_with_path(outside, state.variables["params"])
+    checkpoints.save(1, dataclasses.replace(state, variables={**state.variables, "params": params}))
+    checkpoints.wait()
+    with pytest.raises(ValueError):
+        built().place()
+    resumed, _, _ = built(kept).place()
+    assert int(resumed.step) == 1
+    widened = jax.tree.map(lambda leaf: leaf.astype(jnp.float32), params)
+    compare(resumed.variables["params"], widened, exact=True)
 
 
 @pytest.mark.parametrize("decay", [0.5, 0.999, 0.9999])

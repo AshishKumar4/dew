@@ -22,7 +22,9 @@ from orbax.checkpoint.checkpoint_managers import preservation_policy as preserva
 
 from dew._coordination import agreed
 from dew._files import write_atomically
-from dew._records import record
+from dew._interrupts import interrupts_let
+from dew._records import duration, record
+from dew.checkpoints._payloads import _NEEDS, MODEL, PROFILES, RESUME
 from dew.checkpoints._room import landed, maintained
 from dew.checkpoints._step_records import PROGRESS_FIELDS
 
@@ -97,30 +99,128 @@ def published_records(checkpoints: Checkpoints, steps: Iterable[int], *, opened:
     return records
 
 
+class RankedSteps(preservation.PreservationPolicy):
+    """Plan the readers of each save (the run's retention, by its `Keep` and the scores its saves and their
+    late evaluations published). Orbax retains the steps and `Checkpoints._project` keeps the items they
+    read."""
+
+    def __init__(self, checkpoints):
+        self.checkpoints = checkpoints
+
+    def should_preserve(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo], *,
+                        context: preservation.PreservationContext) -> Sequence[bool]:
+        held = self.plan(checkpoints, context)
+        self.checkpoints._plan = (max(checkpoint.step for checkpoint in checkpoints), held) if held else None
+        deleting = self.checkpoints._deleting
+        # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
+        # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
+        # it dispatches the save's write, so what the deletion failed on waits for the run's next join.
+        deletion, cut = (None, frozenset()) if deleting is None else deleting
+        if deletion is not None and any(not held[checkpoint.step] and checkpoint.step in cut
+                                        for checkpoint in checkpoints):
+            interrupts_let(deletion.ended.wait)
+        self.checkpoints._planned = checkpoints, context
+        return [bool(held[checkpoint.step]) for checkpoint in checkpoints]
+
+    def plan(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
+             context: preservation.PreservationContext) -> dict[int, frozenset[str]]:
+        """Plan each step's items using the same scores for rankings and predicates, setting nothing: the
+        caller installs it (`_plan`) once every process has it (`dew.checkpoints._published`)."""
+        from dew.checkpoints import _kept  # Which builds this module's own plan.
+
+        owner, keep = self.checkpoints, self.checkpoints.keep
+        records = published_records(owner, [checkpoint.step for checkpoint in checkpoints])
+
+        def custom(step: int) -> dict:
+            return records[step][1] if step in records else owner._custom(step)
+
+        checkpoints = [Retained(checkpoint.step, records[checkpoint.step][0], checkpoint.time)
+                       if checkpoint.step in records else checkpoint for checkpoint in checkpoints]
+        ordered = sorted(checkpoints, key=lambda checkpoint: checkpoint.step)
+        roles: dict[int, set[str]] = {checkpoint.step: set() for checkpoint in ordered}
+
+        def chosen(steps, policy, role):
+            for checkpoint, kept in zip(steps, policy.should_preserve(steps, context=context), strict=True):
+                if kept:
+                    roles[checkpoint.step].add(role)
+
+        kept_whole = MODEL if keep.weights_only else RESUME
+        available = {step: owner._roles_held(step) for step in roles}
+        if keep.latest:
+            for role in (RESUME, MODEL):
+                held_by = [checkpoint for checkpoint in ordered if role in available[checkpoint.step]]
+                chosen(held_by, preservation.LatestN(n=keep.latest), role)
+        if keep.every:
+            chosen(ordered, preservation.EveryNSteps(interval_steps=keep.every), kept_whole)
+        ranks = {key for checkpoint in checkpoints for key in checkpoint.metrics or {}
+                 if key.startswith('checkpoint/rank/')}
+        for rank in ranks:
+            name = rank.removeprefix('checkpoint/rank/')
+            scored = sorted(
+                (checkpoint for checkpoint in checkpoints
+                 if rank in (checkpoint.metrics or {})
+                 and owner._rank_active((custom(checkpoint.step).get('rankings') or {}).get(name))),
+                key=lambda checkpoint: -checkpoint.step,
+            )
+            if not scored:
+                continue
+            best = preservation.BestN(
+                get_metric_fn=lambda metrics, rank=rank: metrics[rank], reverse=True,
+                n=owner._rank_limits.get(name, 1))
+            for checkpoint, kept in zip(scored, best.should_preserve(scored, context=context), strict=True):
+                if kept:
+                    rule = (custom(checkpoint.step).get('rankings') or {}).get(name) or {}
+                    roles[checkpoint.step].add(MODEL if rule.get('weights_only') else RESUME)
+        previous = None
+        interval = duration(keep.interval) if isinstance(keep.interval, str) else keep.interval
+        # Orbax's EveryNSeconds takes whole seconds; Keep.interval is a timedelta, kept exact here.
+        for checkpoint in ordered:
+            if interval and (previous is None or checkpoint.time - previous >= interval):
+                roles[checkpoint.step].add(kept_whole)
+                previous = checkpoint.time
+            if keep.where:
+                # The program's own predicate: whatever it raises is its, never storage's (`_room.attempted`).
+                owner._program = True
+                try:
+                    selected = keep.where(_kept(checkpoint.step, checkpoint.metrics or {},
+                                                custom(checkpoint.step), owner._payloads(checkpoint.step)))
+                except KeyError:
+                    selected = False
+                owner._program = False
+                if selected:
+                    roles[checkpoint.step].add(kept_whole)
+            if checkpoint.step in owner._profile_snapshots:
+                roles[checkpoint.step].add(PROFILES)
+            if checkpoint.step == owner._provisional:
+                roles[checkpoint.step].add(RESUME)
+        return {step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
+                for step, held in roles.items()}
+
+
 def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, float],
                      rankings: Sequence[Ranking], control: Mapping[str, object] | None = None) -> None:
     """`Checkpoints.scored`: `metrics` with the scores of the `rankings` that score them, their rules
     held for the run's retention (`Checkpoints._ranked`), and the run's `control` as their evaluation left
     it (its stop rule's count), naming the committed save they score, written by
     process 0 once `step`'s save has landed, agreed by every process; then the run's retention decided
-    again with them (`_RankedSteps.plan`, over the steps Orbax retained) and the run cut to it, the
+    again with them (`RankedSteps.plan`, over the steps Orbax retained) and the run cut to it, the
     step no longer held whole for them (`Checkpoints.save`'s `provisional`). With no
     `metrics`, the step's provisional hold alone ends, where it is held so."""
-    from dew.checkpoints import _RankedSteps
-
     provisional = checkpoints._provisional == step
     if not metrics and not provisional:
         return
     landed(checkpoints)
     skipped = step in checkpoints._lacking
     if metrics and not skipped:
+        # The scores' check, the program's own, changing nothing: a ranking turned refused on every process.
+        scores = dict(metrics)
+        rules = agreed("a late score's rankings", lambda: checkpoints._ranked(rankings, scores, held=False))
+
         def prepared() -> dict:
-            # Each process's read of the step's record and its check of the scores, changing nothing.
+            # Each process's read of the step's record, changing nothing.
             persistent = checkpoints._open()
             if step not in checkpoints._committed:
                 checkpoints._cache_step(step, persistent)
-            scores = dict(metrics)
-            rules = checkpoints._ranked(rankings, scores, held=False)
             return {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
                     "save": checkpoints._committed[step].custom.get("save"),
                     **({} if control is None else {"control": dict(control)})}
@@ -134,14 +234,14 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         # Prepared on every process in one agreement, published by process 0 in a second once all have, and
         # its rankings held for the run's retention once that has passed on every one, so a read one process
         # fails publishes nothing and changes no process's state (the review of row 21655's fix: process 0
-        # published scores its peer failed to read for). One its storage fails anywhere is said, the step's
-        # scores unpublished and the run going on; a refusal of the scores (a ranking turned) is raised on
-        # every process.
+        # published scores its peer failed to read for). Its reads and its write are storage's alone, its
+        # store reopened, a bucket's transport among it: one failing anywhere is said, the step's scores
+        # unpublished and the run going on (row 21747: a transport's failure, no `OSError`, ended the run).
         try:
             late = agreed("a late score prepared", prepared)
             agreed("published scores", lambda: written(late))
         except Exception as failed:
-            maintained(checkpoints, "a late score's publication", failed, seam=False)
+            maintained(checkpoints, "a late score's publication", failed)
         else:
             checkpoints._ranked(rankings, dict(metrics))
     if provisional:
@@ -162,7 +262,7 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         candidates, context = inventory
         kept = [save for save in candidates if save.step in active]
         newest = max((save.step for save in kept), default=None)
-        return inventory, None if newest is None else (newest, _RankedSteps(checkpoints).plan(kept, context))
+        return inventory, None if newest is None else (newest, RankedSteps(checkpoints).plan(kept, context))
 
     # Inventoried and planned on every process in one agreement, installed only once it has passed on every
     # one: whatever ends it anywhere, a failure or an interrupt, leaves every process the plan it held, so
@@ -174,7 +274,7 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
     try:
         checkpoints._planned, checkpoints._plan = agreed("the run's retention planned anew", planned)
     except Exception as failed:
-        maintained(checkpoints, "the run's retention planned with its late scores", failed, seam=False,
+        maintained(checkpoints, "the run's retention planned with its late scores", failed,
                    program=checkpoints._program)
     checkpoints._metadata = None
     checkpoints.wait()

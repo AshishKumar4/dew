@@ -113,6 +113,7 @@ from ..short_conv_site import ShortConvSite
 
 if TYPE_CHECKING:
     from .causal_transformer import CausalTransformer
+    from .layer_plan import LayerSpec
 
 
 @dataclasses.dataclass(frozen=True)
@@ -624,6 +625,19 @@ class BlockWiring:
                              "parallel residual's and an nGPT step's joins take no factor")
 
 
+def _expand_residuals(names: Sequence[str]) -> tuple[str, ...]:
+    """Normalize residual names so legacy aggregate `Residual.DELTA_PROJ` expands to both
+    `(Residual.DELTA_IN_PROJ, Residual.DELTA_OUT_PROJ)` in order without duplicates."""
+    expanded: list[str] = []
+    for name in names:
+        members = ((Residual.DELTA_IN_PROJ, Residual.DELTA_OUT_PROJ)
+                   if name == Residual.DELTA_PROJ else (name,))
+        for residual in members:
+            if residual not in expanded:
+                expanded.append(residual)
+    return tuple(expanded)
+
+
 @dataclasses.dataclass(frozen=True)
 class RematPolicy:
     """What a recomputed block keeps for its backward pass, and where it keeps it.
@@ -668,9 +682,9 @@ class RematPolicy:
     Off the ladder (`decoder_recompute.standing`)."""
 
     def __post_init__(self):
-        object.__setattr__(self, 'save', tuple(self.save))
-        object.__setattr__(self, 'offload', tuple(self.offload))
-        object.__setattr__(self, 'recompute', tuple(self.recompute))
+        object.__setattr__(self, 'save', _expand_residuals(self.save))
+        object.__setattr__(self, 'offload', _expand_residuals(self.offload))
+        object.__setattr__(self, 'recompute', _expand_residuals(self.recompute))
         if not isinstance(self.spanned_local, bool):
             raise TypeError(f"spanned_local is a bool, got {self.spanned_local!r}")
         if not isinstance(self.spanned_offload, bool):
@@ -755,6 +769,31 @@ def span_forward() -> contextlib.AbstractContextManager[None]:
     return scoped(_SPAN_FORWARD, value=True)
 
 
+def in_span_forward() -> bool:
+    """Whether a block is currently tracing inside an active `spanned.spanned_run` sub-block forward."""
+    return _SPAN_FORWARD.get()
+
+
+_MOE_BODY_WEIGHT = 4
+_UNROLL_WORK_LIMIT = 4
+
+
+def scan_unroll(specs: Sequence["LayerSpec"], iterations: int, *, allow_in_span: bool = False) -> int:
+    """Unroll factor (`iterations` or `1`) for a device-resident CUDA training scan over `specs`
+    (`decoder_stack._scanned_run`, `spanned.spanned_run`). Unrolls only on CUDA targets when total unrolled
+    body work (`iterations * sum(4 if spec.routed else 1 for spec in specs)`) stays within
+    `_UNROLL_WORK_LIMIT`, keeping wide periodic runs, routed MoE spans, TPU/CPU traces, and inner scans
+    inside an active spanned sub-block (`in_span_forward`) rolled."""
+    from dew.nn.kernels import generation
+
+    if iterations <= 1 or (not allow_in_span and in_span_forward()):
+        return 1
+    if generation.capability(generation.device_generation()) is None:
+        return 1
+    body_work = sum(_MOE_BODY_WEIGHT if spec.routed else 1 for spec in specs)
+    return iterations if 0 < iterations * body_work <= _UNROLL_WORK_LIMIT else 1
+
+
 _DELTA_PROJ_SAVES = (Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, *MLP_RESIDUALS)
 
 _STRENGTH_START = math.log(REFERENCE_START / (1 - REFERENCE_START))
@@ -766,8 +805,9 @@ keep after the norms' outputs, each recipe's names in the order its name records
 def _offloaded(base: RematPolicy, *names: str) -> RematPolicy:
     """`base` holding `names` in pinned host memory in place of the device: moved from its saves to its
     offloads, in the order given, every other field its own (`REMAT_POLICIES`' host presets)."""
-    return dataclasses.replace(base, save=tuple(name for name in base.save if name not in names),
-                               offload=(*base.offload, *names))
+    moved = _expand_residuals(names)
+    return dataclasses.replace(base, save=tuple(name for name in base.save if name not in moved),
+                               offload=(*base.offload, *moved))
 
 
 _CONTEXT_MEMORY = RematPolicy(save=(
@@ -795,6 +835,7 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'minimal_with_delta_proj_scan_and_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, *_DELTA_PROJ_SAVES)),
     'minimal_with_scan_and_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.SCAN, Residual.CONV,
                                                      *MLP_RESIDUALS)),
+    'minimal_with_scan': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.SCAN, *MLP_RESIDUALS)),
     'minimal_with_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.CONV, *MLP_RESIDUALS)),
     'minimal': _MINIMAL,
     'minimal_with_context': _MINIMAL_WITH_CONTEXT,
@@ -809,6 +850,19 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
         Residual.GATE_PROJ, Residual.UP_PROJ),
     'save_dot_except_mlp': RematPolicy(save=ATTENTION_RESIDUALS),
     'save_dot_with_context_except_mlp': RematPolicy(save=ATTENTION_CONTEXT_RESIDUALS),
+    'save_dot_with_context_except_mlpwi': RematPolicy(save=(
+        *ATTENTION_CONTEXT_RESIDUALS, Residual.DOWN_PROJ)),
+    'save_dot_with_context_conv_except_mlpwi': RematPolicy(save=(
+        *ATTENTION_CONTEXT_RESIDUALS, Residual.CONV, Residual.DOWN_PROJ)),
+    'save_dot_with_context_mixer_normed_except_mlpwi': RematPolicy(save=(
+        *ATTENTION_CONTEXT_RESIDUALS, Residual.MIXER_NORMED, Residual.DOWN_PROJ)),
+    'save_dot_with_context_delta_proj_scan_conv_except_mlpwi': RematPolicy(save=(
+        *ATTENTION_CONTEXT_RESIDUALS, Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV,
+        Residual.DOWN_PROJ)),
+    'save_dot_with_context_delta_in_proj_scan_except_mlpwi': RematPolicy(save=(
+        *ATTENTION_CONTEXT_RESIDUALS, Residual.DELTA_IN_PROJ, Residual.SCAN, Residual.DOWN_PROJ)),
+    'save_dot_with_scan_except_mlpwi': RematPolicy(save=(
+        *ATTENTION_RESIDUALS, Residual.SCAN, Residual.DOWN_PROJ)),
     'save_dot_except_mlpwi': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.DOWN_PROJ)),
     'save_qkv_proj': RematPolicy(save=QKV_RESIDUALS),
     'save_out_proj': RematPolicy(save=(Residual.O_PROJ,)),

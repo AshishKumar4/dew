@@ -112,7 +112,7 @@ from dew.training.profiling import ProfileReport, ProfileWindow
 from dew.training.quantization import quantize_trunk
 from dew.training.rollout import Rollout
 from dew.training.targets import AheadTarget, LowerFor
-from dew.training.tracker import LocalTracker, Tracker, Trackers, WandbTracker
+from dew.training.tracker import RunJournal, Tracker, Trackers, WandbTracker
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -270,9 +270,9 @@ def partitioned(groups: Sequence[ParamGroup]) -> tuple[tuple[str, tuple[str, ...
     return tuple((group.name, group.patterns, group.bounds is not None) for group in groups)
 
 
-def _local_tracker(directory: str, name: str):
+def _local_tracker(directory: str, name: str) -> RunJournal:
     """Return the journal of a run, kept where its local records are (`local_records`)."""
-    return LocalTracker(local_records(directory, name, "tracking"))
+    return RunJournal(local_records(directory, name, "tracking"))
 
 
 def _closed(tracker, primary: BaseException | None,
@@ -955,7 +955,7 @@ class RunConfig:
         """
         return {**self._fields_record(), **{name: _chain_record(getattr(self, name)) for name in CHAINS}}
 
-    def unrecorded(self) -> list[str]:
+    def _unrecorded_chains(self) -> list[str]:
         """Why each of the run's chains is not recorded, none where its record can rebuild them all:
         a run built in Python with a step the record cannot describe trains as built, and its
         run.json, which says why, refuses to rebuild it."""
@@ -1147,18 +1147,10 @@ class RunConfig:
         return type(self)._from_saved({name: value for name, value in named[1].items() if name not in CHAINS})
 
     @staticmethod
-    def _saved_record(directory: str, timing: Callable[[], str | None] | None = None
-                      ) -> Mapping[str, object] | None:
-        """The record of the saved run in its checkpoints' `directory` (`run_record`), its memory's residual
-        reads stating no timing, as a record written before the timing was recorded holds them, read at the
-        one `timing` gives (its step's stored tables, `Checkpoints.memory_timing`; row 17554); None where none
-        was saved."""
-        saved = epath.Path(directory) / RUN_FILE
-        return RunConfig._read_record(saved.read_text(), timing) if saved.exists() else None
-
-    @staticmethod
     def _read_record(text: str, timing: Callable[[], str | None] | None = None) -> Mapping[str, object]:
-        """The saved run's record `text` holds (`_saved_record`)."""
+        """The saved run's record `text` holds (`run_record`), its memory's residual reads stating no timing,
+        as a record written before the timing was recorded holds them, read at the one `timing` gives (its
+        step's stored tables, `Checkpoints.memory_timing`; row 17554)."""
         return run_record(_memory_timed(json.loads(text), timing))
 
     @classmethod
@@ -1311,7 +1303,7 @@ class RunConfig:
         `paths` names) at the value the saved run it resumes under its name recorded, and its data plan
         version this Dew's (`PLAN_VERSION`), where it resumes no run that recorded one or, relaxed
         (`TrainerConfig.data_resume`), one that recorded another: the one place a run's version is resolved,
-        on each path a run trains by (`prepare`, and `readied`, which a run trained in Python reaches
+        on each path a run trains by (`prepare`, and `_readied`, which a run trained in Python reaches
         alone), before its data compiles or its record is written; and, resolving every field (no
         `paths`), as `prepare` does before it builds them, each class it names, its model's and its
         objective's, with every argument it leaves unstated as the saved run recorded it
@@ -1324,7 +1316,7 @@ class RunConfig:
         unset = [path for path in built if _holds(self, path) and _recorded_at(self, path) is None]
         run = self
         # The classes' defaults are resolved where the run builds its objective and model from them
-        # (`prepare`, every field), never where they are built already (`readied`'s data plan version).
+        # (`prepare`, every field), never where they are built already (`_readied`'s data plan version).
         defaulting = paths is None
         if (unset or defaulting) and trainer.name is not None and trainer.resume != "never":
             saved, run = trainer.read_resume(trainer.name, lambda read: (
@@ -1446,7 +1438,7 @@ class RunConfig:
         the run counts them (`trainer.examples`), or to its epochs' passes over its source examples where its
         read has no record count, so its length is read off the loader this returns; its loading workers sized
         for the run's length, its horizon's steps, epochs or tokens (`dew.data.Loading.resolved`)."""
-        # At the version `resumed` resolves (itself where `prepare` or `readied` resolved it; a run built
+        # At the version `resumed` resolves (itself where `prepare` or `_readied` resolved it; a run built
         # alone, `build_run`, resolves it here), which it always states.
         planned = self.resumed(("data_plan_version",)).data_plan_version
         assert planned is not None
@@ -1457,9 +1449,9 @@ class RunConfig:
                       resume=trainer.data_resume,
                       examples=trainer.examples, epochs=trainer.epochs,
                       steps=trainer.steps, tokens=trainer.tokens,
-                      count_passes=self.reads_passes())
+                      count_passes=self._reads_passes())
 
-    def reads_passes(self) -> bool:
+    def _reads_passes(self) -> bool:
         """Whether a cadence of the run reads its data's passes (`epoch`, or the default `passes`): its
         evaluation's, its checkpoints' or a split's (`Suite.every`), which a run bounded otherwise than in
         epochs or examples counts (`dew.data.compile`'s `count_passes`); a run whose cadences read none
@@ -1655,7 +1647,7 @@ class RunConfig:
         return dataclasses.replace(self, objective=dataclasses.replace(
             stated, defaults={**stated.defaults, **resolved}))
 
-    def check_process(self) -> None:
+    def _check_process(self) -> None:
         """Refuse to train in a process that does not carry the run's process options
         (`dew.training.runtime.unprepared`): `run()` and `dew train` set them up before JAX opens a
         backend (`prepare_process`), and a run trained after `prepare()` in a process nothing set up
@@ -1684,7 +1676,7 @@ class RunConfig:
             return "the objective draws no preview: it names no samples, or a budget of no new tokens"
         return objective.preview_refusal()
 
-    def readied(self, objective: Objective[Loss, Effects], dataset: Dataset | Loader,
+    def _readied(self, objective: Objective[Loss, Effects], dataset: Dataset | Loader,
                 validation: Dataset | Mapping[str, Dataset | Split] | None, metrics: Sequence[Metric],
                 name: str) -> tuple[Self, Loader, Mapping[str, Split] | None, Mapping[str, EvalSuite] | None,
                                     int | None]:
@@ -1693,11 +1685,10 @@ class RunConfig:
         splits with it, the suites they score (`suites`), sized and ramped (`TrainerConfig.resolved`), with
         its steps; its trunk quantized where it asks; its record naming the run's directory and its
         optimizer's groups (`grouped`)."""
-        self.check_process()
+        self._check_process()
         # Its data plan version resolved before its data compiles and its record is written, a run trained
-        # in Python reaching `readied` alone, as the run it trains under `name` reads it (train 589's
-        # review); a loader compiled already reads as every version this Dew reads does
-        # (`dew.data.plan.read_by`).
+        # in Python reaching `_readied` alone, as the run it trains under `name` reads it; a loader compiled
+        # already reads as every version this Dew reads does (`dew.data.plan.read_by`).
         named = dataclasses.replace(self, trainer=dataclasses.replace(self.trainer, name=name))
         run = named.resumed(("data_plan_version",))
         dataset, held = run.compiled(objective.data(), dataset, validation)
@@ -1758,7 +1749,8 @@ class RunConfig:
                summary: Mapping[str, object] | None,
                validation: Dataset | Mapping[str, Dataset | Split] | None,
                after: Callable[[TrainState, str], None] | None, lowering: LowerTarget | None) -> TrainState:
-        self, dataset, validation, suites, steps = self.readied(objective, dataset, validation, metrics, name)
+        self, dataset, validation, suites, steps = self._readied(
+            objective, dataset, validation, metrics, name)
         trainer = self.trainer
         if dataset.plan is not None:
             summary = {**(summary or {}), "data_plan": dataset.plan.record()}
@@ -1885,12 +1877,12 @@ class RunConfig:
                validation: Dataset | Mapping[str, Dataset | Split] | None = None) -> dict[str, float]:
         """The run's inspection of one sampled update over the batch its first step takes
         (`dew.training.inspected`, `first_step_batch`), the run readied as `train` readies it
-        (`readied`) and its trainer built as `train` builds it, from the checkpoints its directory `name`
+        (`_readied`) and its trainer built as `train` builds it, from the checkpoints its directory `name`
         holds, their latest, else its start, with no tracker: what `inspected` returns."""
         from dew.training import inspected
         from dew.training.ahead import first_step_batch
 
-        run, loader, _, _, steps = self.readied(objective, dataset, validation, (), name)
+        run, loader, _, _, steps = self._readied(objective, dataset, validation, (), name)
         held = epath.Path(run.trainer.directory(name)).is_dir()
 
         def viewing(read: ResumeRead) -> dict[str, float]:
@@ -2050,10 +2042,10 @@ class RunConfig:
                                **resources) -> "Trainer[LossT, EffectsT]":
         """The run's trainer over `mesh`: how it steps, every numeric choice its `TrainerConfig`
         holds (key, layout, update, fit policy, numerics, kernel tuning), and the
-        `resources` its mode adds (checkpoints, tracker, profile, a lowering or a step compiled
-        ahead), so a run that trains and one that compiles ahead build the one trainer. The trainer is
-        the training package's lazy export (`dew.training`), read where a run trains or compiles
-        ahead, so a config read alone reads none of it."""
+        `resources` its mode adds (checkpoints, tracker, profile, a lowering, a step compiled ahead, or
+        `links` stated in place of its diagnostics'), so a run that trains and one that compiles ahead
+        build the one trainer. The trainer is the training package's lazy export (`dew.training`), read where
+        a run trains or compiles ahead, so a config read alone reads none of it."""
         from dew.training.run_numerics import Stated
 
         trainer = self.trainer
@@ -2066,8 +2058,8 @@ class RunConfig:
             microbatches=trainer.microbatches, layout=trainer.layout,
             numerics=self.trained_numerics(objective), rollout=rollout, data_resume=trainer.data_resume,
             skip_nonfinite=trainer.skip_nonfinite, inspection=trainer.inspection, diloco=trainer.diloco,
-            links=self.diagnostics.links, _tune_kernels=self.diagnostics.tune_kernels, _stated=stated,
-            **resources)
+            links=resources.pop("links", self.diagnostics.links), _tune_kernels=self.diagnostics.tune_kernels,
+            _stated=stated, **resources)
 
     def compute_dtype(self) -> str:
         """The dtype the run's model computes in: the one its record states, else its numerics'
@@ -2175,7 +2167,7 @@ class DecoderRunConfig(RunConfig):
                                  f"data reads {phases} phase(s)")
 
     @property
-    def handed_passes(self) -> int | None:
+    def _handed_passes(self) -> int | None:
         """The pass count the run's model holds and hands on: the last phase's, where the run names one a
         phase, a sampled count's cap, else the count the run states (`passes`); None runs the loop's own."""
         if isinstance(self.passes, SampledPasses):
@@ -2270,7 +2262,7 @@ class DecoderRunConfig(RunConfig):
 
     def looped(self, start: "Pretrained") -> "Pretrained":
         """`start` with its block run as the run asks: under the run's loop (`loop`), at the run's pass
-        count (`handed_passes`), each over the checkpoint's own where the run states none; its stack once,
+        count (`_handed_passes`), each over the checkpoint's own where the run states none; its stack once,
         its loop's own parameters dropped, where the run removes its loop (REMOVED, `Pretrained.unlooped`);
         as loaded where it asks nothing. A run's loop with a θ row a later pass (`Loop.theta_passes`) over a
         checkpoint holding one θ reads that θ in every row, so the loop computes what the checkpoint's did."""
@@ -2288,7 +2280,7 @@ class DecoderRunConfig(RunConfig):
             # The decoder its wrappers (an adapter) wrap, under the run's loop and at its passes.
             if self.loop is not None:
                 base = base.with_loop(self.loop)
-            counted = base if self.handed_passes is None else base.with_passes(self.handed_passes)
+            counted = base if self._handed_passes is None else base.with_passes(self._handed_passes)
             if counted is None or (isinstance(base, Looped) and base.loop is None):
                 raise ValueError(f"this {type(base).__name__} has no loop: state the run's loop (`Loop`, its "
                                  "block of layers and passes) beside its passes")

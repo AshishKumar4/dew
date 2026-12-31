@@ -1539,6 +1539,28 @@ def _check_train_2710_lora_and_scaled_contracts(ad_bf):
     assert expected_scaled == 1.0 + 2.0**-7 and float(out_sc[0, 0]) == expected_out, (
         float(out_sc[0, 0]), expected_out)
     assert float(grad_sc["params"]["up_proj"]["kernel"][0, 0, 0]) == expected_out, grad_sc
+    # `pair_case` forwards `prologue` and its side specs so `GatedCase.launch_refusal()` reflects
+    # `grouped_matmul` prologue admission (declined when `not ROUTED_PROLOGUE_A`, admitted on `rc.19+`).
+    from dew._rime import composites as rime_comp
+    from dew.nn.gated_mlp import grouped_case
+    from dew.nn.kernels.hooks import Hook, Side
+    from dew.nn.moe import _scaled
+
+    sc_case = grouped_case(
+        jax.ShapeDtypeStruct((32, FEATURES), jnp.bfloat16),
+        (jax.ShapeDtypeStruct((4, FEATURES, HIDDEN), jnp.bfloat16),
+         jax.ShapeDtypeStruct((4, HIDDEN, FEATURES), jnp.bfloat16)),
+        None, ("swiglu", None), whole=True,
+        group_sizes=jax.ShapeDtypeStruct((4,), jnp.int32),
+        gather=jax.ShapeDtypeStruct((64,), jnp.int32),
+        prologue=Hook(_scaled, (Side(jax.ShapeDtypeStruct((64,), jnp.bfloat16), ("rows",)),)),
+    )
+    with generation.assumed("sm103"):
+        sc_refusal = sc_case.launch_refusal()
+    if not rime_comp.ROUTED_PROLOGUE_A:
+        assert sc_refusal is not None, "row-addressed gathered prologue must refuse without ROUTED_PROLOGUE_A"
+    else:
+        assert sc_refusal is None, sc_refusal
 
 
 @pytest.mark.mesh(devices=2)

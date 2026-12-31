@@ -351,6 +351,66 @@ def test_a_layer_decoding_its_packed_kernel_holds_it_packed_across_its_derivativ
         assert not saved, (read, saved)
 
 
+STACKED_HELD = {
+    "window": formats.Bf16Window.of,
+    "fp8": lambda bank: formats.Fp8Bank(np.swapaxes(bank, -1, -2).astype(ml_dtypes.float8_e4m3fn),
+                                        np.ones((*bank.shape[:-2], bank.shape[-2] // 128, bank.shape[-1]),
+                                                np.float32)),
+    "mxfp8": lambda bank: formats.MxFp8Bank.of(bank.astype(np.float32)),
+}
+"""Each packed format a call at a layer holds (`declared.held_gemm`), of a layer's integer bank `[groups,
+depth, width]`, exactly: a window under fp32 rows, which its window product does not take, an FP8 release's
+or an MXFP8 bank's under bf16 rows."""
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("fmt", STACKED_HELD)
+def test_a_stacked_packed_matrix_at_a_layer_decodes_that_layers_matrices_alone(fmt):
+    """`gemm.gemm` of a stack of packed matrices at `layer` whose own product does not take the call
+    (`STACKED_HELD`) reads that layer's first matrices, one a group, as the stack of their weights does at it
+    (`grouped_rows.layer_matrices`), its paired stack's alike and as it lies beside them, the matrices not
+    square, forward and back, and decodes those alone, never the stack (row 21685): compiled for a B300
+    (`sm103`, compile-only), forward and backward, no instruction but the given stack holds as many values as
+    it holds weights."""
+    from dew.telemetry import hlo
+
+    layers, groups, depth, width = 8, 3, 256, 128
+    sizes, at = jnp.asarray([4, 2], jnp.int32), jnp.int32(5)
+    weights = _ints(21685, layers, groups, depth, width, dtype=jnp.bfloat16)
+    # A scanned load's stack: each layer's bank encoded alone, its planes stacked.
+    matrix = jax.tree.map(lambda *planes: np.stack(planes), *(
+        STACKED_HELD[fmt](np.asarray(bank)) for bank in weights))
+    rows = _ints(21686, 6, depth, dtype=jnp.float32 if fmt == "window" else jnp.bfloat16)
+    pair = _ints(21687, layers, groups, depth, width, dtype=jnp.bfloat16)
+    cotangents = (_ints(21688, 6, width), _ints(21689, 6, width))
+
+    def product(rows, matrix):
+        return gemm.gemm(rows, matrix, sizes, layer=at, out_dtype=jnp.float32)
+
+    def paired(rows, pair, matrix):
+        return gemm.gemm(rows, matrix, sizes, paired=pair, layer=at, out_dtype=jnp.float32,
+                         out_dtypes=(jnp.float32, jnp.float32))
+
+    def pulled(matrix):
+        out, pull = jax.vjp(functools.partial(paired, matrix=matrix), rows, pair)
+        return out, pull(cotangents)
+
+    np.testing.assert_array_equal(np.asarray(product(rows, matrix)), np.asarray(product(rows, weights)))
+    jax.tree.map(np.testing.assert_array_equal, pulled(matrix), pulled(weights))
+
+    def step(rows, matrix):
+        return jax.grad(lambda rows: jnp.sum(product(rows, matrix)))(rows)
+
+    planes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), np.asarray(leaf).dtype), matrix)
+    given = (jax.ShapeDtypeStruct(rows.shape, rows.dtype), planes)
+    with generation.chosen(grouped_matmul="xla"):
+        compiled = lowered_for(step, given, "sm103").compile()
+    module, = hlo.compiled_modules(compiled)
+    stack = layers * groups * depth * width
+    assert not [op.name for op in hlo.instructions(module)
+                if op.opcode != "parameter" and np.prod(op.proto.shape.dimensions) >= stack]
+
+
 @pytest.mark.parametrize("fmt", ["fp8", "mxfp8"])
 def test_a_scanned_stack_decoding_packed_kernels_holds_no_layers_values_for_its_backward(fmt):
     """A stack of layers scanned over (`nn.scan`), each over a packed kernel its product decodes

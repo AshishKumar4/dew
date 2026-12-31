@@ -36,6 +36,7 @@ from dew.nn.kernels import gemm, projections, selection
 from dew.nn.kernels._gemm import sides as hook_sides
 from dew.nn.kernels._gemm.hooks import ColumnLocal
 from dew.nn.kernels.generation import INHERENT, Choice, Route, gpu_target
+from dew.nn.kernels.grouped_rows import Gather
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.product import declared
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
@@ -130,7 +131,7 @@ class GatedCase:
             self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
             dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
             scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu,
-            biases=self.biases)
+            biases=self.biases, prologue=self.prologue)
 
     def adapted_launch_refusal(self) -> Refusal | None:
         """Why the adapted grouped launches (plain base gate/up pair, `PriorGated` adapter `b` epilogue, and
@@ -142,7 +143,8 @@ class GatedCase:
             self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
             dense=False, group_sizes=self.group_sizes, gather=self.gather,
             scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu,
-            biases=self.biases, adapter_b=self.adapter_b, down_adapted=self.down_adapted)
+            biases=self.biases, prologue=self.prologue, adapter_b=self.adapter_b,
+            down_adapted=self.down_adapted)
 
 def _recomputes_gate_up() -> bool:
     """Whether an enclosing remat rung recomputes the gate or up projection (`RECOMPUTED`)."""
@@ -337,6 +339,7 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
                     scatter: jax.ShapeDtypeStruct | None, layer: jax.ShapeDtypeStruct | None,
                     unclamped_swiglu: bool,
                     biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None),
+                    prologue: Hook | None = None,
                     adapter_b: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct | None, bool] | None = None,
                     down_adapted: bool = False,
                     ) -> Refusal | None:
@@ -371,6 +374,8 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
         launch, output_dtypes = None, (dtype, dtype)
     else:
         launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
+    before = None if prologue is None else prologue.fn
+    before_sides = hook_sides.split(() if prologue is None else prologue.sides, 'prologue', sizes)
     epilogue = None if launch is None else launch.fn
     pair_sides = hook_sides.split(() if launch is None else launch.sides, 'epilogue', sizes)
     down_bias = NO_HOOK if biases[2] is None else biases[2]
@@ -378,7 +383,7 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
 
     def pair_case(lhs: jax.ShapeDtypeStruct, table: jax.ShapeDtypeStruct | None, after, dtypes: tuple):
         call, product = gemm._gemm_call(
-            lhs, gate_3d, sizes, None, (), (), after, *pair_sides, dtypes,
+            lhs, gate_3d, sizes, before, *before_sides, after, *pair_sides, dtypes,
             several=True, transpose_rhs=False, interpret=False, precision=precision, dense=dense,
             paired=gate_3d, first=first, gather=table, scatter=None, summed_as=())
         return grouped_matmul.grouped_case(*call, product=product, whole=whole)
@@ -768,12 +773,13 @@ _GROUPED_PROJECTIONS = Projections(
 and validate pairing, recipes, and down-projection prologue eligibility directly via `GatedCase`."""
 
 
-def _shape_struct(value: jax.Array | jax.ShapeDtypeStruct | None,
+def _shape_struct(value: jax.Array | jax.ShapeDtypeStruct | Gather | None,
                   dtype=None) -> jax.ShapeDtypeStruct | None:
-    """Normalize an array or `ShapeDtypeStruct` operand descriptor for `GatedCase`."""
+    """Normalize an array, `ShapeDtypeStruct`, or `Gather` descriptor for `GatedCase`."""
     if value is None:
         return None
-    return jax.ShapeDtypeStruct(value.shape, value.dtype if dtype is None else dtype)
+    resolved = (value.table.dtype if isinstance(value, Gather) else value.dtype) if dtype is None else dtype
+    return jax.ShapeDtypeStruct(value.shape, resolved)
 
 
 def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
@@ -783,7 +789,7 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
                  paired: bool = True, down_prologue: bool = True,
                  whole: bool | None = None,
                  group_sizes: jax.Array | jax.ShapeDtypeStruct | None = None,
-                 gather: jax.Array | jax.ShapeDtypeStruct | None = None,
+                 gather: jax.Array | jax.ShapeDtypeStruct | Gather | None = None,
                  scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
                  layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
                  prologue: Hook | None = None, adapted: bool = False,
@@ -833,7 +839,7 @@ def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
                   paired: bool = True, down_prologue: bool = True,
                   whole: bool | None = None,
                   group_sizes: jax.Array | jax.ShapeDtypeStruct | None = None,
-                  gather: jax.Array | jax.ShapeDtypeStruct | None = None,
+                  gather: jax.Array | jax.ShapeDtypeStruct | Gather | None = None,
                   scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
                   layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
                   prologue: Hook | None = None, adapted: bool = False,

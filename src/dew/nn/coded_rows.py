@@ -39,6 +39,7 @@ from dew.nn.precision import SumsNarrow, SumsWide, as_summed, asks_bf16, at_leas
 if TYPE_CHECKING:
     from dew.nn.activations import GatedActivation
     from dew.nn.kernels.formats import Fp8Bank
+    from dew.nn.kernels.grouped_rows import Gather
 
 
 def row_format(name: str) -> str:
@@ -270,7 +271,7 @@ def _to_steps(x: jax.Array) -> jax.Array:
 
 
 def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: jax.Array, *,
-                     table: jax.Array | None = None, first: jax.Array | None = None,
+                     table: jax.Array | Gather | None = None, first: jax.Array | None = None,
                      out_dtype: Dtype | None = None, precision: PrecisionLike = None) -> jax.Array:
     """Each group's rows of `x` `[tokens, depth]`, rounded to `rows` (`fp8_row_codes`), those `table` names
     where given, times its matrix of `bank` `[bank, depth, width]` from the matrix `first` on: codes by codes,
@@ -397,22 +398,26 @@ def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str
 
 
 def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Array], group_sizes: jax.Array,
-                    table: jax.Array | None, first: jax.Array | None, out_dtype: jnp.dtype,
+                    table: jax.Array | Gather | None, first: jax.Array | None, out_dtype: jnp.dtype,
                     precision: PrecisionLike) -> jax.Array:
     from dew.nn.kernels import gemm
+    from dew.nn.kernels.grouped_rows import gather_rows
     from dew.nn.sharding import launched_whole
 
     del x
     codes, scales = planes
+    row_table = None if table is None else gather_rows(table)
     return unintercepted(gemm.blockwise_fp8_product)(
-        rows.codes, _to_steps(codes), group_sizes, rows.scales, scales, out_dtype=out_dtype, gather=table,
-        first=first, whole=launched_whole(rows, planes, group_sizes, table), precision=precision)
+        rows.codes, _to_steps(codes), group_sizes, rows.scales, scales, out_dtype=out_dtype,
+        gather=row_table, first=first, whole=launched_whole(rows, planes, group_sizes, row_table),
+        precision=precision)
 
 
 def _fp8_bank_tangent(out_dtype: jnp.dtype, precision: PrecisionLike, primals: tuple, tangents: tuple,
                       value: jax.Array) -> jax.Array:
     from dew.nn.kernels._gemm.declared import held_values
     from dew.nn.kernels.formats import Fp8Bank
+    from dew.nn.kernels.grouped_rows import gather_rows
     from dew.nn.kernels.xla_products import xla_ragged_dot
 
     x, _, planes, group_sizes, table, first = primals
@@ -430,7 +435,8 @@ def _fp8_bank_tangent(out_dtype: jnp.dtype, precision: PrecisionLike, primals: t
     declared = packed_declared(precision, out_dtype) is not None
 
     def product(moved: jax.Array, matrices: jax.Array) -> jax.Array:
-        return unintercepted(xla_ragged_dot)(moved if table is None else moved[table], matrices, group_sizes,
+        rows = moved if table is None else moved[gather_rows(table)]
+        return unintercepted(xla_ragged_dot)(rows, matrices, group_sizes,
                                              precision=precision if declared else None,
                                              preferred_element_type=wide)
 

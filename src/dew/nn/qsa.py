@@ -341,25 +341,24 @@ def _tail_starts_of_rows(live, document, ends, docs, places) -> jax.Array:
     entries = ends.shape[1]
     live = jnp.sum(live, axis=1, dtype=jnp.int32)[:, None]
 
-    def counted(before: Callable[[jax.Array, jax.Array], jax.Array]) -> jax.Array:
-        # The live windows a prefix of, those `before` holds of: binary search via `fori_loop` so the body
-        # traces once instead of unrolling `entries.bit_length()` gather/where steps in Python (row 20727).
-        lo, hi = jnp.zeros((batch, length), jnp.int32), jnp.broadcast_to(live, (batch, length))
+    # One rolled binary search finds the first live window strictly past `(docs, places)` (row 20727, 21675);
+    # the preceding window (if any and in `docs`) is the query's last complete window.
+    lo, hi = jnp.zeros((batch, length), jnp.int32), jnp.broadcast_to(live, (batch, length))
 
-        def step(_, state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
-            lo_s, hi_s = state
-            mid = (lo_s + hi_s) // 2
-            at = jnp.minimum(mid, entries - 1)
-            taken = before(jnp.take_along_axis(document, at, axis=1),
-                           jnp.take_along_axis(ends, at, axis=1))
-            active = lo_s < hi_s
-            return jnp.where(active & taken, mid + 1, lo_s), jnp.where(active & ~taken, mid, hi_s)
+    def step(_, state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+        lo_s, hi_s = state
+        mid = (lo_s + hi_s) // 2
+        at = jnp.minimum(mid, entries - 1)
+        doc_at = jnp.take_along_axis(document, at, axis=1)
+        end_at = jnp.take_along_axis(ends, at, axis=1)
+        taken = (doc_at < docs) | ((doc_at == docs) & (end_at <= places))
+        active = lo_s < hi_s
+        return jnp.where(active & taken, mid + 1, lo_s), jnp.where(active & ~taken, mid, hi_s)
 
-        return jax.lax.fori_loop(0, entries.bit_length(), step, (lo, hi))[0]
-
-    lower = counted(lambda document, end: document < docs)
-    upper = counted(lambda document, end: (document < docs) | ((document == docs) & (end <= places)))
-    return jnp.where(upper > lower, jnp.take_along_axis(ends, jnp.maximum(upper - 1, 0), axis=1), 0)
+    upper = jax.lax.fori_loop(0, entries.bit_length(), step, (lo, hi))[0]
+    prev = jnp.maximum(upper - 1, 0)
+    same_doc = (upper > 0) & (jnp.take_along_axis(document, prev, axis=1) == docs)
+    return jnp.where(same_doc, jnp.take_along_axis(ends, prev, axis=1), 0)
 
 
 def _window_keys(sources, live, *, length: int):

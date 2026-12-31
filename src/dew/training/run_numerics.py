@@ -70,27 +70,33 @@ def numerics_read[LossT, EffectsT](objective: Objective[LossT, EffectsT], numeri
     numerics, a run config's among them (`dew.config.RunConfig.trained_numerics`).
 
     Where every module `objective` trains states one compute dtype as its own (`stated_compute`), a field of
-    the model no trainer sets, the numerics compute in it, winning where they state another (said, as a run
-    config's model stating its own dtype wins), and each module's storage is as its own field states it,
-    unknown where it states none (a wrapper's, whose submodules draw as they are written): the numerics'
-    dtype is applied to every fresh leaf then. Where they state none or several (a wrapper's None, a head
-    beside a backbone stating its own), no compute is established: the programs run under the numerics as
-    given, the loss is scaled at the compute the run's record states (`recorded`), else at the one the
-    modules that state one agree on (the numerics' own where none agree), each module draws its fresh
-    parameters itself where the record states their storage, else unless the numerics store them other than
-    Flax's float32 (`Numerics.drawn_dtype`), and a loaded parameter widens to float32 or what is drawn, as a
-    run config's trainer read such a record before its numerics reached it."""
+    the model no trainer sets, the numerics compute in it, named as JAX names it (`'f4'` is `float32`, as a
+    resume compares it), winning where they state another (said, as a run config's model stating its own
+    dtype wins). Where they state none or several (a wrapper's None, a head beside a backbone stating its
+    own), no compute is established: the programs run under the numerics as given, the loss scaled at the
+    compute the modules that state one agree on (the numerics' own where none agree). Either way every fresh
+    parameter is stored as the numerics store it (`dtypes.params`) wherever a module stores its own
+    otherwise or states none (a wrapper's, whose submodules draw as they are written), and a loaded one
+    widens to it. A run config's record of its model's dtypes (`recorded`), read where no compute is
+    established, keeps what its trainer read before its numerics reached it: the loss scaled at the
+    record's compute, each module drawing its fresh parameters itself where the record states their
+    storage, else unless the numerics store them other than Flax's float32 (`Numerics.drawn_dtype`), and a
+    loaded parameter widened to float32 or what is drawn."""
     stated = stated_compute(objective)
-    if stated is None:
-        agreed = _computes(objective) - {None}
-        compute, stored = recorded or (next(iter(agreed)) if len(agreed) == 1 else None, False)
+    if stated is None and recorded is not None:
+        compute, stored = recorded
         drawn = None if stored else numerics.drawn_dtype()
         return NumericsRead(numerics, numerics.scales_loss(compute), drawn, None)
-    if stated != jnp.dtype(numerics.dtypes.compute).name:
-        _log.info("the model computes in %s, the dtype its modules state, not its numerics' %s: its loss "
-                  "scale and its programs read %s", stated, numerics.dtypes.compute, stated)
+    if stated is None:
+        agreed = _computes(objective) - {None}
+        scaled = numerics.scales_loss(next(iter(agreed)) if len(agreed) == 1 else None)
+    else:
+        if jnp.dtype(numerics.dtypes.compute).name != stated:
+            _log.info("the model computes in %s, the dtype its modules state, not its numerics' %s: its loss "
+                      "scale and its programs read %s", stated, numerics.dtypes.compute, stated)
         numerics = dataclasses.replace(numerics, dtypes=dataclasses.replace(numerics.dtypes, compute=stated))
+        scaled = numerics.scales_loss()
     owned = [_own(entry.module, "param_dtype") for entry in objective.program_key() if entry.trained]
     drawn = numerics.dtypes.params if None in owned else numerics.drawn_dtype(
         [dtype for dtype in owned if dtype is not None])
-    return NumericsRead(numerics, numerics.scales_loss(), drawn, numerics)
+    return NumericsRead(numerics, scaled, drawn, numerics)

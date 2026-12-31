@@ -9,6 +9,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import shutil
 import signal
@@ -1253,6 +1254,122 @@ def test_a_save_finding_another_runs_record_in_its_directory_clears_nothing_of_t
             Loader(lambda partition: Counting(), None, None, BATCH), steps=3, checkpoint_every=1)
     assert (directory / "9.orbax-checkpoint-tmp-1").is_dir() and checkpoints.committed() == [1]
     assert RunConfig.load(str(directory)).trainer.steps == 7
+
+
+def test_a_save_whose_store_reopens_past_its_buckets_transport_failing_is_skipped_and_the_run_saves_on(
+        tmp_path):
+    """A run saving every step, step 2's save failing as a bucket's transport fails, raising no `OSError`,
+    which lets the store's manager go, and the store's reopening at step 3 failing alike: both saves are
+    skipped, faults of the run's storage, and the run saves step 4 and ends (row 21747: the reopening stood
+    outside the save's storage seam, and the transport's failure ended the run)."""
+    checkpoints = Unreachable(str(tmp_path / "run"), scheduled({2: 1}),
+                              lambda step: TransportError(f"the transport ended writing step {step}"),
+                              keep=10)
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=1)
+    assert (int(state.step), checkpoints.unopened) == (4, [2])
+    assert (checkpoints.skipped, checkpoints.committed()) == ([2, 3], [1, 4])
+
+
+def test_a_late_score_whose_buckets_transport_fails_is_said_and_the_run_saves_on(tmp_path, monkeypatch):
+    """A late score of a saved step (`Checkpoints.scored`), its publication failing as a bucket's transport
+    fails, raising no `OSError`: said, the step's scores unpublished, and the run saves its next step (row
+    21747: the publication was no storage seam, and the transport's failure ended the run)."""
+    from dew.checkpoints import _published
+
+    def refused(path, text):
+        raise TransportError(f"the transport ended writing {path}")
+
+    with Checkpoints(str(tmp_path / "run"), keep=10) as checkpoints:
+        checkpoints.save(1, {"w": np.ones(2, np.float32)})
+        checkpoints.wait()
+        with monkeypatch.context() as patched:
+            patched.setattr(_published, "write_atomically", refused)
+            checkpoints.scored(1, {"val/loss": 1.0})
+        checkpoints.save(2, {"w": np.zeros(2, np.float32)})
+        checkpoints.wait()
+        assert checkpoints.committed() == [1, 2]
+        assert "val/loss" not in next(kept for kept in checkpoints.kept() if kept.step == 1).metrics
+
+
+def test_a_steps_inventory_read_unopened_is_read_as_committed_opening_no_store(tmp_path):
+    """A run's two saved steps, listed by a handle on the run that opened no store (`Checkpoints.kept`'s
+    `opened`, as process 0 reads a ranking's inventory alone), its store failing to open: its newest step is
+    read (`Checkpoints.latest`) from the steps it cached, opening no store, whose opening meets every process
+    (row 21745: a cached step's check opened the store on process 0 alone)."""
+
+    class Unopenable(Checkpoints):
+        def _opened(self):
+            raise OSError(errno.EIO, "Input/output error opening the store")
+
+    with Checkpoints(str(tmp_path / "run"), keep=10) as saves:
+        saves.save(1, {"w": np.ones(2, np.float32)})
+        saves.save(2, {"w": np.zeros(2, np.float32)})
+        saves.wait()
+    reopened = Unopenable(str(tmp_path / "run"), keep=10)
+    assert [kept.step for kept in reopened.kept(opened=False)] == [1, 2] and reopened.latest == 2
+
+
+def test_a_configured_run_of_weights_alone_rerun_longer_beside_them_saves_under_its_own_record(tmp_path):
+    """A configured run keeping each step's weights alone (`Keep(latest=0, weights_only=True)`), trained for
+    two steps saving each, then trained again under its name for four saving every third, which resumes
+    none of them and starts beside them, its computation theirs: it replaces the record it was let beside
+    and saves its steps (row 21748: its resume read no record beside a model's steps alone, and its record
+    refused the earlier one as another run's at every save)."""
+    runs = tmp_path / "runs"
+
+    def config(steps: int, every: int) -> RunConfig:
+        return RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=steps, checkpoint_every=every,
+                                               checkpoint_wait=0, log_every=1, eval_every=None,
+                                               keep=Keep(latest=0, every=1, weights_only=True)))
+
+    data = Loader(lambda partition: Counting(), None, None, BATCH)
+    config(2, 1).train(Regression(), data, name="run")
+    state = config(4, 3).train(Regression(), data, name="run")
+    assert int(state.step) == 4 and committed_steps(runs / "run") == [1, 2, 3, 4]
+    assert RunConfig.load(str(runs / "run")).trainer.steps == 4
+
+
+def test_a_configured_run_whose_journal_its_storage_refuses_trains_and_says_so(tmp_path, monkeypatch,
+                                                                                  caplog):
+    """A fresh configured run whose own journal beside its checkpoints (`tracking`) its storage refuses, as
+    a read-only mount does: said once, and the run trains and saves (row 21750: the journal's first record
+    ended the run before its fit's checks of its storage)."""
+    runs, opened = tmp_path / "runs", Path.open
+
+    def opening(path, *given, **asked):
+        if path.parent.name == "tracking":
+            raise OSError(errno.EROFS, f"Read-only file system: {path}")
+        return opened(path, *given, **asked)
+
+    monkeypatch.setattr(Path, "open", opening)
+    config = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=2, checkpoint_every=1,
+                                             log_every=1, eval_every=None))
+    data = Loader(lambda partition: Counting(), None, None, BATCH)
+    with caplog.at_level(logging.WARNING, logger="dew.training.tracker"):
+        state = config.train(Regression(), data, name="run")
+    said = [record for record in caplog.records if record.name == "dew.training.tracker"]
+    assert int(state.step) == 2 and committed_steps(runs / "run") == [1, 2] and len(said) == 1, said
+
+
+@pytest.mark.distributed
+def test_a_pools_ranking_read_by_process_0_alone_leaves_every_process_reading_its_steps_alike(tmp_path):
+    """Two processes' saved steps, scored by a ranking, ranked against by a fresh handle on the run that
+    opened no store, whose steps process 0 reads alone, then that handle's newest step read: every process
+    ranks the worse score no candidate and reads step 2, none left at a store's opening its peers never
+    came to (row 21745)."""
+    reports = run_pool("unopened_inventory", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert [(report["candidates"], report["latest"]) for report in reports] == [(0, 2)] * 2, reports
+
+
+@pytest.mark.distributed
+def test_a_named_pools_resume_reads_the_runs_record_once_on_process_0(tmp_path):
+    """Two processes training a configured run for two steps, then again under its name for four, resuming
+    it, process 1's every read of the run's record failing with an I/O error: process 0 reads the record
+    the resume admits and tells it to process 1, and the run trains to its end on both (row 21749: each
+    process read it apart, and process 1's failure ended the run)."""
+    reports = run_pool("named_resume", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert [report["steps"] for report in reports] == [4, 4], reports
 
 
 def test_a_reopened_run_ranks_a_score_against_its_saved_ones_without_opening_its_store(tmp_path):

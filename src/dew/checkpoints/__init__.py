@@ -99,7 +99,6 @@ from dew.checkpoints._packed import (
     typed_tree,
 )
 from dew.checkpoints._payloads import (
-    _NEEDS,
     MODEL,
     ONE_ITEM,
     PROFILES,
@@ -120,6 +119,7 @@ from dew.checkpoints._payloads import (
     roles_held,
 )
 from dew.checkpoints._published import (
+    RankedSteps,
     Retained,
     generation,
     merged,
@@ -164,6 +164,7 @@ from dew.checkpoints._state_trees import (
     _profile_location,
     _profile_metadata,
     _profiles_at,
+    _refuse_narrowed,
     _refuse_reshaped,
     _snapshot_weights,
     _variable_trees,
@@ -615,100 +616,6 @@ def _from_tree_record(recorded: JSON):
                                 jax.random.key(0).dtype if facts.dtype == "key" else np.dtype(facts.dtype))
 
 
-class _RankedSteps(preservation.PreservationPolicy):
-    """Plan the readers of each save. Orbax retains the steps and `_project` keeps the items they read."""
-
-    def __init__(self, checkpoints):
-        self.checkpoints = checkpoints
-
-    def should_preserve(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo], *,
-                        context: preservation.PreservationContext) -> Sequence[bool]:
-        held = self.plan(checkpoints, context)
-        self.checkpoints._plan = (max(checkpoint.step for checkpoint in checkpoints), held) if held else None
-        deleting = self.checkpoints._deleting
-        # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
-        # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
-        # it dispatches the save's write, so what the deletion failed on waits for the run's next join.
-        deletion, cut = (None, frozenset()) if deleting is None else deleting
-        if deletion is not None and any(not held[checkpoint.step] and checkpoint.step in cut
-                                        for checkpoint in checkpoints):
-            interrupts_let(deletion.ended.wait)
-        self.checkpoints._planned = checkpoints, context
-        return [bool(held[checkpoint.step]) for checkpoint in checkpoints]
-
-    def plan(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
-             context: preservation.PreservationContext) -> dict[int, frozenset[str]]:
-        """Plan each step's items using the same scores for rankings and predicates, setting nothing: the
-        caller installs it (`_plan`) once every process has it (`dew.checkpoints._published`)."""
-        owner, keep = self.checkpoints, self.checkpoints.keep
-        records = published_records(owner, [checkpoint.step for checkpoint in checkpoints])
-
-        def custom(step: int) -> dict:
-            return records[step][1] if step in records else owner._custom(step)
-
-        checkpoints = [Retained(checkpoint.step, records[checkpoint.step][0], checkpoint.time)
-                       if checkpoint.step in records else checkpoint for checkpoint in checkpoints]
-        ordered = sorted(checkpoints, key=lambda checkpoint: checkpoint.step)
-        roles: dict[int, set[str]] = {checkpoint.step: set() for checkpoint in ordered}
-
-        def chosen(steps, policy, role):
-            for checkpoint, kept in zip(steps, policy.should_preserve(steps, context=context), strict=True):
-                if kept:
-                    roles[checkpoint.step].add(role)
-
-        kept_whole = MODEL if keep.weights_only else RESUME
-        available = {step: owner._roles_held(step) for step in roles}
-        if keep.latest:
-            for role in (RESUME, MODEL):
-                held_by = [checkpoint for checkpoint in ordered if role in available[checkpoint.step]]
-                chosen(held_by, preservation.LatestN(n=keep.latest), role)
-        if keep.every:
-            chosen(ordered, preservation.EveryNSteps(interval_steps=keep.every), kept_whole)
-        ranks = {key for checkpoint in checkpoints for key in checkpoint.metrics or {}
-                 if key.startswith('checkpoint/rank/')}
-        for rank in ranks:
-            name = rank.removeprefix('checkpoint/rank/')
-            scored = sorted(
-                (checkpoint for checkpoint in checkpoints
-                 if rank in (checkpoint.metrics or {})
-                 and owner._rank_active((custom(checkpoint.step).get('rankings') or {}).get(name))),
-                key=lambda checkpoint: -checkpoint.step,
-            )
-            if not scored:
-                continue
-            best = preservation.BestN(
-                get_metric_fn=lambda metrics, rank=rank: metrics[rank], reverse=True,
-                n=owner._rank_limits.get(name, 1))
-            for checkpoint, kept in zip(scored, best.should_preserve(scored, context=context), strict=True):
-                if kept:
-                    rule = (custom(checkpoint.step).get('rankings') or {}).get(name) or {}
-                    roles[checkpoint.step].add(MODEL if rule.get('weights_only') else RESUME)
-        previous = None
-        interval = duration(keep.interval) if isinstance(keep.interval, str) else keep.interval
-        # Orbax's EveryNSeconds takes whole seconds; Keep.interval is a timedelta, kept exact here.
-        for checkpoint in ordered:
-            if interval and (previous is None or checkpoint.time - previous >= interval):
-                roles[checkpoint.step].add(kept_whole)
-                previous = checkpoint.time
-            if keep.where:
-                # The program's own predicate: whatever it raises is its, never storage's (`_room.attempted`).
-                owner._program = True
-                try:
-                    selected = keep.where(_kept(checkpoint.step, checkpoint.metrics or {},
-                                                custom(checkpoint.step), owner._payloads(checkpoint.step)))
-                except KeyError:
-                    selected = False
-                owner._program = False
-                if selected:
-                    roles[checkpoint.step].add(kept_whole)
-            if checkpoint.step in owner._profile_snapshots:
-                roles[checkpoint.step].add(PROFILES)
-            if checkpoint.step == owner._provisional:
-                roles[checkpoint.step].add(RESUME)
-        return {step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
-                for step, held in roles.items()}
-
-
 def _rmtrees(paths: Sequence[epath.Path], failures: list[Exception]) -> None:
     """Delete each of `paths`, keeping what fails in `failures`, of any kind (a bucket's transport error is no
     `OSError`), which the agreement settling the deletion raises on every process
@@ -1096,7 +1003,7 @@ class Checkpoints:
     def _opened(self) -> ocp.CheckpointManager:
         _check_shared(self.directory)
         options = ocp.CheckpointManagerOptions(
-            preservation_policy=_RankedSteps(self), best_fn=_recorded_rank, best_mode='min',
+            preservation_policy=RankedSteps(self), best_fn=_recorded_rank, best_mode='min',
             create=True, enable_async_checkpointing=True, async_options=_commits.untimed(),
             file_options=_commits.FILES)
         # A step's items (`ROLES`), or the one item of a step an earlier Dew wrote or a mapping's.
@@ -1195,8 +1102,11 @@ class Checkpoints:
         return recovery if recovery is not None and recovery.step == step else None
 
     def _complete(self, step: int) -> bool:
-        if step in self._committed:
-            return step in self._open().all_steps()
+        """Whether `step` committed: as the open store lists it where it caches the step, else as its
+        directory holds it finalized, no store opened, whose opening meets every process (row 21745: a step
+        process 0 alone cached unopened, `kept`'s `opened`, opened it on process 0 alone)."""
+        if step in self._committed and self._manager is not None:
+            return step in self._manager.all_steps()
         path = epath.Path(self.path(step))
         return path.exists() and ocp.utils.is_checkpoint_finalized(path)
 
@@ -1264,10 +1174,12 @@ class Checkpoints:
         store's sweep, so one its storage fails meets every process at one agreement, a fault of the save
         (row 21679: process 0 failed them alone, met its peers' sweep with its fault, and the rounds
         crossed), within the save's storage seam, a bucket's transport's failure its storage's (row 21727);
-        a declaration naming another tokenizer refused before it, the program's own."""
+        a declaration naming another tokenizer refused before it, the program's own, every process's read of
+        its tokenizer's files agreed (row 21746: one process's refusal left its peers at the writes)."""
         from dew.inference.tasks import declared_tokenizer, held_sources
 
-        declared = None if tokenizer is None else declared_tokenizer(artifact, tokenizer)
+        declared = None if tokenizer is None else agreed(
+            "the declaration's tokenizer read", lambda: declared_tokenizer(artifact, tokenizer))
 
         def held() -> None:
             identified(self)
@@ -1347,7 +1259,8 @@ class Checkpoints:
         # The save in flight settled first (`_room.landed`), as Orbax's own save raises its failure where it
         # waits for it, the store opened past it (row 21682: a settle let go the manager the save wrote to).
         landed(self)
-        persistent = self._open()
+        with self._storage(seam=True):  # A store let go reopened, a bucket's transport its storage's (21747).
+            persistent = self._open()
         self._project()
         if isinstance(state, Mapping):
             profiles, state_tree, frozen, paths, deltas, profile_deltas = None, snapshot.tree, {}, {}, {}, {}
@@ -1460,7 +1373,7 @@ class Checkpoints:
         (`_frozen`). Process 0 deletes behind the pool, which waits on it for the cut alone: the next
         projection and `close` join it, raising what it failed on (`deletion_settled`), and a save whose
         retention drops a step the deletion is still in waits for it to end there
-        (`_RankedSteps.should_preserve`)."""
+        (`RankedSteps.should_preserve`)."""
         persistent = self._manager
         if persistent is None:
             self._plan = None
@@ -2239,6 +2152,7 @@ class Checkpoints:
         if (recorded := HeldRows.read().source) is not None and recorded.entries:
             logical = typed_tree(logical, snapshot.custom_metadata or {}, records=True)
         _refuse_reshaped(state_tree, logical, where)
+        _refuse_narrowed(state_tree, logical, where)
         state_tree, targets, p_plan = _plane_templates(
             state_tree, deltas, p_path, p_deltas, p_node)
         positioned = 'position' in stored and not mapping and share is not None

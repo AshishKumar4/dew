@@ -1,5 +1,6 @@
 """A packed matrix's values made for one product, inside it and again inside its derivative
-(`held_values`), so what a derivative holds is the matrix's own planes (row 14220); and the product a
+(`held_values`), so what a derivative holds is the matrix's own planes (row 14220), a stack's at a layer
+that layer's alone (`layer_of`, row 21685); and the product a
 declared arithmetic asks of one, which its own does not compute (`product.packed_declared`): the ordinary
 product of the rows and its values under the declaration (`declared_product`, row 21626)."""
 
@@ -12,6 +13,7 @@ import jax.numpy as jnp
 from flax.typing import PrecisionLike
 
 from dew.nn.kernels.formats import NvFp4
+from dew.nn.kernels.grouped_rows import layer_matrices
 
 
 def held_values[Bank, Out](product: Callable[[jax.Array, jax.Array], Out], rows: jax.Array, bank: Bank,
@@ -52,6 +54,31 @@ def held_gemm(lhs: jax.Array, held: tuple, call: dict):
         return gemm.gemm(rows.astype(widened), made, applied=formed, **call)
 
     return held_values(product, lhs, bank, values)
+
+
+def layer_of(matrix, paired, group_sizes, layer) -> tuple:
+    """A stacked call's packed matrix and its `paired` one (none, a stack of its own, packed or a wide copy)
+    at `layer`, as a call of `group_sizes` reads each (`grouped_rows.layer_matrices`: the one its groups
+    share, else its first, one a group), every leaf alike, so a held call makes that layer's values alone,
+    never the stack's, and takes no layer of its own (row 21685); both as they are where the call names no
+    layer."""
+    if layer is None:
+        return matrix, paired
+    matrix, paired, layer = layer_matrices(matrix, paired, group_sizes, layer)
+    if layer is None:
+        return matrix, paired
+    groups = None if group_sizes is None else group_sizes.shape[0]
+
+    def at(stack):
+        return jax.tree.map(lambda leaf: jax.lax.dynamic_index_in_dim(
+            jnp.asarray(leaf), layer, keepdims=False)[:groups], stack)
+
+    return at(matrix), None if paired is None else at(paired)
+
+
+def depth_major(matrix) -> jax.Array:
+    """A packed matrix's staged values `[..., depth, width]`, which `stage_values` lays K-major."""
+    return jnp.swapaxes(matrix.stage_values(), -1, -2)
 
 
 def decoded_values(bank) -> jax.Array:

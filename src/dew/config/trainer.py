@@ -21,8 +21,9 @@ from etils import epath
 
 from dew._builds import dew_cache_dir
 from dew._cache import untraced
+from dew._coordination import agreed_from_process_zero
 from dew._interrupts import interrupts_held_but
-from dew._records import duration, is_share, recorded_duration
+from dew._records import duration, is_share, recorded_duration, text
 from dew.checkpoints import RUN_FILE, Checkpoints, Keep, Resume, location
 from dew.checkpoints._step_records import Selected, chose
 from dew.data.dataset import Loader, Ramp
@@ -203,16 +204,26 @@ class ResumeRead:
 
     checkpoints: Checkpoints
     selected: Selected
+    admitted: str | None = None
+    """The run's record (`RUN_FILE`) as the resume read it, the one its record is read from (`record`) and the
+    one a configured run replaces (`Checkpoints.hold_run`); None where it read none (`of`)."""
 
-    @functools.cached_property
-    def admitted(self) -> str | None:
-        """The run's record (`RUN_FILE`) as the resume read it where it chose a step, the one its record is
-        read from (`record`), and the one a configured run replaces (`Checkpoints.hold_run`); None where it
-        chose none, or the directory holds none."""
-        if self.selected.step is None:
-            return None
-        path = epath.Path(self.checkpoints.directory) / RUN_FILE
-        return path.read_text() if path.exists() else None
+    @classmethod
+    def of(cls, checkpoints: Checkpoints, selected: Selected, *, fresh: bool) -> ResumeRead:
+        """The read of a resume that chose `selected`: the run's record as process 0 read it, every process
+        given its one text (row 21749: each process read it apart), where the resume chose a step or, the run
+        not started afresh (`fresh`), the directory holds steps it may be let beside, a model's alone (row
+        21748: a run's model the resume read no record beside, the run's own refused its record as another
+        run's); none read for a run beside no step, which replaces a record only within its fit's recovery
+        (row 21726)."""
+        def read() -> str | None:
+            if selected.step is None and (fresh or not checkpoints.committed()):
+                return None
+            path = epath.Path(checkpoints.directory) / RUN_FILE
+            return path.read_text() if path.exists() else None
+
+        found = agreed_from_process_zero("the run's record admitted", read)
+        return cls(checkpoints, selected, None if found is None else text(found, "the run's admitted record"))
 
     @functools.cached_property
     def record(self) -> Mapping[str, object] | None:
@@ -339,8 +350,8 @@ class TrainerConfig:
     metrics offline (`Trainer.fit`'s `scored_to`); None writes none."""
     accumulation: int | None = None
     """The batches one optimizer update adds up (gradient accumulation), `--trainer.accumulation 4`; or,
-    with `update_tokens`, none stated: one update's size is named once (`dew.training.UpdateBatch`). Neither
-    named, one batch an update."""
+    with `update_tokens`, none stated: one update's size is named once
+    (`dew.training.policy.UpdateBatch`). Neither named, one batch an update."""
     update_tokens: int | None = None
     """The tokens one optimizer update trains on, a whole number of the data's token batches
     (`Dataset.batch(tokens=)`), from which the run reads the batches it adds up: `--trainer.update-tokens
@@ -348,7 +359,7 @@ class TrainerConfig:
     split: int | Literal["auto"] = "auto"
     """The microbatches each step's batch is read in, its rows split evenly; "auto", the fewest that fit the
     devices before the step recomputes anything (`Trainer.compile`). A step's tokens and its update's stay
-    as stated either way; only the microbatch shrinks (`dew.training.FitPolicy`)."""
+    as stated either way; only the microbatch shrinks (`dew.training.policy.FitPolicy`)."""
     remat: Remat = "auto"
     """What the step recomputes in its backward pass (`dew.training.Remat`): "auto", the least that fits."""
     microbatches: int | None = None
@@ -508,7 +519,8 @@ class TrainerConfig:
         with (interrupts_held_but() as let, checkpoints,
               chose(checkpoints, None if read is None else read.selected, fresh=self.resume == "never")
               as (scope, selected)):
-            reading = ResumeRead(checkpoints, selected) if read is None else read
+            reading = (ResumeRead.of(checkpoints, selected, fresh=self.resume == "never") if read is None
+                       else read)
             scope.callback(_READING.reset, _READING.set(reading))
             return let(lambda: work(reading))
 

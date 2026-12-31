@@ -690,14 +690,16 @@ TERMS_PROJECTIONS = frozenset({"q_proj", "k_proj", "v_proj", "relative", "sink_p
 """The projections an attention layer reading a relative bias and sinks of its own joins side by side."""
 
 
-def _attention_terms(dtype=jnp.bfloat16) -> CausalSelfAttention:
+def _attention_terms(dtype=jnp.bfloat16, *, packed: bool = False) -> CausalSelfAttention:
     """An attention layer whose queries read a relative bias and sinks of their own (Inkling 2's), of 32
-    heads, whose sinks and bias states, one a head, lie on MXFP8's 32-wide blocks."""
+    heads, whose sinks and bias states, one a head, lie on MXFP8's 32-wide blocks; its query, key and value
+    one projection where `packed`."""
     from dew.nn.attention_terms import RelativeBias
 
     return CausalSelfAttention(MixerContext(emb_features=128, num_heads=32, num_kv_heads=4, head_dim=16,
                                             max_seq_len=32, dtype=dtype),
-                               projected_sinks=True, relative_bias=RelativeBias(rank=1, extent=8))
+                               projected_sinks=True, relative_bias=RelativeBias(rank=1, extent=8),
+                               packed=packed)
 
 
 def _under_mxfp8(run):
@@ -724,24 +726,30 @@ def test_an_attention_layers_relative_bias_and_sinks_project_beside_its_query_ke
                            seeds=JOINED_SEEDS["recipe gates"])
 
 
-def test_an_attention_layers_relative_bias_and_sinks_join_its_query_as_a_b300_compiles_it(monkeypatch):
-    """Traced and compiled for a B300 (`sm103`, compile-only: `kernel_compile.lowered_for`) under MXFP8, the
-    layer of `test_an_attention_layers_relative_bias_and_sinks_project_beside_its_query_key_and_value` takes
-    its query, key, value, relative bias states and sinks in one product side by side
-    (`joined._one_product`), as that GPU's kernels choose it, and XLA compiles the program for it. (A bf16
-    run's join on it is Rime's grouped GEMM's, which takes no matrices side by side.)"""
-    from kernel_compile import lowered_for
+@pytest.mark.parametrize("form", ["apart", "packed", "packed-mxfp8"])
+def test_an_attention_layers_relative_bias_and_sinks_join_its_query_as_a_b300_compiles_it(monkeypatch, form):
+    """Traced and compiled for two B300s (`sm103`, compile-only: `kernel_compile.lowered_for`), forward and
+    backward, its rows split over them, the layer of
+    `test_an_attention_layers_relative_bias_and_sinks_project_beside_its_query_key_and_value` under MXFP8
+    takes its query, key, value, relative bias states and sinks in one product side by side
+    (`joined._one_product`), as that GPU's kernels choose it. A packed layer's one projection, in bf16 or
+    under MXFP8, takes no join of theirs: beside it they would make one of their own, which Rime's grouped
+    GEMM refuses a bf16 run (row 21696)."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
 
-    layer = _attention_terms()
+    layer = _attention_terms(packed=form != "apart")
     x = jax.ShapeDtypeStruct((2, 32, 128), jnp.bfloat16)
     params = jax.eval_shape(lambda: nn.unbox(layer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype))))
+    run = with_gradients(layer.apply if form == "packed" else _under_mxfp8(layer.apply))
+    rows = Expected((("data", 2),), (None, PartitionSpec("data"), PartitionSpec("data")), frozenset())
 
     def compiled(function, *args):
-        return lowered_for(function, args, "sm103").compile()
+        return lowered_for(function, args, "sm103", rows).compile()
 
     with row_joins("qkv"):
-        products = side_by_side_products(monkeypatch, _under_mxfp8(layer.apply), params, x, trace=compiled)
-    assert TERMS_PROJECTIONS in {names for names, _ in products}, products
+        products = side_by_side_products(monkeypatch, run, params, x, x, trace=compiled)
+    assert {names for names, _ in products} == ({TERMS_PROJECTIONS} if form == "apart" else set()), products
 
 
 def test_extended_side_by_side_guards_qsa_dce_unaligned_width_and_mla_overrides():

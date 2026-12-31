@@ -274,7 +274,8 @@ def _one_pass(module, x, *, span: tuple[int, int], train: bool, inputs: Mapping,
     the publications `store` holds: the block as its first pass runs it (`spanned.first_pass_runs`), then the
     coda after it where every pass exits through it."""
     from ..dense import captures_any_method
-    from . import decoder_stages, spanned
+    from . import decoder_stages, looping, spanned
+    from .spanned import SpanCarry, WriteCarry
 
     reads = None if module.loop is None else residual_reads(module.loop)
     block_end = span[1] if reads is None else min(span[1], module.loop.span(module.num_layers)[1])
@@ -287,14 +288,13 @@ def _one_pass(module, x, *, span: tuple[int, int], train: bool, inputs: Mapping,
             state = stack(x, span=block)
         else:
             runs, scan_sub_block = plan
-            spanned_kw = {'prior_bank': decoder_stages.SCANNED_SPAN} if scan_sub_block else {}
             state = x
             for start, end in runs:
-                if end - start > reads.block_size:
-                    state = stack(state, span=(start, end),
-                                  prior_bank=spanned.recorded_reads(state, reads, (start, end))).stream
-                else:
-                    state = stack(state, span=(start, end), **spanned_kw)
+                prior = looping.first_pass_prior_bank(
+                    module, reads, (start, end), state, periodic=end - start > reads.block_size,
+                    scanned_span=scan_sub_block)
+                ran = stack(state, span=(start, end), **({} if prior is None else {'prior_bank': prior}))
+                state = ran.stream if isinstance(ran, (SpanCarry, WriteCarry)) else ran
     return stack(state, span=(block_end, span[1])) if block_end < span[1] else state
 
 

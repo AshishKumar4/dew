@@ -11,8 +11,9 @@ import jax.numpy as jnp
 
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.mesh import explicit_placement
+from dew.nn.kernels.grouped_rows import rows_taken_oob
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import launched_whole, rows_taken
+from dew.nn.sharding import launched_whole
 
 from . import generation
 from .generation import INHERENT
@@ -134,7 +135,7 @@ def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
         return gather_sum(cotangent, table, dtype=dtype)
     # At least fp32 and the cotangent's own width (an fp64 output's rows under x64), rounded after the sum.
     wide = at_least_fp32(dtype, cotangent.dtype)
-    slots = rows_taken(cotangent, table.ravel()).astype(wide)
+    slots = rows_taken_oob(cotangent, table.ravel()).astype(wide)
     return jnp.sum(slots.reshape(*table.shape, cotangent.shape[-1]), axis=1).astype(dtype)
 
 

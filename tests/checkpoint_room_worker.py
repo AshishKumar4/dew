@@ -378,6 +378,71 @@ def late_plan(args) -> dict:
     return report
 
 
+def unopened_inventory(args) -> dict:
+    """Two processes saving steps 1 and 2 of a fit's state, each scored by a ranking, then a fresh handle on
+    the run, its store never opened, ranking a worse evaluation (`_room.ranked_candidates`), whose steps
+    process 0 reads alone, and reading its newest step (`Checkpoints.latest`): reports how many candidates it
+    ranked and the step it read."""
+    import dataclasses
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.checkpoints import Checkpoints, Ranking
+    from dew.checkpoints._room import ranked_candidates
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    run = str(args.out.parent / "run")
+    with Checkpoints(run, keep=10) as checkpoints:
+        checkpoints.save(1, state, ranking=Ranking("loss", 0.5, "min", 1))
+        checkpoints.save(2, dataclasses.replace(state, step=state.step + 1),
+                         ranking=Ranking("loss", 0.4, "min", 1))
+        checkpoints.wait()
+    reopened = Checkpoints(run, keep=10)
+    candidates = ranked_candidates(reopened, [Ranking("loss", 0.9, "min", 1)])
+    latest = reopened.latest
+    reopened.close()
+    return {"candidates": len(candidates), "latest": latest}
+
+
+def named_resume(args) -> dict:
+    """Two processes training a configured run named "run" for two steps, then again for four, resuming it,
+    process 1's every read of the run's record (`RUN_FILE`) failing with an I/O error in the second: reports
+    the step the second ended at."""
+    from unittest import mock
+
+    import jax
+    from affine_run import BATCH, Counting, Regression
+    from etils import epath
+
+    from dew.checkpoints import RUN_FILE
+    from dew.config import RunConfig, TrainerConfig
+    from dew.data.dataset import Loader
+
+    root = str(args.out.parent / "runs")
+    paths = type(epath.Path(root))
+    read = paths.read_text
+
+    def config(steps: int) -> RunConfig:
+        return RunConfig(trainer=TrainerConfig(checkpoint_dir=root, steps=steps, checkpoint_every=1,
+                                               log_every=1, eval_every=None))
+
+    def reading(path, *given, **asked):
+        if jax.process_index() == 1 and path.name == RUN_FILE:
+            raise OSError(errno.EIO, f"Input/output error reading {path}")
+        return read(path, *given, **asked)
+
+    data = Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH)
+    config(2).train(Regression(), data, name="run")
+    with mock.patch.object(paths, "read_text", reading):
+        state = config(4).train(Regression(), data, name="run")
+    return {"steps": int(state.step)}
+
+
 def unswept(args) -> dict:
     """Two processes' run beside a frozen base (`Based`), saving every step into one shared directory, where
     process 0's listing of the frozen store fails with an I/O error as step 3's save sweeps it
@@ -1415,7 +1480,8 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "cancelled_failed_write": failed_write,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank,
-         "blind_record": blind_rank, "signalled_wait": signalled_wait}
+         "blind_record": blind_rank, "signalled_wait": signalled_wait,
+         "unopened_inventory": unopened_inventory, "named_resume": named_resume}
 
 
 def main(argv=None) -> None:

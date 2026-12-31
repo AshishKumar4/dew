@@ -179,7 +179,7 @@ class PhasePasses[L, E]:
 
     def draw(self, words: tuple[int, ...]) -> Callable[[int], int] | None:
         """The run's sampled pass count at a global position (`SampledPasses.count`) under the key `words`
-        its state draws them under (`dew.training.trainer.Trainer.passes_words`, the placement's that made
+        its state draws them under (`dew.training.trainer.Trainer._passes_words`, the placement's that made
         it), the one draw its drawing step reads at each microbatch's position
         (`dew.training.compiler.DrawingStep`) and a rollout at each of its batches'
         (`dew.training.rollout.PassDrawing`); None where the run draws none."""

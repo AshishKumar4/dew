@@ -18,10 +18,11 @@ import functools
 import hashlib
 import io
 import json
+import logging
 import re
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TextIO
 
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
 
     from dew.figures import Figure
 
+_log = logging.getLogger(__name__)
 
 type Reported = Record | Artifact
 """What a tracker is handed: one of the run's own records, or an artifact an
@@ -424,6 +426,36 @@ class LocalTracker(_OwnedTracker):
                        *((f"Journal close of {name}", handle.close) for name, handle in self._files.items())])
         finally:
             self._files.clear()
+
+
+class RunJournal(LocalTracker):
+    """A configured run's own journal beside its checkpoints (`dew.config.RunConfig.train`), which the run
+    keeps whether or not it is asked to: a report its storage refuses (an `OSError`, a read-only or failed
+    mount) is said once and leaves the journal unwritten from then on, the run going on to its fit, whose
+    checks meet that storage (`dew.checkpoints._room.preflight`; row 21750: the journal's first record, on a
+    read-only mount, ended a fresh run before those checks). A tracker the program passes raises as it
+    fails."""
+
+    def __init__(self, directory: str | Path, *, plots: bool = False):
+        super().__init__(directory, plots=plots)
+        self.refused: OSError | None = None
+        """The storage's refusal of the journal's first report it refused, past which it writes none."""
+
+    def log(self, scalars: Mapping[str, float], step: int) -> None:
+        self._kept(lambda: LocalTracker.log(self, scalars, step))
+
+    def artifact(self, value: Reported, step: int) -> None:
+        self._kept(lambda: LocalTracker.artifact(self, value, step))
+
+    def _kept(self, report: Callable[[], None]) -> None:
+        if self.refused is not None:
+            return
+        try:
+            report()
+        except OSError as refused:
+            self.refused = refused
+            _log.warning("the run's journal in %s could not be written (%r), so the run goes on without it",
+                         self.directory, refused)
 
 
 def _curves(history: Mapping[str, list[tuple[int, float]]], metrics: tuple[str, ...], *, smooth: int = 1,

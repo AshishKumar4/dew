@@ -29,6 +29,13 @@ from .common import (
     zero_work,
 )
 
+BLOCK_QUANTIZE_HAS_GATHER: bool = any(
+    attr["name"] == "has_gather" for attr in SCHEMA["composites"]["rime.block_quantize"]["attrs"])
+"""Whether the installed Rime wheel supports `has_gather` on `rime.block_quantize`."""
+
+EXPERT_ORDER: bool = "rime.expert_order" in SCHEMA["composites"]
+"""Whether the installed Rime wheel provides the fused `rime.expert_order` composite."""
+
 
 @functools.lru_cache(maxsize=512)
 def _planned_norm_bwd_groups(sm: str, sm_count: int, smem_limit: int, rows: int, cols: int,
@@ -811,30 +818,34 @@ def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array
 def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: float | None = None,
                            transpose: bool, tiled_scales: bool, accurate: bool, uses_pdl: bool,
                            dual_orientation: bool = False, tiled_scales_col: bool = False,
-                           batched: bool = False, has_live: bool = False,
+                           batched: bool = False, has_gather: bool = False, has_live: bool = False,
                            rounded_to: str | None = None, dynamic_tensor_scale: bool = False,
                            prologue: str | None = None, input_parts: int = 1,
                            decoded_dtype: str | None = None, kept_dtype: str | None = None,
                            scale_group_blocks: int = 1, slices: tuple[int, ...] = (),
                            per_row_46_mae: bool = False,
                            ceil_pow2_scale: bool = False) -> tuple[jax.Array, ...]:
-    """`rime.block_quantize`: the source `x` (its rows past `live` zeros, each value first rounded to
-    `rounded_to`) through its `prologue` where given (an element program of its `input_parts` column parts
-    side by side, its sides the operands after the tensor scale; its output kept in `kept_dtype`),
-    quantized along its last axis (along its rows with `transpose`, the codes written
-    transposed; in both where `dual_orientation`): its codes and scale bytes (`_quantize_blocks_f32`), or
-    with `decoded_dtype` each code times its block's scale in that dtype in the source's layout. With
-    `per_row_46_mae` each row takes a scale of its own in place of a tensor's (`bits.nvfp4_rows_coded`): its
-    NVFP4 codes two a byte, its blocks' E4M3 scales and the rows' fp32 ones. A batch
-    `[B, rows, depth]` lays its tiled scales `[B, rows / 128, depth / 128, 512]`, each tile's bytes in the
-    order a matrix's `[32, 16]` holds them."""
+    """`rime.block_quantize`: the source `x` (gathered via `gather_indices` with OOB zero-fill where
+    `has_gather`, its rows past `live` zeros, each value first rounded to `rounded_to`) through its
+    `prologue` where given (an element program of its `input_parts` column parts side by side, its sides the
+    operands after the tensor scale; its output kept in `kept_dtype`), quantized along its last axis (along
+    its rows with `transpose`, the codes written transposed; in both where `dual_orientation`): its codes and
+    scale bytes (`_quantize_blocks_f32`), or with `decoded_dtype` each code times its block's scale in that
+    dtype in the source's layout. With `per_row_46_mae` each row takes a scale of its own in place of a
+    tensor's (`bits.nvfp4_rows_coded`): its NVFP4 codes two a byte, its blocks' E4M3 scales and the rows'
+    fp32 ones. A batch `[B, rows, depth]` lays its tiled scales `[B, rows / 128, depth / 128, 512]`, each
+    tile's bytes in the order a matrix's `[32, 16]` holds them."""
     from dew._rime import hooks
 
     del uses_pdl, batched
     x = operands[0]
-    (live, ts_buf), at = _take_optional(operands, 1, has_live, dynamic_tensor_scale)
+    (gather, live, ts_buf), at = _take_optional(operands, 1, has_gather, has_live, dynamic_tensor_scale)
     ts_eff: jax.Array | float | None = ts_buf if ts_buf is not None else tensor_scale
     xf = x.astype(jnp.float32)
+    if gather is not None:
+        from dew.nn.kernels.grouped_rows import rows_taken_oob
+
+        xf = rows_taken_oob(xf, gather)
     if live is not None:
         r_idx = jnp.arange(xf.shape[-2], dtype=jnp.int32)
         mask = r_idx < jnp.maximum(live.reshape(()).astype(jnp.int32), jnp.int32(0))
@@ -879,17 +890,20 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
                    tensor_scale: float | None = None,
                    transpose: bool = False, tiled_scales: bool = False,
                    dual_orientation: bool = False, tiled_scales_col: bool = False,
-                   live: jax.Array | None = None, rounded_to: jnp.dtype | str | None = None,
+                   gather: jax.Array | None = None, live: jax.Array | None = None,
+                   rounded_to: jnp.dtype | str | None = None,
                    tensor_scale_buf: jax.Array | None = None,
                    prologue: str | None = None, input_parts: int = 1, decoded_dtype: DTypeLike | None = None,
                    kept_dtype: DTypeLike | None = None, scale_group_blocks: int = 1,
                    slices: tuple[int, ...] = (), per_row_46_mae: bool = False, ceil_pow2_scale: bool = False,
                    accurate: bool | None = None, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.block_quantize` (`format='mxfp8'|'nvfp4'`, 2D/3D, single or dual orientation, a prologue
-    program's output of its `sides` where given, decoded where `decoded_dtype`, single-pass residual NVFP4
-    terms where `slices` is non-default, NVFP4 at each row's own scale where `per_row_46_mae`, MXFP8 at scales
-    that saturate none where `ceil_pow2_scale`)."""
+    """Emit `rime.block_quantize` (`format='mxfp8'|'nvfp4'`, 2D/3D, optional `gather` index table with OOB
+    zero-fill, single or dual orientation, a prologue program's output of its `sides` where given, decoded
+    where `decoded_dtype`, single-pass residual NVFP4 terms where `slices` is non-default, NVFP4 at each
+    row's own scale where `per_row_46_mae`, MXFP8 at scales that saturate none where `ceil_pow2_scale`)."""
     ops: list[jax.Array] = [x]
+    if gather is not None:
+        ops.append(jnp.asarray(gather, dtype=jnp.int32))
     if live is not None:
         ops.append(jnp.asarray(live, dtype=jnp.int32).reshape(1))
     if tensor_scale_buf is not None:
@@ -904,6 +918,7 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
         dual_orientation=True if dual_orientation else None,
         tiled_scales_col=True if tiled_scales_col else None,
         batched=True if x.ndim == 3 else None,
+        has_gather=True if gather is not None else None,
         has_live=True if live is not None else None, rounded_to=rt_tag,
         dynamic_tensor_scale=True if tensor_scale_buf is not None else None,
         prologue=prologue,
@@ -923,6 +938,28 @@ def router(logits: jax.Array, *bias: jax.Array, meaning: Callable[..., tuple[jax
     E]` and with `emit_counts` each expert's count of the chosen slots `[E]` int32. Its decomposition is its
     caller's `meaning`, the router's own arithmetic (`dew.nn.kernels.router.RouterForm`)."""
     return _emit_working("rime.router", meaning, zero_work, logits, *bias, **attrs)
+
+
+def _expert_order_decomp(indices: jax.Array, *, experts: int, uses_pdl: bool = False
+                         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    del uses_pdl
+    keys = indices.astype(next(dtype for dtype in (jnp.uint8, jnp.uint16, jnp.uint32)
+                               if experts <= jnp.iinfo(dtype).max))
+    ordered, slots = lax.sort((keys, jnp.arange(indices.size, dtype=jnp.int32)), num_keys=1)
+    sorted_ids = ordered.astype(jnp.int32)
+    bounds = jnp.searchsorted(sorted_ids, jnp.arange(experts + 1, dtype=jnp.int32),
+                              method="scan_unrolled").astype(jnp.int32)
+    inverse = jnp.empty_like(slots).at[slots].set(
+        jnp.arange(slots.size, dtype=jnp.int32), unique_indices=True, wrap_negative_indices=False)
+    return slots, sorted_ids, bounds, inverse
+
+
+def expert_order(indices: jax.Array, *, experts: int, uses_pdl: bool = False
+                 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Emit `rime.expert_order` over 1D `int32 [N]` expert indices in `[0, experts]`:
+    returns `(slots, sorted_ids, bounds [experts+1], inverse)` in one launch."""
+    return _emit_working("rime.expert_order", _expert_order_decomp, zero_work,
+                         indices.astype(jnp.int32), experts=int(experts), uses_pdl=uses_pdl)
 
 
 def _gather_row_decomp(*operands: jax.Array, kind: str, routes: int, has_weights: bool,

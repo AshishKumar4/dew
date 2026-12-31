@@ -413,7 +413,7 @@ def test_an_accumulating_scanned_step_holds_no_extra_gradient_buffer(generation,
     (`Transaction._read_once`): each accumulates as an unscanned step does, whose numerics a branched
     loss's witnesses (`test_an_accumulating_scanned_step_matches_unrolled`)."""
 
-    wide = {**TINY_DECODER, "emb_features": 64, "mlp_features": 2048}
+    wide = {**TINY_DECODER, "num_layers": 5, "emb_features": 64, "mlp_features": 1024}
     model = models.build("causal_transformer", vocab_size=96, **wide, num_kv_heads=2, dtype=dtype)
 
     def ahead(accumulation: int, split: int, rows: int, dropped: float = 0.0, kind: type = LMObjective):

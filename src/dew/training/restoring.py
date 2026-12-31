@@ -34,9 +34,9 @@ _log = logging.getLogger(__name__)
 
 
 def reset_objective[L, E](trainer: Trainer[L, E]) -> None:
-    """Reset trainer, compiler, and phase passes to `stated_objective` with no checkpoint provenance."""
+    """Reset trainer, compiler, and phase passes to `_stated_objective` with no checkpoint provenance."""
     trainer._admitted_training = None
-    trainer.phase_passes.bound(trainer.stated_objective, trainer, trainer._compiler)
+    trainer.phase_passes.bound(trainer._stated_objective, trainer, trainer._compiler)
 
 
 def stamped[L, E](trainer: Trainer[L, E], state: TrainState) -> TrainState:
@@ -49,28 +49,28 @@ def stamped[L, E](trainer: Trainer[L, E], state: TrainState) -> TrainState:
 def bind_checkpoint_training[L, E](trainer: Trainer[L, E], training: JSON) -> None:
     """Bind the resumed objective for `training` through the shared cache and record the objective's
     canonical replayable resume binding (`Objective.resumed_training`), or None when unchanged."""
-    admitted = trainer.stated_objective.resumed(training)
-    if admitted is trainer.stated_objective:
+    admitted = trainer._stated_objective.resumed(training)
+    if admitted is trainer._stated_objective:
         reset_objective(trainer)
         return
-    binding = trainer.stated_objective.resumed_training(training)
+    binding = trainer._stated_objective.resumed_training(training)
     key = json.dumps(binding, sort_keys=True, separators=(",", ":"))
     cached = trainer._resumed_objectives.get(key)
     if cached is None:
-        cached = admitted if binding == training else trainer.stated_objective.resumed(json.loads(key))
+        cached = admitted if binding == training else trainer._stated_objective.resumed(json.loads(key))
         trainer._resumed_objectives[key] = cached
     trainer._admitted_training = key
     trainer.phase_passes.bound(cached, trainer, trainer._compiler)
 
 
 def objective_for[L, E](trainer: Trainer[L, E], state: TrainState | None) -> Objective[L, E]:
-    """The objective for `state`: `stated_objective.resumed(...)` when `state` carries checkpoint
-    training provenance (across placements, trainers, or fresh processes), else `stated_objective`."""
+    """The objective for `state`: `_stated_objective.resumed(...)` when `state` carries checkpoint
+    training provenance (across placements, trainers, or fresh processes), else `_stated_objective`."""
     if state is None or state.checkpoint_training is None:
-        return trainer.stated_objective
+        return trainer._stated_objective
     cached = trainer._resumed_objectives.get(state.checkpoint_training)
     if cached is None:
-        cached = trainer.stated_objective.resumed(json.loads(state.checkpoint_training))
+        cached = trainer._stated_objective.resumed(json.loads(state.checkpoint_training))
         trainer._resumed_objectives[state.checkpoint_training] = cached
     return cached
 
