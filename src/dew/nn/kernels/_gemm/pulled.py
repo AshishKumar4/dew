@@ -12,7 +12,8 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 
-from dew._rime import composites, hooks, rows_dispatch
+from dew._rime import hooks, rows_dispatch
+from dew._rime.composites import common as rime_common
 from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels._gemm.hooks import PulledPrologue
@@ -56,11 +57,13 @@ PULLED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float
 
 def _declined(case: PulledCase, sm: str) -> str | None:
     """Why Rime's planner declines the pullback's row map at its operands on `sm`
-    (`composites.Launch.declined`); one that states no program makes no launch."""
+    (`rime_common.Launch.declined`); one that states no program makes no launch."""
+    from dew._rime.composites import rows as rime_rows
+
     if not isinstance(case.program, str):
         return "the pullback states no element program"
-    return composites.launch(composites.row_map, *case.operands, program=case.program,
-                             outputs=case.outputs, aliases=case.aliases).declined(sm)
+    return rime_common.launch(rime_rows.row_map, *case.operands, program=case.program,
+                              outputs=case.outputs, aliases=case.aliases).declined(sm)
 
 
 PULLED: Op[PulledCase] = Op(generation.Choice.PROLOGUE_PULLBACK, (
@@ -90,6 +93,8 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     `group_sizes`' sum) zeros; None where XLA's pullback runs. With `packed`, the operands are adjacent
     column ranges of one projection, read and written in that layout (its cotangent one `[rows, parts *
     depth]` output, in place of it). The selector still sees their individual logical shapes."""
+    from dew._rime.composites import rows as rime_rows
+
     floating = (d_operand, lhs, *sides)
     case, spec = plan(meaning, dtype, floating, group_sizes, packed)
     if select(PULLED, case).kernel != 'rime':
@@ -98,7 +103,7 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     laid = (d_operand, *((lhs, *sides) if packed is None else (packed,)),
             *(() if group_sizes is None else (_row_mask(group_sizes, lhs.shape[0]),)))
     operands = tuple(each for each, read in zip(laid, case.read, strict=True) if read)
-    launch = functools.partial(composites.row_map, program=case.program, outputs=case.outputs,
+    launch = functools.partial(rime_rows.row_map, program=case.program, outputs=case.outputs,
                                aliases=case.aliases)
     if spec is None:
         return launch(*operands)

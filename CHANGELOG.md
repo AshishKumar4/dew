@@ -32,6 +32,18 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - An attention layer's relative bias states and sinks join its projections only where its query, key and value
   share a launch already: beside a packed layer's one projection they made a join of their own, which a bf16
   run on a B300 refused.
+- A trainer stores every parameter it draws fresh as its numerics state (`dtypes.params`) whatever compute
+  its modules establish, a backbone stating its own storage beside a head stating none among them, and reads
+  numerics naming their compute by an alias (`'f4'`) as the dtype it names, at a resume too. A resume that
+  would store a parameter narrower than its checkpoint saved it is refused: it narrowed float32 masters
+  unsaid, a decision run's kept under `bf16-true` by its record and resumed by a trainer handed those numerics
+  alone.
+- `dew.training` no longer exports `UpdateBatch` and `FitPolicy`, which no argument takes since a
+  `Trainer` states `accumulation`, `update_tokens`, `split`, `remat` and `microbatches` itself; both stay in
+  `dew.training.policy`. A trainer's and a run config's plumbing is private: `Trainer.stated_objective`,
+  `state_mesh`, `placed_passes` and `passes_words`, `RunConfig.unrecorded`, `readied`, `check_process` and
+  `reads_passes`, and `DecoderRunConfig.handed_passes`. `dew.telemetry.instrumentation.compiled_flops` is
+  removed: `step_flops(executable).hardware` counts the same.
 - A layer or `gemm` over a packed matrix its own product does not take (an FP8 release, an MXFP8 bank, a
   bf16 window under fp32 rows) decodes it inside the product and again in its derivative, which holds the
   matrix packed: it held the decoded values, every layer's of a scanned run training adapters over a frozen

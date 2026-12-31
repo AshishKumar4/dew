@@ -174,28 +174,35 @@ def banks_placed_over(parameters, parameter_axes: Sequence[LogicalAxes], axes: t
     """The leading part of `axes` (the rules' split of a dispatch's experts, `expert_routes.expert_axes`)
     every expert's own parameter (`over_experts`) holds its experts over as placed on `mesh`
     (`_parameter_specs`: as its type places it over Explicit axes, else as the rule table places its whole
-    shape, a bank too small to split kept whole), split over it or held whole with its sum still to take
-    (`own_split`): the axes an exchange of their rows runs over, none where the layout keeps a bank whole.
-    Past the axes a map over the dispatch's rows holds (`mapped`), which reads its banks whole over them."""
+    shape, a bank too small to split kept whole), split over it or held whole, read at each device's own
+    experts (`own_split`), as far as one of them places its experts over it: the axes an exchange of their
+    rows runs over, none where the layout keeps every one whole, a replicated bias beside banks split over
+    them read at each device's own experts. Past the axes a map over the dispatch's rows holds (`mapped`),
+    which reads its banks whole over them."""
     explicit = bool(axes) and set(axes) <= set(mesh.explicit_axes)
     _, experts = _parameter_specs(parameters, parameter_axes, set(mesh.axis_names) - set(mapped),
                                   explicit=explicit)
     held = len(axes)
     while held and any(own_split(entry, axes[:held]) is None for entry in experts):
         held -= 1
-    return axes[:held]
+    # As far as some parameter places its experts: split over the axes, or summed over them still; where no
+    # parameter is an expert's own (a dispatch of rows alone), every axis that holds.
+    placed = [next((at for at, axis in enumerate(axes[:held]) if axis not in (*mesh_axes(
+        spec_partitions(entry, 1)[0]), *entry.reduced)), held) for entry in experts]
+    return axes[:max(placed, default=held)]
 
 
 def own_split(spec: P, axes: tuple[str, ...]) -> tuple[str, ...] | None:
     """The leading part of an exchange's `axes` that an expert's own parameter (`over_experts`), placed by
     `spec` on a device of the exchange's map (a stack's past its layers' dimension), splits its experts over,
-    the rest of them held whole with its sum over them still to take (a gathered loop's copy,
-    `sharding.gathered_over`): its shard holds this device's experts among those it holds, at its linear
-    index over the rest (`_read_parameter`). None where it places its experts otherwise, which holds no
-    device's own experts as a run (`dew.nn.moe`'s exchange refuses it)."""
+    the rest of them held whole, replicated (a bias too small to split) or with its sum over them still to
+    take (a gathered loop's copy, `sharding.gathered_over`): its shard holds this device's experts among
+    those it holds, at its linear index over the rest (`_read_parameter`). None where it places its experts
+    otherwise, which holds no device's own experts as a run (`dew.nn.moe`'s exchange refuses it)."""
     split = mesh_axes(spec_partitions(spec, 1)[0])
     whole = axes[len(split):]
-    return split if split == axes[:len(split)] and set(whole) <= set(spec.reduced) else None
+    elsewhere = set(spec_axes(spec)) - set(split)
+    return split if split == axes[:len(split)] and not elsewhere & set(whole) else None
 
 
 def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | None, axes: tuple[str, ...]):
@@ -205,8 +212,9 @@ def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | Non
     reduces and scatters the master gradient before any rounding, a packed bank's planes (`Layered(NvFp4 |
     MxFp8Bank)`) each in its own storage dtype. An exchange's over its `axes` (`own_experts`, the experts each
     device holds) at this device's experts, which the exchange's axes gather none of: its shard where it
-    splits them over every axis, else, held whole over the axes past those it splits (`own_split`), its sum
-    over them still to take, read at them; None for a parameter of no expert's own (`over_experts`)."""
+    splits them over every axis, else, held whole over the axes past those it splits (`own_split`),
+    replicated or its sum over them still to take, read at them, its gradient each device's own experts'
+    part; None for a parameter of no expert's own (`over_experts`)."""
     if _layered(parameter) and isinstance(parameter.stack, formats.PACKED_BANKS):
         planes, rebuilt = jax.tree.flatten(parameter.stack)
         read = [_own_read(plane_spec.update(partitions=plane_spec.partitions[1:]), own_experts, axes)
@@ -296,3 +304,86 @@ def _read_wide[Parameters](parameters: Parameters, *, deferred: bool = False,
             for leaf, held in zip(leaves, wide, strict=True)
         ])
     return leaves, wide, read
+
+
+def _expert_dim(axes: LogicalAxes | None) -> int | None:
+    """Leading declared `exp` dimension past any leading stacked layer axes, or None."""
+    if axes is None:
+        return None
+    exp_dim = next((index for index, axis in enumerate(axes) if axis is not None), len(axes))
+    return exp_dim if len(axes) - exp_dim >= 2 and over_experts(axes[exp_dim:]) else None
+
+
+def _expert_group(path) -> tuple[str, ...]:
+    """Dispatch-group key for an `over_experts` parameter: its enclosing `experts` subtree."""
+    from dew.batch import FROZEN
+
+    from .sharding import parameter_path
+
+    names = parameter_path(path)
+    trimmed = names[1:] if names and names[0] in ('params', FROZEN) else names
+    at = next((index for index in range(len(trimmed) - 1, -1, -1) if trimmed[index] == 'experts'), None)
+    return trimmed[:at + 1] if at is not None else trimmed[:-1]
+
+
+def exchanged_expert_axes(path, shape: tuple[int, ...], spec: P,
+                          mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh) -> frozenset[str]:
+    """Mesh axes splitting an expert parameter's `exp` dimension that its mixture exchanges tokens over."""
+    from .expert_routes import exchange_axes
+    from .sharding import declared_axes, declared_dispatch
+
+    exp_dim = _expert_dim(declared_axes(path, len(shape)))
+    if exp_dim is None:
+        return frozenset()
+    placed = mesh_axes(spec_partitions(spec, len(shape))[exp_dim])
+    if not placed:
+        return frozenset()
+    return frozenset(exchange_axes(declared_dispatch(path), shape[exp_dim], placed, mesh))
+
+
+def retained_expert_axes(
+    leaves: Sequence[tuple[Sequence, tuple[int, ...], P, bool]],
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
+    gather_axes: Collection[str],
+) -> list[frozenset[str]]:
+    """Complete-layer exchange axes retained in place per `(path, shape, spec, reduced)` leaf when
+    `gather_axes` would otherwise be gathered: mirrors `banks_placed_over`/`own_split` after releasing
+    non-exchange gathered axes (such as `sequence` folded onto `exp` by `Layout.state_spec`), so every
+    `over_experts` leaf of a mixture shares one coherent decision across gathering, handoff, and planning."""
+    from .expert_routes import exchange_axes, expert_axes
+    from .sharding import declared_axes, declared_dispatch
+
+    gather_set = frozenset(gather_axes)
+    retained: list[frozenset[str]] = [frozenset() for _ in leaves]
+    groups: dict[tuple[str, ...], list[tuple[int, int, str, tuple[str, ...], bool]]] = {}
+    for index, (path, shape, spec, reduced) in enumerate(leaves):
+        exp_dim = _expert_dim(declared_axes(path, len(shape)))
+        if exp_dim is None:
+            continue
+        placed = mesh_axes(spec_partitions(spec, len(shape))[exp_dim])
+        groups.setdefault(_expert_group(path), []).append(
+            (index, shape[exp_dim], declared_dispatch(path), placed, reduced))
+    for members in groups.values():
+        counts = {count for _, count, *_ in members}
+        dispatches = {dispatch for _, _, dispatch, *_ in members}
+        if len(counts) != 1 or len(dispatches) != 1:
+            continue
+        num_experts, dispatch = next(iter(counts)), next(iter(dispatches))
+        exp_axes = expert_axes(num_experts, mesh)
+        held = len(exp_axes)
+        while held:
+            cand = exp_axes[:held]
+            if exchange_axes(dispatch, num_experts, cand, mesh) == cand:
+                released = gather_set - frozenset(cand)
+                if all(
+                    (kept := tuple(a for a in placed if a not in released)) == cand[:len(kept)]
+                    and (not (whole := cand[len(kept):]) or (reduced and set(whole) <= gather_set))
+                    for _, _, _, placed, reduced in members
+                ):
+                    break
+            held -= 1
+        if held:
+            cand_set = frozenset(exp_axes[:held])
+            for index, _, _, placed, _ in members:
+                retained[index] = cand_set & frozenset(placed)
+    return retained

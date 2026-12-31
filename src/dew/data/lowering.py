@@ -2030,7 +2030,7 @@ class _Build:
             # Cache fills read through an iterator owning them (`_Filled`); its draws count on (row 21676).
             given = _as_iter(rows, self.loading) if _fills(rows) else rows
             rows = drawn_native(given, stage.function, self.stage_seed(pipeline, at, partition),
-                                counts=lambda: self.counts_draws("native_draws"))
+                                ruled=self.counts_draws, name=_identity(stage).name)
         elif isinstance(stage, Batched) and stage.same_rows and isinstance(rows, pygrain.MapDataset):
             # Its groups the order's own records (rows 9007, 9784), as many held as its reads hold (9711).
             rows = _GroupedRows(rows, BatchedGroups(stage), stage.size,

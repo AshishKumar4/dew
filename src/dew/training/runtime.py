@@ -39,6 +39,7 @@ from dew._devices import (
     cuda_plugin,
     flags_hold,
     flags_set,
+    platform_env,
     write_share,
     xla_flag,
 )
@@ -231,7 +232,8 @@ def _join_process_pool(environment: ClusterEnvironment | None, joins: bool) -> N
     tasks = slurm_tasks_here()
     slurm = isinstance(environment, Scheduler) and environment.name == "slurm"
     place = environment.place() if slurm and isinstance(environment, Scheduler) else None
-    if place is not None and (place.process_count or 0) > 1 and tasks is not None and runs_on_gpu(os.environ):
+    if (place is not None and (place.process_count or 0) > 1 and tasks is not None
+            and runs_on_gpu(platform_env())):
         # Before joining: a pool whose ranks see GPUs they will not use
         # trains on fewer than it was given, and nothing reports it.
         gpus = communicators.local_gpus()
@@ -265,7 +267,7 @@ def joining_of(environment: ClusterEnvironment | None) -> Joining:
     joining = Joining() if environment is None else environment.joining()
     slurm = isinstance(environment, Scheduler) and environment.name == "slurm"
     if slurm and slurm_tasks_here() == 1 and joining.local_device_ids is None \
-            and LOCAL_DEVICES not in os.environ and runs_on_gpu(os.environ) \
+            and LOCAL_DEVICES not in os.environ and runs_on_gpu(platform_env()) \
             and (gpus := communicators.local_gpus()):
         return dataclasses.replace(joining, local_device_ids=gpus)
     return joining

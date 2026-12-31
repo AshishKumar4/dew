@@ -22,7 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import PartitionSpec as P
 
-from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
+from dew._rime import rows_dispatch as _rime_rows
 from dew.layout import document_firsts
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32, exact_products
@@ -265,6 +265,8 @@ def _rime_scan(x, dt, A, B, C, D, state, bias, starts, forked, walk: _rime_rows.
     its given states `[B, S', D, N]`, its walk one span a row through its forks table (`_forks`), whose slots
     hold their states a row of channels each (`[B, S', N, D]`): the binder keeps the forward's held states,
     and the backward returns the given states' gradient in the state's."""
+    from dew._rime.composites import walks as rime_walks
+
     group = walk.reverse_group(x.nbytes + dt.nbytes)
     rows, span_tokens = group.shape[0], group.span()
 
@@ -273,9 +275,9 @@ def _rime_scan(x, dt, A, B, C, D, state, bias, starts, forked, walk: _rime_rows.
 
     def launched(x, dt, A, B, C, D, state, bias, starts, forked, *, stride=span_tokens):
         forks = None if forked is None else _forks(forked, x.shape[1])
-        out, final, *kept = _rime_composites.selective_scan(x, dt, A, B, C, D, tabled(state, forked), bias,
-                                                            starts, forks, span_tokens=stride,
-                                                            held=0 if forked is None else forked.held)
+        out, final, *kept = rime_walks.selective_scan(x, dt, A, B, C, D, tabled(state, forked), bias,
+                                                      starts, forks, span_tokens=stride,
+                                                      held=0 if forked is None else forked.held)
         return (out, final), (kept[0] if kept else None)
 
     def value(*operands):
@@ -292,7 +294,7 @@ def _rime_scan(x, dt, A, B, C, D, state, bias, starts, forked, walk: _rime_rows.
 
         def reverse(group):
             x, dt, B, C, entering, dy, dfinal, starts, forks, held = group
-            return _rime_composites.selective_scan_bwd(
+            return rime_walks.selective_scan_bwd(
                 x, dt, A, B, C, D, entering, dy, dfinal, bias, starts, forks, held, span_tokens=span_tokens)
 
         inputs = (x, dt, B, C, entering, jnp.asarray(dy, x.dtype), jnp.asarray(dfinal, jnp.float32),

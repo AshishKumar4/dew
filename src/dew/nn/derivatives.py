@@ -55,6 +55,7 @@ from jax.extend import core as jax_core
 
 from dew import _cache, _records
 from dew._facts import Held
+from dew._interrupts import interrupts_held
 from dew.nn import programs, widening
 from dew.nn.derivative_kinds import (
     Algebra,
@@ -1368,7 +1369,9 @@ def seal_span(function: types.FunctionType, dependencies: tuple[Callable, ...]) 
 class _SpanStatementCache:
     """Bounded LRU cache mapping `(kind_name, guard)` for pure library functions, sealed composites, and
     immutable `functools.partial` spans (`_bound_span`) to their canonical `_stated.stated` digest string
-    alone (zero strong reference to any span function, partial, or closure)."""
+    alone (zero strong reference to any span function, partial, or closure). Its lock is taken with interrupts
+    held (`dew._interrupts.interrupts_held`), at every read, publication and clearing: from Python 3.14 an
+    interrupt landing at a `with` statement's acquisition left the lock held for ever (row 21710)."""
 
     def __init__(self, maxsize: int) -> None:
         self._maxsize = maxsize
@@ -1379,7 +1382,7 @@ class _SpanStatementCache:
 
     def __call__(self, function: Callable, kind_name: str, guard: Hashable) -> str | None:
         key = (kind_name, guard)
-        with self._lock:
+        with interrupts_held(), self._lock:
             if key in self._entries:
                 self._hits += 1
                 self._entries.move_to_end(key)
@@ -1390,7 +1393,7 @@ class _SpanStatementCache:
         except unestablished as unstated:
             _log.debug("a marked span no statement holds is traced at each call: %s", str(unstated))
             digest = None
-        with self._lock:
+        with interrupts_held(), self._lock:
             if key in self._entries:
                 self._hits += 1
                 self._entries.move_to_end(key)
@@ -1402,11 +1405,11 @@ class _SpanStatementCache:
         return digest
 
     def cache_info(self) -> functools._CacheInfo:
-        with self._lock:
+        with interrupts_held(), self._lock:
             return functools._CacheInfo(self._hits, self._misses, self._maxsize, len(self._entries))
 
     def cache_clear(self) -> None:
-        with self._lock:
+        with interrupts_held(), self._lock:
             self._entries.clear()
             self._hits = 0
             self._misses = 0

@@ -330,8 +330,8 @@ class TrainerConfig:
     metrics offline (`Trainer.fit`'s `scored_to`); None writes none."""
     accumulation: int | None = None
     """The batches one optimizer update adds up (gradient accumulation), `--trainer.accumulation 4`; or,
-    with `update_tokens`, none stated: one update's size is named once (`dew.training.UpdateBatch`). Neither
-    named, one batch an update."""
+    with `update_tokens`, none stated: one update's size is named once
+    (`dew.training.policy.UpdateBatch`). Neither named, one batch an update."""
     update_tokens: int | None = None
     """The tokens one optimizer update trains on, a whole number of the data's token batches
     (`Dataset.batch(tokens=)`), from which the run reads the batches it adds up: `--trainer.update-tokens
@@ -339,7 +339,7 @@ class TrainerConfig:
     split: int | Literal["auto"] = "auto"
     """The microbatches each step's batch is read in, its rows split evenly; "auto", the fewest that fit the
     devices before the step recomputes anything (`Trainer.compile`). A step's tokens and its update's stay
-    as stated either way; only the microbatch shrinks (`dew.training.FitPolicy`)."""
+    as stated either way; only the microbatch shrinks (`dew.training.policy.FitPolicy`)."""
     remat: Remat = "auto"
     """What the step recomputes in its backward pass (`dew.training.Remat`): "auto", the least that fits."""
     microbatches: int | None = None
@@ -497,7 +497,8 @@ class TrainerConfig:
             checkpoints = self.checkpoints(name)
         # The choice made inside the one scope whose close, as the fit places its state, lets its saves go.
         with (interrupts_held_but() as let, checkpoints,
-              chose(checkpoints, None if read is None else read.selected) as (scope, selected)):
+              chose(checkpoints, None if read is None else read.selected, fresh=self.resume == "never")
+              as (scope, selected)):
             reading = ResumeRead(checkpoints, selected) if read is None else read
             scope.callback(_READING.reset, _READING.set(reading))
             return let(lambda: work(reading))

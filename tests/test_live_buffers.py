@@ -493,18 +493,18 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     Lowered for a CPU, which inlines the decomposition, no op states the composite's dimensions."""
     import rime as _rime
 
-    from dew._rime import composites
+    from dew._rime.composites import common as rime_common, rows as rime_rows
 
     rows_spec = jax.ShapeDtypeStruct((4096, 512), jnp.bfloat16)
 
     def gated(gate, up):
-        (out,) = jax.tree.leaves(composites.swiglu(gate, up, layout="apart"))
+        (out,) = jax.tree.leaves(rime_rows.swiglu(gate, up, layout="apart"))
         return jnp.sum(out.astype(jnp.float32), axis=-1)
 
     assert _launched(gated, (rows_spec, rows_spec), frozenset({(0, 0), (1, 0)})) == [((4096, 512), True)]
 
     def normed(x, dy, stat, weight):
-        dx, partials = composites.row_norm_bwd(x, dy, stat, weight=weight)
+        dx, partials = rime_rows.row_norm_bwd(x, dy, stat, weight=weight)
         return jnp.sum(dx.astype(jnp.float32), axis=-1), jnp.sum(partials, axis=-1)
 
     specs = (rows_spec, rows_spec, jax.ShapeDtypeStruct((4096,), jnp.float32),
@@ -525,16 +525,16 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     assert isinstance(expected_114, int) and 0 < expected_114 < expected_groups, (
         expected_114, expected_groups)
     with generation.assumed(h100_114):
-        _, dw_114 = jax.eval_shape(lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+        _, dw_114 = jax.eval_shape(lambda a, b, s, w: rime_rows.row_norm_bwd(a, b, s, weight=w), *specs)
         assert dw_114.shape == (expected_114, 512), dw_114.shape
-        with composites.planned("sm_90a") as same_verdicts:
+        with rime_common.planned("sm_90a") as same_verdicts:
             _, dw_planned_same = jax.eval_shape(
-                lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+                lambda a, b, s, w: rime_rows.row_norm_bwd(a, b, s, weight=w), *specs)
             assert dw_planned_same.shape == (expected_114, 512), dw_planned_same.shape
         assert same_verdicts == [("rime.row_norm_bwd", None)], same_verdicts
-        with composites.planned("sm_103a") as b300_verdicts:
+        with rime_common.planned("sm_103a") as b300_verdicts:
             _, dw_planned_b300 = jax.eval_shape(
-                lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+                lambda a, b, s, w: rime_rows.row_norm_bwd(a, b, s, weight=w), *specs)
             expected_b300 = _rime.codegen_plan_row_launch(
                 "sm_103a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=4096,
                 weight_period=1,
@@ -546,11 +546,11 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     # dim=8 Sinkhorn backward on `sm_90a` while an unrelated `sm_103a` probe admits under catalog facts.
     sink_spec = jax.ShapeDtypeStruct((64, 64), jnp.float32)
     with generation.assumed(h100_114.replace(shared_limit=32768)):
-        assert composites.declined(
-            "sm_90a", lambda a, b: composites.sinkhorn(a, b, dim=8, iters=20, backward=True),
+        assert rime_common.declined(
+            "sm_90a", lambda a, b: rime_rows.sinkhorn(a, b, dim=8, iters=20, backward=True),
             sink_spec, sink_spec) is not None
-        assert composites.declined(
-            "sm_103a", lambda a, b: composites.sinkhorn(a, b, dim=8, iters=20, backward=True),
+        assert rime_common.declined(
+            "sm_103a", lambda a, b: rime_rows.sinkhorn(a, b, dim=8, iters=20, backward=True),
             sink_spec, sink_spec) is None
     # Unsupported row-planner target (`sm_110a`) returns a typed decline instead of raising ValueError
     # before admission, so automatic RMSNorm selection cleanly falls back to XLA (row 20480).
@@ -560,8 +560,8 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
         "sm_110a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024, weight_period=1)
     assert sm110_plan["admitted"] is False and sm110_plan.get("reason"), sm110_plan
     with generation.assumed("sm110"):
-        assert composites.declined(
-            "sm_110a", lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs) is not None
+        assert rime_common.declined(
+            "sm_110a", lambda a, b, s, w: rime_rows.row_norm_bwd(a, b, s, weight=w), *specs) is not None
         assert norm_swiglu.rms_kernel(
             "auto", rows_spec, specs[3], jnp.bfloat16, fp32_statistics=True) == "xla"
     # The composite states them, and no operation of the decomposition beside it.
@@ -592,7 +592,7 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
         f64_x = jax.ShapeDtypeStruct((16, 8), jnp.float64)
         f64_stat = jax.ShapeDtypeStruct((16,), jnp.float32)
         f64_w = jax.ShapeDtypeStruct((8,), jnp.float64)
-        dx64, dw64 = jax.eval_shape(lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w),
+        dx64, dw64 = jax.eval_shape(lambda a, b, s, w: rime_rows.row_norm_bwd(a, b, s, weight=w),
                                     f64_x, f64_x, f64_stat, f64_w)
         assert dx64.shape == (16, 8) and dw64.shape == (1, 8), (dx64.shape, dw64.shape)
 

@@ -462,7 +462,7 @@ class TrainState:
     checkpoint_training: str | None = struct.field(pytree_node=False, default=None,
                                                    metadata={'checkpointed': False})
     """Canonical JSON of the admitted checkpoint's `training` record when `Objective.resumed` departed from
-    the trainer's `stated_objective`; `None` for fresh or unchanged states."""
+    the trainer's `_stated_objective`; `None` for fresh or unchanged states."""
     form: HeldForm | None = struct.field(pytree_node=False, default=None,
                                          metadata={'checkpointed': False, 'laid': True})
     """The form a trainer holds the state in past its stored one (`dew.training.stages.HeldForm`): its runs

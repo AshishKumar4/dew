@@ -14,8 +14,6 @@ import jax
 import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 
-from dew._rime import composites as _rime_composites
-from dew._rime.composites import chunked
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import recurrence_algebra
 from dew.nn.kernels.forked_documents import AlignedDocuments, Forked, zero_padded
@@ -32,6 +30,8 @@ def document_tables(forked: Forked, length: int, *, entered: bool = False, turns
     its final in its held slot (`stores`'), -1 and zero at every other chunk. Where its documents add entry
     writes (`entered`), the forks table `[B, NC, 3]`: each document's first chunk the document, -1 at every
     other. The optional slot rotation holds each document's cosine and sine on its chunks."""
+    from dew._rime.composites import chunked
+
     aligned = AlignedDocuments.of(forked, length, chunked.CHUNK)
     opens = aligned.loads >= 0
     table = chunked.aligned_table(aligned.start, aligned.taken, opens)
@@ -48,6 +48,8 @@ def _segment_begins(table, forks, batch: int, length: int):
     one document's exponents' differences alone, and its first document's from the chunk's first token, so
     each document's decays cumulate from its own first token, as it alone would, its gradient none of
     another's (whose sums cancel only in exact arithmetic)."""
+    from dew._rime.composites import chunked
+
     if table is None:
         return None
     if forks is None:
@@ -67,6 +69,8 @@ def _cumulated(g, begins, *, reverse: bool, aligned: bool, addend=None, reset=No
     its chunks from its own start, so a chunk can straddle two physical tiles. Only the part
     before the first reset needs the preceding tile's subtotal. No chunk reaches a third tile.
     """
+    from dew._rime.composites import chunked, rows as rime_rows
+
     batch, length, *columns = g.shape
     width = chunked.CHUNK
     count = -(-length // width)
@@ -83,7 +87,7 @@ def _cumulated(g, begins, *, reverse: bool, aligned: bool, addend=None, reset=No
 
     values = tiled(g.astype(jnp.float32))
     mask = None if reset is None else jnp.pad(reset, ((0, 0), (0, padding))).reshape(batch * count, width)
-    scan = functools.partial(_rime_composites.chunked_prefix_scan, threads_per_block=32, reverse=reverse,
+    scan = functools.partial(rime_rows.chunked_prefix_scan, threads_per_block=32, reverse=reverse,
                              input_scale=chunked.RCP_LN2, addend=None if addend is None else tiled(addend),
                              zero_mask=None if mask is None else mask.astype(jnp.float32))
     if begins is None:
@@ -123,14 +127,16 @@ def _walk(k, v, beta, exps, h0, reads, chunks, forks, turns, entries, held: int,
     dimension's WY launch gives its keys as the state reads them (`keys`, the key tape `[B, T, Hv, Dk]`),
     which the walk reads in theirs, each chunk's last exponent alone of the decays
     (`composites.chunked._key_tape`); None otherwise."""
+    from dew._rime.composites import chunked
+
     taped = delta and decay == "per_key_dim"
     if delta:
-        w, u, inverse, *keys = _rime_composites.recurrence_chunk_wu(
+        w, u, inverse, *keys = chunked.recurrence_chunk_wu(
             k, v, beta, exps, reads=reads, chunks=chunks, decay=decay, key_tape=taped)
     else:
         # The linear walk gates its decayed keys in fp32 and takes the values as they come.
         w, u, inverse, keys = None, v, None, []
-    states, *updates = _rime_composites.recurrence_chunk_h(
+    states, *updates = chunked.recurrence_chunk_h(
         keys[0] if taped else k, w, u, exps, h0, chunks=chunks, forks=forks, turns=turns, entries=entries,
         held=held, beta=None if delta else beta, decay=decay, has_state_out=not leaves,
         independent=independent, key_tape=taped, whole=whole)
@@ -145,9 +151,11 @@ def _read(scaled, key, corrected, states, exps, keys, chunks, own, decay: str, r
     readout formed), then, beside the walk's key tape `keys` where it tapes them, the queries as they read
     the entering state, each chunk's last exponent alone of the decays; none otherwise. A kept walk's and a
     replayed one's alike, one operand contract with one rounding and one layout (row 21541)."""
+    from dew._rime.composites import chunked
+
     scored = taped and decay == "per_key_dim"
     queried = scored and keys is not None
-    projection = _rime_composites.recurrence_chunk_o(
+    projection = chunked.recurrence_chunk_o(
         scaled, key, corrected, states, exps, chunks=chunks, own=own, decay=decay, readout=readout[0],
         ranks=readout[1], wide=wide, score_tape=scored, query_tape=queried, whole=whole)
     out, *tapes = projection if isinstance(projection, tuple) else (projection,)
@@ -188,6 +196,8 @@ def _forward(query, key, value, g, beta, state, reads, chunks, forks, turns, ent
 
 def _initial_decays(dg, state, dh0, begins, scaled, dout, readout):
     """The first decay in a row scales just the state entering it."""
+    from dew._rime.composites import chunked
+
     batch, length = dg.shape[:2]
     rows = jnp.arange(batch, dtype=jnp.int32)
     if readout[0] == "before":
@@ -203,6 +213,8 @@ def _initial_decays(dg, state, dh0, begins, scaled, dout, readout):
 
 def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, readout: tuple[str, int],
               wide: bool, whole: bool, residual, cotangent):
+    from dew._rime.composites import chunked
+
     (query, key, value, gates, exps, begins, reset, state, reads, chunks, forks, turns, entries,
      own, memory) = residual
     scaled = (query.astype(jnp.float32) * scale).astype(query.dtype)
@@ -234,7 +246,7 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
     # documents' entry writes' last where it adds them. The linear rule's values read wider than the launches
     # (`rule`) take their gradient `dV_new` wide, rounded once to their width after its gate. A kept walk of a
     # decay per key dimension reads its query and key tapes beside its scores (`taped`).
-    exits, dh0, dcorrected, *rest = _rime_composites.recurrence_chunk_bwd_dq_dh(
+    exits, dh0, dcorrected, *rest = chunked.recurrence_chunk_bwd_dq_dh(
         query if gated_query else scaled, key, dout, w, exps, dfinal.astype(jnp.float32),
         chunks=chunks, forks=forks, turns=turns, q_scale=scale if gated_query else 1.0, taped=taped,
         given=0 if forks is None else state.shape[1], held=held,
@@ -247,7 +259,7 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
     # A head's steps' own gradients each launch gives, every term a product spanning the step
     # (`composites.chunked._step_decays`, `_exponents`), where the cumulative exponents' summed back to a
     # step's cancel to their products' rounding (row 21335).
-    dq, dk, *dw_dg = _rime_composites.recurrence_chunk_bwd_wy_key(
+    dq, dk, *dw_dg = chunked.recurrence_chunk_bwd_wy_key(
         scaled, key, corrected, dout, states, exits, dcorrected if delta else None, exps, chunks=chunks,
         decay=decay, delta_rule=delta, readout=readout[0], ranks=readout[1], whole=whole)
     dq, dk, dreads, down = dq.astype(jnp.float32), dk.astype(jnp.float32), None, None
@@ -255,7 +267,7 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
         # With reads of the correction's own, the WY backward's keys' gradient through its Gram's columns and
         # the reads' through `W` and its rows (`recurrence_chunk_wu_bwd`).
         dw, *dexps = dw_dg
-        dk_wy, dv, dbeta, *rest = _rime_composites.recurrence_chunk_wu_bwd(
+        dk_wy, dv, dbeta, *rest = chunked.recurrence_chunk_wu_bwd(
             key, value.astype(key.dtype), gates, inverse, dw, dcorrected, exps, reads=reads, chunks=chunks,
             decay=decay)
         dk = dk + dk_wy.astype(jnp.float32)
@@ -348,6 +360,8 @@ forked call's row's last document's)."""
 
 def _whole_fragment(x, axis: int = -1):
     """Complete the coordinates of a chunk product's tensor-core tile on this axis (`chunked.DIM_QUANTUM`)."""
+    from dew._rime.composites import chunked
+
     quantum = chunked.DIM_QUANTUM
     return zero_padded(x, x.ndim + axis, -(-x.shape[axis] // quantum) * quantum)
 
@@ -372,6 +386,8 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
     (`composites.chunked.READOUTS`: after its token's update, before it, or apart from each group of `ranks`
     tokens' writes). The output in fp32 where its caller reads it `wide`; its states and scores fp32 where
     `whole` (`rule`'s)."""
+    from dew._rime.composites import chunked
+
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
     if loads is None:
         batch, length = value.shape[:2]

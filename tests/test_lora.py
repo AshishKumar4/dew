@@ -1940,12 +1940,12 @@ def test_adapted_gated_experts_sm103_preserves_fusion_and_combine():
             (abstract_tree(one_ad.variables), tok_shape), "sm103",
         ).compile()
         _assert_sm103_dense_lora_backward_bf16(d_bwd, tokens, 3 * rank, width)
-        from dew._rime import composites as rime_comp
+        from dew._rime.composites import common as rime_common, gemm as rime_gemm
 
         with generation.assumed("sm103"):
             q_r, q_3r = (
-                rime_comp.quote_here(
-                    functools.partial(rime_comp.gemm, b_layout="kn", output_dtype=jnp.bfloat16),
+                rime_common.quote_here(
+                    functools.partial(rime_gemm.gemm, b_layout="kn", output_dtype=jnp.bfloat16),
                     s((tokens, k_cur), jnp.bfloat16), s((k_cur, width), jnp.bfloat16),
                 )
                 for k_cur in (rank, 3 * rank)

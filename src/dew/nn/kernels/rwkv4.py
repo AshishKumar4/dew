@@ -8,10 +8,10 @@ channel's past held as a numerator and a denominator scaled by a running maximum
 
 with `w = -exp(time_decay)` a channel's decay and `u` (time_first) the current token's bonus. A carry holds
 eps as the key it came from and the tokens since (`eps = fma(age, w, key)`, rounded once,
-`composites.wkv4_carry`), so a call that takes up another's carry weighs each next key against the maximum
+`rime_walks.wkv4_carry`), so a call that takes up another's carry weighs each next key against the maximum
 the whole walk weighs it against, and gives the gradient to the key the whole walk gives it. Width one a
 channel holds no product. Rime walks its keys and values together and keeps the carry entering each turn;
-the portable route walks them a token at a time as its meaning does (`composites.wkv4_meaning`). Which key
+the portable route walks them a token at a time as its meaning does (`rime_walks.wkv4_meaning`). Which key
 holds the frame is decided by each rounded comparison in turn, so no tree of spans takes it: an associative
 scan rounds them in another order, and a near tie goes to another key whole than split."""
 
@@ -20,7 +20,6 @@ from __future__ import annotations
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from dew._rime import composites
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import varying_like
@@ -46,13 +45,15 @@ reads its own key beside it (`tau`), and the first token's key takes the frame f
 def _parameters(time_decay, time_first, key, value, state):
     """The decay, bonus and entering carry in the working dtype, and the common output dtype.
     With no state the past is empty, with zero numerator and denominator and maximum `EMPTY` at no age."""
+    from dew._rime.composites import walks as rime_walks
+
     dtype = jnp.result_type(key, value)
     work = at_least_fp32(dtype)
     batch, _, channels = key.shape
     if state is None:
         # An empty state enters as the call's operands vary (`varying_like`), a checked map's rows.
         zero = jnp.zeros((batch, channels), work)
-        state = varying_like(composites.wkv4_carry(zero, zero, jnp.full_like(zero, EMPTY), zero), key, value)
+        state = varying_like(rime_walks.wkv4_carry(zero, zero, jnp.full_like(zero, EMPTY), zero), key, value)
     else:
         state = _carried(jnp.asarray(state), work)
     return -jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work), state, dtype
@@ -60,13 +61,15 @@ def _parameters(time_decay, time_first, key, value, state):
 
 def _carried(state, work):
     """A given carry in `work`: fla's of three parts, its eps a key of no age, or `wkv4`'s, its age's count
-    kept whole across widths (`composites.wkv4_carry`)."""
+    kept whole across widths (`rime_walks.wkv4_carry`)."""
+    from dew._rime.composites import walks as rime_walks
+
     if state.shape[1] == 3:
         return jnp.concatenate([state.astype(work), jnp.zeros_like(state[:, :1], work)], axis=1)
     if state.dtype == work:
         return state
     numerator, denominator, origin = (state[:, part].astype(work) for part in range(3))
-    return composites.wkv4_carry(numerator, denominator, origin, composites.wkv4_ages(state))
+    return rime_walks.wkv4_carry(numerator, denominator, origin, rime_walks.wkv4_ages(state))
 
 
 WKV4 = channel_op(Choice.WKV4)
@@ -74,11 +77,13 @@ WKV4 = channel_op(Choice.WKV4)
 
 def _walk(key, value, decay, bonus, state, *given):
     """One shard of complete rows. A turn's entering state suffices to replay the turn in reverse."""
+    from dew._rime.composites import walks as rime_walks
+
     starts = jnp.asarray(given[0], jnp.int32) if given else None
     stride = checkpoint_stride(channel_case(key, value, starts=starts, wkv4=True))
 
     def forward(*operands):
-        out, final, entering = composites.wkv4(*operands, span_tokens=stride)
+        out, final, entering = rime_walks.wkv4(*operands, span_tokens=stride)
         return (out, final), entering
 
     def result(*operands):
@@ -87,14 +92,14 @@ def _walk(key, value, decay, bonus, state, *given):
     def pulled(entering, operands, cotangents, live):
         k, v, w, u, _, firsts = operands
         dy, dfinal = cotangents
-        dk, dv, dw, du, dstate = composites.wkv4_bwd(
+        dk, dv, dw, du, dstate = rime_walks.wkv4_bwd(
             k, v, w, u, entering, firsts, dy.astype(jnp.result_type(k, v)), dfinal.astype(jnp.float32),
             span_tokens=stride)
         formed = (dk, dv, jnp.sum(dw, axis=0), jnp.sum(du, axis=0), dstate)
         return tuple(formed[index] for index in live)
 
     def meaning(*operands):
-        return composites.wkv4_meaning(*operands, span_tokens=stride)[:2]
+        return rime_walks.wkv4_meaning(*operands, span_tokens=stride)[:2]
 
     walked = bind(Statement("test_the_wkv4_scan_holds_its_orders", meaning=meaning),
                   Realization(result, launch=True, forward=forward, pulled=pulled, primal=result))
@@ -157,14 +162,16 @@ def _walked(walker, plan: P, time_decay, time_first, key, value, state, starts, 
 
 def _portable_walk(key, value, decay, bonus, state, *given):
     """One shard of complete rows on the portable route: the walk's meaning a token at a time
-    (`composites.wkv4_meaning`), as Rime's walk takes the shard (`_walk`)."""
+    (`rime_walks.wkv4_meaning`), as Rime's walk takes the shard (`_walk`)."""
+    from dew._rime.composites import walks as rime_walks
+
     starts = jnp.asarray(given[0], jnp.int32) if given else None
-    return composites.wkv4_meaning(key, value, decay, bonus, state, starts, span_tokens=1)[:2]
+    return rime_walks.wkv4_meaning(key, value, decay, bonus, state, starts, span_tokens=1)[:2]
 
 
 def recurrent_wkv4(time_decay, time_first, key, value, state=None, starts=None):
     """`wkv4`'s recurrence a token at a time as fla's kernel steps it (fused_recurrent.py:94-114) and Rime's
-    walk means it (`composites.wkv4_meaning`), in at least fp32 (float64 where the inputs are): `wkv4`'s
+    walk means it (`rime_walks.wkv4_meaning`), in at least fp32 (float64 where the inputs are): `wkv4`'s
     portable route, operands and results as its, each shard of the walk's rows and channels walked on its
     own (`_walked`) on its operands' mesh."""
     named = _named(time_decay, time_first, key, value, state, starts)

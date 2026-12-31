@@ -251,8 +251,8 @@ def test_a_diffusion_stack_at_its_ladders_foot_states_no_remat():
     from dew.inputs import Field, InputSpec
     from dew.nn.backbones.dit import SimpleDiT
     from dew.objectives.diffusion import DiffusionObjective
-    from dew.training import FitPolicy
     from dew.training.memory import remat_stated
+    from dew.training.policy import FitPolicy
     from dew.training.trainer import _refuse_two_remats
 
     def objective(**fields):

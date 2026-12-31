@@ -176,10 +176,10 @@ def test_a_plain_products_tangent_sums_its_terms_before_rounding_wherever_its_va
     """`rime.gemm` differentiated where Rime leaves its value to XLA (a B300), and run on a CPU: each entry's
     two terms, x = 129/128 by dw = -255/256 and dx = 1 by w = 1, cancel to -127/32768 below a bf16 ulp of
     either, so they are fp32 products, rounded once after their sum."""
-    from dew._rime import composites
+    from dew._rime.composites import gemm as rime_gemm
 
     def tangent(x, w, dx, dw):
-        return jax.jvp(lambda x, w: composites.gemm(x, w, output_dtype=jnp.bfloat16), (x, w), (dx, dw))[1]
+        return jax.jvp(lambda x, w: rime_gemm.gemm(x, w, output_dtype=jnp.bfloat16), (x, w), (dx, dw))[1]
 
     def rows(value):
         return jnp.zeros((4, 2), jnp.bfloat16).at[:, 0].set(value)

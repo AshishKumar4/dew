@@ -162,9 +162,9 @@ class KeySpans:
     in: `dew.nn.kv_cache.KVStore.decode`), every query's interval `[0, length)`, which `start` and `end`
     state formed: a walk reading its bounds by position takes them whole, so no XLA op forms them; `reads`,
     the most keys any query sees where its bits or its window state one (`KeyBits.reads`), which the
-    launches' stated work takes as its bound (`dew._rime.composites.attention_surface`'s `reads`). Each
-    array's `sides` names its leading dimensions (`sharding.row_shards`' sides, read by `_on_shards`): the
-    bounds' and query ids' rows and queries, the key ids' rows (their keys and a head's whole), the packed
+    launches' stated work takes as its bound (`dew._rime.composites.attention.attention_surface`'s `reads`).
+    Each array's `sides` names its leading dimensions (`sharding.row_shards`' sides, read by `_on_shards`):
+    the bounds' and query ids' rows and queries, the key ids' rows (their keys and a head's whole), the packed
     words' rows and queries, the lengths' rows."""
 
     start: jax.Array = dataclasses.field(metadata={"sides": ("rows", "queries")})

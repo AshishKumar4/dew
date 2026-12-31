@@ -229,17 +229,17 @@ def test_a_step_with_native_scaled_products_charges_each_issues_own_peak(tmp_pat
     import jax.numpy as jnp
     from kernel_compile import lowered_for
 
-    from dew._rime import composites
+    from dew._rime.composites import gemm as rime_gemm, rows as rime_rows
     from dew.nn.kernels.generation import gpu_target
     from dew.telemetry.instrumentation import hlo_instructions
 
     width = 2048
     source = jax.ShapeDtypeStruct((width, width), jnp.bfloat16)
-    mx = jax.eval_shape(lambda x: composites.block_quantize(x, format="mxfp8"), source)
-    nv = jax.eval_shape(lambda x: composites.block_quantize(x, format="nvfp4", tensor_scale=1.0), source)
+    mx = jax.eval_shape(lambda x: rime_rows.block_quantize(x, format="mxfp8"), source)
+    nv = jax.eval_shape(lambda x: rime_rows.block_quantize(x, format="nvfp4", tensor_scale=1.0), source)
 
     def products(a, b, c, d):
-        return tuple(composites.gemm(x[0], y[0], x[1], y[1], scale_mode=mode, output_dtype=jnp.bfloat16)
+        return tuple(rime_gemm.gemm(x[0], y[0], x[1], y[1], scale_mode=mode, output_dtype=jnp.bfloat16)
                      for x, y, mode in ((a, b, "block_scaled_mxfp8"), (c, d, "block_scaled_nvfp4")))
 
     program = lowered_for(products, (mx, mx, nv, nv), "sm103").compile()
@@ -265,12 +265,12 @@ def test_the_row_capacity_of_a_grouped_product_is_not_its_measured_work(tmp_path
     import jax.numpy as jnp
     from kernel_compile import lowered_for
 
-    from dew._rime import composites
+    from dew._rime.composites import gemm as rime_gemm
     from dew.telemetry.instrumentation import hlo_instructions
 
     rows = jax.ShapeDtypeStruct((4096, 256), jnp.bfloat16)
     offsets = jax.ShapeDtypeStruct((5,), jnp.int32)
-    program = lowered_for(composites.grouped_tgmm, (rows, rows, offsets), "sm103").compile()
+    program = lowered_for(rime_gemm.grouped_tgmm, (rows, rows, offsets), "sm103").compile()
     ops = hlo_instructions(program)
     calls = [name for name, op in ops.items() if op.target == "__rime$kernel" and op.bounded]
     assert calls

@@ -31,7 +31,7 @@ import numpy as np
 from flax import linen as nn, struct
 from flax.typing import Dtype, PrecisionLike
 
-from dew._rime import composites
+from dew._rime.composites import attention as rime_attention
 from dew.layout import prefix_sum
 from dew.nn.activations import logistic, silu
 from dew.nn.attention import chosen_attention, scaled_dot_product_attention
@@ -451,7 +451,7 @@ def attended_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.
                                       in zip(parted_softmax(logits, -1), values, strict=True)))
 
 
-def block_state(query, keys, values, precision: PrecisionLike = None) -> composites.Carried:
+def block_state(query, keys, values, precision: PrecisionLike = None) -> rime_attention.Carried:
     """A block's softmax over its own keys and values `[B, K, KV, D]` as a launch over the context goes on
     from it: its maximum logit and its mass at that `[B, H, K]`, and its values weighed and not yet
     normalized `[B, K, H, Dv]`, each in at least fp32."""
@@ -459,9 +459,9 @@ def block_state(query, keys, values, precision: PrecisionLike = None) -> composi
     logits = block_scores(query, keys, precision)
     peak = jnp.max(logits, axis=-1, keepdims=True)
     shares = jnp.exp(logits - peak)
-    return composites.Carried(peak.reshape(rows, heads, length),
-                              jnp.sum(shares, axis=-1).reshape(rows, heads, length),
-                              weighed_values(shares, values, query.dtype, precision))
+    return rime_attention.Carried(peak.reshape(rows, heads, length),
+                                  jnp.sum(shares, axis=-1).reshape(rows, heads, length),
+                                  weighed_values(shares, values, query.dtype, precision))
 
 
 def block_scores(query, keys, precision: PrecisionLike) -> jax.Array:

@@ -23,13 +23,13 @@ from reference_error import (
     within,
 )
 
-from dew._rime import composites
+from dew._rime.composites import chunked as rime_chunked, walks as rime_walks
 from dew._rime.composites.chunked import CHUNK
 from dew.nn.kernels.lowered import kernel_calls
 from dew.telemetry import hlo
 
 PACKED_SPANS = ((0, 40, ()), (40, 64, (0,)), (104, 26, ()), (130, 20, (0,)))
-"""A packed row of 150 tokens as a forked call's chunk table lays it (`composites.chunked`): documents
+"""A packed row of 150 tokens as a forked call's chunk table lays it (`rime_chunked`): documents
 starting at tokens 40 and 130, each starting a chunk of its own, a chunk and a tail between them, the row's
 first continuing the state it enters with; each chunk's first token, its tokens and the rows starting a
 document (its first's alone here)."""
@@ -91,7 +91,7 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
     (`_chunked_wy_forward`, differentiated by JAX a token at a time): the corrected values' `dV_new`, the
     entering state's, each value head's queries' and keys', the WY rows' `dW` under the delta rule and the
     decay's `dG` (a key dimension's cumulative log decay's, a head's each natural-log step's, the steps the
-    launches take: `composites.chunked._exponents`), each within float64's rounding of the oracle's over a
+    launches take: `rime_chunked._exponents`), each within float64's rounding of the oracle's over a
     chunk's sums and the carry's; the second takes `dV_new` under the delta rule alone, as Rime's kernel
     does. A decay per key dimension's delta rule walks its state and carries its adjoint over the keys and
     queries its WY and output launches tape (`key_tape`, `query_tape`), the walk its entering states, `V_new`
@@ -129,21 +129,21 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
               if decay == "per_head" else wanted[4])
         taped, walked = (), []
         if decay == "per_key_dim":
-            _, *taped = composites.recurrence_chunk_o(
+            _, *taped = rime_chunked.recurrence_chunk_o(
                 q, k, v_new, entering, decayed, table, decay=decay, score_tape=True, query_tape=delta_rule)
         if delta_rule and decay == "per_key_dim":
-            keys = composites.recurrence_chunk_wu(k, u, jnp.ones(u.shape[:3], u.dtype), decayed, chunks=table,
-                                                  decay=decay, key_tape=True)[-1]
-            states, corrected, final = composites.recurrence_chunk_h(
+            keys = rime_chunked.recurrence_chunk_wu(k, u, jnp.ones(u.shape[:3], u.dtype), decayed,
+                                                    chunks=table, decay=decay, key_tape=True)[-1]
+            states, corrected, final = rime_chunked.recurrence_chunk_h(
                 keys, w, u, decayed, h0, table, decay=decay, has_state_out=True, key_tape=True)
             chunks = len(spans)
             walked = [(states[:, :, :chunks], entering[:, :, :chunks], "H_c"), (corrected, v_new, "V_new"),
                       (final, last, "H_final")]
             taped = (*taped, keys)
-        exits, dh0, dv_new = composites.recurrence_chunk_bwd_dq_dh(
+        exits, dh0, dv_new = rime_chunked.recurrence_chunk_bwd_dq_dh(
             q, k, dout, w if delta_rule else None, decayed, dfinal, table, decay=decay, delta_rule=delta_rule,
             q_scale=scale, taped=tuple(taped))
-        found = composites.recurrence_chunk_bwd_wy_key(
+        found = rime_chunked.recurrence_chunk_bwd_wy_key(
             q * scale, k, v_new, dout, entering, exits, dv_new if delta_rule else None, decayed, table,
             decay=decay, delta_rule=delta_rule)
     pairs = [(dv_new, wanted[2], "dV_new"), (dh0, wanted[5], "dH_0"), (found[0], wanted[0], "dQ"),
@@ -162,7 +162,7 @@ def test_a_steep_heads_backward_launches_hold_fp32(delta_rule, spans):
     rounded to fp32, the steps the launches take among them, its truth the float64 chunked recurrence on those
     values: `dV_new`, the queries' and keys' gradients and each token's step's within fp32's rounding of a
     chunk's sums of their RMS sizes, every exponent and its transpose a sum of the steps it spans alone
-    (`composites.chunked._exponents`), where the chunk's cumulative exponents' gradient summed back to a
+    (`rime_chunked._exponents`), where the chunk's cumulative exponents' gradient summed back to a
     step's cancelled to the rounding of their products, orders past that."""
     rng = np.random.default_rng(21335)
     length, key_heads, heads, dk, dv = 150, 1, 2, 5, 6
@@ -193,9 +193,9 @@ def test_a_steep_heads_backward_launches_hold_fp32(delta_rule, spans):
                             for first, n, _ in spans], axis=1) / np.log(2.0)
     table = _packed_table(spans, length)
     v_new, entering = (jnp.asarray(x, single) for x in (v_new, entering))
-    exits, _, dv_new = composites.recurrence_chunk_bwd_dq_dh(
+    exits, _, dv_new = rime_chunked.recurrence_chunk_bwd_dq_dh(
         q, k, dout, w if delta_rule else None, steps, dfinal, table, decay="per_head", delta_rule=delta_rule)
-    dq, dk_, *_, dg = composites.recurrence_chunk_bwd_wy_key(
+    dq, dk_, *_, dg = rime_chunked.recurrence_chunk_bwd_wy_key(
         q, k, v_new, dout, entering, exits, dv_new if delta_rule else None, steps, table, decay="per_head",
         delta_rule=delta_rule)
     # The oracle's query and key gradients each value head's, the launch's too.
@@ -437,7 +437,7 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
     expected = [f"recurrence_chunk_{name}" for name in launches]
     if decay == "per_key_dim":
         # A key dimension's cumulative exponents and its backward's sum of their gradients back to its
-        # steps'; a head's steps its launches take as they come (`composites.chunked._exponents`).
+        # steps'; a head's steps its launches take as they come (`rime_chunked._exponents`).
         expected.extend(["chunked_prefix_scan"] * 2)
     assert names == sorted(expected), names
     # The per-chunk tapes `[B, Hv, NC, Dk, Dv]`, the only arrays of five axes a launch reads or returns here.
@@ -465,7 +465,7 @@ def test_rimes_linear_rule_trains_a_rated_scans_launches_natively(wide, head, st
     shards' state, trained for an H100: the native path, whose training the selector refuses until the
     rule's launches' decay gradient is held to its release's on a GPU (ledger 21335), each of its forward's
     and backward's launches Rime's native chunked kernel, its decay's steps taken as they come (no prefix
-    scan beside them, `composites.chunked._exponents`), a head's state smaller than a chunk's score tile among
+    scan beside them, `rime_chunked._exponents`), a head's state smaller than a chunk's score tile among
     them, none spilling, and no template launch beside them."""
     from kernel_compile import lowered_for
     from ssd_support import rime_rated_scan
@@ -578,7 +578,7 @@ def _rime_launches(fn, shapes) -> set[str]:
 def test_a_head_decays_gradient_trains_off_rime_and_a_run_naming_rime_is_refused_it(form):
     """A linear rule under a decay a head (`HEAD_DECAYS`) lowered for an H100 (ledger 21335, rows 21359 to
     21361 and 21379): chosen by its selector, its forward on Rime's launches, its steps taken as they come
-    (no prefix scan beside them, `composites.chunked._exponents`), a gradient of its decay on none of them
+    (no prefix scan beside them, `rime_chunked._exponents`), a gradient of its decay on none of them
     (the portable math's) and one leaving the decay alone on Rime's backward launches, each chunk's states
     and their adjoints taped fp32 where its form keeps its intermediates whole (`WHOLE_FORMS`) and in the
     tokens' dtype where its release rounds them; a run naming Rime for it (`ssd` and `gated_delta_rule`)
@@ -1044,7 +1044,7 @@ def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
     (out, final), (taken_up, carried) = jax.jit(whole)(*operands), jax.jit(split)(*operands)
     for carry in (final, carried):
         np.testing.assert_array_equal(carry[0, 2], keys[0, won, np.arange(channels)])
-        np.testing.assert_array_equal(composites.wkv4_ages(carry)[0], 5 - won)
+        np.testing.assert_array_equal(rime_walks.wkv4_ages(carry)[0], 5 - won)
     np.testing.assert_array_equal(carried[:, :2], final[:, :2])
     np.testing.assert_array_equal(taken_up, out)
     # Taken up from its carry, a gradient sums the whole walk's terms in another order: the frame's and its
@@ -1084,7 +1084,7 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     forward, = [call for call in calls if call.name == 'wkv4']
     reverse, = [call for call in calls if call.name == 'wkv4_bwd']
     (rows, turns, components, width), dtype = forward.signature[1][2]
-    # Each turn's checkpoint a carry (`composites.wkv4_carry`), as the final one and the entering one's
+    # Each turn's checkpoint a carry (`rime_walks.wkv4_carry`), as the final one and the entering one's
     # cotangent are.
     assert (rows, components, width, dtype) == (state.shape[0], 4, channels, 'f32')
     assert 1 < turns < length
