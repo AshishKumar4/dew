@@ -20,6 +20,7 @@ from dew.nn.coded_rows import CodedRows, RoundedRows, formed_in, fp8_bank_produc
 from dew.nn.derivatives import Realization, Statement, bind, straight_through
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
+from dew.nn.expert_rules import parted_rows, ruled
 from dew.nn.expert_shares import block_shares, gated_shares, on_shares, summed_shares, whole_blocks
 from dew.nn.gated_mlp import named_gated_product, separate_activation
 from dew.nn.kernels import coded_launches, formats, generation, grouped_matmul
@@ -94,9 +95,10 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
                                         None if combined else scatter)
         return _scattered(out, scatter) if combined else out
     both = jnp.stack([coded.values, coded.rest], axis=1).reshape(-1, coded.values.shape[-1])
-    parts = project(both if table is None else Gathered(
-        both, (2 * table.rows[:, None] + jnp.arange(2, dtype=table.rows.dtype)).reshape(-1), None),
-        kernel, 2 * group_sizes, wide=True)
+    with parted_rows(2):
+        parts = project(both if table is None else Gathered(
+            both, (2 * table.rows[:, None] + jnp.arange(2, dtype=table.rows.dtype)).reshape(-1), None),
+            kernel, 2 * group_sizes, wide=True)
     return _scattered((parts[0::2] + parts[1::2]).astype(compute), scatter)
 
 
@@ -115,11 +117,9 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
     matrix on. Where mesh axes split the bank, each device codes and multiplies its share of the rows
     (`coded_rows.fp8_share`), and the shares' fp32 sums are added before their one rounding, as their parts of
     the rows' gradient are; a bank split another way (its experts) leaves the product to its selector over the
-    whole (`fp8_bank_product`), each product the one the layer's `precision` declares. A quantization rule
-    over the layer is refused (`dense.refuse_rule`)."""
-    from dew.nn.dense import refuse_rule
-
-    refuse_rule("an expert layer", "ragged_dot")
+    whole (`fp8_bank_product`), each product the one the layer's `precision` declares. A quantization's rule
+    or a recipe over the layer is refused (`expert_rules.ruled`)."""
+    ruled((kernel,))
     compute = rounded.compute
 
     def matrices(held, groups: int) -> tuple[formats.Fp8Bank, jax.Array | None]:

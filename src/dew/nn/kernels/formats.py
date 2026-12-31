@@ -8,7 +8,7 @@ import dataclasses
 import functools
 import hashlib
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import ClassVar, Literal, NamedTuple, Self, overload
 
 import jax
@@ -257,9 +257,14 @@ class _Packed:
         tensor scale a matrix), its form its own. Each column's codes and scales are its own alone, so the
         product of it is those columns of its own product, exactly (row 15047: a packed projection's members
         read apart, `dew.nn.dense.column_product`)."""
+        return self.along_width(lambda leaf, axis: columns_of(leaf, spans, axis))
+
+    def along_width(self, read: Callable[[jax.Array, int], jax.Array | np.ndarray]) -> Self:
+        """This matrix, or each of this bank's, with `read(field, axis)` in place of every field its width
+        lies on, along `axis` from the field's end (`leaf_axes`), and any other field as it is."""
         laid = self.leaf_axes((*(None,) * (len(self.shape) - 1), "width"))
         return dataclasses.replace(self, **{
-            name: columns_of(getattr(self, name), spans, axes.index("width") - len(axes))
+            name: read(getattr(self, name), axes.index("width") - len(axes))
             for name, axes in laid.items() if "width" in axes})
 
     @property
