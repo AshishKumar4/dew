@@ -8,7 +8,9 @@ import http.server
 import io
 import json
 import os
+import queue
 import re
+import select
 import shutil
 import signal
 import socket
@@ -23,6 +25,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import CodeType, FrameType, TracebackType
 from typing import IO, NamedTuple
+from unittest import mock
 
 import pytest
 from lane_environment import MESH_DEVICES, without_deterministic_ops
@@ -1292,29 +1295,56 @@ def refusal(error: BaseException) -> dict:
 
 
 SEEN_WITHIN = 60.0
-"""The seconds a sweep gives the main thread to block in a wait of Dew's, or to go on (`seen_waiting`)."""
+"""The seconds a sweep gives the main thread to block in a wait of Dew's, or to go on (`waits_told`)."""
 
 
-def seen_waiting[T](matched: Callable[[threading.Condition], T | None], over: threading.Event) -> T | None:
-    """What `matched` first gives of the condition the main thread blocks on in a wait of Dew's
-    (`dew._waits`), watched from another thread, as it was seen; None once `over` is set, where the main
-    thread went on without such a wait, or past `SEEN_WITHIN`, where it did neither: it blocks where nothing
-    tells it of an interrupt."""
+@contextlib.contextmanager
+def waits_told[T](seen: Callable[[threading.Condition], T | None]) -> Iterator[queue.SimpleQueue[T | None]]:
+    """A queue told what `seen` gives of the condition each wait of Dew's (`dew._waits`) within the block
+    waits on, where it gives anything, and None as the block ends. The main thread tells it itself, in the
+    call that blocks it (`select.poll`'s), so what `seen` reads there is all it ran before it blocked. A wait
+    of another kind, which no interrupt wakes as Dew's, tells nothing."""
     from dew import _waits
 
-    ends = time.monotonic() + SEEN_WITHIN
-    while not over.wait(0.001) and time.monotonic() < ends:
-        for wake in _waits._WAKES[-1:]:
-            if (on := wake._on) is not None and (found := matched(on)) is not None:
-                return found
-    return None
+    told: queue.SimpleQueue[T | None] = queue.SimpleQueue()
+    polling = select.poll
+
+    class Told:
+        """A poll object whose blocking polls are told."""
+
+        def __init__(self):
+            self._poll = polling()
+            self.register = self._poll.register
+
+        def poll(self, timeout: float | None = None) -> list[tuple[int, int]]:
+            if timeout != 0:
+                for wake in _waits._WAKES[-1:]:
+                    if wake._on is not None and (found := seen(wake._on)) is not None:
+                        told.put(found)
+            return self._poll.poll(timeout)
+
+    with mock.patch.object(select, "poll", Told):
+        try:
+            yield told
+        finally:
+            told.put(None)
 
 
-def once_waiting(act: Callable[[], object], over: threading.Event, *past: threading.Condition) -> bool:
-    """`act()`, from another thread, once the main thread blocks on a condition other than `past`, or goes on
-    without (`seen_waiting`): what a wait is for happens as it blocks, and never where it is skipped. Whether
-    it did either: where neither came in time, `act` ends a wait of another kind, which its test fails."""
-    waited = seen_waiting(lambda on: None if on in past else on, over) is not None or over.is_set()
+def once_waiting(act: Callable[[], object], told: queue.SimpleQueue[threading.Condition | None],
+                 *past: threading.Condition) -> bool:
+    """`act()`, from another thread, once the main thread blocks on a condition other than `past`, or its
+    block ends without (`told`, a `waits_told` of the conditions): what a wait is for happens as it blocks,
+    and never where it is skipped. Whether it did either: where neither came in time, `act` ends a wait of
+    another kind, which its test fails."""
+    try:
+        while (on := told.get(timeout=SEEN_WITHIN)) is not None and on in past:
+            pass
+    except queue.Empty:
+        waited = False
+    else:
+        waited = True
+        if on is None:
+            told.put(None)  # The block has ended for whatever waits on it next too.
     act()
     return waited
 
@@ -1463,31 +1493,36 @@ def interrupted_wait(landing: int, functions: Sequence[Callable[..., object]], r
     would end, and otherwise only once the call has ended, or once its wait is overdue (`SEEN_WITHIN`), which
     is noted first and fails: an interrupt held through the wait, raised as what it waited for came, or a
     wait Dew's wake never hears of. An uninterrupted call that goes on without waiting fails too."""
-    over = threading.Event()
     counted: list[list[int]] = []
     blocked: list[tuple[int | None, bool]] = []
 
-    def let_go() -> None:
-        ends = time.monotonic() + SEEN_WITHIN
-        # The event the wait blocked at, None where the call went on without, or was never seen to block.
-        at = seen_waiting(lambda on: counted[0][0] if counted and waited(on) else None, over)
-        overdue = (at is None or landing < at) and not over.wait(max(0.0, ends - time.monotonic()))
+    def let_go(told: queue.SimpleQueue[int | None]) -> None:
+        ends, at, overdue = time.monotonic() + SEEN_WITHIN, None, False
+        try:
+            # The event the wait blocked at, None where the call went on without.
+            at = told.get(timeout=SEEN_WITHIN)
+            ended = at is None or landing >= at
+            while not ended:
+                # Told again where the interrupt woke the wait and did not end it.
+                ended = told.get(timeout=max(0.0, ends - time.monotonic())) is None
+        except queue.Empty:
+            overdue = True
         blocked.append((at, overdue))
         release.set()
 
-    # Started before the sweep, which may be over what a thread's start waits by.
-    letting = threading.Thread(target=let_go, daemon=True)
-    letting.start()
-    with an_interrupt_at(landing, *functions) as calls:
-        counted.append(calls)
-        try:
-            called(*given)
-        except KeyboardInterrupt:
-            interrupted = True
-        else:
-            interrupted = False
+    with waits_told(lambda on: counted[0][0] if waited(on) else None) as told:
+        # Started before the sweep, which may be over what a thread's start waits by.
+        letting = threading.Thread(target=let_go, args=(told,), daemon=True)
+        letting.start()
+        with an_interrupt_at(landing, *functions) as calls:
+            counted.append(calls)
+            try:
+                called(*given)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
         unreleased = not release.is_set()
-        over.set()
     letting.join(SEEN_WITHIN)
     ((at, overdue),) = blocked
     assert not overdue, f"the wait at {landing} ended only as what it waited for came"

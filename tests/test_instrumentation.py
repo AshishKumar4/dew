@@ -12,6 +12,7 @@ import itertools
 import json
 import os
 import pathlib
+import queue
 import signal
 import threading
 import time
@@ -26,7 +27,7 @@ import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
 from jax.sharding import NamedSharding, PartitionSpec as P
-from process_support import an_interrupt_at, interrupted_at, interrupted_wait, once_waiting
+from process_support import an_interrupt_at, interrupted_at, interrupted_wait, once_waiting, waits_told
 from recording import RecordingTracker
 
 from dew._cache import autotune_dir
@@ -694,10 +695,10 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
     def built() -> None:
         compiler.kept_after(build)
 
-    def ended_in_turn(older: Produced[None], newer: Produced[None], over: threading.Event,
-                      waited: list[bool]) -> None:
-        waited.append(once_waiting(lambda: older.set_exception(Uncounted()), over))
-        waited.append(once_waiting(lambda: newer.set_result(None), over, older._end._changed))
+    def ended_in_turn(older: Produced[None], newer: Produced[None],
+                      told: queue.SimpleQueue[threading.Condition | None], waited: list[bool]) -> None:
+        waited.append(once_waiting(lambda: older.set_exception(Uncounted()), told))
+        waited.append(once_waiting(lambda: newer.set_result(None), told, older._end._changed))
 
     sweep = (built, StepCompiler.kept_after, interrupts_let, build, StepCompiler.steps_kept,
              inspect.unwrap(interrupts_held))
@@ -708,21 +709,21 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
         older.set_running_or_notify_cancel()
         newer.set_running_or_notify_cancel()
         work[:] = [older, newer]
-        over, waited = threading.Event(), list[bool]()
-        ending = threading.Thread(target=ended_in_turn, args=(older, newer, over, waited), daemon=True)
-        ending.start()
+        waited: list[bool] = []
         began.clear()
         raised: BaseException | None = None
-        with an_interrupt_at(landing, *sweep) as calls:
-            try:
-                built()
-            except BaseException as error:
-                raised = error
-            # The interrupt kept, its traceback with it: the program's handler back all the same.
-            assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
-        # Read before `over` ends what no drain waited for.
-        drained = older.done() and newer.done()
-        over.set()
+        with waits_told(lambda on: on) as told:
+            ending = threading.Thread(target=ended_in_turn, args=(older, newer, told, waited), daemon=True)
+            ending.start()
+            with an_interrupt_at(landing, *sweep) as calls:
+                try:
+                    built()
+                except BaseException as error:
+                    raised = error
+                # The interrupt kept, its traceback with it: the program's handler back all the same.
+                assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            # Read before the block's end ends what no drain waited for.
+            drained = older.done() and newer.done()
         ending.join(60)
         assert waited == [True, True], f"the drain at {landing} waited where no interrupt reaches it"
         interrupted = calls[0] > landing
