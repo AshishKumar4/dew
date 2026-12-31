@@ -145,7 +145,9 @@ class Bias(NamedTuple):
 def band_dense(values: jax.Array, origins: jax.Array, keys: jax.Array) -> jax.Array:
     """A band's `values` `[B|1, H|1, Sq, W]` written out over the keys at positions `keys` (int32 `[K]`), `[B,
     H, Sq, K]`, as a launch reads the band (`Bias`): key `k` takes its query's column `k - origin` (`origins`
-    int32 `[B|1, Sq]`) where that lies in `[0, W)`, and zero outside it."""
+    int32 `[B|1, Sq]`) where that lies in `[0, W)`, and zero outside it, in at least fp32 as a launch reads a
+    bf16 band's columns."""
+    values = values.astype(jnp.promote_types(values.dtype, jnp.float32))
     width = values.shape[-1]
     rows = jnp.broadcast_shapes(values.shape[:1], origins.shape[:1])[0]
     laid = (rows, values.shape[1], origins.shape[1])

@@ -63,12 +63,12 @@ def extended_dtype(dtype) -> Hashable | None:
 
 def parameters_key(primitive: jcore.Primitive, values: Mapping) -> tuple[jcore.Primitive, Hashable]:
     """An equation's primitive and parameters as a region holds them: two equations of one primitive whose
-    parameters canonicalize alike (`rime.canonical_parameter_key`) share one entry of its table
-    (`Region.params`), the first's."""
+    parameters canonicalize alike (`rime.canonical_parameter_key`, `own=False` so live device arrays stay
+    process-local identities without D2H) share one entry of its table (`Region.params`), the first's."""
     if not values:
         return primitive, ()
     digest, opaques = _rime.canonical_parameter_key(
-        values, domain=_PARAMS_DOMAIN, stated_functions=StatedFunctions, unstated=Unstated)
+        values, domain=_PARAMS_DOMAIN, own=False, stated_functions=StatedFunctions, unstated=Unstated)
     if not opaques:
         return primitive, digest
     return primitive, (digest, tuple(_Identity(opaque) for opaque in opaques))

@@ -334,10 +334,15 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
                       groups=b_groups, packed=prologue_b_packing)
 
     sizes = jnp.diff(offsets).astype(jnp.int32)
+    # A single matrix `[1, N, K]` shared across `G > 1` logical groups (`shared_matrix`, row 20922):
+    # every routed row multiplies matrix 0 (leaving rows past `offsets[-1]` zero) while prologue/epilogue
+    # hooks still index `[G, ...]` sides by each row's logical group `group_ids`.
+    dot_sizes = (jnp.sum(sizes, keepdims=True)
+                 if (bank_first is None and w.shape[0] == 1 and groups > 1) else sizes)
     acc = lax.ragged_dot(
-        a_eff, jnp.swapaxes(w, 1, 2), sizes,
+        a_eff, jnp.swapaxes(w, 1, 2), dot_sizes,
         preferred_element_type=jnp.float32,
-        out_sharding=ragged_placement(((a_eff, 0), (w, 1)), sizes),
+        out_sharding=ragged_placement(((a_eff, 0), (w, 1)), dot_sizes),
     )
     acc = _tensor_scaled(acc, tensor_scales)
     if hook is None:
@@ -369,12 +374,13 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
                 prologue_b: str | None = None, prologue_b_packing: str | None = None,
                 first: jax.Array | None = None, scatter: jax.Array | None = None) -> CompositeOut:
     """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`; `[G, N, words]` packed as
-    `prologue_b_packing` states) or `W[G, K, N]` (`'kn'`): when `w1` is given (`b_parts=2`), `w` and `w1`
-    are the two halves of a gated weight bank side by side, the block scales of a coded one a half each,
-    `w`'s then `w1`'s, after A's; its element programs as `gemm`'s; where `first`
-    (an `int32[1]`) is given, `W` a bank whose matrix `first + g` group `g` multiplies; where `scatter` (an
-    `int32[rows]` permutation) is given, the product's row `r` at the output's row `scatter[r]`, every output
-    alike; both after every other operand, in that order."""
+    `prologue_b_packing` states) or `W[G, K, N]` (`'kn'`), or a single matrix `W[1, ...]` shared across
+    `G > 1` logical groups (`first is None`, `shared_matrix`, row 20922): when `w1` is given (`b_parts=2`),
+    `w` and `w1` are the two halves of a gated weight bank side by side, the block scales of a coded one a
+    half each, `w`'s then `w1`'s, after A's; its element programs as `gemm`'s; where `first` (an `int32[1]`)
+    is given, `W` a bank whose matrix `first + g` group `g` multiplies; where `scatter` (an `int32[rows]`
+    permutation) is given, the product's row `r` at the output's row `scatter[r]`, every output alike; both
+    after every other operand, in that order."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     if gather_mode not in ("none", "gathered_rows"):

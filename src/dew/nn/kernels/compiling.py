@@ -1131,7 +1131,7 @@ class Prefetch[Key: Hashable]:
                     return None
 
                 def compiled() -> Attempt | None:
-                    with enter(), _facts.detached():
+                    with enter(), _facts.detached(), admission.behind(pending):
                         if collective:
                             slots = admission.compile_slots()
                             need = compile_bytes(lowered)
@@ -1142,7 +1142,7 @@ class Prefetch[Key: Hashable]:
                                 agree_all=agree_all, cancelled=lambda: cancelled.stopped,
                             ):
                                 return compile_one(lowered, options)
-                        with admission.behind(pending), admission.cancellable(cancelled):
+                        with admission.cancellable(cancelled):
                             if cancelled.is_stopped():
                                 return None
                             return compile_one(lowered, options)

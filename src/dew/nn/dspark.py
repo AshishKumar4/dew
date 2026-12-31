@@ -35,7 +35,7 @@ from dew.nn.block_draft import Draft
 from dew.nn.dense import Dense
 
 from .deepseek_v4 import DRAFT_CONTEXT, DRAFT_VALID
-from .hyper_connections import Carried, HyperConnections, HyperHead, collapse_by, expand_streams, first_stream
+from .hyper_connections import Carried, HyperConnections, HyperHead, collapse_by, enter_streams
 from .inputs import MixerCall
 from .kv_cache import CacheSpec
 from .norms import RMSNorm
@@ -179,8 +179,7 @@ def draft(stages, spec: DSpark, embed: Callable, logits_of: Callable, hc: HyperC
         return None
     block = jnp.full((tokens.shape[0], spec.block_size), spec.noise_token_id, jnp.int32)
     block = block.at[:, 0].set(tokens.astype(block.dtype))
-    streams = expand_streams(embed(block), hc.hc_mult)
-    carry = Carried(streams, first_stream(streams)) if hc.single_pass else streams
+    carry = enter_streams(embed(block), hc)
     for stage in stages:
         carry = stage(carry, store, decode)
     last = stages[-1]

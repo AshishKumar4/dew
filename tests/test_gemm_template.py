@@ -1535,9 +1535,12 @@ HIGHEST, DEFAULT = jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT
 def test_a_product_declares_its_promotion_and_the_kernels_refusal(compute, precision, outputs, promoted,
                                                                    refused):
     """`product.declared`: FP8 products always promote (testing.md, FP8 products); kernels refuse fp32
-    above the default (they multiply in TF32) and algorithms failing `precision.exact_products`; a 16-bit
-    product under 'tensorfloat32' (HIGH) promotes as at the default (row 16615)."""
+    above the default (they multiply in TF32) and algorithms failing `precision.exact_products`, each the
+    declaration's alone (`declared_alone`, which an unnamed call hands to the portable product), and an
+    integer product of operands they never multiply; a 16-bit product under 'tensorfloat32' (HIGH) promotes
+    as at the default (row 16615)."""
     declared = product.declared(compute, precision, outputs=outputs)
     assert declared.promoted is promoted
     assert (declared.refusal is None) is (refused is None)
+    assert declared.declared_alone is (refused in ("TF32", "algorithm"))
 
