@@ -1081,6 +1081,40 @@ def test_a_programs_lazy_iterator_over_a_grain_steps_draws_is_handed_its_own_pos
         assert _drawn_rows(itertools.islice(resumed, 5)) == read[1:]
 
 
+def _lazily_drawn(mode: str):
+    """Two rows a Grain step gives a draw each, as a stream (`_streamed_draws`) or indexed rows drawn then
+    made one (`_converted_draws`), read through a second Grain step's lazy iterator (`_LazyRows`), repeated as
+    written, in batches of one, compiled to read as `mode`."""
+    rows = Memory([{"i": np.int64(index)} for index in range(2)])
+    step = _streamed_draws if mode == "streamed" else _converted_draws
+    drawn = rows.grain(step, identity=f"drawn-native-{mode}@1")
+    return compile(drawn.grain(_LazyRows, identity=f"drawn-lazy-{mode}@1").repeat().batch(1), read=mode,
+                   seed=0, loading=READ)
+
+
+@pytest.mark.parametrize("mode", ["streamed", "indexed"])
+def test_reads_of_a_lazy_grain_step_interleaved_or_restored_each_draw_as_one_read_alone(mode):
+    """A Grain step's draws, over a stream or over indexed rows it drew then made a stream (Grain's draw keyed
+    by each row's place, its pass Dew's to carry), read through a second Grain step's lazy iterator, repeated
+    as written: two reads interleaved row by row each draw as one read alone, each pass anew, and a read
+    restored to a position saved in its second pass reads on as that read did (the review of row 21691's
+    fix: the counts a rewind handed the input were held by the dataset both reads share, one read took the
+    other's, and the indexed rows' pass reopened at the first)."""
+    data = _lazily_drawn(mode)
+    with positioned(data.train) as stream:
+        alone = _drawn_rows(itertools.islice(stream, 6))
+    assert alone[2:4] != alone[:2] and alone[4:6] != alone[2:4], alone
+    with positioned(data.train) as first, positioned(data.train) as second:
+        paired = [(_drawn_rows([next(first)])[0], _drawn_rows([next(second)])[0]) for _ in range(6)]
+    assert [one for one, _ in paired] == [other for _, other in paired] == alone, paired
+    with positioned(data.train) as stream:
+        for _ in range(3):
+            next(stream)
+        saved = stream.get_state()
+    with positioned(data.train, state=saved) as resumed:
+        assert _drawn_rows(itertools.islice(resumed, 3)) == alone[3:]
+
+
 def test_a_grain_step_hiding_its_draws_in_its_own_lazy_iterator_replays_them_each_pass_and_says_so(caplog):
     """A program's Grain step whose own lazy iterator (`_LazyRows`) holds its random map above the step's
     input, which no step of Dew's opens again, repeated as written: the read goes on, each pass drawing as

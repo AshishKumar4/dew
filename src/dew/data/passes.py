@@ -4,6 +4,7 @@ no row refused where that is certain to repeat."""
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import logging
 import sys
@@ -283,14 +284,12 @@ class Drawn(pygrain.IterDataset):
                  input: Drawn | None = None, name: str = "a program's Grain step"):
         super().__init__(rows)
         self._rows, self.mark, self.input, self.name = rows, mark, input, name
-        # The counts a rewind handed this input (`INPUT_DRAWS`), which the next read of it opened takes.
-        self.pending: Mapping[str, object] | None = None
 
     def __iter__(self) -> pygrain.DatasetIterator:
         drawn = DrawnIterator(self._rows.__iter__(), self)
-        if (pending := self.pending) is not None:
-            self.pending = None
-            drawn.set_state(drawn_onto(drawn.get_state(), pending))
+        # Opened as its Grain step's stream reads the row a rewind handed this input its counts for.
+        if (opening := _OPENING.get()) is not None and opening[0] is self:
+            drawn.set_state(drawn_onto(drawn.get_state(), opening[1]))
         return drawn
 
 
@@ -339,30 +338,39 @@ def passing(made: pygrain.IterDataset, given: object) -> pygrain.IterDataset:
     return copied
 
 
+_OPENING: contextvars.ContextVar[tuple[Drawn, Mapping[str, object]] | None] = contextvars.ContextVar(
+    "dew_drawn_opening", default=None)
+"""A program's Grain step's input and the counts its stream's iterator hands it, while that iterator reads
+the row that may open the input afresh (`DrawnIterator.__next__`), which only that read sees."""
+
+
 class DrawnIterator(pygrain.DatasetIterator):
     """A marked stream's read (`Drawn`) and its position, which names its mark: a program's Grain step's
-    stream, rewound with its input unopened, hands that input the counts it held (`INPUT_DRAWS`), which it
-    names in its position until the input opens, and says a count it holds above the input that the pass
-    replays (`DRAWS_HIDDEN`), once."""
+    stream, rewound with its input unopened, holds the counts that input held (`INPUT_DRAWS`), which its
+    position names, until its next row is read, the one read that hands them to the input should it open
+    then (`_OPENING`), each restore replacing them; and says a count it holds above the input, which the pass
+    replays (`DRAWS_HIDDEN`), once (the review of row 21691's fix: held by the shared dataset, a second read
+    of it took them, and a restore left them armed)."""
 
     def __init__(self, rows: pygrain.DatasetIterator, drawn: Drawn):
         super().__init__(rows)
         self._rows, self._drawn, self._mark = rows, drawn, drawn.mark
-        self._handed, self._said = False, False
+        self._handed: Mapping[str, object] | None = None
+        self._said = False
 
     def __next__(self):
-        value = next(self._rows)
-        if self._handed:
-            # The input opened as this row was read, or stood open: it holds its counts either way.
-            self._handed = False
-            if self._drawn.input is not None:
-                self._drawn.input.pending = None
-        return value
+        if self._handed is None or self._drawn.input is None:
+            return next(self._rows)
+        opening = _OPENING.set((self._drawn.input, self._handed))
+        try:
+            return next(self._rows)
+        finally:
+            _OPENING.reset(opening)
+            self._handed = None
 
     def get_state(self):
-        handed = self._drawn.input.pending if self._handed and self._drawn.input is not None else None
-        return {**self._rows.get_state(), self._mark: True,
-                **({} if handed is None else {INPUT_DRAWS: handed})}
+        handed = {} if self._handed is None else {INPUT_DRAWS: self._handed}
+        return {**self._rows.get_state(), self._mark: True, **handed}
 
     def set_state(self, state) -> None:
         # Its own mark taken off, the stream it wraps given its own position, a mark of a stream beneath it
@@ -372,8 +380,8 @@ class DrawnIterator(pygrain.DatasetIterator):
             _log.warning("%s holds a random map's draws within a part of its position that opens afresh "
                          "each pass, past any step of Dew's, so each pass draws as the first did",
                          self._drawn.name)
-        if (handed := state.get(INPUT_DRAWS)) is not None and self._drawn.input is not None:
-            self._drawn.input.pending, self._handed = handed, True
+        handed = state.get(INPUT_DRAWS)
+        self._handed = handed if isinstance(handed, Mapping) else None
         self._rows.set_state({key: part for key, part in state.items()
                               if key not in (self._mark, INPUT_DRAWS, DRAWS_HIDDEN)})
 
