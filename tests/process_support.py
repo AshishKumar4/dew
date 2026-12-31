@@ -103,7 +103,8 @@ class Primed:
             cold = tempfile.TemporaryDirectory(prefix="dew-cold-child-")
             options["cache_dir"] = self._owned.enter_context(cold)
         self._process = self._owned.enter_context(owned_group(
-            [sys.executable, "-c", f"{prelude}\n{waits}{body}"], env=fresh_environment(**options),
+            [sys.executable, "-c", f"import rare_collection\n{prelude}\nrare_collection.freeze_imports()\n"
+             f"{waits}{body}"], env=fresh_environment(**options),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         self._called = False
 
