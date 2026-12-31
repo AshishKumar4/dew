@@ -181,27 +181,41 @@ def test_the_flash_fallback_reads_the_one_key_its_mask_leaves_under_a_constant_b
     np.testing.assert_array_equal(np.asarray(out, np.float32), np.asarray(value, np.float32))
 
 
-@pytest.mark.parametrize("kernel", ["flash", "splash"])
-def test_a_tpu_call_reads_nothing_of_document_zero_and_lends_it_nothing(kernel):
+@pytest.mark.parametrize("call", ["flash beside a bias", "flash over aligned cross documents", "splash",
+                                  "splash under a pair mask", "splash over head-valid keys"])
+def test_a_tpu_call_reads_nothing_of_document_zero_and_lends_it_nothing(call):
     """Rows 21531 and 21580: document 0 is padding, read by nothing and reading nothing, on either of the
-    TPU's kernels (`attention_tpu.tpu_attention`, interpreted off a TPU): Splash over lane-aligned bf16
-    packed documents, the flash fallback beside a bias. A public call whose padding tokens hold NaN in their
-    queries, keys and values gives a padding query zeros and every other token the value and gradients it
-    gives finite padding, all finite."""
+    TPU's kernels (`attention_tpu.tpu_attention`, interpreted off a TPU), whatever ids the kernel reads:
+    the flash fallback beside a bias, over its packed ids or over causal cross documents its mask holds
+    (`attention._attention_kernel`'s aligned documents), and Splash over lane-aligned bf16 packed ids, under
+    a pair mask that folds them into its own (`splash_inputs`), or beside key validity each head holds its
+    own of (its key ids `[B, H, K]`). A public call whose padding tokens hold NaN in their queries, keys and
+    values gives a padding query zeros and every other token the value and gradients it gives finite
+    padding, all finite."""
+    from dew.nn.documents import CrossDocuments
     from dew.nn.programs import equations
 
-    splash = kernel == "splash"
+    splash = call.startswith("splash")
     length, dtype = (384, jnp.bfloat16) if splash else (300, jnp.float32)
     ids = jnp.asarray(packed_ids((100, 150), length=length))
     padding = (ids == 0)[:, :, None, None]
-    bias = None if splash else SeparableBias(*(0.5 * jax.random.normal(key, (1, 4, length), jnp.float32)
-                                               for key in jax.random.split(jax.random.key(21531), 2)))
+    drawn = jax.random.split(jax.random.key(21580), 3)
+    named = {"causal": True, "segment_ids": ids}
+    if not splash:
+        named["bias"] = SeparableBias(*(0.5 * jax.random.normal(key, (1, 4, length), jnp.float32)
+                                        for key in drawn[:2]))
+    if call == "flash over aligned cross documents":
+        named["segment_ids"] = CrossDocuments(ids, ids)
+    elif call == "splash under a pair mask":
+        kept = jax.random.bernoulli(drawn[2], 0.8, (1, 1, length, length))
+        named["mask"] = kept | jnp.eye(length, dtype=bool)
+    elif call == "splash over head-valid keys":
+        named["key_valid"] = jax.random.bernoulli(drawn[2], 0.8, (1, 4, length))
     operands = qkv((1, length, 4, 128), dtype, seed=5)
     cotangent = jax.random.normal(jax.random.key(4), (1, length, 4, 128), dtype)
 
     def run(query, key, value):
-        return scaled_dot_product_attention(query, key, value, implementation="tpu", bias=bias, causal=True,
-                                            segment_ids=ids)
+        return scaled_dot_product_attention(query, key, value, implementation="tpu", **named)
 
     program = jax.make_jaxpr(run)(*operands)
     launched = {str(each.params.get("name_and_src_info", each.params.get("name")))

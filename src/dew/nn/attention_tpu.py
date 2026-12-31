@@ -32,7 +32,7 @@ from .visibility import window_sides, windowed
 
 
 def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
-                  softcap, sinks, segment_ids, interpret: bool, descriptor):
+                  softcap, sinks, segment_ids, interpret: bool, descriptor, documents=None):
     """Attend on pallas: splash where its descriptor covers the call, flash
     everywhere else.
 
@@ -43,7 +43,9 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
     to Splash's dynamic block processor. Flash takes bias, per-query sinks,
     and lengths that do not tile Splash's grid.
     `interpret` runs Splash's and Flash's arithmetic off a TPU for an explicit 'tpu'.
-    Document 0 (padding) reads nothing and lends nothing on either kernel.
+    Document 0 of the call's own `documents` (padding) reads nothing and lends
+    nothing on either kernel, whatever ids the kernel reads (`segment_ids`, None
+    where the call's mask holds them, Splash's head-valid key ids).
     """
     if descriptor is None and softcap is not None:
         raise ValueError(
@@ -51,16 +53,16 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
             "bias, a query's own sinks, a mask splash cannot describe or a length that is not a multiple of "
             f"{SPLASH_LANES}. Use dew.kernels.use(attention='xla').")
 
-    def local(query, key, value, bias=None, mask=None, sinks=None, **ids):
+    def local(query, key, value, bias=None, mask=None, sinks=None, padded=None, padding=None, **ids):
         segment_ids = (CrossDocuments(ids["segment_ids"], ids["key_ids"])
                        if "key_ids" in ids else ids.get("segment_ids"))
-        if segment_ids is None:
+        if padded is None:
             return kernel(query, key, value, bias, mask, sinks, segment_ids)
         # Document 0 is padding on either kernel, read by nothing and reading nothing (rows 21531, 21580): its
         # payloads are zeros to the kernel, so whatever they hold (a NaN among them) reaches no other token
         # through a weight of zero (Splash's masked weights times its values, a padding row's backward), and
         # its queries read zeros, as `document_mask`'s do.
-        padded, padding = (jnp.asarray(each == 0)[..., None, None] for each in document_ids(segment_ids))
+        padded, padding = padded[..., None, None], padding[..., None, None]
         key, value = (jnp.where(padding, jnp.zeros((), x.dtype), x) for x in (key, value))
         query = jnp.where(padded, jnp.zeros((), query.dtype), query)
         out = kernel(query, key, value, bias, mask, sinks, segment_ids)
@@ -76,8 +78,12 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
     # The call's mask and documents are operands of the precision's reverse law, as a fused call's are in
     # `attention._attention_kernel`: a rule staged past the trace that made them (a gradient taken outside a
     # jit) closes over none of them.
-    def attend(query, key, value, bias, sinks, mask, segment_ids):
+    def attend(query, key, value, bias, sinks, mask, segment_ids, documents):
         held = descriptor if isinstance(descriptor, jax.Array) else None
+        # Document 0 of the call's own documents, `[B, Q]` and `[B, K]`, apart from the ids its kernel reads.
+        padded = padding = None
+        if documents is not None:
+            padded, padding = (each == 0 for each in document_ids(documents))
         if descriptor is None and mask is not None:
             held = four_dimensional(mask)
         separate = isinstance(segment_ids, CrossDocuments)
@@ -89,9 +95,11 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
                                  else ("activation_batch", "activation_length", "activation_heads")),
                           segment_ids=(segment_ids.query if separate else segment_ids,
                                        ("activation_batch", None)),
-                          key_ids=(ids, None if ids is None else visibility_axes("key_ids", ids)))
+                          key_ids=(ids, None if ids is None else visibility_axes("key_ids", ids)),
+                          padded=(padded, ("activation_batch", None)),
+                          padding=(padding, ("activation_batch", None)))
 
-    operands = (query, key, value, bias, sinks, mask, segment_ids)
+    operands = (query, key, value, bias, sinks, mask, segment_ids, documents)
     if descriptor is None:
         # Mosaic multiplies 16-bit operands at the default precision only; Splash holds its precision inside
         # its own `linear_tangent` rules (row 2654), while the reverse-only Flash fallback wraps here.
