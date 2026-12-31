@@ -117,7 +117,7 @@ from dew.data.mixing import (
     mixed_indexed,
 )
 from dew.data.ordering import PassWindows, Places, Skipping, WindowShuffle
-from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, emptied, joined_moves, moving
+from dew.data.passes import Cut, IndexedStream, Passes, barren_bound, joined_moves, moved
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
@@ -944,7 +944,7 @@ def _repeated(rows: Rows, epochs: int | None, name: str, loading: Loading, *, re
     `advancing` (`Passes`), as an indexed repeat draws them, and replay the first otherwise. An endless
     repeat of a pass that holds nothing is refused, as it would read nothing forever: an indexed pass by
     its length, a stream's when a pass ends without a row and nothing before the repeat drops one, or none
-    before it may make another row on a later pass (`certain`, `dew.data.passes.moving`): a share whose
+    before it may make another row on a later pass (`certain`, `dew.data.passes.moved`): a share whose
     records a filter or a rejecting step keeps none of, which read on forever. A pass a step emptied that
     may yield rows next time (a fetch that failed for now, a draw, `varying` naming those steps) is read
     on, saying so at each empty pass after the first: the share, the passes so far and those steps. Every
@@ -1112,7 +1112,7 @@ class _Build:
                                                          repr=False)
     """Each shuffle this build and its copies lowered over indexed rows, by its pipeline (`id`) and its place
     in it: an order that reads the rows' pass, which a stream's repeat moves on where it advances
-    (`dew.data.passes.moving`)."""
+    (`dew.data.passes.moved`)."""
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
     """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
     reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
@@ -1655,16 +1655,16 @@ class _Build:
         """`rows`, read through `pipeline`'s first `at` steps, repeated (`repeated`), written or a share's
         own (`share_repeat`): a stream's passes replay its first (`PassesIterator`) but for their own pass of
         the indexed rows under it where they advance, so only a step that varies, or then a cut past a
-        shuffle of those rows, may make another row on a later pass (`moving`), the chains it reads in place
+        shuffle of those rows, may make another row on a later pass (`moved`), the chains it reads in place
         of a store among them (`joined_moves`), and a pass that yields none is certain to repeat where every
-        pass is empty where the first is (`emptied`: row 21532's review, a join's own repeat, which no step
-        writes, was certain whatever its members did; row 21596, a join's members filtered before its cut
-        were read as a pass a later one might fill)."""
-        before, places = pipeline.stages[:at], self.reordered_at(pipeline)
+        pass is empty where the first is (`Moves.empties`: row 21532's review, a join's own repeat, which no
+        step writes, was certain whatever its members did; row 21596, a join's members filtered before its
+        cut were read as a pass a later one might fill)."""
         joined = joined_moves(pipeline, self.reordered_at, advancing=self.advancing)
-        named = moving(before, advancing=self.advancing, reordered=places, joined=joined)
-        certain = not emptied(before, advancing=self.advancing, reordered=places, joined=joined)
-        return self.repeated(rows, epochs, name, certain=certain, varying=() if certain else named)
+        moves = moved(pipeline.stages[:at], advancing=self.advancing, reordered=self.reordered_at(pipeline),
+                      joined=joined)
+        certain = not moves.empties
+        return self.repeated(rows, epochs, name, certain=certain, varying=() if certain else moves.varying)
 
     def reordered_at(self, pipeline: Pipeline) -> frozenset[int]:
         """The places in `pipeline`'s steps of the shuffles this build lowered over its indexed rows

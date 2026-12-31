@@ -99,10 +99,12 @@ def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_k
         monkeypatch):
     """A custom step whose update is two calls, committed at the second (`_update_of_two_calls`), every
     batch admitted, contested by two plans that each run it: each call states the commits its state counts
-    past the state it read, none at the first of an update and one at its second, each batch's real tokens
-    once, and its attempt kept (`Committed.kept`), so the contest drops none of its calls and times every
-    one (row 21597: every admitted call stated a commit, two for each update and its tokens twice; its
-    review: a call that committed none was read as a window dropped)."""
+    past the state it read, none at the first of an update and one at its second, the update's real tokens,
+    both its batches', committed at its second call alone, the first's held waiting in the state till then
+    (`TrainState.deferred`), and its attempt kept (`Committed.kept`), so the contest drops none of its calls
+    and times every one (row 21597: every admitted call stated a commit, two for each update and its tokens
+    twice; its review: a call that committed none was read as a window dropped; row 21618: a call stated its
+    tokens committed before its update was, which a token budget ended a run at)."""
     from test_contest import _Compiled, _held, _noted
 
     from dew.batch import TOKENS
@@ -128,7 +130,7 @@ def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_k
         def stepping(state, batch, /, sampled: bool = False):
             clock.now += seconds
             stepped = step(state, batch, sampled=sampled)
-            read.append(stepped[-1])
+            read.append((stepped[-1], np.asarray(stepped[0].deferred).tolist()))
             return stepped
         return stepping
 
@@ -141,9 +143,11 @@ def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_k
         for position in range(4):
             state, *_ = contest(state, batch(position))
             at.append(contest.at)
-    assert [int(each.count) for each in read] == [0, 1, 0, 1] and int(state.updates) == 2, read
-    assert [np.asarray(each.tokens).tolist() for each in read] == [[3 * rows, 0]] * 4, read
-    assert not any(dropped(kept_of(each)) for each in read) and at == [1, 2, 3, 4], at
+    assert [int(each.count) for each, _ in read] == [0, 1, 0, 1] and int(state.updates) == 2, read
+    update = [[0, 0], [2 * 3 * rows, 0]] * 2
+    assert [np.asarray(each.tokens).tolist() for each, _ in read] == update, read
+    assert [waiting for _, waiting in read] == [[3 * rows, 0], [0, 0]] * 2, read
+    assert not any(dropped(kept_of(each)) for each, _ in read) and at == [1, 2, 3, 4], at
 
 
 def test_a_custom_steps_admitted_call_commits_its_own_update_and_states_no_gradient_norm():

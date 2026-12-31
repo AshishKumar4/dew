@@ -47,11 +47,10 @@ def varies(stage: Stage) -> bool:
 
 
 class Moves(NamedTuple):
-    """What the rows a chain reads in place of a store (the chains it mixes, reads in phases or joins) do on
-    a later pass of a stream's repeat over them (`joined_moves`): the steps that make
-    other rows each pass (`varying`), the shuffles that order indexed rows by their pass (`ordering`), which a
-    cut or a grouping past them turns into other rows, and whether a pass of them may be empty where
-    another is not (`empties`, `emptied`)."""
+    """What a chain's rows do on a later pass of a stream's repeat over them (`moved`): the steps that make
+    other rows each pass (`varying`), the shuffles that order indexed rows by their pass whose order reaches
+    past them (`ordering`), which a cut or a grouping past them turns into other rows, and whether a pass of
+    them may be empty where another is not (`empties`)."""
 
     varying: tuple[str, ...] = ()
     ordering: tuple[str, ...] = ()
@@ -62,27 +61,52 @@ STORED = Moves()
 """The moves of the rows a chain reads from a store, none: nothing it reads moves past its own steps."""
 
 
-def moving(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = frozenset(),
-           joined: Moves = STORED) -> tuple[str, ...]:
-    """The steps of `stages`, those a stream's repeat reads each pass through, that may make another row on a
-    later pass: a step that varies, and where each pass reads its own pass of the indexed rows (`advancing`),
-    a shuffle a cut or a grouping follows that orders those rows (`grouped`), which keeps or groups other
-    rows each pass: one lowered over the indexed rows (`reordered`, by its place in `stages`), whose order
-    reads their pass. A shuffle of the
-    stream (a window of it, `dew.data.ordering.WindowShuffle`) draws each pass as it drew the first, so a cut
-    past it keeps the same rows. The chains `stages` read in place of a store count as steps before them
-    (`joined`): those that vary, and the shuffles that order their indexed rows, which a cut in `stages`
-    turns into other rows (row 21532)."""
-    named: list[str] = list(joined.varying)
-    shuffles: list[str] = list(joined.ordering) if advancing else []
+def moved(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = frozenset(),
+          joined: Moves = STORED) -> Moves:
+    """What `stages`, those a stream's repeat reads each pass through, make on a later pass (`Moves`), one
+    walk of them (row 21619: two walks of the same steps, each reading a part of it):
+    - the steps that may make another row (`varying`): a step that varies, and where each pass reads its own
+      pass of the indexed rows (`advancing`), a shuffle that orders those rows, one lowered over them
+      (`reordered`, by its place in `stages`), at a cut or a grouping past it (`grouped`), which keeps or
+      groups other rows each pass. A shuffle of the stream (a window of it,
+      `dew.data.ordering.WindowShuffle`) draws each pass as it drew the first, so a cut past it keeps the
+      same rows;
+    - the shuffles whose order reaches past them (`ordering`);
+    - whether a pass may be empty where another is not (`empties`): where a step that drops or makes rows
+      (`dew.data.analysis._drops`), or a slice, which keeps rows by their number, reads rows that may differ
+      from pass to pass, or a grouping that may make none of a group (`grouped_emptying`) reads rows so
+      ordered. The steps that drop rows of the same rows drop the same each pass, and a cut to its first
+      rows, or a pack, of rows a pass holds keeps some, whatever their order (row 21596).
+    The chains `stages` read in place of a store come before them (`joined`, `joined_moves`). A stage that
+    keeps no row (`barren`) leaves every pass empty, whatever came before it: the rows read past it are a
+    store's that holds none (row 21617: a member cut to none past its shuffle was read as other rows each
+    pass, and the repeat read on for ever past its empty passes)."""
+    varying: list[str] = list(joined.varying)
+    ordering: list[str] = list(joined.ordering) if advancing else []
+    empties = joined.empties
     for at, stage in enumerate(stages):
+        if barren(stage):
+            return STORED
         if varies(stage):
-            named.append(_identity(stage).name)
+            varying.append(_identity(stage).name)
+        if _drops(stage) or isinstance(stage, Slice):
+            empties = empties or bool(varying) or (bool(ordering) and grouped_emptying(stage))
+        if isinstance(stage, (Slice, Limit)) or grouped(stage):
+            varying.extend(ordering)
         elif advancing and isinstance(stage, Shuffle) and at in reordered:
-            shuffles.append(_identity(stage).name)
-        elif isinstance(stage, (Slice, Limit)) or grouped(stage):
-            named.extend(shuffles)
-    return tuple(dict.fromkeys(named))
+            ordering.append(_identity(stage).name)
+    return Moves(tuple(dict.fromkeys(varying)), tuple(dict.fromkeys(ordering)), empties)
+
+
+def barren(stage: Stage) -> bool:
+    """Whether `stage` keeps no row of any pass: a cut to none (`take(0)`), a slice whose bounds, counted from
+    the rows' start, hold none."""
+    if isinstance(stage, Limit):
+        return stage.count == 0
+    if not isinstance(stage, Slice):
+        return False
+    start, stop, step = stage.selection.start or 0, stage.selection.stop, stage.selection.step or 1
+    return stop is not None and step > 0 and 0 <= stop <= start
 
 
 def grouped(stage: Stage) -> bool:
@@ -102,50 +126,23 @@ def grouped_emptying(stage: Stage) -> bool:
     return isinstance(stage, Native) or (isinstance(stage, Batched) and not stage.same_rows)
 
 
-def emptied(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = frozenset(),
-            joined: Moves = STORED) -> bool:
-    """Whether a pass of `stages`, those a stream's repeat reads each pass through, may be empty where
-    another is not, so a pass that holds none need not repeat: where a step that drops or makes rows
-    (`dew.data.analysis._drops`), or a slice, which keeps rows by their number, reads rows that may differ
-    from pass to pass: those a step that varies makes, or those a cut keeps, or a grouping makes
-    (`grouped`), past a shuffle that orders the indexed rows by their pass (as `moving` reads them), the
-    chains `stages` read in place of a store among them (`joined`); and where a grouping that may make none
-    of a group (`grouped_emptying`) reads them so ordered. The steps that drop rows of the same rows drop the
-    same each pass, and a cut to its first rows, or a pack, of rows a pass holds keeps some, whatever their
-    order (row 21596: a join's members filtered before its cut, a shuffle among them, read as a pass that a
-    later one might fill, and the repeat read on for ever past its empty passes)."""
-    empties = joined.empties
-    differ = bool(joined.varying)
-    ordered = advancing and bool(joined.ordering)
-    for at, stage in enumerate(stages):
-        differ = differ or varies(stage)
-        if _drops(stage) or isinstance(stage, Slice):
-            empties = empties or differ or (ordered and grouped_emptying(stage))
-        if isinstance(stage, (Slice, Limit)) or grouped(stage):
-            differ = differ or ordered
-        elif advancing and isinstance(stage, Shuffle) and at in reordered:
-            ordered = True
-    return empties
-
-
 def joined_moves(pipeline: Pipeline, reordered: Callable[[Pipeline], Set[int]], *, advancing: bool) -> Moves:
     """What the chains `pipeline` mixes, reads in phases or joins make on a later pass of a stream's repeat
-    over it (`Moves`): each member's steps that make other rows each pass (`moving`, over its own steps and
-    the chains it reads in turn), the shuffles that order a member's indexed rows by their pass, which a cut
-    past the join turns into other rows, each at its place in its member's steps the build lowered over
-    indexed rows (`reordered`, `dew.data.lowering._Build.reordering`), and whether a member's pass may be
-    empty where another is not (`emptied`), so a pass of the join may be. Row 21532: a shuffle inside a
-    joined member, read past a cut the join's chain wrote, was no step of the chain's, and the repeat refused
-    the read at its empty first pass, which a later one fills; its review: a member's filter, no step of the
-    chain, left the repeat certain every pass would be as empty as the first."""
+    over it (`Moves`): each member's (`moved`, over its own steps and the chains it reads in turn), its
+    shuffles at their places in its steps the build lowered over indexed rows (`reordered`,
+    `dew.data.lowering._Build.reordering`). Row 21532: a shuffle inside a joined member, read past a cut the
+    join's chain wrote, was no step of the chain's, and the repeat refused the read at its empty first pass,
+    which a later one fills; its review: a member's filter, no step of the chain, left the repeat certain
+    every pass would be as empty as the first."""
     varying: list[str] = []
     ordering: list[str] = []
     empties = False
     for child in children(pipeline):
-        inner, places = joined_moves(child, reordered, advancing=advancing), reordered(child)
-        varying += moving(child.stages, advancing=advancing, reordered=places, joined=inner)
-        ordering += [*inner.ordering, *(_identity(child.stages[at]).name for at in sorted(places))]
-        empties = empties or emptied(child.stages, advancing=advancing, reordered=places, joined=inner)
+        member = moved(child.stages, advancing=advancing, reordered=reordered(child),
+                       joined=joined_moves(child, reordered, advancing=advancing))
+        varying += member.varying
+        ordering += member.ordering
+        empties = empties or member.empties
     return Moves(tuple(dict.fromkeys(varying)), tuple(dict.fromkeys(ordering)), empties)
 
 

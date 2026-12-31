@@ -483,6 +483,43 @@ def test_a_kept_read_that_saves_and_waits_lets_its_writers_publication_take_the_
     writer.wait()
 
 
+def test_a_kept_read_of_one_run_keeps_its_lock_through_another_runs_save_and_wait(tmp_path):
+    """A kept read of one run's local saves (`Checkpoints.standing`) reads its step 2, then saves another
+    run's step to that run's own local directory and waits for it: the read's directory stays locked shared
+    past the other's landing, so no move takes it whole while the read stands, and is let go as the read
+    ends (row 21616: the other run's landing let go every directory's lock the thread's kept reads held, the
+    read's among them)."""
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    read = Checkpoints(str(tmp_path / "a"), local_directory=str(tmp_path / "a-local"), local_every=1)
+    other = Checkpoints(str(tmp_path / "b"), local_directory=str(tmp_path / "b-local"), local_every=1)
+    read.save_local(2, state, None)
+    read.wait()
+    seen = []
+
+    def exclusive_refused() -> bool:
+        # Another descriptor's whole lock of the read's directory, refused while a shared one stands.
+        held = os.open(read.local_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(held)
+        return False
+
+    def around_another_runs_save() -> None:
+        seen.append(read.local_save(2) is not None)
+        other.save_local(2, state, None)
+        other.wait()
+        seen.append(exclusive_refused())
+
+    read.standing(around_another_runs_save)
+    assert seen == [True, True] and not exclusive_refused(), seen
+    other.close()
+    read.close()
+
+
 def test_a_read_of_a_local_directory_standing_absent_lists_no_save_a_first_publication_made_after(
         tmp_path, monkeypatch):
     """A handle whose local directory does not stand as its read takes the directory's lock lists none of its
@@ -916,6 +953,19 @@ def test_a_local_save_one_process_refuses_past_its_admission_is_withdrawn_from_e
               else ["RuntimeError", "PeerFailure"])
     assert reports == [{"raised": raised[0], "before": True, "first": True, "left": []},
                        {"raised": raised[1], "before": True, "first": True, "left": []}], reports
+
+
+@pytest.mark.distributed
+def test_a_local_save_whose_write_fails_on_one_process_past_its_submission_is_withdrawn_from_every_one(
+        tmp_path):
+    """Two processes saving a local step, both submissions passing, process 0's writer failing with an I/O
+    error as it publishes its copy while process 1 publishes its whole copy: the wait raises on both, process
+    1's copy withdrawn by its id first, so a second handle on the run reads the step before it, no withdrawn
+    copy's directory stands, and the pool reads that step past a second wait (row 21615: the wait raised
+    before the withdrawal, and process 1's finished copy stood for a fresh handle to read)."""
+    reports = run_pool("failed_write", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": "OSError", "before": True, "left": [], "first": True},
+                       {"raised": "PeerFailure", "before": True, "left": [], "first": True}], reports
 
 
 @pytest.mark.distributed

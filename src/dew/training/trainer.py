@@ -516,7 +516,7 @@ class Trainer(Generic[Loss, Effects]):
             ema=jax.tree.map(transferred_copy, ema_fields(self.objective, params)),
             key=run_key,
             consumed=Count.examples(self._shape.examples),
-            deferred=waiting(opt_state))
+            deferred=waiting(opt_state, owned=self.step is not None))
         return state if not self.diloco else self.diloco.started(state, self.device_mesh)
 
     def _as_step(self, state: TrainState) -> TrainState:

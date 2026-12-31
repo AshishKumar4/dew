@@ -782,6 +782,21 @@ def test_a_repeated_batched_expansion_past_a_shuffle_reads_on_past_a_pass_whose_
     assert read(frozenset(first), 1)[0] in later - first, held
 
 
+def test_an_endless_join_whose_shuffled_member_is_cut_to_none_is_refused_at_its_first_empty_pass():
+    """A concatenation of shuffled indexed rows cut to none and an expansion filtered of every row, filtered
+    past the join and repeated endlessly: no pass holds a row, whatever order the shuffle reads the rows in,
+    so every pass is as empty as the first, and the repeat refuses it there (row 21617: the shuffle's order,
+    read past the cut to none as other rows each pass, left the repeat uncertain, and the read went on for
+    ever)."""
+    shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3).take(0)
+    halved = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(
+        _halves, identity="halves@1").filter(lambda row: False, reason="none", identity="none@1")
+    joined = concat([shuffled, halved]).filter(lambda row: True, reason="valid", identity="valid@1")
+    data = compile(joined.repeat().batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream, pytest.raises(ValueError):
+        next(stream)
+
+
 @pytest.mark.parametrize("repeat", ["written", "unwritten"])
 def test_an_endless_join_dropping_every_row_before_its_cut_is_refused_at_its_first_empty_pass(repeat):
     """A concatenation of shuffled indexed rows and an expansion, which streams, each filtered of every row,
