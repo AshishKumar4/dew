@@ -38,7 +38,7 @@ from flax.linen.dtypes import promote_dtype
 from flax.linen.module import InterceptorContext
 from flax.typing import Array
 
-from dew._cache import INPUT_ROWS, INTERCEPTED, PROJECTION_ROLE
+from dew._cache import INPUT_ROWS, INTERCEPTED, PROJECTION_ROLE, unintercepted
 from dew.batch import FROZEN
 from dew.mesh import vocabulary_held
 
@@ -649,17 +649,15 @@ class Dense(_LinearEnvelope, nn.Dense):
             if form is not None:
                 if not isinstance(matrix, Fp8Bank):
                     return None
-                self._keep_codes(depth)
                 kept = None if bias is None else columns_of(bias, spans, -1)
-                return self._coded(inputs, matrix.columns(spans), form, kept)
+                return self._over_codes(self._coded, inputs, matrix.columns(spans), form, kept)
             if isinstance(matrix, (MxFp8Bank, Fp8Bank)):
                 kernel = _tied_decoded(matrix, inputs, self.dtype or jnp.bfloat16)
             elif not isinstance(matrix, Bf16Window) or _windowed(self, depth, bias):
                 # The packed product of the columns' codes and scales (`columns`), each column's its own.
-                self._keep_codes(depth)
                 kept = None if bias is None else columns_of(bias, spans, -1)
-                return self._packed(inputs, matrix.columns(spans), kept,
-                                    sum(end - start for start, end in spans))
+                return self._over_codes(self._packed, inputs, matrix.columns(spans), kept,
+                                        sum(end - start for start, end in spans))
             else:
                 # A window multiplied as its kernel (`_windowed`), decoded, as its whole call decodes it.
                 kernel = _tied_decoded(matrix, inputs)
@@ -751,15 +749,13 @@ class Dense(_LinearEnvelope, nn.Dense):
             # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
             kernel = _tied_decoded(kernel, inputs)
         if INPUT_ROWS.value is not None and isinstance(kernel, Fp8Bank):
-            self._keep_codes(width)
-            return self._coded(inputs, kernel, INPUT_ROWS.value, fetched(bias))
+            return self._over_codes(self._coded, inputs, kernel, INPUT_ROWS.value, fetched(bias))
         # Else a product of FP8 rows takes a matrix (`coded_rows.rows_dot_general`).
         rounds = INPUT_ROWS.value is not None and isinstance(kernel, WORD_PACKED_FORMATS)
         if rounds or isinstance(kernel, (MxFp8Bank, Fp8Bank)):
             kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
-            self._keep_codes(width)
-            return self._packed(inputs, kernel, fetched(bias))
+            return self._over_codes(self._packed, inputs, kernel, fetched(bias))
         stored = bias
         inputs, kernel, bias = _promoted(self, inputs, kernel, bias)
         dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
@@ -770,15 +766,19 @@ class Dense(_LinearEnvelope, nn.Dense):
         return _biased(self, inputs, kernel, dimensions, bias, lambda bias: bias, stored, tensor_scale=scale)
 
     @nn.nowrap
-    def _keep_codes(self, depth: int) -> None:
-        """Refuse what would own the product of a layer about to multiply its packed kernel's own codes
-        (`_coded`, `_packed`), asked of its whole extents: a quantization rule over it (Qwix's, `_ruled`),
-        which quantizes a kernel, as a packed one is not, and the run's recipe (`refuse_recipe`). A packed
-        kernel its layer decodes is multiplied as any kernel, by its owner's product."""
+    def _over_codes(self, product: Callable[..., jax.Array], inputs: Array, *operands) -> jax.Array:
+        """`product(inputs, *operands)`, the layer's over its packed kernel's own codes (`_coded`, `_packed`)
+        or some columns of them, refused where another would own it, asked of its whole extents: a
+        quantization rule over it (Qwix's, `_ruled`), which quantizes a kernel, as a packed one is not, and
+        the run's recipe (`refuse_recipe`). No rule's then, its operations are none for a provider over other
+        layers to take (`unintercepted`): Qwix's own `ragged_dot` takes no output sharding, which a launch's
+        meaning states. A packed kernel its layer decodes is multiplied as any kernel, by its owner's
+        product."""
         if _ruled():
             raise ValueError(f"{self.name}'s kernel is packed (a checkpoint's codes, served as they "
                              "are), and a quantization rule owns its product: load it without packed_weights")
-        refuse_recipe(PACKED_OWNER, depth, self.features)
+        refuse_recipe(PACKED_OWNER, jnp.shape(inputs)[-1], self.features)
+        return unintercepted(product)(inputs, *operands)
 
     @nn.nowrap
     def _coded(self, inputs: Array, matrix: Fp8Bank, form: str, bias: Array | None) -> jax.Array:
