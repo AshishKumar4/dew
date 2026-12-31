@@ -806,15 +806,16 @@ def test_an_interrupt_in_a_local_save_leaves_each_write_in_flight_for_the_next_w
 @pytest.mark.parametrize("mode", ["refused_write", "refused_withdrawal"])
 def test_a_local_save_one_process_refuses_past_its_admission_is_withdrawn_from_every_process(tmp_path, mode):
     """Two processes saving a local step, process 0's writer refusing it past the save's admission as process
-    1 writes its whole copy: both saves raise, the pool reads the step before it from the refusal on, before
-    any wait, and once a wait drains the write on both, process 1's copy withdrawn by its id; where that
-    withdrawal fails on process 1 (`refused_withdrawal`), the wait raises on both and the next withdraws it
-    (the review of the swept reads' fix: that copy stood and was read as the latest, and a withdrawal failing
-    on one process left the write in flight there alone)."""
+    1 writes its whole copy: both saves raise once the write is drained and process 1's copy withdrawn by its
+    id, so a second handle on the run reads the step before it, before any wait, as the pool does after one;
+    where process 1's withdrawal fails as the save ends (`refused_withdrawal`), the save raises that on both
+    and the wait withdraws it (the review of the swept reads' fix: that copy stood and a handle read it as
+    the latest, and a withdrawal failing on one process left the write in flight there alone)."""
     reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    failed = ["PeerFailure", "RuntimeError"] if mode == "refused_withdrawal" else [None, None]
-    assert reports == [{"raised": "RuntimeError", "before": True, "failed": failed[0], "first": True},
-                       {"raised": "PeerFailure", "before": True, "failed": failed[1], "first": True}], reports
+    raised = (["PeerFailure", "RuntimeError"] if mode == "refused_withdrawal"
+              else ["RuntimeError", "PeerFailure"])
+    assert reports == [{"raised": raised[0], "before": True, "first": True},
+                       {"raised": raised[1], "before": True, "first": True}], reports
 
 
 @pytest.mark.distributed

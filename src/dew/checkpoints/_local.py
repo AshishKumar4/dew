@@ -479,7 +479,10 @@ def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[],
     try:
         agreed("a local save's submission", submitting)
     except BaseException:
+        # Refused, drained and withdrawn on every process before the refusal is raised, so no handle reads
+        # a copy of it after (`landed`); kept refused for the next wait where that fails.
         checkpoints._local_unlanded = (checkpoints._local_unlanded or unlanded)._replace(withdrawn=True)
+        landed(checkpoints)
         raise
 
 
@@ -512,8 +515,10 @@ def landed(checkpoints: Checkpoints) -> None:
         _, told = agreed_values("the local save in flight", landing, lambda needed: needed)
         needed = max(integers(told, "the bytes each local save lacked"))
         if needed or unlanded.withdrawn:
-            # A save the pool did not take, skipped or refused, withdrawn on every process or on none, its
-            # write in flight until a wait withdraws it (`_withdrawn`).
+            # A save the pool did not take, skipped or refused, refused on every process as that is agreed,
+            # and withdrawn on every process or on none, its write in flight, refused, until a wait
+            # withdraws it (`_withdrawn`).
+            checkpoints._local_unlanded = unlanded = unlanded._replace(withdrawn=True)
             agreed("a local save withdrawn", lambda: _withdrawn(checkpoints, unlanded))
             checkpoints._local_written = None
         checkpoints._local_unlanded = None
@@ -528,7 +533,10 @@ def _withdrawn(checkpoints: Checkpoints, unlanded: Unlanded) -> None:
     earlier copy of its step set aside for it left to stand (`ASIDE`): no process keeps a save the pool could
     read from it (the review of the swept reads' fix: one whole replica of a refused save was read as the
     latest)."""
-    place = epath.Path(checkpoints.local_path) / str(unlanded.step)
+    root = epath.Path(checkpoints.local_path)
+    if not root.exists():  # A process whose directory its writer never made holds no copy.
+        return
+    place = root / str(unlanded.step)
 
     def withdrawing() -> None:
         # Read and deleted under the move's one hold: no writer puts another save there between.

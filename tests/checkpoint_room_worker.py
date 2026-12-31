@@ -717,12 +717,11 @@ def settled_interrupt(args) -> dict:
 def refused_write(args) -> dict:
     """Two processes, each with a local directory of its own, copying a step and waiting for it, then the
     next, process 0's writer refusing it past the save's admission as process 1 writes its whole copy, a
-    replica of every shard: reports what each save raised, whether the pool reads the first step once each
-    process's writer finished, before any wait, and, once a wait drained the write on both, again, process
-    1's copy of the refused one withdrawn by its id. As `refused_withdrawal`, process 1's withdrawal fails
-    at the first wait, which raises on both, and a second wait withdraws it (the review of the swept reads'
-    fix: that copy stood, and the pool read the refused save from it; a withdrawal failing on one process
-    left it in flight there alone)."""
+    replica of every shard: reports what each save raised, whether a second handle on the run's directories
+    then reads the first step as the latest, before any wait, and whether the pool does once a wait settled
+    the write. As `refused_withdrawal`, process 1's withdrawal of its copy fails as the refused save ends,
+    and the wait withdraws it (the review of the swept reads' fix: that copy stood, and a handle read the
+    refused save from it; a withdrawal failing on one process left the write in flight there alone)."""
     import contextlib
     import dataclasses
     from unittest import mock
@@ -736,38 +735,41 @@ def refused_write(args) -> dict:
     from dew.data.dataset import Loader
     from dew.training import Trainer
 
+    def opened() -> Checkpoints:
+        return Checkpoints(str(args.out.parent / "run"), local_every=1,
+                           local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+
     state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
         Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
-    checkpoints = Checkpoints(str(args.out.parent / "run"), local_every=1,
-                              local_directory=str(args.out.parent / f"local{jax.process_index()}"))
-    first = int(state.step)
+    checkpoints, first = opened(), int(state.step)
     checkpoints.save_local(first, state, None)
     checkpoints.wait()
-    refusing = (mock.patch.object(ocp.CheckpointManager, "save", side_effect=RuntimeError("writer refused"))
-                if jax.process_index() == 0 else contextlib.nullcontext())
-    raised = None
-    try:
-        with refusing:
-            checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
-    except Exception as failure:  # the refusal's outcome is the report
-        raised = type(failure).__name__
-    checkpoints._open_local().wait_until_finished()
-    before = checkpoints.latest == first
-    reload, refusals, failed = ocp.CheckpointManager.reload, [], None
+    save, reload, refusals = ocp.CheckpointManager.save, ocp.CheckpointManager.reload, []
+
+    def saving(manager, *given, **asked):
+        if jax.process_index() == 0:
+            raise RuntimeError("writer refused")
+        return save(manager, *given, **asked)
 
     def reloading(manager) -> None:
-        if args.mode == "refused_withdrawal" and jax.process_index() == 1 and not refusals:
+        # The withdrawal's reload alone, the save refused by then (`Unlanded.withdrawn`).
+        refused = checkpoints._local_unlanded is not None and checkpoints._local_unlanded.withdrawn
+        if args.mode == "refused_withdrawal" and jax.process_index() == 1 and refused and not refusals:
             refusals.append(True)
             raise RuntimeError("reload refused")
         reload(manager)
 
-    with mock.patch.object(ocp.CheckpointManager, "reload", reloading):
-        try:
-            checkpoints.wait()
-        except Exception as failure:  # the withdrawal's failure is the report
-            failed = type(failure).__name__
+    raised = None
+    try:
+        with mock.patch.object(ocp.CheckpointManager, "save", saving), \
+                mock.patch.object(ocp.CheckpointManager, "reload", reloading):
+            checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
+    except Exception as failure:  # the refusal's outcome is the report
+        raised = type(failure).__name__
+    with contextlib.closing(opened()) as other:
+        before = other.latest == first
     checkpoints.wait()
-    report = {"raised": raised, "before": before, "failed": failed, "first": checkpoints.latest == first}
+    report = {"raised": raised, "before": before, "first": checkpoints.latest == first}
     checkpoints.close()
     return report
 
