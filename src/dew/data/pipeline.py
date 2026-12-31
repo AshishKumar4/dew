@@ -1101,10 +1101,12 @@ class Pack:
         return aligned(element, self.fields, tuple(name for name, _ in self.along))
 
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
-        """Rows of `seq_len` tokens along `fields`, the last of them a target: `seq_len - 1` inputs."""
+        """Rows of `seq_len` tokens along `fields`, the last of them a target: `seq_len - 1` inputs, and the
+        segment ids and positions of the fields it lays out (`segmented`), each as long as its field."""
         from dew.data.facts import windowed
 
-        return windowed(facts, self.seq_len - 1, self.fields, packed=True, along=self.along)
+        return windowed(facts, self.seq_len - 1, self.fields, packed=True, along=self.along,
+                        laid=self.segmented())
 
     def segmented(self) -> tuple[str, ...]:
         """The fields its windows state segment ids and positions of: the first token field, whose layout

@@ -23,7 +23,7 @@ from resumed_support import positioned, resumed_pass
 
 from dew import _position
 from dew.batch import EXAMPLES_CONSUMED, SEGMENTS_FIELD, VALID_ROWS
-from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, concat, ordering, phases
+from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, concat, ordering, phases, text
 from dew.data.balance import _WholeBatches, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
@@ -1347,3 +1347,62 @@ def test_a_reorder_by_index_states_its_rows_spec_and_reads_them_batched(reorder)
     batched = [int(each["index"]) for each in placed._getitems(list(range(len(placed))))]
     assert batched == [int(placed[index]["index"]) for index in range(len(placed))]
     assert len(set(batched)) == len(placed)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["unpacked", "packed"])
+def test_a_balanced_read_gives_a_step_of_the_programs_own_its_fields_as_their_facts_state_them(packed):
+    """A step of the program's own that states its facts (`Declares`), reading each shape in `fields` as a
+    shape, before a batch balanced by its rows' work, over rows held in memory, which state no shapes, or
+    packed into windows, which state theirs: the balance gives it each field it carries as the rows' facts
+    state it, one of no stated shape held of none (`dew.data.facts.seeded`), never None for a shape; a
+    fresh plan names the current reading (`WorkBalance.CARRIED`), weighing no earlier one, which gave a step
+    None for each field's shape; and the read stacks every row (row 21559's review)."""
+    from test_chain import TupleShapes
+
+    rows = Memory([{"text": np.full(2 + index % 3, 200 + index, np.int32) if packed
+                    else np.arange(4, dtype=np.int32) + index} for index in range(8)])
+    shaped = (rows.pack(8, fields=("text",)) if packed else rows).map(TupleShapes())
+    chain = shaped.batch(4, balance=WorkBalance(steps=2))
+    assert balance.balance_rules(chain)["balance_fields"] == WorkBalance.CARRIED
+    data = compile(chain, read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        read = [np.asarray(batch["text"]) for batch in itertools.islice(stream, 2)]
+    assert [batch.shape for batch in read] == [(4, 8 if packed else 4)] * 2, read
+
+
+def test_a_fresh_read_past_a_step_that_drops_a_packed_field_by_its_facts_balances_the_field_left():
+    """A pack of `text` and `x`, then a step of the program's own that drops `text` and its layout, saying so
+    by filtering the fields its facts map (`saved_share_reads.DropText`), in batches balanced by their
+    windows' work, read afresh: the balance gives the step the pack's fields as the pack states them, so it
+    drops `text`, and deals the windows by `x`, as the main that saved a position of it did, naming the
+    current reading (row 21559's review: given `text` apart from that mapping, the step could not drop it,
+    and the balance read the dropped field)."""
+    import saved_share_reads
+
+    chain = saved_share_reads.dropped_text()
+    assert balance.balance_rules(chain)["balance_fields"] == WorkBalance.CARRIED
+    data = compile(chain, seed=0, loading=saved_share_reads.READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        read = [saved_share_reads.seen(batch) for batch in itertools.islice(stream, 3)]
+    assert read == saved_share_reads.NEXT["dropped_text"], read
+
+
+@pytest.mark.parametrize("field", ["text", "txt", "caption"])
+def test_a_tokenized_reads_work_is_balanced_alike_whether_its_first_slot_holds_a_record_or_none(field):
+    """Rows of one document each under `field`, a name the tokenizer reads text by (`text.tokenize`), each
+    of one length so they stack, in batches of four balanced by their work: held in memory with a first slot
+    missing, which says nothing of the columns, they read exactly as the same rows held whole, the work read
+    along the tokens `text` holds past the tokenizer, whose ids have no fixed shape (row 21559: the
+    tokenizer's leaving `text` of no fixed shape was read as removing the column, and the read refused; its
+    review: ids it made under `text` from another field were of no origin, and the read refused where the
+    first slot held a record)."""
+    documents = [{field: f"document {index:02d}"} for index in range(16)]
+
+    def read(rows: list) -> list[list[int]]:
+        chain = Memory(rows).map(text.tokenize()).batch(4, balance=WorkBalance(steps=2))
+        data = compile(chain, read="indexed", seed=0, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            return [np.asarray(batch["text"]).tolist() for batch in itertools.islice(stream, 4)]
+
+    whole = read(documents)
+    assert read([None, *documents]) == whole and len(whole) == 4, whole

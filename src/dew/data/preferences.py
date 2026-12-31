@@ -20,7 +20,7 @@ import numpy as np
 
 from dew._records import ADDED, record
 from dew.batch import token_ids
-from dew.data.facts import shaped, unshaped
+from dew.data.facts import removed, shaped
 from dew.data.forked_rows import window_forks
 from dew.data.packing import first_fit_windows
 from dew.data.pipeline import PACK_BINS, Pack
@@ -150,7 +150,7 @@ class PreferencePair(grain.MapTransform):
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
         """A pair's document in place of its completions, one entry a token of its fields, or its two rows
         of `seq_len` ids and their marks."""
-        rows = unshaped(facts, *FIELDS)
+        rows = removed(facts, *FIELDS)
         if self.packed:
             for key in TOKEN_FIELDS:
                 rows = shaped(rows, key, [None])
@@ -206,8 +206,8 @@ class PreferenceWindows(grain.MapTransform):
 
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
         """A window's keys in place of its packed fields."""
-        rows = unshaped(facts, *TOKEN_FIELDS, *(f"{name}_segment_ids" for name in TOKEN_FIELDS),
-                        *(f"{name}_positions" for name in TOKEN_FIELDS))
+        rows = removed(facts, *TOKEN_FIELDS, *(f"{name}_segment_ids" for name in TOKEN_FIELDS),
+                       *(f"{name}_positions" for name in TOKEN_FIELDS))
         for key in (IDS_KEY, MASK_KEY, REAL_KEY, PAIRS_KEY, HALVES_KEY, POSITIONS_KEY,
                     *((DOCUMENTS_KEY,) if self.documents > 1 else ())):
             rows = shaped(rows, key, [self.width])

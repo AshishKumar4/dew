@@ -39,7 +39,16 @@ from dew.batch import (
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
-from dew.data.facts import fields_past
+from dew.data.facts import (
+    declared_opaquely,
+    facts_past,
+    facts_through,
+    fields_held,
+    fields_past,
+    folded,
+    merge_facts,
+    seeded,
+)
 from dew.data.ordering import Placed, Windowed, WindowOrder
 from dew.data.pipeline import (
     CONSUMED,
@@ -59,7 +68,7 @@ from dew.data.pipeline import (
     runs,
 )
 from dew.data.plan import EARLIER, earlier
-from dew.data.sources.base import Source, beneath, stated
+from dew.data.sources.base import Source, beneath, materialized, stated
 from dew.data.sources.memory import Memory
 from dew.data.staging import Stage
 from dew.data.steps.generic import Fields
@@ -180,14 +189,16 @@ class _Arrived(NamedTuple):
     unknown (None)."""
 
 
-def _carried(fields: Sequence[str], columns: Sequence[str], stages: Sequence[Written], *,
-             reading: str = WorkBalance.CARRIED, layouts: Mapping[str, Layout | None] | None = None
-             ) -> _Arrived | None:
+def _carried(fields: Sequence[str], columns: Sequence[str], stages: Sequence[Written],
+             stated: Mapping[str, object], *, reading: str = WorkBalance.CARRIED,
+             layouts: Mapping[str, Layout | None] | None = None) -> _Arrived | None:
     """`fields`, token fields rows hold in `columns`, the columns their producer made (`_made`), as the rows
     hold them past `stages`: each column's origin projected through every column step as the step projects a
     record (`Fields.projected`: renamed, selected, removed, a rename onto a held name overwriting it), a step
-    declaring what it makes keeping the columns it leaves and adding its own, of no origin
-    (`dew.data.facts.fields_past`). Each field's own layout is its `<field>_<part>` columns (`WORK`), or
+    declaring what it makes keeping the columns it leaves and adding its own, of no origin: given them as
+    `stated`, the facts of the rows before `stages`, state them, each of the shape they state of it, else of
+    none (`dew.data.facts.seeded`, `facts_past`), a field it leaves of no fixed shape held. Each field's own
+    layout is its `<field>_<part>` columns (`WORK`), or
     the ones `layouts` names (a join's, as its chains agree on them; None where no one states them), and the
     columns of it that reach the rows are the field's layout there (`_Arrived.layouts`). Each field is read
     under the name its work columns arrive under as `<name>_<part>`, else under its own column's name, and a
@@ -195,11 +206,26 @@ def _carried(fields: Sequence[str], columns: Sequence[str], stages: Sequence[Wri
     (`_Arrived.owned`). None where a step among them changes the rows' fields without saying how, which
     leaves what they hold unknown. An earlier `reading`: as the Dew that first recorded
     `WorkBalance.CARRIED` carried them (`WorkBalance.ARRIVING`), each column projected alone, an overwritten
-    one's origin kept, and every column unknown past a step that states fields other than it was given."""
-    landed = reading == WorkBalance.ARRIVING
+    one's origin kept, and every column unknown past a step that states fields other than it was given; each
+    earlier one, as it gave and read a step's fields (`dew.data.facts.fields_past`)."""
+    landed, current = reading == WorkBalance.ARRIVING, reading == WorkBalance.CARRIED
     held: list[tuple[str, str | None]] = [(name, name) for name in columns]  # Each column and its origin.
+    # A token field its rows' producer made no column of, which a step makes, is that field under the
+    # current reading, whatever it was made from (row 21559's review: a tokenizer's ids under `text`, read
+    # from `caption`, were of no origin and the read refused). An earlier one read it as none, and so
+    # refused it: the only field of an unpacked chain, every pack's and join's a column made.
+    made = frozenset(fields) - frozenset(columns) if current else frozenset()
+    # The current reading gives each step the fields it carries as the rows' facts state them, those of no
+    # stated shape held of none, and holds a field a step leaves of no fixed shape; the earlier ones read
+    # them as they gave and read them (row 21559: a tokenizer's ids read as no field; its review: a step
+    # given None for each field's shape).
+    facts = seeded(stated, columns)
     for stage in stages:
         ran = runs(stage)
+        if current:
+            if (past := facts_past(stage, facts)) is None:
+                return None
+            facts = past
         if ran is not None and isinstance(ran.step, Fields):
             step = ran.step
             held = ([(moved, origin) for name, origin in held
@@ -207,11 +233,12 @@ def _carried(fields: Sequence[str], columns: Sequence[str], stages: Sequence[Wri
                     if landed else list(step.projected(dict(held), known=True).items()))
             continue
         names = [name for name, _ in held]
-        if (after := fields_past(stage, names)) is None or (landed and after != frozenset(names)):
+        after = frozenset(fields_held(facts)) if current else fields_past(stage, names)
+        if after is None or (landed and after != frozenset(names)):
             return None
         if not landed:
             origins = dict(held)
-            held = [(name, origins.get(name)) for name in after]
+            held = [(name, origins.get(name, name if name in made else None)) for name in after]
     arrived = {origin: name for name, origin in held if origin is not None}
     names, owned, laid = [], [], {}
     for field in fields:
@@ -275,8 +302,12 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
 
     def carried(fields: Sequence[str], columns: Sequence[str], past: Sequence[Written],
                 layouts: Mapping[str, Layout | None] | None = None) -> _Arrived:
+        # The current reading gives the steps `past` the facts the rows hold before them; an earlier one
+        # gives them none of those (`_carried`).
+        before = stages[:len(stages) - len(past)]
+        stated = _stated(pipeline, before) if carry and reading == WorkBalance.CARRIED else {}
         # Rows a step made unknown are read by the names their producer gave them, as before.
-        moved = _carried(fields, columns, past, reading=reading, layouts=layouts) if carry else None
+        moved = _carried(fields, columns, past, stated, reading=reading, layouts=layouts) if carry else None
         return moved or _Arrived(laid=False, fields=tuple(fields), held=frozenset(columns))
 
     if lays_out_windows(stages):
@@ -317,6 +348,18 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
     return carried(TOKEN_FIELDS, columns, stages)
 
 
+def _stated(pipeline: Pipeline, before: Sequence[Written]) -> Mapping[str, object]:
+    """The facts `pipeline`'s rows hold past `before`, the first of its written stages (`_written`): its
+    corpora's merged (`dew.data.facts.merge_facts`), or what its source states beneath the memory reads whose
+    steps those stages begin with, past each of them (`facts_through`)."""
+    source = pipeline.source
+    if isinstance(source, Combined):
+        return facts_through(merge_facts([folded(child) for child in children(pipeline)]), before)
+    while materialized(source):
+        source = source.source
+    return facts_through(stated(source), before)
+
+
 def _source_columns(source: Source | Combined) -> tuple[str, ...] | None:
     """The columns an unpacked source's rows hold before its chain's stages (`_written`: a memory read's own
     among them): as it, or a source beneath the views that keep its rows' columns, states them
@@ -325,9 +368,9 @@ def _source_columns(source: Source | Combined) -> tuple[str, ...] | None:
     if not isinstance(source, Source):
         return None
     for under in beneath(source, ("read", "selected", "described", "materialized")):
-        held = stated(under).get("fields")
-        if isinstance(held, Mapping) and held:
-            return tuple(held)
+        held = fields_held(stated(under))
+        if held:
+            return held
         if isinstance(under, Memory):
             # Its first slot alone, never a scan: one missing, which a read leaves out, or bytes a step
             # of its chain decodes, says nothing of the columns (`dew.data.dataset.Records`).
@@ -342,7 +385,8 @@ def balance_rules(pipeline: Pipeline) -> dict[str, str]:
     dealing (`WorkBalance.DEALING`) where a chain's batch balances its rows, the work it reads of windows a
     step lays out itself (`WorkBalance.LAID`, `row_work_of`) where a balance reads it, and the field it reads
     by the name the rows arrive holding it under (`WorkBalance.CARRIED`) wherever that reads otherwise than
-    a position naming no such rule would (`unmarked_field`); none where no batch balances."""
+    a position naming no such rule would (`unmarked_field`), or a step of the program's own states its facts
+    before the batch (`_carries`); none where no batch balances."""
     balances = [(chain, stage.balance) for chain in chains(pipeline) for stage in chain.stages
                 if isinstance(stage, BatchStage) and stage.balance is not None]
     laid = any(balance.field is None and _arriving(chain).laid for chain, balance in balances)
@@ -354,13 +398,24 @@ def balance_rules(pipeline: Pipeline) -> dict[str, str]:
 
 def _carries(chain: Pipeline) -> bool:
     """Whether a balance naming no field reads `chain`'s rows otherwise than a read restored to a position
-    naming no rule would (`unmarked_field`): along another field, or by other columns of its layout."""
+    naming no rule would (`unmarked_field`): along another field, or by other columns of its layout; or
+    whether a step of the program's own states its facts before the batch (`_opaque`), which no fresh plan
+    reads as an earlier reading did, giving it None for its fields' shapes."""
     arrived = _arriving(chain)
     if arrived.laid or not arrived.fields:
         return False
-    if (unmarked := unmarked_field(chain)) is None:
+    # A step of the program's own that states its facts is read by the current reading alone, never by the
+    # earlier ones, which give it its fields with None for their shapes (row 21559's review).
+    if _opaque(chain) or (unmarked := unmarked_field(chain)) is None:
         return True
     return _read(arriving_work(chain), arrived.held) != _read(RowWork(unmarked), arrived.held)
+
+
+def _opaque(chain: Pipeline) -> bool:
+    """Whether a stage before `chain`'s batch, its own or a chain's it combines, states its facts by code of
+    the program's own (`dew.data.facts.declared_opaquely`)."""
+    stages = _written(chain.source, chain.stages[:chain.batch_at])
+    return any(map(declared_opaquely, stages)) or any(map(_opaque, children(chain)))
 
 
 def _read(work: RowWork, held: frozenset[str]) -> tuple[str, Layout]:

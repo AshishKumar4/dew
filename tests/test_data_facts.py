@@ -161,6 +161,35 @@ def shifted(facts):
     return Shifted(facts["widest"])
 
 
+def test_a_join_holds_unshaped_the_fields_every_member_holds_in_no_shape_in_common():
+    """A join's facts (`concat`): a field every member holds of no fixed shape, a tokenizer's ids, is held of
+    no fixed shape (`unshaped`), its fields mapping each to its shape untouched; one a member lacks is no
+    field of the join (row 21559: a field of no fixed shape was dropped as gone)."""
+    from dew.data import concat, text
+
+    tokenized = [Memory([{"text": "ab" * index}], identity=f"t{index}").map(text.tokenize())
+                 for index in (1, 2)]
+    joined = concat(tokenized).facts()
+    assert joined["unshaped"] == ["text"] and "text" not in joined.get("fields", {}), joined
+    assert "unshaped" not in concat([tokenized[0], Memory([{"y": 1}], identity="y")]).facts()
+
+
+def test_a_steps_fields_read_now_hold_what_it_leaves_unshaped_and_read_earlier_as_an_earlier_dew_did():
+    """The fields records hold past a tokenizer: given them as their facts state them (`facts_past`,
+    `seeded`), a field of no stated shape held of none, every field it holds, its ids under `text`, of no
+    fixed shape, among them; given them as the readings before `WorkBalance.CARRIED` gave them
+    (`fields_past`), as those read them, its ids gone (row 21559: a tokenizer's ids read as no field, and a
+    balanced read of them refused)."""
+    from dew.data import text
+    from dew.data.facts import facts_past, fields_held, fields_past, seeded
+
+    (tokenizing,) = Pipeline(Memory([{"text": "ab"}])).map(text.tokenize()).stages
+    past = facts_past(tokenizing, seeded({"fields": {"label": [2]}}, ["text", "label"]))
+    assert past is not None and set(fields_held(past)) == {"text", "label"}, past
+    assert past["fields"] == {"label": [2]} and past["unshaped"] == ["text"], past
+    assert fields_past(tokenizing, ["text", "label"]) == {"label"}
+
+
 def test_two_stores_measured_whole_under_their_holdouts_are_read_at_once(tmp_path):
     """A memory read compiling a mix of two stores' held-out parts measures each store whole, reading
     the two at once, where one lock had each read wait on the other's (row 15391): each first read

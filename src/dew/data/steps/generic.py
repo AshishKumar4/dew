@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Mapping
 
 import grain.python as grain
@@ -40,8 +41,10 @@ class Fields(grain.MapTransform):
     bookkeeping: bool = False
 
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
-        """The shapes of the fields kept, under their new names."""
-        return {**facts, "fields": self.projected(record(facts.get("fields", {}), "fields"), known=True)}
+        """The fields kept, under their new names, each of the shape it held or of none."""
+        from dew.data.facts import projected_fields
+
+        return projected_fields(facts, functools.partial(self.projected, known=True))
 
     def projected(self, row: Mapping, *, known: bool = False) -> dict:
         """`row` as this step leaves it: its fields kept under their new names, a rename onto a field it
