@@ -329,6 +329,27 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
                     truth_fn=as_given(truth))
 
 
+def test_a_wide_heads_whole_loss_keeps_its_fp32_logits_where_rime_takes_a_bf16_heads():
+    """A wide bf16 head (`OutputTable.wide`: its logits its products' fp32 sums) on a GPU whose fused loss
+    takes a bf16 head's: its whole head's loss and gradients (`tile=None`, `chunked._whole_head_terms`) are
+    XLA's own, the launch that stores its logits in bf16 refused it (`linear_ce.head_terms`, row 21692), and
+    a pin of Rime's loss refused too."""
+    states, table, targets = _drawn_head(21692, tokens=96, features=64, vocab=256)
+
+    def loss(states, table):
+        head = OutputTable(table, vocab_major=True, precision=chunked.BF16, wide=True)
+        return jnp.sum(chunked.chunked_cross_entropy(states, head, targets, chunks=2, tile=None)[0])
+
+    def run(**chosen):
+        with generation.assumed("sm90"), generation.chosen(**chosen):
+            return jax.jit(jax.value_and_grad(loss, argnums=(0, 1)))(states, table)
+
+    jax.tree.map(np.testing.assert_array_equal, run(), run(linear_ce="xla"))
+    with pytest.raises(selection.KernelRefused) as refused:
+        run(linear_ce="rime")
+    assert refused.value.first.code == "terms", refused.value
+
+
 @pytest.mark.parametrize("gpu", [pytest.param("sm90", marks=lowers("sm90")),
                                  pytest.param("sm100", marks=lowers("sm100"))])
 def test_a_4b_heads_terms_compile_with_their_stored_logits(gpu: str):
