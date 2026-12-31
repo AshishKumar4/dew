@@ -233,6 +233,16 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
                     seeds=SEEDS, truth_fn=attending("reference")(jax.jit(cached(wide))))
 
 
+def _decode_draws(params, length: int, salt: int):
+    """A decode test's draws (`assert_as_exact`'s `draw`): `params`' weights and `length` tokens of inputs a
+    seed, `salt` keeping each test's draws its own."""
+    def draw(seed):
+        rng = np.random.default_rng([salt, seed])
+        return _draw_weights(rng, params), rng.normal(size=(ROWS, length, FEATURES)).astype(np.float32)
+
+    return draw
+
+
 @pytest.mark.parametrize(("extent", "capacity"), [(24, 2048), (96, 64)],
                          ids=["a wider cache", "a wider extent"])
 def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime(extent, capacity):
@@ -247,9 +257,7 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime(extent
     token = jax.ShapeDtypeStruct((ROWS, 1, FEATURES), jnp.float32)
     params = _weights(layer, prompt)
 
-    def draw(seed):
-        rng = np.random.default_rng([0x19820, seed])
-        return _draw_weights(rng, params), rng.normal(size=(ROWS, length, FEATURES)).astype(np.float32)
+    draw = _decode_draws(params, length, 0x19820)
 
     def decoded(variables, x):
         return decode_through(layer, variables, x, prefill)[0]
@@ -309,9 +317,7 @@ def test_a_bf16_relative_bias_layer_decodes_through_its_band_as_its_prefixes_com
     assert ((ROWS, HEADS, 1, spec.extent), band) in staged, staged
     assert not any(shape[-1:] == (capacity,) and len(shape) == 4 for shape, _ in staged), staged
 
-    def draw(seed):
-        rng = np.random.default_rng([0x20922, seed])
-        return _draw_weights(rng, params), rng.normal(size=(ROWS, length, FEATURES)).astype(np.float32)
+    draw = _decode_draws(params, length, 0x20922)
 
     def decoded(variables, x):
         with rime_routes("sm90"), generation.run_precision(forms):
