@@ -777,7 +777,9 @@ def test_an_interrupt_at_each_point_of_a_prefetchs_hold_its_held_read_and_its_ca
         next(stream)
         with an_interrupt_at(landing, DevicePrefetchIterator._cancel) as calls:
             try:
-                stream.close(timeout=30)
+                # One landing before the stop is published leaves this close to wait its deadline out, on a
+                # source it never asked; the next asks it.
+                stream.close(timeout=3)
             except KeyboardInterrupt:
                 interrupted = True
             else:
@@ -797,7 +799,7 @@ def test_an_interrupt_at_each_point_of_a_main_threads_wait_on_a_prefetch_leaves_
     prefetch's condition whole, its next read and its close taking it as ever (the review of row 20864's
     head: Python's own `Condition.wait` gives its lock back before it arms taking it again, and an interrupt
     there left the reader's block without it)."""
-    from process_support import an_interrupt_at
+    from process_support import an_interrupt_at, once_waiting
 
     from dew import _waits
     from dew.distributed.batches import DevicePrefetchIterator
@@ -819,9 +821,9 @@ def test_an_interrupt_at_each_point_of_a_main_threads_wait_on_a_prefetch_leaves_
 
     landing = 0
     while True:
-        release = threading.Event()
+        release, over = threading.Event(), threading.Event()
         stream = DevicePrefetchIterator(Late(release), mesh)
-        threading.Timer(0.5, release.set).start()
+        threading.Thread(target=once_waiting, args=(release.set, over), daemon=True).start()
         with an_interrupt_at(landing, *waiting) as calls:
             try:
                 next(stream)
@@ -829,6 +831,7 @@ def test_an_interrupt_at_each_point_of_a_main_threads_wait_on_a_prefetch_leaves_
                 interrupted = True
             else:
                 interrupted = False
+        over.set()
         assert interrupted == (calls[0] > landing)
         assert _waits.installed() is None, f"an interrupt at {landing} left a wake installed"
         next(stream)

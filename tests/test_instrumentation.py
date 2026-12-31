@@ -26,7 +26,7 @@ import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
 from jax.sharding import NamedSharding, PartitionSpec as P
-from process_support import an_interrupt_at
+from process_support import an_interrupt_at, once_waiting
 from recording import RecordingTracker
 
 from dew._cache import autotune_dir
@@ -722,6 +722,10 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
     def built() -> None:
         compiler.kept_after(build)
 
+    def ended_in_turn(older: Produced[None], newer: Produced[None], over: threading.Event) -> None:
+        once_waiting(lambda: older.set_exception(Uncounted()), over)
+        once_waiting(lambda: newer.set_result(None), over, older._end._changed)
+
     sweep = (built, StepCompiler.kept_after, interrupts_let, build, StepCompiler.steps_kept,
              inspect.unwrap(interrupts_held))
     landing = 0
@@ -731,8 +735,9 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
         older.set_running_or_notify_cancel()
         newer.set_running_or_notify_cancel()
         work[:] = [older, newer]
-        threading.Timer(0.3, older.set_exception, (Uncounted(),)).start()
-        threading.Timer(1.0, newer.set_result, (None,)).start()
+        over = threading.Event()
+        ending = threading.Thread(target=ended_in_turn, args=(older, newer, over), daemon=True)
+        ending.start()
         began.clear()
         raised: BaseException | None = None
         with an_interrupt_at(landing, *sweep) as calls:
@@ -742,12 +747,16 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
                 raised = error
             # The interrupt kept, its traceback with it: the program's handler back all the same.
             assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        # Read before `over` ends what no drain waited for.
+        drained = older.done() and newer.done()
+        over.set()
+        ending.join(60)
         interrupted = calls[0] > landing
         assert not compiler._keeps, f"an interrupt at the build's {landing} left its work to the next"
         if not began:
             assert isinstance(raised, KeyboardInterrupt)
         else:
-            assert older.done() and newer.done(), f"an interrupt at the build's {landing} let work run on"
+            assert drained, f"an interrupt at the build's {landing} let work run on"
             if not interrupted:
                 assert isinstance(raised, Uncounted)
             elif any(note.startswith("Kept step failed") for note in getattr(raised, "__notes__", ())):
@@ -926,13 +935,13 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
         return wake is not None and wake._on is admission._CHANGED and slots._waiting > 0
 
     def let_go(slots: admission.CompileSlots, release: threading.Event, over: threading.Event,
-               calls: list[int], gated: list[int | None]) -> None:
-        # Once the wait blocks on its SignalWake, the event it got there at; the slot let go only where the
-        # wait has not ended by itself, an interrupt before it having landed there.
+               calls: list[int], gated: list[int | None], landing: int) -> None:
+        # Once the wait blocks on its SignalWake, the event it got there at; the slot let go at once where no
+        # interrupt landed before it, which nothing else would end, and otherwise only where that one has not.
         while not waiting(slots) and not over.is_set():
             time.sleep(0.001)
         gated.append(calls[0] if waiting(slots) else None)
-        if not over.wait(0.5):
+        if not over.wait(60 if gated[0] is not None and landing < gated[0] else 0):
             release.set()
 
     landing = 0
@@ -946,7 +955,7 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
                  admission._waited_for)
         with an_interrupt_at(landing, *waits) as calls:
             threading.Thread(
-                target=let_go, args=(slots, release, over, calls, gated), daemon=True
+                target=let_go, args=(slots, release, over, calls, gated, landing), daemon=True
             ).start()
             try:
                 with slots.held():
@@ -1677,9 +1686,10 @@ def test_an_interrupt_at_each_point_of_a_traces_fact_records_and_held_values_lea
     from dew import _cache, _facts, jit
     from dew.nn import activations, norms
 
-    def stream(by: float) -> Callable[[jax.Array, jax.Array], jax.Array]:
-        """A program of its own, its trace cold."""
-        def normed(x: jax.Array, scale: jax.Array) -> jax.Array:
+    def stream(by: float, landing: int) -> Callable[[jax.Array, jax.Array], jax.Array]:
+        """A program of its own, its trace cold: keyed by the landing it is of, which no operation of it
+        reads, so it compiles as the last of its `by` did, from the cache."""
+        def normed(x: jax.Array, scale: jax.Array, _of: int = landing) -> jax.Array:
             return by * norms.stream_rms_normalized(x, None, scale, 1e-6, jnp.float32, scale_offset=False,
                                                     scale_after_cast=False, fp32_statistics=True,
                                                     activation=activations.silu)[1]
@@ -1690,13 +1700,13 @@ def test_an_interrupt_at_each_point_of_a_traces_fact_records_and_held_values_lea
     while True:
         with an_interrupt_at(landing, _cache.holding, _facts.copied, _facts.replay, _facts.x64) as calls:
             try:
-                jit(stream(landing + 1.0))(x, scale)
+                jit(stream(1.0, landing))(x, scale)
             except KeyboardInterrupt:
                 interrupted = True
             else:
                 interrupted = False
         assert interrupted == (calls[0] > landing)
-        assert float(jit(stream(-1.0 - landing))(x, scale).sum()) < 0
+        assert float(jit(stream(-1.0, landing))(x, scale).sum()) < 0
         if not interrupted:
             break
         landing += 1

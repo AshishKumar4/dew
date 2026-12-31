@@ -1290,6 +1290,18 @@ def refusal(error: BaseException) -> dict:
     return {"type": kind, "phase": getattr(error, "phase", None), "named": named and getattr(error, named)}
 
 
+def once_waiting(act: Callable[[], object], over: threading.Event, *past: threading.Condition) -> None:
+    """`act()`, from another thread, once the main thread blocks in a wait of Dew's (`dew._waits`) on a
+    condition other than `past`, or once `over` is set, where it went on without one: what a wait is for
+    happens as it blocks, however long it took to, and never where the wait is skipped."""
+    from dew import _waits
+
+    while not any(wake._on is not None and wake._on not in past for wake in _waits._WAKES[-1:]):
+        if over.wait(0.001):
+            break
+    act()
+
+
 RESTED_AFTER = 1000
 """The events of other functions' frames in a row past which `an_interrupt_at` rests its profile: about what
 resting it once costs, so a call that makes few is never slower for it and one that makes millions pays for
