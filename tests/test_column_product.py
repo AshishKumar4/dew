@@ -173,10 +173,11 @@ class _Reads(nn.Module):
     spans: tuple[tuple[int, int], ...] | None = None
     features: int = 96
     dtype: jnp.dtype | None = None
+    use_bias: bool = True
 
     @nn.compact
     def __call__(self, rows):
-        layer = Dense(self.features, dtype=self.dtype, name="proj")
+        layer = Dense(self.features, self.use_bias, self.dtype, name="proj")
         if self.spans is None:
             return layer(rows)
         return column_product(layer, rows, self.spans)
@@ -190,7 +191,7 @@ SERVED_SPANS = ((8, 40), (64, 96))
 def test_a_served_quantized_layers_columns_read_apart_are_its_calls_columns(weight_only):
     """A layer served under post-training quantization (`quantize_for_serving`: its kernel stored int8 a
     column at a time, its activations quantized a row at a time where the rule asks) reads its columns apart
-    in its own scope (`Dense.owned_columns`): each span's columns of its stored kernel, scales and all
+    in its own scope (`Dense.read_columns`): each span's columns of its stored kernel, scales and all
     (`quantization.kernel_columns`), multiplied by its rule's product, its bias's columns added: those
     columns of its whole served call, bit for bit. Under quantized training the rule finds its weight by its
     parameter (a column of it is none) and the call stays whole (None)."""
@@ -232,3 +233,29 @@ def test_a_layer_its_rounded_model_leaves_alone_reads_its_columns_as_its_call_an
     apart = call(200, ((0, 128),))
     assert apart is not None
     np.testing.assert_array_equal(np.asarray(apart), np.asarray(call(200))[:, :128])
+
+
+@pytest.mark.parametrize("scaling", ["current", "delayed"])
+def test_a_layer_a_direct_provider_leaves_alone_reads_its_recipes_columns(scaling):
+    """In a model Qwix quantizes directly, by a rule over another layer, a Dense the run's NVFP4 recipe takes
+    reads its columns on the recipe's blocks by the recipe's product of them, at the whole kernel's scale and
+    its amax history's: its whole call's columns, bit for bit, its rows' largest magnitude recorded once as
+    the call records it, its compiled program narrower."""
+    qwix = pytest.importorskip("qwix")
+    numerics, _, variables, rows = _recipe_call("nvfp4", scaling)
+    held = {name: {"proj": tree} for name, tree in variables.items()}
+    provider = qwix.QtProvider([qwix.QtRule(module_path="another", weight_qtype=jnp.int8)])
+
+    def fn(spans):
+        model = qwix.quantize_model(_Reads(spans, 384, jnp.bfloat16, use_bias=False), provider)
+        return jax.jit(lambda held, rows: model.apply(held, rows, mutable=[NVFP4_AMAX]))
+
+    with run_precision(numerics), projection_role("mixer"):
+        (apart, sown), (whole, recorded) = (fn(spans)(held, rows) for spans in (ON_BLOCKS, None))
+        counted = [hlo_flops(fn(spans).lower(held, rows).compile()).hardware for spans in (ON_BLOCKS, None)]
+    np.testing.assert_array_equal(np.asarray(apart, np.float32).view(np.uint32),
+                                  _columns(np.asarray(whole, np.float32), ON_BLOCKS).view(np.uint32))
+    records = [[np.asarray(leaf) for leaf in jax.tree.leaves(tree)] for tree in (sown, recorded)]
+    assert len(records[0]) == len(records[1]) == (scaling == "delayed")
+    np.testing.assert_array_equal(*records)
+    assert counted[0] < counted[1], counted
