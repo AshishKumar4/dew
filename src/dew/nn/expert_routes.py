@@ -25,7 +25,7 @@ from dew.mesh import STAGE_AXIS, logical_spec, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
-from .kernels.combined import Combined, summed_routes, weighted
+from .kernels.combined import Combined, combined_dtype, summed_routes, weighted
 from .kernels.grouped_rows import Gather, gather_rows, rows_taken_oob
 from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
 from .precision import at_least_fp32, rounded_operand, widened
@@ -284,11 +284,12 @@ def _combined_table(projected: jax.Array, inverse: jax.Array, shape: tuple[int, 
 def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
                       *rest: jax.Array, wide: bool = False, padded: bool = False) -> jax.Array:
     """`_combined_routes`' meaning: the routes' rows at their slots, weighed and summed wide after the
-    `initial` term where given (with OOB zero-fill when `padded` maps slots through block layout)."""
+    `initial` term where given (with OOB zero-fill when `padded` maps slots through block layout), kept in
+    that accumulator where `wide`."""
     del order
     place, initial = (rest[1], rest[2:]) if padded else (None, rest)
     table = _combined_table(projected, inverse, weights.shape, place)
-    out_dtype = at_least_fp32(projected.dtype) if wide else None
+    out_dtype = combined_dtype(projected, weights, next(iter(initial), None)) if wide else None
     return weighted(projected, table, weights, *initial, out_dtype=out_dtype, oob_fill=padded)
 
 
@@ -307,7 +308,8 @@ def _combined_pulled(saved, operands, cotangent, live, *, padded: bool = False) 
     del saved
     projected, weights, order, inverse, *rest = operands
     rows, top_k = weights.shape
-    wide = jnp.result_type(at_least_fp32(projected.dtype), weights.dtype)
+    # The forward's accumulator, a wide sum's cotangent read whole.
+    wide = at_least_fp32(projected.dtype, weights.dtype, cotangent.dtype)
     summed = cotangent.astype(wide)
     init_index = 6 if padded else 4
 

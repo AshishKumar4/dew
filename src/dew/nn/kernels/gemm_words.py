@@ -60,15 +60,14 @@ def word_packed_op(reference: str, row: str) -> selection.Op[WordPackedCase]:
 def word_packed(op: selection.Op[WordPackedCase], read: RimeRead, packed, lhs, group_sizes: jax.Array | None,
                 second, whole: Callable, *, name: str, interpret_on_cpu: bool, declared: str | None = None
                 ) -> tuple:
-    """A word-packed matrix's call (`ternary_weight_product`, `window_product`, `name`): `packed` admitted
-    at its call's rank, and `(dense, words, sizes, bank, rime)`: its words and group sizes as its launch
-    reads them (a dense matrix its one group), its bank of its words and `second` leaf (`bank(words,
-    second)`: the call's own static fields over its leaves, its tree's structure alone held, so a rule
-    closing over it fingerprints no plane on the host), and whether `op` takes Rime's read of it (`read`,
-    asked of the rows as bf16, `whole(words, sizes)` its `WordPackedCase.whole`); the sizes every route of it
-    takes, a bank its groups share one group of the routed rows (`product_sizes`). `declared` is
-    `WordPackedCase`'s."""
-    packed.admitted()
+    """A word-packed matrix's call (`ternary_weight_product`, `window_product`, `name`), `packed` admitted by
+    its caller (`gemm`'s packed entry or the product's public one), at its call's rank: `(dense, words, sizes,
+    bank, rime)`: its words and group sizes as its launch reads them (a dense matrix its one group), its bank
+    of its words and `second` leaf (`bank(words, second)`: the call's own static fields over its leaves, its
+    tree's structure alone held, so a rule closing over it fingerprints no plane on the host), and whether
+    `op` takes Rime's read of it (`read`, asked of the rows as bf16, `whole(words, sizes)` its
+    `WordPackedCase.whole`); the sizes every route of it takes, a bank its groups share one group of the
+    routed rows (`product_sizes`). `declared` is `WordPackedCase`'s."""
     dense = group_sizes is None
     if len(packed.shape) != (2 if dense else 3):
         raise ValueError(f"{name} weight rank mismatch for dense={dense}: {packed.shape}")

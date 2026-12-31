@@ -555,12 +555,12 @@ def _packed_served(lhs, rhs, group_sizes, refused: tuple, *, transpose_rhs: bool
     release's bf16 values lying K-major where no paired matrix shares it."""
     from ._gemm.window import window_takes
 
+    rhs = rhs.admitted() if isinstance(rhs, PACKED_FORMATS) else rhs
     computed = jnp.dtype(lhs.dtype if compute is None else compute)
     if isinstance(rhs, Bf16Window) and not (_packed_takes((*refused, gather, layer))
                                             and window_takes(computed, precision, outputs[0])):
         window, paired = layer_of(rhs, paired, group_sizes, layer)
-        return (None, None, transpose_rhs, group_sizes, compute, paired,
-                (window.admitted(), depth_major, None))
+        return None, None, transpose_rhs, group_sizes, compute, paired, (window, depth_major, None)
     if isinstance(rhs, WORD_PACKED_FORMATS):
         return rhs, layer, transpose_rhs, group_sizes, compute, paired, _packed_gemm(
             lhs, rhs, group_sizes, refused, precision, epilogue=epilogue, out_dtype=out_dtype, layer=layer,
@@ -649,7 +649,6 @@ def _packed_sizes(sizes, gather, *, rows=None):
 def _packed_groups(matrix, group_sizes, layer) -> tuple:
     """`(matrix, sizes, layer)`: one read per distinct matrix at a stacked layer's stride, a layer of one
     shared expert its bank's call at the routed sizes' sum; the caller's sizes stay for its groups' sides."""
-    matrix.admitted()
     if group_sizes is None:
         return matrix if layer is None else matrix.layer(layer), None, None
     matrix, _, layer = layer_matrices(matrix, None, group_sizes, layer)
@@ -691,26 +690,22 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
     """`gemm` of a word-packed weight matrix (`NvFp4`, `TernaryWeights`: its fp32 sums times its scale,
     frozen; `Bf16Window`: decoded fp32 sums), its epilogue on them in XLA before the one rounding, its rows
     scattered as any, one output; none of `refused` (a transposed matrix, a prologue, its side operands, a
-    pair, several outputs) given. Each product is the one the call's `precision` declares
-    (`product.packed_declared`)."""
+    pair, several outputs) given; each product its `precision`'s (`product.packed_declared`), admitted."""
+    from ._gemm import ternary, window as window_module
+
     if not _packed_takes(refused):
         raise ValueError("a packed matrix's product takes no prologue, pair, transposed matrix or several "
                          "outputs")
+    each: dict = {'out_dtype': jnp.float32, 'precision': precision, 'interpret_on_cpu': interpret_on_cpu}
     if isinstance(matrix, NvFp4):
-        summed = nvfp4_product(lhs, matrix, group_sizes, gather=gather, layer=layer, out_dtype=jnp.float32,
-                               precision=precision, interpret_on_cpu=interpret_on_cpu)
+        summed = _nvfp4_product(lhs, matrix, group_sizes, gather=gather, layer=layer, **each)
     elif isinstance(matrix, Bf16Window):
         # A window reaches here only where it takes the call, gather and layer none (`_packed_served`).
-        summed = window_product(lhs, matrix, group_sizes, out_dtype=jnp.float32, precision=precision,
-                                interpret_on_cpu=interpret_on_cpu)
-    elif isinstance(matrix, TernaryWeights):
-        if gather is not None or layer is not None:
-            raise ValueError(f"{type(matrix).__name__} product in gemm does not take gather or layer")
-        summed = ternary_weight_product(lhs, matrix, group_sizes, quantize_activations=False,
-                                        out_dtype=jnp.float32, precision=precision,
-                                        interpret_on_cpu=interpret_on_cpu)
+        summed = window_module.window_product(lhs, matrix, group_sizes, **each)
+    elif gather is not None or layer is not None:
+        raise ValueError(f"{type(matrix).__name__} product in gemm does not take gather or layer")
     else:
-        raise TypeError(f"unsupported packed format in _packed_gemm: {type(matrix).__name__}")
+        summed = ternary.ternary_weight_product(lhs, matrix, group_sizes, quantize_activations=False, **each)
     if epilogue.fn is not None:
         arrays, axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
         sizes = jnp.asarray([summed.shape[0]], jnp.int32) if group_sizes is None else group_sizes
@@ -768,15 +763,14 @@ def _interpreted(product: Callable, interpret_on_cpu: bool, *operands) -> jax.Ar
 
 def ternary_weight_product(lhs: jax.Array, weights, group_sizes: jax.Array | None = None, **kw) -> jax.Array:
     from ._gemm import ternary
-    return ternary.ternary_weight_product(lhs, weights, group_sizes, **kw)
+    return ternary.ternary_weight_product(lhs, weights.admitted(), group_sizes, **kw)
 
 
 def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | None = None,
                    **kw) -> jax.Array:
-    """`window.window_product`: a lossless bfloat16 window's product, decoded in the template's stages
-    (row 5387)."""
+    """`window.window_product` of `window` admitted: a lossless bfloat16 window's product (row 5387)."""
     from ._gemm import window as window_module
-    return window_module.window_product(lhs, window, group_sizes, **kw)
+    return window_module.window_product(lhs, window.admitted(), group_sizes, **kw)
 
 
 def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, prologue: Hook = NO_HOOK,
@@ -1169,9 +1163,14 @@ MXFP8_BANK: selection.Op[PackedCase] = selection.Op(generation.Choice.GROUPED_MA
 (`PackedCase.packed`) where admitted, else the layer decoded for the ordinary product (`gemm`)."""
 
 
-def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None = None,
-                  gather: jax.Array | Gather | None = None, *, layer: jax.Array | None = None, out_dtype,
-                  precision: PrecisionLike = None, interpret_on_cpu: bool = False) -> jax.Array:
+def nvfp4_product(lhs: jax.Array, matrix: NvFp4, *args, **kw) -> jax.Array:
+    """`_nvfp4_product` of `matrix` admitted (`NvFp4.admitted`), a caller's own entry."""
+    return _nvfp4_product(lhs, matrix.admitted(), *args, **kw)
+
+
+def _nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None = None,
+                   gather: jax.Array | Gather | None = None, *, layer: jax.Array | None = None, out_dtype,
+                   precision: PrecisionLike = None, interpret_on_cpu: bool = False) -> jax.Array:
     """`lhs · W` of an NVFP4 matrix `W` (`NvFp4`), its weights frozen (a quantized checkpoint's): `lhs`
     rounded to bfloat16, each value of `W` decoded exactly to bfloat16 (`NvFp4.decoded`, its block's scale
     applied, 2^8 owed), the products summed in fp32, each step's apart (`product.promoted`, row

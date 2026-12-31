@@ -524,9 +524,9 @@ def paired_gated_updates(
 
 def wide_combine(scatter: Combined, dtype) -> Combined:
     """`scatter` holding its token combine accumulator in at least fp32 so base, initial, and linear adapter
-    updates sum in one wide accumulator before one final round to `dtype`."""
-    wide = at_least_fp32(dtype)
-    init = None if scatter.initial is None else scatter.initial.astype(wide)
+    updates sum in one wide accumulator before one final round to `dtype`, a wider initial kept whole."""
+    init = (None if scatter.initial is None
+            else scatter.initial.astype(at_least_fp32(dtype, scatter.initial.dtype)))
     return dataclasses.replace(scatter, initial=init, wide=True)
 
 
