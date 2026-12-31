@@ -384,6 +384,24 @@ class _Call:
     keep_applied: bool = False
 
 
+def _shared_tgmm_gather(multiplied: tuple, active_wanted: tuple[int, ...], by_index: dict,
+                        group_sizes, gather, read, plain: dict, compute, unnarrowed: tuple,
+                        tabled: dict) -> tuple[tuple, dict]:
+    """Materialize gathered rows once outside per-bank TMA TGMM launches (e.g. paired gate + up MoE banks) so
+    XLA emits one 128-bit `rime.gather_row` instead of one per bank."""
+    remaining = tuple(i for i in active_wanted if i not in by_index)
+    if (len(remaining) >= 2 and group_sizes is not None and multiplied[1] is None
+            and gather is not None and read is None and not plain['transpose_rhs']
+            and not plain['interpret_on_cpu']
+            and jnp.dtype(multiplied[0].dtype) == jnp.dtype(compute)
+            and all(unnarrowed[i] is None for i in remaining)):
+        from dew.nn.kernels import grouped_matmul
+
+        if (pre := grouped_matmul.gather_for_tgmm(multiplied[0], gather)) is not None:
+            return (pre, *multiplied[1:]), {**tabled, 'tables': (None, None)}
+    return multiplied, tabled
+
+
 def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     """`gemm`'s reverse mode at `call` (its launch's `Realization.pulled`): the cotangents of the operands'
     leaves at `live`, from the outputs' `cotangent`, None for an output no reverse pass reaches."""
@@ -464,6 +482,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     active_wanted = tuple(i for i, p in enumerate(places) if p in wanted and d_products[i] is not None)
     by_index = _gradients_together(multiplied, active_wanted, (d_products, matrices, given), group_sizes,
                                    compute, unnarrowed, tabled) or {}
+    multiplied, tabled = _shared_tgmm_gather(multiplied, active_wanted, by_index, group_sizes, gather, read,
+                                             plain, compute, unnarrowed, tabled)
     gradients = [None if p not in wanted else zero_cotangent(own) if dp is None
                  else by_index[i] if i in by_index else as_given(_kernel_gradient(
                      multiplied[0], dp, m, group_sizes, *multiplied[1:], compute, w, tabled), own)

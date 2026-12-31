@@ -36,10 +36,20 @@ def _permutation(*, padded: bool):
     direction, named by the row count and filled with zero."""
     mode = "fill" if padded else "promise_in_bounds"
 
+    def meaning(x, permutation, inverse):
+        del inverse
+        if not x.shape[0]:
+            return jnp.zeros((*permutation.shape, *x.shape[1:]), x.dtype)
+        return x.at[permutation].get(mode=mode, fill_value=0, wrap_negative_indices=False)
+
     def rows(x, permutation, inverse):
         del inverse
         if not x.shape[0]:
             return jnp.zeros((*permutation.shape, *x.shape[1:]), x.dtype)
+        if padded and x.ndim == 2 and x.shape[1] > 0 and permutation.ndim == 1 and permutation.shape[0] > 0:
+            table = permutation[:, None]
+            if routed_kernel(x, table) == 'rime':
+                return gather_sum(x, table)
         return x.at[permutation].get(mode=mode, fill_value=0, wrap_negative_indices=False)
 
     def pulled(saved, operands, cotangent, live):
@@ -47,7 +57,7 @@ def _permutation(*, padded: bool):
         return tuple(rows(cotangent, operands[2], operands[1]) if index == 0
                      else zero_from_primal(operands[index]) for index in live)
 
-    return bind(Statement("test_an_expert_permutation_holds_every_order", meaning=rows),
+    return bind(Statement("test_an_expert_permutation_holds_every_order", meaning=meaning),
                 Realization(rows, pulled=pulled))
 
 
