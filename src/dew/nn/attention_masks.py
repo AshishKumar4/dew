@@ -463,16 +463,15 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         first = jnp.where(present, _indexed(order, run_lo, 0), 0)
         last = jnp.where(present, _indexed(order, run_hi - 1, -1) + 1, 0)
         padding = query_ids == 0
-        start = jnp.where(padding, 0, jnp.maximum(start, first))
-        end = jnp.where(padding, 0, jnp.minimum(end, last))
-        floor, bound = start, end
-        cross = isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None)
-        if cross and keys > 0 and slots is None:  # A cache call's slots state its own key instead.
-            aligned, place = _aligned(order, run_lo, run_hi, first, query_ids)
+        start = floor = jnp.where(padding, 0, jnp.maximum(start, first))
+        end = bound = jnp.where(padding, 0, jnp.minimum(end, last))
+        # A cache call's slots state its own key instead.
+        if (isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None) and keys > 0
+                and slots is None):
+            aligned, place = _aligned(order, run_lo, run_hi, first, laid_ids[0])
     if slots is not None:
         place = _laid(plan, jnp.broadcast_to(jnp.asarray(slots, jnp.int32), (batch, queries)))
-        end = jnp.where(place < 0, 0, end)
-        start = jnp.where(place < 0, 0, start)
+        start, end = (jnp.where(place < 0, 0, side) for side in (start, end))
     # Whether each query's own key is its index, which a bound by its index then states (`KeySpans.reached`).
     indexed = place is index
     if causal:

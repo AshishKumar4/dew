@@ -582,7 +582,7 @@ def test_a_causal_cross_calls_dense_mask_takes_its_documents_rows_split_unlike(r
         by_data, by_sequence = (NamedSharding(mesh, PartitionSpec(axis)) for axis in ("data", "sequence"))
         found = jax.jit(computed)(jax.device_put(query_documents, by_data),
                                   jax.device_put(key_documents, by_sequence))
-    np.testing.assert_allclose(np.asarray(found), np.asarray(alone), rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(alone))
 
 
 @pytest.mark.mesh(devices=4)
