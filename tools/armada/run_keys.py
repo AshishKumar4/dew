@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -1013,7 +1014,7 @@ def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: 
     stated = (run.why or None) if key is None and green else None
     # A pending outbox revocation belongs to this execution, not to a reusable stored row.
     kept_row = {k: v for k, v in row_.items() if k != "pending_revocations"}
-    body = json.dumps({"key": key, "why": stated,
+    body = json.dumps({"key": key, "why": stated, "at": time.time(),
                        "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
                        "parts": run.digests, **({"drew": run.drew} if run.drew else {}),
                        **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
