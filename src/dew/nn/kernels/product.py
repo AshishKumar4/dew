@@ -6,7 +6,7 @@ caller asked for, and keeps the declaration through every mainloop and its VJP's
 import dataclasses
 import functools
 import itertools
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -15,8 +15,8 @@ from flax.typing import Dtype
 
 from dew._rime.op_work import eight
 from dew.nn import programs
-from dew.nn.kernels import generation
-from dew.nn.precision import accumulated, exact_products, float64_sum, products_dtype
+from dew.nn.kernels import generation, selection
+from dew.nn.precision import accumulated, exact_products, float64_sum, products_dtype, stated_algorithm
 from dew.nn.precision_values import asks_default_precision, half
 
 
@@ -99,6 +99,33 @@ def promoted(*, above: bool, outputs: tuple) -> bool:
     shortens each sum as cuBLAS's split-K does. An FP8 product promotes apart whatever its outputs
     (`declared`)."""
     return above and jnp.dtype(jnp.float32) in {jnp.dtype(dtype) for dtype in outputs}
+
+
+def packed_declared(precision: jax.lax.PrecisionLike, out_dtype) -> str | None:
+    """Why a packed bank's own product (its rows times its values, each product exact and summed in fp32:
+    an NVFP4 matrix's, an FP8 release's codes', a coded expert layer's launches') computes no product a call
+    declaring `precision` asks (`declared`), None where it does: the declaration's refusal, or the dot
+    algorithm it states."""
+    asked = declared(jnp.bfloat16, precision, outputs=(jnp.dtype(out_dtype),))
+    if asked.refusal is not None:
+        return str(asked.refusal)
+    if (algorithm := stated_algorithm(precision)) is not None:
+        return f"the call states the dot algorithm {algorithm}, which the packed product does not compute"
+    return None
+
+
+class Declaring(Protocol):
+    """A product's case stating why its own launch computes no product its call declares, None where it does
+    (`packed_declared`)."""
+
+    @property
+    def declared(self) -> str | None: ...
+
+
+DECLARED = selection.Requirement[Declaring](
+    'precision', lambda case: case.declared is None, lambda case: str(case.declared), generation.INHERENT)
+"""A packed or scaled product's own launch computes the product its call declares (`packed_declared`, its
+case's `declared` why not): a launch named for it refuses it, and its selector's other kernels take it."""
 
 
 def _structural_refusal(compute: jnp.dtype, operands: tuple) -> str | None:
