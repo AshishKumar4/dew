@@ -533,14 +533,14 @@ def _packed_call(rhs, lhs, prologue: Hook, formed: tuple, group_sizes, given: tu
     arrays, axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if group_sizes is None else group_sizes
     sides = tuple(hook_sides.rows(arrays, axes, sizes, lhs.shape[0]))
-    rows = _FORMED_ROWS(prologue.fn, jnp.dtype(applied.dtype), lhs, sides, _held_applied(applied, name))
+    rows = formed_rows(prologue.fn, jnp.dtype(applied.dtype), lhs, sides, _held_applied(applied, name))
     return rows, NO_HOOK, None, refused
 
 
 def _prologue_rows(fn: Callable, dtype, lhs, sides: tuple, applied) -> jax.Array:
     """A prologue `fn`'s rows of `lhs` rounded to `dtype`, the product's (`applied`'s), beside its side
     operands' rows `sides`, rounded to it: the value its producer formed (`applied`, unread) as
-    `_FORMED_ROWS` differentiates it, as a portable product's prologue reads its rows
+    `formed_rows` differentiates it, as a portable product's prologue reads its rows
     (`gemm_xla.xla_mainloop`)."""
     del applied
     [rows] = as_tuple(fn(lhs.astype(dtype), *sides))
@@ -548,17 +548,17 @@ def _prologue_rows(fn: Callable, dtype, lhs, sides: tuple, applied) -> jax.Array
 
 
 def _formed_value(fn: Callable, dtype, lhs, sides: tuple, applied) -> jax.Array:
-    """The rows `_FORMED_ROWS` multiplies: `applied`, the prologue's value its producer formed."""
+    """The rows `formed_rows` multiplies: `applied`, the prologue's value its producer formed."""
     del fn, dtype, lhs, sides
     return applied
 
 
-_FORMED_ROWS = bind(Statement("test_a_packed_products_formed_rows_hold_every_order", meaning=_prologue_rows,
-                              nondiff_argnums=(0, 1)),
-                    Realization(_formed_value, kind=KernelGlue()))
-"""A formed prologue's rows as a packed matrix's product multiplies them (`_packed_call`): the value its
-producer formed, its derivatives the prologue's of the rows and their side operands' rows at every order,
-none of the formed value's own, as `gemm` differentiates a formed value its launch multiplies."""
+formed_rows = bind(Statement("test_a_packed_products_formed_rows_hold_every_order", meaning=_prologue_rows,
+                             nondiff_argnums=(0, 1)),
+                   Realization(_formed_value, kind=KernelGlue()))
+"""A formed prologue's rows (`_packed_call`, adapted gated MLPs): the value its producer formed, its
+derivatives the prologue's of the rows and their side operands' rows at every order, none of the formed
+value's own, as `gemm` differentiates a formed value its launch multiplies."""
 
 
 def _packed_takes(refused: tuple) -> bool:
@@ -649,18 +649,6 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
         [summed] = as_tuple(epilogue.fn(summed, *hook_sides.rows(arrays, axes, sizes, summed.shape[0])))
     return scattered(summed.astype(out_dtype), scatter)
 
-
-def joined_depths(products: Sequence[tuple[jax.Array, jax.Array]], group_sizes: jax.Array | None = None, *,
-                  transpose_rhs: bool = False, out_dtype, precision: PrecisionLike = None,
-                  interpret_on_cpu: bool = False) -> jax.Array:
-    """The sum of `products`' `rows @ matrix` (dense or grouped by `group_sizes`), in the first rows' dtype,
-    rounded to `out_dtype`: joined along depth into one `gemm`."""
-    dtype = products[0][0].dtype
-    joined_rows = jnp.concatenate([rows.astype(dtype) for rows, _ in products], axis=1)
-    axis = (2 if transpose_rhs else 1) if group_sizes is not None else (1 if transpose_rhs else 0)
-    joined = jnp.concatenate([matrix.astype(dtype) for _, matrix in products], axis=axis)
-    return gemm(joined_rows, joined, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
-                precision=precision, interpret_on_cpu=interpret_on_cpu)
 
 def batched_product(a: jax.Array, b: jax.Array, contract: tuple[int, int]) -> jax.Array:
     """`jax.lax.dot_general(a, b, ((contract[0],), (contract[1],)), (batch, batch))` over every leading axis

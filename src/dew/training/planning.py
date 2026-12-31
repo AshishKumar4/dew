@@ -723,7 +723,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     settles and drops every one but its plan's (`released_unplanned`)."""
     initial: ProbeCosts | None = None
     """Work the first candidate owes to the cold trace used to choose it."""
-    idle: tuple[Sequence[int], int] | None = None
+    idle: tuple[Sequence[int], int, bool] | None = None
     """The walk's splits and its start's index while its first ask compiles (`beside_start`)."""
     beside: Beside = dataclasses.field(default_factory=Beside)
     """The steps lowered and prefetched beside a compile (`beside_start`, frontier waves)."""
@@ -1137,7 +1137,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 self.chosen = self.compiled_options(self.lowered[key])
                 return self.let_go(split, key, self.lowered[key])
             refused = len(self.refusals)
-            aside = None if idle is None else functools.partial(self.beside_start, *idle)
+            aside = (None if idle is None
+                     else functools.partial(self.beside_start, idle[0], idle[1], deferrable=idle[2]))
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key], aside)
         failure = self.refusals[-1] if len(self.refusals) > refused else None
         refused_by = (None if probe.fits or (failure is None and judged is not None)
@@ -1336,7 +1337,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if picked is not None:
                 rung, index = picked
                 self.at(rung)
-                self.jumping, self.idle = rung, (candidates, index) if beside else None
+                self.jumping, self.idle = rung, (candidates, index, False) if beside else None
                 split = walked(candidates, index, self.fits_here, functools.partial(self.after, candidates),
                                coarsest=0)
                 self.jumping, self.idle, self.asked, named = None, None, [rung], [self.rung()]
@@ -1355,7 +1356,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # gathered no place the climb reads, its name the sharded one's). A walk's gathered fold is none of
         # the climb's (`folded`).
         self.asked, named = [start], [self.rung()]
-        self.idle = (candidates, first) if beside else None
+        self.idle = (candidates, first, True) if beside else None
         split, resumed, priced = self.start_walked(candidates, first, named)
         self.idle = None
         if split is None and start.loop_gathered:
@@ -1579,9 +1580,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self.lowered.pop(key, None)
         return False
 
-    def beside_start(self, candidates: Sequence[int], first: int, is_compiling: Callable[[], bool]) -> None:
+    def beside_start(self, candidates: Sequence[int], first: int, is_compiling: Callable[[], bool], *,
+                     deferrable: bool = True) -> None:
         """While a cold GPU start compiles at `candidates[first]`, lower its next split here and, where
-        multiple compile workers exist, start compiling it concurrently (`Prefetch`)."""
+        multiple compile workers exist and the active walk will not defer the finer split on an attached-GPU
+        contest (`deferrable` with `repricing.outpaced`), start compiling it concurrently (`Prefetch`)."""
         if first + 1 >= len(candidates) or not all(self.gather(is_compiling())):
             return
         key = (split := candidates[first + 1], self.rung())
@@ -1593,8 +1596,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         options = None if candidate is None else self.compiled_options(candidate)
         exec_key = (None if candidate is None or candidate.program is None
                     else self.compiled_key(candidate.lowered, options))
+        deferred = (deferrable and self.timed and self.contests.deferred
+                    and is_gpu(self.mesh.devices.flat[0].platform)
+                    and bool(self.recomputing((start := self.rung_now()), start.narrow, start.ns_group)))
         ready = (self.beside.prefetch is not None and self.ahead is None and self.beside.workers >= 2
-                 and is_compiling() and candidate is not None and candidate.program is not None)
+                 and not deferred and is_compiling()
+                 and candidate is not None and candidate.program is not None)
         cached_here = exec_key is not None and self.executables.get(exec_key) is not None
         votes = self.gather([ready, cached_here])
         can_compile = all(pair[0] for pair in votes) and not all(pair[1] for pair in votes)

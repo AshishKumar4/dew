@@ -28,7 +28,7 @@ from .expert_parameters import EXPERT_AXES, Layered, _parameter_specs, recipe_ta
 from .expert_routes import Gathered, entered_rows, input_operands, with_row_axes
 from .kernels import formats
 from .kernels.combined import Combined
-from .precision import rounded_to, widened
+from .precision import rounded_operand, rounded_to, widened
 from .sharding import _newly_manual_axes, automatic_axes, manual_map
 
 type Bank = jax.Array | formats.PackedBank | WideCopy | Layered
@@ -170,14 +170,15 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
             return product(*args)
 
     x, banks = _laid_depth(x, banks, shares[0])
-    tokens = whole(x)._replace(tokens=rows) if isinstance(x, Gathered) else rows
+    x_wide = _widened(x)
+    tokens = whole(x_wide)._replace(tokens=rows) if isinstance(x_wide, Gathered) else rows
     landed = (dataclasses.replace(whole(scatter), initial=None if scatter.initial is None else columns)
               if isinstance(scatter, Combined) else whole(scatter))
     extra_vals, extra_specs = extra
     placed = (tokens, tuple(each.placed(bank) for each, bank in zip(shares, banks, strict=True)), P(), landed,
               None if bias is None else columns, *extra_specs)
     return manual_map(scoped_product, placed, columns)(
-        _widened(x), banks, jnp.asarray(group_sizes), scatter, bias, *extra_vals)
+        x_wide, banks, jnp.asarray(group_sizes), scatter, bias, *extra_vals)
 
 
 def _padded(bank: Bank) -> tuple[formats.NvFp4, int] | None:
@@ -208,11 +209,18 @@ def _laid_depth(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares)
 
 def _widened(x: jax.Array | Gathered) -> jax.Array | Gathered:
     """`x`'s rows in at least fp32, a map's operand whose gradient each device holds a share of, summed over
-    the devices before its one rounding; a product inside reads them at its compute dtype, which holds them
-    exactly."""
-    if isinstance(x, Gathered):
-        return x._replace(tokens=widened(x.tokens))
-    return widened(x)
+    the devices before its one rounding; for `Gathered`, keeps token/table operands unmaterialized while
+    recording `token_dtype` and rounding `scales` straight-through so the gathered product fuses scaling."""
+    if not isinstance(x, Gathered):
+        return widened(x)
+    wide_tokens = widened(x.tokens)
+    token_dt = jnp.dtype(x.tokens.dtype) if x.token_dtype is None else x.token_dtype
+    wide_scales = (None if x.scales is None else
+                   rounded_operand(widened(x.scales), token_dt)
+                   if not jnp.can_cast(widened(x.scales).dtype, token_dt)
+                   else widened(x.scales))
+    return x._replace(tokens=wide_tokens, scales=wide_scales,
+                      token_dtype=None if wide_tokens.dtype == token_dt else token_dt)
 
 
 def summed_shares(partial: jax.Array, axes: tuple[str, ...], dtype: Dtype) -> jax.Array:

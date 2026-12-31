@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Iterator
+from typing import Protocol
 
 import jax
 import jax.numpy as jnp
@@ -35,8 +36,12 @@ from dew.nn.expert_routes import (
     gathered,
     row_placement,
 )
-from dew.nn.kernels import formats
+from dew.nn.kernels import formats, gemm
+from dew.nn.kernels._gemm.hooks import ColumnLocal
 from dew.nn.kernels.combined import Combined
+from dew.nn.kernels.hooks import Hook, Side
+from dew.nn.kernels.low_rank import plus_prior, prior_hook
+from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import LOW_RANK_FACTORS, factor_axes, varying
 
 type Product = Callable[..., jax.Array]
@@ -151,6 +156,22 @@ class LowRank:
         a, b = self.banks
         return LowRank(site, jax.tree.map(lambda x: x[rows], a), jax.tree.map(lambda x: x[rows], b), self.key)
 
+    @property
+    def uses_prior(self) -> bool:
+        """Whether `_landed_on(..., scatter=None)` adds into `out` via `prior=out` with no row permutation."""
+        return self.site.groups is None and not (self.site.group_size > 1 and self.site.variants > 1)
+
+    def prior_groups(self, own: int) -> int:
+        """Local factor-group count read by `_read` when `uses_prior` holds over `own` expert slots."""
+        group_size = self.site.group_size
+        if group_size == 1:
+            return own
+        if own % group_size == 0:
+            return own // group_size
+        if group_size % own == 0:
+            return 1
+        return min(self.banks[0].shape[0], (own - 1) // group_size + 2)
+
     def added(self, out: jax.Array, x, product: Product, sizes: jax.Array,
               scatter: jax.Array | Combined | None = None,
               partial: tuple[str, ...] = ()) -> jax.Array:
@@ -168,13 +189,22 @@ class LowRank:
         mid = self._scaled(mid, sizes, order, counts)
         return self._landed_on(out, mid, take(b), counts, product, order, scatter)
 
-    def paired(self, other: LowRank, outs: tuple[jax.Array, jax.Array], x, product: Product,
-               sizes: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """Two updates of one dispatch's rows `x` (a gated MLP's gate and up projections'), each added to
-        its own of `outs` (`added`): where they read the rows alike (`packs`), through one product of
-        their `a` side by side (`[groups, in, r + r']`), the rows read once; each its own else."""
-        if not self.packs(other):
-            return self.added(outs[0], x, product, sizes), other.added(outs[1], x, product, sizes)
+    def added_gated(self, out: jax.Array, x, product: Product, sizes: jax.Array,
+                    land_gated: Callable[[jax.Array, Factor, jax.Array | None, jax.Array],
+                                         tuple[jax.Array, jax.Array]]) -> tuple[jax.Array, jax.Array]:
+        """`added` when `uses_prior` and `scatter is None`, handing `(mid, b, counts_or_none, out)` to
+        `land_gated` so `b`'s `prior=` store epilogue also forms the gated activation."""
+        rows, order, counts, take = self._read(x, sizes)
+        assert order is None
+        a, b = self.banks
+        mid = self._scaled(_project_a(rows, take(a), counts, product), sizes, None, counts)
+        b_taken = take(b)
+        if counts.shape[0] == 1:
+            return land_gated(mid, _first(b_taken), None, out)
+        return land_gated(mid, b_taken, counts, out)
+
+    def _paired_projected(self, other: LowRank, x, product: Product, sizes: jax.Array):
+        """Packed A-projection shared by `paired` and `paired_gated` when `self.packs(other)` holds."""
         rows, order, counts, take = self._read(x, sizes)
         first_a, second_a = take(self.banks[0]), take(other.banks[0])
         cat_a = (jax.tree.map(lambda left, right: jnp.concatenate([left, right], axis=-1), first_a, second_a)
@@ -182,11 +212,45 @@ class LowRank:
                  jnp.concatenate([jnp.asarray(first_a), jnp.asarray(second_a)], axis=-1))
         mid = _project_a(rows, cat_a, counts, product)
         rank = self.a.shape[-1]
-        first, second = (
-            update._landed_on(out, update._scaled(part, sizes, order, counts), take(update.banks[1]), counts,
-                              product, order, None)
-            for update, out, part in zip((self, other), outs, (mid[:, :rank], mid[:, rank:]), strict=True))
-        return first, second
+        return (self._scaled(mid[:, :rank], sizes, order, counts),
+                other._scaled(mid[:, rank:], sizes, order, counts),
+                order, counts, take)
+
+    def paired(self, other: LowRank, outs: tuple[jax.Array, jax.Array], x, product: Product,
+               sizes: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Two updates of one dispatch's rows `x` (a gated MLP's gate and up projections'), each added to
+        its own of `outs` (`added`): where they read the rows alike (`packs`), through one product of
+        their `a` side by side (`[groups, in, r + r']`), the rows read once; each its own else."""
+        if not self.packs(other):
+            return self.added(outs[0], x, product, sizes), other.added(outs[1], x, product, sizes)
+        first_mid, second_mid, order, counts, take = self._paired_projected(other, x, product, sizes)
+        return (self._landed_on(outs[0], first_mid, take(self.banks[1]), counts, product, order, None),
+                other._landed_on(outs[1], second_mid, take(other.banks[1]), counts, product, order, None))
+
+    def paired_gated(
+        self, other: LowRank, outs: tuple[jax.Array, jax.Array], x, product: Product, sizes: jax.Array,
+        land_gated: Callable[[jax.Array, Factor, jax.Array | None, jax.Array, jax.Array],
+                             tuple[jax.Array, jax.Array]],
+    ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+        """`paired` fusing the gated activation into `other`'s `prior=` store epilogue when `other.uses_prior`
+        holds, returning `(first, second, hidden_or_none)`."""
+        if not self.packs(other):
+            first = self.added(outs[0], x, product, sizes)
+            if other.uses_prior:
+                second, hidden = other.added_gated(
+                    outs[1], x, product, sizes,
+                    lambda mid, b, group_counts, prior: land_gated(mid, b, group_counts, prior, first))
+                return first, second, hidden
+            return first, other.added(outs[1], x, product, sizes), None
+        first_mid, second_mid, order, counts, take = self._paired_projected(other, x, product, sizes)
+        first = self._landed_on(outs[0], first_mid, take(self.banks[1]), counts, product, order, None)
+        b_taken = take(other.banks[1])
+        if order is None:
+            dense = counts.shape[0] == 1
+            second, hidden = land_gated(second_mid, _first(b_taken) if dense else b_taken,
+                                        None if dense else counts, outs[1], first)
+            return first, second, hidden
+        return first, other._landed_on(outs[1], second_mid, b_taken, counts, product, order, None), None
 
     def packs(self, other: LowRank) -> bool:
         """Whether `other` reads its rows as this does, so one product through both `a` serves them
@@ -214,16 +278,16 @@ class LowRank:
         if self.site.group_size == 1:
             return rows, None, sizes, _every
         group_size, own, total_groups = self.site.group_size, sizes.shape[0], self.banks[0].shape[0]
+        k = self.prior_groups(own)
         axes = exchanged()
         first_local = jnp.int32(0) if not axes else jax.lax.axis_index(axes) * own
         if own % group_size == 0:
-            k, g0 = own // group_size, first_local // group_size
+            g0 = first_local // group_size
             counts = sizes.reshape(k, group_size).sum(axis=1)
         elif group_size % own == 0:
-            k, g0 = 1, first_local // group_size
+            g0 = first_local // group_size
             counts = jnp.sum(sizes, keepdims=True)
         else:
-            k = min(total_groups, (own - 1) // group_size + 2)
             g0 = jnp.minimum(first_local // group_size, total_groups - k)
             rel_g = (first_local + jnp.arange(own, dtype=jnp.int32)) // group_size - g0
             counts = jnp.zeros((k,), sizes.dtype).at[rel_g].add(sizes)
@@ -358,4 +422,131 @@ def _reordered(combined: Combined, order: jax.Array) -> Combined:
                                scales=combined.scales[order])
 
 
-__all__ = ["LowRank", "LowRankSite", "bank_axes"]
+@dataclasses.dataclass(frozen=True)
+class PriorGated:
+    """Adapter `b` store epilogue composing `plus_prior`, rounding to `dtype`, and evaluating the gated
+    activation `hook` against the sibling branch (`other`) in one launch."""
+
+    hook: Callable[[jax.Array, jax.Array], jax.Array]
+    dtype: jnp.dtype
+    other_is_gate: bool
+
+    def __call__(self, acc: jax.Array, prior: jax.Array, other: jax.Array) -> tuple[jax.Array, jax.Array]:
+        summed = plus_prior(acc, prior).astype(self.dtype)
+        activated = self.hook(other, summed) if self.other_is_gate else self.hook(summed, other)
+        return summed, activated.astype(self.dtype)
+
+
+def _prior_operands(rows: jax.Array, factor: Factor, compute) -> tuple[jax.Array, Factor]:
+    """Prepare `(rows, factor)` for a `prior=` GEMM: decompose wide (`fp32`) weighted rank sums into three
+    exact `compute` (`bf16`) limbs against `[B; B; B]` so `d_rows` stays in `fp32`."""
+    if jnp.dtype(rows.dtype).itemsize > jnp.dtype(compute).itemsize:
+        hi = jax.lax.stop_gradient(rows.astype(compute).astype(rows.dtype))
+        rem = rows - hi
+        mid_s = jax.lax.stop_gradient(rem.astype(compute).astype(rows.dtype))
+        lo = rem - mid_s
+        return (jnp.concatenate([hi, mid_s, lo], axis=-1),
+                jax.tree.map(lambda m: jnp.concatenate([m, m, m], axis=-2), factor))
+    return jnp.asarray(rows, compute), factor
+
+
+def prior_product(rows: jax.Array, factor: Factor, counts: jax.Array | None, prior: jax.Array, *,
+                  compute, precision) -> jax.Array:
+    """`rows @ factor + prior` in one GEMM store epilogue (`prior_hook`)."""
+    rows_in, factor_in = _prior_operands(rows, factor, compute)
+    return jnp.asarray(gemm.gemm(
+        rows_in, factor_in, counts, compute=compute, out_dtype=compute, precision=precision,
+        epilogue=prior_hook(prior)))
+
+
+def prior_gated_product(rows: jax.Array, factor: Factor, counts: jax.Array | None, prior: jax.Array,
+                        other: jax.Array, *, hook: Callable, other_is_gate: bool, compute,
+                        precision) -> tuple[jax.Array, jax.Array]:
+    """`summed = rows @ factor + prior` and `hook(other, summed)` (or `hook(summed, other)`) in one GEMM."""
+    rows_in, factor_in = _prior_operands(rows, factor, compute)
+    epilogue = Hook(ColumnLocal(PriorGated(hook, jnp.dtype(compute), other_is_gate), rows_local=True),
+                    (Side(prior, ('rows', 'columns')), Side(other, ('rows', 'columns'))))
+    out, hidden = gemm.gemm(
+        rows_in, factor_in, counts, compute=compute, out_dtype=compute,
+        out_dtypes=(compute, compute), precision=precision, epilogue=epilogue)
+    return jnp.asarray(out), jnp.asarray(hidden)
+
+
+def _gated_branch(first: LowRank | None, second: LowRank | None) -> tuple[LowRank, bool] | None:
+    """Single source of truth for which adapter owns the `PriorGated` epilogue: `(chosen, other_is_gate)`
+    picking `second` (`up`, `other_is_gate=True`) when it uses `prior=`, else `first` (`gate`,
+    `other_is_gate=False`) when it uses `prior=`, else None."""
+    if second is not None and second.uses_prior:
+        return second, True
+    if first is not None and first.uses_prior:
+        return first, False
+    return None
+
+
+class _LandGated(Protocol):
+    def __call__(self, rows: jax.Array, factor: Factor, counts: jax.Array | None, prior: jax.Array,
+                 other: jax.Array, *, other_is_gate: bool) -> tuple[jax.Array, jax.Array]: ...
+
+
+def paired_gated_updates(
+    first: LowRank | None, second: LowRank | None, outs: tuple[jax.Array, jax.Array],
+    rows_for: Callable[..., Rows], product: Product, sizes: jax.Array, land_gated: _LandGated,
+) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+    """Apply `first`/`second` updates over `outs`, fusing the gated activation into the branch selected by
+    `_gated_branch` (matching `gated_b_spec` 1:1): when `first` (`gate`) owns the epilogue beside a non-prior
+    `second` (`up`), applies `second` normally first and fuses `first` against `up_out`."""
+    branch = _gated_branch(first, second)
+    if branch is None:
+        gate_out = outs[0] if first is None else first.added(outs[0], rows_for(first), product, sizes)
+        up_out = outs[1] if second is None else second.added(outs[1], rows_for(second), product, sizes)
+        return gate_out, up_out, None
+    _, other_is_gate = branch
+    if other_is_gate:
+        assert second is not None
+        if first is not None:
+            return first.paired_gated(
+                second, outs, rows_for(first, second), product, sizes,
+                lambda mid, b, group_counts, prior, gate: land_gated(
+                    mid, b, group_counts, prior, gate, other_is_gate=True))
+        up_out, hidden = second.added_gated(
+            outs[1], rows_for(second), product, sizes,
+            lambda mid, b, group_counts, prior: land_gated(
+                mid, b, group_counts, prior, outs[0], other_is_gate=True))
+        return outs[0], up_out, hidden
+    assert first is not None
+    up_out = outs[1] if second is None else second.added(outs[1], rows_for(second), product, sizes)
+    gate_out, hidden = first.added_gated(
+        outs[0], rows_for(first), product, sizes,
+        lambda mid, b, group_counts, prior: land_gated(
+            mid, b, group_counts, prior, up_out, other_is_gate=False))
+    return gate_out, up_out, hidden
+
+
+def wide_combine(scatter: Combined, dtype) -> Combined:
+    """`scatter` holding its token combine accumulator in at least fp32 so base, initial, and linear adapter
+    updates sum in one wide accumulator before one final round to `dtype`."""
+    wide = at_least_fp32(dtype)
+    init = None if scatter.initial is None else scatter.initial.astype(wide)
+    return dataclasses.replace(scatter, initial=init, wide=True)
+
+
+def gated_b_spec(
+    first: LowRank | None, second: LowRank | None, sizes: jax.Array, compute,
+) -> tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct | None, bool] | None:
+    """Abstract `(b_spec, counts_spec_or_none, other_is_gate)` launch geometry for the adapter `b` epilogue
+    fusing the gated activation (`PriorGated`, chosen by `_gated_branch`), or None when ineligible."""
+    branch = _gated_branch(first, second)
+    if branch is None:
+        return None
+    chosen, other_is_gate = branch
+    dtype = jnp.dtype(compute)
+    rank, width = chosen.b.shape[-2], chosen.b.shape[-1]
+    groups = chosen.prior_groups(sizes.shape[0])
+    if groups == 1:
+        return jax.ShapeDtypeStruct((rank, width), dtype), None, other_is_gate
+    return (jax.ShapeDtypeStruct((groups, rank, width), dtype),
+            jax.ShapeDtypeStruct((groups,), jnp.int32), other_is_gate)
+
+
+__all__ = ["LowRank", "LowRankSite", "PriorGated", "bank_axes", "gated_b_spec", "paired_gated_updates",
+           "prior_gated_product", "prior_product", "wide_combine"]

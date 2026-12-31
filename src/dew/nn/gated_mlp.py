@@ -18,6 +18,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -92,7 +93,13 @@ class GatedCase:
     unclamped_swiglu: bool = False
     adapted: bool = False
     """Whether an adapter's update adds to each grouped projection's output (`moe.gated_experts`' `adapted`),
-    which no fused product holds."""
+    which the base paired product's epilogue does not hold."""
+    adapter_b: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct | None, bool] | None = None
+    """Abstract `(b_spec, counts_spec_or_none, other_is_gate)` geometry of the adapter `b` `PriorGated`
+    launch when `adapted` can fuse the activation into `b`'s `prior=` epilogue and retain `fused_down`."""
+    down_adapted: bool = False
+    """Whether the down projection also carries a live adapter (`adapted.adapts(2)`), in which case execution
+    runs an unhooked plain down GEMM over `formed_rows` rather than a gated-prologue down launch."""
     prologue: Hook | None = None
     """The prologue the pair's launch reads its rows through (a mixture's scaling of the rows it gathers,
     `moe._streamed`'s), its side operands abstract; None for rows read as they lie."""
@@ -124,6 +131,18 @@ class GatedCase:
             dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
             scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu,
             biases=self.biases)
+
+    def adapted_launch_refusal(self) -> Refusal | None:
+        """Why the adapted grouped launches (plain base gate/up pair, `PriorGated` adapter `b` epilogue, and
+        the actual down launch — plain when `down_adapted`, gated-prologue otherwise) do not all run on
+        Rime's GEMMs, None where every launch runs."""
+        if self.kernels is None or self.hook is None or self.adapter_b is None or not self.grouped:
+            return Refusal('launched', "the adapted call holds no grouped kernels, hook, or adapter geometry")
+        return _paired_refusal(
+            self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
+            dense=False, group_sizes=self.group_sizes, gather=self.gather,
+            scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu,
+            biases=self.biases, adapter_b=self.adapter_b, down_adapted=self.down_adapted)
 
 def _recomputes_gate_up() -> bool:
     """Whether an enclosing remat rung recomputes the gate or up projection (`RECOMPUTED`)."""
@@ -290,7 +309,9 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
                     group_sizes: jax.ShapeDtypeStruct | None, gather: jax.ShapeDtypeStruct | None,
                     scatter: jax.ShapeDtypeStruct | None, layer: jax.ShapeDtypeStruct | None,
                     unclamped_swiglu: bool,
-                    biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None)
+                    biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None),
+                    adapter_b: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct | None, bool] | None = None,
+                    down_adapted: bool = False,
                     ) -> Refusal | None:
     """Weigh the same gate/up pair and down call through the GEMM selector, with actual route tables: None
     where each runs on Rime's GEMMs, else the selector's own refusal under its row (`_untaken`). Dense down
@@ -319,7 +340,10 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
 
     form = _paired_form(rows, down, dense=dense, unclamped_swiglu=unclamped_swiglu,
                         biased=any(bias is not None and bias.fn is not None for bias in biases[:2]))
-    launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
+    if adapter_b is not None:
+        launch, output_dtypes = None, (dtype, dtype)
+    else:
+        launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
     epilogue = None if launch is None else launch.fn
     pair_sides = hook_sides.split(() if launch is None else launch.sides, 'epilogue', sizes)
     down_bias = NO_HOOK if biases[2] is None else biases[2]
@@ -332,8 +356,27 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
             paired=gate_3d, first=first, gather=table, scatter=None, summed_as=())
         return grouped_matmul.grouped_case(*call, product=product, whole=whole)
 
+    def adapter_b_case():
+        from dew.nn.expert_low_rank import PriorGated
+
+        assert adapter_b is not None
+        b_spec, counts_spec, other_is_gate = adapter_b
+        adapter_dense = counts_spec is None
+        b_3d = jax.ShapeDtypeStruct((1, *b_spec.shape), dtype) if adapter_dense else b_spec
+        b_sizes = jax.ShapeDtypeStruct((1,), jnp.int32) if adapter_dense else counts_spec
+        mid = jax.ShapeDtypeStruct((sorted_rows, b_3d.shape[1]), dtype)
+        prior_ep = ColumnLocal(PriorGated(hook, dtype, other_is_gate), rows_local=True)
+        adapter_sides = hook_sides.split(
+            (Side(hidden, ('rows', 'columns')), Side(hidden, ('rows', 'columns'))), 'epilogue', b_sizes)
+        call, product = gemm._gemm_call(
+            mid, b_3d, b_sizes, None, (), (), prior_ep, *adapter_sides, (dtype, dtype),
+            several=True, transpose_rhs=False, interpret=False, precision=precision, dense=adapter_dense,
+            paired=None, first=None, gather=None, scatter=None, summed_as=())
+        return grouped_matmul.grouped_case(*call, product=product, whole=whole)
+
     def down_case(table: jax.ShapeDtypeStruct | None):
-        prologue, operands, axes = (None, (), ()) if dense else (hook, (hidden,), (('rows', 'depth'),))
+        prologue, operands, axes = ((None, (), ()) if (dense or down_adapted)
+                                    else (hook, (hidden,), (('rows', 'depth'),)))
         call, product = gemm._gemm_call(
             hidden, down_3d, sizes, prologue, operands, axes, down_bias.fn, *down_sides, (dtype,),
             several=False, transpose_rhs=False, interpret=False, precision=precision, dense=dense,
@@ -347,6 +390,8 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
                 refused = _untaken(_route(pair_case(rows, None, epilogue.unsaved(),
                                                     output_dtypes[epilogue.residuals:])),
                                    "the paired product's recomputed form")
+            if refused is None and adapter_b is not None:
+                refused = _untaken(_route(adapter_b_case()), "the adapted gated product")
             if refused is None and down_3d is not None:
                 refused = _untaken(_route(down_case(scatter)), "the down product")
             if refused is None and dense and down_3d is not None:
@@ -377,48 +422,151 @@ _ACTIVATION = Requirement[GatedCase](
     row=INHERENT)
 
 
+def _common_supports(kind: Literal['capability', 'handoff']) -> tuple[Requirement[GatedCase], ...]:
+    """Shared gated-MLP requirements: `handoff` for `fused` (legacy whole-model pins hand off incompatible
+    sites), `capability` for `adapted_fused` (explicit pins refuse incompatible or unpaired sites)."""
+    return (
+        _ACTIVATION,
+        *projection_requirements(lambda case: case.projections, "the fused MLP"),
+        Requirement('uniform', lambda case: case.uniform,
+                    "the projections differ in dtype, precision or promotion", row=INHERENT, kind=kind),
+        _BIAS_ADDED,
+        Requirement('paired', lambda case: case.paired,
+                    "the gate and up projections cannot run as one paired product (apart, or of another "
+                    "layer stack than the down projection's)", row=INHERENT, kind=kind),
+        Requirement('down_prologue', lambda case: case.down_prologue or case.down_adapted,
+                    "the down projection takes no prologue (a run's recipe taking the experts)",
+                    row=RECIPE_DOWN_ROW, kind=kind),
+    )
+
+
 FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
     # First, so a fused MLP named over an adapted call is refused whatever else hands it off.
     Requirement('unadapted', lambda case: not case.adapted,
                 "an adapter's update adds to each projection's output, which neither the paired product's "
                 "epilogue nor the down product's prologue holds", row='ledger 19313'),
-    _ACTIVATION,
-    *projection_requirements(lambda case: case.projections, "the fused MLP"),
-    Requirement('uniform', lambda case: case.uniform,
-                "the projections differ in dtype, precision or promotion", row=INHERENT, kind='handoff'),
-    _BIAS_ADDED,
-    Requirement('paired', lambda case: case.paired,
-                "the gate and up projections cannot run as one paired product (apart, or of another layer "
-                "stack than the down projection's)", row=INHERENT, kind='handoff'),
-    Requirement('down_prologue', lambda case: case.down_prologue,
-                "the down projection takes no prologue (a run's recipe taking the experts)",
-                row=RECIPE_DOWN_ROW, kind='handoff'),
+    *_common_supports('handoff'),
     analysed('launched', lambda case: case.launch_refusal(), INHERENT, kind='handoff'),
 )
 """What the fused MLP needs to stand in for the projections' own calls: but an adapter's update (a
 capability, which a named fused MLP is refused for), each a handoff, so a call outside them runs its
 projections apart even where the fused MLP is named."""
 
+ADAPTED_FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
+    Requirement('adapted', lambda case: case.adapted and case.adapter_b is not None,
+                "the adapted fused form requires gate or up `prior=` adapter updates",
+                row=INHERENT),
+    *_common_supports('capability'),
+    analysed('launched', lambda case: case.adapted_launch_refusal(), INHERENT),
+)
+
 FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS, rime=True)
 """The three products on Rime's GEMMs' hooks (`fused_products`), which run nowhere else (`_untaken`)."""
 
+ADAPTED_FUSED = Kernel[GatedCase]('adapted_fused', ADAPTED_FUSED_SUPPORTS, rime=True)
+"""Grouped adapted experts fusing the gated activation into adapter `b`'s `PriorGated` epilogue and
+retaining `fused_down`'s prologue on Rime's GEMMs."""
+
+@dataclasses.dataclass(frozen=True)
+class AdaptedPlan:
+    """Priced `adapted_fused` vs `apart` plan derived from `GatedCase` and active `kept_gated_product`."""
+
+    retained_hidden: bool
+    down_adapted: bool
+    fused_seconds: float | None
+    unfused_seconds: float | None
+    wins: bool
+
+
+def adapted_plan(case: GatedCase) -> AdaptedPlan | None:
+    """Derive and price the actual `adapted_fused` plan (`PriorGated` adapter `b` + `down_adapted` or
+    recomputed down-prologue under active `kept_gated_product`) for `case`; None if not an adapted grouped
+    pair."""
+    operands = _price_operands(case)
+    if operands is None or not case.adapted or not case.grouped or case.adapter_b is None:
+        return None
+    gated, _, _, rows, _, hidden, groups, dtype, precision, target = operands
+    b_spec, counts_spec, _ = case.adapter_b
+    b_rank = b_spec.shape[-2]
+    b_groups = 1 if counts_spec is None else b_spec.shape[0]
+    down_width = None if case.kernels is None or case.kernels[1] is None else case.kernels[1].shape[-1]
+    retained_hidden = kept_gated_product(explicit=case.scatter is not None) is not None
+    fused_s, unfused_s, wins = _adapted_price(
+        gated, retained_hidden, rows, b_rank, hidden, b_groups, down_width, groups or 1, dtype,
+        precision, case.down_adapted, target)
+    return AdaptedPlan(retained_hidden, case.down_adapted, fused_s, unfused_s, wins)
+
+
 def priced(case: GatedCase) -> str:
-    """The fused MLP's preference (`GATED_MLP`): fused where the cost model prices the paired gate and up
-    product, in the epilogue and outputs the call executes under its remat policy (`_paired_epilogue`: a dense
-    one's `fused_products`, a grouped expert bank's `moe.gated_experts`, the three it keeps), below the two
-    products apart and the gated product after them (`fused_gemm.priced`, on the target's rates, so per family
-    and shape: the down product is plain either way); apart where it does not, and with nothing traced where
-    neither fused form could take the call (unpaired, of unlike projections, or of no kernels a launch
-    reads: each a requirement both forms state). Biases are priced in neither arm: each adds them alike, the
-    fused pair in its epilogue, each projection apart in its own launch's (`projections.bias_hook`). A grouped
-    call is priced as its launch runs it: the rows it gathers, every expert's matrices read. The price is
-    shared by every layer of one activation, epilogue form, shape, dtype and precision on one target
-    (`_paired_price`). Either way it prefers the fused MLP only where a launch takes the pair
-    (`GatedCase.launch_refusal`)."""
+    """The fused MLP's preference (`GATED_MLP`): `adapted_fused` for adapted grouped experts whose
+    `adapted_plan` prices below `apart` and runs on Rime; `fused` where the cost model prices the paired gate
+    and up product below the products apart and the gated product after them; `apart` else."""
+    if case.adapted:
+        plan = adapted_plan(case)
+        if plan is None or not plan.wins:
+            return 'apart'
+        return 'adapted_fused' if case.adapted_launch_refusal() is None else 'apart'
     operands = _price_operands(case)
     if operands is None or not _paired_price(*operands):
         return 'apart'
     return 'fused' if case.launch_refusal() is None else 'apart'
+
+
+@functools.lru_cache(maxsize=256)
+def _adapted_price(gated: tuple[activations.GatedActivation, float | None], retained_hidden: bool,
+                   rows: int, b_rank: int, hidden: int, b_groups: int, down_width: int | None, groups: int,
+                   dtype: jnp.dtype, precision: jax.lax.PrecisionLike, down_adapted: bool,
+                   target: GpuTarget) -> tuple[float | None, float | None, bool]:
+    """Seconds on `target` for `adapted_fused` (`PriorGated` adapter `b` + actual down plan) versus `apart`
+    (`prior_product` + standalone gated activation + plain down): `retained_hidden` derives from
+    `kept_gated_product`; when `down_adapted` is True, `_down_apart(hidden)` reads materialized `hidden` for
+    both base down and the down adapter and loses down-prologue fusion when `not retained_hidden`."""
+    from dew._rime import facts as cost, op_work, pricing
+
+    if cost.rates(target, device=True).tensor is None:
+        return None, None, False
+    hook = activations.gated_hook(*gated)
+    rounded = activations.rounded_gated(hook, dtype)
+    paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
+    consumers = jax.make_jaxpr(lambda pair: rounded(pair[:, :hidden], pair[:, hidden:]))(paired).jaxpr
+    act_work = pricing.priced(consumers, target).work.replace(device_bytes=0, device_reads=(), kernels=0)
+    elem = jnp.dtype(dtype).itemsize
+    h_bytes = float(rows * hidden * elem)
+    b_op = float((rows + b_groups * hidden) * b_rank * elem)
+    b_prod = op_work.product_work(rows, b_rank, hidden, dtype=dtype, precision=precision, on=target)
+    b_fused = b_prod + act_work + cost.Work(device_bytes=b_op + 4.0 * h_bytes)
+    b_plain = b_prod + cost.Work(device_bytes=b_op + 2.0 * h_bytes)
+    act_apart = act_work + cost.Work(device_bytes=3.0 * h_bytes, kernels=1.0)
+    floor = 0.0 if target.copy_latency is None else target.copy_latency[0]
+    fused_s = cost.seconds(b_fused, target)
+    unfused_s = cost.seconds(b_plain, target) + max(cost.Fused(target)(act_apart), floor)
+    fused_unpriced = b_fused.unpriced_operations
+    unfused_unpriced = (b_plain + act_apart).unpriced_operations
+    if down_width is not None:
+        down_prod = op_work.product_work(rows, hidden, down_width, dtype=dtype, precision=precision,
+                                         on=target)
+        down_common = float((groups * hidden * down_width + rows * down_width) * elem)
+        # When `down_adapted`, `_down_apart(hidden)` reads materialized `hidden` for base down and the down
+        # adapter and cannot fuse `hook` into down's prologue; without a down adapter, recomputed down fuses
+        # the activation into down's prologue instead of launching a standalone activation on recompute.
+        down_read = 2.0 * h_bytes if down_adapted else h_bytes
+        down_plain = down_prod + cost.Work(device_bytes=down_common + down_read)
+        fused_s += cost.seconds(down_plain, target)
+        unfused_s += cost.seconds(down_plain, target)
+        if not retained_hidden:
+            if down_adapted:
+                extra = max(cost.Fused(target)(act_apart), floor)
+                fused_s += extra
+                unfused_s += extra
+                fused_unpriced += act_apart.unpriced_operations
+                unfused_unpriced += act_apart.unpriced_operations
+            else:
+                down_prologue = down_prod + act_work + cost.Work(device_bytes=down_common + 2.0 * h_bytes)
+                fused_s += cost.seconds(down_prologue, target)
+                unfused_s += max(cost.Fused(target)(act_apart), floor) + cost.seconds(down_plain, target)
+                fused_unpriced += down_prologue.unpriced_operations
+                unfused_unpriced += (act_apart + down_plain).unpriced_operations
+    return fused_s, unfused_s, fused_s < unfused_s and fused_unpriced <= unfused_unpriced
 
 
 def _price_operands(case: GatedCase) -> tuple | None:
@@ -476,7 +624,7 @@ def _paired_price(gated: tuple[activations.GatedActivation, float | None], form:
 
 
 GATED_MLP: Op[GatedCase] = Op(
-    Choice.GATED_MLP, (FUSED, Kernel('apart', (), generic=True, portable=True)), priced)
+    Choice.GATED_MLP, (FUSED, ADAPTED_FUSED, Kernel('apart', (), generic=True, portable=True)), priced)
 """The fused MLP's selector: fused where its price wins (`priced`) and its requirements hold, else the
 projections apart; a call naming one runs it."""
 
@@ -611,7 +759,10 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
                  gather: jax.Array | jax.ShapeDtypeStruct | None = None,
                  scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
                  layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
-                 prologue: Hook | None = None, adapted: bool = False) -> GatedCase:
+                 prologue: Hook | None = None, adapted: bool = False,
+                 adapter_b: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct | None, bool] | None = None,
+                 down_adapted: bool = False,
+                 ) -> GatedCase:
     """The `GatedCase` of a grouped gated expert MLP (`moe.gated_experts`, row 12847) over `rows` in its
     compute dtype and `(gate, down)` expert kernel shapes (`[experts, in, hidden]` / `[experts, hidden, out]`
     or stacked `[layers, experts, ...]` with `layer`, None where unavailable; the down's None where it is a
@@ -642,7 +793,8 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
         gather=_shape_struct(gather, jnp.int32),
         scatter=_shape_struct(scatter, jnp.int32),
         layer=None if layer is None else jax.ShapeDtypeStruct((), jnp.int32),
-        unclamped_swiglu=gated == ("swiglu", None), adapted=adapted,
+        unclamped_swiglu=gated == ("swiglu", None), adapted=adapted, adapter_b=adapter_b,
+        down_adapted=down_adapted,
         prologue=None if prologue is None else Hook(prologue.fn, tuple(
             Side(_shape_struct(side.value), side.axes) for side in prologue.sides)))
 
@@ -657,13 +809,16 @@ def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
                   gather: jax.Array | jax.ShapeDtypeStruct | None = None,
                   scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
                   layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
-                  prologue: Hook | None = None, adapted: bool = False) -> bool:
-    """Whether a grouped gated expert MLP (`moe.gated_experts`) runs fused on the GEMM template's hooks, as
-    `GATED_MLP` selects it (`grouped_case`'s arguments)."""
+                  prologue: Hook | None = None, adapted: bool = False,
+                  adapter_b: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct | None, bool] | None = None,
+                  down_adapted: bool = False,
+                  ) -> bool:
+    """Whether a grouped gated expert MLP (`moe.gated_experts`) runs fused (`fused` or `adapted_fused`) on
+    the GEMM template's hooks, as `GATED_MLP` selects it (`grouped_case`'s arguments)."""
     return select(GATED_MLP, grouped_case(
         rows, kernels, precision, gated, paired=paired, down_prologue=down_prologue, whole=whole,
         group_sizes=group_sizes, gather=gather, scatter=scatter, layer=layer,
-        prologue=prologue, adapted=adapted)).kernel == 'fused'
+        prologue=prologue, adapted=adapted, adapter_b=adapter_b, down_adapted=down_adapted)).kernel != 'apart'
 
 
 def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: activations.GatedActivation, *,

@@ -765,6 +765,691 @@ def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
                     truth_fn=with_gradients(truth_run))
 
 
+def _check_adapted_mixed_set(moe, base_vars, x, x_spec, cot, rng, device):
+    """Mixed-side `AdapterSet` (`gate` per-expert `uses_prior=True`, `up` shared multi-variant
+    `uses_prior=False`): `gate` owns `PriorGated` after `up` runs, matching `apart` forward and backward."""
+    from reference_error import assert_rows_near
+
+    from dew.lora import AdapterSet, LoRA
+    from dew.nn.kernels.lowered import kernel_calls
+
+    gate_ad = LoRA(rank=16, modules=("experts.gate_proj",)).apply(moe, base_vars, key=2)
+    up_ad = LoRA(rank=16, modules=("experts.up_proj",), expert_groups=2).apply(moe, base_vars, key=3)
+    mixed_set = AdapterSet.of({"gate": gate_ad, "up": up_ad})
+    mixed_vars = jax.tree.map(
+        lambda leaf: (jnp.asarray(rng.standard_normal(leaf.shape) * 0.05, leaf.dtype)
+                      if leaf.ndim == 4 and 16 in leaf.shape else leaf),
+        mixed_set.variables)
+    ad_rows = jnp.asarray([0, 1], jnp.int32)
+
+    def set_loss(v, inp):
+        return jnp.sum(jnp.asarray(mixed_set.model.apply(v, inp, adapters=ad_rows), jnp.float32) * cot)
+
+    with generation.assumed("sm103"), jax.default_device(device), generation.routes() as set_routes:
+        mv_specs = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), mixed_vars)
+        ad_spec = jax.ShapeDtypeStruct(ad_rows.shape, ad_rows.dtype)
+        set_fwd = jax.jit(lambda v, inp, ar: mixed_set.model.apply(v, inp, adapters=ar)).lower(
+            mv_specs, x_spec, ad_spec)
+        jax.jit(jax.value_and_grad(set_loss, argnums=(0, 1))).lower(mv_specs, x_spec).compile()
+    set_gated = [r for r in set_routes if r.choice == "gated_mlp"]
+    assert set_gated and all(r.kernel == "adapted_fused" and r.refusal is None
+                             for r in set_gated), set_gated
+    assert not [c for c in kernel_calls(set_fwd) if c.kind == "rime" and "swiglu" in c.name]
+    with generation.assumed("sm103"):
+        set_val, (set_gv, set_gx) = jax.value_and_grad(set_loss, argnums=(0, 1))(mixed_vars, x)
+    with generation.assumed("sm103"), generation.chosen(gated_mlp="apart", swiglu="xla"):
+        ref_val, (ref_gv, ref_gx) = jax.value_and_grad(set_loss, argnums=(0, 1))(mixed_vars, x)
+    assert_rows_near(np.asarray(set_val, np.float32)[None], np.asarray(ref_val, np.float32)[None],
+                     "mixed AdapterSet loss", scaled=2e-2)
+    assert_rows_near(np.asarray(set_gx, np.float32), np.asarray(ref_gx, np.float32),
+                     "mixed AdapterSet dx", scaled=2e-2)
+    for leaf_f, leaf_a in zip(jax.tree.leaves(set_gv), jax.tree.leaves(ref_gv), strict=True):
+        assert_rows_near(np.asarray(leaf_f, np.float32), np.asarray(leaf_a, np.float32),
+                         "mixed AdapterSet dv", scaled=2e-2)
+
+
+def _check_adapted_refusals_and_remat(moe, base_vars, x_spec, device):
+    """Explicit incompatible `gated_mlp="adapted_fused"` raises `KernelRefused` while auto hands off to
+    `apart`, and scanned + 2-device sharded `RematPolicy(save/offload=(Residual.GATED_PRODUCT,))` with a
+    live down adapter names and offloads the shared formed residual once across down and its adapter."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.lora import LoRA
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture, RematPolicy
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.programs import equations
+    from dew.nn.residuals import Residual
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout, MeshSpec
+
+    full_ad = LoRA(rank=16, modules=("experts.gate_proj", "experts.up_proj", "experts.down_proj"),
+                   expert_groups=2).apply(moe, base_vars, key=4)
+    full_specs = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), full_ad.variables)
+    dense_mlp = GatedMLP(hidden_features=HIDDEN, out_features=FEATURES, dtype=jnp.bfloat16)
+    dense_specs = jax.eval_shape(dense_mlp.init, jax.random.key(0), x_spec)
+    with generation.assumed("sm103"), jax.default_device(device):
+        with generation.chosen(gated_mlp="adapted_fused", grouped_matmul="xla"), pytest.raises(
+                KernelRefused):
+            jax.eval_shape(full_ad.model.apply, full_specs, x_spec)
+        with generation.chosen(grouped_matmul="xla"), generation.routes() as auto_xla_routes:
+            jax.eval_shape(full_ad.model.apply, full_specs, x_spec)
+        assert any(r.choice == "gated_mlp" and r.kernel == "apart" for r in auto_xla_routes), auto_xla_routes
+        with generation.chosen(gated_mlp="adapted_fused"), pytest.raises(KernelRefused) as unadapted_err:
+            jax.eval_shape(dense_mlp.apply, dense_specs, x_spec)
+        assert unadapted_err.value.first.code == "adapted"
+
+    mesh2 = MeshSpec(fsdp=2).build(generation.compile_only_gpus("sm103", 2))
+    whole2 = NamedSharding(mesh2, P())
+    row2 = NamedSharding(mesh2, P("fsdp", None))
+    base_tok = jax.ShapeDtypeStruct((4, 32), jnp.int32)
+    tok_spec = jax.ShapeDtypeStruct((4, 32), jnp.int32, sharding=row2)
+    device_counts: list[int] = []
+    for policy, expect_offload in (
+        (RematPolicy(save=(Residual.GATE_PROJ, Residual.UP_PROJ, Residual.GATED_PRODUCT)), False),
+        (RematPolicy(save=(Residual.GATE_PROJ, Residual.UP_PROJ), offload=(Residual.GATED_PRODUCT,)), True),
+    ):
+        dec = CausalTransformer(
+            vocab_size=64, emb_features=FEATURES, num_layers=2, num_heads=4, num_kv_heads=2,
+            head_dim=FEATURES // 4, mlp_features=HIDDEN, max_seq_len=32, dtype="bfloat16",
+            mixture=Mixture(experts=4, top_k=2, dispatch="global"), remat=policy,
+        )
+        with generation.chosen(attention="rime", layer_scan="scanned"):
+            base_dec = nn.unbox(jax.eval_shape(dec.init, jax.random.key(0), base_tok))
+            ad_dec = LoRA(rank=16, modules=("experts.gate_proj", "experts.up_proj", "experts.down_proj"),
+                          expert_groups=2).apply(dec, base_dec, key=5)
+            dec_abs = jax.tree.map(lambda s: jax.ShapeDtypeStruct(s.shape, s.dtype, sharding=whole2),
+                                   ad_dec.variables)
+            p_abs = dec_abs["params"]
+            rest_abs = {k: v for k, v in dec_abs.items() if k != "params"}
+            axes_table = boxed_axes(jax.eval_shape(ad_dec.model.init, jax.random.key(0), base_tok))
+        with (jax.set_mesh(mesh2), generation.assumed("sm103"),
+              generation.chosen(attention="rime", layer_scan="scanned"),
+              nn.logical_axis_rules(DEFAULT_RULES), boxed(axes_table), placing(Layout(min_shard=1))):
+            def _dec_loss(p, r, tok, *, m=ad_dec.model):
+                return jnp.sum(jnp.asarray(m.apply({**r, "params": p}, tok, train=True), jnp.float32))
+
+            fwd_jaxpr = jax.make_jaxpr(_dec_loss)(p_abs, rest_abs, tok_spec)
+            lin = jax.eval_shape(
+                lambda p, r: jax.linearize(lambda pp: _dec_loss(pp, r, tok_spec), p)[1], p_abs, rest_abs)
+        hosted_hidden = [
+            leaf.shape for leaf in jax.tree.leaves(lin)
+            if (jax.typeof(leaf).memory_space != jax.memory.Space.Device
+                and leaf.shape and leaf.shape[-1] == HIDDEN)
+        ]
+        device_hidden = [
+            leaf.shape for leaf in jax.tree.leaves(lin)
+            if (jax.typeof(leaf).memory_space == jax.memory.Space.Device
+                and leaf.shape and leaf.shape[-1] == HIDDEN)
+        ]
+        assert (len(hosted_hidden) == 1 if expect_offload else not hosted_hidden), hosted_hidden
+        device_counts.append(len(device_hidden))
+        named_gated = [
+            eq for eq in equations(fwd_jaxpr.jaxpr)
+            if eq.primitive.name == "name" and eq.params.get("name") == Residual.GATED_PRODUCT
+        ]
+        assert len(named_gated) == 1, named_gated
+    assert device_counts[1] == device_counts[0] - 1, device_counts
+
+
+def _check_tp_adapted_fusion():
+    """Gate/up-adapted MoE on `MeshSpec(tensor=2)` enters `_gated_on_shares` (replicated A, hidden-sharded
+    B), selects `adapted_fused` natively on `sm103` (auto and explicit pin), and matches 1-device float64
+    forward + backward VJP across `group_size=1` and `group_size=2` (row 21545)."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.lora import LoRA
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.expert_low_rank import LowRank, LowRankSite
+    from dew.nn.expert_routes import Gathered, _inverted, expert_order, slot_tokens
+    from dew.nn.kernels.combined import Combined
+    from dew.nn.moe import Adapters, gated_experts
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout, MeshSpec
+
+    tp_gpu = MeshSpec(tensor=2).build(generation.compile_only_gpus("sm103", 2))
+    tp_dec = CausalTransformer(
+        vocab_size=64, emb_features=FEATURES, num_layers=1, num_heads=4, num_kv_heads=2,
+        head_dim=FEATURES // 4, mlp_features=HIDDEN, max_seq_len=32, dtype="bfloat16",
+        mixture=Mixture(experts=4, top_k=2),
+    )
+    tp_tok = jax.ShapeDtypeStruct((2, 32), jnp.int32)
+    tp_base = nn.unbox(jax.eval_shape(tp_dec.init, jax.random.key(0), tp_tok))
+    tp_ad = LoRA(rank=16, modules=("experts.gate_proj", "experts.up_proj"), expert_groups=2).apply(
+        tp_dec, tp_base, key=6)
+    tp_axes = boxed_axes(jax.eval_shape(tp_ad.model.init, jax.random.key(0), tp_tok))
+    tp_layout = Layout(min_shard=1)
+    with boxed(tp_axes):
+        tp_placed = tp_layout.shardings(tp_gpu, tp_ad.variables)
+    tp_vars = jax.tree.map(lambda a, sh: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=sh),
+                           tp_ad.variables, tp_placed)
+    tp_tok_sh = jax.ShapeDtypeStruct(tp_tok.shape, jnp.int32, sharding=NamedSharding(tp_gpu, P()))
+    for pin in ({}, {"gated_mlp": "adapted_fused"}):
+        with (jax.set_mesh(tp_gpu), nn.logical_axis_rules(DEFAULT_RULES), placing(tp_layout),
+              boxed(tp_axes), generation.assumed("sm103"),
+              generation.chosen(grouped_matmul="rime", attention="rime", **pin),
+              jax.default_matmul_precision("default"), generation.routes() as tp_routes):
+            tp_low = jax.jit(lambda v, t: tp_ad.model.apply(v, t)).lower(tp_vars, tp_tok_sh)
+        tp_gated = [r for r in tp_routes if r.choice == "gated_mlp"]
+        assert tp_gated and all(r.kernel == "adapted_fused" and r.refusal is None
+                                for r in tp_gated), tp_gated
+        tp_low.compile()
+
+    tp_cpu = MeshSpec(tensor=2).build(jax.devices()[:2])
+    rng_tp = np.random.default_rng(21545)
+    with jax.enable_x64(new_val=True):
+        t_n, k_n, e_n, d_n, h_n = 4, 2, 4, 8, 8
+        routed = jnp.asarray([[0, 2], [1, 3], [0, 3], [2, 1]], jnp.int32)
+        ord_t = expert_order(routed.ravel(), e_n)
+        tab_t = _inverted(ord_t.slots).reshape(t_n, k_n)
+        sz_t = ord_t.runs(e_n)[1]
+        x_t = jnp.asarray(rng_tp.standard_normal((t_n, d_n)), jnp.float64)
+        gw_t = jnp.asarray(rng_tp.standard_normal((e_n, d_n, h_n)) * 0.25, jnp.float64)
+        uw_t = jnp.asarray(rng_tp.standard_normal((e_n, d_n, h_n)) * 0.25, jnp.float64)
+        dw_t = jnp.asarray(rng_tp.standard_normal((e_n, h_n, d_n)) * 0.25, jnp.float64)
+        wt_t = jnp.asarray(rng_tp.uniform(0.2, 0.8, (t_n, k_n)), jnp.float64)
+        ini_t = jnp.asarray(rng_tp.standard_normal((t_n, d_n)) * 0.1, jnp.float64)
+        ct_t = jnp.asarray(rng_tp.standard_normal((t_n, d_n)), jnp.float64)
+        for gs in (1, 2):
+            ga = jnp.asarray(rng_tp.standard_normal((e_n // gs, d_n, 2)) * 0.25, jnp.float64)
+            gb = jnp.asarray(rng_tp.standard_normal((e_n // gs, 2, h_n)) * 0.25, jnp.float64)
+            ua = jnp.asarray(rng_tp.standard_normal((e_n // gs, d_n, 2)) * 0.25, jnp.float64)
+            ub = jnp.asarray(rng_tp.standard_normal((e_n // gs, 2, h_n)) * 0.25, jnp.float64)
+            da = jnp.asarray(rng_tp.standard_normal((e_n // gs, h_n, 2)) * 0.25, jnp.float64)
+            db = jnp.asarray(rng_tp.standard_normal((e_n // gs, 2, d_n)) * 0.25, jnp.float64)
+            site = LowRankSite(0.75, group_size=gs)
+
+            def tp_fwd(x_, g_, u_, d_, wt_, ini_, ga_, gb_, ua_, ub_, da_, db_, *, site=site):
+                c_ = Combined(ord_t.slots, tab_t, wt_, jax.lax.stop_gradient(wt_.ravel()[ord_t.slots]), ini_)
+                r_ = Gathered(x_, slot_tokens(ord_t.slots, k_n), c_, by_token=tab_t)
+                ad_ = Adapters((LowRank(site, ga_, gb_), LowRank(site, ua_, ub_),
+                                LowRank(site, da_, db_)), sz_t, jnp.float64, "xla",
+                               jax.lax.Precision.HIGHEST)
+                return gated_experts(r_, g_, u_, d_, sz_t, jnp.float64, "xla",
+                                     jax.lax.Precision.HIGHEST, "swiglu", None, c_, adapted=ad_)
+
+            def tp_vjp(*xs, fn=tp_fwd):
+                out_, pull_ = jax.vjp(fn, *xs)
+                return out_, pull_(ct_t)
+
+            args_tp = (x_t, gw_t, uw_t, dw_t, wt_t, ini_t, ga, gb, ua, ub, da, db)
+            want_o, want_g = tp_vjp(*args_tp)
+            with jax.set_mesh(tp_cpu), nn.logical_axis_rules(DEFAULT_RULES):
+                got_o, got_g = jax.jit(tp_vjp)(*args_tp)
+            assert_rows_near(got_o, want_o, f"tp_all_gs{gs}_out", scaled=1e-12)
+            for grad_at, (gg, wg) in enumerate(zip(got_g, want_g, strict=True)):
+                assert_rows_near(gg.reshape(-1, gg.shape[-1]), wg.reshape(-1, wg.shape[-1]),
+                                 f"tp_all_gs{gs}_g{grad_at}", scaled=1e-12)
+    _check_tp_scale_inputs_rounding(tp_cpu)
+    _check_tp_scale_inputs_wide_cancellation(tp_cpu)
+    _check_tp_scale_inputs_preserves_gathered_prologue()
+
+
+def _check_tp_scale_inputs_wide_cancellation(tp_cpu):
+    """BF16 gated `ExpertMLP(scale_inputs=True)` on `MeshSpec(tensor=2)` keeps token and routing-weight
+    cotangents in fp32 across the fused `_scaled` prologue until the TP shard reduction, so shard
+    contributions `1 + 2^-12` and `-1` cancel to `2^-12` instead of `0` (row 21611)."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.moe import ExpertMLP
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout
+
+    layer = ExpertMLP(num_experts=1, hidden_features=4, out_features=2,
+                      scale_inputs=True, dtype=jnp.bfloat16)
+    x_c = jnp.asarray([[1.0, 1.0]], jnp.bfloat16)
+    w_c = jnp.asarray([[1.0]], jnp.float32)
+    idx_c = jnp.asarray([[0]], jnp.int32)
+    # Two TP shards (hidden 0..1 on shard 0, hidden 2..3 on shard 1): silu(32) == 32 and silu'(32) == 1 in
+    # fp32, so shard 0 contributes +(1 + 2^-12) to each coordinate and shard 1 contributes -1; summing in
+    # fp32 before BF16 rounding yields exact 2^-12 on d_x and 2^-11 on d_w (0 if rounded per shard).
+    gate_w = jnp.zeros((1, 2, 4), jnp.bfloat16).at[0, 1, :3].set(32.0)
+    up_w = jnp.zeros((1, 2, 4), jnp.bfloat16)
+    up_w = up_w.at[0, 0, 0].set(1.0).at[0, 0, 1].set(2.0**-6).at[0, 0, 2].set(1.0)
+    down_w = jnp.zeros((1, 4, 2), jnp.bfloat16)
+    down_w = down_w.at[0, 0, 0].set(2.0**-5).at[0, 1, 0].set(2.0**-11).at[0, 2, 0].set(-2.0**-5)
+    v_abs = jax.eval_shape(layer.init, jax.random.key(0), x_c, w_c, idx_c)
+    axes, layout = boxed_axes(v_abs), Layout(min_shard=1)
+    v_c = {"params": {"gate_proj": {"kernel": gate_w}, "up_proj": {"kernel": up_w},
+                      "down_proj": {"kernel": down_w}}}
+
+    def loss(x_in, w_in, v_in):
+        return layer.apply(v_in, x_in, w_in, idx_c)[0, 0].astype(jnp.float32)
+
+    dx_ref, dw_ref = jax.jit(jax.grad(loss, argnums=(0, 1)))(x_c, w_c, v_c)
+    with boxed(axes):
+        sh_v = layout.shardings(tp_cpu, nn.unbox(v_abs))
+    rep = NamedSharding(tp_cpu, P())
+    v_tp = jax.tree.map(jax.device_put, v_c, sh_v)
+    x_tp, w_tp = jax.device_put(x_c, rep), jax.device_put(w_c, rep)
+    with jax.set_mesh(tp_cpu), nn.logical_axis_rules(DEFAULT_RULES), placing(layout), boxed(axes):
+        dx_tp, dw_tp = jax.jit(jax.grad(loss, argnums=(0, 1)))(x_tp, w_tp, v_tp)
+        # JVP/VJP duality across `WideScalePrologue` on TP: directional derivative along (dx, dw) matches
+        # <VJP, (dx, dw)> without truncating the tangent to BF16 before the projection.
+        tx_tp = jax.device_put(jnp.asarray([[1.0, 1.0]], jnp.bfloat16), rep)
+        tw_tp = jax.device_put(jnp.asarray([[0.5]], jnp.float32), rep)
+        _, dy_jvp = jax.jit(lambda x_in, w_in: jax.jvp(
+            lambda xi, wi: loss(xi, wi, v_tp), (x_in, w_in), (tx_tp, tw_tp)))(x_tp, w_tp)
+    assert float(dx_tp[0, 0]) == float(dx_ref[0, 0]) == 2.0**-12, (float(dx_tp[0, 0]), float(dx_ref[0, 0]))
+    assert_rows_near(np.asarray(dw_tp, np.float32), np.asarray(dw_ref, np.float32),
+                     "tp_scale_inputs_dw_ref", scaled=1e-5)
+    assert_rows_near(np.asarray(dw_tp, np.float32), np.asarray([[2.0**-11]], np.float32),
+                     "tp_scale_inputs_dw_cancel", scaled=1e-5)
+    dual_vjp = float(jnp.sum(dx_tp.astype(jnp.float32) * tx_tp.astype(jnp.float32))
+                     + jnp.sum(dw_tp * tw_tp))
+    assert float(dy_jvp) == 3.0 * 2.0**-12, (float(dy_jvp), dual_vjp)
+    assert_rows_near(np.asarray([[float(dy_jvp)]], np.float32), np.asarray([[dual_vjp]], np.float32),
+                     "tp_scale_inputs_jvp_vjp_duality", scaled=1e-5)
+
+
+def _check_tp_scale_inputs_preserves_gathered_prologue():
+    """Unadapted BF16 `ExpertMLP(scale_inputs=True)` on `MeshSpec(tensor=2)` keeps `Gathered` unmaterialized
+    across `on_shares` (no `[routed_slots, input_width]` entering `shard_map` on `top_k=2`) and keeps every
+    paired and down grouped GEMM on native `rime.grouped_gmm` on `sm103` (row 21611)."""
+    from flax import linen as nn
+    from jax.core import ShapedArray
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import programs
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.moe import ExpertMLP
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout, MeshSpec
+
+    layer = ExpertMLP(num_experts=4, hidden_features=HIDDEN, out_features=FEATURES,
+                      scale_inputs=True, dtype=jnp.bfloat16)
+    x_s = jax.ShapeDtypeStruct((32, FEATURES), jnp.bfloat16)
+    w_s = jax.ShapeDtypeStruct((32, 2), jnp.float32)
+    idx_s = jax.ShapeDtypeStruct((32, 2), jnp.int32)
+    v_abs = jax.eval_shape(layer.init, jax.random.key(0), x_s, w_s, idx_s)
+    axes, layout = boxed_axes(v_abs), Layout(min_shard=1)
+    tp_gpu = MeshSpec(tensor=2).build(generation.compile_only_gpus("sm103", 2, 268 << 30))
+    rep = NamedSharding(tp_gpu, P())
+    with boxed(axes):
+        sh_v = layout.shardings(tp_gpu, nn.unbox(v_abs))
+    v_sh = jax.tree.map(lambda a, s: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=s),
+                        nn.unbox(v_abs), sh_v)
+    x_sh = jax.ShapeDtypeStruct(x_s.shape, x_s.dtype, sharding=rep)
+    w_sh = jax.ShapeDtypeStruct(w_s.shape, w_s.dtype, sharding=rep)
+    idx_sh = jax.ShapeDtypeStruct(idx_s.shape, idx_s.dtype, sharding=rep)
+    with (jax.set_mesh(tp_gpu), nn.logical_axis_rules(DEFAULT_RULES), placing(layout), boxed(axes),
+          generation.assumed("sm103")):
+        traced = jax.make_jaxpr(layer.apply)(v_sh, x_sh, w_sh, idx_sh)
+        low2 = jax.jit(layer.apply).lower(v_sh, x_sh, w_sh, idx_sh)
+    shard_eqns = [e for e in programs.equations(traced.jaxpr) if e.primitive.name == "shard_map"]
+    assert shard_eqns, traced.jaxpr.eqns
+    all_shapes = [
+        [v.aval.shape for v in e.invars if isinstance(v.aval, ShapedArray)]
+        for e in shard_eqns
+    ]
+    assert any((32, FEATURES) in shapes for shapes in all_shapes), all_shapes
+    assert all((64, FEATURES) not in shapes for shapes in all_shapes), all_shapes
+    gmm_calls = [c for c in kernel_calls(low2, unrun=True)
+                 if c.kind == "rime" and c.name == "grouped_gmm"]
+    assert any(len(c.signature[1]) == 3 for c in gmm_calls), gmm_calls
+
+
+def _check_tp_scale_inputs_rounding(tp_cpu):
+    """`ExpertMLP(scale_inputs=True)` with BF16 tokens, FP32 route weights, and gate/up LoRA on
+    `MeshSpec(tensor=2)` preserves single-device BF16 scale and multiply rounding under both BF16 compute
+    (`1.75 * bf16(0.50146484375) == 0.875`) and mixed FP32 compute (`[1+2^-7, -1] * 0.50390625`)."""
+    import functools
+
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.lora import LoRA
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.moe import ExpertMLP
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout
+
+    class _ScaledExperts(nn.Module):
+        compute_dtype: object
+        scale_inputs: bool = True
+
+        @nn.compact
+        def __call__(self, x_v, w_v, idx_v):
+            return ExpertMLP(num_experts=4, hidden_features=16, out_features=16,
+                             scale_inputs=self.scale_inputs, dtype=self.compute_dtype,
+                             name="experts")(x_v, w_v, idx_v)
+
+    def eval_loss(model, base_v, idx_v, ct_v, p, x_, w_):
+        out = jnp.asarray(model.apply({**base_v, "params": p}, x_, w_, idx_v))
+        return jnp.sum(out.astype(jnp.float32) * ct_v), out
+
+    idx_in = jnp.asarray([[0, 2], [1, 3], [0, 3], [2, 1]], jnp.int32)
+    layout, rep = Layout(min_shard=1), NamedSharding(tp_cpu, P())
+    cases = (
+        (jnp.bfloat16, jnp.full((4, 16), 1.75, jnp.bfloat16), jnp.full((4, 2), 0.50146484375, jnp.float32),
+         5e-4, 2e-2),
+        (jnp.float32, jnp.tile(jnp.asarray([1.0 + 2.0**-7, -1.0], jnp.bfloat16), (4, 8)),
+         jnp.full((4, 2), 0.50390625, jnp.float32), 1e-5, 1e-4),
+    )
+    for compute_dt, x_in, w_in, out_tol, grad_tol in cases:
+        layer = _ScaledExperts(compute_dt)
+        base_vars = nn.unbox(layer.init(jax.random.key(0), x_in, w_in, idx_in))
+        adapted = LoRA(rank=4, modules=("experts.gate_proj", "experts.up_proj")).apply(
+            layer, base_vars, key=7)
+        rng = np.random.default_rng(21545)
+        params = jax.tree_util.tree_map_with_path(
+            lambda path, leaf, _dt=compute_dt, _r=rng: (
+                jnp.ones(leaf.shape, leaf.dtype)
+                if _dt == jnp.float32 and path[-1].key == "lora_A"
+                else jnp.asarray(_r.standard_normal(leaf.shape) * 0.25, leaf.dtype)
+                if path[-1].key == "lora_B" else leaf),
+            adapted.variables["params"],
+        )
+        all_vars = {**adapted.variables, "params": params}
+        axes = boxed_axes(jax.eval_shape(adapted.model.init, jax.random.key(0), x_in, w_in, idx_in))
+        ct = jnp.asarray(rng.standard_normal((4, 16)), jnp.float32)
+
+        (want_l, want_o), want_g = jax.jit(jax.value_and_grad(
+            functools.partial(eval_loss, adapted.model, all_vars, idx_in, ct),
+            argnums=(0, 1, 2), has_aux=True))(params, x_in, w_in)
+        with boxed(axes):
+            sh_vars = layout.shardings(tp_cpu, all_vars)
+        p_sh = jax.tree.map(jax.device_put, params, sh_vars["params"])
+        all_sh = {**jax.tree.map(jax.device_put, all_vars, sh_vars), "params": p_sh}
+        x_sh, w_sh, idx_sh, ct_sh = (jax.device_put(a, rep) for a in (x_in, w_in, idx_in, ct))
+        with jax.set_mesh(tp_cpu), nn.logical_axis_rules(DEFAULT_RULES), placing(layout), boxed(axes):
+            (got_l, got_o), got_g = jax.jit(jax.value_and_grad(
+                functools.partial(eval_loss, adapted.model, all_sh, idx_sh, ct_sh),
+                argnums=(0, 1, 2), has_aux=True))(p_sh, x_sh, w_sh)
+        assert_rows_near(np.asarray(got_o, np.float32), np.asarray(want_o, np.float32),
+                         f"tp_scale_inputs_out {compute_dt}", scaled=out_tol)
+        assert_rows_near(np.asarray([[got_l]], np.float32), np.asarray([[want_l]], np.float32),
+                         f"tp_scale_inputs_loss {compute_dt}", scaled=out_tol)
+        for pos, (gg, wg) in enumerate(zip(jax.tree.leaves(got_g[0]), jax.tree.leaves(want_g[0]),
+                                           strict=True)):
+            assert_rows_near(np.asarray(gg, np.float32).reshape(-1, gg.shape[-1]),
+                             np.asarray(wg, np.float32).reshape(-1, wg.shape[-1]),
+                             f"tp_scale_inputs_param_grad {compute_dt}[{pos}]", scaled=grad_tol)
+        # Compare `d_x` (mixed FP32) and `d_w` against the independent float64 truth (`x64` over the
+        # bf16-rounded routed rows with straight-through derivative) where TP FP32 reduction beats 1-device.
+        with jax.enable_x64(new_val=True):
+            layer64 = _ScaledExperts(jnp.float64, scale_inputs=compute_dt != jnp.float32)
+            ad64 = LoRA(rank=4, modules=("experts.gate_proj", "experts.up_proj")).apply(
+                layer64, jax.tree.map(lambda a: jnp.asarray(a, jnp.float64), base_vars), key=7)
+            v64 = {**jax.tree.map(lambda a: jnp.asarray(a, jnp.float64), ad64.variables),
+                   "params": jax.tree.map(lambda a: jnp.asarray(a, jnp.float64), params)}
+            if compute_dt == jnp.float32:
+                def loss64_st(x64, w64, *, _m=ad64.model, _v=v64, _ct=ct):
+                    total = jnp.zeros_like(x64)
+                    ones_1 = jnp.ones((x64.shape[0], 1), jnp.float64)
+                    for r_idx in range(w64.shape[1]):
+                        scaled = x64 * w64[:, r_idx:r_idx + 1]
+                        st_rows = scaled + jax.lax.stop_gradient(
+                            scaled.astype(jnp.bfloat16).astype(jnp.float64) - scaled)
+                        total = total + jnp.asarray(_m.apply(_v, st_rows, ones_1, idx_in[:, r_idx:r_idx + 1]))
+                    return jnp.sum(total * jnp.asarray(_ct, jnp.float64))
+
+                dx64, dw64 = jax.grad(loss64_st, argnums=(0, 1))(
+                    jnp.asarray(x_in, jnp.float64), jnp.asarray(w_in.astype(jnp.bfloat16), jnp.float64))
+            else:
+                dw64 = jax.grad(
+                    lambda w_, _m=ad64.model, _v=v64, _x=x_in, _ct=ct: jnp.sum(
+                        jnp.asarray(_m.apply(_v, jnp.asarray(_x, jnp.float64), w_, idx_in))
+                        * jnp.asarray(_ct, jnp.float64)))(
+                            jnp.asarray(w_in.astype(jnp.bfloat16), jnp.float64))
+        if compute_dt == jnp.float32:
+            # Ordered BF16 ULP distance `<= 1` per entry against `bf16(dx64)` (zero slack for 2-ULP drift).
+            g_bf, r_bf = jnp.asarray(got_g[1], jnp.bfloat16), jnp.asarray(dx64, jnp.bfloat16)
+            assert np.all(np.isfinite(np.asarray(g_bf, np.float32)))
+            g_u, r_u = (np.asarray(a.view(jnp.uint16), np.int32) for a in (g_bf, r_bf))
+            g_ord, r_ord = (np.where(u >= 0x8000, 0x8000 - u, u) for u in (g_u, r_u))
+            diffs = set(np.unique(g_ord - r_ord).tolist())
+            assert diffs <= {-1, 0, 1}, diffs
+            assert_rows_near(np.asarray(got_g[2], np.float32), np.asarray(dw64, np.float64),
+                             "tp_scale_inputs_dw_vs_f64 float32", scaled=grad_tol)
+        else:
+            assert_rows_near(np.asarray(got_g[1], np.float32), np.asarray(want_g[1], np.float32),
+                             f"tp_scale_inputs_dx {compute_dt}", scaled=grad_tol)
+            assert_rows_near(np.asarray(got_g[2], np.float32), np.asarray(dw64, np.float64),
+                             "tp_scale_inputs_dw_vs_f64", scaled=1.5e-2)
+
+
+@pytest.mark.mesh(devices=2)
+@on_generation("sm103")
+def test_adapted_expert_mlp_fuses_activation_into_adapter_epilogue_and_down_prologue_on_sm103():
+    """ShLoRA-adapted expert MLPs (`gate_proj`/`up_proj`, with or without `down_proj`, `expert_groups=2` or
+    `1`) on Blackwell `sm103` fold the gated activation into the adapter `b` `prior=` store epilogue and
+    retain `fused_down`'s prologue with zero standalone `rime.swiglu` launches, while matching `apart`
+    forward and gradients and keeping forced `gated_mlp="fused"` refused."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.lora import LoRA
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.moe import SparseMLP
+
+    moe = SparseMLP(
+        num_experts=4, top_k=2, hidden_features=HIDDEN, out_features=FEATURES, dtype=jnp.bfloat16)
+    x_spec = jax.ShapeDtypeStruct((2, 32, FEATURES), jnp.bfloat16)
+    rng = np.random.default_rng(21451)
+    x = jnp.asarray(rng.standard_normal(x_spec.shape) * 0.1, jnp.bfloat16)
+    cot = jnp.asarray(rng.standard_normal(x_spec.shape), jnp.float32)
+    base_vars = nn.unbox(moe.init(jax.random.key(0), x))
+    device = generation.compile_only_gpus("sm103")[0]
+
+    for modules, groups in (
+        (("experts.gate_proj", "experts.up_proj"), 2),
+        (("experts.gate_proj", "experts.up_proj", "experts.down_proj"), 1),
+    ):
+        adapter = LoRA(rank=16, modules=modules, expert_groups=groups).apply(moe, base_vars, key=1)
+        adapted_vars = jax.tree.map(
+            lambda leaf: (jnp.asarray(rng.standard_normal(leaf.shape) * 0.05, leaf.dtype)
+                          if leaf.ndim == 3 and 16 in leaf.shape else leaf),
+            adapter.variables)
+
+        def step_loss(v, inp, *, model=adapter.model):
+            return jnp.sum(jnp.asarray(model.apply(v, inp), jnp.float32) * cot)
+
+        with generation.assumed("sm103"), jax.default_device(device), generation.routes() as routes:
+            v_specs = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), adapted_vars)
+            lowered_fwd = jax.jit(adapter.model.apply).lower(v_specs, x_spec)
+            lowered_bwd = jax.jit(jax.value_and_grad(step_loss, argnums=(0, 1))).lower(v_specs, x_spec)
+            lowered_bwd.compile()
+        gated_routes = [r for r in routes if r.choice == "gated_mlp"]
+        assert gated_routes and all(r.kernel == "adapted_fused" and r.refusal is None
+                                    for r in gated_routes), gated_routes
+        fwd_calls = kernel_calls(lowered_fwd)
+        assert not [c for c in fwd_calls if c.kind == "rime" and "swiglu" in c.name], fwd_calls
+        assert any(c.kind == "rime" and c.name.split("__")[0] in ("gemm", "grouped_gmm")
+                   for c in fwd_calls), fwd_calls
+        if "experts.down_proj" not in modules:
+            assert not [c for c in kernel_calls(lowered_bwd) if c.kind == "rime" and "swiglu" in c.name]
+
+        with generation.assumed("sm103"):
+            fused_val, (fused_gv, fused_gx) = jax.value_and_grad(step_loss, argnums=(0, 1))(adapted_vars, x)
+        with generation.assumed("sm103"), generation.chosen(gated_mlp="apart", swiglu="xla"):
+            apart_val, (apart_gv, apart_gx) = jax.value_and_grad(step_loss, argnums=(0, 1))(adapted_vars, x)
+        assert_rows_near(np.asarray(fused_val, np.float32)[None], np.asarray(apart_val, np.float32)[None],
+                         f"shlora {modules} g={groups} loss", scaled=2e-2)
+        assert_rows_near(np.asarray(fused_gx, np.float32), np.asarray(apart_gx, np.float32),
+                         f"shlora {modules} g={groups} dx", scaled=2e-2)
+        for leaf_f, leaf_a in zip(jax.tree.leaves(fused_gv), jax.tree.leaves(apart_gv), strict=True):
+            assert_rows_near(np.asarray(leaf_f, np.float32), np.asarray(leaf_a, np.float32),
+                             f"shlora {modules} g={groups} dv", scaled=2e-2)
+        with generation.chosen(gated_mlp="fused"), pytest.raises(KernelRefused) as refused:
+            adapter.model.apply(adapted_vars, x)
+        assert refused.value.first.code == "unadapted"
+
+    _check_adapted_down_pricing()
+    _check_adapted_mixed_set(moe, base_vars, x, x_spec, cot, rng, device)
+    _check_adapted_refusals_and_remat(moe, base_vars, x_spec, device)
+    _check_tp_adapted_fusion()
+
+
+def _check_adapted_down_pricing():
+    """`down_adapted=True` prices the plain unhooked down GEMM that `_down_apart` actually runs through
+    `adapted_plan` / `priced(case)` under the active `kept_gated_product` remat policy (row 21612)."""
+    with generation.assumed("sm103"):
+        from dew.nn.gated_mlp import GATED_MLP, adapted_plan, grouped_case, priced as mlp_priced
+        from dew.nn.kernels import selection
+        from dew.nn.residuals import Residual, recomputing
+
+        case_plain = grouped_case(
+            jax.ShapeDtypeStruct((64, FEATURES), jnp.bfloat16),
+            (jax.ShapeDtypeStruct((4, FEATURES, HIDDEN), jnp.bfloat16),
+             jax.ShapeDtypeStruct((4, HIDDEN, FEATURES), jnp.bfloat16)),
+            None, ("swiglu", None), paired=True, down_prologue=True, whole=True,
+            group_sizes=jax.ShapeDtypeStruct((4,), jnp.int32), adapted=True,
+            adapter_b=(jax.ShapeDtypeStruct((16, HIDDEN), jnp.bfloat16), None, True),
+            down_adapted=False)
+        case_da = dataclasses.replace(case_plain, down_prologue=False, down_adapted=True)
+        with recomputing(()):
+            ret_plain, ret_da = adapted_plan(case_plain), adapted_plan(case_da)
+            assert mlp_priced(case_da) == "adapted_fused"
+            assert selection.select(GATED_MLP, case_da).kernel == "adapted_fused"
+        with recomputing((Residual.GATED_PRODUCT,)):
+            rec_plain, rec_da = adapted_plan(case_plain), adapted_plan(case_da)
+            assert mlp_priced(case_da) == "adapted_fused"
+            assert selection.select(GATED_MLP, case_da).kernel == "adapted_fused"
+        assert ret_plain is not None and ret_da is not None and rec_plain is not None and rec_da is not None
+        assert ret_plain.retained_hidden and ret_da.retained_hidden
+        assert not rec_plain.retained_hidden and not rec_da.retained_hidden
+        assert (ret_plain.fused_seconds is not None and ret_da.fused_seconds is not None
+                and ret_da.fused_seconds > ret_plain.fused_seconds)
+        assert (rec_plain.fused_seconds is not None and rec_da.fused_seconds is not None
+                and rec_da.fused_seconds > rec_plain.fused_seconds > ret_plain.fused_seconds)
+
+
+def _check_low_rank_f16_precision(linear_cls):
+    """`Dense(dtype=float32, precision=F16_F16_F16)` and BF16 input-adjoint under `F16_F16_F16` keep single
+    F16 accumulation (`1 + 2^-12 == 1`) in forward, meaning/JVP, and backward (row 21609)."""
+    from dew.lora import LoRA
+    from dew.nn.kernels import low_rank
+
+    dense_f16 = linear_cls(4, jnp.float32, jax.lax.DotAlgorithmPreset.F16_F16_F16)
+    x1 = jnp.asarray([[1.0, 1.0, 0.0, 0.0]], jnp.float32)
+    base_v = {"params": {"proj": {"kernel": jnp.zeros((4, 4), jnp.float32).at[0, 0].set(1.0)}}}
+    ad_f16 = LoRA(rank=1, alpha=1.0, modules=("proj",)).apply(dense_f16, base_v, key=0)
+    ad_v = {**ad_f16.variables, "params": {"proj": {
+        "lora_A": jnp.zeros((4, 1), jnp.float32).at[1, 0].set(1.0),
+        "lora_B": jnp.zeros((1, 4), jnp.float32).at[0, 0].set(2.0**-12),
+    }}}
+    with (jax.default_matmul_precision("F32_F32_F32"), generation.assumed("sm103"),
+          generation.chosen(low_rank="fused"), generation.routes() as rts_f16):
+        y_fused = jax.jit(ad_f16.model.apply)(ad_v, x1)
+        y_jvp, dy_jvp = jax.jit(lambda x_in: jax.jvp(
+            lambda z: ad_f16.model.apply(ad_v, z), (x_in,), (x_in,)))(x1)
+    assert any(r.choice == "low_rank" and r.kernel == "fused" for r in rts_f16), rts_f16
+    assert float(y_fused[0, 0]) == 1.0, float(y_fused[0, 0])
+    assert float(y_jvp[0, 0]) == 1.0 and float(dy_jvp[0, 0]) == 1.0, (float(y_jvp[0, 0]), float(dy_jvp[0, 0]))
+    # Base=1, adapter=2^-8+2^-12: single F16 sum rounds to BF16 midpoint (1+2^-8 -> even 1.0), whereas split
+    # wide FP32 sum rounds above midpoint to 1+2^-7 (1.0078125).
+    k_b = jnp.zeros((4, 4), jnp.bfloat16).at[0, 0].set(1.0)
+    a_b = jnp.zeros((4, 1), jnp.bfloat16).at[0, 0].set(2.0**-8 + 2.0**-12)
+    b_b = jnp.zeros((1, 4), jnp.bfloat16).at[0, 1].set(1.0)
+    x_b = jnp.zeros((1, 4), jnp.bfloat16)
+    ct_b = jnp.asarray([[1.0, 1.0, 0.0, 0.0]], jnp.bfloat16)
+    with generation.assumed("sm103"), generation.chosen(low_rank="fused"):
+        _, pull_b = jax.vjp(
+            lambda z: low_rank.low_rank(
+                z, k_b, a_b, b_b, 1.0, out_dtype=jnp.bfloat16,
+                precision=jax.lax.DotAlgorithmPreset.F16_F16_F16),
+            x_b)
+        (dx_b,) = jax.jit(pull_b)(ct_b)
+    assert float(dx_b[0, 0]) == 1.0, float(dx_b[0, 0])
+
+
+@pytest.mark.mesh(devices=2)
+def test_low_rank_f16_precision_and_explicit_tp_column_sharding():
+    """`low_rank` preserves single-accumulation declared dot arithmetic (`F16_F16_F16`, row 21609) and runs
+    per-shard base+rank GEMMs with co-located `plus_prior` on column-sharded Explicit TP (`Kernels(low_rank=
+    'fused')`, row 21610)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.distributed.placement import MeshSpec
+    from dew.lora import LoRA
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import low_rank
+    from dew.nn.kernels.lowered import kernel_calls
+
+    class _Linear(nn.Module):
+        features: int
+        dtype: object
+        precision: object = None
+
+        @nn.compact
+        def __call__(self, x_in):
+            return Dense(self.features, use_bias=False, dtype=self.dtype,
+                         precision=self.precision, name="proj")(x_in)
+
+    _check_low_rank_f16_precision(_Linear)
+
+    # Row 21610: BF16 LoRA Dense with column-sharded base+B on Explicit `MeshSpec(tensor=2)` runs fused
+    # per-shard on `sm103` (zero `KernelRefused`, zero all-gather) and matches 1-device forward + backward.
+    dense_bf = _Linear(256, jnp.bfloat16)
+    rng = np.random.default_rng(21610)
+    x_bf = jnp.asarray(rng.standard_normal((32, 128)) * 0.2, jnp.bfloat16)
+    ct_bf = jnp.asarray(rng.standard_normal((32, 256)), jnp.float32)
+    v_bf = nn.unbox(dense_bf.init(jax.random.key(0), x_bf))
+    ad_bf = LoRA(rank=16, alpha=16.0, modules=("proj",)).apply(dense_bf, v_bf, key=1)
+    ad_bf_v = {**ad_bf.variables, "params": {"proj": {
+        "lora_A": jnp.asarray(rng.standard_normal((128, 16)) * 0.1, jnp.bfloat16),
+        "lora_B": jnp.asarray(rng.standard_normal((16, 256)) * 0.1, jnp.bfloat16),
+    }}}
+    gpu_raw = MeshSpec(tensor=2).build(generation.compile_only_gpus("sm103", 2, 268 << 30))
+    tp_gpu = Mesh(gpu_raw.devices, gpu_raw.axis_names,
+                  axis_types=(AxisType.Explicit,) * len(gpu_raw.axis_names))
+    g_rep, g_col = NamedSharding(tp_gpu, P()), NamedSharding(tp_gpu, P(None, "tensor"))
+    v_gpu = {
+        "frozen": {"proj": {"kernel": jax.ShapeDtypeStruct((128, 256), jnp.bfloat16, sharding=g_col)}},
+        "params": {"proj": {
+            "lora_A": jax.ShapeDtypeStruct((128, 16), jnp.bfloat16, sharding=g_rep),
+            "lora_B": jax.ShapeDtypeStruct((16, 256), jnp.bfloat16, sharding=g_col),
+        }},
+    }
+    x_gpu = jax.ShapeDtypeStruct((32, 128), jnp.bfloat16, sharding=g_rep)
+    with (jax.set_mesh(tp_gpu), generation.assumed("sm103"), generation.chosen(low_rank="fused"),
+          generation.routes() as routes):
+        low_tp = jax.jit(ad_bf.model.apply).lower(v_gpu, x_gpu)
+    assert any(r.choice == "low_rank" and r.kernel == "fused" for r in routes), routes
+    gemm_calls = [c for c in kernel_calls(low_tp, unrun=True) if c.kind == "rime" and c.name == "gemm"]
+    assert len(gemm_calls) >= 2 and any("hook" in c.config for c in gemm_calls), gemm_calls
+    assert all(shape[-1] == 128 for c in gemm_calls for shape, _ in c.signature[1]), gemm_calls
+
+    cpu_raw = MeshSpec(tensor=2).build(jax.devices()[:2])
+    tp_cpu = Mesh(cpu_raw.devices, cpu_raw.axis_names,
+                  axis_types=(AxisType.Explicit,) * len(cpu_raw.axis_names))
+    c_rep, c_col = NamedSharding(tp_cpu, P()), NamedSharding(tp_cpu, P(None, "tensor"))
+
+    def loss_fn(p_in, k_in, x_in):
+        y = low_rank.low_rank(x_in, k_in, p_in["a"], p_in["b"], 1.0, out_dtype=jnp.bfloat16)
+        return jnp.sum(y.astype(jnp.float32) * ct_bf), y
+
+    p_ref = {"a": ad_bf_v["params"]["proj"]["lora_A"], "b": ad_bf_v["params"]["proj"]["lora_B"]}
+    k_ref = ad_bf_v["frozen"]["proj"]["kernel"]
+    (_, y_ref), g_ref = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1, 2), has_aux=True))(
+        p_ref, k_ref, x_bf)
+    p_tp = {"a": jax.device_put(p_ref["a"], c_rep), "b": jax.device_put(p_ref["b"], c_col)}
+    k_tp, x_tp = jax.device_put(k_ref, c_col), jax.device_put(x_bf, c_rep)
+    with jax.set_mesh(tp_cpu):
+        (_, y_tp), g_tp = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1, 2), has_aux=True))(
+            p_tp, k_tp, x_tp)
+    np.testing.assert_array_equal(np.asarray(y_tp), np.asarray(y_ref))
+    for gg, wg in zip(jax.tree.leaves(g_tp), jax.tree.leaves(g_ref), strict=True):
+        assert_rows_near(np.asarray(gg, np.float32), np.asarray(wg, np.float32),
+                         "tp_low_rank_grad", scaled=1e-2)
+
+
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm103"))
 def test_experts_gated_by_situ_run_fused_as_their_products_apart(generation_name):
     """A mixture whose experts SiTU gates (Kimi K3's, Inkling 2's) forms its gate, up and activation in one
