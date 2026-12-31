@@ -379,15 +379,8 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     if devices is not None and (build := _cache.rime_build(next(iter(devices)))) is not None:
         compiler_opts.append(("rime_pjrt", build))
     const_digests = _constant_fingerprints(lowered) if constants(lowered) else ()
-    return _rime.derive_program_binding_key(
-        text_digest(lowered),
-        in_tree_digest,
-        out_tree_digest,
-        arg_types,
-        untold_attrs,
-        compiler_opts,
-        const_digests,
-    )
+    return _rime.derive_program_binding_key(text_digest(lowered), in_tree_digest, out_tree_digest, arg_types,
+                                            untold_attrs, compiler_opts, const_digests)
 
 
 def _constant_fingerprints(lowered: jax.stages.Lowered) -> tuple[str, ...]:
@@ -685,7 +678,7 @@ class _Lowering:
     (`OuterProgram._kept`'s future), its lowering, its arguments, and the relowerings a spill made of it."""
 
     program: OuterProgram
-    key: tuple[Hashable, tuple]
+    key: tuple
     pending: Produced[_Kept | None]
     lowered: jax.stages.Lowered
     args: tuple
@@ -1290,7 +1283,7 @@ class OuterProgram:
             shapes = _Shapes(abstract, collected=collected is not None)
             enter = _carried_context()
             outputs, pending, joined = self._together(
-                together, (shapes, snapshot), args, kwargs, enter, collected)
+                together, self._reservation(shapes, snapshot), args, kwargs, enter, collected)
             values = shapes_of(outputs)
             if requested is not None or (collected is not None and joined is not None):
                 context = contextvars.copy_context()
@@ -1484,14 +1477,19 @@ class OuterProgram:
                     self._compiles.pop(key)
                     self._let_go(key)
 
+    def _reservation(self, key: Hashable, snapshot: tuple) -> tuple:
+        """A compile of `key` under `snapshot` as `_reserved` holds it: beside the answers now of the facts
+        its latest variant read (its refusals the snapshot's), so one traced under other answers is kept
+        beside it (`_kept_under`), a call answering as either did taking its own (`_holding`)."""
+        held = self._kept.get(key, ())
+        return key, snapshot, _facts.answered(held[0].checked[1]) if held else None
+
     def _kept_for(self, key: Hashable, args: tuple, kwargs: dict, snapshot: tuple) -> _Kept:
         """What a call of `key` under `snapshot` runs, compiled where nothing is (`compiled`) by the caller
         owning its reservation (`_reserved`), reserved with interrupts held: its compile let in, a failure
         there letting the reservation go, and its settling held whole (row 20854's review)."""
         while True:
-            # Beside its facts' answers now (refusals' the snapshot's): one traced under others is kept too.
-            held = self._kept.get(key, ())
-            reserved = key, snapshot, _facts.answered(held[0].checked[1]) if held else None
+            reserved = self._reservation(key, snapshot)
             with interrupts_held():
                 pending, owner = self._reserved(reserved)
                 if owner:
@@ -1538,7 +1536,7 @@ class OuterProgram:
         relowered.append((fresh, relowering, refused, reads))
         return relowering
 
-    def _together(self, together: _Batch, key: tuple[Hashable, tuple], args: tuple, kwargs: dict, enter,
+    def _together(self, together: _Batch, key: tuple, args: tuple, kwargs: dict, enter,
                   collected: _Collection | None = None):
         """Warm one executable per signature and set of trace facts. An earlier invocation still
         needs its own result if a later one observes different facts under the same signature."""
