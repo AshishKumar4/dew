@@ -270,22 +270,25 @@ def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
     assert decode_tile(sm, 2, 1024, heads, kv_heads, 128, 128, "float32", 0, softcap=False, sinks=False) == 2
 
 
-def test_a_gated_split_decode_gates_its_merge_in_f32_and_rounds_once():
+@pytest.mark.parametrize("rows", [1, 2], ids=["a row's gate", "a gate its rows share"])
+def test_a_gated_split_decode_gates_its_merge_in_f32_and_rounds_once(rows):
     """A bf16 decode step (one query of 16 heads over 4, a row's 1024 keys, 128 wide, by its key length)
     whose model gates its output (`activations.Gated` sigmoid of each head's values, as
-    `mixers.attention` hooks it), on a B300, whose plan splits the step: its merge carries the gate
-    (`rime.attention_decode_merge`'s `gate` attribute and operand, `attention._rime_gate`), gating in f32
-    before it rounds once, never a bf16 product past a bf16 merge; on par with the reference's gated call,
-    forward and back."""
+    `mixers.attention` hooks it; one row's, or one two rows share), on a B300, whose plan splits the step:
+    its merge carries the gate laid out to its rows (`rime.attention_decode_merge`'s `gate` attribute and
+    `[B, T, H, Dv]` operand, `attention._rime_gate`), gating in f32 before it rounds once, never a bf16
+    product past a bf16 merge; its span holds a statement of what it reads, shared, never traced afresh at
+    each call (`derivations.spans`); on par with the reference's gated call, forward and back."""
     from reference_error import with_gradients
     from test_contracts_attention import _composites
 
     from dew.nn.kernels.hooks import Hook, Kind, Side
     from dew.nn.mixers.attention import _gate_of
+    from dew.telemetry import derivations
 
-    lengths = jnp.asarray([1024], jnp.int32)
-    draw = normal_drawn(21402, (1, 1, 16, 128), (1, 1024, 4, 128), (1, 1024, 4, 128), (1, 1, 16, 128),
-                        (1, 1, 16, 128), dtype=jnp.bfloat16)
+    lengths = jnp.full((rows,), 1024, jnp.int32)
+    draw = normal_drawn(21402, (rows, 1, 16, 128), (rows, 1024, 4, 128), (rows, 1024, 4, 128),
+                        (1, 1, 16, 128), (rows, 1, 16, 128), dtype=jnp.bfloat16)
 
     def gated(query, key, value, gate, **named):
         hook = Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),))
@@ -293,10 +296,13 @@ def test_a_gated_split_decode_gates_its_merge_in_f32_and_rounds_once():
             return scaled_dot_product_attention(query, key, value, key_value_seq_lengths=lengths,
                                                 output_hook=hook, **named)
 
-    merged = [call for call in _composites(jax.make_jaxpr(gated)(*draw(0)[:4]), include_decode=True)
+    with derivations.scope():
+        program = jax.make_jaxpr(gated)(*draw(0)[:4])
+        assert derivations.spans() == {}
+    merged = [call for call in _composites(program, include_decode=True)
               if call["name"] == "rime.attention_decode_merge"]
     stated = [(call["gate"], call["inputs"][-1].shape) for call in merged]
-    assert stated == [("sigmoid", (1, 1, 16, 128))], merged
+    assert stated == [("sigmoid", (rows, 1, 16, 128))], merged
     reference = functools.partial(gated, implementation="reference")
     assert_as_exact(with_gradients(gated), with_gradients(reference), draw, "a gated split decode step",
                     seeds=8)

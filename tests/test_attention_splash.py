@@ -99,6 +99,88 @@ def test_the_flash_fallback_keeps_packed_documents_apart_by_their_segment_ids(dt
                      sunk="query" if call == "query sinks" else False)
 
 
+def _hidden_twice(dtype, length):
+    """Keys a left padding hides twice (the first 160, a whole first flash block: invalid, and their bias the
+    dtype's least), under causality: the queries before them see nothing."""
+    valid = np.broadcast_to(np.arange(length) >= 160, (1, length))
+    columns = jnp.where(jnp.asarray(valid)[:, None], 0.0, float(jnp.finfo(dtype).min)).astype(dtype)
+    bias = SeparableBias(jnp.zeros((1, 4, length), dtype), jnp.broadcast_to(columns, (1, 4, length)))
+    return {"causal": True, "key_valid": valid}, bias, 160
+
+
+def _hidden_by_bias(dtype, length, empty, *, by_row: bool):
+    """A bias alone hiding (-inf) the first `empty` queries' rows (`by_row`), or the first `empty` keys."""
+    hide = jnp.where(jnp.arange(length) < empty, -jnp.inf, 0.0).astype(dtype)
+    hide = jnp.broadcast_to(hide, (1, 4, length))
+    zeros = jnp.zeros((1, 4, length), dtype)
+    return SeparableBias(hide, zeros) if by_row else SeparableBias(zeros, hide)
+
+
+def _packed_beside_a_bias(dtype, length):
+    """Packed documents beside a separable bias, the queries padded past the call's to the kernel's blocks:
+    a padded query's first key block hidden whole, by the kernel's documents and the wrapper's padding."""
+    draw = jax.random.split(jax.random.key(5), 2)
+    bias = SeparableBias(*(0.5 * jax.random.normal(each, (1, 4, length), jnp.float32) for each in draw))
+    return {"causal": True, "segment_ids": packed_ids((100, 150), length=length)}, bias, 0
+
+
+HIDDEN_CALLS = {
+    "packed documents beside a bias": _packed_beside_a_bias,
+    "a left padding hidden twice": _hidden_twice,
+    "keys padded on the left by an additive mask": lambda dtype, length: (
+        {}, _hidden_by_bias(dtype, length, 160, by_row=False), 0),
+    "rows hidden by an additive mask": lambda dtype, length: (
+        {}, _hidden_by_bias(dtype, length, 10, by_row=True), 10),
+    "a causal query whose one key an additive mask hides": lambda dtype, length: (
+        {"causal": True}, _hidden_by_bias(dtype, length, 1, by_row=False), 1),
+}
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+@pytest.mark.parametrize("call", HIDDEN_CALLS)
+def test_the_flash_fallback_hides_what_its_mask_or_bias_hides_and_stays_finite(call, dtype):
+    """Rows 20942/20943: the flash fallback, interpreted off a TPU, where a whole first key block is hidden
+    (by the kernel's documents and the wrapper's padding, by a mask and a bias at the dtype's least together,
+    or by a bias at -inf alone) is finite through every gradient, taken outside a jit given the call's ids and
+    validity; a query left no key reads zeros, and its cotangent reaches no key's gradient."""
+    length = 300
+    structure, bias, empty = HIDDEN_CALLS[call](dtype, length)
+    operands = qkv((1, length, 4, 128), dtype, seed=3)
+    cotangent = jax.random.normal(jax.random.key(4), (1, length, 4, 128), dtype)
+
+    # The call jitted with its ids and validity as its arguments, its gradient taken outside the jit: the
+    # flash fallback's forward is staged past the jit's trace.
+    flags = {name: given for name, given in structure.items() if isinstance(given, bool)}
+    jitted = jax.jit(lambda query, key, value, arrays: scaled_dot_product_attention(
+        query, key, value, implementation="tpu", bias=bias, **flags, **arrays))
+    arrays = {name: jnp.asarray(given) for name, given in structure.items() if name not in flags}
+
+    def run(query, key, value):
+        return jitted(query, key, value, arrays)
+
+    out, pull = jax.vjp(run, *operands)
+    grads, alone = pull(cotangent), pull(cotangent.at[:, :empty].set(0))
+    for each in (out, *grads):
+        assert np.isfinite(np.asarray(each, np.float32)).all()
+    assert not np.asarray(out[:, :empty], np.float32).any()
+    for each, live in zip(grads, alone, strict=True):
+        np.testing.assert_array_equal(np.asarray(each, np.float32), np.asarray(live, np.float32))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+@pytest.mark.parametrize("level", [0.0, -1.0e4])
+def test_the_flash_fallback_reads_the_one_key_its_mask_leaves_under_a_constant_bias(level, dtype):
+    """A query whose mask leaves it its own key alone, its bias constant along its keys (`level`, no change
+    to its weights), reads that key's value exactly: the mask's hidden keys stay below every visible one."""
+    length = 128
+    value = jax.random.normal(jax.random.key(7), (1, length, 4, 128), dtype)
+    zeros = jnp.zeros((1, length, 4, 128), dtype)
+    bias = SeparableBias(jnp.full((1, 4, length), level, dtype), jnp.zeros((1, 4, length), dtype))
+    out = scaled_dot_product_attention(zeros, zeros, value, implementation="tpu", bias=bias,
+                                       mask=jnp.eye(length, dtype=bool)[None, None])
+    np.testing.assert_array_equal(np.asarray(out, np.float32), np.asarray(value, np.float32))
+
+
 @on_tpu
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 @pytest.mark.parametrize("case", ORACLE_CASES)

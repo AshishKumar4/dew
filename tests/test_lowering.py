@@ -95,6 +95,32 @@ def test_a_programs_exchanges_are_each_of_its_collectives_once_each_priced_on_it
         (8.0, math.inf), (0.0, 0.0))
 
 
+@pytest.mark.mesh(devices=2)
+def test_an_update_prices_every_programs_exchanges_at_the_calls_a_batch_makes_of_it():
+    """A step over two devices whose microbatch gathers a sharded weight and whose commit sums what it took
+    over both, a batch calling the one twice and the other once (`repricing.scheduled`): its update as staged
+    (`repricing.staged`) holds the commit's all-reduce beside the microbatch's gather, each at its runs a
+    microbatch, the commit's half of one (row 21446: what the microbatch's program alone exchanges was
+    priced, a commit's sums none)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.training.repricing import staged
+
+    mesh = jax.make_mesh((2,), ("x",), devices=jax.devices()[:2])
+    rows = NamedSharding(mesh, P("x"))
+    microbatch = jax.jit(jax.shard_map(lambda w, x: x @ jax.lax.all_gather(w, "x", tiled=True), mesh=mesh,
+                                       in_specs=(P("x"), P("x")), out_specs=P("x"))).lower(
+        jax.ShapeDtypeStruct((8, 16), jnp.float32, sharding=rows),
+        jax.ShapeDtypeStruct((8, 8), jnp.float32, sharding=rows)).compile()
+    commit = jax.jit(jax.shard_map(lambda summed: jax.lax.psum(summed, "x"), mesh=mesh, in_specs=P("x"),
+                                   out_specs=P())).lower(
+        jax.ShapeDtypeStruct((8, 16), jnp.float32, sharding=rows)).compile()
+    update = staged([(microbatch, 2.0), (commit, 1.0)], gpu_target("sm90"), mesh)
+    assert update is not None
+    assert sorted((each.kind, each.runs) for each, _ in update.crossings) == [
+        ("all-gather", (1.0, 1.0)), ("all-reduce", (0.5, 0.5))], update.crossings
+
+
 def test_a_count_whose_read_failed_is_let_go_alone_and_a_traffic_asked_apart_lives_on():
     """A program whose first read of its module fails, as a plugin's can, while its count reads it, and a
     reprice asks its traffic meanwhile, read apart (`instrumentation.traffic`): the count fails and is let

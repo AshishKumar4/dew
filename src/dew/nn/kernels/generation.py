@@ -25,7 +25,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from dew import _cache, _keys
-from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
+from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, cuda_platform, is_gpu
 from dew._records import scoped
 from dew.nn.kernels.targets import (
     TARGETS,
@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from dew.nn.numerics import Numerics
 
     from .selection import Refusal
+    from .tuning import Observed
 
 _log = logging.getLogger(__name__)
 
@@ -585,7 +586,8 @@ def compile_only_gpus(generation: str, count: int = 1, memory: int | None = None
     stated = built_target(generation, multiprocessors).multiprocessors
     if count % hosts:
         raise ValueError(f"{count} GPUs are no whole count on each of {hosts} hosts")
-    devices = _compile_only_gpus(generation, count, memory, stated, held, device_kind, hosts, platform)
+    devices = _compile_only_gpus(generation, count, memory, stated, held, device_kind, hosts,
+                                 cuda_platform(platform))
     if memory is not None:
         STATED_GPUS.update(dict.fromkeys(devices, StatedGpu(memory, held)))
     return devices
@@ -864,7 +866,7 @@ def routes(*, alone: bool = False) -> Iterator[list[Route]]:
                 _diagnose(found)
     finally:
         # Its collection, which a cached trace's key keeps past the block, holds none of its routes
-        # (`tuning.seen`'s).
+        # (`seen`'s).
         collected.found = []
 
 
@@ -901,6 +903,44 @@ def reported(found: Sequence[Route]) -> None:
     took where its program is written."""
     for each in found:
         published(each)
+
+
+class Seen(list["Observed"]):
+    """The launches traced under `seen`, each as it was observed (`tuning.Observed`), in the order they
+    traced."""
+
+
+class _Seen:
+    """The launches a lowering traced under `seen` (`Seen`); hashed by identity, as
+    `dew._cache.KERNEL_SEEN` keys on it."""
+
+    def __init__(self) -> None:
+        self.found = Seen()
+
+
+@contextlib.contextmanager
+def seen() -> Iterator[Seen]:
+    """Each kernel launch traced within whose config is read from picks, as `tuning.Observed` (its op, keyed
+    arguments, the config it took and where), recorded as it traces: a fresh collection each time, so a
+    trace cached before traces again."""
+    collected = _Seen()
+    try:
+        with _cache.KERNEL_SEEN(collected):
+            yield collected.found
+    finally:
+        # The collection a cached trace's key keeps past the block (JAX's, which keys every trace under it,
+        # a library function's too, for as long as that function lives) holds none of its launches: their
+        # ops and bound arguments, held otherwise for the process.
+        collected.found = Seen()
+
+
+def noted(found: Seen) -> None:
+    """Record `found`, the launches a trace took under `seen` and their configs (`tuning.Observed`), into the
+    collection open in this context, as its launches did as they traced: a held, reused trace
+    (a marked span's jit) records the launches it holds where its program is written.
+    None where no collection is open."""
+    if (collected := _cache.KERNEL_SEEN.value) is not None:
+        collected.found.extend(found)
 
 
 def _site() -> str:

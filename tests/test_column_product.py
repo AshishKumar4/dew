@@ -17,8 +17,8 @@ from low_precision_support import nvfp4
 from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, column_product
 from dew.nn.kernels.formats import Bf16Window, TernaryWeights
 from dew.nn.kernels.generation import run_precision
-from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
-from dew.quantization import QUANTIZATION, Quantization, quantize_for_serving
+from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused, projection_role
+from dew.quantization import QUANTIZATION, InputQuantization, Quantization, quantize_for_serving
 from dew.telemetry.instrumentation import hlo_flops
 
 SPANS = ((5, 70), (130, 161))
@@ -171,10 +171,13 @@ class _Reads(nn.Module):
     group's member reads them (`joined.members_apart`)."""
 
     spans: tuple[tuple[int, int], ...] | None = None
+    features: int = 96
+    dtype: jnp.dtype | None = None
+    use_bias: bool = True
 
     @nn.compact
     def __call__(self, rows):
-        layer = Dense(96, name="proj")
+        layer = Dense(self.features, self.use_bias, self.dtype, name="proj")
         if self.spans is None:
             return layer(rows)
         return column_product(layer, rows, self.spans)
@@ -188,7 +191,7 @@ SERVED_SPANS = ((8, 40), (64, 96))
 def test_a_served_quantized_layers_columns_read_apart_are_its_calls_columns(weight_only):
     """A layer served under post-training quantization (`quantize_for_serving`: its kernel stored int8 a
     column at a time, its activations quantized a row at a time where the rule asks) reads its columns apart
-    in its own scope (`Dense.owned_columns`): each span's columns of its stored kernel, scales and all
+    in its own scope (`Dense.read_columns`): each span's columns of its stored kernel, scales and all
     (`quantization.kernel_columns`), multiplied by its rule's product, its bias's columns added: those
     columns of its whole served call, bit for bit. Under quantized training the rule finds its weight by its
     parameter (a column of it is none) and the call stays whole (None)."""
@@ -204,3 +207,55 @@ def test_a_served_quantized_layers_columns_read_apart_are_its_calls_columns(weig
     assert spec.apply(_Reads(SERVED_SPANS)).apply(variables, rows) is None
 
 
+@pytest.mark.parametrize("packed", [False, True], ids=["dense", "window decoded"])
+def test_a_layer_its_rounded_model_leaves_alone_reads_its_columns_as_its_call_answers(packed):
+    """In a model whose source rounds another Linear's inputs (`InputQuantization`), a layer it leaves alone
+    reads its columns apart as its whole call answers, whatever the read's own widths are to the run's
+    recipe: 256 columns, which the recipe takes, are refused though 8 of them hold no whole block; 200, which
+    it leaves, multiply as the call's though 128 of them are whole blocks, bit for bit (a unit row each,
+    every sum one product)."""
+    recipe = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4"))
+    record = InputQuantization(sites=(("another", "fp8_rows"),), rows="fp8_128")
+    rows = jnp.eye(256, dtype=jnp.float32)
+
+    def call(features, spans=None):
+        weights = np.random.default_rng(features).integers(-8, 9, size=(256, features)).astype(np.float32)
+        held = {"bias": jnp.arange(features, dtype=jnp.float32)}
+        kernel = ({"params": {"proj": held}, QUANTIZATION: {"proj": {
+            "kernel": Bf16Window.of(np.asarray(weights, jnp.bfloat16))}}} if packed else
+                  {"params": {"proj": {**held, "kernel": jnp.asarray(weights)}}})
+        with run_precision(recipe), projection_role("mixer"):
+            return record.apply(_Reads(spans, features, jnp.float32)).apply(kernel, rows)
+
+    for spans in (None, ((0, 8),)):
+        with pytest.raises(RecipeRefused):
+            call(256, spans)
+    apart = call(200, ((0, 128),))
+    assert apart is not None
+    np.testing.assert_array_equal(np.asarray(apart), np.asarray(call(200))[:, :128])
+
+
+@pytest.mark.parametrize("scaling", ["current", "delayed"])
+def test_a_layer_a_direct_provider_leaves_alone_reads_its_recipes_columns(scaling):
+    """In a model Qwix quantizes directly, by a rule over another layer, a Dense the run's NVFP4 recipe takes
+    reads its columns on the recipe's blocks by the recipe's product of them, at the whole kernel's scale and
+    its amax history's: its whole call's columns, bit for bit, its rows' largest magnitude recorded once as
+    the call records it, its compiled program narrower."""
+    qwix = pytest.importorskip("qwix")
+    numerics, _, variables, rows = _recipe_call("nvfp4", scaling)
+    held = {name: {"proj": tree} for name, tree in variables.items()}
+    provider = qwix.QtProvider([qwix.QtRule(module_path="another", weight_qtype=jnp.int8)])
+
+    def fn(spans):
+        model = qwix.quantize_model(_Reads(spans, 384, jnp.bfloat16, use_bias=False), provider)
+        return jax.jit(lambda held, rows: model.apply(held, rows, mutable=[NVFP4_AMAX]))
+
+    with run_precision(numerics), projection_role("mixer"):
+        (apart, sown), (whole, recorded) = (fn(spans)(held, rows) for spans in (ON_BLOCKS, None))
+        counted = [hlo_flops(fn(spans).lower(held, rows).compile()).hardware for spans in (ON_BLOCKS, None)]
+    np.testing.assert_array_equal(np.asarray(apart, np.float32).view(np.uint32),
+                                  _columns(np.asarray(whole, np.float32), ON_BLOCKS).view(np.uint32))
+    records = [[np.asarray(leaf) for leaf in jax.tree.leaves(tree)] for tree in (sown, recorded)]
+    assert len(records[0]) == len(records[1]) == (scaling == "delayed")
+    np.testing.assert_array_equal(*records)
+    assert counted[0] < counted[1], counted

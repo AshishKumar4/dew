@@ -240,7 +240,7 @@ def verdict(sm: str, asked, launch: Callable, *operands) -> str | None:
 
 
 _GENERATION_MOD = None
-_OPTIONS_TUNING_MODS = None
+_OPTIONS_VALUES_MODS = None
 _ROWS_DISPATCH_MOD = None
 _DERIV_DEPS = None
 _WORK_ATTRS = None
@@ -257,13 +257,13 @@ def _generation_mod():
     return _GENERATION_MOD
 
 
-def _options_tuning():
-    global _OPTIONS_TUNING_MODS
-    if _OPTIONS_TUNING_MODS is None:
-        from dew.nn.kernels import options, tuning
+def _options_values():
+    global _OPTIONS_VALUES_MODS
+    if _OPTIONS_VALUES_MODS is None:
+        from dew.nn.kernels import options, value_json
 
-        _OPTIONS_TUNING_MODS = (options, tuning)
-    return _OPTIONS_TUNING_MODS
+        _OPTIONS_VALUES_MODS = (options, value_json)
+    return _OPTIONS_VALUES_MODS
 
 
 def _rows_dispatch():
@@ -357,14 +357,14 @@ takes their ids."""
 def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
     """The key of Rime's planner's verdict on a call (`verdict`): its target `sm`, the context a trace reads
     (`options.trace_context`, a launch's: the GPU assumed, the mesh, the run's numerics among it), and what
-    the planner traces of the call (`asked`) as a hook's trace is keyed (`tuning.held_key`: a field hook by
-    its fields), each array in it by its type (a tracer's, its placement among it), an abstract value by its
-    shape, dtype and weak type alone however it is stated (a struct, a tracer's aval: one call probed under
-    both asks once), each scalar as it is, a function by what it computes (its code, its defaults and what it
-    closes over, each keyed so: a launch a call builds anew, closing over its statics, keyed alike for every
-    call alike), a partial by its function and arguments, a dataclass by its fields' keys, and any other leaf
-    by its identity; the objects keyed by identity returned apart."""
-    options, tuning = _options_tuning()
+    the planner traces of the call (`asked`) as a hook's trace is keyed (`value_json.held_key`: a field hook
+    by its fields), each array in it by its type (a tracer's, its placement among it), an abstract value by
+    its shape, dtype and weak type alone however it is stated (a struct, a tracer's aval: one call probed
+    under both asks once), each scalar as it is, a function by what it computes (its code, its defaults and
+    what it closes over, each keyed so: a launch a call builds anew, closing over its statics, keyed alike for
+    every call alike), a partial by its function and arguments, a dataclass by its fields' keys, and any other
+    leaf by its identity; the objects keyed by identity returned apart."""
+    options, value_json = _options_values()
 
     held: list = []
     parted: dict[int, Hashable | None] = {}
@@ -406,7 +406,7 @@ def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
         held.append(leaf)
         return "held", id(leaf)
 
-    keyed = tuning.held_key(jax.tree.map(abstract, asked), held)
+    keyed = value_json.held_key(jax.tree.map(abstract, asked), held)
     return (sm, options.trace_context(launch=True), keyed), tuple(held)
 
 

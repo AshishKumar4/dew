@@ -345,7 +345,6 @@ def test_a_gated_mlps_training_step_takes_its_gate_and_up_side_by_side_its_kerne
     input gradient one chained launch over both kernels where they lie, and no value of the step the two
     kernels stacked, nor their gradient unstacked from one (a B200's step at Qwen3.5-4B's widths spent 0.51
     ms unstacking it, beside 0.26 ms summing apart's input gradients); named apart, no chained launch."""
-    from dew.nn.kernels import tuning
     from dew.nn.programs import equations as every_equation
 
     layer = _gated_mlp()
@@ -355,7 +354,7 @@ def test_a_gated_mlps_training_step_takes_its_gate_and_up_side_by_side_its_kerne
 
     def step(*named):
         with (generation.assumed(target), generation.chosen(gated_mlp="apart", **dict(named)),
-              generation.routes() as routes, tuning.seen() as launches):
+              generation.routes() as routes, generation.seen() as launches):
             program = jax.make_jaxpr(_training_step(layer))(params, x)
         shapes = {tuple(getattr(var.aval, "shape", ())) for equation in every_equation(program.jaxpr)
                   for var in equation.outvars}

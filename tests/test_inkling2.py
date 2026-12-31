@@ -256,7 +256,7 @@ def test_its_expert_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_p
     for name in (scale.removesuffix('_scale') for scale in release if scale.endswith('_weight_scale')):
         kernels = 2 if name.endswith('w13_weight') else 1
         expected[formats.NvFp4 if name + '_amax' in release else formats.MxFp8Bank] += kernels
-    assert set(expected) == set(formats.PACKED_BANKS)
+    assert set(expected) == {formats.NvFp4, formats.MxFp8Bank}
     assert collections.Counter(type(bank) for bank in held.values()) == expected
     assert set(shapes) == set(held)
     assert not set(held) & set(flatten_dict(dict(packed.variables['params'])))

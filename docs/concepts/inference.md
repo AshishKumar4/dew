@@ -155,6 +155,8 @@ Some quantized releases declare that each product's inputs are quantized too, at
 
 Only weights the release stores quantized read rounded inputs. A layer it lists as unconverted, a config with no activation scheme and ModelOpt's `W4A16_NVFP4` leave their inputs as they are. DeepSeek V4's fp4 experts do too, because its config states a scheme for its FP8 weights alone. Each product sums in fp32 and rounds once. Rounding takes extra work in every product. DeepSeek V3's form costs the most, because bfloat16 does not hold a code times an fp32 scale: Dew multiplies each value in two bfloat16 parts, twice the rows of the plain product.
 
+`packed_weights=True` serves an FP8 release as the codes it stores. Each product then multiplies FP8 codes by FP8 codes and scales the fp32 sum of each 128 inputs, as vLLM's does, and the weights take half of bfloat16's memory. A load without it rounds each decoded weight to bfloat16, so its logits differ from the packed load's by that rounding. It packs a weight only where its inputs are rounded, so a load with `unrounded_inputs=True` keeps the weights in bfloat16. `save` writes back every byte you did not change.
+
 `unrounded_inputs=True` loads such a release on its quantized weights alone, which is how transformers computes one on a CPU:
 
 ```python
@@ -165,7 +167,7 @@ from dew.interop import Pretrained
 source = Pretrained.load("Qwen/Qwen3-0.6B-FP8", dtype=jnp.bfloat16, unrounded_inputs=True)
 ```
 
-`save` writes a config that says what the model computes, so a source loaded this way saves without its activation scheme. A ModelOpt or compressed-tensors source that stores calibrated input scales loads without them too, and `save` refuses it, because its format has no way to say so. A run states the option as `--source.unrounded-inputs true`.
+`save` writes a config that says what the model computes, so a source loaded this way saves without its activation scheme. An NVFP4 source that stores calibrated input scales loads without them too, and saves as the same weights with no input scales: `W4A16_NVFP4` for ModelOpt, no `input_activations` for compressed-tensors. ModelOpt's `FP8` has no way to say so, and `save` refuses it. A run states the option as `--source.unrounded-inputs true`.
 
 ## Placement
 

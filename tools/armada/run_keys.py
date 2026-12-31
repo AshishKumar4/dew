@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -45,11 +46,11 @@ session, records, followed, digests, grading, costs, cuts, rows = (
     loaded(HERE / f"{name}.py")
     for name in ("session", "records", "followed", "digests", "grading", "costs", "cuts", "rows"))
 invocation = session.invocation
-(store, record_key, green_key, main_key, Unread, UNREAD, epoch, begun, recorded, written,
+(store, record_key, green_key, main_key, Unread, UNREAD, epoch, begun, recorded, written, newest,
  red_key, revoked) = (
     records.store, records.record_key, records.green_key, records.main_key,
     records.Unread, records.UNREAD, records.epoch, records.begun, records.recorded, records.written,
-    records.red_key, records.revoked)
+    records.newest, records.red_key, records.revoked)
 parsed_row, cut_of, units = rows.parsed_row, rows.cut_of, digests.units
 
 
@@ -869,19 +870,19 @@ def _installed(venv: Path) -> dict[str, list[str]]:
 def record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
            opened: set[str] | None = None, changed: Collection[str] = (),
            began_in: Mapping[str, str | None] | None = None, until: float | None = None, *, reds: Reds,
-           held_class: str | None = None) -> None:
+           ended: float, held_class: str | None = None) -> None:
     """`_record`, its rows' keys made on this commit's table of module units where one is kept, the table
     kept again where they digested more (`digest_table`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         if os.environ.get(RAN):
             left_ran(python, rows, log, common, opened, changed,
-                     device_class(network) if held_class is None else held_class)
+                     device_class(network) if held_class is None else held_class, ended)
         return
     kept = digest_table(token, until)
     try:
         _record(python, rows, log, common, network, opened, changed, began_in, until, token=token, reds=reds,
-                held_class=held_class)
+                ended=ended, held_class=held_class)
     finally:
         kept()
 
@@ -892,9 +893,9 @@ leaves what each green row of it ran on (`left_ran`)."""
 
 
 def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[str] | None,
-             changed: Collection[str], held: str) -> None:
-    """Leave in `RAN`, a file a row, what each green row's run read, by which a task of this commit that holds
-    the cache's token records it (`keep`): each input its key would name, what this host finds of those no
+             changed: Collection[str], held: str, ended: float) -> None:
+    """Leave in `RAN`, a file a row, what each green row's run read, and when it `ended`, by which a task of
+    this commit that holds the cache's token records it (`keep`): each input its key would name, what this host finds of those no
     other can (`HOSTS`), and of the rest a digest a kind (`beside_code`), as a run on other packages or files
     than that task's is no plan's to reuse: with every input's own, a train's 571 rows came to 65 MB. Its
     peak is left out, as it is the runner's whole, other tasks' beside it. It is a run of class `held`
@@ -919,7 +920,8 @@ def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[
         into.mkdir(parents=True, exist_ok=True)
         part = into / f"{hashlib.sha256(row_['name'].encode()).hexdigest()[:16]}.part"
         part.write_text(json.dumps(
-            {"python": python, "common": common, "class": held, "ran": run.ran, "drew": run.drew,
+            {"python": python, "common": common, "class": held, "at": ended, "ran": run.ran,
+             "drew": run.drew,
              "row": {field: value for field, value in row_.items() if field not in ("peak", "peak_scope")},
              **beside(file, run.ran["depends"], reading)}))
         part.replace(part.with_suffix(".json"))
@@ -990,7 +992,8 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequenc
             return "no epoch of its own"
         if getattr(current, "at", 0.0) > since:  # One begun here just now is a bare name.
             return "an epoch begun since its plan"
-        _, green = recorded_run(python, row_, run, key, each["class"], common, current, token, None)
+        _, green = recorded_run(python, row_, run, key, each["class"], common, current, token, None,
+                                at=each["at"])
         if green and (commit := head_commit()):
             # Whatever run of the row a later tree records, a plan on this commit finds this one by it.
             named = main_key(commit, python, row_["name"], each["class"])
@@ -1005,15 +1008,16 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequenc
 
 
 def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: str, common: str,
-                 current: str | None, token: str, until: float | None) -> tuple[bytes, bool]:
-    """Row `row_`'s record of its `run` on class `held`, in epoch `current`, written where its key, its last
-    run's and its shared inputs' are read (`write_result`), and its key by itself for a green: its body, and
-    whether the store took it."""
+                 current: str | None, token: str, until: float | None, *, at: float) -> tuple[bytes, bool]:
+    """Row `row_`'s record of its `run`, which ended `at`, on class `held`, in epoch `current`, written where
+    its key, its last run's and its shared inputs' are read (`write_result`), and its key by itself for a
+    green: its body, and whether the store took it. A run published by another than its task (`keep`) keeps
+    its own time, by which the plan tells the latest (`stopped_sites`)."""
     ran, parts, green = run.ran, run.parts, row_["exitCode"] == 0
     stated = (run.why or None) if key is None and green else None
     # A pending outbox revocation belongs to this execution, not to a reusable stored row.
     kept_row = {k: v for k, v in row_.items() if k != "pending_revocations"}
-    body = json.dumps({"key": key, "why": stated,
+    body = json.dumps({"key": key, "why": stated, "at": at,
                        "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
                        "parts": run.digests, **({"drew": run.drew} if run.drew else {}),
                        **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
@@ -1024,11 +1028,11 @@ def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: 
                        "gpu_arena": ran.get("arena") if green else None,
                        "epoch": current}).encode()
     ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
-    kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, until)
+    kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, at, until)
     if kept_green and key is not None:
         # Its key alone: the green itself is read where every green is (`green_key`), validated there.
-        written(records.last_green_key(python, row_["name"], held, common), token,
-                json.dumps({"key": key}).encode(), until=until)
+        newest(records.last_green_key(python, row_["name"], held, common), token,
+               json.dumps({"key": key, "at": at}).encode(), at, until)
     return body, kept_green
 
 
@@ -1049,9 +1053,9 @@ outside `invocation.WHOLE_HARNESS` so updating them never forces a shared result
 
 def _record(python: str, rows: list[dict], log: Path, common: str, network: bool, opened: set[str] | None,
             changed: Collection[str], began_in: Mapping[str, str | None] | None, until: float | None, *,
-            token: str, reds: Reds, held_class: str | None) -> None:
-    """Keep each row a task ran with the files its tests executed and read, every data file the task's
-    processes opened (`opened`, the task's watch: None where it was blind, and no row keeps a key), where
+            token: str, reds: Reds, ended: float, held_class: str | None) -> None:
+    """Keep each row a task ran, whose pytest ended at `ended`, with the files its tests executed and read,
+    every data file the task's processes opened (`opened`, the task's watch: None where it was blind, and no row keeps a key), where
     they read the backend and its peak memory on a GPU and its children's pools: `gpu_tier` reads the
     reads, `gpu_needs` the memory. A green row keeps its key too, which `reused` reads it back by; a red
     row has none, so a later run never reuses an earlier green row of its file; nor has one that read a file
@@ -1066,10 +1070,10 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     (`sealed`) and kept by its epochs (`kept_evidence`), before any other record is made."""
     held = device_class(network) if held_class is None else held_class
     # Before any input is read: one a red cannot read never leaves an earlier green standing.
-    ended = [revokers(python, row_, *reds[row_["name"]], common, token) if row_["exitCode"] != 0 else {}
-             for row_ in rows]
+    rotated = [revokers(python, row_, *reds[row_["name"]], common, token) if row_["exitCode"] != 0 else {}
+               for row_ in rows]
     unrevoked = [f"{reds[row_['name']][0]} on {each}" for row_, began in
-                 zip(rows, ended, strict=True) for each, name in began.items() if name == UNREAD]
+                 zip(rows, rotated, strict=True) for each, name in began.items() if name == UNREAD]
     executed = followed.recorded(log, installed(python), MIRRORED)
     if opened is not None:
         recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
@@ -1081,10 +1085,10 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         place, names = reds[row_["name"]]
         runs[row_["name"]] = run_of(python, row_, place, executed, opened, changed)
         sealed(python, runs[row_["name"]], names)
-    for row_, began in zip(rows, ended, strict=True):
+    for row_, began in zip(rows, rotated, strict=True):
         if row_["name"] in runs:
             kept_evidence(python, runs[row_["name"]], began, token, until)
-    for row_, began in zip(rows, ended, strict=True):
+    for row_, began in zip(rows, rotated, strict=True):
         run = runs.get(row_["name"]) or run_of(python, row_, row_["name"], executed, opened, changed)
         # A test node's row (`file::test`) keeps its file's record, the one its process's log holds.
         file = grading.owning(parsed_row(row_["name"])[1])
@@ -1106,7 +1110,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             current = None
         elif (current := epoch_ran_in(python, row_["name"], held, common, token, began_in, until)) is None:
             continue
-        body, kept_green = recorded_run(python, row_, run, key, held, common, current, token, until)
+        body, kept_green = recorded_run(python, row_, run, key, held, common, current, token, until, at=ended)
         if key is not None and current not in (None, UNREAD):
             result_pointer(row_, held, key, retry=None if kept_green else body)
     if unrevoked:
@@ -1230,11 +1234,12 @@ def epoch_ran_in(python: str, row_name: str, held: str, common: str, token: str,
 
 
 def write_result(python: str, place: str, held: str, common: str, ran_on: str | None, token: str,
-                 body: bytes, until: float | None) -> bool:
-    """Update the shared-input and last-run records before publishing the exact key a main pointer may name."""
-    if not written(record_key(python, place, held, common), token, body, until=until):
+                 body: bytes, at: float, until: float | None) -> bool:
+    """Update the shared-input and last-run records, where no run that ended after `at` holds them (`newest`),
+    before publishing the exact key a main pointer may name, which is this run's whatever ended since."""
+    if not newest(record_key(python, place, held, common), token, body, at, until):
         return False
-    written(record_key(python, place, held), token, body, until=until)
+    newest(record_key(python, place, held), token, body, at, until)
     return ran_on is not None and written(green_key(python, place, held, ran_on), token, body, until=until)
 
 

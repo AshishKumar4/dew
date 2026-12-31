@@ -1,6 +1,7 @@
 """Worker reports and cleanup survive failed starts, failed exits and timeouts; a worker forked from a fork
 server runs as a fresh interpreter does."""
 
+import contextlib
 import errno
 import json
 import os
@@ -8,15 +9,21 @@ import select
 import signal
 import subprocess
 import sys
+import threading
 import time
+import traceback
+from collections.abc import Callable
 from pathlib import Path
 
+import process_support
 import pytest
 from process_support import (
     REPO_ROOT,
     ProcessGroup,
     Stuck,
+    an_interrupt_at,
     drained,
+    interrupted_wait,
     output,
     run_pool,
     run_pools,
@@ -336,3 +343,150 @@ def test_terminating_a_forked_worker_kills_what_it_started(tmp_path):
         descendant = int(drained(process).line(0, timeout=300))
         terminate([process])
     assert process.returncode == -signal.SIGKILL and gone_within(descendant, 30)
+
+
+def _light() -> None:
+    """A call that makes none."""
+
+
+def _heavy(then=_light):
+    """More calls than a sweep's profile runs through before it rests, on both sides of `then()`."""
+    for _ in range(50):
+        _light()
+    made = then()
+    for _ in range(50):
+        _light()
+    return made
+
+
+def _missing() -> None:
+    raise LookupError
+
+
+@contextlib.contextmanager
+def _entered():
+    """Heavy as it opens and as it closes, on a failure of its block too."""
+    _heavy()
+    try:
+        yield
+    finally:
+        _heavy()
+
+
+def _each():
+    """Heavy before each value it yields."""
+    for value in range(2):
+        _heavy()
+        yield value
+
+
+def _swept_within() -> None:
+    """The other swept function, which a heavy call of the first makes."""
+    _light()
+    _heavy()
+    for _ in range(2):
+        _light()
+
+
+def _swept(profiled: list[bool]) -> None:
+    """Calls that end in each way a call can, each making many of its own, `profiled` noting whether a
+    profile ran deep in one."""
+    _heavy(lambda: profiled.append(sys.getprofile() is not None))
+    _heavy(_swept_within)
+    with contextlib.suppress(LookupError):
+        _heavy(_missing)
+    with contextlib.suppress(LookupError), _entered():
+        _missing()
+    for _ in _each():
+        _light()
+    sorted((2, 1), key=lambda value: _heavy(lambda: value))
+    _light()
+
+
+def test_an_interrupt_sweep_lands_alike_however_soon_its_profile_rests(monkeypatch):
+    """A sweep whose profile rests within a call that makes many (`an_interrupt_at`) lands at the points one
+    that never rests does, each interrupt raised through the same lines: past a call that returned, raised or
+    yielded, between a builtin's two calls back, as a block opens and closes, and in a swept function a heavy
+    call makes. A rest no end of its call woke would leave the points past it unswept and the sweep green."""
+    def landings(rested_after: int) -> tuple[list, set[bool]]:
+        monkeypatch.setattr(process_support, "RESTED_AFTER", rested_after)
+        landed, profiled = [], []
+        while True:
+            landing = len(landed)
+            with an_interrupt_at(landing, _swept, _swept_within) as calls:
+                try:
+                    _swept(profiled)
+                except KeyboardInterrupt as interrupt:
+                    landed.append([(frame.name, frame.lineno)
+                                   for frame in traceback.extract_tb(interrupt.__traceback__)])
+            if calls[0] <= landing:
+                return landed, set(profiled)
+
+    rests, rested = landings(5)
+    whole, never = landings(sys.maxsize)
+    assert (rested, never) == ({False}, {True})
+    assert rests == whole and len(whole) > 20
+
+
+def test_a_wait_that_holds_its_interrupt_fails_wherever_one_lands_before_it_blocks(monkeypatch):
+    """`interrupted_wait` over a main thread's wait on a condition (`condition_waited`): one that lets
+    interrupts in passes wherever one lands, and one that holds them through its poll fails at each landing
+    before it blocks, as its condition is given back among them, and at none after (rows 21517, 21522: what
+    it waited for was let go where the interrupt was not yet counted, and it passed)."""
+    from dew._interrupts import Letting, interrupts_held, interrupts_let
+    from dew._waits import SignalWake, condition_told, condition_waited
+
+    monkeypatch.setattr(process_support, "SEEN_WITHIN", 1.0)
+
+    def holding[T](work: Callable[[], T]) -> T:
+        return work()
+
+    def waiting(let: Letting, release: threading.Event) -> tuple[threading.Condition, Callable[[], None]]:
+        """A condition, told once `release` is set, and the wait on it for that, its interrupts let in by
+        `let`."""
+        condition = threading.Condition(threading.Lock())
+
+        def arrived() -> None:
+            release.wait()
+            with condition:
+                condition_told(condition)
+
+        def waited() -> None:
+            with interrupts_held(), condition:
+                condition_waited(condition, release.is_set, let=let)
+
+        threading.Thread(target=arrived, daemon=True).start()
+        return condition, waited
+
+    def outcome(landing: int, let: Letting) -> str:
+        release = threading.Event()
+        condition, waited = waiting(let, release)
+        try:
+            ended = interrupted_wait(landing, (SignalWake.wait,), release, lambda on: on is condition, waited)
+        except AssertionError:
+            return "failed"
+        return "interrupted" if ended else "whole"
+
+    def outcomes(let: Letting) -> list[str]:
+        found: list[str] = []
+        while found[-1:] != ["whole"]:
+            found.append(outcome(len(found), let))
+        return found
+
+    # The events the wait runs before it polls, counted as it calls its poll.
+    before: list[int] = []
+    release = threading.Event()
+
+    def counting[T](work: Callable[[], T]) -> T:
+        before.append(calls[0])
+        release.set()
+        return work()
+
+    _, waited = waiting(counting, release)
+    with an_interrupt_at(sys.maxsize, SignalWake.wait) as calls:
+        waited()
+
+    held, let_in = outcomes(holding), outcomes(interrupts_let)
+    assert held[:before[0]] == ["failed"] * before[0] and before[0] > 2
+    assert "failed" not in held[before[0]:] and len(held) > before[0] + 1
+    assert set(let_in[:-1]) == {"interrupted"} and len(let_in) == len(held)

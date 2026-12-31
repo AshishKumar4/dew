@@ -26,7 +26,7 @@ from dew.nn.kernels import chunked_launch, compiling, fla_gdn, fla_kda, generati
 
 @pytest.mark.parametrize("module", [fla_gdn, fla_kda])
 def test_a_trace_finds_each_of_the_rules_launches(module):
-    """The rule's forward and backward, traced (`tuning.seen`): each of its kernels is a launch; the
+    """The rule's forward and backward, traced (`generation.seen`): each of its kernels is a launch; the
     gated delta rule's eight and the recurrence template's decay prefix, and Kimi delta attention's
     seven with the prefix and the memory kernels it shares."""
     shared = {chunked_launch.ChunkLocalCumsum, *((fla_gdn.ChunkFwdH, fla_gdn.ChunkBwdDhu) if module is fla_kda

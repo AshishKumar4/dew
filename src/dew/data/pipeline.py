@@ -982,21 +982,29 @@ class WorkBalance:
     none, which dealt its windows by the earlier work, deals the rest of its order by that work too, and names
     none (`dew.data.plan.SINCE`, `dew.data.balance.earlier_work`)."""
 
-    CARRIED: ClassVar[str] = "projected-names"
-    """How a balance naming no field names the token field it reads its rows' work along: by the name the rows
-    reach the batch holding it, or its layout, under, past every column step, each column projected as the
-    step projects a record (`rename_columns`, `remove_columns`, `select_columns`:
-    `dew.data.balance.arriving_work`), where an earlier Dew read a pack's field by the name it was packed
-    under. Recorded in the plan of such a balanced read wherever it reads otherwise than a position naming
-    no rule would (its `balance_fields` rule): a read restored to a saved position naming none reads as the
-    Dew that saved it did, a pack's field by that earlier name where the rows still hold it, else as
-    `ARRIVING` reads, and names none (`dew.data.plan.SINCE`, `dew.data.balance.unmarked_field`)."""
+    CARRIED: ClassVar[str] = "projected-layouts"
+    """How a balance naming no field names the token field it reads its rows' work along, and the columns of
+    its layout it reads: by the name the rows reach the batch holding it, or its layout, under, past every
+    column step, each column projected as the step projects a record (`rename_columns`, `remove_columns`,
+    `select_columns`: `dew.data.balance.arriving_work`), reading those of its own layout's columns that reach
+    the batch (`dew.data.balance.RowWork.layout`), where an earlier Dew read a pack's field by the name it was
+    packed under, and its layout by whatever columns the batch held under its name. Recorded in the plan of
+    such a balanced read wherever it reads otherwise than a position naming no rule would (its
+    `balance_fields` rule): a read restored to a saved position naming none reads as the Dew that saved it
+    did, a pack's field by that earlier name where the rows still hold it, else as `ARRIVING` reads, and names
+    none (`dew.data.plan.SINCE`, `dew.data.balance.unmarked_field`)."""
 
     ARRIVING: ClassVar[str] = "arriving-names"
     """`CARRIED`'s reading as the Dew that first recorded it read it, each column projected alone, so a column
-    a rename wrote over kept its origin beside the one that took its name, and a step stating fields other
-    than it was given left every column unknown. A read restored to a position naming it reads on so, and
-    names it (`dew.data.plan.EARLIER`, `dew.data.balance.row_work_of`)."""
+    a rename wrote over kept its origin beside the one that took its name, a step stating fields other than it
+    was given left every column unknown, a pack's windows taken to hold segment ids and positions of each of
+    its fields, and the field's layout read by its name. A read restored to a position naming it reads on so,
+    and names it (`dew.data.plan.EARLIER`, `dew.data.balance.row_work_of`)."""
+
+    PROJECTED: ClassVar[str] = "projected-names"
+    """`CARRIED`'s reading as the Dew that next recorded it read it, the field named as `CARRIED` names it and
+    its layout read by whatever columns the batch holds under that name, another field's among them. A read
+    restored to a position naming it reads on so, and names it (`dew.data.plan.EARLIER`)."""
 
     def __post_init__(self) -> None:
         if self.steps < 1:

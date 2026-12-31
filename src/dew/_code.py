@@ -66,7 +66,7 @@ REVIEWED = {
     "dew.nn.kernels.restarts:_asks:module":
         "the module of a fact a kept program's record names (`_facts.traced_fact`), whose trace read it: the "
         "record is kept under the digest of all of Dew's code (`restarts.place`)",
-    "dew.nn.kernels.tuning:_module:module":
+    "dew.nn.kernels.value_json:_module:module":
         "the module a kernel's stored picks name, an op's class or a hook: a launch's records key on the "
         "code of each (`report.launch_code`)",
     "dew.quantization:_qwix:module": "Qwix's modules, a library's",

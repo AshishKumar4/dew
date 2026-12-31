@@ -824,7 +824,7 @@ RETAINED = _fact_context((), priced=False)
 
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them
-(`dew.nn.kernels.tuning.seen`): JAX keys its trace caches on its identity, so a
+(`dew.nn.kernels.generation.seen`): JAX keys its trace caches on its identity, so a
 trace cached before traces, and records, again. The program is the same, and so
 is its key in the persistent cache, which reads no user context."""
 

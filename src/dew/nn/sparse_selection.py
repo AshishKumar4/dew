@@ -22,7 +22,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew._rime import composites, rows_dispatch
 from dew._rime.composites.common import _take_optional
-from dew.mesh import logical_spec
+from dew.mesh import logical_spec, whole_along
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.attention_masks import spans as key_spans
 from dew.nn.derivative_kinds import KernelGlue
@@ -469,7 +469,12 @@ def top_k_chosen(scores, keep, top_k: int) -> jax.Array:
     found = _top_k_xla if select(TOP_K, TopKCase(wide, count, launch)).kernel == 'xla' else _top_k_rime
     held = functools.partial(_top_k_held, found=found, top_k=count)
     if not automatic_axes():
-        return row_shards(held, scores, keep)
+        # Each leading entry a row of its own: every leading dimension named, so a split of any (rows along
+        # data beside queries along sequence) keeps its entries on their devices, none gathered; the entries
+        # each chooses among whole wherever an axis splits them (`mesh.whole_along`), never taken as rows.
+        leading = tuple("rows" if axis == 0 else f"dimension {axis}" for axis in range(scores.ndim - 1))
+        scores, keep = (whole_along(x, scores.ndim - 1) for x in (scores, keep))
+        return row_shards(held, scores, keep, sides=(leading, leading), out=leading)
     # A mesh's automatic axes active map the search on each shard of the rows (`sharding.rows_on_mesh`): as
     # the order keys formed of both operands lie (scores split by row beside a `keep` split by query, or
     # replicated beside a split one), read off their abstract type alone (`jax.eval_shape`), no keys formed;
@@ -997,7 +1002,10 @@ def selected_runs(selected, bounds, *, own=None, slots=None, causal: bool = True
     bounds = jnp.broadcast_to(bounds, (rows, *bounds.shape[-2:]))
     slots = jnp.broadcast_to(jnp.arange(queries) if slots is None else slots, (rows, queries))
     held = (selected, bounds, slots) if own is None else (selected, bounds, slots, own)
-    return row_shards(functools.partial(_row_runs, causal=causal), *held)
+    # Each query's runs its own: its queries named beside its rows, so a split of both stays as it lies.
+    by_query = ("rows", "queries")
+    return row_shards(functools.partial(_row_runs, causal=causal), *held,
+                      sides=(by_query, ("rows", None), by_query, by_query)[:len(held)], out=by_query)
 
 
 def _row_runs(selected, bounds, slots, own=None, *, causal: bool):

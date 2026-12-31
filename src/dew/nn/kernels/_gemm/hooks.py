@@ -10,6 +10,8 @@ import jax
 import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 
+from dew.nn.kernels.hooks import Prepared
+
 
 @dataclasses.dataclass(frozen=True)
 class Hooks:
@@ -134,9 +136,7 @@ class StatedEpilogue:
 
 
 def given_hook(hook: Callable | None) -> Callable | None:
-    """The hook a launch was given, as it takes it (a prepared hook's source, `tuning.Prepared`)."""
-    from dew.nn.kernels.tuning import Prepared
-
+    """The hook a launch was given, as it takes it (a prepared hook's source, `Prepared`)."""
     return hook.source if isinstance(hook, Prepared) else hook
 
 
@@ -152,7 +152,7 @@ class LogicalTraced:
 
 
 def logical_tracer(hook: Callable) -> LogicalTraced | None:
-    """Return `hook`'s `LogicalTraced` owner through Dew's typed hook wrappers (`tuning.Prepared`,
+    """Return `hook`'s `LogicalTraced` owner through Dew's typed hook wrappers (`Prepared`,
     `StatedEpilogue`, `ColumnLocal`), never stripping arbitrary user callables."""
     cur: object = given_hook(hook)
     while True:
@@ -275,16 +275,14 @@ class PulledPrologue:
 def local_unit(hook) -> int | None:
     """The columns `hook` computes its own slices of in whole multiples of (`ColumnLocal.unit`: declared, or
     proven via `locality.local_hook`), None where it is not
-    local, as a launch holds it: through the form every launch takes it in (`tuning.Prepared`'s source; the
+    local, as a launch holds it: through the form every launch takes it in (`Prepared`'s source; the
     algebra's rewrite computes its function) and its side tiles' dimensions of one given back
     with their logical singleton dimensions. A launch's read-out reads it a chunk of whole units
     at a time (`read_out`, `pricing.hook_stagings`)."""
-    from dew.nn.kernels import tuning
-
     from .quantized import QuantizedRows
 
     while not isinstance(hook, ColumnLocal):
-        if isinstance(hook, tuning.Prepared):
+        if isinstance(hook, Prepared):
             hook = hook.source
         elif isinstance(hook, QuantizedRows):
             # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its

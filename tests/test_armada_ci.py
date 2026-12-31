@@ -39,7 +39,7 @@ def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_
     name = "tests/test_stalled.py"
     written(tmp_path, {"test_stalled.py": "def test_stalled(): pass\n"})
     interpreter(tmp_path, "3.12")
-    monkeypatch.setattr(ci, "ran_pytest", lambda *args: (None, "", True, "blocked read", None, set()))
+    monkeypatch.setattr(ci, "ran_pytest", lambda *args: ci.Finished(None, expired=True, dump="blocked read"))
     out = tmp_path / "verdict.json"
     ci.tested("3.12", [name], "", out, 30, "off", 0, "test", {}, recorded=False)
     row, = json.loads(out.read_text())["rows"]

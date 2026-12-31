@@ -63,16 +63,6 @@ RCP_LN2 = 1 / math.log(2)
 """1 / ln 2, fla's RCP_LN2 (whose 1.4426950216 rounds to the same fp32): its kernels take the cumulated
 decay in base 2 and exponentiate with exp2; the prefix converts in its form (`recurrence.cumulated`)."""
 
-WIDEST = 128
-"""The widest values each of the port's calls takes: its tiles are proven at the 0.8B's and 9B's
-128-wide heads; wider values split into more heads."""
-
-WIDEST_KEYS = 256
-"""The widest 16-bit keys the port takes, fla's own bound (chunk_delta_h.py's four 64-wide blocks of
-the memory); keys cannot split. Its picks run there (`ChunkBwdDhu.WIDE_KEYS_PICK` the one narrower
-than the 128-wide pick). fp32 keys take at most WIDEST: at 256 an fp32 forward h overflows an A100's block
-at its narrowest tile."""
-
 
 def _paired(rows, columns, rows_lo, columns_lo):
     """The decay from each column position to each row position, `[R, C]`: `exp2(g_r - g_c)` (`_between`)."""
@@ -558,12 +548,12 @@ class ChunkBwdDhu(_Launch):
     PICKS = _picks(Tiles(0, 64, 4, 3), small=Tiles(0, 32, 8, 1), wide_fp32=Tiles(0, 64, 4, 1),
                    small_fp32=Tiles(0, 32, 4, 1))
     WIDE_KEYS_PICK = Tiles(0, 64, 4, 1)
-    """The heuristic past `WIDEST` keys: the memory gradient is held a 64-key slice at a time, so
-    256-wide keys stage twice 128-wide ones', and the pick's three stages took 271,368 shared bytes of
+    """The heuristic past `recurrence.PORT_WIDEST` keys: the memory gradient is held a 64-key slice at a time,
+    so 256-wide keys stage twice 128-wide ones', and the pick's three stages took 271,368 shared bytes of
     an A100's 166,912 and an H100's 232,448 in 16 bits (2026-10-21); one stage ran on both."""
 
     def _get_heuristics_config(self, ba) -> Tiles:
-        if ba.arguments['k'].shape[-1] > WIDEST:
+        if ba.arguments['k'].shape[-1] > recurrence.PORT_WIDEST:
             return self._tiles(ba, self.WIDE_KEYS_PICK)
         return super()._get_heuristics_config(ba)
 

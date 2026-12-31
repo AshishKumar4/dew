@@ -63,7 +63,7 @@ import math
 import re
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -81,6 +81,7 @@ from dew.layout import Coordinates
 from dew.nn.dense import (
     QUANTIZATION,
     STORED_COLUMNS,
+    RowsInterceptor,
     _contractions,
     _linear_site,
     dense_entry,
@@ -97,6 +98,7 @@ from dew.nn.fake_quant import (
     fp8_block_cast,
     fp8_blocks_on_host,
     fp8_codes,
+    fp8_rows_fit_bf16,
     mxfp8_on_host,
 )
 from dew.nn.host_memory import fetched
@@ -872,9 +874,9 @@ def packed_values(matrix: PackedBank) -> jax.Array:
     11740) and an export's (`decoded_packed`)."""
     from dew.nn.float_bits import owed_product
     from dew.nn.kernels.bits import NVFP4_OWED
-    from dew.nn.kernels.formats import MxFp8Bank
+    from dew.nn.kernels.formats import NvFp4
 
-    if isinstance(matrix, MxFp8Bank):
+    if not isinstance(matrix, NvFp4):
         return matrix.admitted().decoded(jnp.float32)
     # Its words read once the format admits them (`NvFp4.admitted`), an export's and a Linear's alike.
     # A tensor scale one a matrix, or one a column (`NvFp4.columned`), against its values' [..., depth,
@@ -1061,20 +1063,20 @@ def decoded_stored(variables: Variables) -> Variables:
 
 def _fp8_rows(values: jax.Array, rows: jax.Array, row_scales: jax.Array) -> jax.Array:
     """`values @ rows.T`, `[M, K]` by E4M3 `[N, K]`, in float32: `values`' rows cast by the FP8 block cast
-    and multiplied by `rows` as the GEMM template multiplies FP8 (`gemm.fp8_codes_product`): on
+    and multiplied by `rows` as the GEMM template multiplies FP8 (`converted.fp8_codes_product`): on
     Hopper's FP8 tensor cores, each 128-deep step's product promoted into the fp32 sum apart, within the
     FP8 contract (testing.md, FP8 products, closer to float64 than cuBLASLt's FP8 GEMM); elsewhere the
     codes as exact bfloat16 values summed in fp32, held apart from XLA's FP8 GEMM, whose sum is narrower
     (ledger 1625), the matrix's converted in the template's stages where its selector takes them (row
     8548). Both rows' scales apply after (`_scaled`). Float64 `values` take the product the casts stand for
     in float64, the cast's codes times their scales (`_fp8_rows_exactly`)."""
-    from dew.nn.kernels import gemm
+    from dew.nn.kernels._gemm import converted
 
     codes, scales = fp8_block_cast(values, (1, values.shape[1]))
     if values.dtype == jnp.float64:
         return _fp8_rows_exactly(codes.astype(jnp.float64) * scales.astype(jnp.float64), rows, row_scales,
                                  jnp.float64)
-    product = gemm.fp8_codes_product(codes, rows, out_dtype=jnp.float32)
+    product = converted.fp8_codes_product(codes, rows, out_dtype=jnp.float32)
     return twice_scaled(product, scales, row_scales.T)
 
 
@@ -1187,7 +1189,9 @@ class InputQuantizer:
                   precision: jax.lax.PrecisionLike) -> jax.typing.DTypeLike | None:
         """The dtype a head of a model computing in `dtype` at `precision` computes in over the states it
         rounds: `dtype`, or for FP8 rows `precision.unrounded_head`'s."""
-        return unrounded_head(dtype, precision) if self.kind == "fp8_rows" else dtype
+        if self.kind != "fp8_rows":
+            return dtype
+        return unrounded_head(dtype, precision, narrow=fp8_rows_fit_bf16(self.rows))
 
     def qdq(self, x: jax.Array) -> jax.Array:
         """`x` quantized to the format and back, FP8 rows' in at least fp32, which holds their values, with
@@ -1303,6 +1307,25 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     return straight_through(x, jnp.where(zero, jnp.zeros_like(rounded), rounded))
 
 
+class SiteCall(NamedTuple):
+    """What an `InputQuantization` makes of a Linear's call: its input's `quantizer`, and whether its product
+    is its `frozen` FP8 kernel's; neither where it leaves the call alone."""
+
+    quantizer: InputQuantizer | None
+    frozen: bool
+
+    @property
+    def untouched(self) -> bool:
+        return self.quantizer is None and not self.frozen
+
+    @property
+    def rounds(self) -> str | None:
+        """The format the call's input rows round to where that is all that is made of it, else None."""
+        if self.frozen or self.quantizer is None or self.quantizer.kind != "fp8_rows":
+            return None
+        return self.quantizer.rows
+
+
 @dataclasses.dataclass(frozen=True)
 class InputQuantization:
     """The quantization at a model's Linear sites: a checkpoint's input
@@ -1373,6 +1396,10 @@ class InputQuantization:
         scale = module.get_variable(QUANTIZATION, INPUT_SCALES[held[0]])
         return InputQuantizer(fetched(scale), held[0], self.e4m3_scale, self.format, self.rows)
 
+    def made_of(self, module: nn.Module) -> SiteCall:
+        """What the bound Linear `module`'s call becomes under this record."""
+        return SiteCall(self.quantizer(module), module.has_variable(QUANTIZATION, FROZEN_FP8[0]))
+
     def joined(self, model: nn.Module) -> nn.Module:
         """`model` computing under this record's frozen FP8 sites, and under
         the input quantization it already computes under, if any: one
@@ -1440,11 +1467,10 @@ class InputQuantization:
                 rounding = (*INPUT_SCALES.values(), FROZEN_FP8[0]) if kwargs.get("input_scales", True) else (
                     FROZEN_FP8[0],)
                 return next_fun(*args, **kwargs) or any(path[-1] in rounding for path in held)
-            calls = context.method_name in ("__call__", "_linear")
-            quantizer = record.quantizer(module) if calls else None
-            frozen = calls and module.has_variable(QUANTIZATION, FROZEN_FP8[0])
-            if quantizer is None and not frozen:
+            if (context.method_name not in ("__call__", "_linear")
+                    or (made := record.made_of(module)).untouched):
                 return next_fun(*args, **kwargs)
+            quantizer, frozen = made
             if not _linear_site(context, "/".join(module.path)):
                 return next_fun(*args, **kwargs)
             # A Linear's input arrives first or by its parameter's name.
@@ -1454,8 +1480,8 @@ class InputQuantization:
                 raise ValueError(f"{'/'.join(module.path)} holds an input scale or a frozen FP8 kernel, "
                                  "which a Linear contracting its input's trailing axis alone reads, a frozen "
                                  "kernel's in no batches of its own")
-            if quantizer is not None and quantizer.kind == "fp8_rows" and not frozen:
-                with rounding_rows(module, quantizer.rows):
+            if (form := made.rounds) is not None:
+                with rounding_rows(module, form):
                     return next_fun(*args, **kwargs)
             if quantizer is not None:
                 inputs = quantizer.qdq(inputs).astype(inputs.dtype)
@@ -1464,6 +1490,12 @@ class InputQuantization:
             if args:
                 return next_fun(inputs, *args[1:], **kwargs)
             return next_fun(**{**kwargs, "inputs": inputs})
+
+        def reads(module: nn.Module, form: str | None) -> tuple[bool, str | None]:
+            made = record.made_of(module)
+            return (True, form) if made.untouched else (made.rounds is not None, made.rounds)
+
+        interceptor = RowsInterceptor(quantize_inputs, reads)
 
         class InputQuantized(base):
             _dew_input_quantization: ClassVar[bool] = True
@@ -1479,7 +1511,7 @@ class InputQuantization:
                 return record.quantizer(module)
 
             def apply(self, variables, *args, **kwargs):
-                with INTERCEPTED(new_value=True), nn.intercept_methods(quantize_inputs):
+                with INTERCEPTED(new_value=True), nn.intercept_methods(interceptor):
                     return super().apply(variables, *args, **kwargs)
 
             def init_with_output(self, *args, **kwargs):
@@ -2205,7 +2237,7 @@ def split_columns(leaf, widths: Sequence[int], *, axis: int = -1) -> list:
 
 def kernel_columns(leaf, spans: Sequence[tuple[int, int]], *, axis: int = -1) -> list | None:
     """`leaf`'s columns along `axis` in each of `spans` (`[start, end)` each, disjoint), a leaf a span: a
-    served projection's stored quantized kernel read at its members' columns (`Dense.owned_columns`, row
+    served projection's stored quantized kernel read at its members' columns (`Dense.read_columns`, row
     15047), as `split_columns` splits one (a Qwix QArray, its scales and zero points with it, a shared one
     whole; the serving tree's annotated one, its recipe kept), each column's values and scales its own. None
     where a span's edge cuts a scale's tile: no product of its columns is then the whole kernel's."""

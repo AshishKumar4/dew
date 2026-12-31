@@ -763,12 +763,12 @@ below two that cancel are the aligned sum's own cases (tests/test_aligned_sum.py
 @pytest.mark.parametrize("case", ENTRY_CASES)
 @pytest.mark.parametrize("values_first", [False, True], ids=["keys first", "values first"])
 def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case):
-    """A document's entry write (`chunked_launch.entry_write`) of cancelling terms across exponent bands
+    """A document's entry write (`forked_documents.entry_write`) of cancelling terms across exponent bands
     beside a surviving last term, under the accurate forms (terms past fp32's range are theirs alone): its
     write, its tangent along the weight and the weight's gradient on par from float64 with the surviving last
     term alone (check 1, row 8715), in both layouts, where three levels cancelling beside the largest summed
     to inf (row 8757)."""
-    from dew.nn.kernels.chunked_launch import entry_write
+    from dew.nn.kernels.forked_documents import entry_write
 
     def draw(seed):
         case_id = ENTRY_CASES.index(case)
@@ -1088,7 +1088,7 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks, 
     adding its entry write to the memory it enters (`Chunk.entry_key`, `Forked.entry`), its gradient the
     memory's it entered."""
     from dew.nn.kernels import rime_delta
-    from dew.nn.kernels.chunked_launch import Forked
+    from dew.nn.kernels.forked_documents import Forked
 
     def ours(operands):
         forked = entering_documents(operands, by_firsts=True)

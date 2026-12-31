@@ -13,7 +13,7 @@ from data_support import Questioned, WideDraw
 from resumed_support import positioned
 
 from dew.data import Dataset, Loading, Memory, concat, mix, text
-from dew.data.compile import compile
+from dew.data.compile import compile, fitted
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Configured, ObjectiveData, Pipeline, Rejected
 
@@ -520,9 +520,221 @@ def test_a_read_cut_per_share_draws_each_row_of_a_share_once_a_pass_in_an_order_
             assert len(list(itertools.islice(stream, 9))) == 9
 
 
+def _halves(row) -> list[dict]:
+    """Each row's two halves, `10 i` and `10 i + 1`."""
+    return [{"i": row["i"] * 10}, {"i": row["i"] * 10 + 1}]
+
+
+def _even(row) -> bool:
+    """Rows whose first value is even."""
+    return int(np.asarray(row["text"] if "text" in row else row["i"]).ravel()[0]) % 2 == 0
+
+
+def _held(batch) -> list[int]:
+    """The documents a packed batch holds in order, each document's tokens one value of its own, or each
+    row's index."""
+    if "text" in batch:
+        return [token for row in np.asarray(batch["text"]) for token in dict.fromkeys(row.tolist()) if token]
+    return np.asarray(batch["i"]).tolist()
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_runs_stream_repeated_before_its_batch_reads_each_pass_of_its_shuffle_as_its_own(read):
+    """A run's read (`fitted`) of a chain that repeats nowhere, cut per share by a filter past its whole
+    shuffle, then a pack (which ends each pass with what it holds) or an expansion, repeats that stream
+    before its batch: each pass reads its own pass of the shuffled rows, each kept row once in an order of
+    its own, as a repeat of indexed rows draws them, and a read restored inside a later pass reads on alike
+    (row 21235: each pass replayed the first's order, Grain's repeat of a stream restoring the pass's
+    start)."""
+    from saved_share_reads import whole
+
+    documents = Memory([{"text": np.full(2 + index % 3, 10 + index, np.int32)} for index in range(16)])
+    packed = documents.shuffle(seed=7).filter(_even, reason="odd", identity="even@1").pack(8).batch(1)
+    halved = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=7).filter(
+        _even, reason="odd", identity="even@1").flat_map(_halves, identity="halves@1").batch(2)
+    for chain, size in ((packed, 8), (halved, 16)):
+        data, _ = fitted(chain.read(read).loading(READ), None, objective=ObjectiveData())
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            batches = list(itertools.islice(stream, 5))
+            state = stream.get_state()
+            batches += list(itertools.islice(stream, 19))
+        held = [item for batch in batches for item in _held(batch)]
+        passes = [held[at:at + size] for at in range(0, 3 * size, size)]
+        assert all(len(set(each)) == size == len(set(passes[0]) | set(each)) for each in passes)
+        assert passes[0] != passes[1] != passes[2] != passes[0]
+        with positioned(data.train, state=state) as reader:
+            resumed = [whole(batch) for batch in itertools.islice(reader, 19)]
+        assert resumed == [whole(batch) for batch in batches[5:]]
+
+
+@pytest.mark.parametrize("join", ["mix", "concat"])
+def test_a_repeated_join_read_in_turn_reads_each_pass_of_its_shuffled_member_as_its_own(join):
+    """A join of shuffled indexed rows and an expansion, which streams, read in turn and repeated: a
+    concatenation's members, each opened as the one before ends, the shuffled member read whole, each pass
+    reading it afresh at its own pass of those rows (`mixing.opened`), each row once in an order of its own;
+    a seeded mix cut short, whose members a training read repeats endlessly, each pass drawing as the first
+    drew, each member read on where the last pass left it (`ENDLESS`), as the mix uncut reads them. The
+    repeat's three passes and no more, and a read restored inside the second pass reads on alike (row 21235's
+    review: a member a pass opened afresh read the first pass's order; a cut mix's member, its places a pass
+    of its endless rows on, read the first's again)."""
+    from saved_share_reads import whole
+
+    shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3)
+    halved = Memory([{"i": np.int64(100 + index)} for index in range(32)]).flat_map(_halves,
+                                                                                    identity="halves@1")
+    if join == "mix":
+        size, joined = 24, mix([shuffled, halved], seed=5).take(24)
+    else:
+        size, joined = 16 + 64, concat([shuffled, halved])
+    rows = 3 * size
+    data = compile(joined.repeat(3).batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        batches, states = [], []
+        for batch in itertools.islice(stream, rows + 1):
+            states.append(stream.get_state())
+            batches.append(batch)
+    read = [_held(batch)[0] for batch in batches]
+    passes = [[row for row in read[at:at + size] if row < 16] for at in range(0, rows, size)]
+    assert len(read) == rows, read
+    assert all(len(each) == len(passes[0]) > 0 for each in passes), passes
+    assert passes[0] != passes[1] != passes[2] != passes[0], passes
+    if join == "concat":
+        assert all(sorted(each) == list(range(16)) for each in passes), passes
+    else:
+        uncut = compile(mix([shuffled, halved], seed=5).take(6 * size).batch(1), read="indexed", seed=0,
+                        loading=READ)
+        with contextlib.closing(uncut.train(DataPartition())) as stream:
+            straight = [_held(batch)[0] for batch in itertools.islice(stream, 6 * size)]
+        for rows_of in (range(16), range(1000, 1320)):
+            member = [row for row in read if row in rows_of]
+            drawn = [row for row in straight if row in rows_of]
+            assert member == drawn[:len(member)], (member, drawn)
+    # Inside the second pass: past its shuffled member's third row.
+    at = [index for index, row in enumerate(read) if row < 16][len(passes[0]) + 2]
+    with positioned(data.train, state=states[at]) as reader:
+        resumed = [whole(batch) for batch in itertools.islice(reader, rows)]
+    assert resumed == [whole(batch) for batch in batches[at + 1:]]
+
+
+def test_a_repeated_concatenation_cutting_its_endless_member_reads_on_what_the_cut_holds_each_pass():
+    """A concatenation of an expansion of four documents and an expansion of shuffled rows repeated endlessly,
+    cut to its first five rows, itself cut past the first and three rows of the second and repeated three
+    times: each pass reads the expansion whole and three rows of the cut member, its count restarting each
+    pass and what it cuts read on where the last pass left it, each document's two halves in turn and none
+    read twice, and a read restored inside the second pass reads on alike (the review of row 21235's fix: the
+    cut member, reopened whole, began its next pass at the count the last left, and read two rows)."""
+    _cut_reads_on(concat([_halved(100), _cut()]), prefix=8)
+
+
+def test_a_repeated_concatenation_nesting_one_that_cuts_an_endless_member_reads_on_what_the_cut_holds():
+    """A concatenation of an expansion of four documents and another concatenation, mapped, of a second
+    expansion and the cut member above, cut past both expansions and three rows of the cut member and
+    repeated three times: each pass reads both expansions whole and three rows of the cut member, what it
+    cuts read on where the last pass left it, each document's two halves in turn and none read twice, and a
+    read restored inside the second pass reads on alike (the review of row 21235's fix: the inner
+    concatenation, reopened past its frontier alone, found no position for the member it held)."""
+    _cut_reads_on(concat([_halved(200), concat([_halved(100), _cut()]).map(_same)]), prefix=16)
+
+
+def _halved(first: int) -> Pipeline:
+    """An expansion of four documents, `first` on, each read as its two halves (`_halves`)."""
+    return Memory([{"i": np.int64(first + index)} for index in range(4)]).flat_map(_halves,
+                                                                                   identity="halves@1")
+
+
+def _cut() -> Pipeline:
+    """An expansion of sixteen shuffled rows repeated endlessly, cut to its first five rows."""
+    return Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3).repeat().flat_map(
+        _halves, identity="halves@1").take(5)
+
+
+def _cut_reads_on(joined: Pipeline, *, prefix: int) -> None:
+    """`joined` cut to its first `prefix` rows and three of its cut member (`_cut`) and repeated three times:
+    each pass's first `prefix` rows as the first pass's, the cut member's rows across the passes each
+    document's two halves in turn, none read twice, and a read restored inside the second pass's cut rows
+    reads on alike, by whole digest."""
+    from saved_share_reads import whole
+
+    size = prefix + 3
+    data = compile(joined.take(size).repeat(3).batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        batches, states = [], []
+        for batch in itertools.islice(stream, 3 * size + 1):
+            states.append(stream.get_state())
+            batches.append(batch)
+    read = [_held(batch)[0] for batch in batches]
+    passes = [read[at:at + size] for at in range(0, 3 * size, size)]
+    member = [row for each in passes for row in each[prefix:]]
+    documents = [row // 10 for row in member]
+    assert len(read) == 3 * size, read
+    assert all(each[:prefix] == passes[0][:prefix] for each in passes), passes
+    assert [row % 10 for row in member] == [0, 1] * 4 + [0], member
+    assert documents[1::2] == documents[0:-1:2] and len(set(documents[0::2])) == 5, member
+    at = size + prefix + 1
+    with positioned(data.train, state=states[at]) as reader:
+        resumed = [whole(batch) for batch in itertools.islice(reader, 3 * size)]
+    assert resumed == [whole(batch) for batch in batches[at + 1:]]
+
+
+def test_a_repeat_inside_a_joined_member_reads_on_past_the_passes_it_reached():
+    """A concatenation whose first member repeats a shuffled expansion twice, itself repeated twice: the
+    member reopened by the outer repeat reads on past the passes its own repeat reached, four passes of its
+    rows, each in an order of its own, never one read again (row 21235's review: the member reopened at the
+    outer repeat's pass, which read its own second pass again)."""
+    shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3).flat_map(
+        _halves, identity="halves@1")
+    other = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(
+        _halves, identity="halves@1")
+    data = compile(concat([shuffled.repeat(2), other]).repeat(2).batch(1), read="indexed", seed=0,
+                   loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        read = [_held(batch)[0] for batch in stream]
+    # The member's documents in the order each pass read them: a document's halves read together.
+    documents = [row // 10 for row in read if row < 1000 and row % 10 == 0]
+    passes = [tuple(documents[at:at + 16]) for at in range(0, 64, 16)]
+    assert len(documents) == 64 and all(sorted(each) == list(range(16)) for each in passes), read
+    assert len(set(passes)) == 4, passes
+
+
+@pytest.mark.parametrize("shape", ["cut", "nested"])
+def test_a_repeated_concatenation_reads_its_shuffled_member_on_where_a_cut_or_a_join_holds_it(shape):
+    """A concatenation of shuffled indexed rows beside an expansion, repeated: cut above it to its first four
+    rows, which leaves its first member open as each pass ends (`cut`), or itself the first member of
+    another such concatenation (`nested`). Each pass reads the shuffled member on in an order of its own, the
+    member it held open or a lazy reader it opened afresh reading past what it last read (`mixing.READ`;
+    row 21235's review: a member a cut held open, and a concatenation's within one, replayed the first
+    pass)."""
+    shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3)
+    halved = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(
+        _halves, identity="halves@1")
+    joined = concat([shuffled, halved])
+    chain = joined.take(4) if shape == "cut" else concat([joined, halved])
+    data = compile(chain.repeat(3).batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        read = [_held(batch)[0] for batch in stream]
+    member = [row for row in read if row < 16]
+    size = 4 if shape == "cut" else 16
+    passes = [tuple(member[at:at + size]) for at in range(0, 3 * size, size)]
+    assert len(member) == 3 * size and len(set(passes)) == 3, read
+
+
+def test_an_endless_stream_whose_window_shuffle_a_cut_follows_is_refused_at_its_first_empty_pass():
+    """A stream (an expansion) shuffled in a window, cut to its first row and filtered of every row, repeated
+    endlessly: its window draws each pass as it drew the first, and no step under it reads the indexed rows'
+    pass, so every pass is empty and the repeat refuses it at the first (`dew.data.passes.moving`), as a
+    repeat that reads every pass as the first does (row 21235's review: any shuffle a cut follows was read as
+    varying by the pass, and the read went on forever)."""
+    rows = Memory([{"i": np.int64(index)} for index in range(8)]).flat_map(_halves, identity="halves@1")
+    chain = rows.shuffle(seed=3, window=4).take(1).filter(lambda row: False, reason="none", identity="none@1")
+    data = compile(chain.repeat().batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream, pytest.raises(ValueError):
+        next(stream)
+
+
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
                                   "two_fields_carried", "overwritten", "overwritten_validity",
-                                  "renamed_overwritten"])
+                                  "renamed_overwritten", "inventoried", "masked_apart", "run_packed",
+                                  "renamed_alone", "labels_left"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
@@ -531,9 +743,17 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     each read along `text` by its size where no rule was named (row 21342); that pack, and segment ids renamed
     over others', which main 6d8bbaa51 read by the names it carried them under and named so
     (`WorkBalance.ARRIVING`), one of them a rule's name this Dew names over another reading, and one it read
-    so naming no rule, as no column of `text` was left by that name (`unmarked_field`). Each reads on the
-    batches that main read next, whole where it recorded them (`WHOLE`), and a position it saves past the
-    first reads on the rest alike, naming the rule it was read by."""
+    so naming no rule, as no column of `text` was left by that name (`unmarked_field`); segment ids renamed to
+    a later packed field's, which 6d8bbaa51 read as that field's, taking a pack to hold its every field's
+    (row 21373), and a mask renamed beside another's segment ids, which main 117412657 read by the name it
+    carried them under (`WorkBalance.PROJECTED`), and `text` renamed alone over rows whose first slot is
+    missing, which it read by `text`'s segment ids, naming no rule (row 21374's review), and a pack's last
+    field alone left of three, which it read in the columns its packs made, naming no rule (row 21470: read
+    as an earlier Dew took a pack's columns to be, its second field's segment ids); a run's packed stream
+    repeated before its batch, each pass of which main 32634ba0f read in its first's order
+    (`dew.data.plan.STREAM_PASSES`, row 21235). Each reads on the batches that main read next, whole where it
+    recorded them (`WHOLE`), and a position it saves past the first reads on the rest alike, naming the rule
+    it was read by."""
     import saved_share_reads
 
     load, _ = saved_share_reads.SAVED[name]
