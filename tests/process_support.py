@@ -1452,3 +1452,48 @@ def interrupted_at(landing: int, functions: Sequence[Callable[..., object]], cal
             interrupted = False
     assert interrupted == (calls[0] > landing)
     return interrupted
+
+
+def interrupted_wait(landing: int, functions: Sequence[Callable[..., object]], release: threading.Event,
+                     waited: Callable[[threading.Condition], bool], called: Callable[..., object],
+                     *given) -> bool:
+    """`interrupted_at` for a call that waits, on a condition `waited` holds of, for what comes once `release`
+    is set: whether the interrupt ended it. One landing before the wait blocks ends it there, `release` still
+    unset. So `release` is set, from another thread, as the wait blocks where none did, which nothing else
+    would end, and otherwise only once the call has ended, or once its wait is overdue (`SEEN_WITHIN`), which
+    is noted first and fails: an interrupt held through the wait, raised as what it waited for came, or a
+    wait Dew's wake never hears of. An uninterrupted call that goes on without waiting fails too."""
+    over = threading.Event()
+    counted: list[list[int]] = []
+    blocked: list[tuple[int | None, bool]] = []
+
+    def let_go() -> None:
+        ends = time.monotonic() + SEEN_WITHIN
+        # The event the wait blocked at, None where the call went on without, or was never seen to block.
+        at = seen_waiting(lambda on: counted[0][0] if counted and waited(on) else None, over)
+        overdue = (at is None or landing < at) and not over.wait(max(0.0, ends - time.monotonic()))
+        blocked.append((at, overdue))
+        release.set()
+
+    # Started before the sweep, which may be over what a thread's start waits by.
+    letting = threading.Thread(target=let_go, daemon=True)
+    letting.start()
+    with an_interrupt_at(landing, *functions) as calls:
+        counted.append(calls)
+        try:
+            called(*given)
+        except KeyboardInterrupt:
+            interrupted = True
+        else:
+            interrupted = False
+        unreleased = not release.is_set()
+        over.set()
+    letting.join(SEEN_WITHIN)
+    ((at, overdue),) = blocked
+    assert not overdue, f"the wait at {landing} ended only as what it waited for came"
+    assert interrupted == (calls[0] > landing)
+    if at is not None and landing < at:
+        assert interrupted and unreleased, f"an interrupt at {landing} did not end the wait it landed before"
+    if not interrupted:
+        assert at is not None and not unreleased, "the call went on without waiting"
+    return interrupted
