@@ -873,7 +873,7 @@ class _Kept:
     executable: jax.stages.Compiled
     reads: Facts
     under: tuple
-    reserved: tuple[Hashable, tuple]
+    reserved: tuple
     outputs: object
     """The lowering's output tree before partitioning. A compiled executable states even an
     uncommitted output's physical device, which would change the next call's input signature."""
@@ -1071,7 +1071,7 @@ class OuterProgram:
         # Every compile, in flight or settled, by its call's key and the refusals it began under
         # (`_reserved`), its future answering with what it kept (`_Kept`), the least recently used first and
         # at most `CACHED` (`_bounded`).
-        self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Produced[_Kept | None]] = (
+        self._compiles: collections.OrderedDict[tuple, Produced[_Kept | None]] = (
             collections.OrderedDict())
         # What each call's key runs, read without the lock: a call of a signature compiled before costs its
         # key and a lookup (row 3326) and, where a refusal moved the registry since, the refusals its trace
@@ -1356,7 +1356,7 @@ class OuterProgram:
             kept_reads = _facts.copied(kept.reads)
             if not _facts.reusable(kept_reads) or kept_reads.keys() != captured.keys():
                 continue
-            if all(kept_reads[key][1] == value for key, (_, value) in captured.items()):
+            if all(_facts.alike(kept_reads[key][1], value) for key, (_, value) in captured.items()):
                 return publish(kept.digest, kept.executable)
         executable, digest, accepted = self._compiled_digested(args, kwargs, joined)
         _facts.replay(accepted.reads)
@@ -1398,7 +1398,7 @@ class OuterProgram:
         while len(self._kept) > 2 * self.CACHED:
             self._kept.pop(next(iter(self._kept)))
 
-    def _let_go(self, reserved: tuple[Hashable, tuple]) -> None:
+    def _let_go(self, reserved: tuple) -> None:
         """Let go of what the compile `reserved` kept (`_Kept.reserved`), under every key reaching it. Called
         with `_compiling` held."""
         for key in [key for key, kept in self._kept.items()
@@ -1461,7 +1461,7 @@ class OuterProgram:
         with _ran(self, executable, args, kwargs):
             return communicators.called(executable, call)
 
-    def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Produced[_Kept | None], bool]:
+    def _reserved(self, key: tuple) -> tuple[Produced[_Kept | None], bool]:
         """Reserve a compile once. Existing callers share its future until release or invalidation, and one
         that waits on it waits on the work behind the steps that owns it (`admission.Behind`). Called with
         interrupts held, by an owner whose release of it is armed (`_kept_for`, `_together`)."""
@@ -1487,7 +1487,9 @@ class OuterProgram:
         owning its reservation (`_reserved`), reserved with interrupts held: its compile let in, a failure
         there letting the reservation go, and its settling held whole (row 20854's review)."""
         while True:
-            reserved = key, snapshot
+            # Its facts' answers now beside them, so a variant traced under other answers is kept beside it.
+            held = self._kept.get(key, ())
+            reserved = key, snapshot, _facts.answered(held[0].reads) if held else None
             with interrupts_held():
                 pending, owner = self._reserved(reserved)
                 if owner:
@@ -1603,7 +1605,7 @@ class OuterProgram:
                 raise
             return outputs, pending, None
 
-    def _settle(self, reserved: tuple[Hashable, tuple], pending: Produced[_Kept | None],
+    def _settle(self, reserved: tuple, pending: Produced[_Kept | None],
                 executable: jax.stages.Compiled, settled: _Accepted,
                 args: tuple, kwargs: dict, digest: str | None = None) -> _Kept:
         """Publish only under the refusal snapshot and facts of the lowering the compiler accepted.
@@ -1613,7 +1615,7 @@ class OuterProgram:
         if fresh is not None and (held := self._held_key(args, kwargs)) is not None:
             self._validated(held, fresh)
         key = reserved[0]
-        accepted = (key, refused)
+        accepted = (key, refused, *reserved[2:])
         kept = _Kept(executable, reads, refused, accepted, outputs, digest)
         with interrupts_held(), self._compiling:
             # Release can retire this reservation while XLA is running. Finish for its waiters
@@ -1667,7 +1669,7 @@ class OuterProgram:
                 if kept.executable is executable:
                     kept.executable = replacement
 
-    def _released(self, key: tuple[Hashable, tuple], pending: Produced[_Kept | None],
+    def _released(self, key: tuple, pending: Produced[_Kept | None],
                   failure: BaseException) -> None:
         """Fail the compile reserved under `key` (`_reserved`: a call's key and the refusals it began under),
         the program keeping none; one settled (`_settle`, done) is committed, and left as it is."""

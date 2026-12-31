@@ -205,8 +205,9 @@ def test_joined_foreign_reservation_with_different_routing_facts_publishes_to_co
 @pytest.mark.parametrize("answers", [(1, True), ((1,), (True,))], ids=["scalars", "tuples"])
 def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_again(answers):
     """A program reading a traced fact (`_facts.traced_fact`) under `options.collecting`, the fact reading
-    `1`, then `True`, an equal value of another type, then `1` again (or tuples holding them): one program
-    for each type, each computing with its own fact's (an int32 and a bool; row 21717)."""
+    `1`, then `True`, an equal value of another type, then each again (or tuples holding them): one executable
+    for each type, each computing with its own fact's (an int32 and a bool; row 21717), and a fact answering
+    as it did reusing the one it made, collected or called."""
     import jax.numpy as jnp
 
     from dew import _facts
@@ -226,10 +227,15 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
     x_in = jnp.ones((2,), jnp.float32)
     answered = []
     with options.collecting() as collected:
-        for value in (first, other, first):
+        for value in (first, other, first, other):
             state[0] = value
             answered.append(str(read(x_in)[1].dtype))
-    assert answered == ["int32", "bool", "int32"], answered
-    # One program for each type, each computing with its own fact's.
-    assert len(collected) == 2, collected
+    assert answered == ["int32", "bool", "int32", "bool"], answered
+    # One executable for each type, none compiled again as the fact answers as it did.
+    assert len(collected) == 2 and len(collected.live) == 2, (collected, collected.live)
     assert [str(executable(x_in)[1].dtype) for executable in collected.values()] == ["int32", "bool"]
+    called = []
+    for value in (first, other, first, other):
+        state[0] = value
+        called.append(read.executable(x_in))
+    assert called[2] is called[0] and called[3] is called[1] and called[1] is not called[0], called
