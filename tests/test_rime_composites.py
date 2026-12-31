@@ -1157,7 +1157,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
     from dew.nn.kernels import assembled, generation, norm_swiglu
     from dew.objectives.lm import LMObjective
     from dew.registry import models
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
     from dew.training.ahead import compile_ahead
 
     mesh = MeshSpec(stage=2).build(generation.compile_only_gpus("sm103", 2, 2**36))
@@ -1168,7 +1168,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
     for scan_mode in ("plain", "scanned"):
         trainer = Trainer(
             LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
-            advanced=TrainerAdvanced(layout=Layout(min_shard=256)), microbatches=2)
+            layout=Layout(min_shard=256), microbatches=2)
         with generation.routes() as routes, generation.chosen(layer_scan=scan_mode, attention="rime"):
             ahead = compile_ahead(trainer, batch)
         assert ahead.starts, scan_mode

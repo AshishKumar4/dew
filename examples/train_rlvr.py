@@ -94,7 +94,7 @@ from dew.objectives.rl import (
 from dew.optim import AdamW, OptimConfig
 from dew.rl.sandbox import ContainerRunner, ProcessRunner, Program, SandboxFleet, SandboxLimits, outputs_match
 from dew.sampling import Sampling
-from dew.training import Trainer, TrainerAdvanced, share_pool
+from dew.training import Trainer, share_pool
 
 FEEDBACK_TOKENS = 32
 """The longest test report a failed attempt gets back, in ids."""
@@ -601,8 +601,7 @@ def main(config: Config) -> dict:
     optimizer = OptimConfig(lr=config.learning_rate, optimizer=AdamW(b2=0.99, weight_decay=0.0),
                             clip=1.0)
     trainer = Trainer(objective, optimizer, key=jax.random.key(config.seed),
-                      advanced=TrainerAdvanced(rollout=rollout),
-                      accumulation=config.accumulation)
+                      rollout=rollout, accumulation=config.accumulation)
     began = time.perf_counter()
     try:
         state = trainer.fit(rollout.tasks(data), steps=config.steps, log_every=1)

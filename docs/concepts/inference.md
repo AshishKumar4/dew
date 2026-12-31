@@ -325,6 +325,8 @@ A server starts with one decoding step, which holds every row at any length, and
 server.prepare([128, 512, 2048])
 ```
 
+A step pads its prompts to a power of two, 64 tokens at least, so name one length for each width your prompts come to: 512 covers every prompt of 257 to 512 tokens. Where the server keeps a prefix cache, that also prepares the narrower steps that finish a prompt whose first pages are cached. A model whose prompts prefill in a forward of their own gets a step for each count of whole prompts a step pads to, up to a full burst, so a burst and a trickle both find theirs ready.
+
 Compiling shares the host with the steps, so a server draws more slowly until it has what it needs. To measure one, run your requests once and time them the second time.
 
 A server that draws speculative blocks counts what became of them in `server.survival`. For each place of a block it holds how many rows were `offered` a candidate there, and how many `tested`, `kept` and `rejected` it. `kept / tested` is a place's acceptance given that every place before it was kept, so it shows where a longer `Speculative.block` stops paying. The first place holds the target's own token, which nothing tests. `bonus` counts the blocks whose row took one more token after keeping every candidate, and `emitted` the tokens the rows took. A mesh over several processes counts each process's own rows.

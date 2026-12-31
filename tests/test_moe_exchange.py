@@ -1696,7 +1696,7 @@ def test_an_fsdp_step_exchanges_its_experts_rows_and_gathers_no_bank(spec):
     from dew.nn.backbones.decoder_block import Mixture
     from dew.objectives.lm import LMObjective
     from dew.telemetry.instrumentation import hlo_instructions
-    from dew.training import Layout, Trainer, TrainerAdvanced
+    from dew.training import Layout, Trainer
 
     batch = {"text": jax.random.randint(jax.random.key(16509), (8, 17), 0, 64)}
 
@@ -1705,7 +1705,7 @@ def test_an_fsdp_step_exchanges_its_experts_rows_and_gathers_no_bank(spec):
                                   max_seq_len=16, mixture=Mixture(experts=8, top_k=2, dispatch=dispatch))
         trainer = Trainer(LMObjective(model, 16), optax.sgd(1.0), key=jax.random.key(0),
                           mesh=spec.build(jax.devices()[:8]), checkpoints=None, tracker=None,
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                          layout=Layout(min_shard=1))
         params = leaves_by_path(trainer.fit(batch, steps=1, log_every=100).variables["params"])
         banks = {tuple(np.shape(leaf)[-2:]) for path, leaf in params.items()
                  if "experts" in path and np.ndim(leaf) >= 3}

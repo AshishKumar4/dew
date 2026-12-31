@@ -44,7 +44,7 @@ from dew.objectives.rl import (
 from dew.objectives.rl.episodes import EpisodeCollector, EpisodeId, EpisodeStatus, Observation
 from dew.rl.sandbox import SandboxLimits, SubprocessEnvironment
 from dew.sampling import Sampling
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 SAMPLING = Sampling(temperature=.7, top_k=2, eos_token_ids=EOS, pad_token_id=PAD)
 
@@ -159,7 +159,7 @@ def build_ppo(verifier=verify, gamma=.97, *, lam=.9, split="auto", **policy_opti
                                 PROMPT, RESPONSE, TURNS, sampling=SAMPLING)
     rollout = PPORollout(objective, episodes, groups=GROUPS, gamma=gamma, lam=lam)
     trainer = Trainer(objective, optax.sgd(.05), key=jax.random.key(19), split=split,
-                      advanced=TrainerAdvanced(rollout=rollout))
+                      rollout=rollout)
     return trainer, rollout
 
 

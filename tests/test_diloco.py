@@ -8,8 +8,9 @@ import pytest
 from affine_run import BATCH, FEATURES, dataset
 from flax import linen as nn
 
+from dew.nn.numerics import Numerics
 from dew.objectives.base import Aux, Objective
-from dew.training import DiLoCo, Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import DiLoCo, Layout, MeshSpec, Trainer
 
 RATE = 0.05
 
@@ -36,9 +37,8 @@ class Regression64(Objective):
 
 
 def trainer(replicas, *, optimizer, objective, diloco=None, split="auto"):
-    advanced = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), diloco=diloco)
-    return Trainer(objective, optimizer, key=0, advanced=advanced, split=split,
-                   mesh=MeshSpec(diloco=replicas).build(jax.devices()[:replicas]))
+    return Trainer(objective, optimizer, key=0, layout=Layout(min_shard=1, tolerance=1.0), diloco=diloco,
+                   split=split, mesh=MeshSpec(diloco=replicas).build(jax.devices()[:replicas]))
 
 
 class ExampleWeights(Objective):
@@ -97,9 +97,9 @@ def test_a_group_whose_step_overflows_closes_its_window_on_the_step_the_other_gr
             x[len(x) // 2:] *= 1e30
             return {**batch, "x": x}
 
-    advanced = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), diloco=DiLoCo(every=4),
-                               dynamic_scale=True)
-    state = Trainer(Regression(), optax.sgd(RATE), key=0, accumulation=2, advanced=advanced,
+    state = Trainer(Regression(), optax.sgd(RATE), key=0, accumulation=2,
+                    layout=Layout(min_shard=1, tolerance=1.0), diloco=DiLoCo(every=4),
+                    numerics=Numerics(loss_scaling="dynamic"),
                     mesh=MeshSpec(diloco=2).build(jax.devices()[:2])).fit(dataset(Overflowing), steps=2)
     assert state.window is not None and state.inner is not None
     assert np.asarray(state.window.fill).tolist() == [0, 0]
@@ -120,8 +120,8 @@ def test_groups_meet_at_the_shortened_commit_that_is_their_everyth_update():
 
     x = np.random.default_rng(0).normal(size=(3 * BATCH, FEATURES)).astype(np.float32)
     data = Pipeline(Memory({"x": x, "y": 2 * x[:, :2]})).read("streamed").batch(BATCH)
-    advanced = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), diloco=DiLoCo(every=2))
-    state = Trainer(Regression(), optax.sgd(RATE), key=0, accumulation=2, advanced=advanced,
+    state = Trainer(Regression(), optax.sgd(RATE), key=0, accumulation=2,
+                    layout=Layout(min_shard=1, tolerance=1.0), diloco=DiLoCo(every=2),
                     mesh=MeshSpec(diloco=2).build(jax.devices()[:2])).fit(data, examples=3 * BATCH)
     assert state.inner is not None and int(state.updates) == 2
     for inner, outer in zip(jax.tree.leaves(state.inner.variables["params"]),

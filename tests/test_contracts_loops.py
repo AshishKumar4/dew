@@ -360,13 +360,13 @@ def _gathering(model, **objective):
     import optax
 
     from dew.objectives.lm import LMObjective
-    from dew.training import Layout, MeshSpec, SampledPasses, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, SampledPasses, Trainer
 
     mesh = MeshSpec(fsdp=2)
     trainer = Trainer(LMObjective(model, 12, **objective), optax.adam(1e-3), split=1, key=jax.random.key(0),
-                      mesh=mesh, checkpoints=None, tracker=None, advanced=TrainerAdvanced(
-                          layout=Layout(min_shard=1, tolerance=1.0), sampled_passes=SampledPasses(
-                              law="discrete", cap=6, choices=(2, 4, 6), weights=(0.2, 0.5, 0.3))))
+                      mesh=mesh, checkpoints=None, tracker=None, layout=Layout(min_shard=1, tolerance=1.0),
+                      sampled_passes=SampledPasses(law="discrete", cap=6, choices=(2, 4, 6),
+                                                   weights=(0.2, 0.5, 0.3)))
     trainer.device_mesh = mesh.build(jax.devices()[:2])
     return trainer
 
@@ -745,7 +745,7 @@ def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(shape):
     from dew.objectives.lm import LMObjective
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
     from dew.training.ahead import compile_ahead
 
     gathered, block = LOOP_SHAPES[shape]
@@ -759,7 +759,7 @@ def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(shape):
     # whole is read whole by its projection's map, whose sum is its own.
     trainer = Trainer(LMObjective(model, 64), optax.adam(1e-3), key=jax.random.key(0), split=2,
                       mesh=MeshSpec(fsdp=2).build(gpus("sm103", 2)), checkpoints=None, tracker=None,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                      layout=Layout(min_shard=1, tolerance=1.0))
     with generation.chosen(layer_scan="scanned"):
         ahead = compile_ahead(trainer, token_rows(256, 4, 65))
     program = trainer.executable if trainer.executable is not None else ahead.executable

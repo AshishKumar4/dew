@@ -21,7 +21,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.lm import LMObjective
 from dew.telemetry.compiles import Compiles
-from dew.training import DiLoCo, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import DiLoCo, MeshSpec, Trainer
 
 
 def mode_run(args) -> dict:
@@ -75,9 +75,9 @@ def mode_run(args) -> dict:
     trainer = Trainer(
         LMObjective(model, seq_len=32), optax.adam(args.rate), key=jax.random.key(0),
         accumulation=args.accumulation, mesh=MeshSpec(diloco=2) if args.diloco else MeshSpec(),
-        advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
-                                 diloco=DiLoCo(every=2) if args.diloco else None,
-                                 phase_passes=(1, 2) if args.phased else None),
+        layout=Layout(min_shard=1, tolerance=1.0),
+        diloco=DiLoCo(every=2) if args.diloco else None,
+        phase_passes=(1, 2) if args.phased else None,
         checkpoints=Checkpoints(args.run_dir))
     rows = Memory([{"text": np.full(33, row, np.int32)} for row in range(16)]).repeat().batch(4)
     data = (compile(phases(Phase(rows, Steps(2)), Phase(rows)), read="indexed", loading=Loading(workers=0))

@@ -122,7 +122,6 @@ from reference_error import ahead_arm, as_given, assert_as_exact, declared_seeds
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.hf_decoders import translate_config
 from dew.registry import models
-from dew.training import TrainerAdvanced
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 TINY = ("qwen3-tiny", "gemma3-tiny", "llama-tiny", "mistral-tiny", "qwen2-tiny",
@@ -773,7 +772,7 @@ def test_a_nemotron_h_prediction_step_loads_computes_the_reference_and_trains(tm
 
     objective = LMObjective(model, ids.shape[1] - 1, mtp_weight=0.5, variables=variables)
     trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)), checkpoints=None,
+                      layout=Layout(min_shard=1, tolerance=1.0), checkpoints=None,
                       tracker=None)
     state, _, _ = trainer.place()
     before = jax.device_get(state.variables["params"]["mtp_0"])

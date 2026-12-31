@@ -52,7 +52,7 @@ def accumulated_layouts():
     from dew.nn.sharding import placing
     from dew.objectives.lm import LMObjective
     from dew.objectives.rl import DPOObjective
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
     from dew.training.narrow import handed_in
 
     model = tiny(num_layers=3, loop=Loop(2, layers=(0, 2), gathered=True))
@@ -64,7 +64,7 @@ def accumulated_layouts():
             jax.devices()[:devices])
         layout = Layout(min_shard=1, data_axes=axes)
         trainer = Trainer(objective, optax.sgd(.01), key=0, accumulation=2, split=1,
-                          mesh=mesh, advanced=TrainerAdvanced(layout=layout))
+                          mesh=mesh, layout=layout)
         state = trainer.place()[0]
         with bound_rules(layout.axis_rules):
             batch = shard_batch(mesh, rows)

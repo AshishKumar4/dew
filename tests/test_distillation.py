@@ -51,7 +51,7 @@ from dew.objectives.lm import IndexerTraining, LMObjective, Perplexity, Probabil
 from dew.objectives.lm.objective import ChunkAdaptation
 from dew.optim import Muon, OptimConfig
 from dew.telemetry.instrumentation import hlo_instructions
-from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 from dew.training.ahead import AheadOfTime, compile_ahead
 from dew.training.distributed import held_shapes, placed_held
 from dew.training.evaluation import Evaluation, warmed_ahead
@@ -394,9 +394,9 @@ def distilled(student, teacher, student_type=LMObjective, objective_type=Distill
                           LMObjective(teacher, 8, ema_decay=None), **settings)
 
 
-def trainer_of(objective, checkpoints=None, *, optimizer=SGD, mesh=None, **advanced) -> Trainer:
+def trainer_of(objective, checkpoints=None, *, optimizer=SGD, mesh=None, **settings) -> Trainer:
     return Trainer(objective, optimizer, key=jax.random.key(0), checkpoints=checkpoints,
-                   mesh=MeshSpec() if mesh is None else mesh, advanced=TrainerAdvanced(**advanced))
+                   mesh=MeshSpec() if mesh is None else mesh, **settings)
 
 
 class Recorded(Checkpoints):

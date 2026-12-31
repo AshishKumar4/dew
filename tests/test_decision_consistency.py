@@ -21,7 +21,6 @@ from dew.decision.layout import SegmentLayout
 from dew.decision.rows import Fit, QuestionRows
 from dew.decision.task import laid_out, whole_blocks_of
 from dew.objectives.base import Step
-from dew.training import TrainerAdvanced
 
 NEGATED = Example("the customer was charged twice",
                   {"billing": Noul("Is this about billing?"), "other": Noul("Is this about something else?"),
@@ -116,7 +115,7 @@ def test_a_looped_backbones_exit_gate_trains_under_ouros_exit_objective_and_step
     data = decision_rows(EXAMPLES, 8, objective=gated.data())
     # A law of mean 1.2 over at most three passes draws one pass at most of its steps.
     law = SampledPasses(mean=1.2, dispersion=0.5, cap=3)
-    trainer = Trainer(gated, optax.adam(1e-3), key=0, advanced=TrainerAdvanced(sampled_passes=law))
+    trainer = Trainer(gated, optax.adam(1e-3), key=0, sampled_passes=law)
     assert int(trainer.fit(data, steps=3, log_every=100).step) == 3
 
 

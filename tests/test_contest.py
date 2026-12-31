@@ -28,8 +28,9 @@ from dew.data.compile import compile
 from dew.data.dataset import Loader
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_signature, shard_batch
+from dew.nn.numerics import Numerics
 from dew.state import Open, TrainState, update_open
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced, contest as contests
+from dew.training import Layout, MeshSpec, Trainer, contest as contests
 from dew.training._fit import FitRun, signature_digest
 from dew.training.budget import Pause
 from dew.training.compiler import CompiledStep, StepCompiler
@@ -369,7 +370,7 @@ def test_a_rejected_closing_attempts_update_and_the_next_one_are_told_apart_at_o
     another at the same count of updates, which the read of the update a state stands in (`update_open`,
     `Open.at`) tells from the one dropped by the step each window began at (row 21449)."""
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=1, accumulation=2,
-                      checkpoints=None, advanced=TrainerAdvanced(dynamic_scale=True))
+                      checkpoints=None, numerics=Numerics(loss_scaling="dynamic"))
     state, batch = trainer.place()[0], functools.partial(_scaled_batch, trainer, overflowing=1)
     step, opened = trainer.compile(state, batch(0)), []
     for position in range(3):
@@ -389,8 +390,8 @@ def test_a_sampled_contests_update_a_rejection_dropped_counts_for_neither_plan(m
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(contests, "time", SimpleNamespace(perf_counter=lambda: clock.now))
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=1, accumulation=2,
-                      checkpoints=None, advanced=TrainerAdvanced(dynamic_scale=True,
-                                                                 inspection=Inspection(every=1)))
+                      checkpoints=None, numerics=Numerics(loss_scaling="dynamic"),
+                      inspection=Inspection(every=1))
     state, batch = trainer.place()[0], functools.partial(_scaled_batch, trainer, overflowing=5)
     step = trainer.compile(state, batch(0))
 
@@ -426,7 +427,7 @@ def test_a_prepared_plan_takes_a_batch_as_one_of_one_part_where_its_prepare_alon
 
     def planned(split: int):
         trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=split, mesh=mesh,
-                          checkpoints=None, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                          checkpoints=None, layout=Layout(min_shard=1))
         trainer.device_mesh = mesh.build(jax.devices()[:2])
         trainer.phase_passes.read(((_Featured(),),))
         x = np.ones((8, FEATURES), np.float32)
@@ -629,7 +630,7 @@ def test_a_fit_admits_the_contests_its_steps_left_hold_and_none_outside_one():
 
     def inspected(every: int, accumulation: int = 1) -> Trainer:
         return Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), accumulation=accumulation,
-                       advanced=TrainerAdvanced(inspection=Inspection(every=every)))
+                       inspection=Inspection(every=every))
 
     # Every update sampled, each timed as the one dispatch it is; every second one, the others alone timed,
     # half the steps left (row 21447: no sampled update was timed, and a contest never ended).
@@ -768,7 +769,7 @@ def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_s
 
     def planned(split: int, min_shard: int):
         trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=split, mesh=mesh,
-                          checkpoints=None, advanced=TrainerAdvanced(layout=Layout(min_shard=min_shard)))
+                          checkpoints=None, layout=Layout(min_shard=min_shard))
         trainer.device_mesh = mesh.build(jax.devices()[:2])
         x = np.ones((8, FEATURES), np.float32)
         trainer.compile(trainer.place()[0], shard_batch(trainer.device_mesh, {"x": x, "y": 2 * x[:, :2]}))
@@ -913,7 +914,7 @@ def test_a_phased_runs_contest_settled_in_another_phase_keeps_its_own_plan_and_a
     def fitted(directory: str, **fit) -> tuple[Trainer, TrainState]:
         trainer = Trainer(phase_device_worker.Pooled(), optax.sgd(0.125), key=jax.random.key(0),
                           checkpoints=Checkpoints(str(tmp_path / directory)),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                          layout=Layout(min_shard=1, tolerance=1.0))
         return trainer, trainer.fit(data, steps=steps, log_every=100, checkpoint_every=8, **fit)
 
     with monkeypatch.context() as patched:
@@ -956,7 +957,7 @@ class _Bucketed:
 
         trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=split,
                           accumulation=self.accumulation, checkpoints=Checkpoints(str(self.directory)),
-                          advanced=TrainerAdvanced(dynamic_scale=self.scaled))
+                          numerics=Numerics(loss_scaling="dynamic") if self.scaled else None)
         loader = Loader(lambda partition: Replaying(batch_at), None, batch=self.wide, records=None,
                         batches=(self.wide, self.narrow))
         every = 2 * self.accumulation
@@ -1010,7 +1011,7 @@ def test_an_update_whose_first_attempt_was_rejected_runs_on_at_the_split_it_open
 
 
 def test_a_resumed_lowering_lowers_the_step_at_the_split_its_checkpoint_states(tmp_path):
-    """A run lowered for a GPU alone (`TrainerAdvanced.lower_for`) that resumes a checkpoint saved at four
+    """A run lowered for a GPU alone (`Trainer`'s `_lower_for`) that resumes a checkpoint saved at four
     microbatches lowers its step at four, the split the checkpoint states of its program and its state's
     window was laid out at (`StepCompiler.resolved`), as the run resumed stating four lowers it, not as the
     run resumed stating one does: each of the three lowers over the one restored state."""
@@ -1023,7 +1024,7 @@ def test_a_resumed_lowering_lowers_the_step_at_the_split_its_checkpoint_states(t
     def trainer(split: int | Literal["auto"], lowered: bool) -> Trainer:
         return Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), split=split,
                        checkpoints=Checkpoints(str(tmp_path / "run")),
-                       advanced=TrainerAdvanced(lower_for="sm90" if lowered else None))
+                       _lower_for="sm90" if lowered else None)
 
     def lowered(split: int | Literal["auto"]) -> str:
         with pytest.raises(Lowered) as raised:

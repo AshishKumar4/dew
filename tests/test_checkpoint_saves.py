@@ -18,7 +18,8 @@ from test_trainer import PoisonedThird, local_trainer, make_trainer
 
 from dew.checkpoints import Checkpoints, Ranking
 from dew.data.dataset import DataPartition
-from dew.training import DiLoCo, MeshSpec, TrainerAdvanced
+from dew.nn.numerics import Numerics
+from dew.training import DiLoCo, MeshSpec
 
 
 @pytest.mark.parametrize(("nested", "scaled"), [(False, False), (False, True), (True, False)],
@@ -36,7 +37,8 @@ def test_an_optimizer_given_an_infinite_bound_trains_and_saves(tmp_path, nested,
 
     unbounded = (optax.inject_hyperparams(chained)(learning_rate=0.1) if nested else
                  optax.chain(optax.inject_hyperparams(optax.clip)(max_delta=math.inf), optax.sgd(0.1)))
-    state = make_trainer(tmp_path, optimizer=unbounded, advanced=TrainerAdvanced(dynamic_scale=scaled)).fit(
+    state = make_trainer(tmp_path, optimizer=unbounded,
+                         numerics=Numerics(loss_scaling="dynamic") if scaled else None).fit(
         dataset(), steps=3, log_every=100, checkpoint_every=1)
     assert int(state.updates) == 3
     assert Checkpoints(str(tmp_path / "run")).latest == 3
@@ -57,7 +59,7 @@ def test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints(tmp_path
         if tier == "diloco":
             # Two replicas meeting every fourth step: the third batch poisons their inner copies mid-period.
             return make_trainer(tmp_path, keep=2, mesh=MeshSpec(diloco=2).build(jax.devices()[:2]),
-                                advanced=TrainerAdvanced(diloco=DiLoCo(every=4, rate=0.7, momentum=0.9)))
+                                diloco=DiLoCo(every=4, rate=0.7, momentum=0.9))
         return make_trainer(tmp_path, keep=2) if tier == "persistent" else local_trainer(tmp_path)
 
     with pytest.raises(RuntimeError):
@@ -172,7 +174,7 @@ def test_a_cooldown_asked_inside_an_update_runs_where_it_commits_and_again_where
         # A cooldown scales the rate its optimizer's state holds.
         rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
         trainer = make_trainer(tmp_path / name, objective=Live(), optimizer=rated, accumulation=2,
-                               tracker=tracker, advanced=TrainerAdvanced(dynamic_scale=True))
+                               tracker=tracker, numerics=Numerics(loss_scaling="dynamic"))
         return trainer.fit(dataset(Overflowing if overflowing else Counting, val_batches()), steps=steps,
                            log_every=100, checkpoint_every=1, eval_every=100,
                            cooldowns=Cooldowns(at=(3,), length=2))
@@ -251,9 +253,9 @@ def test_a_run_at_its_cap_rolls_back_a_handed_update_whatever_it_accumulates(tmp
     made = {"accumulation": accumulation, "split": split,
             "mesh": (MeshSpec(diloco=2) if grouped else MeshSpec()).build(jax.devices()[:2])}
     if grouped:
-        made |= {"advanced": TrainerAdvanced(diloco=DiLoCo(every=2))}
+        made |= {"diloco": DiLoCo(every=2)}
     if taken == "after an overflow":
-        made |= {"advanced": TrainerAdvanced(dynamic_scale=True)}
+        made |= {"numerics": Numerics(loss_scaling="dynamic")}
     handing = 2 if split == "auto" else split
     handed = make_trainer(**made | {"accumulation": 2, "split": handing}).fit(
         dataset(Overflowing if taken == "after an overflow" else Counting), steps=3, log_every=100)
@@ -297,7 +299,7 @@ def test_a_save_lands_where_an_update_commits_and_a_run_resumes_as_one_never_sto
         "accumulation": 2}
     if held == "DiLoCo's windows":
         made |= {"mesh": MeshSpec(diloco=2).build(jax.devices()[:2]),
-                 "advanced": TrainerAdvanced(diloco=DiLoCo(every=2))}
+                 "diloco": DiLoCo(every=2)}
     ended, continued = (3, 5) if holding else (2, 4)
 
     def run(name: str, steps: int, data=Counting, every: int = 1):
@@ -360,7 +362,7 @@ def test_a_step_an_earlier_dew_saved_inside_an_update_is_refused_exact_and_begun
             checkpoints.save(step, state, **saved)
 
     def trainer(resume: str = "exact", **made):
-        return make_trainer(tmp_path, accumulation=2, advanced=TrainerAdvanced(data_resume=resume), **made)
+        return make_trainer(tmp_path, accumulation=2, data_resume=resume, **made)
 
     def positioned(count: int) -> bytes:
         return json.dumps({"index": count}).encode()

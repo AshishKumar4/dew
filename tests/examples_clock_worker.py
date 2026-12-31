@@ -15,7 +15,6 @@ from multiprocess_worker import BATCH, dump_params
 from process_support import serve_mode, worker_parser
 
 from dew.optim import Optax
-from dew.training import TrainerAdvanced
 
 RECORDS = 10
 """The records each run reads, ids 1 to RECORDS, which its bound reaches past in a second pass."""
@@ -108,7 +107,7 @@ def examples_clock(args) -> dict:
     checkpoints = Checkpoints(str(args.out.parent / "run")) if args.pause else None
     trainer = Trainer(Pulled(), optim, key=jax.random.key(0), mesh=MeshSpec(tensor=args.tensor),
                       tracker=tracker, checkpoints=checkpoints,
-                      advanced=TrainerAdvanced(rollout=DrawingFurther() if args.further else None))
+                      rollout=DrawingFurther() if args.further else None)
     # The examples each share's stream deals it and the batches it reads, read as the run's loader reads
     # them, apart from the run.
     loader, _ = fitted(chain, None, objective=Pulled().data(), examples=args.examples)

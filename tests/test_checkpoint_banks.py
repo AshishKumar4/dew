@@ -22,7 +22,7 @@ from dew.lora import LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import group_layers
 from dew.objectives.lm import LMObjective
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 
 # Every test here compares a run's checkpoint, placed and read back bank by bank, with the run's own state,
 # bit for bit: no check-1 site, its programs compiled where its run reaches them (rows 11419-11422).
@@ -45,7 +45,7 @@ def trained(directory, objective, layout):
     """One checkpointed step of `objective` under `layout`; returns the state it ends with."""
     checkpoints = Checkpoints(str(directory))
     trainer = Trainer(objective, optax.adam(.01), key=jax.random.key(5),
-                      advanced=TrainerAdvanced(layout=layout),
+                      layout=layout,
                       checkpoints=checkpoints)
     data = Memory(ROWS).shuffle().repeat().batch(jax.device_count()).read("memory").loading(
         Loading(workers=0))
@@ -77,6 +77,19 @@ def test_a_trees_banks_spread_back_into_its_rows():
     assert jax.tree.structure(back) == jax.tree.structure(tree)
     for actual, expected in zip(jax.tree.leaves(back), jax.tree.leaves(tree), strict=True):
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_a_selection_keeps_the_empty_collections_it_names():
+    """`banks.narrowed` keeps a collection its selection names empty, as a placement of a model's variables
+    holds one (an empty `batch_stats`), so the narrowed tree and the placement pair leaf for leaf where a
+    bank's variables are put on it; a subtree whose named leaves the tree lacks is still left out."""
+    from dew.inference.banks import narrowed
+
+    tree = {"params": {"kernel": np.ones(2, np.float32), "bias": np.zeros(2, np.float32)}, "batch_stats": {},
+            "cache": {"value": np.zeros(2, np.float32)}}
+    selection = {"params": {"kernel": None}, "batch_stats": {}, "cache": {"key": None}}
+    kept = narrowed(tree, selection)
+    assert jax.tree.structure(kept) == jax.tree.structure({"params": {"kernel": 0}, "batch_stats": {}})
 
 
 @pytest.mark.mesh(devices=4)

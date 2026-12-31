@@ -1118,7 +1118,7 @@ def test_a_gathered_loop_with_lora_reuses_its_enclosing_interceptor():
     from dew.nn.pass_rules import PassReads, ResidualReads
     from dew.objectives.base import Step
     from dew.objectives.lm import LMObjective
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
 
     def make(gathered: bool):
         rule = ResidualReads(1, PassReads(3))
@@ -1138,8 +1138,7 @@ def test_a_gathered_loop_with_lora_reuses_its_enclosing_interceptor():
     def run_loss(ad):
         obj = LMObjective(ad.model, toks.shape[1] - 1, variables=ad.variables, ema_decay=None)
         trainer = Trainer(obj, optax.sgd(0.1), key=jax.random.key(3),
-                          mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                          mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]), layout=Layout(min_shard=1))
         data = Loader(train=lambda _p: iter([{"text": toks}]), val=None, records=2, batch=2)
         state = trainer.fit(data, steps=1, log_every=1)
         return obj.scalar_loss(jax.tree.map(np.asarray, state.variables), batch, step)[0]

@@ -28,7 +28,6 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew import Trainer
-from dew.training import TrainerAdvanced
 from dew.optim import Adam, OptimConfig
 from dew.data.dataset import Loader
 from dew.data import ByteTokenizer, Memory, presets
@@ -128,7 +127,7 @@ rollout = RolloutScheduler.sampled(rl_objective, reward, groups=4, max_new_token
                                    sampling=Sampling(temperature=1.0, top_k=40),
                                    decode=tokenizer.decode)
 rl_state = Trainer(rl_objective, OptimConfig(lr=1e-4), key=jax.random.key(3),
-                   advanced=TrainerAdvanced(rollout=rollout)).fit(rl_data, steps=4, log_every=2)
+                   rollout=rollout).fit(rl_data, steps=4, log_every=2)
 print(int(rl_state.updates), "GRPO updates")
 ```
 
@@ -316,7 +315,7 @@ Generation prefills the padded batch once and packs the real tokens into each ro
 
 ## Tool episodes
 
-In a tool episode, the policy calls tools over several turns before it answers. `dew.objectives.rl.EpisodeCollector` collects such episodes from an environment you supply, and `RolloutScheduler.episodes(policy, environment, verifier, objective=..., ...)` trains on them with `GRPOObjective`. Pass the scheduler to the trainer as `Trainer(..., advanced=TrainerAdvanced(rollout=...))`.
+In a tool episode, the policy calls tools over several turns before it answers. `dew.objectives.rl.EpisodeCollector` collects such episodes from an environment you supply, and `RolloutScheduler.episodes(policy, environment, verifier, objective=..., ...)` trains on them with `GRPOObjective`. Pass the scheduler to the trainer as `Trainer(..., rollout=...)`.
 
 The policy is a `dew.inference.TextGeneration(model, variables)`. The collector binds it to the current weights once per collection. Each call then takes the exact context token IDs, a response budget, a key and `Sampling`, and returns a `Generation` with raw and behavior log-probabilities. A model that generates whole canvases cannot supply these likelihoods.
 
@@ -427,7 +426,6 @@ import numpy as np
 import optax
 from flax import linen as nn
 from dew import Trainer
-from dew.training import TrainerAdvanced
 from dew.data.dataset import Loader
 from dew.nn.protocols import OutputTable
 from dew.objectives.rl import (EpisodeCollector, EpisodeStatus, Observation, PPOObjective,
@@ -526,8 +524,7 @@ objective = PPOObjective(ToolPolicy(), seq_len=10,
 episodes = EpisodeCollector(objective.policy(objective.init(key)), harness, verify,
                             max_prompt_tokens=8, max_new_tokens=3, max_turns=3, sampling=SAMPLING)
 trainer = Trainer(objective, optax.sgd(.05), key=key,
-                  advanced=TrainerAdvanced(rollout=PPORollout(objective, episodes, groups=4, gamma=.97,
-                                                              lam=.9)))
+                  rollout=PPORollout(objective, episodes, groups=4, gamma=.97, lam=.9))
 data = Loader(train=lambda partition: itertools.repeat({
     "task_id": np.arange(jax.device_count(), dtype=np.int32)}),
     val=None, records=None, batch=jax.device_count())
@@ -555,7 +552,6 @@ import itertools
 import jax
 import numpy as np
 from dew import Field, InputSpec, Trainer
-from dew.training import TrainerAdvanced
 from dew.optim import Adam, OptimConfig
 from dew.data.dataset import Loader
 from dew.diffusion.presets import Flow
@@ -575,7 +571,7 @@ rollout = FlowRollout(objective, brightness, groups=4, steps=5, train_steps=2)
 batch = {"image": np.zeros((2, 4, 4, 1), dtype=np.uint8)}
 data = Loader(train=lambda partition: itertools.repeat(batch), val=None, records=2, batch=2)
 trainer = Trainer(objective, OptimConfig(optimizer=Adam(), lr=1e-3), key=jax.random.key(0),
-                  advanced=TrainerAdvanced(rollout=rollout))
+                  rollout=rollout)
 state = trainer.fit(data, steps=2, log_every=1)
 print(int(state.updates))
 ```

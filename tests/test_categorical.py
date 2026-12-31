@@ -110,6 +110,40 @@ def written_out(logits, options, groups, canonical):
             jnp.where(member, 1 / jnp.maximum(size, 1), 0.0))
 
 
+def test_a_softmax_over_logits_in_parts_is_the_softmax_of_them_joined():
+    """The softmax along an axis over logits that lie apart (`categorical.parted_softmax`: a depth read's
+    sources, a drafted block's keys beside its context's) is on par with the softmax of the parts joined,
+    their gradients too, a part of no entry and one whose every entry is -inf among them (check 1)."""
+    from contract_support import normal_drawn
+
+    counts = (2, 1, 0, 3, 1)
+    ends = np.cumsum(counts)[:-1]
+
+    def laid(parts):
+        return [part * 8 if at != 3 else jnp.full_like(part, -jnp.inf) for at, part in enumerate(parts)]
+
+    def weighed(weights, parts):
+        return {"weights": jnp.concatenate(weights, axis=1),
+                "sum": sum(jnp.sum(weight * part) for weight, part in zip(weights, parts, strict=True))}
+
+    def parted(*parts):
+        return weighed(categorical.parted_softmax(laid(parts), 1), parts)
+
+    def joined(*parts):
+        whole = jax.nn.softmax(jnp.concatenate(laid(parts), axis=1), axis=1)
+        return weighed(jnp.split(whole, ends, axis=1), parts)
+
+    def stepped(form):
+        def run(*parts):
+            out, pull = jax.vjp(lambda *given: form(*given)["sum"], *parts)
+            return {**form(*parts), "gradients": [each for each in pull(jnp.ones_like(out)) if each.size]}
+
+        return jax.jit(run)
+
+    draw = normal_drawn(0x50F7, *((3, count, 5) for count in counts))
+    assert_as_exact(stepped(parted), stepped(joined), draw, "a softmax over logits in parts", seeds=16)
+
+
 def test_the_group_divergence_is_its_groups_jensen_shannon_divergence():
     """Each member's share of its group's generalized Jensen-Shannon divergence, and its share of the
     group, are on par from float64 with the divergence written out (check 1), their gradients under

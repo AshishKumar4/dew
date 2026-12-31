@@ -305,7 +305,8 @@ def parameters(function: griffe.Function) -> list[str]:
     out = []
     star = False
     for parameter in function.parameters:
-        if parameter.name in ("self", "cls"):
+        # A launcher's own parameter (`Trainer(_lower_for=)`) is no part of the API, as a `_` member is not.
+        if parameter.name in ("self", "cls") or parameter.name.startswith("_"):
             continue
         kind = parameter.kind.value if parameter.kind else ""
         text = parameter.name

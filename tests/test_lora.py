@@ -55,7 +55,7 @@ from dew.nn.dense import Dense
 from dew.nn.inputs import DenoisingCondition
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
-from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "lora"
@@ -112,7 +112,7 @@ def test_an_adapted_head_trains_on_its_exact_logits(decoder, reference):
     objective = LMObjective(adapter.model, tokens.shape[1] - 1, variables=adapter.variables, ema_decay=None)
     batch, step = {"text": jnp.asarray(tokens)}, Step(jnp.int32(0), jax.random.key(1), None)
     trainer = Trainer(objective, optax.sgd(0.5), key=jax.random.key(3), mesh=MeshSpec(),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)))
+                      layout=Layout(min_shard=2**30))
     initial = trainer.initial_state()
     logits = adapter.model.apply(initial.variables, batch["text"][:, :-1])
     first = objective.scalar_loss(initial.variables, batch, step)[0]
@@ -150,7 +150,7 @@ def test_one_trainer_step_moves_the_adapter_and_nothing_else(decoder, loaded, re
     )
     checkpoints = Checkpoints(str(tmp_path / "run"))
     trainer = Trainer(objective, optax.sgd(meta["learning_rate"]), key=jax.random.key(3),
-                      mesh=MeshSpec(), advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)),
+                      mesh=MeshSpec(), layout=Layout(min_shard=2**30),
                       checkpoints=checkpoints)
     initial = trainer.initial_state()
 
@@ -261,7 +261,7 @@ def test_a_source_fine_tunes_through_its_own_adapted_bundle(decoder, reference, 
     batch = {"text": tokens[np.arange(rows) % 2]}
     objective = LMObjective(tuned, tokens.shape[1] - 1)
     trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3), mesh=MeshSpec(),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)))
+                      layout=Layout(min_shard=2**30))
     initial = trainer.initial_state()
     state = trainer.fit(
         Loader(train=lambda partition: iter([batch, batch]), val=None, records=rows, batch=rows),
@@ -1396,7 +1396,7 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
     rows = 2 * jax.device_count()
     objective = LMObjective(adapter.model, tokens.shape[1] - 1, variables=adapter.variables, ema_decay=None)
     trainer = Trainer(objective, optax.adamw(0.05, weight_decay=0.5), key=jax.random.key(3), mesh=MeshSpec(),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)))
+                      layout=Layout(min_shard=2**30))
     initial = trainer.initial_state()
     data = Loader(train=lambda partition: iter([{"text": tokens[np.arange(rows) % 2]}] * 3), val=None,
                   records=rows, batch=rows)

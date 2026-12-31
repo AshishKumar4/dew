@@ -17,9 +17,10 @@ from dew.data.compile import compile, fitted
 from dew.data.dataset import Closeable, DataPartition, Loader, Loading
 from dew.data.pipeline import ObjectiveData, Pipeline
 from dew.distributed.batches import batch_signature
+from dew.nn.numerics import Numerics
 from dew.objectives import Aux, Objective
 from dew.optim import Adam, Linear, OptimConfig
-from dew.training import Checkpoints, Pause, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Pause, Trainer
 
 FEATURES = 4
 RECORDS = 10
@@ -239,7 +240,7 @@ def test_a_split_steps_rejected_part_leaves_its_window_closing_at_the_steps_end(
         return {"target": np.asarray([first, second] * (rows // 2), np.float32)}
 
     trainer = Trainer(TokenTargeted(), optax.sgd(0.0), key=jax.random.key(0), split=2,
-                      advanced=TrainerAdvanced(dynamic_scale=True))
+                      numerics=Numerics(loss_scaling="dynamic"))
     loader = Loader(train=lambda partition: Replaying(batch_at), val=None, batch=rows, records=None)
     state = trainer.fit(loader, tokens=1, log_every=1)
     assert (int(state.step), int(state.updates), int(state.microstep)) == (1, 1, 1)

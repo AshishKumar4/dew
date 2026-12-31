@@ -28,7 +28,7 @@ from dew.inputs import CharTable
 from dew.interop import Pretrained
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.cross_attention import CrossAttention
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 pytestmark = pytest.mark.mesh
 
@@ -254,7 +254,7 @@ def test_a_context_read_by_a_configured_encoder_trains_saves_and_resumes_exactly
     assert fresh.options is None and objective.options is not None
     again = Trainer(fresh, optax.adam(1e-3), key=0,
                     checkpoints=Checkpoints(str(kept_until(Path(directory), "continued")), keep=2),
-                    advanced=TrainerAdvanced(data_resume="exact"))
+                    data_resume="exact")
     resumed = again.fit(dataclasses.replace(data, resume="exact"), steps=3, log_every=1, checkpoint_every=1)
     assert fresh.options == objective.options
     # Every weight, the encoder's among them, and the optimizer's state as a run of three steps leaves them.

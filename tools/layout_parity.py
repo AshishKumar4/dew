@@ -474,7 +474,7 @@ def _trainer(case, fields: Layout, *, one_device: bool = False, accumulation: in
     from dew.mesh import SEQUENCE_AXIS, TENSOR_AXIS
     from dew.nn.kernels.generation import gpu_target
     from dew.nn.sharding import Link
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
 
     class Drawn(Trainer):
         def initial_state(self, initializer=None, key=None):
@@ -505,9 +505,8 @@ def _trainer(case, fields: Layout, *, one_device: bool = False, accumulation: in
     trainer = Drawn(bench.build_objective(case), optax.chain(stash(), optax.adam(1e-3)),
                       key=jax.random.key(0), **bench.trainer_mesh(fields),
                       accumulation=accumulation, checkpoints=None, tracker=None,
-                      advanced=TrainerAdvanced(
-                          layout=Layout(min_shard=case.fsdp_min_param_size, tolerance=1.0), links=links,
-                          record=record))
+                      layout=Layout(min_shard=case.fsdp_min_param_size, tolerance=1.0), links=links,
+                      _record=record)
     if one_device:
         trainer.device_mesh = MeshSpec().build([jax.local_devices()[0]])
     elif devices is not None:
@@ -800,7 +799,7 @@ class Arm:
     """One layout's trainer and its first step, compiled once and run on each draw (`drawn_batch`) from
     the one initial state every layout starts from (`_initial`), placed once on the layout's mesh and
     each run on a fresh copy of it there (the step donates the state it is handed), recording what its
-    loss drew and started from (`TrainerAdvanced(record=True)`)."""
+    loss drew and started from (`Trainer(_record=True)`)."""
 
     def __init__(self, case, fields: Layout, *, one_device: bool = False, devices: int | None = None):
         import jax

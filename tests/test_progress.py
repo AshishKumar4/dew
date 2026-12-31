@@ -15,7 +15,7 @@ from dew.inputs import Field, InputSpec
 from dew.nn.progress import END, Progress
 from dew.objectives.base import Aux
 from dew.objectives.supervised import Supervised
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 
 class Annealed(nn.Module):
@@ -58,9 +58,9 @@ def test_a_custom_training_step_refuses_a_module_that_reads_the_progress_it_does
 
     with pytest.raises(ValueError):
         Trainer(objective(), optax.sgd(0.0), key=0,
-                advanced=TrainerAdvanced(step=stepping(Annealed()))).fit(data(), steps=1)
+                step=stepping(Annealed())).fit(data(), steps=1)
     plain = Supervised(nn.Dense(1), lambda outputs, batch: jnp.mean(outputs, axis=-1),
                        inputs=InputSpec(Field("x", (2,))))
     trained = Trainer(plain, optax.sgd(0.0), key=0,
-                      advanced=TrainerAdvanced(step=stepping(nn.Dense(1)))).fit(data(), steps=1)
+                      step=stepping(nn.Dense(1))).fit(data(), steps=1)
     assert int(trained.step) == 1

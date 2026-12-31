@@ -247,7 +247,7 @@ def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path, monk
     from test_trainer import make_trainer
 
     from dew.config.trainer import TrainerConfig
-    from dew.training import RunProfile, TrainerAdvanced, profiling
+    from dew.training import RunProfile, profiling
 
     def held(profiler):
         with profiler:
@@ -273,7 +273,7 @@ def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path, monk
 
     monkeypatch.setattr(jax.profiler, "start_trace", unavailable)
     with caplog.at_level(logging.WARNING, logger=profiling.__name__):
-        state = make_trainer(advanced=TrainerAdvanced(profile=requested)).fit(dataset(), steps=4)
+        state = make_trainer(profile=requested).fit(dataset(), steps=4)
     assert len(starts) == 1 and active_profile() is None and int(state.updates) == 4
     assert any(row.name == profiling.__name__ and row.levelno == logging.WARNING for row in caplog.records)
 

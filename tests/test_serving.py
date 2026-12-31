@@ -479,7 +479,8 @@ def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
     candidates pay for (`Speculative.price`), over a pool too small for them: the steps narrow as the deepest
     row does, those that admit prompts beside the rows among them (row 19427), a step of pieces alone is one
     program whatever the widths of the blocks beside the others, and every request draws what the lone call
-    draws, whose every block is as wide as the plan's."""
+    draws, whose every block is as wide as the plan's. The server counts the tokens its rows took alone
+    (`Server.survival`), none of a block a row was preempted out of, which it draws again."""
     requests = (((*SHARED, 4, 5, 6), 24), ((9, 8), 24), ((5, 6, 7, 1), 24))
     server = assert_flows(Flow("priced", (requests,), {"cache": unshared(12), "chunk": 8}, slots=3,
                                admission=1, preempts=True, prepared=True, narrows=True))
@@ -488,6 +489,7 @@ def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
     alone = {each for size, compiled in server.programs.over.admits.items() if size.alone
              for each in compiled}
     assert alone == {server.sizes.whole}
+    assert server.preempted and server.survival.emitted == sum(budget for _, budget in requests)
 
 
 def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leave():

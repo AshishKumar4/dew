@@ -86,7 +86,7 @@ def test_text_to_image_example_records_requested_seeds_and_their_real_pixels(tmp
 
 def test_every_landing_cell_reads_only_the_names_it_binds():
     """A landing cell runs alone, as the page shows it (the live pool, Colab, a visitor's copy), so it reads
-    no name framework.py binds around its function: 2026-12-13, grpo and profile read TrainerAdvanced from
+    no name framework.py binds around its function: 2026-12-13, grpo and profile read a name from
     framework.py's own imports, the smoke of their functions passed, and the live pool's preparation of main
     failed on the cells themselves (NameError)."""
     sys.path.insert(0, str(REPO_ROOT / "site/snippets"))

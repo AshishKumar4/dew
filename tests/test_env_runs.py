@@ -24,7 +24,7 @@ from dew.registry import ModelConfig
 from dew.rl.aggregation import LABEL, Teacher
 from dew.rl.env import Batched
 from dew.rl.flight import TEACHER, FlightEnv, GateRace, Racing
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 WORLD_MODEL, ACTOR_CRITIC = "dew.objectives.rl.dreamer:WorldModel", "dew.objectives.rl.control:ActorCritic"
 DREAMER_V3 = "dew.objectives.rl.dreamer:DreamerV3Objective"
@@ -96,7 +96,7 @@ def fitted(run: EnvRunConfig, objective, rollout, steps: int):
     run's rollout replaces, under the run's numerics, as `RunConfig.train` traces its programs."""
     with generation.run_precision(run.trainer.precision):
         return Trainer(objective, run.optim, key=0,
-                       advanced=TrainerAdvanced(rollout=rollout)).fit(run.prepare().dataset, steps=steps,
+                       rollout=rollout).fit(run.prepare().dataset, steps=steps,
                                                                          log_every=1)
 
 

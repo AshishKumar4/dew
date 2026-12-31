@@ -57,7 +57,7 @@ from dew.objectives.rl.scheduler import task_ids
 from dew.objectives.rl.sessions import Task
 from dew.optim import AdamW, OptimConfig
 from dew.sampling import Sampling
-from dew.training import Trainer, TrainerAdvanced, prepare_process
+from dew.training import Trainer, prepare_process
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests/fixtures/hf"
 
@@ -143,7 +143,7 @@ def main(config: Config) -> dict:
                    val=None, records=len(tasks), batch=config.prompts)
     trainer = Trainer(objective, OptimConfig(lr=config.learning_rate,
                                              optimizer=AdamW(b2=0.99, weight_decay=0.0)),
-                      key=jax.random.key(config.seed), advanced=TrainerAdvanced(rollout=rollout))
+                      key=jax.random.key(config.seed), rollout=rollout)
     try:
         with trials:
             try:

@@ -49,7 +49,7 @@ from dew.objectives.world_model import CausalTokenizer, Dynamics, WorldModelObje
 from dew.optim import Adam, LaProp, Linear, OptimConfig
 from dew.registry import ModelConfig
 from dew.rl.playground import Playground
-from dew.training import LocalTracker, TrainerAdvanced
+from dew.training import LocalTracker
 
 GREEDY, DRAWN = "greedy", "drawn"
 """The validation splits the acceptance runs score on, which log `greedy/return` and `drawn/return`: the
@@ -287,7 +287,7 @@ def nft(
             objective = DiffusionNFTObjective(model, presets.Flow(), inputs, steps=10, variables=start)
             rollout = NFTRollout(objective, reward, groups=groups, steps=11)
         tracker = _Tracker()
-        Trainer(objective, optax.adam(3e-5), key=jax.random.key(1), advanced=TrainerAdvanced(rollout=rollout),
+        Trainer(objective, optax.adam(3e-5), key=jax.random.key(1), rollout=rollout,
                 tracker=tracker).fit(
             Loader(
                 train=lambda partition: itertools.repeat(source), val=None, records=prompts, batch=prompts
