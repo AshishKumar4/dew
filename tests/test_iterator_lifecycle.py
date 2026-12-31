@@ -788,11 +788,12 @@ def test_an_interrupt_at_each_point_of_a_prefetchs_hold_its_held_read_and_its_ca
 
 def test_an_interrupt_at_each_point_of_a_main_threads_wait_on_a_prefetch_leaves_its_condition_whole():
     """An interrupt landing at each point of the main thread's wait on a prefetch outside a fit
-    (`DevicePrefetchIterator._waited` and the wake it makes and waits on, `SignalWake.wait`) leaves the
-    prefetch's condition whole, its next read and its close taking it as ever (the review of row 20864's
-    head: Python's own `Condition.wait` gives its lock back before it arms taking it again, and an interrupt
-    there left the reader's block without it)."""
-    from process_support import interrupted_at, once_waiting
+    (`DevicePrefetchIterator._waited` and the wake it makes and waits on, `SignalWake.wait`) ends the wait
+    while the source is still reading, where it landed before the wait blocked, and leaves the prefetch's
+    condition whole, its next read and its close taking it as ever (the review of row 20864's head: Python's
+    own `Condition.wait` gives its lock back before it arms taking it again, and an interrupt there left the
+    reader's block without it)."""
+    from process_support import interrupted_wait
 
     from dew import _waits
     from dew.distributed.batches import DevicePrefetchIterator
@@ -812,19 +813,12 @@ def test_an_interrupt_at_each_point_of_a_main_threads_wait_on_a_prefetch_leaves_
             self.release.wait()
             return super().__next__()
 
-    def released(release: threading.Event, over: threading.Event, waited: list[bool]) -> None:
-        waited.append(once_waiting(release.set, over))
-
     landing = 0
     while True:
-        release, over, waited = threading.Event(), threading.Event(), list[bool]()
+        release = threading.Event()
         stream = DevicePrefetchIterator(Late(release), mesh)
-        releasing = threading.Thread(target=released, args=(release, over, waited), daemon=True)
-        releasing.start()
-        interrupted = interrupted_at(landing, waiting, next, stream)
-        over.set()
-        releasing.join(60)
-        assert waited == [True], f"the wait at {landing} blocked where no interrupt reaches it"
+        interrupted = interrupted_wait(landing, waiting, release, lambda on, ready=stream._ready: on is ready,
+                                       next, stream)
         assert _waits.installed() is None, f"an interrupt at {landing} left a wake installed"
         next(stream)
         stream.close(timeout=30)
