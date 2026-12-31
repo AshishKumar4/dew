@@ -476,11 +476,14 @@ def decode_tile(sm: str, facts: tuple[int, int], queries: int, keys: int, heads:
     return min(queries, plan["block_q"] // plan["gqa_group_tile"])
 
 
-def band_dtype(dtype) -> jnp.dtype:
-    """The dtype a decode step's relative band reaches Rime's launch in beside queries of `dtype`: bf16 beside
-    bf16, which the launch reads two bytes a column of (its plan reads the operand's dtype), fp32 beside any
-    other. A step's band is no derivative's: Rime differentiates a band in fp32 alone."""
-    return jnp.dtype(jnp.bfloat16 if jnp.dtype(dtype) == jnp.bfloat16 else jnp.float32)
+def band_dtype(dtype, *, accurate: bool) -> jnp.dtype:
+    """The dtype a decode step's relative band reaches Rime's launch in beside queries of `dtype`, in the
+    run's `accurate` or fast forms (`generation.numerics`), which the step's price and launch read alike: bf16
+    beside bf16 in the fast forms, which the launch reads two bytes a column of (its plan reads the operand's
+    dtype), fp32 beside any other and in the accurate forms, whose logits keep the band's fp32 profile. A
+    step's band is no derivative's: Rime differentiates a band in fp32 alone."""
+    fast = jnp.dtype(dtype) == jnp.bfloat16 and not accurate
+    return jnp.dtype(jnp.bfloat16 if fast else jnp.float32)
 
 
 def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
@@ -531,7 +534,8 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
     scales = () if form is None else tuple(
         held(form.scale_shape(pool, paged=page_size > 0), form.scale_dtype) for pool in pools)
     band = (() if band_width is None else
-            (held((rows, heads, queries, band_width), band_dtype(dtype)), whole((rows, queries))))
+            (held((rows, heads, queries, band_width), band_dtype(dtype, accurate=accurate)),
+             whole((rows, queries))))
     state = () if not carried else (*(held((rows, heads, queries), jnp.float32),) * 2,
                                     held((rows, queries, heads, value_dim), jnp.float32))
     stored = (dtype,) if in_key else (dtype, value_dtype)

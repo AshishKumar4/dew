@@ -273,13 +273,48 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime(extent
                     truth_fn=attending("reference")(jax.jit(wide.apply)))
 
 
+@pytest.mark.parametrize("form", ["fast", "accurate"])
+def test_a_bf16_relative_bias_layer_decodes_through_its_band_as_its_prefixes_compute(form):
+    """Row 20922: a bf16 layer's relative bias decoded step by step through its band on Rime, the band bf16 in
+    the run's fast forms and fp32 in its accurate ones (`attention_rime.band_dtype`), computes each step as
+    the reference computes each whole prefix in the same forms, against their float64 truth."""
+    from dew.nn.numerics import Numerics
+
+    spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=24)
+    prefill, length = 37, 42
+    layer = CausalSelfAttention(MixerContext(
+        emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=2048,
+        qk_norm=False, dtype=jnp.bfloat16), nope=True, relative_bias=spec)
+    params = _weights(layer, jax.ShapeDtypeStruct((ROWS, prefill, FEATURES), jnp.bfloat16))
+
+    def draw(seed):
+        rng = np.random.default_rng([0x20922, seed])
+        return _draw_weights(rng, params), rng.normal(size=(ROWS, length, FEATURES)).astype(np.float32)
+
+    def formed(run):
+        def within(*arguments):
+            with generation.run_precision(Numerics(forms=form)):
+                return run(*arguments)
+        return within
+
+    def decoded(variables, x):
+        return decode_through(layer, variables, x, prefill)[0]
+
+    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+    assert_as_exact(attending("rime")(formed(jax.jit(decoded))),
+                    attending("reference")(formed(prefixes_forward(layer, prefill))),
+                    draw, f"a bf16 relative bias decoded through its band, {form}", seeds=SEEDS,
+                    truth_fn=attending("reference")(jax.jit(wide.apply)))
+
+
 def _paged_band_steps(spec):
     """Both an admitting prompt and a single subsequent token read the page table and band, a bf16 layer's
-    band in bf16."""
+    band in bf16 in the fast forms and in fp32 in the accurate ones (`attention_rime.band_dtype`)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kv_cache import KVCache
+    from dew.nn.numerics import Numerics
 
     ctx = MixerContext(emb_features=128, num_heads=8, num_kv_heads=2, head_dim=64, max_seq_len=1024,
                        qk_norm=False, dtype=jnp.bfloat16, kv_cache=KVCache(page_size=64, documents=False))
@@ -291,14 +326,15 @@ def _paged_band_steps(spec):
     token = jax.ShapeDtypeStruct((2, 1, 128), jnp.bfloat16)
     params = _weights(layer, token)
     _, opened = jax.eval_shape(step, params, token)
-    for queries in (1, 4):
+    for queries, form in ((1, "fast"), (4, "fast"), (1, "accurate")):
         x = jax.ShapeDtypeStruct((2, queries, 128), jnp.bfloat16)
-        lowered = lowered_for(step, ({**params, **opened}, x), "sm90")
+        with generation.run_precision(Numerics(forms=form)):
+            lowered = lowered_for(step, ({**params, **opened}, x), "sm90")
         walks = [call for call in kernel_calls(lowered)
                  if call.name in ("attention_decode_direct", "attention_decode_split_kv")]
         walk, = walks
-        # A bf16 step's band in bf16, as Rime's decode reads it (`attention_rime.band_dtype`).
-        assert ((2, 8, queries, min(spec.extent, ctx.max_seq_len)), "bf16") in walk.signature[0], walk
+        band = "bf16" if form == "fast" else "f32"
+        assert ((2, 8, queries, min(spec.extent, ctx.max_seq_len)), band) in walk.signature[0], walk
         assert (2, 16) in walk.operands
         lowered.compile()
 

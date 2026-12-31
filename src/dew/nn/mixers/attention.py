@@ -1950,7 +1950,8 @@ class CausalSelfAttention(nn.Module):
             return self._kept_read(append.store, query, kept, reads, sinks, gate)
         if listed:
             # A decode step's band in the dtype Rime's launch reads it in, rounded once where it is made.
-            band_bias = None if bias is None else bias.band(attention_rime.band_dtype(query.dtype))
+            formed = attention_rime.band_dtype(query.dtype, accurate=generation.numerics().accurate)
+            band_bias = None if bias is None else bias.band(formed)
             attention = self._spanned(append.store, query, append.positions, None, self.ctx.sliding_window,
                                       sinks, bias=band_bias)
             if gate is not None:
