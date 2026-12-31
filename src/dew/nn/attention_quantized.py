@@ -1,6 +1,7 @@
 """Qwix int8 activation-quantized attention: its forward Rime's quantized launch (`rime.attention`'s A3:
 int8 codes in the activations' dtype, each logit scaled by its query's and its key's scale before the cap,
-its weights coded at each row's exact maximum), its backward Qwix's straight-through rule in XLA."""
+its weights coded at each row's exact maximum), its derivatives, every order, Qwix's straight-through rule's
+in XLA."""
 
 import contextlib
 import dataclasses
@@ -11,7 +12,7 @@ import jax.numpy as jnp
 from dew._cache import unintercepted
 from dew._rime import composites
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_gradients_formed
+from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.precision import float32_einsum
 from dew.nn.qwix_rules import qwix_rule
 
@@ -110,11 +111,11 @@ def _attending(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpa
 
 def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                       scored: Scored) -> jax.Array:
-    """The call densely as Qwix's straight-through rule over its original residuals differentiates it, whose
-    derivative alone the backward takes (`_attend_backward`): the logits the whole product plus its
-    quantized one's difference from it, held constant, so the weights are the quantized logits'; the
-    values' product the whole one, its weights' and values' gradients each the other's original operand, its
-    output in the values' dtype as the forward's."""
+    """The call's meaning, densely as Qwix's straight-through rule over its original operands differentiates
+    it, whose derivatives alone the call takes (`_attend`): the logits the whole product plus its quantized
+    one's difference from it, held constant, so the weights are the quantized logits'; the values' product
+    the whole one, its weights' and values' derivatives each the other's original operand, its output in the
+    values' dtype as the forward's."""
     batch, queries, heads, width = query.shape
     kv_heads, keys = key.shape[2], spans.keys
     query_codes, key_codes, _, query_scale, key_scale, _ = _operands(query, key, value)
@@ -147,39 +148,31 @@ def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans:
     return jnp.swapaxes(valued(weights / seen, value), 1, 2).astype(value.dtype)
 
 
-def _attend_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
-                    scored: Scored) -> tuple[jax.Array, tuple]:
-    """The forward, its residuals the call's own operands, spans and score terms."""
-    return _attending(query, key, value, spans, scored), (query, key, value, spans, scored)
+def _attend_pulled(saved: tuple, operands: tuple, dout: jax.Array, live: tuple[int, ...]) -> tuple:
+    """The call's first-order reverse, its meaning's (`_straight_through`) pulled back from the operands
+    themselves, which the forward saves nothing beside (no `[B, H, Q, K]` weights held to the backward): the
+    cotangents of the operands' leaves at `live`, the bias terms' gradients formed with the query's, key's and
+    value's cotangents (`with_gradients_formed`)."""
+    del saved
+    _, pullback = jax.vjp(_straight_through, *operands)
+    d_query, d_key, d_value, d_spans, d_scored = pullback(dout)
+    (d_query, d_key, d_value), d_terms = with_gradients_formed((d_query, d_key, d_value), d_scored.terms)
+    pulled = jax.tree.leaves((d_query, d_key, d_value, d_spans, dataclasses.replace(d_scored, terms=d_terms)))
+    return tuple(pulled[index] for index in live)
 
 
-def _attend_backward(saved: tuple, dout: jax.Array) -> tuple:
-    """The straight-through gradients (`_straight_through`) of the query, key, value and bias terms; the
-    spans take none. Traced where the derivative is taken, Qwix's dispatch suspended there as every declared
-    backward's is (`dew.nn.derivatives._InContext.suspended`)."""
-    query, key, value, spans, scored = saved
-
-    def through(q, k, v, *terms):
-        return _straight_through(q, k, v, spans, dataclasses.replace(scored, terms=terms))
-
-    _, pullback = jax.vjp(through, query, key, value, *scored.terms)
-    d_query, d_key, d_value, *d_terms = pullback(dout)
-    (d_query, d_key, d_value), d_terms = with_gradients_formed((d_query, d_key, d_value), tuple(d_terms))
-    return d_query, d_key, d_value, None, dataclasses.replace(scored, terms=d_terms, origins=None)
-
-
-_attend = bind(
-    Statement("test_a_quantized_attention_holds_its_reverse_orders",
-              law=Reverse(_attend_forward, _attend_backward)),
-    Realization(_attending, kind=KernelGlue()),
-)
-"""Rime's quantized forward (`_attending`), Qwix's straight-through backward (`_straight_through`)."""
+_attend = bind(Statement("test_a_quantized_attention_holds_every_order", meaning=_straight_through),
+               Realization(_attending, kind=KernelGlue(), pulled=_attend_pulled, intercepted=False))
+"""Rime's quantized forward (`_attending`), its derivatives, every order, Qwix's straight-through rule's
+(`_straight_through`), its first-order reverse that rule's pullback (`_attend_pulled`), each traced with
+Qwix's dispatch suspended wherever JAX traces it (`Realization.intercepted`): its products are no model's
+for a rule to quantize."""
 
 
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, *,
            bias: composites.Bias | None = None, softcap: float | None = None,
            fill: float | None = None) -> jax.Array:
-    """Quantized attention: Rime's quantized forward, Qwix's straight-through VJP (`unintercepted`)."""
+    """Quantized attention: Rime's quantized forward, Qwix's straight-through derivatives (`_attend`)."""
     scored = Scored(softcap=softcap, meaning=composites.in_meaning(), fill=fill)
     if bias is not None:
         scored = dataclasses.replace(scored, terms=bias.terms, origins=bias.origins, form=bias.form)

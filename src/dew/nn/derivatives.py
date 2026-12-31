@@ -567,8 +567,10 @@ class Realization:
     schedule: Callable[..., tuple] | None = None
     intercepted: bool = True
     """Whether a model's interception (a quantization provider's custom rules, `dew._cache.unintercepted`)
-    may take its meaning's derivative: False for Dew's own arithmetic, which no model's product is (a bias's
-    spread, `precision.biased`)."""
+    may take its meaning's derivative, a stated reverse's own (`pulled`) among them: False for Dew's own
+    arithmetic, which no model's product is (a bias's spread, `precision.biased`; a quantized attention's
+    straight-through rule, `attention_quantized`), wherever JAX traces it (past the call, at a checkpoint's
+    or a loop's transposition)."""
     unread: tuple[int, ...] = ()
     nested: bool = True
     live_forward: bool = False
@@ -860,11 +862,23 @@ def _stated[Value](meaning: Callable[..., Value], realization: Realization, pull
     def saving_nothing(*operands):
         return realization.value(*operands), ()
 
+    if not realization.intercepted:
+        meaning, pulled = _unintercepted(meaning), _unintercepted(pulled)
     forward = saving_nothing if realization.forward is None else realization.forward
     return contracted("test_a_stated_reverse_holds_every_order")(linear_tangent(
         forward, pulled, meaning, kind=kind, live_cotangents=True,
         zero_cotangents=realization.zero_cotangents,
         primal=None if realization.forward is None else realization.value, nested=realization.nested))
+
+
+def _unintercepted(function: Callable) -> Callable:
+    """`function` traced with a model's interception off (`_cache.unintercepted`, read where JAX traces it:
+    Qwix may load after the bind)."""
+    @functools.wraps(function)
+    def held(*arguments):
+        return _cache.unintercepted(function)(*arguments)
+
+    return held
 
 
 def _placed(static: Sequence, operands: Sequence, fixed: Sequence[int]) -> list:
