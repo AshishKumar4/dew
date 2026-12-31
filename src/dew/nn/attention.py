@@ -1426,7 +1426,7 @@ def _scaled_dot_product_attention_body(
         scale_logits, mask_fill: float | None, route: Route | None, deciding: list[Route] | None,
         query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None,
         context_named: bool = False, key_sources: int | None = None):
-    value, in_key = _value_of(query, key, value)
+    value, in_key = _value_of(key, value)
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
     # One form of the documents before any placement reads which side each lies on (`query_axes`).
@@ -1518,12 +1518,9 @@ def dispatched_route(query, key, value, **call) -> Route:
     return decided[0]
 
 
-def _value_of(query: jax.Array, key: jax.Array, value) -> tuple[jax.Array, bool]:
+def _value_of(key: jax.Array, value) -> tuple[jax.Array, bool]:
     """A call's value as an array, and whether it was given as its keys' leading columns (`KeyColumns`):
-    then their slice, within the keys' width. Its queries and keys share one head width, which every route's
-    logits contract, refused before any routes (row 21627: a kernel's padding read a narrower key's zeros)."""
-    if query.shape[-1] != key.shape[-1]:
-        raise ValueError(f"queries and keys share a head width, not {query.shape[-1]} and {key.shape[-1]}")
+    then their slice, within the keys' width."""
     if not isinstance(value, KeyColumns):
         return value, False
     if not 0 < value.width <= key.shape[-1]:
@@ -1796,8 +1793,11 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     A sequence exchange can supply its resolved route or collect one in `deciding`.
     `visible_rows` zeros rows with no keys unless `_filled` gives them a masked logit.
     An eligible output hook runs in the kernel's epilogue. All other paths apply it once
-    after attention, including a call with no tiles.
+    after attention, including a call with no tiles. Queries and keys of two head widths are refused before
+    any route (rows 21627, 21684: a padded narrower key read zeros, the reference broadcast a 1-wide one).
     """
+    if query.shape[-1] != key.shape[-1]:
+        raise ValueError(f"queries and keys share a head width, not {query.shape[-1]} and {key.shape[-1]}")
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
