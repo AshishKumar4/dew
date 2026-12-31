@@ -119,6 +119,7 @@ from dew.nn.sharding import abstract, leading_row
 
 if TYPE_CHECKING:
     from qwix import QArray, QtProvider, QuantizationProvider
+    from qwix._src.core.qarray import HowToQuantize
 
     from dew.batch import Variables
     from dew.diffusion.process import Conditioning
@@ -829,13 +830,20 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
 
 
 def expert_leaf_axes(
-    matrix: jax.Array | PackedBank, axes: Sequence[str | None],
+    matrix: jax.Array | PackedBank | Annotated, axes: Sequence[str | None],
 ) -> list[tuple[str | None, ...]]:
     """The logical axes of each leaf of an expert bank's `matrix` (`dew.nn.dense.packed_matrix`), its own
     `[experts, in, out]` being `axes`: one leaf, the matrix; a packed bank's as its format lays them out
-    (`formats.PACKED_BANKS`' `leaf_axes`)."""
-
-    return list(matrix.leaf_axes(axes).values()) if isinstance(matrix, PACKED_BANKS) else [tuple(axes)]
+    (`formats.PACKED_BANKS`' `leaf_axes`); a served one's (stored quantized, `expert_rules.served_bank`, row
+    21493) its codes the matrix's, and each scale's dimension the matrix's where it holds more than one entry
+    along it (a column's, an expert's, a tile's), none where one."""
+    if isinstance(matrix, PACKED_BANKS):
+        return list(matrix.leaf_axes(axes).values())
+    if isinstance(matrix, Annotated):
+        _, *scales = jax.tree.leaves(matrix.array)
+        return [tuple(axes), *(tuple(name if extent != 1 else None for name, extent in zip(
+            axes, np.shape(scale), strict=True)) for scale in scales)]
+    return [tuple(axes)]
 
 
 def mxfp8_experts(variables: Variables, *, min_experts: int = 2) -> Variables:
@@ -2148,7 +2156,16 @@ class Annotated(Protocol):
     (`array`) with the recipe it was quantized by (`how`), a dataclass of those fields."""
 
     array: QArray
-    how: object
+    how: HowToQuantize
+
+
+def stored_quantized(name: str, value: jax.Array, how: HowToQuantize) -> Annotated:
+    """The calling module's parameter `name`, read as `value`, quantized by Qwix's recipe `how` and stored so
+    in its place, its axes' box kept, as Qwix's post-training quantization stores a weight its product finds
+    (`ptq.create_quantized_param`, which refuses a float one past initialization: a float model's variables
+    handed to a served one): what the module's products then read, a served mixture's experts' banks
+    (`dew.nn.expert_rules.served_bank`, row 21493)."""
+    return _qwix("qwix._src.providers.ptq").create_quantized_param(name, value, how)
 
 
 def split_columns(leaf, widths: Sequence[int], *, axis: int = -1) -> list:
@@ -2304,6 +2321,11 @@ def quantize_for_serving(model: nn.Module, variables: Variables, spec: Quantizat
     matmuls read. A weight a layer moves from its stored value each call (an in-context memory's
     W_0) is stored quantized too, and its moving products round as quantized training rounds them
     (`moving_weights`), its backward fields included: those are the only products they rule here.
+
+    A mixture's experts a pattern names are stored quantized as a Linear's
+    kernel is, each expert's matrix by its own columns, and each expert's rows
+    multiply it as a Linear's would (Qwix 0.1.8.post13's grouped product,
+    `ragged_dot`, row 21493); they stayed in float.
 
     A weight-only spec leaves convolutions in float: Qwix 0.1.8's serving
     provider quantizes a convolution's weights only together with its

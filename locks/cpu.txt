@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/qwix-0.1.8.post12/ca9302fb5ececd65/simple/
+--extra-index-url https://pypi.dewml.dev/staging/qwix-0.1.8.post13/80710747a7087851/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
@@ -5752,8 +5752,8 @@ pyzmq==27.2.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') 
     #   ipykernel
     #   jupyter-client
     #   jupyter-server
-qwix==0.1.8.post12 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:b6f10049b135d2480e58054d4002ea38b5525c42be0f98647f315bcd70a39d7c
+qwix==0.1.8.post13 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
+    --hash=sha256:2b7ffede3f8580f06be42cf1b688d0eb73e9f69cb25192b70e2469d93ff3cbc0
     # via
     #   dewml (pyproject.toml)
     #   tokamax

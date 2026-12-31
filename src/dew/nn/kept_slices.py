@@ -17,7 +17,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable, Iterable, Sequence
-from typing import ClassVar, NamedTuple, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -31,9 +31,15 @@ from .copies import WideCopy
 from .expert_low_rank import Factor, LowRank, LowRankSite
 from .expert_parameters import Layered, recipe_takes_experts
 from .expert_routes import Gathered, Groups, RowRun, Variants, _rows_at, _scattered
+from .expert_rules import served_bank
 from .kernels import formats, projections
 from .kernels.combined import Combined
 from .numerics import recipe_role
+
+if TYPE_CHECKING:
+    from qwix._src.core.qarray import HowToQuantize
+
+    from dew.quantization import Annotated
 
 
 class Kept(NamedTuple):
@@ -70,7 +76,8 @@ class ExpertBank(StackedLeaf, Protocol):
     `kernel_axes`, as an adapter binds to it (`dew.lora`) and its layer's dispatch reads what the adapter adds
     (`BankReads`): its update (`low_rank`), each row's own adapter's over a set (`variants`), None where none
     does, and the experts it trains whole (`StackedLeaf`); `dispatch` its mixture's, which every leaf
-    declared of its experts names (`sharding.ExpertBox`)."""
+    declared of its experts names (`sharding.ExpertBox`); its kernel stored quantized where it is declared, as
+    a serving rule over its layer's products stores it (`served`, `expert_rules.served_bank`)."""
 
     num_experts: int
     in_features: int
@@ -81,6 +88,8 @@ class ExpertBank(StackedLeaf, Protocol):
     def low_rank(self) -> LowRank | None: ...
 
     def variants(self) -> Variants | None: ...
+
+    def served(self, kernel: jax.Array, how: HowToQuantize) -> Annotated: ...
 
 
 def with_slices(stack: Factor, rows, values: Factor) -> jax.Array:
@@ -344,7 +353,10 @@ class BankReads:
 
     @classmethod
     def of(cls, banks: Sequence[ExpertBank], kernels: tuple, count: int) -> Self:
-        """The reads of `banks`, `kernels` their kernels as the layer hands them to its dispatch."""
+        """The reads of `banks`, `kernels` their kernels as the layer hands them to its dispatch, each stored
+        quantized where a serving rule over the layer's products quantizes them (`expert_rules.served_bank`,
+        row 21493), read here, in the layer calling them."""
+        kernels = tuple(served_bank(kernel, bank.served) for bank, kernel in zip(banks, kernels, strict=True))
         updates = tuple(bank.low_rank() for bank in banks)
         variants = bank_variants(banks)
         kernels, kept = _kept_apart(kernels, tuple(bank.kept() for bank in banks), updates, count,
