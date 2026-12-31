@@ -92,6 +92,9 @@ class Walk:
         self._trees: dict[str, ast.Module] = {}
         self._sources: dict[str, bytes] = {}
         self._tables: dict[str, dict[str, str] | None] = {}
+        # The packages a closure's walk read the imports of and holds the trees of until their lazy tables are
+        # read (`_traverse`, `table`).
+        self._tables_unread: set[str] = set()
         self._table_is_package: dict[str, bool] = {}
         # Each module's summary (its imports, sites, lookups and tables read) by the code its walk passes
         # through none of (`apart`) and its name: one read past no excluded package's table is every scope's.
@@ -198,15 +201,23 @@ class Walk:
             imported, found = resolved_mod
             sites.update(found)
             pending.extend(name for name in imported - seen if not beneath(name, apart))
-            # A package's tree is held until its lazy table is read (`table`), which a module the walk reaches
-            # after it may ask: let go before, it was parsed again, so the walk's parses hung on the order it
-            # reached its modules, which a set's iteration (the process's hash seed) set (row 21654).
-            table_unread = module not in self._tables and self.files.get(module, "").endswith("__init__.py")
-            if release_ast and not table_unread:
-                self._parsed.pop(module, None)
-                self._trees.pop(module, None)
-                self._sources.pop(module, None)
+            # A package's tree is held until its lazy table is read (`table`, which lets it go then), which
+            # a module the walk reaches after it may ask: let go before, it was parsed again, so the walk's
+            # parses hung on the order it reached its modules, a set's iteration (the hash seed, row 21654).
+            if not release_ast:
+                continue
+            if module in self._tables or not self.files.get(module, "").endswith("__init__.py"):
+                self._release(module)
+            else:
+                self._tables_unread.add(module)
         return frozenset(seen), tuple(sorted(sites))
+
+    def _release(self, module: str) -> None:
+        """Let `module`'s syntax tree go, its parse and its source with it: a walk holds none past what it
+        still reads of it (`_traverse`, `table`)."""
+        self._parsed.pop(module, None)
+        self._trees.pop(module, None)
+        self._sources.pop(module, None)
 
     def cached_closure(self, roots: Sequence[str], apart: tuple[str, ...] = ()
                        ) -> tuple[frozenset[str], tuple[str, ...]] | None:
@@ -259,6 +270,10 @@ class Walk:
                 self._tables[package] = table(self.tree(package), package) if is_pkg else {}
             finally:
                 self._table_looked[package] = frozenset(self._looking.pop())
+            if package in self._tables_unread:
+                # Its imports read already and now its table: the walk reads nothing more of its tree.
+                self._tables_unread.discard(package)
+                self._release(package)
         # Its lookups each footprint holds, though read once a walk.
         for footprint in self._looking:
             footprint.update(self._table_looked[package])
@@ -322,10 +337,12 @@ class Walk:
                 assert walked_closure is not None
                 return walked_closure
             finally:
-                # Let go however the walk ends, a module changed under it among them (`_Changed`).
+                # Let go however the walk ends, a module changed under it among them (`_Changed`), and a
+                # package's whose table no module read.
                 self._parsed.clear()
                 self._trees.clear()
                 self._sources.clear()
+                self._tables_unread.clear()
                 self._apart = scope
 
 
