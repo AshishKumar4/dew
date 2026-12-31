@@ -12,6 +12,7 @@ the disk of a process killed before it deleted it."""
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import hashlib
 import logging
@@ -37,7 +38,7 @@ from dew._interrupts import (
 from dew._records import JSON, integer, integers, json_value, listed, record, text
 from dew.checkpoints._handlers import _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
-from dew.checkpoints._room import agreed_fault, cleared, faulted, maintained, need_here, remedy, short
+from dew.checkpoints._room import agreed_fault, cleared, faulted, maintained, need_here, probed, remedy, short
 from dew.checkpoints._step_records import step_header
 from dew.registry import from_record
 from dew.telemetry.records import CheckpointSkipped
@@ -136,6 +137,12 @@ WITHDRAWN = f"{ocp.path.atomicity_types.TMP_DIR_SUFFIX}-withdrawn-"
 Orbax's temporary suffix, which no listing of committed steps reads (`is_checkpoint_finalized`), and which a
 writer opening there and the clearing of what failed (`cleared`) delete, its step's own temporary name
 (the suffix alone) left to the step's next write."""
+
+REFUSED = ".dew-refused-"
+"""What names a file in a process's local directory, before a save's id, that marks that save refused where
+its withdrawal failed (`_withdrawn_together`): every listing of the directory, any handle's, reads no copy
+of it (`held`) until a withdrawal deletes the copy and the mark (the review of row 21655's fix: a withdrawal
+that failed left a whole copy of the refused save for a fresh handle to read)."""
 
 
 class _Hold:
@@ -358,12 +365,14 @@ def held(checkpoints: Checkpoints) -> Held:
     root = epath.Path(checkpoints.local_path)
     places: dict[Copy, str] = {}
     unlanded = checkpoints._local_unlanded
-    refused = unlanded.save if unlanded is not None and unlanded.withdrawn else None
+    held_refused = {unlanded.save} if unlanded is not None and unlanded.withdrawn else set()
 
     def found() -> None:
+        # The saves refused by this handle's own save in flight, and by any whose withdrawal failed.
+        refused = held_refused | {mark.name.removeprefix(REFUSED) for mark in root.glob(f"{REFUSED}*")}
         for directory in (root, root / ASIDE):
             for step in ocp.step.standard_name_format().find_all(directory):
-                if (copy := _copy_at(step.path)) is not None and (refused is None or copy.save != refused):
+                if (copy := _copy_at(step.path)) is not None and copy.save not in refused:
                     places[copy] = str(directory)
 
     def own() -> JSON:
@@ -493,7 +502,7 @@ def lacks_room(checkpoints: Checkpoints, failed: Exception, size: int) -> bool:
     opening, reload or setting aside writes no save: a failure there with no errno of room (row 21350: a
     `ValueError` opening it) is no want of room whatever the disk holds, so is read with `size` 0."""
     room = checkpoints._room
-    return short(failed, lambda: room.held(checkpoints.local_path), size)
+    return short(failed, probed(lambda: room.held(checkpoints.local_path), checkpoints.local_path), size)
 
 
 def _lacking[T](checkpoints: Checkpoints, part: Callable[[], T], size: int) -> Exception | None:
@@ -600,8 +609,8 @@ def landed(checkpoints: Checkpoints) -> None:
         interrupts_landed()  # What a held save or wait kept lands in its agreement.
         drained = _drained(checkpoints)
         if (broke := drained.broke) is not None:
-            goes_on = faulted(broke, True, lambda: checkpoints._room.held(checkpoints.local_path),
-                              drained.size) is not None
+            goes_on = faulted(broke, True, probed(lambda: checkpoints._room.held(checkpoints.local_path),
+                                                  checkpoints.local_path), drained.size) is not None
             return ["broke", f"{type(broke).__name__}: {broke}"[:2000], remedy(broke), goes_on]
         return ["landed"] if drained.lacking is None else ["room", drained.size]
 
@@ -664,6 +673,10 @@ def _withdrawn_together(checkpoints: Checkpoints, record: Unlanded, failed: Mapp
     except Exception as withdrawing:
         if not all(outcome[3] for outcome in failed.values()):
             raise
+        # Marked refused on every process first, so no handle reads a copy of it meanwhile (`REFUSED`): a mark
+        # that cannot be written either ends the run, no refused save left to be read.
+        agreed("a refused local save marked", lambda: (epath.Path(checkpoints.local_path)
+                                                        / f"{REFUSED}{record.save}").touch())
         maintained(checkpoints, "a local save's withdrawal", withdrawing)
         return False
     return True
@@ -687,10 +700,13 @@ def _drained(checkpoints: Checkpoints) -> Unlanded:
             interrupts_let(local.wait_until_finished)
         except Exception as waited:  # Its writer's own, kept for every landing of the save to state.
             failure = waited
-    room = failure is not None and unlanded.broke is None and lacks_room(checkpoints, failure, unlanded.size)
-    lacking = unlanded.lacking or (failure if room else None)
-    broke = unlanded.broke or (None if room else failure)
-    checkpoints._local_unlanded = unlanded._replace(drained=True, lacking=lacking, broke=broke)
+    # The writer's outcome kept before its disk's room is read for it, so nothing that read does loses it (the
+    # review of row 21655's fix: a probe that failed lost the failure, and the retry read the write landed).
+    drained = unlanded._replace(drained=True, broke=unlanded.broke or failure)
+    checkpoints._local_unlanded = drained
+    if failure is not None and drained.broke is failure and lacks_room(checkpoints, failure, unlanded.size):
+        checkpoints._local_unlanded = drained._replace(lacking=failure, broke=None)
+    lacking = checkpoints._local_unlanded.lacking
     if lacking is not None:
         _log.warning("the local checkpoint of step %d finds %s full: skipped, the steps before it as they "
                      "were (%s: %s)", unlanded.step, checkpoints.local_path, type(lacking).__name__, lacking)
@@ -725,6 +741,7 @@ def _withdrawn(checkpoints: Checkpoints, unlanded: Unlanded) -> None:
             place.rename(gone)
         if gone.exists():
             gone.rmtree()
+        (root / f"{REFUSED}{unlanded.save}").unlink(missing_ok=True)  # Its mark, the copy gone.
 
     interrupts_let_within(standing(checkpoints, moving=True), withdrawing)
     if checkpoints._local_manager is not None:
@@ -765,8 +782,13 @@ def made_room(checkpoints: Checkpoints, step: int) -> int | None:
 
 
 def _room_made(checkpoints: Checkpoints, step: int) -> int:
-    """`made_room`'s room made, and the save's place in the order of the pool's local saves."""
+    """`made_room`'s room made, and the save's place in the order of the pool's local saves: none while a
+    refused save still waits for its withdrawal (`_withdrawn_together`), whose slot no save takes before it
+    is withdrawn (the review of row 21655's fix: the next save took it, and the refusal was lost)."""
     landed(checkpoints)
+    if (pending := checkpoints._local_unlanded) is not None:
+        raise OSError(errno.EBUSY, f"the refused local save of step {pending.step} is still to be withdrawn "
+                                   f"from {checkpoints.local_path}")
     inventory = held(checkpoints)
     _unlisted(_held_key(checkpoints.local_path), checkpoints.local_path)
     found = readable(checkpoints, inventory, lambda copy: copy.step <= step)

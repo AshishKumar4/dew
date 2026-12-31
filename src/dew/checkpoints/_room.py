@@ -146,6 +146,23 @@ BUGS = (TypeError, AttributeError, NameError, AssertionError, NotImplementedErro
 storage: no fault the run goes on past (`faulted`)."""
 
 
+def probed(room: Callable[[], tuple[int, int, int] | None], where: str
+           ) -> Callable[[], tuple[int, int, int] | None]:
+    """`room`, a read of `where`'s room, as a diagnostic a judgment of a failure reads (`short`): one that
+    fails on a storage as broken as the save found it is said and reads as no room stated, so it never
+    replaces the save's own failure, nor leaves this process apart from its peers' agreement on it (the
+    review of row 21655's fix: a stale handle's `statvfs` replaced a write's failure and stranded the
+    peers)."""
+    def held() -> tuple[int, int, int] | None:
+        try:
+            return room()
+        except OSError as unread:
+            _log.warning("the room of %s could not be read (%r), and a failure there is judged without it",
+                         where, unread)
+            return None
+    return held
+
+
 def faulted(error: BaseException, stored: bool, room: Callable[[], tuple[int, int, int] | None],
             size: int) -> str | None:
     """What kind of storage fault a save's `error` is: "room", for want of room (`short`, `size` the bytes the
@@ -198,6 +215,17 @@ class Fault(NamedTuple):
         return f"on process(es) {sorted(self.told)}, {cause}: {fix}"
 
 
+class Unsaved(Exception):
+    """A run's last save its storage's `fault` failed past the run's wait (`waited`; at once with none), every
+    process alike: the run ends on it, its cause the fault's own failure, its local copy written first where
+    it keeps one (`dew.training._written`), the one outcome that copy is written for (row 21655)."""
+
+    def __init__(self, step: int, directory: str, fault: Fault):
+        super().__init__(f"The run's last checkpoint, step {step}, could not be written to {directory} "
+                         f"{fault.said()}")
+        self.fault = fault
+
+
 def agreed_fault(checkpoints: Checkpoints, error: BaseException | None, size: int, stored: bool = True,
                  directory: str | None = None) -> Fault | None:
     """The storage fault (`faulted`) of a save of `size` bytes in `directory` (the checkpoints' own where
@@ -210,7 +238,8 @@ def agreed_fault(checkpoints: Checkpoints, error: BaseException | None, size: in
     if error is None or isinstance(error, PeerFailure):
         verdict = None
     else:
-        verdict = faulted(error, stored, lambda: checkpoints._room.held(where), size) or "other"
+        room = probed(lambda: checkpoints._room.held(where), where)
+        verdict = faulted(error, stored, room, size) or "other"
     said = None if error is None or verdict is None else [f"{type(error).__name__}: {error}"[:2000],
                                                           remedy(error)]
     told = by_rank(from_every_process([verdict, said]))
@@ -435,7 +464,7 @@ def written(checkpoints: Checkpoints, step: int, write: Callable[[], None], *, f
         skip(checkpoints, step, checkpoints._writing, fault, say)
         return False
     if checkpoints.wait_seconds <= 0:
-        raise fault.failure
+        raise Unsaved(step, checkpoints.directory, fault) from fault.failure
     return waited(checkpoints, step, write, fault, say)
 
 
@@ -495,8 +524,7 @@ def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> I
     deletion_settled(checkpoints)
     good = checkpoints._newest(RESUME, None)
     for step in older_steps(checkpoints):
-        known = checkpoints._room.held(checkpoints.directory) is not None
-        if broadcast_from_process_zero(known and holds(checkpoints, size)):
+        if broadcast_from_process_zero(jax.process_index() == 0 and holds(checkpoints, size)):
             return
         by_owner("a step deleted for room", epath.Path(checkpoints.path(step)).rmtree)
         agreed("the steps standing past a deletion for room", checkpoints._open().reload)
@@ -537,7 +565,7 @@ def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None], fault
     grows past what it held at the last failed attempt where the fault was for room (a quota's failure leaves
     a filesystem's room as it was), on SIGUSR1 to process 0 or on Enter at its terminal, where a directory
     typed before Enter takes the save in place of the run's (`rescued`), as one `RESCUE` names does before the
-    first wait; every process tries again or stops as it says (`waking`)."""
+    first wait; every process tries again or stops as it says (`waking`), stopping on `Unsaved`."""
     ends, delay = time.monotonic() + checkpoints.wait_seconds, 15.0
     rescue = (os.environ.get(RESCUE) or None) if jax.process_index() == 0 else None
     with waking(checkpoints) as waiting:
@@ -554,7 +582,7 @@ def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None], fault
             if again is None:
                 return True
             fault, delay = again, min(delay * 2, 600.0)
-    raise fault.failure
+    raise Unsaved(step, checkpoints.directory, fault) from fault.failure
 
 
 def _waiting(checkpoints: Checkpoints, step: int, fault: Fault, seconds: float) -> str:
@@ -635,18 +663,23 @@ def preflight(checkpoints: Checkpoints, say: Callable[[str], None]) -> None:
 def holds(checkpoints: Checkpoints, size: int) -> bool:
     """Whether the checkpoints' directory holds a save of `size` bytes beside `MARGIN`, as its filesystem
     states its room; False where none states it."""
-    room = checkpoints._room.held(checkpoints.directory)
+    room = _stated(checkpoints)
     return room is not None and room[0] >= size + MARGIN and not (room[2] > 0 and room[1] == 0)
 
 
 def _bytes(checkpoints: Checkpoints) -> int:
     """The bytes the checkpoints' directory holds free, as its filesystem states them; -1 where none does,
     which never grows."""
-    held = checkpoints._room.held(checkpoints.directory)
+    held = _stated(checkpoints)
     return -1 if held is None else held[0]
 
 
 def _free(checkpoints: Checkpoints) -> int | str:
     """The bytes the checkpoints' directory holds free, as said; "unknown" where no filesystem states it."""
-    held = checkpoints._room.held(checkpoints.directory)
+    held = _stated(checkpoints)
     return "unknown" if held is None else held[0]
+
+
+def _stated(checkpoints: Checkpoints) -> tuple[int, int, int] | None:
+    """The room the checkpoints' directory states (`Room.held`), read as a diagnostic (`probed`)."""
+    return probed(lambda: checkpoints._room.held(checkpoints.directory), checkpoints.directory)()

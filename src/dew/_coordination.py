@@ -141,11 +141,13 @@ def broadcast_from_process_zero(value):
 
 class Look(NamedTuple):
     """What one process found looking for the mark process 0 wrote in a shared directory
-    (`seen_by_every_process`): whether it saw it, and the NFS mount it reads the directory through where that
-    mount caches lookups (`cached_lookups`), which may hide a file another host wrote."""
+    (`seen_by_every_process`): whether it saw it, the NFS mount it reads the directory through where that
+    mount caches lookups (`cached_lookups`), which may hide a file another host wrote, and, where it could
+    not read its mounts to tell, why (`unread`): a diagnostic, which never decides whether it saw."""
 
     seen: bool
     cached: str | None
+    unread: str | None = None
 
 
 def seen_by_every_process(directory: str) -> list[bool]:
@@ -193,7 +195,17 @@ def _seen(directory: str) -> list[list]:
     # Process 0's write agreed, so a write it cannot make (a read-only or full disk) raises on every
     # process rather than leaving them waiting for a mark that never lands (row 12176); its removal alike.
     agreed("the shared directory's mark", written)
-    seen = from_every_process([_sees(mark, directory), cached_lookups(directory)])
+
+    def looked() -> list:
+        # Its mounts read apart from the mark: a table it cannot read says why, and the look stands.
+        try:
+            cached, unread = cached_lookups(directory), None
+        except OSError as unreadable:
+            cached, unread = None, f"{type(unreadable).__name__}: {unreadable}"
+        return [_sees(mark, directory), cached, unread]
+
+    # Agreed, so a process whose look fails otherwise fails it on every one, none gathering alone.
+    _, seen = agreed_values("the shared directory's look", looked, lambda look: look)
     agreed("the shared directory's mark removed",
            lambda: os.remove(mark) if jax.process_index() == participants()[0] else None)
     return seen

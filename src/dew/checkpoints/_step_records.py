@@ -306,6 +306,9 @@ def _check_shared(directory: str) -> list[str]:
     cached = [f"process {rank} reads {directory} through the NFS mount {look.cached}, which caches lookups: "
               f"remount it with `-o lookupcache=none` on that host" for rank, look in looks.items()
               if look.cached is not None]
+    cached += [f"process {rank} could not read its mounts ({look.unread}), so whether it reads {directory} "
+               "through an NFS mount caching lookups is unknown" for rank, look in looks.items()
+               if look.unread is not None]
     blind = [rank for rank, look in looks.items() if not look.seen]
     if blind:
         raise UnsharedDirectory(

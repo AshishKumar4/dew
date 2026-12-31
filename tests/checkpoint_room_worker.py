@@ -52,6 +52,8 @@ def full_disk(args) -> dict:
     from affine_run import Regression
     from room_support import Quota, Quoted, nospace, scheduled, wrapped
 
+    from dew.checkpoints._room import Unsaved
+
     timeout = args.mode == "full_disk_timeout"
     # The last step's save refused past any wait (`--mode full_disk_timeout`), else steps 3 and 5 refused.
     refuses = scheduled({6: 1 << 30} if timeout else {3: 1, 5: 1 << 30})
@@ -59,11 +61,12 @@ def full_disk(args) -> dict:
     checkpoints = Quoted(str(args.out.parent / "run"), refuses, failure, room=Quota(0), keep=10, wait=2.0)
     try:
         steps, reported = fitted(checkpoints, Regression())
-    except (OSError, ValueError) as failure:
+    except Unsaved as failure:
         if not timeout:
             raise
-        # Each process raises its own save's failure past the wait process 0 timed for the pool.
-        return {"raised": type(failure).__name__, "refused": checkpoints.refused}
+        # Each process raises the save unsaved past the wait process 0 timed for the pool, its own failure the
+        # cause.
+        return {"raised": type(failure.__cause__).__name__, "refused": checkpoints.refused}
     return {"refused": checkpoints.refused, "skipped": checkpoints.skipped,
             "committed": checkpoints.committed(), "steps": steps, "reported": reported}
 
@@ -726,11 +729,13 @@ def refused_write(args) -> dict:
     next, process 0's writer refusing it past the save's admission as process 1 writes its whole copy, a
     replica of every shard: reports what each save raised, whether a second handle on the run's directories
     then reads the first step as the latest, before any wait, and whether the pool does once a wait settled
-    the write. As `refused_withdrawal`, process 1's deletion of its copy fails with an I/O error as the
-    refused save ends, and the wait withdraws it; the report says too whether any withdrawn copy's directory
-    is left on a process once the wait settled it (the review of the swept reads' fix: that copy stood, and a
-    handle read the refused save from it; a withdrawal failing on one process left the write in flight there
-    alone; row 21511: a deletion failing on one process left its whole replica for a fresh handle to read)."""
+    the write. As `refused_withdrawal`, process 1's withdrawal of its whole copy fails with an I/O error as it
+    renames the copy out of its step's place, the refused save ending, and the wait withdraws it; the report
+    says too whether any withdrawn copy's directory is left on a process once the wait settled it (the review
+    of the swept reads' fix: that copy stood, and a handle read the refused save from it; a withdrawal failing
+    on one process left the write in flight there alone; row 21511: a deletion failing on one process left
+    its whole replica for a fresh handle to read; the review of row 21655's fix: a rename failing left the
+    copy readable in its place)."""
     import contextlib
     import dataclasses
     import errno
@@ -752,25 +757,25 @@ def refused_write(args) -> dict:
     checkpoints.wait()
     root = epath.Path(checkpoints.local_path)
     paths = type(root)
-    save, rmtree, refusals = ocp.CheckpointManager.save, paths.rmtree, []
+    save, rename, refusals = ocp.CheckpointManager.save, paths.rename, []
 
     def saving(manager, *given, **asked):
         if jax.process_index() == 0:
             raise RuntimeError("writer refused")
         return save(manager, *given, **asked)
 
-    def deleting(path, *given, **asked) -> None:
-        # The withdrawal's deletion alone, the save refused by then (`Unlanded.withdrawn`).
+    def renaming(path, *given, **asked):
+        # The withdrawal's rename alone, the save refused by then (`Unlanded.withdrawn`).
         refused = checkpoints._local_unlanded is not None and checkpoints._local_unlanded.withdrawn
         if args.mode == "refused_withdrawal" and jax.process_index() == 1 and refused and not refusals:
             refusals.append(True)
-            raise OSError(errno.EIO, "Input/output error deleting a withdrawn copy")
-        rmtree(path, *given, **asked)
+            raise OSError(errno.EIO, "Input/output error renaming a withdrawn copy")
+        return rename(path, *given, **asked)
 
     raised = None
     try:
         with mock.patch.object(ocp.CheckpointManager, "save", saving), \
-                mock.patch.object(paths, "rmtree", deleting):
+                mock.patch.object(paths, "rename", renaming):
             checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
     except Exception as failure:  # the refusal's outcome is the report
         raised = type(failure).__name__

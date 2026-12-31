@@ -18,6 +18,7 @@ from dew._coordination import agree_process_phase, agreed, by_rank, from_every_p
 from dew.checkpoints import Checkpoints, Envelope, Ranking, _Laid
 from dew.checkpoints._laid import stored_form
 from dew.checkpoints._published import generation
+from dew.checkpoints._room import Unsaved
 from dew.data.dataset import DataPartition
 from dew.state import TrainState
 from dew.telemetry.profile import region
@@ -101,8 +102,8 @@ def saved_checkpoint[L, E](
             try:
                 trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
                     checkpoints.written(step, write, final=run.train is None, say=trainer._display.note)))
-            except Exception as unsaved:
-                if run.train is None and checkpoints.local_directory is not None:
+            except Unsaved as unsaved:
+                if checkpoints.local_directory is not None:
                     try:
                         saved_local()
                         checkpoints.wait()
