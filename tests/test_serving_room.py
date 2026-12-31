@@ -1533,6 +1533,100 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
             assert_drawn_alone(served(server, four), lone, four)
             server.programs.drained()
     assert max(size.rows for size in sizes_run(server)) == 4
+    _check_promoted_overlapping_subsets()
+
+
+def _check_promoted_overlapping_subsets() -> None:
+    """Overlapping subsets on cap=1: A on (0,1,2) behind on 0/1 & awaited on 2, foreground B on (0,1);
+    deliver B's vote first on rank 0 and A's first on rank 1 so both must enter XLA without deadlock."""
+    from dew.nn.kernels import admission
+
+    ranks = [admission.CompileSlots(lambda: 1, available_memory=lambda: 100) for _ in range(3)]
+    a_reserved = [threading.Event(), threading.Event()]
+    b0_committed, a1_committed = threading.Event(), threading.Event()
+    vote_a_bar, vote_b_bar, xla_a_bar, xla_b_bar = (threading.Barrier(n) for n in (3, 2, 3, 2))
+    failures: list[BaseException] = []
+
+    def held_on(rank_slots, key, vote, *, xla_bar: threading.Barrier,
+                entered: threading.Event | None = None, awaited: bool = False) -> None:
+        try:
+            ctx = admission.behind(aw := admission.Behind[None]()) if awaited else contextlib.nullcontext()
+            if awaited:
+                aw.awaited = True
+            with ctx, rank_slots.held_collective(reserved=30, order_key=key, agree_all=vote):
+                assert rank_slots._waited + rank_slots._tentative_waited <= 1
+                assert rank_slots._behind + rank_slots._tentative_behind <= 1
+                if entered is not None:
+                    entered.set()
+                xla_bar.wait(timeout=5)
+        except BaseException as exc:
+            failures.append(exc)
+
+    def make_vote(bar: threading.Barrier, mark: threading.Event | None = None,
+                  hold: threading.Event | None = None):
+        def _vote(_phase: str, *, acquired: bool, **_kw) -> tuple[bool, bool, bool, bool]:
+            assert acquired
+            if mark is not None:
+                mark.set()
+            bar.wait(timeout=5)
+            assert hold is None or hold.wait(5), "opposite delivery gate timed out"
+            return True, True, False, True
+        return _vote
+
+    workers = [threading.Thread(target=fn, daemon=True) for fn in (
+        lambda: held_on(ranks[0], (1, "ov-a", "a"), make_vote(vote_a_bar, a_reserved[0], b0_committed),
+                        xla_bar=xla_a_bar),
+        lambda: held_on(ranks[1], (1, "ov-a", "a"), make_vote(vote_a_bar, a_reserved[1]),
+                        xla_bar=xla_a_bar, entered=a1_committed),
+        lambda: held_on(ranks[0], (0, "ov-b", "b"), make_vote(vote_b_bar),
+                        xla_bar=xla_b_bar, entered=b0_committed),
+        lambda: held_on(ranks[1], (0, "ov-b", "b"), make_vote(vote_b_bar, hold=a1_committed),
+                        xla_bar=xla_b_bar),
+        lambda: held_on(ranks[2], (1, "ov-a", "a"), make_vote(vote_a_bar),
+                        xla_bar=xla_a_bar, awaited=True))]
+    workers[0].start()
+    workers[1].start()
+    assert a_reserved[0].wait(5) and a_reserved[1].wait(5)
+    assert ranks[0]._tentative_behind == 1 and ranks[1]._tentative_behind == 1
+    for worker in workers[2:]:
+        worker.start()
+    for worker in workers:
+        worker.join(5)
+        assert not worker.is_alive(), "overlapping-subset promoted collective deadlocked on opposite delivery"
+    assert not failures and all(s._total_active() == 0 and s._total_reserved() == 0 for s in ranks)
+    # When the foreground lane is free on unanimous promotion, the ticket transfers into `_waited` cleanly.
+    free_in, free_rel, step_in, step_rel = (threading.Event() for _ in range(4))
+    free_counts: list[tuple[int, int]] = []
+    solo = admission.CompileSlots(lambda: 1)
+
+    def run_free() -> None:
+        with solo.held_collective(reserved=0, order_key=(1, "", "free"),
+                                  agree_all=lambda _p, **_k: (True, True, False, True)):
+            free_counts.append((solo._waited, solo._behind))
+            free_in.set()
+            assert free_rel.wait(5)
+
+    def run_step() -> None:
+        with solo.held(reserved=0):
+            step_in.set()
+            step_rel.wait(5)
+
+    t_free, t_step = (threading.Thread(target=fn, daemon=True) for fn in (run_free, run_step))
+    try:
+        t_free.start()
+        assert free_in.wait(5) and free_counts == [(1, 0)]
+        t_step.start()
+        time.sleep(0.05)
+        assert not step_in.is_set()
+        free_rel.set()
+        t_free.join(5)
+        assert step_in.wait(5)
+        step_rel.set()
+        t_step.join(5)
+    finally:
+        free_rel.set()
+        step_rel.set()
+    assert solo._total_active() == 0
 
 
 @pytest.mark.usefixtures("unshared")
