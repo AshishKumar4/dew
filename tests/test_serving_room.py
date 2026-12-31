@@ -1631,6 +1631,33 @@ def _check_promoted_overlapping_subsets() -> None:
     _check_anchor_failure_and_late_awaited(admission)
 
 
+def _wait_enrolled(slots) -> None:
+    """Block until one waiter has enrolled in `slots._waiting`."""
+    deadline = time.monotonic() + 5
+    while slots._waiting < 1 and time.monotonic() < deadline:
+        time.sleep(0.002)
+    assert slots._waiting == 1
+
+
+def _two_peer_barrier():
+    """Return `(exchange, peer1_entered)` for a two-peer ordered word exchange."""
+    entered, lock, done = threading.Event(), threading.Lock(), threading.Event()
+    words, arrived = ["", ""], [0]
+
+    def exchange(slot: int, word: str) -> list[str]:
+        with lock:
+            words[slot] = word
+            arrived[0] += 1
+            if slot == 1:
+                entered.set()
+            if arrived[0] == 2:
+                done.set()
+        assert done.wait(5), "two-peer admission rendezvous deadlocked"
+        return list(words)
+
+    return exchange, entered
+
+
 def _check_rank_local_anchor_failure(admission) -> None:
     """Rank-local anchor failures unwind all peers through `_coordination.agreed_values` on both the pool
     `_round` path and an injected round transport, preserving noncontiguous `peers` identity (21599)."""
@@ -1644,20 +1671,9 @@ def _check_rank_local_anchor_failure(admission) -> None:
     def run_case(*, injected: bool) -> None:
         r0 = admission.CompileSlots(lambda: 1, available_memory=fail_mem)
         r1 = admission.CompileSlots(lambda: 1, available_memory=lambda: 100)
-        r1_in_vote, round_lock, round_done = threading.Event(), threading.Lock(), threading.Event()
-        words, arrived, local_slot = ["", ""], [0], threading.local()
+        exchange, r1_in_vote = _two_peer_barrier()
+        local_slot = threading.local()
         outcomes: list[BaseException | None] = [None, None]
-
-        def exchange(slot: int, word: str) -> list[str]:
-            with round_lock:
-                words[slot] = word
-                arrived[0] += 1
-                if slot == 1:
-                    r1_in_vote.set()
-                if arrived[0] == 2:
-                    round_done.set()
-            assert round_done.wait(5), "two-peer admission rendezvous deadlocked on rank-local failure"
-            return list(words)
 
         def run_peer(slot: int, slots) -> None:
             local_slot.slot = slot
@@ -1681,8 +1697,9 @@ def _check_rank_local_anchor_failure(admission) -> None:
             t0.start()
             t0.join(5)
             t1.join(5)
-        assert isinstance(outcomes[0], OSError) and isinstance(outcomes[1], _coordination.PeerFailure)
-        assert outcomes[1].rank == 2
+        peer_err = outcomes[1]
+        assert isinstance(outcomes[0], OSError) and isinstance(peer_err, _coordination.PeerFailure)
+        assert peer_err.rank == 2
         with _coordination.within(peers):
             assert _coordination._heard(outcomes[0])
         assert all(s._tentative_behind == 0 and s._tentative_waited == 0
@@ -1691,6 +1708,100 @@ def _check_rank_local_anchor_failure(admission) -> None:
 
     run_case(injected=False)
     run_case(injected=True)
+    _check_replace_rss_failure_unwinds_and_wakes(admission, peers)
+
+
+def _check_replace_rss_failure_unwinds_and_wakes(admission, peers: tuple[int, int]) -> None:
+    """A transient `_process_memory()` failure during `replace._release_locked()` unwinds peers via
+    `_coordination.agreed_values`, wakes blocked waiters before `acquire_collective` exits, and clears the
+    stale RSS baseline so retired pages are never credited against a live sibling (row 21613)."""
+    from dew import _coordination
+    avail, rss, fail_once = [100], [0], [False]
+
+    def sample_rss() -> int:
+        if fail_once[0]:
+            fail_once[0] = False
+            raise OSError("proc statm unavailable")
+        return rss[0]
+
+    r0 = admission.CompileSlots(lambda: 2, available_memory=lambda: avail[0], process_memory=sample_rss)
+    r1 = admission.CompileSlots(lambda: 2, available_memory=lambda: 100)
+    sibling = r0.acquire(reserved=20)
+    retired = r0.acquire(reserved=20)
+    # 1. Direct `release()` on transient RSS failure clears stale baseline (0 -> None) so 20 B retained
+    # pages are never credited against sibling's 20 B (avail=28 must reject 20 B instead of admitting).
+    rss[0], avail[0], fail_once[0] = 20, 28, True
+    with pytest.raises(OSError):
+        retired.release()
+    with admission._CHANGED:
+        assert r0._rss_baseline is None and not r0._fits_memory(20) and r0._rss_baseline == 20
+
+    # 2. Direct `release()` wakes a blocked CPU-slot waiter even when the RSS sample throws.
+    avail[0] = 100
+    extra = r0.acquire(reserved=0)
+    direct_in = threading.Event()
+    t_dir = threading.Thread(target=lambda: (r0.acquire(reserved=0).release(), direct_in.set()), daemon=True)
+    t_dir.start()
+    _wait_enrolled(r0)
+    assert not direct_in.is_set()
+    fail_once[0] = True
+    with pytest.raises(OSError):
+        extra.release()
+    assert direct_in.wait(5), "direct release() must wake waiter even when RSS sample fails"
+    t_dir.join(5)
+
+    # 3. Two-peer `replace` with transient RSS failure wakes waiter before rank 0 exits `vote()` and unwinds
+    # the healthy peer with `PeerFailure` preserving noncontiguous `peers` IDs.
+    replaced = r0.acquire(reserved=20)
+    waiter_in, hold_vote, vote_seen = threading.Event(), threading.Event(), threading.Event()
+    exchange, r1_in_vote = _two_peer_barrier()
+    outcomes: list[BaseException | None] = [None, None]
+
+    def run_peer(slot: int, slots, prior=None) -> None:
+        key = (1, "", "replace-rss")
+
+        def transport(_p: str, word: str) -> list[str]:
+            if slot == 0:
+                vote_seen.set()
+                assert hold_vote.wait(5), "vote release gate timed out"
+            return exchange(slot, word)
+
+        vote = admission._collective_vote(key, peers=peers, agree_all=transport)
+        try:
+            ticket = slots.acquire_collective(reserved=40, order_key=key, vote=vote, replace=prior)
+            ticket.release()
+        except BaseException as failure:
+            outcomes[slot] = failure
+
+    waiter = threading.Thread(target=lambda: (r0.acquire(reserved=20).release(), waiter_in.set()),
+                              daemon=True)
+    t1 = threading.Thread(target=run_peer, args=(1, r1), daemon=True)
+    t0 = threading.Thread(target=run_peer, args=(0, r0, replaced), daemon=True)
+    try:
+        waiter.start()
+        _wait_enrolled(r0)
+        assert not waiter_in.is_set()
+        fail_once[0] = True
+        t1.start()
+        assert r1_in_vote.wait(5) and r1._tentative_behind == 1
+        t0.start()
+        assert vote_seen.wait(5)
+        assert waiter_in.wait(5), "replace release must wake waiter while rank 0 is still inside vote()"
+        waiter.join(5)
+        hold_vote.set()
+        t0.join(5)
+        t1.join(5)
+    finally:
+        fail_once[0] = False
+        hold_vote.set()
+        sibling.release()
+        replaced.release()
+    peer_err = outcomes[1]
+    assert isinstance(outcomes[0], OSError) and isinstance(peer_err, _coordination.PeerFailure)
+    assert peer_err.rank == peers[0]
+    assert all(s._tentative_behind == 0 and s._tentative_waited == 0
+               and s._total_active() == 0 and s._total_reserved() == 0
+               and not s._pending_collective for s in (r0, r1))
 
 
 def _check_anchor_failure_and_late_awaited(admission) -> None:
