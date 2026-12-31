@@ -11,6 +11,7 @@ import jax.numpy as jnp
 
 from dew._cache import unintercepted
 from dew._rime import composites
+from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.precision import float32_einsum
@@ -151,14 +152,18 @@ def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans:
 def _attend_pulled(saved: tuple, operands: tuple, dout: jax.Array, live: tuple[int, ...]) -> tuple:
     """The call's first-order reverse, its meaning's (`_straight_through`) pulled back from the operands
     themselves, which the forward saves nothing beside (no `[B, H, Q, K]` weights held to the backward): the
-    cotangents of the operands' leaves at `live`, the bias terms' gradients formed with the query's, key's and
-    value's cotangents (`with_gradients_formed`)."""
+    meaning differentiated in the operands' leaves at `live` alone (`programs.holes`), so a frozen query, key
+    or bias forms no cotangent; the live bias terms' gradients formed with the live query's, key's and
+    value's cotangents (`with_gradients_formed`), the operands' first leaves."""
     del saved
-    _, pullback = jax.vjp(_straight_through, *operands)
-    d_query, d_key, d_value, d_spans, d_scored = pullback(dout)
-    (d_query, d_key, d_value), d_terms = with_gradients_formed((d_query, d_key, d_value), d_scored.terms)
-    pulled = jax.tree.leaves((d_query, d_key, d_value, d_spans, dataclasses.replace(d_scored, terms=d_terms)))
-    return tuple(pulled[index] for index in live)
+    leaves = jax.tree.leaves(operands)
+    moving, fill = programs.holes(operands, [index in live for index in range(len(leaves))])
+    _, pullback = jax.vjp(lambda *values: _straight_through(*fill(values)), *moving)
+    pulled = pullback(dout)
+    inputs = len(jax.tree.leaves(operands[:3]))
+    formed = with_gradients_formed(tuple(c for index, c in zip(live, pulled, strict=True) if index < inputs),
+                                   tuple(c for index, c in zip(live, pulled, strict=True) if index >= inputs))
+    return (*formed[0], *formed[1])
 
 
 _attend = bind(Statement("test_a_quantized_attention_holds_every_order", meaning=_straight_through),
