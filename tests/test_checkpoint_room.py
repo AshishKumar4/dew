@@ -1247,7 +1247,7 @@ def test_a_late_score_an_interrupt_ends_on_one_process_leaves_neither_a_plan_and
     as the run's retention is planned: process 1 raises it and process 0 the cancellation, neither holds a
     plan, and each closes its checkpoints, neither left at a cut the other never comes to (the review of row
     21655's fix: the peer whose plan finished kept it, and its close cut alone)."""
-    reports = run_pool("late_interrupt", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    reports = run_pool("late_plan_interrupted", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
     assert reports == [{"raised": "PeerCancelled", "planned": False, "closed": True},
                        {"raised": "KeyboardInterrupt", "planned": False, "closed": True}], reports
 

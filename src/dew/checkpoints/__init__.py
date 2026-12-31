@@ -1516,7 +1516,8 @@ class Checkpoints:
                 if not isinstance(failed, Exception):
                     raise
                 # One its storage fails is said and cut at a later save's projection (row 21655).
-                return maintained(self, "a projection's cut", failed)
+                maintained(self, "a projection's cut", failed)
+                return
             cuts = record(told[0], "a projection's cut")
             if cuts:
                 # Every process holds the cut's deletion, process 0 its worker, which every one settles at
