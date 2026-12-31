@@ -55,11 +55,9 @@ REFERENCE = "xla"
 CHOICES = frozenset({"grouped_matmul", "gemm_epilogue"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that its routes run its case's kernel
 (`KERNELS`) and that any choice outside `CHOICES` runs at XLA, which none does."""
-KERNELS = {"grouped_matmul": frozenset({"rime", "apart"}), "gemm_epilogue": frozenset({"fused"})}
+KERNELS = {"grouped_matmul": frozenset({"rime"}), "gemm_epilogue": frozenset({"fused"})}
 """The kernels under test of each choice the cells run, a cell its case's `kernel`: Rime's launches, a
-word-packed matrix's reading its words (`WORDS`) among them, a paired call's products apart by name
-(`grouped_matmul.PRODUCTS_APART`, as a coded expert layer's are, `coded_launches.CODED`), and the stored
-squares' epilogue in them."""
+word-packed matrix's reading its words (`WORDS`) among them, and the stored squares' epilogue in them."""
 SQUARED = (("sm100", "bfloat16"), ("sm100", "float16"))
 """The stored squares' cells (`a_projections_stored_squares_are_on_par`), a GPU and the rows' dtype each:
 every 16-bit dtype the epilogue takes, on the tier's GPU whose Rime launch stores summed outputs (a
@@ -294,8 +292,6 @@ CASES = (
     ('sm80', 'rime', 'dense', 'ternary', 'plain', 'bfloat16'),
     ('sm90', 'rime', 'dense', 'n-major', 'paired', 'bfloat16'),
     ('sm80', 'rime', 'grouped', 'k-major', 'paired', 'float16'),
-    ('sm90', 'apart', 'dense', 'n-major', 'paired', 'bfloat16'),
-    ('sm80', 'apart', 'grouped', 'k-major', 'paired', 'float16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("gemm")`, regenerated where the axes or the route's support change)."""

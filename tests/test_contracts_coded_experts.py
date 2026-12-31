@@ -1167,25 +1167,22 @@ def _coded_layer_traced(form: str, *, named: dict | None = None, target: str = '
 @pytest.mark.parametrize("form", ["nvfp4", "mxfp8"])
 def test_a_coded_layer_named_apart_runs_its_products_apart(form):
     """A layer whose launches take its rows' codes, the run naming the grouped products apart
-    (`Kernels(grouped_matmul='apart')`): no launch of the layer whole (its rows coded by none), its three
-    products each its own call under its own selector, which may take a launch of its own (row 21581); left
-    to its selectors, the layer launches whole over the codes, or, where none takes it, runs XLA's program,
-    not its products apart."""
+    (`Kernels(grouped_matmul='apart')`): its composition, answered by the layer, no launch of it planned or
+    run (its rows coded by none), its three products each its own call under its own selector, which may
+    take a launch of its own (row 21581); left to its selectors, the layer launches whole over the codes,
+    or, where none takes it (a Hopper's), runs XLA's program, the launches' refusal said, as it does named
+    onto Rime's there."""
     def layer(routes) -> list:
         return [route for route in routes if route.site.startswith('dew.nn.kernels.coded_launches')]
 
     assert _rows_coded(_coded_layer_traced(form)[0]) == 2
-    graph, routes = _coded_layer_traced(form, named={'grouped_matmul': 'apart'})
-    assert _rows_coded(graph) == 0
-    assert [route.kernel for route in layer(routes)] == ['apart'], routes
-    products = [route for route in routes if route not in layer(routes)]
-    assert len(products) >= 3 and all(route.kernel != 'apart' for route in products), routes
-    # Unnamed where no launch takes the layer (a Hopper's), XLA's program, the launches' refusal said; named
-    # Rime's there, its refusal hands the layer on to XLA's; named apart there, its products apart.
-    for named, route in ((None, 'xla'), ('rime', 'xla'), ('apart', 'apart')):
+    for target in ('sm103', 'sm90'):
+        graph, routes = _coded_layer_traced(form, target=target, named={'grouped_matmul': 'apart'})
+        assert _rows_coded(graph) == 0 and not layer(routes), routes
+        assert len(routes) >= 3 and all(route.kernel != 'apart' for route in routes), routes
+    for named in (None, 'rime'):
         _, routes = _coded_layer_traced(form, target='sm90', named=named and {'grouped_matmul': named})
-        said = [(each.kernel, each.refusal is not None) for each in layer(routes)]
-        assert said == [(route, named != 'apart')], (named, routes)
+        assert [(each.kernel, each.refusal is not None) for each in layer(routes)] == [('xla', True)], routes
 
 
 @pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])
