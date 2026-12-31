@@ -616,6 +616,38 @@ def test_a_repeated_join_read_in_turn_reads_each_pass_of_its_shuffled_member_as_
     assert resumed == [whole(batch) for batch in batches[at + 1:]]
 
 
+def test_a_repeated_concatenation_reads_its_finite_member_each_pass_and_its_endless_one_on():
+    """A concatenation of an expansion of four documents, which streams, and shuffled indexed rows repeated
+    endlessly (`repeat()`), cut past the expansion and repeated three times: each pass reads the expansion
+    whole, then the endless member on where the last pass left it, as the concatenation uncut reads them, and
+    a read restored inside the second pass's endless rows reads on alike (the review of row 21235's fix: the
+    endless member, read on whole, held the sequence at it, each later pass leaving the expansion out)."""
+    from saved_share_reads import whole
+
+    halved = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(_halves,
+                                                                                   identity="halves@1")
+    endless = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3).repeat()
+    joined, size = concat([halved, endless]), 8 + 6
+    data = compile(joined.take(size).repeat(3).batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        batches, states = [], []
+        for batch in itertools.islice(stream, 3 * size + 1):
+            states.append(stream.get_state())
+            batches.append(batch)
+    uncut = compile(joined.take(8 + 3 * 6).batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(uncut.train(DataPartition())) as stream:
+        straight = [_held(batch)[0] for batch in itertools.islice(stream, 8 + 3 * 6)]
+    read = [_held(batch)[0] for batch in batches]
+    passes = [read[at:at + size] for at in range(0, 3 * size, size)]
+    assert len(read) == 3 * size, read
+    assert all(each[:8] == straight[:8] for each in passes), (passes, straight)
+    assert [row for each in passes for row in each[8:]] == straight[8:], (passes, straight)
+    at = 2 * size - 3  # Inside the second pass's endless rows.
+    with positioned(data.train, state=states[at]) as reader:
+        resumed = [whole(batch) for batch in itertools.islice(reader, 3 * size)]
+    assert resumed == [whole(batch) for batch in batches[at + 1:]]
+
+
 def test_a_repeat_inside_a_joined_member_reads_on_past_the_passes_it_reached():
     """A concatenation whose first member repeats a shuffled expansion twice, itself repeated twice: the
     member reopened by the outer repeat reads on past the passes its own repeat reached, four passes of its

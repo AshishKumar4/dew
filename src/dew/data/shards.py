@@ -19,7 +19,7 @@ from dew import _position
 from dew._records import boolean, integer, integers, listed, record
 
 from .dataset import LONG_RUN, DataPartition, Loading, logged_run, restore_parent
-from .mixing import ADVANCING, READ, Parts, opened, reached
+from .mixing import ADVANCING, READ, Parts, frontier, opened, reached
 from .sources.base import IndexedShards, Shard, ShardManifest, ShardOpener, ShardRows
 
 if TYPE_CHECKING:
@@ -403,7 +403,7 @@ class _SequentialIterator(grain.DatasetIterator):
         stands, holds it: a copy, a position's, of what it keeps (`_last`)."""
         if self.rows is None:
             return dict(self._last)
-        passes = reached(self.rows.get_state() if rows is None else rows)
+        passes = frontier(self.rows.get_state() if rows is None else rows)
         return {**self._last, **({} if passes is None else {str(self.place): passes})}
 
     def set_state(self, state: Mapping[str, object]) -> None:
