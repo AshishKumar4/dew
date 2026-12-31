@@ -201,9 +201,9 @@ class Contest:
         window, till the update ends."""
         self.opened_at = 0
         """The run's step at which the update it began last opened (`FitRun.current`)."""
-        self.closed_by: Committed | None = None
-        """The commit outcome of another step's call that ended the update it began (`FitRun.ended_by`),
-        which it moves on by as it next meets the run's state (`met`, `dropped`)."""
+        self.closed_by: jax.Array | None = None
+        """The commits another step's call that ended the update it began states (`FitRun.ended_by`,
+        `commits_of`), which it moves on by as it next meets the run's state (`met`, `dropped`)."""
         self.within: tuple[int, int] | None = None
         """Which update it began or joined (`Open.at`: the updates its state had committed then and the step
         its window began at), which a state another step laid out last stands in still or not, whatever its
@@ -355,7 +355,7 @@ class Contest:
                 self._entered(sum(each.code for each in self.contestants))
             else:
                 self.begun = False
-                self._ended(timed=self.whole, active=True, dropped=dropped(stepped[-1]))
+                self._ended(timed=self.whole, active=True, dropped=dropped(commits_of(stepped[-1])))
             if self.taken is not None and self.taken[0] != running:
                 stepped = (self.laid_for_taken(stepped[0]), *stepped[1:])
         return stepped
@@ -667,11 +667,17 @@ def unproven(run: FitRun) -> Compiled | None:
     return held.contestants[1].compiled if isinstance(held, Contest) and held.unproven else None
 
 
-def dropped(committed: Committed | None) -> bool:
-    """Whether the update a step's call ended committed nothing (`Committed.count`, a value every device
-    holds alike): its window dropped, a rejected closing attempt's. A step stating no commit (`Committed`
-    None: a custom step's own update) committed its own."""
-    return committed is not None and not local_count(committed.count)
+def commits_of(committed: Committed | None) -> jax.Array | None:
+    """The commits a step's call states (`Committed.count`), None where it states none (a custom step's own
+    update)."""
+    return None if committed is None else committed.count
+
+
+def dropped(count: jax.Array | None) -> bool:
+    """Whether the update a step's call ended committed nothing, by the commits it states (`commits_of`, a
+    value every device holds alike): its window dropped, a rejected closing attempt's. A step stating none
+    committed its own."""
+    return count is not None and not local_count(count)
 
 
 def placing[L, E](trainer: Trainer[L, E], run: FitRun, signature: Signature) -> None:
