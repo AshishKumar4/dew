@@ -427,8 +427,9 @@ ADVANCING = "dew.advancing"
 """Whether a lazy reader's parts open past the passes they last reached (`READ`), as a repeat's rewind that
 reads each pass as its own marks it (`rewound`)."""
 COUNTS_DRAWS = "dew.drawn"
-"""In a stream's draws' position (`dew.data.passes.Drawn`, beside Grain's random map's), that it counts the
-rows it drew for (`DRAWS`) on past a pass, as a read of indexed rows and the read's own repeat count them:
+"""In a stream's draws' position (`dew.data.passes.Drawn`, beside Grain's random maps' within it, however
+deep: `_draws`), that it counts the rows each drew for (`DRAWS`) on past a pass, as a read of indexed rows and
+the read's own repeat count them:
 a repeat that reads each pass as its own rewinds every other part of it and goes on counting (`rewound`), and
 a lazy reader keeps the count of each part it reads (`reached`) and opens the part afresh past it
 (`_placed`), so each pass draws anew (`dew.data.plan.STREAM_DRAWS`; row 21652: every pass of a written
@@ -467,10 +468,41 @@ def reached(state: Parts) -> Parts | None:
             return {CUT: True}
         held = {key: part for key, part in kept.items() if part is not None}
         if COUNTS_DRAWS in state:  # The draws it counted, which a part opened afresh counts on from.
-            held[COUNTS_DRAWS] = state[DRAWS]
+            held[COUNTS_DRAWS] = _draws(state)
         return held or None
     parts = [reached(part) if isinstance(part, Mapping | list | tuple) else None for part in state]
     return parts if any(part is not None for part in parts) else None
+
+
+def _draws(state: Parts) -> Parts | None:
+    """The counts of the rows each of Grain's random maps within `state` drew for (`DRAWS`), however deep (a
+    program's Grain step's, `dew.data.plan.NATIVE_DRAWS`), the mappings and sequences leading to them kept,
+    every other part left out; None where it holds none."""
+    if isinstance(state, Mapping):
+        held = {key: part if key == DRAWS else _draws(part) for key, part in state.items()
+                if key == DRAWS or isinstance(part, Mapping | list | tuple)}
+        return {key: part for key, part in held.items() if part is not None} or None
+    parts = [_draws(part) if isinstance(part, Mapping | list | tuple) else None for part in state]
+    return parts if any(part is not None for part in parts) else None
+
+
+def _drawn_onto(state: Mapping[str, object], draws: object) -> dict[str, object]:
+    """`state` with each count `draws` holds (`_draws`) where it holds one, every other part as it is."""
+    if not isinstance(draws, Mapping):
+        return dict(state)
+    held = {key: _drawn_on(part, draws[key]) if key in draws else part for key, part in state.items()}
+    return {**held, DRAWS: draws[DRAWS]} if DRAWS in draws else held
+
+
+def _drawn_on(part: object, draws: object) -> object:
+    """`_drawn_onto` of a part of a position, a mapping or a sequence of them, every other part as it is."""
+    if isinstance(part, Mapping):
+        return _drawn_onto(part, draws)
+    if isinstance(part, list | tuple) and isinstance(draws, list | tuple) and len(part) == len(draws):
+        parts = [_drawn_on(each, held) for each, held in zip(part, draws, strict=True)]
+        return (parts if isinstance(part, list) else part._make(parts) if isinstance(part, _NamedTuple)
+                else tuple(parts))
+    return part
 
 
 def _following(passes: Parts) -> Parts:
@@ -503,7 +535,11 @@ def _placed(state: Parts, passes: Parts, whole: Parts | None) -> Parts:
                   and isinstance(part, Mapping | list | tuple)
                   and isinstance(held := passes[key], Mapping | list | tuple) else part
                   for key, part in state.items()}
-        return {**placed, DRAWS: passes[COUNTS_DRAWS]} if COUNTS_DRAWS in passes else placed
+        if COUNTS_DRAWS not in passes:
+            return placed
+        # A position a Dew before row 21676 saved names its one count itself.
+        drawn = passes[COUNTS_DRAWS]
+        return _drawn_onto(placed, {DRAWS: drawn} if isinstance(drawn, int) else drawn)
     if isinstance(state, list | tuple) and isinstance(passes, list | tuple) and len(state) == len(passes):
         parts = [_placed(part, held, _within(whole, index)) if isinstance(part, Mapping | list | tuple)
                  and isinstance(held, Mapping | list | tuple) else part
@@ -1441,7 +1477,7 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object], *,
     if advancing and PASS in start and PASS in current:
         kept[PASS] = integer(current[PASS], "a pass of indexed rows") + 1
     if advancing and COUNTS_DRAWS in start and COUNTS_DRAWS in current:
-        kept[DRAWS] = current[DRAWS]
+        kept = _drawn_onto(kept, _draws(current))
     return kept
 
 

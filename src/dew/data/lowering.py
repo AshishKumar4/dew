@@ -172,7 +172,7 @@ from dew.data.pipeline import (
     members_held,
     namespaced,
 )
-from dew.data.plan import PASSES, STREAM_DRAWS, STREAM_PASSES, Manifest
+from dew.data.plan import DRAW_RULES, PASSES, STREAM_PASSES, Manifest
 from dew.data.readers import WorkerMirrors
 from dew.data.shards import _Sequential, bounded as shards_bounded, bounded_places, cut, fills, streamed
 from dew.data.sources import base
@@ -1674,16 +1674,15 @@ class _Build:
     @property
     def advancing(self) -> bool:
         """Whether a stream this build repeats reads each pass as its own pass of the indexed rows under it
-        (`dew.data.plan.STREAM_PASSES`): not where the position it reads on from names no such rule
-        (`unnamed`), whose passes replay the first, as the Dew that saved it read them."""
+        (`dew.data.plan.STREAM_PASSES`): not where the position it reads on from names none (`unnamed`)."""
         return "stream_passes" not in self.unnamed
 
-    def counts_draws(self) -> bool:
-        """Whether a draw over a stream counts on past a repeat's pass (`STREAM_DRAWS`), which it then names:
-        not where the position it reads on from names no such rule, whose passes drew as the first did; a
-        read's own repeat names it too (`advancing` is a written repeat's; the review of row 21652's fix)."""
-        counts = "stream_draws" not in self.unnamed
-        self.noted.update({"stream_draws": STREAM_DRAWS} if counts else {})
+    def counts_draws(self, rule: str = "stream_draws") -> bool:
+        """Whether draws over a stream count on past a repeat's pass by `rule` (`STREAM_DRAWS`, Dew's random
+        steps'; `NATIVE_DRAWS`, a program's Grain step's), named so: not where the position it reads on from
+        names none, whose passes drew as the first did (the review of row 21652's fix; row 21676)."""
+        counts = rule not in self.unnamed
+        self.noted.update({rule: DRAW_RULES[rule]} if counts else {})
         return counts
 
     def repeated(self, rows: Rows, epochs: int | None, name: str, *, certain: bool = True,
@@ -2028,9 +2027,11 @@ class _Build:
                 worker_init_fn=functools.partial(started_worker, tables=self.tables),
             )
         elif isinstance(stage, Native):
-            # A Grain step reads cache fills through an iterator that owns them (`_Filled`).
+            # Cache fills read through an iterator owning them (`_Filled`); its draws count on (row 21676).
             given = _as_iter(rows, self.loading) if _fills(rows) else rows
             rows = stage.function(given.seed(self.stage_seed(pipeline, at, partition)))
+            drawn = isinstance(rows, pygrain.IterDataset) and self.counts_draws("native_draws")
+            rows = Drawn(rows) if drawn else rows
         elif isinstance(stage, Batched) and stage.same_rows and isinstance(rows, pygrain.MapDataset):
             # Its groups the order's own records (rows 9007, 9784), as many held as its reads hold (9711).
             rows = _GroupedRows(rows, BatchedGroups(stage), stage.size,
@@ -2116,11 +2117,10 @@ class _Build:
 
     def handed(self, rows: Rows, pipeline: Pipeline, partition: DataPartition, pool: Workers, at: int, *,
                streak: Streak | None = None) -> pygrain.IterDataset:
-        """`rows`, read by this corpus's loading workers (`pool`), each handing on every row with
-        a marker in place of each record its steps dropped, which the reading process drops here,
-        before the stage at `at` (`_counts_rows`), counting each by its reason, and refusing a run of
-        rejections of inputs read in order two passes long (`Streak`) as certain to go on
-        forever."""
+        """`rows`, read by this corpus's loading workers (`pool`), each handing on every row with a marker in
+        place of each record its steps dropped, which the reading process drops here, before the stage at `at`
+        (`_counts_rows`), counting each by its reason, and refusing a run of rejections of inputs read in
+        order two passes long (`Streak`) as certain to go on forever."""
         # A worker hands on its rows and markers a share's batch count at a time, the fields that
         # stack stacked as a batch's are, as many groups in flight as it had batches; an elastic read's
         # a whole batch's count, the same on every topology.

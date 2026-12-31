@@ -929,6 +929,25 @@ def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repe
             assert _drawn_rows(itertools.islice(resumed, 5)) == streamed[1:], written
 
 
+def test_a_written_repeat_of_a_programs_grain_step_draws_each_pass_anew_and_resumes_on():
+    """Two rows a program's own Grain step gives a draw each, deeper than the last dataset it makes (Grain's
+    `random_map`, then a `map`), repeated as written and read as a stream: each pass draws anew, and the read
+    restored to a position it saved in its first pass reads on through the next as though it never stopped
+    (row 21676: the step's draws were counted nowhere past a pass, and each pass replayed the first's)."""
+    rows = Memory([{"i": np.int64(index)} for index in range(2)])
+    drawn = rows.grain(lambda read: read.random_map(_drawn).map(dict), identity="drawn-grain@1")
+    chain = drawn.repeat().batch(1)
+    data = compile(chain, read="streamed", seed=0, loading=READ)
+    with positioned(data.train) as stream:
+        read = _drawn_rows(itertools.islice(stream, 6))
+    assert read[2:4] != read[:2] and read[4:6] != read[2:4], read
+    with positioned(data.train) as stream:
+        next(stream)
+        saved = stream.get_state()
+    with positioned(data.train, state=saved) as resumed:
+        assert _drawn_rows(itertools.islice(resumed, 5)) == read[1:]
+
+
 def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_anew():
     """A join of two streams read in turn, the first giving its two rows a draw each, repeated as written:
     each pass opens the first afresh past the draws it counted, so its rows draw anew each pass, and the read

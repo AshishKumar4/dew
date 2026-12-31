@@ -256,10 +256,11 @@ class CutIterator(pygrain.DatasetIterator):
 
 
 class Drawn(pygrain.IterDataset):
-    """A random map's draws over a stream (Grain's), its position marked so beside Grain's (`COUNTS_DRAWS`):
-    a repeat that reads each pass as its own goes on counting the rows it drew for (`dew.data.mixing.rewound`,
+    """Random maps' draws over a stream (Grain's: Dew's own random step, or any a program's Grain step makes,
+    however deep among its datasets), its position marked so beside Grain's (`COUNTS_DRAWS`): a repeat that
+    reads each pass as its own goes on counting the rows each drew for (`dew.data.mixing.rewound`,
     `dew.data.mixing.opened`), so each pass draws anew, as the read's own repeat draws
-    (`dew.data.plan.STREAM_DRAWS`)."""
+    (`dew.data.plan.STREAM_DRAWS`, `NATIVE_DRAWS`)."""
 
     def __init__(self, rows: pygrain.IterDataset):
         super().__init__(rows)
