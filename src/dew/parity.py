@@ -29,6 +29,7 @@ from dew.parity_rows import (
     _LaidTruths,
     _row_sizes,
     _scaled_rms,
+    _unstacked,
     _wide,
     _width,
     log_mean_square,
@@ -953,8 +954,9 @@ def _summaries(references, held: _LaidTruths) -> list[RecordedLeaf | None]:
     # A leaf of no reference lies as its truth, a zero error never read.
     arms = [references[at] if ok else held.truths[at] for ok, at in zip(read, held.laid, strict=True)]
     truths = [held.truths[at] for at in held.laid]
-    found = (_computed_here(_error_rows, arms, truths) if held.wide is None
-             else _error_rows(arms, truths, xp=np, laid=held.wide, truth_squares=held.squares))
+    found = (_computed_here(_error_rows, arms, truths) if held.stacks is None else _unstacked(
+        held.stacks, lambda stack: stack.error_rows(*([leaves[at] for at in stack.at]
+                                                      for leaves in (arms, truths)))))
     log_mse = np.asarray([log_mse for log_mse, *_ in found], np.float64)
     finite = np.asarray([finite for _, finite, *_ in found], bool)
     rows = np.concatenate([np.zeros(0), *(np.asarray(rows) for _, _, rows, _, _ in found)])
