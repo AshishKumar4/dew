@@ -2197,7 +2197,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     (fp32 or wider), through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums
     before it rounds once (row 12396)."""
     from dew.mesh import explicit_placement, summed_over
-    from dew.nn.kernels.gemm_route import Consumer, _keeps_launch, prologue_pulled
+    from dew.nn.kernels.gemm_route import Consumer, _keeps_launch, joined_input_cotangent, prologue_pulled
 
     from ..contracted import align_cotangent_pair, compatible_added, cotangent_aval
 
@@ -2217,12 +2217,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
         else:
             meaning = _meaning_of(prologue)
             out_sds = jax.eval_shape(
-                lambda x, *s: meaning(
-                    x.astype(operand_dtype),
-                    *hook_sides.rows(s, prologue_axes, group_sizes, lhs.shape[0]),
-                ).astype(operand_dtype),
-                lhs, *prologue_arrays,
-            )
+                lambda x, *s: meaning(x.astype(operand_dtype),
+                                      *hook_sides.rows(s, prologue_axes, group_sizes, lhs.shape[0])
+                                      ).astype(operand_dtype),
+                lhs, *prologue_arrays)
             target_ct = cotangent_aval(out_sds)
         tp = explicit_placement(target_ct)
         if plain['gather'] is not None and tp is not None and tp.spec.unreduced:
@@ -2233,6 +2231,9 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     wide = at_least_fp32(lhs.dtype, operand_dtype, *(d.dtype for d, _ in reached if wide_rows))
     rounded, d_operand = wide if wide_rows else jnp.dtype(lhs.dtype), None
     stored = rounded if prologue is None else operand_dtype
+    if (prologue is None and len(reached) >= 2 and (joined := joined_input_cotangent(
+            reached, group_sizes, compute, operand_dtype, stored, wide, unreduced, options)) is not None):
+        return joined.astype(rounded if wide_rows else lhs.dtype), (), None
     for at, (d, matrix) in enumerate(reached[::-1]):
         last = at == len(reached) - 1
         if last and entrywise:

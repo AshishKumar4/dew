@@ -135,3 +135,94 @@ def test_a_vmapped_grouped_pairs_kernel_gradients_take_each_batches_own_groups()
             np.testing.assert_array_equal(np.asarray(found[batch]), np.asarray(expected))
 
 
+def test_paired_grouped_backward_joins_depth_to_avoid_fp32_prior_on_sm103():
+    """Paired grouped BF16 backward with wide input cotangents (`gather` set) joins `[d_gate, d_up]` and
+    `[W_gate^T; W_up^T]` along depth into one `rime.grouped_gmm` when concatenation moves fewer bytes than
+    an FP32 prior intermediate, both unstacked and stacked (`layer` set), matching XLA gradients."""
+    from kernel_compile import lowered_for
+    from reference_error import assert_rows_near
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    tokens, top_k, groups, depth, hidden = 1024, 2, 4, 256, 64
+    slots = tokens * top_k
+    rng = np.random.default_rng(21591)
+    order = np.argsort(rng.integers(0, groups, size=slots), kind="stable").astype(np.int32)
+    inverse = np.argsort(order, kind="stable").astype(np.int32).reshape(tokens, top_k)
+    counts = np.full((groups,), slots // groups, np.int32)
+    gather = jnp.asarray(order // top_k, jnp.int32)
+    gathered = jnp.asarray(inverse, jnp.int32)
+    sizes = jnp.asarray(counts, jnp.int32)
+
+    for stacked in (False, True):
+        n_banks = groups * (2 if stacked else 1)
+        layer = jnp.int32(1) if stacked else None
+
+        def step(x, gate, up, d_gate, d_up, *, _layer=layer):
+            _, pull = jax.vjp(
+                lambda x_in, g_in, u_in: gemm.gemm(
+                    x_in, g_in, sizes, paired=u_in, gather=gather, gathered=gathered, layer=_layer,
+                    out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.bfloat16)),
+                x, gate, up,
+            )
+            return pull((d_gate, d_up))
+
+        x_s = jax.ShapeDtypeStruct((tokens, depth), jnp.bfloat16)
+        w_s = jax.ShapeDtypeStruct((n_banks, depth, hidden), jnp.bfloat16)
+        d_s = jax.ShapeDtypeStruct((slots, hidden), jnp.bfloat16)
+        with generation.assumed("sm103"):
+            low = lowered_for(step, (x_s, w_s, w_s, d_s, d_s), "sm103")
+        gmm_calls = [c for c in kernel_calls(low, unrun=True)
+                     if c.kind == "rime" and c.name == "grouped_gmm"]
+        # One joined-depth backward grouped_gmm (`K = 2 * hidden`, plain epilogue, zero FP32 prior).
+        assert len(gmm_calls) == 1, gmm_calls
+        assert 'epilogue = "plain"' in gmm_calls[0].config, gmm_calls[0]
+        assert any(shape[-1] == 2 * hidden for shape, _ in gmm_calls[0].signature[0]), gmm_calls[0]
+
+        x_a = jnp.asarray(rng.normal(size=(tokens, depth)) * 0.2, jnp.bfloat16)
+        g_a = jnp.asarray(rng.normal(size=(n_banks, depth, hidden)) * 0.2, jnp.bfloat16)
+        u_a = jnp.asarray(rng.normal(size=(n_banks, depth, hidden)) * 0.2, jnp.bfloat16)
+        dg_a = jnp.asarray(rng.normal(size=(slots, hidden)) * 0.2, jnp.bfloat16)
+        du_a = jnp.asarray(rng.normal(size=(slots, hidden)) * 0.2, jnp.bfloat16)
+        with generation.chosen(grouped_matmul="xla"):
+            got = jax.jit(step)(x_a, g_a, u_a, dg_a, du_a)
+        base = groups if stacked else 0
+        dx_ref = np.zeros((tokens, depth), np.float64)
+        offs = np.concatenate([[0], np.cumsum(counts)])
+        g_np, u_np = np.asarray(g_a, np.float64), np.asarray(u_a, np.float64)
+        dg_np, du_np = np.asarray(dg_a, np.float64), np.asarray(du_a, np.float64)
+        for e in range(groups):
+            sl = slice(offs[e], offs[e + 1])
+            dx_rows = dg_np[sl] @ g_np[base + e].T + du_np[sl] @ u_np[base + e].T
+            np.add.at(dx_ref, order[sl] // top_k, dx_rows)
+        assert_rows_near(np.asarray(got[0], np.float32), dx_ref,
+                         f"joined paired backward dx stacked={stacked}", scaled=5e-2)
+
+    # Narrow-accumulator declared algorithm (`F16_F16_F16` with `grouped_matmul="xla"`): separate half dots
+    # summed in fp32 preserve `1 + 2^-12 - 1 = 2^-12`, whereas joining into one half accumulator erases it.
+    n_tok, n_grp, n_d, n_h = 8, 2, 16, 4
+    n_slots = n_tok * 2
+    g_map = jnp.repeat(jnp.arange(n_tok, dtype=jnp.int32), 2)
+    g_inv = jnp.arange(n_slots, dtype=jnp.int32).reshape(n_tok, 2)
+    g_sz = jnp.asarray([n_slots, 0], jnp.int32)
+    x_h = jnp.zeros((n_tok, n_d), jnp.bfloat16)
+    gate_w = jnp.zeros((n_grp, n_d, n_h), jnp.bfloat16).at[0, 0, 0].set(1.0)
+    up_w = jnp.zeros((n_grp, n_d, n_h), jnp.bfloat16).at[0, 0, 0].set(1.0)
+    dg_h = jnp.zeros((n_slots, n_h), jnp.bfloat16).at[0, 0].set(1.0).at[1, 0].set(-1.0)
+    du_h = jnp.zeros((n_slots, n_h), jnp.bfloat16).at[0, 0].set(2.0**-12)
+
+    def f16_bwd(xi, gi, ui, dgi, dui):
+        _, pull = jax.vjp(
+            lambda a, b, c: gemm.gemm(
+                a, b, g_sz, paired=c, gather=g_map, gathered=g_inv,
+                out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.bfloat16)),
+            xi, gi, ui,
+        )
+        return pull((dgi, dui))[0]
+
+    with (generation.chosen(grouped_matmul="xla"),
+          jax.default_matmul_precision("F16_F16_F16")):
+        dx_f16 = jax.jit(f16_bwd)(x_h, gate_w, up_w, dg_h, du_h)
+    np.testing.assert_allclose(float(dx_f16[0, 0]), 2.0**-12, rtol=0.0, atol=0.0)
+
+

@@ -638,3 +638,80 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
         Statement("test_a_paired_products_kernel_gradients_hold_every_order", meaning=apart),
         Realization(dispatched, launch=True, pulled=_pulled_by(apart)))
     return differentiable(lhs, sizes, table, *cotangents)
+
+
+def joined_input_cotangent(
+    reached: list[tuple[jax.Array, jax.Array]], group_sizes, compute: jnp.dtype, operand_dtype: jnp.dtype,
+    stored: jnp.dtype, wide: jnp.dtype, unreduced: frozenset[str], options: dict,
+) -> jax.Array | None:
+    """Sum `reached`'s `d @ matrix` input gradients along a joined contraction axis in one `_gemm` when
+    concatenating `(d, matrix)` moves strictly fewer bytes than materializing `(len(reached) - 1)` wide
+    prior intermediates and the joined launch preserves the separate product's kernel choice."""
+    from dew.mesh import explicit_placement
+    from dew.nn import programs
+    from dew.nn.precision_values import effective_precision
+    from dew.nn.sharding import spec_partitions
+
+    if options['gather'] is not None:
+        return None
+    # Joining `[d_gate, d_up] @ [W_gate^T; W_up^T]` merges separate contractions' sums into one
+    # accumulation; decline when the declared dot algorithm accumulates narrower than `wide` (e.g.
+    # `F16_F16_F16`) or permits imprecise accumulation so regrouping cannot erase small terms.
+    algo = programs.dot_arithmetic(effective_precision(options['precision']), compute, compute)
+    if algo is not None and (algo.accumulation_bits < jnp.finfo(wide).bits or algo.imprecise):
+        return None
+    d0, m0 = reached[0]
+    mat_k_axis = -1 if options['transpose_rhs'] else -2
+    mat_n_axis = -2 if options['transpose_rhs'] else -1
+    if (d0.ndim != 2 or m0.ndim < 2 or d0.dtype != compute
+            or any(d.ndim != 2 or d.shape[0] != d0.shape[0] or d.dtype != compute for d, _ in reached)
+            or any(m.ndim != m0.ndim or m.shape[:-2] != m0.shape[:-2]
+                   or m.shape[mat_n_axis] != m0.shape[mat_n_axis] for _, m in reached)):
+        return None
+    d_placed = explicit_placement(jax.typeof(d0))
+    m_placed = explicit_placement(jax.typeof(m0))
+    if (any(explicit_placement(jax.typeof(d)) != d_placed for d, _ in reached)
+            or any(explicit_placement(jax.typeof(m)) != m_placed for _, m in reached)):
+        return None
+    if d_placed is not None and spec_partitions(d_placed.spec, 2)[1] is not None:
+        return None
+    first = options['first']
+    if m_placed is not None:
+        m_parts = spec_partitions(m_placed.spec, m0.ndim)
+        if m_parts[mat_k_axis] is not None or (first is not None and m_parts[0] is not None):
+            return None
+    rows, out_cols = d0.shape[0], m0.shape[mat_n_axis]
+    total_k = sum(d.shape[1] for d, _ in reached)
+    groups = 1 if options['dense'] or group_sizes is None else group_sizes.shape[0]
+    if rows <= 0 or out_cols <= 0 or total_k <= 0:
+        return None
+    prior_bytes = (len(reached) - 1) * 2 * rows * out_cols * wide.itemsize
+    concat_bytes = 2 * (rows + groups * out_cols) * total_k * compute.itemsize
+    if concat_bytes >= prior_bytes:
+        return None
+    joined_m_shape = list(m0.shape)
+    joined_m_shape[mat_k_axis] = total_k
+    if first is not None:
+        joined_m_shape[0] = groups
+    joined_options = {**options, 'first': None}
+    d_sds = jax.ShapeDtypeStruct((rows, total_k), compute, sharding=d_placed)
+    m_sds = jax.ShapeDtypeStruct(tuple(joined_m_shape), compute, sharding=m_placed)
+    with _cache.trial():
+        sep_route = selection.decided(
+            grouped_matmul.GROUPED,
+            _case(d0, m0, group_sizes, (None, (), (), (wide,)), (operand_dtype,), options))
+        join_route = selection.decided(
+            grouped_matmul.GROUPED,
+            _case(d_sds, m_sds, group_sizes, (None, (), (), (stored,)), (operand_dtype,), joined_options))
+    if join_route.refusal is not None or join_route.kernel != sep_route.kernel:
+        return None
+    joined_d = jnp.concatenate([d for d, _ in reached], axis=1)
+    if first is not None:
+        assert group_sizes is not None
+        sliced = [jax.lax.dynamic_slice_in_dim(m, first, groups, axis=0) for _, m in reached]
+    else:
+        sliced = [m for _, m in reached]
+    joined_m = jnp.concatenate(sliced, axis=mat_k_axis)
+    return jnp.asarray(_gemm(joined_d, joined_m, group_sizes, None, (), (), None, (), (), (stored,),
+                             several=False, summed_as=(operand_dtype,), unreduced=unreduced,
+                             **joined_options))
