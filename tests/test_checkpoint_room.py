@@ -1225,6 +1225,18 @@ def test_a_pool_whose_storage_owner_cannot_sweep_its_frozen_store_skips_that_sav
 
 
 @pytest.mark.distributed
+def test_a_late_score_whose_retention_one_process_cannot_read_leaves_the_pools_plan_alike_and_saves_on(
+        tmp_path):
+    """Two processes saving a step, then publishing a late score for it, process 1's read of the published
+    scores the run's retention is planned by failing with an I/O error: neither raises, both hold the plan
+    they held before, alike, so neither goes on to a cut the other never comes to, and the next save lands
+    on both (the review of row 21655's fix: the rank whose read succeeded went on to cut its steps while the
+    failed one left the plan)."""
+    reports = run_pool("late_plan", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": None, "planned": False, "committed": [1, 2]}] * 2, reports
+
+
+@pytest.mark.distributed
 def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_the_run_once_it_has_ended(
         tmp_path):
     """Two processes saving every step, keeping their older steps' weights alone, process 0's projection's

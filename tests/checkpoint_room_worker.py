@@ -303,6 +303,50 @@ def skewed_commit(args) -> dict:
     return {"committed": checkpoints.committed(), "steps": steps}
 
 
+def late_plan(args) -> dict:
+    """Two processes saving step 1 of a fit's state, then publishing a late score for it
+    (`Checkpoints.scored`), process 1's read of the published scores the run's retention is planned by
+    failing with an I/O error: reports what the late score raised, whether the process then holds a plan to
+    cut its steps to, and the steps committed once step 2's save landed."""
+    import dataclasses
+    import errno
+    from unittest import mock
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    import dew.checkpoints as checkpointing
+    from dew.checkpoints import Checkpoints
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints = Checkpoints(str(args.out.parent / "run"), keep=10)
+    checkpoints.save(1, state)
+    checkpoints.wait()
+    published = checkpointing.published_records
+
+    def failing(owner, steps):
+        if jax.process_index() == 1:
+            raise OSError(errno.EIO, "Input/output error reading the published scores")
+        return published(owner, steps)
+
+    raised = None
+    with mock.patch.object(checkpointing, "published_records", failing):
+        try:
+            checkpoints.scored(1, {"val/loss": 1.0})
+        except Exception as failure:  # the late score's outcome is the report
+            raised = type(failure).__name__
+    planned = checkpoints._plan is not None
+    checkpoints.save(2, dataclasses.replace(state, step=state.step + 1))
+    checkpoints.wait()
+    report = {"raised": raised, "planned": planned, "committed": checkpoints.committed()}
+    checkpoints.close()
+    return report
+
+
 def unswept(args) -> dict:
     """Two processes' run beside a frozen base (`Based`), saving every step into one shared directory, where
     process 0's listing of the frozen store fails with an I/O error as step 3's save sweeps it
@@ -1221,7 +1265,7 @@ def reread_local(args) -> dict:
 
 
 MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_full": one_process_full,
-         "unswept_store": unswept, "undeleted_orphan": unswept,
+         "unswept_store": unswept, "undeleted_orphan": unswept, "late_plan": late_plan,
          "replace_local": replace_local, "reread_local": reread_local,
          "first_local_full": first_local_full, "only_local_full": first_local_full,
          "refused_local": refused_local,

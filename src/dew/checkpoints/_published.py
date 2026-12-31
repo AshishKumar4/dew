@@ -125,26 +125,29 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         checkpoints._provisional = None
     if skipped:
         return
-    # Orbax's callback included candidates it has since evicted. After a
-    # reopen, take the commit times from the same step metadata Orbax reads.
-    active = set(persistent.all_steps())
-    if checkpoints._planned is None:
-        stored = ocp.step.standard_name_format().find_all(checkpoints.directory)
-        checkpoints._planned = ([Retained(save.step, None, save.commit_timestamp) for save in stored
-                                 if save.step in active], preservation.PreservationContext())
-    candidates, context = checkpoints._planned
-
     def planned() -> None:
         checkpoints._program = False  # Set while the run's own retention predicate runs (`Keep.where`).
+        # Orbax's callback included candidates it has since evicted. After a
+        # reopen, take the commit times from the same step metadata Orbax reads.
+        active = set(persistent.all_steps())
+        if checkpoints._planned is None:
+            stored = ocp.step.standard_name_format().find_all(checkpoints.directory)
+            checkpoints._planned = ([Retained(save.step, None, save.commit_timestamp) for save in stored
+                                     if save.step in active], preservation.PreservationContext())
+        candidates, context = checkpoints._planned
         _RankedSteps(checkpoints).plan([save for save in candidates if save.step in active], context)
 
-    # Planned on every process in one agreement, so none goes on to its wait while a peer's plan failed; a
-    # plan its storage fails said, the retention decided again at the next save, and the program's own
-    # predicate's failure, whatever it raised, ending the run on every process (the review of row 21655's
-    # fix: a predicate failing on one rank left its peers at the wait).
+    # Inventoried and planned on every process in one agreement, so none goes on to its wait, or to the cut
+    # its plan asks (`Checkpoints._project`), while a peer's failed. One that fails anywhere leaves every
+    # process the plan it held before, alike, and is said where its storage failed it, the retention
+    # decided again at the next save; the program's own predicate's failure, whatever it raised, ends the
+    # run on every process (the review of row 21655's fix: a predicate or a read failing on one rank left
+    # its peers at the wait, or at a cut the failed rank never came to).
+    held = checkpoints._plan, checkpoints._planned
     try:
         agreed("the run's retention planned anew", planned)
     except Exception as failed:
+        checkpoints._plan, checkpoints._planned = held
         maintained(checkpoints, "the run's retention planned with its late scores", failed,
                    program=checkpoints._program)
     checkpoints._metadata = None
