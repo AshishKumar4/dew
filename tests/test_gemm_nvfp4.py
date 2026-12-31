@@ -17,11 +17,13 @@ from generation_support import COMPILES_ON_CPU
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
 from low_precision_support import grouped_truth, nvfp4, routed
+from reference_error import equations
 
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
 from dew.nn.kernels import axes, bits, formats, gemm, generation, mx_quantize, projections
 from dew.nn.kernels.hooks import Hook, Side
+from dew.nn.kernels.selection import KernelRefused
 from dew.nn.numerics import DTYPE_PRESETS, FP8, NVFP4, LowPrecision, Numerics, projection_role
 from dew.quantization import QUANTIZATION, packed_values
 
@@ -32,15 +34,18 @@ def _ints(seed: int, *shape: int, low: int = -3, high: int = 4, dtype=jnp.float3
 
 
 def _held(matrix, values, rows, *, sizes=None, cotangent=None, gpu: str | None = "sm90", choice="nvfp4",
-          kernel="packed", **chosen):
+          kernel="packed", precision=None, **chosen):
     """`gemm.nvfp4_product` of `rows` by `matrix` (its groups `sizes`, else one matrix) on `choice`'s `kernel`
-    for `gpu` (None: the process's own), held to its `values`' float64 product; given a `cotangent`, the rows'
-    gradient to that product's transpose rounded once to bfloat16, the rows' dtype within the product."""
+    for `gpu` (None: the process's own), declaring `precision`, held to its `values`' float64 product; given a
+    `cotangent`, the rows' gradient to that product's transpose rounded once to bfloat16, the rows' dtype
+    within the product."""
     grouped = None if sizes is None else jnp.asarray(sizes, jnp.int32)
-    # Interpreted as the GPU assumed, where one is; a CPU's own route where none is.
-    out, gradient = routed(lambda x: gemm.nvfp4_product(x, matrix, grouped, out_dtype=jnp.float32,
-                                                        interpret_on_cpu=gpu is not None),
-                           rows, cotangent=cotangent, gpu=gpu, choice=choice, kernel=kernel, **chosen)
+    def product(x):
+        # Interpreted as the GPU assumed, where one is; a CPU's own route where none is.
+        return gemm.nvfp4_product(x, matrix, grouped, out_dtype=jnp.float32, precision=precision,
+                                  interpret_on_cpu=gpu is not None)
+
+    out, gradient = routed(product, rows, cotangent=cotangent, gpu=gpu, choice=choice, kernel=kernel, **chosen)
     counts = None if sizes is None else np.asarray(sizes)
     np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
     if cotangent is not None:
@@ -222,6 +227,35 @@ def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision(dtype, 
 SPANS = ((5, 70), (130, 161))
 """Output columns read apart (row 15047): spans cutting the formats' 64-column tiles, 96 columns in all, no
 whole tile of them."""
+
+
+@pytest.mark.parametrize("columned", [False, True], ids=["a-scale-an-expert", "a-scale-a-column"])
+def test_an_nvfp4_product_declaring_a_dot_algorithm_computes_it_over_its_values(columned):
+    """A product declaring a dot algorithm, which the packed kernel's arithmetic is not: XLA's product of the
+    bank decoded under that algorithm, each expert's tensor scale (one an expert, or one a column of each)
+    and the decode's owed 2^8 applied to its sums, the product and the rows' gradient its values' (row
+    21582); the packed kernel named for it refuses it, its declared arithmetic no packed read's."""
+    algorithm = jax.lax.DotAlgorithmPreset.F32_F32_F32
+    bank, values = nvfp4_bank(16, 4, 512, 128)
+    if columned:
+        scale = jnp.exp2(-jnp.arange(4.0)[:, None] + jnp.arange(128) % 5 - 2.0)
+        values = values * np.asarray(scale / jnp.asarray(bank.scale)[:, None], np.float64)[:, None, :]
+        bank = dataclasses.replace(bank, scale=scale.astype(jnp.float32))
+    sizes = (40, 0, 72, 24)
+    rows, cotangent = _ints(17, 140, 512, dtype=jnp.bfloat16), _ints(18, 140, 128, low=-2, high=3)
+    _held(bank, values, rows, sizes=sizes, cotangent=cotangent, kernel="xla", precision=algorithm)
+    product = functools.partial(gemm.nvfp4_product, matrix=bank, group_sizes=jnp.asarray(sizes, jnp.int32),
+                                out_dtype=jnp.float32, precision=algorithm, interpret_on_cpu=True)
+    with generation.assumed("sm90"), generation.routes() as routes:
+        graph = jax.make_jaxpr(product)(rows)
+    assert {route.kernel for route in routes if route.choice == "nvfp4"} == {"xla"}, routes
+    assert any(algorithm in jax.tree.leaves(each.params.get("precision")) for each in equations(graph)
+               if each.primitive.name in ("dot_general", "ragged_dot_general"))
+    with (generation.assumed("sm90"), generation.chosen(nvfp4="packed"),
+          pytest.raises(KernelRefused) as refused):
+        jax.eval_shape(product, rows)
+    assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
+        "nvfp4", "packed", "precision")
 
 
 @pytest.mark.parametrize("columned", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])

@@ -832,7 +832,7 @@ class Dense(_LinearEnvelope, nn.Dense):
             frozen = dataclasses.replace(matrix, scale=jax.lax.stop_gradient(matrix.scale))
             summed = ternary_weight_product(rows, frozen, out_dtype=jnp.float32)
         elif isinstance(matrix, NvFp4):
-            summed = nvfp4_product(rows, matrix, out_dtype=jnp.float32)
+            summed = nvfp4_product(rows, matrix, out_dtype=jnp.float32, precision=self.precision)
         else:
             raise TypeError(f"{self.name} received unsupported packed format {type(matrix).__name__}")
         if bias is not None and isinstance(matrix, Bf16Window):

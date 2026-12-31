@@ -178,6 +178,7 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
                 None if table is None else coded_launches.Routes(table.rows, table.by_token), by, group_sizes,
                 down.layer if layered else None,
                 tuple(kernel.stack for kernel in kernels) if layered else kernels, meaning,
+                precision=precision,
                 summed=functools.partial(summed_shares, axes=partial, dtype=compute) if partial else None)
         if served is not None:
             return checkpoint_name(_scattered(_computed(served(), compute), scatter), Residual.DOWN_PROJ)

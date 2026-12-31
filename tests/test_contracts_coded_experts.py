@@ -1143,9 +1143,9 @@ def test_the_parts_of_a_split_fp8_banks_input_gradient_add_before_they_round(exp
     np.testing.assert_array_equal(back.astype(jnp.float32), 2.0**-12)
 
 
-def _coded_layer_traced(form: str, *, named: dict | None = None):
-    """A layer whose release rounds its inputs to its packed banks' `form`, traced for an sm103, `named` the
-    kernels the run names: its program and the expert products' routes."""
+def _coded_layer_traced(form: str, *, precision=None, named: dict | None = None):
+    """A layer whose release rounds its inputs to its packed banks' `form`, traced for an sm103 under
+    `precision`, `named` the kernels the run names: its program and the expert products' routes."""
     import dew.kernels
 
     experts, width, inner, tokens, shape = 8, 1024, 2048, 16, jax.ShapeDtypeStruct
@@ -1155,7 +1155,7 @@ def _coded_layer_traced(form: str, *, named: dict | None = None):
         ('down_proj', (experts, inner, width)))}
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
                       activation='swiglu' if form == 'mxfp8' else Situ(GATE_CAP, UP_CAP),
-                      dtype=jnp.bfloat16)
+                      dtype=jnp.bfloat16, precision=precision)
     with (generation.assumed('sm103'), nn.logical_axis_rules(DEFAULT_RULES), dew.kernels.use(**named or {}),
           generation.routes() as routes):
         graph = jax.make_jaxpr(lambda banks, *call: layer.apply({QUANTIZATION: banks}, *call))(
@@ -1177,6 +1177,22 @@ def test_a_coded_layer_named_apart_runs_its_products_apart(form):
     assert [route.kernel for route in layer] == ['apart'], routes
     products = [route for route in routes if route not in layer]
     assert len(products) >= 3 and all(route.kernel != 'apart' for route in products), routes
+
+
+@pytest.mark.parametrize("form", ["nvfp4", "mxfp8"])
+def test_a_coded_layer_declaring_a_dot_algorithm_computes_it(form):
+    """A layer declaring a dot algorithm its launches do not compute (F16_F16_F16: half-precision sums)
+    hands its products to their own selectors, its launches' refusal said, each product the declared
+    algorithm's over its bank's decoded values (`test_gemm_nvfp4`'s witness their arithmetic); one declaring
+    none launches over its rows' codes (row 21582)."""
+    algorithm = jax.lax.DotAlgorithmPreset.F16_F16_F16
+    assert _rows_coded(_coded_layer_traced(form)[0]) == 2
+    graph, routes = _coded_layer_traced(form, precision=algorithm)
+    assert _rows_coded(graph) == 0
+    assert any(route.refusal is not None and route.refusal.code == 'precision' for route in routes), routes
+    dots = [each for each in equations(graph) if each.primitive.name in ('dot_general', 'ragged_dot_general')]
+    stated = [each for each in dots if algorithm in jax.tree.leaves(each.params.get('precision'))]
+    assert len(stated) >= 3, [each.params.get('precision') for each in dots]
 
 
 @pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])
