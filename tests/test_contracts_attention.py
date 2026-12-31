@@ -429,6 +429,35 @@ def test_an_explicit_calls_documents_are_read_on_each_devices_own_rows_as_off_an
         assert_rows_near(got, expected, read, scaled=2e-6)
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_row_map_of_operands_split_on_overlapping_axes_takes_each_axis_once():
+    """`sharding.row_shards` of a key-side table `[B, K]` whose rows two Explicit axes split (data and
+    sequence) beside entries `[B, Q]` whose queries two split (sequence and context), reading each query's
+    entry of its row's table: the rows split as the table splits them and the queries over the context axis
+    the rows leave them (`mesh.named_partitions`' first rule, each axis placing the first name that holds
+    it), so the map runs on each device's own rows and queries, its read the unplaced one."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn import sharding
+
+    rng = np.random.default_rng(21482)
+    table = jnp.asarray(rng.integers(0, 100, (4, 16)), jnp.int32)
+    at = jnp.asarray(rng.integers(0, 16, (4, 8)), jnp.int32)
+    mesh = jax.make_mesh((2, 2, 2), ("data", "sequence", "context"), (AxisType.Explicit,) * 3)
+
+    def read(table, at):
+        return sharding.row_shards(lambda table, at: jnp.take_along_axis(table, at, axis=1), table, at,
+                                   sides=(("rows", None), ("rows", "queries")), out=("rows", "queries"))
+
+    with jax.set_mesh(mesh):
+        placed = (jax.device_put(table, NamedSharding(mesh, PartitionSpec(("data", "sequence"), None))),
+                  jax.device_put(at, NamedSharding(mesh, PartitionSpec(None, ("sequence", "context")))))
+        found = jax.jit(read)(*placed)
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(jnp.take_along_axis(table, at, axis=1)))
+    assert found.sharding.is_equivalent_to(
+        NamedSharding(mesh, PartitionSpec(("data", "sequence"), "context")), 2), found.sharding
+
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("layout", ["groups along data, slots every row's",
                                     "groups along data and tensor, slots every row's",

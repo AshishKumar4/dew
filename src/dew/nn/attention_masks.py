@@ -364,12 +364,15 @@ def _per_query(here: Callable[..., jax.Array], keyed: jax.Array | np.ndarray,
     every row shares broadcast to the rows), on each device's own rows and queries where an Explicit axis
     splits them (`sharding.row_shards`), each device reading its rows of `keyed` whole over the keys: a gather
     of each query's entry at its index, whose placement JAX's Explicit types state for no indices split past
-    their rows. Operands split unlike (a data-split group table beside slots split along another axis) are
-    laid at the first's split, `keyed`'s rows before the entries', none copied whole to every device."""
+    their rows: `keyed` read whole over its keys wherever it lies (`mesh.whole_along`). Operands split
+    unlike (a data-split group table beside slots split along another axis) are laid at the first's split,
+    `keyed`'s rows before the entries', none copied whole to every device."""
+    from dew.mesh import whole_along
+
     from .sharding import row_shards
 
-    return row_shards(here, keyed, *wanted, sides=(("rows", None), *(("rows", "queries"),) * len(wanted)),
-                      out=("rows", "queries"))
+    return row_shards(here, whole_along(jnp.asarray(keyed), 1), *wanted,
+                      sides=(("rows", None), *(("rows", "queries"),) * len(wanted)), out=("rows", "queries"))
 
 
 def _indexed(order: jax.Array | np.ndarray, at: jax.Array, fill: int) -> jax.Array:

@@ -1414,7 +1414,8 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = (),
     names = [(*side, *(None,) * (leaf.ndim - len(side)))
              for leaf, side in zip(leaves, sides or [("rows",)] * len(leaves), strict=True)]
     found = named_partitions(list(zip(leaves, names, strict=True)), ("rows", "queries"), first=True)
-    if found is None:
+    if found is None or not any(found[1]):
+        # No map: the operands as they lie, a dimension no name holds (a query split alone) never gathered.
         return local(*_each_rows(jax.tree.unflatten(tree, leaves)), *whole)
     mesh, splits = found
     held: dict[str | None, MeshAxes] = dict(zip(("rows", "queries"), splits, strict=True))
@@ -1423,8 +1424,6 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = (),
              for leaf, dims in zip(leaves, names, strict=True)]
     leaves = [jax.sharding.reshard(leaf, jax.sharding.NamedSharding(mesh, spec))
               for leaf, spec in zip(leaves, specs, strict=True)]
-    if not any(splits):
-        return local(*_each_rows(jax.tree.unflatten(tree, leaves)), *whole)
     every = jax.sharding.PartitionSpec()
 
     def shard(*given):
