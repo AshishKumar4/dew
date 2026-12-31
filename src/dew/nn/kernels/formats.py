@@ -221,6 +221,8 @@ class _Packed:
 
     FORM_OF: ClassVar[bytes]
     FACTORY: ClassVar[str]
+    # Each is a dataclass, whose fields `columns` replaces.
+    __dataclass_fields__: ClassVar[dict[str, dataclasses.Field]]
     form: bytes
 
     def checked(self):
