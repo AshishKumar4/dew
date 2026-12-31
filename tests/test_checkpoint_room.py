@@ -1243,6 +1243,21 @@ def test_a_save_finding_another_runs_record_in_its_directory_clears_nothing_of_t
     assert RunConfig.load(str(directory)).trainer.steps == 7
 
 
+def test_a_reopened_run_ranks_a_score_against_its_saved_ones_without_opening_its_store(tmp_path):
+    """A run's step saved with a better score, read by a handle that opened no store: an evaluation's worse
+    score enters no best-K set of one and a better one does, as process 0 reads the saved score beside the
+    step (row 21729's review: the step's header holds no score, and the worse one was read as a winner)."""
+    from dew.checkpoints import Ranking
+    from dew.checkpoints._room import ranked_candidates
+
+    with Checkpoints(str(tmp_path / "run"), keep=10) as saves:
+        saves.save(1, {"w": np.ones(2, np.float32)}, ranking=Ranking("loss", 0.5, "min", 1))
+        saves.wait()
+    reopened, better = Checkpoints(str(tmp_path / "run"), keep=10), Ranking("loss", 0.1, "min", 1)
+    assert ranked_candidates(reopened, [Ranking("loss", 0.9, "min", 1)]) == ()
+    assert ranked_candidates(reopened, [better]) == (better,)
+
+
 def test_a_runs_last_save_its_storage_never_takes_writes_its_local_copy_then_raises(tmp_path):
     """A run's last save its storage fails past the run's wait (none, here): the run writes its local copy of
     the last step, so the weights it trained stand on its host's disk, and then raises its storage's own

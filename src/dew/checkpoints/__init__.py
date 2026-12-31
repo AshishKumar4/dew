@@ -186,6 +186,7 @@ from dew.checkpoints._step_records import (
     Selected,
     _check_shared,
     any_step,
+    saved_metrics,
     counted_processes,
     gather_positions,
     position_table,
@@ -873,9 +874,9 @@ class Checkpoints:
 
     def _cache_step(self, step: int, store: ocp.CheckpointManager | None) -> None:
         """Cache the header and metrics as the staged write commits, opening no array store."""
-        header = ocp.metadata.get_step_metadata(self.path(step))
-        metrics = header.metrics if store is None else store.metrics(step)
-        self._committed[step] = _Save(dict(metrics or {}), copy.deepcopy(header.custom_metadata or {}),
+        custom = ocp.metadata.get_step_metadata(self.path(step)).custom_metadata
+        metrics = saved_metrics(self.path(step)) if store is None else store.metrics(step)
+        self._committed[step] = _Save(dict(metrics or {}), copy.deepcopy(custom or {}),
                                       _held_payloads(self.path(step)))
         self._staged.pop(step, None)
 
@@ -916,7 +917,7 @@ class Checkpoints:
             if self._complete(step):
                 self._cache_step(step, persistent)
         # Each committed record with its save's published scores; `_kept` copies the rules callers change.
-        records = published_records(self, active)
+        records = published_records(self, active, opened=opened)
         return [_kept(step, *records[step], self._committed[step].payloads)
                 for step in sorted(active) if step in records]
 

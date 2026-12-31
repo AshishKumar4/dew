@@ -9,6 +9,7 @@ import contextlib
 import copy
 import dataclasses
 import errno
+import json
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
@@ -124,6 +125,15 @@ class Selected:
         assert selected is not None
         agreed_same("checkpoint generation", lambda: selected.custom.get("save"))
         return selected
+
+
+def saved_metrics(step: str) -> JSON:
+    """The scores a committed step's save recorded beside it, read where the step's directory `step` holds
+    them (Orbax's own `metrics` item, which `CheckpointManager.metrics` restores), no store opened; none
+    where it holds none (row 21729's review: the step's header holds none of them, and a reopened run read
+    its ranked steps as scoreless)."""
+    path = epath.Path(step) / "metrics" / "metrics"
+    return json.loads(path.read_text()) if path.exists() else None
 
 
 def any_step(checkpoints: Checkpoints) -> int | None:
