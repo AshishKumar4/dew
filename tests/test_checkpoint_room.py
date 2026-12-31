@@ -1395,32 +1395,13 @@ def test_a_configured_run_resuming_its_local_step_past_its_failed_persistent_tie
     assert (int(state.step), logged, failed) == (4, {4}, ["listing"])
 
 
-def test_a_configured_run_whose_journal_its_storage_refuses_trains_and_says_so(tmp_path, monkeypatch,
-                                                                                  caplog):
-    """A fresh configured run whose own journal beside its checkpoints (`tracking`) its storage refuses, as
-    a read-only mount does: said once, and the run trains and saves (row 21750: the journal's first record
-    ended the run before its fit's checks of its storage)."""
-    runs, opened = tmp_path / "runs", Path.open
-
-    def opening(path, *given, **asked):
-        if path.parent.name == "tracking":
-            raise OSError(errno.EROFS, f"Read-only file system: {path}")
-        return opened(path, *given, **asked)
-
-    monkeypatch.setattr(Path, "open", opening)
-    config = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=2, checkpoint_every=1,
-                                             log_every=1, eval_every=None))
-    data = Loader(lambda partition: Counting(), None, None, BATCH)
-    with caplog.at_level(logging.WARNING, logger="dew.training.tracker"):
-        state = config.train(Regression(), data, name="run")
-    said = [record for record in caplog.records if record.name == "dew.training.tracker"]
-    assert int(state.step) == 2 and committed_steps(runs / "run") == [1, 2] and len(said) == 1, said
-
-
-def test_a_configured_run_whose_journal_its_storage_refuses_at_its_close_ends_whole_and_says_so(
-        tmp_path, monkeypatch, caplog):
-    """A configured run whose own journal's close its storage refuses, as a full disk or an NFS client's late
-    failure does: said once, and the run that saved its steps ends whole (row 21787: the close ended it)."""
+@pytest.mark.parametrize("refused", ["write", "close"])
+def test_a_configured_run_whose_journal_its_storage_refuses_trains_and_says_so(tmp_path, monkeypatch, caplog,
+                                                                                  refused):
+    """A configured run whose own journal beside its checkpoints (`tracking`) its storage refuses, as a
+    read-only mount refuses its writes, or as a full disk or an NFS client's late failure refuses its close:
+    said once, and the run trains, saves and ends whole (row 21750: the journal's first record ended the
+    run before its fit's checks of its storage; row 21787: its close ended a run past its last save)."""
     runs, opened = tmp_path / "runs", Path.open
 
     class Unflushed:
@@ -1437,8 +1418,11 @@ def test_a_configured_run_whose_journal_its_storage_refuses_at_its_close_ends_wh
             raise OSError(errno.ENOSPC, "No space left on device")
 
     def opening(path, mode="r", *given, **asked):
+        journal = path.parent.name == "tracking" and "a" in mode
+        if journal and refused == "write":
+            raise OSError(errno.EROFS, f"Read-only file system: {path}")
         handle = opened(path, mode, *given, **asked)
-        return Unflushed(handle) if path.parent.name == "tracking" and "a" in mode else handle
+        return Unflushed(handle) if journal else handle
 
     monkeypatch.setattr(Path, "open", opening)
     config = RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=2, checkpoint_every=1,

@@ -17,11 +17,9 @@ import contextlib
 import dataclasses
 import functools
 import inspect
-import json
 import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,

@@ -193,7 +193,7 @@ def storage_failed(error: BaseException) -> bool:
     storage seam, `faulted`), is its storage's failure: an `OSError` among its causes, or any failure no
     bug raises (`BUGS`), a bucket's transport's among them, which raises no `OSError` (row 21784: a
     listing's transport failure read as the program's)."""
-    return faulted(error, True, lambda: None, 0) is not None
+    return faulted(error, seam=True, room=lambda: None, size=0) is not None
 
 
 def remedy(error: BaseException) -> str:
