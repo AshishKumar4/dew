@@ -26,6 +26,7 @@ from dew.inputs import Field, InputSpec
 from dew.objectives.base import Aux
 from dew.objectives.supervised import Supervised
 from dew.training import Trainer, TrainerAdvanced
+from dew.training.compiler import host_admitted
 from dew.training.contest import commits_of, dropped
 from dew.training.observe import Observe
 
@@ -97,10 +98,12 @@ def test_a_custom_steps_admitted_call_commits_its_own_update_and_states_no_gradi
 
     state = trainer.place()[0]
     step, read = trainer.compile(state, batch(0)), []
-    for position in range(4):
-        state, *_, committed = step(state, batch(position))
-        read.append((int(committed.count), committed.norm, bool(committed.admitted),
-                     dropped(commits_of(committed))))
+    # Called as a fit calls it, its batch admitted on the host already, so the step's own verdict decides.
+    with host_admitted():
+        for position in range(4):
+            state, *_, committed = step(state, batch(position))
+            read.append((int(committed.count), committed.norm, bool(committed.admitted),
+                         dropped(commits_of(committed))))
     assert read == [(1, None, True, False), (0, None, False, True)] * 2 and int(state.updates) == 2, read
     tracker = RecordingTracker()
     Trainer(_Admitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None, tracker=tracker,
