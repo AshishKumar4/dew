@@ -362,13 +362,15 @@ def build_trainer(case: Case, optimizer: optax.GradientTransformation | None = N
     return trainer
 
 
-def ahead_of(case: Case, generation: str, capacity: int) -> AheadOfTime:
-    """Case `case`'s step planned and compiled ahead of its run for one compile-only GPU of the CUDA
-    `generation` of `capacity` bytes of memory (`dew.training.ahead.compile_ahead`), on any host: what a GPU
-    node's prepare hands its run (`build_trainer`'s `ahead`), and what perf_gate's compile rows time."""
+def ahead_of(case: Case, generation: str, capacity: int, devices: int = 1,
+             platform: str = "cuda") -> AheadOfTime:
+    """Case `case`'s step planned and compiled ahead of its run for `devices` compile-only GPUs of the CUDA
+    `generation`, its mesh over them, each of `capacity` bytes of memory, on `platform`'s compiler, XLA's or
+    Rime's (`dew.training.ahead.compile_ahead`), on any host: what a GPU node's prepare hands its run
+    (`build_trainer`'s `ahead`), and what perf_gate's compile rows time."""
     trainer = build_trainer(case)
-    trainer.device_mesh = trainer_mesh(case.mesh)["mesh"].build(list(compile_only_gpus(generation, 1,
-                                                                                       capacity)))
+    trainer.device_mesh = trainer_mesh(case.mesh)["mesh"].build(
+        list(compile_only_gpus(generation, devices, capacity, platform=platform)))
     return compile_ahead(trainer, global_batch(case))
 
 
