@@ -872,18 +872,10 @@ def packed_values(matrix: PackedBank) -> jax.Array:
     product rounded once, a subnormal among them and an overflow an infinity (`float_bits.owed_product`). The
     one decode of a packed matrix's values, a Linear's applied kernel's (`LinearProducts.applied_kernel`, row
     11740) and an export's (`decoded_packed`)."""
-    from dew.nn.float_bits import owed_product
-    from dew.nn.kernels.bits import NVFP4_OWED
     from dew.nn.kernels.formats import NvFp4
 
-    if not isinstance(matrix, NvFp4):
-        return matrix.admitted().decoded(jnp.float32)
-    # Its words read once the format admits them (`NvFp4.admitted`), an export's and a Linear's alike.
-    # A tensor scale one a matrix, or one a column (`NvFp4.columned`), against its values' [..., depth,
-    # width].
-    scale = jnp.asarray(matrix.scale, jnp.float32)
-    scale = scale[..., None, :] if matrix.columned else scale[..., None, None]
-    return owed_product(matrix.admitted().decoded(), scale, round(math.log2(NVFP4_OWED)))
+    # Its words read once the format admits them, an export's and a Linear's alike (`NvFp4.values`).
+    return matrix.values() if isinstance(matrix, NvFp4) else matrix.admitted().decoded(jnp.float32)
 
 
 def decoded_packed(variables: Variables) -> Variables:

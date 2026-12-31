@@ -1157,11 +1157,9 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
         held = lhs if not past else jnp.pad(lhs, ((0, 0), (0, past)))
     elif case.declared is not None:
         # The declared arithmetic's operands are the rows as given and the matrix's values, its tensor scale
-        # and the decode's owed 2^8 in them (`quantization.packed_values`), frozen: the ordinary product under
-        # the declaration, its transpose too, no factor after its sums.
-        from dew.quantization import packed_values
-
-        return gemm(lhs, jax.lax.stop_gradient(packed_values(bank)), _packed_sizes(group_sizes, gather),
+        # and the decode's owed 2^8 in them (`NvFp4.values`), frozen: the ordinary product under the
+        # declaration, its transpose too, no factor after its sums.
+        return gemm(lhs, jax.lax.stop_gradient(bank.values()), _packed_sizes(group_sizes, gather),
                     compute=jnp.float32, out_dtype=out_dtype, precision=precision, gather=gather,
                     interpret_on_cpu=interpret_on_cpu)
     else:

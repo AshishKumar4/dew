@@ -88,10 +88,9 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
         lambda words, sizes: launched_whole(lhs, window, group_sizes), name="window_product",
         interpret_on_cpu=interpret_on_cpu, declared=declared)
     if declared is not None:
-        from dew.quantization import packed_values
-
-        return gemm.gemm(lhs, jax.lax.stop_gradient(packed_values(window)), None if dense else sizes,
-                         compute=jnp.float32, out_dtype=out_dtype, precision=precision)
+        return gemm.gemm(lhs, jax.lax.stop_gradient(window.admitted().decoded(jnp.float32)),
+                         None if dense else sizes, compute=jnp.float32, out_dtype=out_dtype,
+                         precision=precision)
     if rime:
         value, pulled, portable = gemm_words.word_packed_rules(WINDOW_READ, bank, interpret_on_cpu,
                                                                dense=dense)

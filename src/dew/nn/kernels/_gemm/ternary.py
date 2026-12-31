@@ -132,14 +132,12 @@ def _declared_product(lhs: jax.Array, weights: TernaryWeights, group_sizes: jax.
                       quantize_activations: bool, out_dtype, precision: PrecisionLike) -> jax.Array:
     """`ternary_weight_product` under a declared arithmetic: the rows' values (each token's int8 codes times
     its peak over 127 where its activations are quantized, the rounding passed straight through) times the
-    matrix's (`quantization.packed_values`: each code times its scale), the ordinary product under the
+    matrix's (`TernaryWeights.decoded`: each code times its scale), the ordinary product under the
     declaration, its transpose too."""
-    from dew.quantization import packed_values
-
     rows = lhs.astype(jnp.float32)
     if quantize_activations:
         codes, peak = _quantize_activations_peak(lhs)
         rows = straight_through(rows, codes.astype(jnp.float32) * arithmetic.correctly_rounded_divide(
             peak, jnp.float32(127.0))[:, None])
-    return gemm.gemm(rows, packed_values(weights), group_sizes, compute=jnp.float32, out_dtype=out_dtype,
-                     precision=precision)
+    return gemm.gemm(rows, weights.decoded(jnp.float32), group_sizes, compute=jnp.float32,
+                     out_dtype=out_dtype, precision=precision)
