@@ -1473,9 +1473,9 @@ class InputQuantization:
 
         def rounds(module: nn.Module) -> str | None:
             quantizer = record.quantizer(module)
-            alone = quantizer is not None and quantizer.kind == "fp8_rows" and not module.has_variable(
-                QUANTIZATION, FROZEN_FP8[0])
-            return quantizer.rows if alone else None
+            if quantizer is None or quantizer.kind != "fp8_rows":
+                return None
+            return None if module.has_variable(QUANTIZATION, FROZEN_FP8[0]) else quantizer.rows
 
         interceptor = RowsInterceptor(quantize_inputs, rounds)
 
