@@ -458,6 +458,47 @@ def test_a_linear_map_a_declared_backward_makes_expands_in_its_callers_module_un
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
 
 
+def test_a_linear_map_a_suspended_backward_makes_transposes_past_its_call_with_qwix_off():
+    """A declared derivative whose backward, run with Qwix's dispatch suspended, is a linear map of the
+    cotangent (`generation.linear_map`) whose transpose contracts with a raw `jax.lax.dot_general`, in a model
+    Qwix quantizes every product of, the backward differentiated within the model's call once the call
+    returned: the map's transposition runs with Qwix's dispatch suspended as its call's was
+    (`dew._cache.entered_rule`), so it is the rule's own contraction off any model, never one the provider
+    quantizes."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.kernels import generation
+
+    weight = _raw_weight()
+    transposed = (((1,), (1,)), ((), ()))
+
+    def forward(residuals, x):
+        del residuals
+        return jax.lax.dot_general(x, weight, _CONTRACTED)
+
+    def backward(residuals, cotangent):
+        del residuals
+        return jax.lax.dot_general(cotangent, weight, transposed)
+
+    declared = derivatives.declared_derivative(
+        Protected(), lambda x: x, lambda x: (x, None),
+        lambda saved, cotangent: (generation.linear_map(forward, backward, (), cotangent,
+                                                        out_aval=jax.typeof(cotangent)),))
+
+    class Pulling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            _, pull = jax.vjp(declared, x)
+            _, again = jax.vjp(lambda cotangent: pull(cotangent)[0], x)
+            return again(x)[0]
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
+    within = qwix.quantize_model(Pulling(), qwix.QtProvider([rule])).apply({}, x)
+    np.testing.assert_array_equal(np.asarray(within), np.asarray(backward((), x)))
+
+
 _HALF_IMPORTED = """
 import importlib.abc, importlib.machinery, json, sys, threading
 import jax.numpy as jnp
