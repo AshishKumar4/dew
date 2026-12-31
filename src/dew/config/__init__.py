@@ -2048,14 +2048,20 @@ class RunConfig:
         ahead), so a run that trains and one that compiles ahead build the one trainer. The trainer is
         the training package's lazy export (`dew.training`), read where a run trains or compiles
         ahead, so a config read alone reads none of it."""
+        from dew.training.transaction import Stated
+
         trainer = self.trainer
+        # What its record states of its model's dtypes, which its numerics are read at where its modules
+        # establish no one compute (`numerics_read`): its compute, and whether it states their storage.
+        stated = Stated(self.compute_dtype(), "param_dtype" in self.model.fields)
         return training.Trainer(
             objective, self.optim, key=trainer.key, mesh=mesh, accumulation=trainer.accumulation,
             update_tokens=trainer.update_tokens, split=trainer.split, remat=trainer.remat,
             microbatches=trainer.microbatches, layout=trainer.layout,
             numerics=self.trained_numerics(objective), rollout=rollout, data_resume=trainer.data_resume,
             skip_nonfinite=trainer.skip_nonfinite, inspection=trainer.inspection, diloco=trainer.diloco,
-            links=self.diagnostics.links, _tune_kernels=self.diagnostics.tune_kernels, **resources)
+            links=self.diagnostics.links, _tune_kernels=self.diagnostics.tune_kernels, _stated=stated,
+            **resources)
 
     def compute_dtype(self) -> str:
         """The dtype the run's model computes in: the one its record states, else its numerics'

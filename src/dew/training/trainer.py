@@ -195,7 +195,7 @@ from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal, ema_fields
 from dew.training.startup import Startup, preflighted, resumed_step, run_data
 from dew.training.tracker import Tracker
-from dew.training.transaction import numerics_read, traced_loss
+from dew.training.transaction import Stated, numerics_read, traced_loss
 
 _log = logging.getLogger(__name__)
 
@@ -289,6 +289,7 @@ class Trainer(Generic[Loss, Effects]):
         _lower_for: str | GpuTarget | None = None,
         _tune_kernels: bool = False,
         _record: bool = False,
+        _stated: Stated | None = None,
     ):
         """Hold everything a run needs, without opening any of it.
 
@@ -334,9 +335,11 @@ class Trainer(Generic[Loss, Effects]):
         in place of compiling it (`_lowering.Lowered`; `dew lower`'s check), or a GPU's own target
         (`generation.gpu_target()`, `tools/kernel_picks.py`); `_tune_kernels`, measuring each of Dew's own
         launches that declares variants to time (`dew.nn.kernels.tuning_run.tune`,
-        `--diagnostics.tune-kernels`), else each launch takes its derived config; and `_record`, each step
+        `--diagnostics.tune-kernels`), else each launch takes its derived config; `_record`, each step
         returning in its metrics what each evaluation sampled or passed (`taken_record`,
-        `tools/layout_parity.py`)."""
+        `tools/layout_parity.py`); and `_stated`, what a run config's record states of its model's dtypes
+        (`Stated`), which `numerics` are read at where its modules establish no one compute
+        (`numerics_read`)."""
         if isinstance(optimizer, OptimizerSpec):
             optimizer = OptimConfig(optimizer=optimizer, lr=lr, schedule=schedule, clip=clip)
         elif lr is not None or schedule is not None or clip:
@@ -347,9 +350,9 @@ class Trainer(Generic[Loss, Effects]):
         # The run's numerics at the compute its model states, whether they scale its loss and the dtype its
         # fresh parameters are stored in (`numerics_read`); none, the model's own: unscaled, each module's
         # parameters as it draws them.
-        scaled, self._drawn = False, None
+        scaled, self._drawn, self._masters = False, None, None
         if numerics is not None:
-            numerics, scaled, self._drawn = numerics_read(objective, numerics)
+            numerics, scaled, self._drawn, self._masters = numerics_read(objective, numerics, _stated)
         self.numerics = numerics
         # The objective as handed, which a fit runs but where it resumes a step that binds a copy for it
         # (`PhasePasses.bound`, `Objective.resumed`).
@@ -470,7 +473,7 @@ class Trainer(Generic[Loss, Effects]):
         initialized = initializer(init_key)
         # The state's trees as dicts of its own, whichever Flax container they came in, so its placement,
         # updates, written-back collections (`write_back`) and restores share one structure.
-        params = drawn_in(owned_dicts(unboxed(initialized)), self._drawn, self.objective, self.numerics)
+        params = drawn_in(owned_dicts(unboxed(initialized)), self._drawn, self.objective, self._masters)
         if "params" not in params:
             raise ValueError(
                 f"the objective's tree has no params collection, only {sorted(params)}; "
@@ -616,7 +619,7 @@ class Trainer(Generic[Loss, Effects]):
         if stated is None or self.step is not None or compiler.stated_links or self._tune_kernels:
             return None
         settings = frozen_value((self._config, compiler.phase_passes.device, self.layout, self.inspection,
-                                 self._drawn, self.diloco))
+                                 self._drawn, self._masters is None, self.diloco))
         if settings is UNKEYED:
             return None
         given = None if self._given is None else Held(self._given)

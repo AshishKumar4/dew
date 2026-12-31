@@ -655,11 +655,21 @@ def test_numerics_over_a_backbone_and_a_head_stating_none_run_as_given_and_keep_
     (as a run config's checkpoints record its precision), the loss scaled at the compute the stating backbone
     states, float32 under `16-mixed` (none), and each module keeps the storage it draws in under float32
     parameters, the backbone's bfloat16 and the head's float32 (`numerics_read`)."""
-    from dew.objectives.base import ProgramModule
-
     numerics = Numerics(DTYPE_PRESETS["16-mixed"])
-    backbone = nn.Dense(1, dtype=jnp.float32, param_dtype=jnp.bfloat16)
-    head = numerics_reader([])(None)
+    objective = _decided(nn.Dense(1, dtype=jnp.float32, param_dtype=jnp.bfloat16), numerics_reader([])(None))
+    trainer = Trainer(objective, optax.sgd(.1), key=jax.random.key(0), numerics=numerics)
+    assert trainer.numerics == numerics and not trainer.dynamic_scale
+    state = trainer.initial_state()
+    assert state.scale is None
+    params = state.variables["params"]
+    assert {leaf.dtype for leaf in jax.tree.leaves(params["model"])} == {jnp.dtype(jnp.bfloat16)}
+    assert {leaf.dtype for leaf in jax.tree.leaves(params["head"])} == {jnp.dtype(jnp.float32)}
+
+
+def _decided(backbone: nn.Module, head: nn.Module, held=None) -> Objective:
+    """A regression of `backbone` and `head` summed, both trained, `backbone`'s parameters loaded where
+    `held` holds them (a decision objective's backbone beside its head)."""
+    from dew.objectives.base import ProgramModule
 
     class Decided(Fitted):
         def __init__(self):
@@ -669,11 +679,14 @@ def test_numerics_over_a_backbone_and_a_head_stating_none_run_as_given_and_keep_
             return (ProgramModule(self.model, None, trained=True),
                     ProgramModule(self.other, None, trained=True))
 
-        def fresh_variables(self, key, held):
+        def held_variables(self):
+            return held
+
+        def fresh_variables(self, key, given):
             x = jnp.ones((1, 2), jnp.float32)
             first, second = jax.random.split(key)
-            return {"params": {"model": nn.unbox(self.model.init(first, x))["params"],
-                               "head": nn.unbox(self.other.init(second, x))["params"]}}
+            model = given["params"]["model"] if given else nn.unbox(self.model.init(first, x))["params"]
+            return {"params": {"model": model, "head": nn.unbox(self.other.init(second, x))["params"]}}
 
         def loss(self, variables, batch, step):
             params = variables["params"]
@@ -681,13 +694,44 @@ def test_numerics_over_a_backbone_and_a_head_stating_none_run_as_given_and_keep_
                           + self.other.apply({"params": params["head"]}, batch["x"]).astype(jnp.float32))
             return jnp.mean((prediction - batch["y"]) ** 2), Aux({})
 
-    trainer = Trainer(Decided(), optax.sgd(.1), key=jax.random.key(0), numerics=numerics)
-    assert trainer.numerics == numerics and not trainer.dynamic_scale
-    state = trainer.initial_state()
-    assert state.scale is None
-    params = state.variables["params"]
-    assert {leaf.dtype for leaf in jax.tree.leaves(params["model"])} == {jnp.dtype(jnp.bfloat16)}
-    assert {leaf.dtype for leaf in jax.tree.leaves(params["head"])} == {jnp.dtype(jnp.float32)}
+    return Decided()
+
+
+def test_a_run_records_dtypes_resolve_its_numerics_where_its_modules_establish_no_compute():
+    """What a run config's record states of its model's dtypes (`Stated`, `Trainer`'s `_stated`), read where
+    the modules it trains establish no one compute, as its trainer read them before its numerics reached it
+    (`RunConfig.built`): a float16 backbone beside an explicit float32 head under bf16-mixed scales its loss
+    at the record's float16, where the modules' disagreement leaves the numerics' bf16, which scales none;
+    and a record stating its parameters' storage (float32) under bf16-true keeps a fresh head as its module
+    draws it and widens a loaded bfloat16 backbone to float32 masters, where the numerics alone store both
+    in bfloat16. The numerics the programs run under, and a checkpoint records, are the run's either way."""
+    from dew.training.transaction import Stated
+
+    read = numerics_reader([])
+    half, mixed = _decided(nn.Dense(1, dtype=jnp.float16), read(jnp.float32)), Numerics()
+    alone = Trainer(half, optax.sgd(.1), key=jax.random.key(0), numerics=mixed)
+    recorded = Trainer(half, optax.sgd(.1), key=jax.random.key(0), numerics=mixed,
+                       _stated=Stated("float16", False))
+    assert not alone.dynamic_scale and alone.initial_state().scale is None
+    assert recorded.dynamic_scale and recorded.numerics == mixed
+    assert recorded.initial_state().scale is not None
+
+    backbone = nn.Dense(1, dtype=jnp.float32)
+    narrow = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                          nn.unbox(backbone.init(jax.random.key(1), jnp.ones((1, 2), jnp.float32)))["params"])
+    stored = _decided(backbone, read(None), {"params": {"model": narrow}})
+    true = Numerics(DTYPE_PRESETS["bf16-true"])
+
+    def kept(trainer) -> tuple[set, set]:
+        params = trainer.initial_state().variables["params"]
+        return ({leaf.dtype for leaf in jax.tree.leaves(params["model"])},
+                {leaf.dtype for leaf in jax.tree.leaves(params["head"])})
+
+    wide, half_width = {jnp.dtype(jnp.float32)}, {jnp.dtype(jnp.bfloat16)}
+    assert kept(Trainer(stored, optax.sgd(.1), key=jax.random.key(0), numerics=true,
+                        _stated=Stated("float32", True))) == (wide, wide)
+    assert kept(Trainer(stored, optax.sgd(.1), key=jax.random.key(0), numerics=true)) == (
+        half_width, half_width)
 
 
 @pytest.mark.parametrize("decay", [0.5, 0.999, 0.9999])

@@ -315,8 +315,8 @@ def test_a_decision_run_scales_its_loss_at_its_backbones_compute_and_records_its
     compute of its own, under `16-mixed`: its trainer (`RunConfig.built`) scales no loss, as its backbone
     computes in float32, and its programs run and its checkpoints record the run's precision as it is
     (`RunConfig.trained_numerics`, `numerics_record`), the very record a resume of such a run compares: no
-    compute is established over its modules. A record's stored dtype it hands such a run's trainer none of,
-    each module drawing as its record builds it."""
+    compute is established over its modules. A stored dtype its record states overlays none of those
+    numerics: each module draws as its record builds it (`Stated`)."""
     from dew.training import MeshSpec
     from dew.training.distributed import trainer_scope
     from dew.training.phase_passes import numerics_record
