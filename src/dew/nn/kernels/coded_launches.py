@@ -178,11 +178,12 @@ def _served(tokens: jax.Array, routes: Routes | None, weights: jax.Array | None,
 @dataclasses.dataclass(frozen=True)
 class Case:
     """A layer's launches as their selector reads them: Rime's planner's answer on all of them together, at
-    their operands' shapes, or why no launch states the layer (`asked`), and whether each operand is whole
-    where it runs."""
+    their operands' shapes, or why no launch states the layer (`asked`), whether each operand is whole where
+    it runs, and how many products the layer is (`products`)."""
 
     asked: composites.Launch | str
     whole: bool
+    products: int
 
     def refused(self) -> selection.Refusal | None:
         if isinstance(self.asked, str):
@@ -198,13 +199,16 @@ CODED: selection.Op[Case] = selection.Op(generation.Choice.GROUPED_MATMUL, (
                               "whole blocks of the hidden features alone", 'ledger 1306', kind='handoff'),
         selection.analysed('rime', lambda case: case.refused(), generation.INHERENT, 'handoff')), rime=True),
     selection.Kernel[Case]('xla', (), generic=True, portable=True),
-    selection.Kernel[Case](grouped_matmul.APART.name, (), portable=True)), lambda _: 'rime')
+    selection.Kernel[Case](grouped_matmul.APART.name, (
+        selection.Requirement('single', lambda case: case.products > 1, "the layer is one product",
+                              generation.INHERENT),), generic=True, portable=True)), lambda _: 'rime')
 """An expert layer's products over its rows' codes, the grouped products' choice (an `ExpertMLP`'s
 `implementation`): Rime's launches wherever its planner takes all of them, else each product over the same
 rows' values by its own selector (`coded_experts.coded_experts`), as every other name the choice admits
 (`grouped_matmul.GROUPED`'s) has them: XLA's program, the one taking what the others turn down, and its
-products apart, which a layer's products always are, by that name alone (`grouped_matmul.APART`). It prefers
-Rime's launches, so a layer they refuse reports why in its route to XLA's."""
+products apart (`grouped_matmul.APART`), a layer's of several products as a paired call's is
+(`grouped_matmul.PRODUCTS_APART`). It prefers Rime's launches, so a layer they refuse reports why in its route
+to XLA's, which comes before the products apart."""
 
 
 def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes | None,
@@ -227,11 +231,11 @@ def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes 
     if any(isinstance(bank, formats.NvFp4) and bank.columned for bank in banks):
         hidden = "a bank holds a factor a column, and the launches take one a matrix"
     if isinstance(hidden, str):
-        selection.select(CODED, Case(hidden, launched_whole(operands)))
+        selection.select(CODED, Case(hidden, launched_whole(operands), len(banks)))
         return None
     served = functools.partial(_served, layer=Layer(form, hidden), summed=summed)
-    if selection.select(CODED, Case(composites.launch(served, *operands),
-                                    launched_whole(operands))).kernel != 'rime':
+    if selection.select(CODED, Case(composites.launch(served, *operands), launched_whole(operands),
+                                    len(banks))).kernel != 'rime':
         return None
     bound = bind(Statement("test_an_expert_layer_rounds_its_inputs_as_vllm_does", meaning=meaning),
                  Realization(served))
