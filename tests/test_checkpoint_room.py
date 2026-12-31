@@ -1322,29 +1322,32 @@ def test_a_steps_inventory_read_unopened_is_read_as_committed_opening_no_store(t
     assert [kept.step for kept in reopened.kept(opened=False)] == [1, 2] and reopened.latest == 2
 
 
-def test_a_configured_run_of_weights_alone_rerun_longer_beside_them_saves_under_its_own_record(tmp_path):
-    """A configured run keeping each step's weights alone (`Keep(latest=0, weights_only=True)`), trained for
-    three steps saving its second alone, which its close cuts to its weights, then trained again under its
-    name for four saving every third, which resumes none of them and starts beside them, its computation
-    theirs: its resume reads the record it was let beside, resuming none of that record's fields, groups or
-    pins, and the run replaces it and saves its steps (row 21748: its resume read no record beside a model's
-    steps alone, and its record refused the earlier one as another run's at every save; row 21782: the record
-    it was let beside was the one its fresh state resumed the groups of)."""
-    runs = tmp_path / "runs"
+def test_a_configured_run_of_weights_alone_rerun_longer_beside_them_saves_under_its_own_record(
+        tmp_path, monkeypatch):
+    """A configured run whose every save holds its weights alone, trained for two steps saving each, then
+    trained again under its name for four saving every third, which resumes neither and starts beside them,
+    its computation theirs: its resume reads the record it was let beside, resuming none of that record's
+    fields, groups or pins, and the run replaces it and saves its steps (row 21748: its resume read no
+    record beside a model's steps alone, and its record refused the earlier one as another run's at every
+    save; row 21782: the record it was let beside was the one its fresh state resumed the groups of)."""
+    runs, save = tmp_path / "runs", Checkpoints.save
 
-    def config(steps: int, every: int, final: bool = True) -> RunConfig:
-        keep = Keep(latest=0, every=1, weights_only=True)
+    def weights(checkpoints, step, *given, weights_only=False, **asked):
+        return save(checkpoints, step, *given, weights_only=True, **asked)
+
+    def config(steps: int, every: int) -> RunConfig:
         return RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=steps, checkpoint_every=every,
-                                               checkpoint_final=final, checkpoint_wait=0, log_every=1,
-                                               eval_every=None, keep=keep))
+                                               checkpoint_wait=0, log_every=1, eval_every=None))
 
     data = Loader(lambda partition: Counting(), None, None, BATCH)
-    config(3, 2, final=False).train(Regression(), data, name="run")
+    with monkeypatch.context() as patched:
+        patched.setattr(Checkpoints, "save", weights)
+        config(2, 1).train(Regression(), data, name="run")
     let = config(4, 3).trainer.read_resume("run", lambda read: (read.selected.step, read.admitted is not None,
                                                                 read.record))
     assert let == (None, True, None)
     state = config(4, 3).train(Regression(), data, name="run")
-    assert int(state.step) == 4 and committed_steps(runs / "run") == [2, 3, 4]
+    assert int(state.step) == 4 and committed_steps(runs / "run") == [1, 2, 3, 4]
     assert RunConfig.load(str(runs / "run")).trainer.steps == 4
 
 
