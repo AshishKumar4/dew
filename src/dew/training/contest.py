@@ -199,6 +199,9 @@ class Contest:
         self.joining: int | None = None
         """The plan its calls run inside an update another step opened (`met`), the one of that update's
         window, till the update ends."""
+        self.dropped_by = False
+        """Whether another step's call ended the update it began with its window dropped uncommitted
+        (`FitRun.ended_by`), which it moves on by as it next meets the run's state (`met`)."""
         self.within: tuple[int, int] | None = None
         """Which update it began or joined (`Open.at`: the updates its state had committed then and the step
         its window began at), which a state another step laid out last stands in still or not, whatever its
@@ -297,8 +300,8 @@ class Contest:
         if not within:
             self.within = None
         if self.taken is None and self.begun and not within:
-            self.begun = False
-            self._ended(timed=False, active=True)
+            self.begun, dropped_by, self.dropped_by = False, self.dropped_by, False
+            self._ended(timed=False, active=True, dropped=dropped_by)
         if self.taken is not None:
             return not opened or size == self.taken[1].window
         if self.joining is not None and not within:  # The update it joined ended at another step's call.
@@ -337,6 +340,9 @@ class Contest:
         # the state it hands on laid out for the plan taken where the one let go ran it.
         opened = update_open(stepped[0], "a contest's update boundary")
         self.within = opened.at if opened else None
+        if (owner := self.owner()) is not None:
+            # An update it began and left open, which another step's call may end (`FitRun.ended_by`).
+            owner[0].awaiting = self if opened and not joined else None
         if not opened:
             if joined:
                 self.joining = None

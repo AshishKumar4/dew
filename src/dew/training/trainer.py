@@ -1504,6 +1504,7 @@ class Trainer(Generic[Loss, Effects]):
                     state, loss, aux, finite, accepted, committed = self._run_step(
                         train_step, state, device, run.current, sampled=self.inspection is not None
                         and self.inspection.samples(run.current + 1, self.accumulation))
+                run.ended_by(state, committed)
                 if not seen and self.phase_passes.phased:
                     # Once the first step is dispatched, its later phases' steps are planned off the loop.
                     from dew.training.ahead import LaterPlans

@@ -126,6 +126,7 @@ class _Run:
     def __init__(self):
         self.compiled, self.launched, self.programs, self.splits = CodeBounded(), {}, set(), {}
         self.challenged, self.keyed_last, self.reads = 0, "signature", {}
+        self.awaiting: Contest | None = None
         self.signatures: dict = {}
         self.signature: str | None = None
 
@@ -334,21 +335,29 @@ def test_an_update_another_layout_ends_and_opens_again_at_its_window_moves_the_c
     assert not state.open and contest.at == 1 and ran == ["plan", "plan"], ran
 
 
-def test_an_update_a_rejection_dropped_and_the_next_opened_at_its_count_are_two_updates(faked):
+@pytest.mark.parametrize("count", [0, 1])
+def test_an_update_another_step_ends_moves_the_contest_on_only_where_it_committed(faked, monkeypatch, count):
     """At two batches an update, layouts A, B, B, A: the contest, A's step, begins an update; B's step closes
-    it, the loss scale rejecting its batch, which commits nothing, and B's next opens another at the same
-    count of updates; A, met inside that one, reads it as another step's by the step its window began at
-    (`Open.at`): its own update moves it on untimed, and it joins B's at the plan of its window (row 21449:
-    read by the count alone, B's update was A's own)."""
+    it, and B's next opens another at the same count of updates; A, met inside that one, reads it as another
+    step's by the step its window began at (`Open.at`) and joins it at the plan of its window. Where B's
+    closing call committed (`count` 1), A's own update moves the contest on untimed; where the loss scale
+    rejected B's batch, the window dropped uncommitted (0), it counts for neither plan, the plan's turn next
+    (`FitRun.ended_by`; row 21449: read by the count alone, B's update was A's own; row 21509's review: the
+    dropped window moved the contest on as a shared update)."""
+    monkeypatch.setattr("dew.training._fit.update_open",
+                        lambda state, phase: Open(int(state.open), update=state.update))
     ran, settled = [], []
     plans = (_contestant(faked, 2.0, "plan", ran, 1, 2, calls=2),
              _contestant(faked, 1.0, "challenger", ran, 1, 4, calls=2))
     contest = Contest(plans, _noted(settled), faked.lay)
-    _held(contest, 2)
+    run = _held(contest, 2)
     state, _ = _run(contest, 1)
-    assert state.open and state.update == 0 and contest.begun and contest.at == 0
-    assert contest.met(2, Open(1, update=0, began=2))
-    assert (contest.at, contest.begun, contest.joining, contest.seconds) == (1, False, 0, ([], []))
+    assert state.open and state.update == 0 and contest.begun and contest.at == 0 and run.awaiting is contest
+    run.keyed_last = "another"
+    FitRun.ended_by(run, SimpleNamespace(open=False, update=count),
+                    SimpleNamespace(count=jnp.asarray(count, jnp.int32)))
+    assert run.awaiting is None and contest.met(2, Open(1, update=count, began=2))
+    assert (contest.at, contest.begun, contest.joining, contest.seconds) == (count, False, 0, ([], []))
 
 
 def test_a_rejected_closing_attempts_update_and_the_next_one_are_told_apart_at_one_count():
