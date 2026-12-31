@@ -842,17 +842,17 @@ def _own_local(args):
 
 def refused_write(args) -> dict:
     """Two processes, each with a local directory of its own, copying a step and waiting for it, then the
-    next, process 0's writer refusing it past the save's admission as process 1 writes its whole copy, a
-    replica of every shard: reports what each save raised, whether a second handle on the run's directories
-    then reads the first step as the latest, before any wait, and whether the pool does once a wait settled
-    the write, then whether the next step's save lands and leaves no copy of the refused one. As
-    `refused_withdrawal`, process 1's withdrawal of its whole copy fails with an I/O error as it renames the
-    copy out of its step's place, the refused save ending; the report says too whether any withdrawn copy's
-    directory is left on a process once the wait settled it (the review
-    of the swept reads' fix: that copy stood, and a handle read the refused save from it; a withdrawal failing
-    on one process left the write in flight there alone; row 21511: a deletion failing on one process left
-    its whole replica for a fresh handle to read; the review of row 21655's fix: a rename failing left the
-    copy readable in its place)."""
+    next, process 0's writer refusing it with an I/O error past the save's admission as process 1 writes its
+    whole copy, a replica of every shard: reports what each save raised, whether a second handle on the
+    run's directories then reads the first step as the latest, before any wait, and whether the pool does
+    once a wait settled the write, then whether the next step's save lands and leaves no copy of the refused
+    one. As `refused_withdrawal`, process 1's withdrawal of its whole copy fails with an I/O error as it
+    renames the copy out of its step's place, the refused save ending; the report says too whether any
+    withdrawn copy's directory is left on a process once the wait settled it (the review of the swept reads'
+    fix: that copy stood, and a handle read the refused save from it; a withdrawal failing on one process
+    left the write in flight there alone; row 21511: a deletion failing on one process left its whole replica
+    for a fresh handle to read; the review of row 21655's fix: a rename failing left the copy readable in its
+    place; a refusal its storage made is skipped, one of the program's code raised, `_room.faulted`)."""
     import contextlib
     import dataclasses
     import errno
@@ -878,7 +878,7 @@ def refused_write(args) -> dict:
 
     def saving(manager, *given, **asked):
         if jax.process_index() == 0:
-            raise RuntimeError("writer refused")
+            raise OSError(errno.EIO, "Input/output error: the writer refused the save")
         return save(manager, *given, **asked)
 
     def renaming(path, *given, **asked):
