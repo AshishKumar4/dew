@@ -176,8 +176,8 @@ def cancel_tokens(tokens: Collection[CancelToken]) -> None:
 class SlotTicket:
     """An already-admitted CPU slot and host-RAM reservation transferable across threads (`acquire`)."""
 
-    def __init__(self, slots: CompileSlots, reserved: int, *, behind: bool) -> None:
-        self._slots, self._reserved, self._behind = slots, reserved, behind
+    def __init__(self, slots: CompileSlots, reserved: int, *, behind: bool, promoted: bool = False) -> None:
+        self._slots, self._reserved, self._behind, self._promoted = slots, reserved, behind, promoted
         self._released = False
 
     def _release_locked(self) -> bool:
@@ -187,6 +187,8 @@ class SlotTicket:
         self._released = True
         if self._behind:
             self._slots._behind -= 1
+            if self._promoted:
+                self._slots._promoted_behind -= 1
         else:
             self._slots._waited -= 1
         self._slots._reserved = max(0, self._slots._reserved - self._reserved)
@@ -427,7 +429,9 @@ class CompileSlots:
         self._wave_available: int | None = None
         self._rss_baseline: int | None = None
         self._reserved = 0
-        self._tentative_active = 0
+        self._promoted_behind = 0
+        self._tentative_waited = 0
+        self._tentative_behind = 0
         self._tentative_reserved = 0
         self._pending_collective: dict[int, _Pending] = {}
         self._pending_id = itertools.count()
@@ -443,11 +447,19 @@ class CompileSlots:
         return self._waited + self._behind
 
     def _slots_taken(self, *, behind: bool) -> int:
-        """The slots held from a compile behind the steps (every one) or one a step waits on (its kind's)."""
-        return self._active() if behind else self._waited
+        """The slots held from a compile behind the steps (every one) or one a step waits on (its kind's,
+        including any promoted collective physically parked in `_behind`)."""
+        return self._active() if behind else self._waited + self._promoted_behind
+
+    def _tentative_active(self) -> int:
+        return self._tentative_waited + self._tentative_behind
+
+    def _tentative_taken(self, *, behind: bool) -> int:
+        """Tentative slots held from a compile behind the steps (every one) or a step's (waited only)."""
+        return self._tentative_active() if behind else self._tentative_waited
 
     def _total_active(self) -> int:
-        return self._waited + self._behind + self._tentative_active
+        return self._waited + self._behind + self._tentative_active()
 
     def _total_reserved(self) -> int:
         return self._reserved + self._tentative_reserved
@@ -499,7 +511,7 @@ class CompileSlots:
         self._ensure_slots_locked()
         if self._total_active() == 0:
             return True
-        if self._slots_taken(behind=behind) + self._tentative_active >= self._slots:
+        if self._slots_taken(behind=behind) + self._tentative_taken(behind=behind) >= self._slots:
             return False
         return self._fits_budget_locked(self._total_reserved(), need)
 
@@ -514,22 +526,46 @@ class CompileSlots:
             for other in self._pending_collective.values()
         )
 
-    def _drop_tentative_locked(self, need: int) -> None:
-        self._tentative_active -= 1
+    def _reserve_tentative_locked(self, need: int, *, behind: bool) -> None:
+        self._anchor_wave_locked()
+        if behind:
+            self._tentative_behind += 1
+        else:
+            self._tentative_waited += 1
+        self._tentative_reserved += need
+        _woken()
+
+    def _drop_tentative_locked(self, need: int, *, behind: bool) -> None:
+        if behind:
+            self._tentative_behind -= 1
+        else:
+            self._tentative_waited -= 1
         self._tentative_reserved = max(0, self._tentative_reserved - need)
         self._reset_wave_if_idle_locked()
 
-    def _commit_tentative_locked(self, need: int, token: int, *, behind: bool) -> SlotTicket:
-        """Promote a tentative collective reservation to committed (`_CHANGED` held)."""
-        self._tentative_active -= 1
+    def _commit_tentative_locked(
+        self, need: int, token: int, *, from_behind: bool, behind: bool, promoted: bool = False,
+    ) -> SlotTicket:
+        """Promote a unanimously admitted tentative collective reservation to committed (`_CHANGED` held).
+        Phase 2 commits without blocking so overlapping peer subsets with opposite delivery orders never
+        AB-BA deadlock. When a promoted background reservation finds the foreground lane already full
+        (`_slots_taken(behind=False) + _tentative_waited >= _slots`), the ticket stays in its physical
+        background lane (`behind=True`) while retaining logical promoted occupancy (`_promoted_behind`)
+        until released, keeping physical caps, foreground blocking after release, and shared RAM intact."""
+        if from_behind:
+            self._tentative_behind -= 1
+        else:
+            self._tentative_waited -= 1
         self._tentative_reserved = max(0, self._tentative_reserved - need)
         if behind:
             self._behind += 1
+            if promoted:
+                self._promoted_behind += 1
         else:
             self._waited += 1
         self._reserved += need
         self._pending_collective.pop(token, None)
-        ticket = SlotTicket(self, need, behind=behind)
+        ticket = SlotTicket(self, need, behind=behind, promoted=promoted)
         _woken()
         return ticket
 
@@ -554,39 +590,40 @@ class CompileSlots:
                 replace._release_locked()
             _woken()
         committed_ticket: SlotTicket | None = None
-        tentative = False
+        tentative_behind: bool | None = None
         try:
             while True:
                 with interrupts_held(), _CHANGED:
                     stopped, awaited = cancelled is not None and cancelled(), pending.waited()
                     fits_committed = self._fits_committed(need, behind=not awaited)
                     if not stopped and self._ordered_ready(pending):
-                        self._anchor_wave_locked()
-                        self._tentative_active += 1
-                        self._tentative_reserved += need
-                        _woken()
-                        tentative = True
+                        tentative_behind = not awaited
+                        self._reserve_tentative_locked(need, behind=tentative_behind)
                 all_acquired, all_fits_committed, any_cancelled, any_waited = vote(
-                    "collective compile admission", acquired=tentative,
+                    "collective compile admission", acquired=tentative_behind is not None,
                     fits_committed=fits_committed, cancelled=stopped, waited=awaited)
                 pending.stepped |= any_waited
                 if any_cancelled:
                     raise Skipped
                 if all_acquired:
-                    assert tentative
+                    assert tentative_behind is not None
                     with interrupts_held():
                         with _CHANGED:
-                            tentative = False
+                            from_behind, tentative_behind = tentative_behind, None
+                            commit_behind = (not pending.stepped) or (
+                                from_behind
+                                and self._slots_taken(behind=False) + self._tentative_waited >= self._slots)
                             committed_ticket = self._commit_tentative_locked(
-                                need, token, behind=not pending.stepped)
+                                need, token, from_behind=from_behind, behind=commit_behind,
+                                promoted=commit_behind and pending.stepped)
                         if on_commit is not None:
                             on_commit(committed_ticket)
                     break
                 with interrupts_held(), _CHANGED:
-                    acquired_here = tentative
-                    if tentative:
-                        self._drop_tentative_locked(need)
-                        tentative = False
+                    acquired_here = tentative_behind is not None
+                    if tentative_behind is not None:
+                        self._drop_tentative_locked(need, behind=tentative_behind)
+                        tentative_behind = None
                     if not all_fits_committed:
                         pending.eligible = False
                     _woken()
@@ -618,8 +655,8 @@ class CompileSlots:
         finally:
             with interrupts_held(), _CHANGED:
                 changed = False
-                if tentative:
-                    self._drop_tentative_locked(need)
+                if tentative_behind is not None:
+                    self._drop_tentative_locked(need, behind=tentative_behind)
                     changed = True
                 if self._pending_collective.pop(token, None) is not None:
                     changed = True

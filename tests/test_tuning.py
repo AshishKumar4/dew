@@ -2222,6 +2222,99 @@ def test_collective_prefetch_overlaps_and_cancels_pre_xla_across_ranks():
     assert not compiled_cancelled and all(g._active() == 0 and g._reserved == 0 for g in rank_slots)
 
 
+def _check_tentative_kind_split_and_promotion() -> None:
+    """On cap=1, foreground compiles bypass a speculative collective's tentative slot, obey shared RAM, and
+    promoted-behind tickets retain logical foreground occupancy after a concurrent step releases (21579)."""
+    from dew.nn.kernels import admission
+
+    slots = admission.CompileSlots(lambda: 1, available_memory=lambda: 100)
+    in_vote, rel_vote, prom_in, rel_prom, fg_in, fg_rel, heavy_in, nxt_in = (
+        threading.Event() for _ in range(8))
+    counts: list[tuple[int, int, int]] = []
+
+    def bg_vote(_p: str, *, acquired: bool, **_kw) -> tuple[bool, bool, bool, bool]:
+        assert acquired and (in_vote.set() or True) and rel_vote.wait(5)
+        return True, True, False, True
+
+    def hold(reserved: int, entered: threading.Event, release: threading.Event | None = None) -> None:
+        with slots.held(reserved=reserved):
+            entered.set()
+            if release is not None:
+                release.wait(5)
+
+    def run_bg() -> None:
+        with slots.held_collective(reserved=60, order_key=(1, "", "spec"), agree_all=bg_vote):
+            counts.append((slots._waited, slots._behind, slots._promoted_behind))
+            prom_in.set()
+            assert rel_prom.wait(5)
+
+    bg_t, heavy_t, fg_t, nxt_t = (
+        threading.Thread(target=fn, args=a, daemon=True) for fn, a in (
+            (run_bg, ()), (hold, (50, heavy_in)), (hold, (30, fg_in, fg_rel)), (hold, (10, nxt_in))))
+    try:
+        bg_t.start()
+        assert in_vote.wait(5)
+        heavy_t.start()
+        time.sleep(0.05)
+        assert not heavy_in.is_set()
+        fg_t.start()
+        assert fg_in.wait(2), "foreground stalled behind speculative collective's tentative slot"
+        rel_vote.set()
+        assert prom_in.wait(5) and counts == [(1, 1, 1)]
+        fg_rel.set()
+        fg_t.join(5)
+        nxt_t.start()
+        time.sleep(0.05)
+        assert not nxt_in.is_set(), "promoted-behind ticket must still block a new foreground compile"
+        rel_prom.set()
+        bg_t.join(5)
+        assert nxt_in.wait(5) and heavy_in.wait(5)
+    finally:
+        for gate in (rel_vote, fg_rel, rel_prom):
+            gate.set()
+        for done in (bg_t, fg_t, nxt_t, heavy_t):
+            if done.ident is not None:
+                done.join(5)
+    assert slots._total_active() == 0 and slots._promoted_behind == 0 and slots._total_reserved() == 0
+    _check_promoted_vs_fg_collectives(admission)
+
+
+def _check_promoted_vs_fg_collectives(admission) -> None:
+    """Staggered 2-rank promoted collective beside a blocked foreground collective vote commits cleanly."""
+    r0, r1 = admission.CompileSlots(lambda: 1), admission.CompileSlots(lambda: 1)
+    a0_in, b0_in, a_bar, errs = threading.Event(), threading.Event(), threading.Barrier(2), []
+    va, _ = _two_rank_stream_vote(on_round=lambda rk, _s, acq: a0_in.set() if rk == 0 and acq else None)
+    vb, _ = _two_rank_stream_vote(on_round=lambda rk, _s, acq: b0_in.set() if rk == 0 and acq else None)
+
+    def held_on(s, key, vote, *, bar=None, awaited: bool = False) -> None:
+        try:
+            ctx = admission.behind(aw := admission.Behind[None]()) if awaited else contextlib.nullcontext()
+            if awaited:
+                aw.awaited = True
+            with ctx, s.held_collective(reserved=30, order_key=key, agree_all=vote):
+                if bar is not None:
+                    bar.wait(timeout=5)
+        except BaseException as exc:
+            errs.append(exc)
+
+    def r1_ab() -> None:
+        held_on(r1, (1, "sa", "a"), va(1), bar=a_bar, awaited=True)
+        held_on(r1, (0, "sb", "b"), vb(1))
+
+    threads = [threading.Thread(target=fn, daemon=True) for fn in (
+        lambda: held_on(r0, (1, "sa", "a"), va(0), bar=a_bar),
+        lambda: held_on(r0, (0, "sb", "b"), vb(0)), r1_ab)]
+    for starter, gate in ((threads[0], a0_in), (threads[1], b0_in)):
+        starter.start()
+        assert gate.wait(5)
+    assert r0._tentative_behind == 1 and r0._tentative_waited == 1
+    threads[2].start()
+    for thread in threads:
+        thread.join(5)
+        assert not thread.is_alive()
+    assert not errs and r0._total_active() == 0 and r1._total_active() == 0
+
+
 def test_a_collective_compile_a_step_waits_on_is_the_steps_on_every_rank():
     """A collective compile behind the steps compiles, and counts, as a step's own on every rank once their
     steps wait on it, whichever rank's does first, while other work behind the steps holds each rank's one
@@ -2291,6 +2384,7 @@ def test_a_collective_compile_a_step_waits_on_is_the_steps_on_every_rank():
         for thread, _, _ in others:
             thread.join(5)
     assert all(slots._active() == 0 for slots in one_each)
+    _check_tentative_kind_split_and_promotion()
 
 
 def test_beside_start_asymmetric_completion_and_cache_vote():
