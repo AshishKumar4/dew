@@ -24,9 +24,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   and a `bf16-true` run's call returns them in fp32. It rounded them where those read them.
 - `Server.prepare` tells a prompt prefilled whole by its piece from its first token to its end, its replay's
   too, where it read the widest width a prompt prefilled at as the one it began at.
-- An attention layer's relative bias states and sinks join its projections only where its query, key and value
-  share a launch already: beside a packed layer's one projection they made a join of their own, which a bf16
-  run on a B300 refused.
+- An attention layer's own gate, indexer, relative bias states and sinks ride the join of its query, key and
+  value: beside a packed layer's one projection, or a query read alone, they join it where a launch or the
+  run's recipe takes them, and are each their own call where none does, a run naming its projections joined
+  too, which refused a bf16 run on a B300. So do Lightning's and a gated delta net's gates beside their one
+  projection of query, key and value.
 - A layer or `gemm` over a packed matrix its own product does not take (an FP8 release, an MXFP8 bank, a
   bf16 window under fp32 rows) decodes it inside the product and again in its derivative, which holds the
   matrix packed: it held the decoded values, every layer's of a scanned run training adapters over a frozen
