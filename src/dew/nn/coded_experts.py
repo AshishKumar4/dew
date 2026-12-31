@@ -92,7 +92,10 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
     matrix on. Where mesh axes split the bank, each device codes and multiplies its share of the rows
     (`coded_rows.fp8_share`), and the shares' fp32 sums are added before their one rounding, as their parts of
     the rows' gradient are; a bank split another way (its experts) leaves the product to its selector over the
-    whole (`fp8_bank_product`)."""
+    whole (`fp8_bank_product`). A quantization rule over the layer is refused (`dense.refuse_rule`)."""
+    from dew.nn.dense import refuse_rule
+
+    refuse_rule("an expert layer")
     compute = rounded.compute
 
     def matrices(held, groups: int) -> tuple[formats.Fp8Bank, jax.Array | None]:

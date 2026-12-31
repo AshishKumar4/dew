@@ -21,6 +21,7 @@ import numpy as np
 from flax.typing import Dtype, PrecisionLike
 from jax.sharding import PartitionSpec as P
 
+from dew._cache import unintercepted
 from dew.nn.derivatives import contracted, surrogate
 from dew.nn.fake_quant import (
     AMAX_FLOOR,
@@ -212,7 +213,8 @@ def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: ja
     each 128-deep step's fp32 sum times its row's and its column's scale, rounded once to `out_dtype`, `x`'s
     where none is given (`gemm.blockwise_fp8_product`), as vLLM multiplies an FP8 release. Its derivative
     passes the rows' rounding straight through, `x`'s own product in `x`'s dtype, and the bank, a checkpoint's
-    codes, has none."""
+    codes, has none. Each is its own to run, whatever a quantization provider over other layers takes of the
+    call (`unintercepted`); a rule over the bank's own layer its caller refuses (`dense.refuse_rule`)."""
     held = bank.admitted()
     # A bank read on the host holds NumPy arrays, which a loop over its steps cannot index.
     planes = jnp.asarray(held.codes), jnp.asarray(held.scales)
@@ -331,9 +333,9 @@ def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Ar
 
     del x
     codes, scales = planes
-    return gemm.blockwise_fp8_product(rows.codes, _to_steps(codes), group_sizes, rows.scales, scales,
-                                      out_dtype=out_dtype, gather=table, first=first,
-                                      whole=launched_whole(rows, planes, group_sizes, table))
+    return unintercepted(gemm.blockwise_fp8_product)(
+        rows.codes, _to_steps(codes), group_sizes, rows.scales, scales, out_dtype=out_dtype, gather=table,
+        first=first, whole=launched_whole(rows, planes, group_sizes, table))
 
 
 def _fp8_bank_tangent(out_dtype: jnp.dtype, primals: tuple, tangents: tuple, value: jax.Array) -> jax.Array:
@@ -349,8 +351,8 @@ def _fp8_bank_tangent(out_dtype: jnp.dtype, primals: tuple, tangents: tuple, val
     matrices = held.decoded(at_least_fp32(x.dtype))
     # Widened before they are read, so a token's routes add their cotangents wide and round once.
     moved = tangents[0].astype(matrices.dtype)
-    return xla_ragged_dot(moved if table is None else moved[table], matrices, group_sizes,
-                          preferred_element_type=matrices.dtype).astype(value.dtype)
+    return unintercepted(xla_ragged_dot)(moved if table is None else moved[table], matrices, group_sizes,
+                                         preferred_element_type=matrices.dtype).astype(value.dtype)
 
 
 _FP8_BANK_PRODUCT = contracted("test_an_fp8_banks_product_holds_every_order")(
