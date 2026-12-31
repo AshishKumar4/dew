@@ -59,7 +59,10 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
         return splash_attention(query, key, value, descriptor if mask is None else mask,
                                 softcap=softcap, sinks=sinks, segment_ids=segment_ids, interpret=interpret)
 
-    def attend(query, key, value, bias, sinks):
+    # The call's mask and documents are operands of the precision's reverse law, as a fused call's are in
+    # `attention._attention_kernel`: a rule staged past the trace that made them (a gradient taken outside a
+    # jit) closes over none of them.
+    def attend(query, key, value, bias, sinks, mask, segment_ids):
         held = descriptor if isinstance(descriptor, jax.Array) else None
         if descriptor is None and mask is not None:
             held = four_dimensional(mask)
@@ -74,15 +77,16 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
                                        ("activation_batch", None)),
                           key_ids=(ids, None if ids is None else visibility_axes("key_ids", ids)))
 
+    operands = (query, key, value, bias, sinks, mask, segment_ids)
     if descriptor is None:
         # Mosaic multiplies 16-bit operands at the default precision only; Splash holds its precision inside
         # its own `linear_tangent` rules (row 2654), while the reverse-only Flash fallback wraps here.
         if jnp.finfo(query.dtype).bits == 16 and not interpret:
-            return at_precision('default', parameters=(3, 4))(attend)(query, key, value, bias, sinks)
+            return at_precision('default', parameters=(3, 4))(attend)(*operands)
         configured = jax.config.jax_default_matmul_precision
         if configured is not None and not asks_default_precision(configured):
-            return at_precision(configured, parameters=(3, 4))(attend)(query, key, value, bias, sinks)
-    return attend(query, key, value, bias, sinks)
+            return at_precision(configured, parameters=(3, 4))(attend)(*operands)
+    return attend(*operands)
 
 
 def splash_attention(query, key, value, descriptor, *, softcap, sinks, segment_ids,
