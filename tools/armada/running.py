@@ -593,7 +593,7 @@ def _emit_verdict(out: Path, rows: list[dict], on_local_verdict: Callable[[], No
 def _record_and_flush(
     python: str, rows: list[dict], ran: list[dict], out: Path, log: Path,
     common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
-    reads: tuple[set[str] | None, set[str], list[set[str]] | None], publish_by: float | None,
+    reads: tuple[set[str] | None, set[str], list[set[str]] | None], ended: float, publish_by: float | None,
     held_class: str | None, on_local_verdict: Callable[[], None] | None,
 ) -> None:
     """Persist unit verdict and notify the lane BEFORE `kept_records`, ensuring a failure in either never
@@ -616,7 +616,7 @@ def _record_and_flush(
             found.pop("pending_revocations", None)
     updated = ci.kept_records(
         python, rows, ran, out, log, common, network, began_in, recording,
-        reads, reds, publish_by, held_class=held_class,
+        reads, reds, ended, publish_by, held_class=held_class,
     )
     if failure is not None:
         raise failure
@@ -822,6 +822,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                 environ, site, root, (log, collection, pid), aside_at, network, tests),
             recycle_at, Path(root), ends, grace, (report, pid, collection), (python, tests, group), began,
             out.with_name(f"{out.name}.set-aside.json"), out)
+    ended = time.time()
     if processes is None:
         code = ci.unstarted(out, rows, python, tests, group)
         if on_local_verdict:
@@ -875,7 +876,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     **cause, **ci.asked(site), **ci.stopped(site)})
     _record_and_flush(
         python, rows, ran, out, log, common, network, began_in, recording,
-        (opened, set(wrote), written), publish_by,
+        (opened, set(wrote), written), ended, publish_by,
         held_class, on_local_verdict,
     )
     return 0
@@ -884,10 +885,10 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
 def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, log: Path,
                  common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
                  reads: tuple[set[str] | None, set[str], list[set[str]] | None],
-                 reds: Mapping[str, tuple[str, dict[str, str]]], until: float | None = None,
+                 reds: Mapping[str, tuple[str, dict[str, str]]], ended: float, until: float | None = None,
                  held_class: str | None = None) -> bool:
-    """A task's graded rows `ran`, where it is `recording`, recorded (`run_keys.record`), its reds' epochs
-    begun by the names in `reds` (`run_keys.revocations`), with what its pytest read (`log`: its executed
+    """A task's graded rows `ran`, whose pytest ended at `ended`, where it is `recording`, recorded
+    (`run_keys.record`), its reds' epochs begun by the names in `reds` (`run_keys.revocations`), with what its pytest read (`log`: its executed
     log; `reads`: what it opened, what it wrote, and each earlier process's checkout writes, `written`, which
     it adds its own to whether it records or not), `out` written again where a green row says what it
     publishes (`run_keys.result_pointer`). A row run in more than one process is keyed by what all of them ran
@@ -899,7 +900,7 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, log:
         written.append(wrote)
     if recording:
         ci.run_keys.record(python, ran, log, common, network, opened, carried, began_in, until, reds=reds,
-                           held_class=held_class)
+                           ended=ended, held_class=held_class)
     if any("result_pointer" in found for found in ran):
         ci.running.write_verdict(out, rows + ran)
         return True
