@@ -127,7 +127,7 @@ class Selected:
         return selected
 
 
-def saved_metrics(step: str) -> Mapping[str, JSON] | None:
+def saved_metrics(step: str) -> Mapping[str, float] | None:
     """The scores a committed step's save recorded beside it, read where the step's directory `step` holds
     them (Orbax's own `metrics` item, which `CheckpointManager.metrics` restores), no store opened; none
     where it holds none (row 21729's review: the step's header holds none of them, and a reopened run read
