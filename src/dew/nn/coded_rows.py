@@ -215,8 +215,8 @@ def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: ja
     passes the rows' rounding straight through, `x`'s own product in `x`'s dtype, and the bank, a checkpoint's
     codes, has none. Each is its own to run, whatever a quantization provider over other layers takes of the
     call (`unintercepted`); a rule over the bank's own layer its caller refuses (`dense.refuse_rule`). A
-    `precision` declaring another arithmetic (a dot algorithm stated, `gemm.packed_declared`) multiplies the
-    rows' values by the bank's under it, forward and back."""
+    `precision` declaring another arithmetic (a dot algorithm stated, `gemm.packed_declared`) its selector
+    resolves (`gemm.BLOCKWISE_FP8`), forward and back."""
     held = bank.admitted()
     # A bank read on the host holds NumPy arrays, which a loop over its steps cannot index.
     planes = jnp.asarray(held.codes), jnp.asarray(held.scales)
@@ -335,54 +335,33 @@ def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Ar
                     table: jax.Array | None, first: jax.Array | None, out_dtype: jnp.dtype,
                     precision: PrecisionLike) -> jax.Array:
     from dew.nn.kernels import gemm
-    from dew.nn.kernels.xla_products import xla_ragged_dot
     from dew.nn.sharding import launched_whole
 
     del x
-    if _declared(precision, out_dtype):
-        # A declared arithmetic the codes' product is not: the rows' values times the bank's, under it.
-        matrices = _frozen_matrices(planes, first, group_sizes, jnp.float32)
-        values = rows.codes.astype(jnp.float32) * jnp.repeat(rows.scales.T, SCALE_DEPTH, axis=-1)
-        values = values[:, :matrices.shape[-2]]
-        read = values if table is None else values[table]
-        return unintercepted(xla_ragged_dot)(read, matrices, group_sizes, precision=precision,
-                                             preferred_element_type=jnp.float32).astype(out_dtype)
     codes, scales = planes
     return unintercepted(gemm.blockwise_fp8_product)(
         rows.codes, _to_steps(codes), group_sizes, rows.scales, scales, out_dtype=out_dtype, gather=table,
-        first=first, whole=launched_whole(rows, planes, group_sizes, table))
-
-
-def _declared(precision: PrecisionLike, out_dtype: jnp.dtype) -> bool:
-    """Whether an FP8 bank's product declares an arithmetic its codes' product does not compute
-    (`gemm.packed_declared`), its products and their transposes then the declaration's."""
-    from dew.nn.kernels import gemm
-
-    return gemm.packed_declared(precision, out_dtype) is not None
-
-
-def _frozen_matrices(planes: tuple[jax.Array, jax.Array], first: jax.Array | None, group_sizes: jax.Array,
-                     dtype: Dtype) -> jax.Array:
-    """An FP8 bank's matrices its groups read, from the matrix `first` on where given, decoded in `dtype`
-    (`[groups, depth, width]`), frozen: a checkpoint's codes take no gradient."""
-    from dew.nn.kernels.formats import Fp8Bank
-
-    if first is not None:
-        planes = tuple(jax.lax.dynamic_slice_in_dim(plane, first, group_sizes.shape[0]) for plane in planes)
-    codes, scales = planes
-    return Fp8Bank(jax.lax.stop_gradient(codes), jax.lax.stop_gradient(scales)).decoded(dtype)
+        first=first, whole=launched_whole(rows, planes, group_sizes, table), precision=precision)
 
 
 def _fp8_bank_tangent(out_dtype: jnp.dtype, precision: PrecisionLike, primals: tuple, tangents: tuple,
                       value: jax.Array) -> jax.Array:
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.formats import Fp8Bank
     from dew.nn.kernels.xla_products import xla_ragged_dot
 
     x, _, planes, group_sizes, table, first = primals
-    matrices = _frozen_matrices(planes, first, group_sizes, at_least_fp32(x.dtype))
-    # Widened before they are read, so a token's routes add their cotangents wide and round once.
+    if first is not None:
+        planes = tuple(jax.lax.dynamic_slice_in_dim(plane, first, group_sizes.shape[0]) for plane in planes)
+    codes, scales = planes
+    held = Fp8Bank(jax.lax.stop_gradient(codes), jax.lax.stop_gradient(scales))
+    matrices = held.decoded(at_least_fp32(x.dtype))
+    # Widened before they are read, so a token's routes add their cotangents wide and round once; under the
+    # product's declaration where it states another arithmetic than the codes' (`gemm.packed_declared`).
     moved = tangents[0].astype(matrices.dtype)
+    declared = gemm.packed_declared(precision, out_dtype) is not None
     return unintercepted(xla_ragged_dot)(moved if table is None else moved[table], matrices, group_sizes,
-                                         precision=precision if _declared(precision, out_dtype) else None,
+                                         precision=precision if declared else None,
                                          preferred_element_type=matrices.dtype).astype(value.dtype)
 
 

@@ -876,7 +876,8 @@ def test_an_fp8_banks_product_holds_every_order(precision):
     """The product of FP8 rows and an FP8 bank is the rows' values' product with the bank's values and moves
     as it does, forward, back and at a second order, through a gather and from a bank's middle matrix on, one
     group empty: its rows' rounding passed straight through, the bank frozen. Declaring a dot algorithm,
-    which the codes' product is not, the values' products take it (row 21582)."""
+    which the codes' product is not, the products take it, and its selector's launches refuse it (row
+    21582)."""
     rng = np.random.default_rng(0xF8C2)
     bank, sizes = _fp8_bank(rng, 300, 200, 6), jnp.asarray([5, 0, 8], jnp.int32)
     bank = dataclasses.replace(bank, scales=np.full_like(bank.scales, 1 / 448))
@@ -901,6 +902,17 @@ def test_an_fp8_banks_product_holds_every_order(precision):
     stated = [each for each in equations(jax.make_jaxpr(product)(x)) if 'precision' in each.params
               and precision in jax.tree.leaves(each.params['precision'])]
     assert bool(stated) == (precision is not None), stated
+    if precision is not None:
+        # Its selector's launches refuse the declaration: left to it, XLA's product; named, a refusal.
+        with generation.assumed('sm90'), generation.routes() as routes:
+            jax.eval_shape(product, x)
+        assert {(route.kernel, route.refusal and route.refusal.code) for route in routes
+                if route.choice == 'blockwise_fp8'} == {('xla', 'precision')}, routes
+        with (generation.assumed('sm90'), generation.chosen(blockwise_fp8='rime'),
+              pytest.raises(KernelRefused) as refused):
+            jax.eval_shape(product, x)
+        assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
+            'blockwise_fp8', 'rime', 'precision')
     _, passed = jax.jvp(product, (x,), (moved,))
     assert_rows_near(np.asarray(passed), turned(moved), 'an FP8 bank, tangent', scaled=1e-5)
     out, pull = jax.vjp(product, x)

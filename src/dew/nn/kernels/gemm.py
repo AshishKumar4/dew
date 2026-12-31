@@ -1087,12 +1087,17 @@ class PackedCase:
         return PACKED.name
 
 
+_DECLARED = selection.Requirement(
+    'precision', lambda case: case.declared is None, lambda case: str(case.declared), generation.INHERENT)
+"""A packed or scaled product's own launch computes the product its call declares (`packed_declared`), the
+case's `declared` why not: a launch named for it refuses it, and its selector's other kernels take it."""
+
+
 PACKED = selection.Kernel[PackedCase]('packed', (
     selection.Requirement(
         'placement', lambda case: case.whole, "a mesh axis splits the product's operands, and the packed "
         "launch sees whole arrays (row 11642)", 'ledger 1306'),
-    selection.Requirement('precision', lambda case: case.declared is None, lambda case: str(case.declared),
-                          generation.INHERENT),
+    _DECLARED,
     selection.Requirement('rime', lambda case: case.packed[1].reason is None,
                           lambda case: str(case.packed[1].reason), 'ledger 3621'),
 ), rime=True)
@@ -1276,12 +1281,15 @@ class ScaledCase:
     where they take it; why Rime's element programs do not say its epilogue (`untranslated`,
     `_scaled_program`), None where they do or it has none; why the planner declines the launch storing
     its fp32 sums for XLA's epilogue (`summed`, `STEP_SCALED_SUMS`'s, its refusal `summed_refusal`), None
-    where that launch is `declined`'s, no program in it; and whether a launch sees its operands `whole`."""
+    where that launch is `declined`'s, no program in it; whether a launch sees its operands `whole`; and why
+    Rime's launches compute no product the call declares (`declared`, `packed_declared`), None where they
+    do."""
 
     declined: Callable[[str], str | None]
     untranslated: str | None = None
     summed: Callable[[str], str | None] | None = None
     whole: bool = True
+    declared: str | None = None
 
     @functools.cached_property
     def refusal(self) -> selection.Refusal | None:
@@ -1335,8 +1343,10 @@ def _scaled_op(choice: generation.Choice, product: str, kind: str = 'capability'
     `kind` are its launches' requirement's (`_rime_takes`). It prefers the first, so a call its epilogue hands
     to the second, or that XLA takes, reports why in its route (`_launch_first`)."""
     kernels = (
-        selection.Kernel[ScaledCase]('rime', (_rime_takes(product, kind), _PROGRAM_SAID), rime=True),
-        selection.Kernel[ScaledCase]('rime_sums', (_rime_takes(product, kind, summed=True),), rime=True),
+        selection.Kernel[ScaledCase]('rime', (_DECLARED, _rime_takes(product, kind), _PROGRAM_SAID),
+                                     rime=True),
+        selection.Kernel[ScaledCase]('rime_sums', (_DECLARED, _rime_takes(product, kind, summed=True)),
+                                     rime=True),
         selection.Kernel('xla', (), generic=True, portable=True))
     return selection.Op(choice, kernels, _launch_first)
 
@@ -1382,14 +1392,16 @@ sums: none."""
 
 
 def _scaled_route(op: selection.Op, launched: Callable, formed: tuple, abstract: tuple, *,
-                  whole: bool = True, choose: Callable = selection.select) -> tuple[generation.Route, tuple]:
+                  whole: bool = True, declared: str | None = None,
+                  choose: Callable = selection.select) -> tuple[generation.Route, tuple]:
     """A scaled product's route by `op` over its `abstract` operands, and the program and sides' reads its
     launch `launched(program, read)` runs there: those `formed` of its epilogue (`_scaled_program`'s), or
-    none where the route stores its fp32 sums for XLA's (`STEP_SCALED_SUMS`)."""
+    none where the route stores its fp32 sums for XLA's (`STEP_SCALED_SUMS`). `declared` is why its
+    launches compute no product the call declares (`ScaledCase.declared`)."""
     program, read, untranslated = formed
     route = choose(op, ScaledCase(
         _rime_declined(launched(program, read), *abstract), untranslated,
-        None if program is None else _rime_declined(launched(*NO_PROGRAM), *abstract), whole))
+        None if program is None else _rime_declined(launched(*NO_PROGRAM), *abstract), whole, declared))
     return route, NO_PROGRAM if route.kernel == STEP_SCALED_SUMS.name else (program, read)
 
 
@@ -1434,7 +1446,8 @@ def _scaled_outputs(made, sides: tuple, epilogue: Callable | None, program: str 
 
 def blockwise_fp8_product(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, row_scales: jax.Array,
                           column_scales: jax.Array, *, out_dtype, gather: jax.Array | None = None,
-                          first: jax.Array | None = None, whole: bool = True) -> jax.Array:
+                          first: jax.Array | None = None, whole: bool = True,
+                          precision: PrecisionLike = jax.lax.Precision.DEFAULT) -> jax.Array:
     """Each group's rows of `lhs` (FP8 codes, `[rows, depth]`) times its matrix of `kernel` (FP8 codes,
     K-major `[groups, width, depth]`, as Hopper's FP8 tensor cores read it), each 128-deep block's partial,
     summed exactly in fp32, times its rows' scales (`row_scales`, `[depth / 128, rows]`) and its group's
@@ -1444,9 +1457,12 @@ def blockwise_fp8_product(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Ar
     gradients are their own FP8 products of requantized operands (row 2513). Its selector (`BLOCKWISE_FP8`)
     runs Rime's step-scaled grouped GEMM where their planner takes it, else XLA's. `gather` `[rows]` names the
     row of `lhs`, and of its scales, each of the product's reads where it lies; `first`, the matrix of a bank
-    `kernel` `[bank, width, depth]`, and its scales, the first group multiplies. `whole` is `ScaledCase`'s."""
+    `kernel` `[bank, width, depth]`, and its scales, the first group multiplies. `whole` is `ScaledCase`'s. A
+    `precision` declaring another arithmetic than the codes' (a dot algorithm stated, `packed_declared`)
+    each block's product in XLA takes, and Rime's launches, named for it, refuse."""
     (out,) = _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales,
-                            dtypes=(jnp.dtype(out_dtype),), gather=gather, first=first, whole=whole)
+                            dtypes=(jnp.dtype(out_dtype),), gather=gather, first=first, whole=whole,
+                            precision=precision)
     return out
 
 
@@ -1469,9 +1485,12 @@ def blockwise_fp8_finished(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.A
 
 def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtypes: tuple, whole: bool = True,
                    epilogue: Callable | None = None, sides: tuple = (), out_forms: tuple | None = None,
-                   gather: jax.Array | None = None, first: jax.Array | None = None) -> tuple[jax.Array, ...]:
+                   gather: jax.Array | None = None, first: jax.Array | None = None,
+                   precision: PrecisionLike = jax.lax.Precision.DEFAULT) -> tuple[jax.Array, ...]:
     """The blockwise FP8 product's outputs (`blockwise_fp8_product`'s, `blockwise_fp8_finished`'s), each a
-    tuple's: Rime's step-scaled grouped GEMM where its selector names it, else XLA's."""
+    tuple's: Rime's step-scaled grouped GEMM where its selector names it, else XLA's, under `precision`
+    where it declares another arithmetic than the codes' (`packed_declared`)."""
+    declared = packed_declared(precision, dtypes[0])
     # Its outputs' forms, refused as every route's where no several outputs state them (`forms_of`).
     out_forms = quantized.forms_of(out_forms, dtypes) or None
     axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
@@ -1503,14 +1522,17 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         if first is not None:
             kernel, column_scales = (jax.lax.dynamic_slice_in_dim(each, first, sizes.shape[0])
                                      for each in (kernel, column_scales))
-        # Each product of two FP8 values is exact in bfloat16's range and in fp32.
+        # Each product of two FP8 values is exact in bfloat16's range and in fp32; a declared arithmetic the
+        # call's own.
         matrices = jnp.swapaxes(kernel, 1, 2).astype(jnp.bfloat16)
         summed = xla_products.step_scaled(lhs.astype(jnp.bfloat16), matrices, sizes, row_scales,
-                                          column_scales, precision=jax.lax.Precision.DEFAULT)
+                                          column_scales, precision=(
+                                              jax.lax.Precision.DEFAULT if declared is None else precision))
         return _finished(summed, sides, epilogue, dtypes, out_forms)
 
     operands = (lhs, kernel, group_sizes, row_scales, column_scales, gather, first, *sides)
-    route, ran = _scaled_route(BLOCKWISE_FP8, launched, formed, _abstract(*operands), whole=whole)
+    route, ran = _scaled_route(BLOCKWISE_FP8, launched, formed, _abstract(*operands), whole=whole,
+                               declared=declared)
     return _scaled_run(route, launched(*ran), portable, *operands)
 
 
