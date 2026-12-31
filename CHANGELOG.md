@@ -7,6 +7,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- An attention layer whose queries read a relative bias and sinks of their own (Inkling 2's) projects the
+  bias's states and the sinks beside its query, key and value, one product where the run joins its projections:
+  each ran as a product of its own. A call's visibility helpers, which `MultiHeadLatentAttention` reads too,
+  are `dew.nn.mixers.visible_keys`'.
 - A gated MLP or a mixture whose activation is a `Situ` (Kimi K3's, Inkling 2's) runs its gate and up products
   and its activation in one launch wherever the cost model prices that below the three apart, as SwiGLU's and
   GeGLU's do, and in an FP8 recipe's one chain. It ran them apart everywhere.
