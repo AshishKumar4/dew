@@ -932,7 +932,12 @@ def hold_sources(artifact: JSON, run: str, tokenizer: Tokenizer | None) -> None:
     (row 15383). A declaration whose tokenizer's files are not `tokenizer`'s is refused: the run would hold
     another tokenizer than it records."""
     # A save handed no tokenizer (a direct one, no run's) holds none of it.
-    declared = None if tokenizer is None else declared_tokenizer(artifact, tokenizer)
+    held_sources(artifact, run, None if tokenizer is None else declared_tokenizer(artifact, tokenizer))
+
+
+def held_sources(artifact: JSON, run: str, declared: tuple[HFTokenizer, Mapping[str, str]] | None) -> None:
+    """`hold_sources`' writes, by the first process, of the tokenizer `declared` (`declared_tokenizer`), where
+    given, and of `artifact`'s media processor's source."""
     if jax.process_index() != 0:
         return
     if declared is not None:

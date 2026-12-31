@@ -17,12 +17,13 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, overload
 
 import tyro
+from etils import epath
 
 from dew._builds import dew_cache_dir
 from dew._cache import untraced
 from dew._interrupts import interrupts_held_but
 from dew._records import duration, is_share, recorded_duration
-from dew.checkpoints import Checkpoints, Keep, Resume, location
+from dew.checkpoints import RUN_FILE, Checkpoints, Keep, Resume, location
 from dew.checkpoints._step_records import Selected, chose
 from dew.data.dataset import Loader, Ramp
 from dew.data.plan import DataResume
@@ -204,12 +205,20 @@ class ResumeRead:
     selected: Selected
 
     @functools.cached_property
+    def admitted(self) -> str | None:
+        """The run's record (`RUN_FILE`) as the resume read it where it chose a step, the one its record is
+        read from (`record`), and the one a configured run replaces (`Checkpoints.hold_run`); None where it
+        chose none, or the directory holds none."""
+        if self.selected.step is None:
+            return None
+        path = epath.Path(self.checkpoints.directory) / RUN_FILE
+        return path.read_text() if path.exists() else None
+
+    @functools.cached_property
     def record(self) -> Mapping[str, object] | None:
         from dew.config import RunConfig
 
-        if self.selected.step is None:
-            return None
-        return RunConfig._saved_record(self.checkpoints.directory, self.memory_timing)
+        return None if self.admitted is None else RunConfig._read_record(self.admitted, self.memory_timing)
 
     def memory_timing(self) -> str | None:
         """The timing the selected step's looped memory ran at, read off the tier it was selected from
@@ -497,7 +506,8 @@ class TrainerConfig:
             checkpoints = self.checkpoints(name)
         # The choice made inside the one scope whose close, as the fit places its state, lets its saves go.
         with (interrupts_held_but() as let, checkpoints,
-              chose(checkpoints, None if read is None else read.selected) as (scope, selected)):
+              chose(checkpoints, None if read is None else read.selected, fresh=self.resume == "never")
+              as (scope, selected)):
             reading = ResumeRead(checkpoints, selected) if read is None else read
             scope.callback(_READING.reset, _READING.set(reading))
             return let(lambda: work(reading))

@@ -1154,9 +1154,12 @@ class RunConfig:
         one `timing` gives (its step's stored tables, `Checkpoints.memory_timing`; row 17554); None where none
         was saved."""
         saved = epath.Path(directory) / RUN_FILE
-        if not saved.exists():
-            return None
-        return run_record(_memory_timed(json.loads(saved.read_text()), timing))
+        return RunConfig._read_record(saved.read_text(), timing) if saved.exists() else None
+
+    @staticmethod
+    def _read_record(text: str, timing: Callable[[], str | None] | None = None) -> Mapping[str, object]:
+        """The saved run's record `text` holds (`_saved_record`)."""
+        return run_record(_memory_timed(json.loads(text), timing))
 
     @classmethod
     def cli(cls, args: Sequence[str] | None = None, *, default: Self | None = None) -> Self:
@@ -1720,7 +1723,8 @@ class RunConfig:
         in place of training (`Prepared.lower`).
 
         The run lives under `name` in `trainer.checkpoint_dir`, and process zero writes
-        the record there before training starts. A `trainer.wandb` opens a tracker
+        the record there as its fit starts, past the directory's check, or at its first
+        save there where the storage failed it (`Checkpoints.hold_run`). A `trainer.wandb` opens a tracker
         under the same name, with the record, `summary` (the recipe's own view of the
         run) and the step count as its config. Only `trainer.wandb.publish` publishes the
         final checkpoint to the W&B registry, under the name with slashes and spaces
@@ -1809,20 +1813,22 @@ class RunConfig:
                                _lower_for=lower_for, ahead=ahead)
 
             def record_run() -> None:
-                """Write the run's record and name where it is tracked, on rank zero."""
+                """Name where the run is tracked and track its record, on rank zero."""
                 if jax.process_index() == 0:
                     display = TrainingDisplay()
                     display.note(f"Experiment_Name: {name}")
                     display.note(f"Local tracking: {local.directory}")
-                    self.save(checkpoints.directory)
                     tracker.artifact(RunRecord(name, tracker_json(self.to_dict()),
                         tracker_json(summary or {}), steps, packages_installed(),
                         device_kind=jax.devices()[0].device_kind, devices=jax.device_count(),
                         processes=jax.process_count()), 0)
 
             # The whole pool accepts the resume, its data among it, before its record is replaced or its
-            # state restored.
+            # state restored: the record held, and written as the fit starts, past its directory's check
+            # (row 21680: written here, a directory the run could not write ended it before that check).
             admitted = self._agree_resume(read, built, dataset)
+            # The record the resume read, none read afresh outside the fit's recovery (row 21726).
+            checkpoints.hold_run(_launched_apart(self.record()), read.admitted)
             agreed("run metadata", record_run)
             with self.traced():
                 finish = None if after is None else lambda state: after(state, checkpoints.directory)

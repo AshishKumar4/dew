@@ -9,6 +9,8 @@ import contextlib
 import copy
 import dataclasses
 import errno
+import json
+import logging
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
 
@@ -20,6 +22,7 @@ from etils import epath
 
 from dew import _position
 from dew._coordination import (
+    PeerFailure,
     agreed,
     agreed_same,
     by_rank,
@@ -39,6 +42,8 @@ if TYPE_CHECKING:
     from dew.checkpoints._payloads import _StepFacts
     from dew.data.dataset import DataPartition
     from dew.distributed.held_rows import HeldRows
+
+_log = logging.getLogger(__name__)
 
 
 # These counters identify the progress of the saved arrays. A later evaluation can change its stop
@@ -74,19 +79,15 @@ class Selected:
     legacy_commit: int | None = None
 
     @classmethod
-    def of(cls, checkpoints: Checkpoints, prepared: Selected | None = None) -> Selected:
+    def of(cls, checkpoints: Checkpoints, prepared: Selected | None = None, *, fresh: bool = False
+           ) -> Selected:
         """Choose a resume at build time. On reopen read the same step and tier from storage before
-        touching the run record or the data, even if a newer step exists beside it."""
-        from dew.checkpoints._payloads import RESUME
-
+        touching the run record or the data, even if a newer step exists beside it. A run started afresh
+        (`fresh`, `resume="never"`) chooses none, listing nothing (row 21711)."""
         alone = pool_size() == 1
         if prepared is None or prepared.step is None:
             local = checkpoints._local_latest()
-
-            def newest() -> int | None:
-                return checkpoints._newest(RESUME, local)
-
-            step = newest() if alone else agreed_same("newest checkpoint", newest)
+            step = None if fresh else _newest_agreed(checkpoints, local, alone=alone)
             if prepared is not None and step is not None:
                 raise ValueError(f"a checkpoint appeared in {checkpoints.directory} after preparation")
             if step is None:
@@ -126,8 +127,61 @@ class Selected:
         return selected
 
 
+def saved_metrics(step: str) -> Mapping[str, float] | None:
+    """The scores a committed step's save recorded beside it, read where the step's directory `step` holds
+    them (Orbax's own `metrics` item, which `CheckpointManager.metrics` restores), no store opened; none
+    where it holds none (row 21729's review: the step's header holds none of them, and a reopened run read
+    its ranked steps as scoreless)."""
+    path = epath.Path(step) / "metrics" / "metrics"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def any_step(checkpoints: Checkpoints) -> int | None:
+    """The newest step `checkpoints` hold of either tier, whatever it holds, which a run started afresh
+    (`resume="never"`) never writes beside (`Checkpoints.resumed`); None where none does, or where its storage
+    fails the persistent tier's listing, said, the directory's check as the fit starts saying what fails it
+    (`dew.checkpoints._room.preflight`; row 21711: an unreadable directory ended a run that resumes none),
+    whatever the local tier holds kept (its review: a local step a failed listing hid was written beside)."""
+    local = checkpoints._local_latest()
+    try:
+        return checkpoints._newest(None, local)
+    except OSError as unread:
+        _log.warning("resume='never' starts the run afresh, and the persistent checkpoints in %s could not "
+                     "be listed (%s)", checkpoints.directory, repr(unread))
+        return local
+
+
+def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) -> int | None:
+    """The newest step a resume reads (`Checkpoints._newest`) of the persistent tier and this process's
+    `local` one, as every process agrees it (`agreed_same`): where some process's storage fails the
+    persistent tier's listing (an `OSError`), every process's local step, where each holds that same one,
+    said; the listing's failure raised on every process otherwise, the failing process's own, a peer's on the
+    others, never read as a tier with no step (row 21711: an I/O error listing the persistent tier ended a
+    run whose local tier held its resume)."""
+    from dew.checkpoints._payloads import RESUME
+
+    unread: OSError | None = None
+    try:
+        found = checkpoints._newest(RESUME, local)
+    except OSError as failure:
+        found, unread = local, failure
+    told = by_rank(from_every_process([unread is not None, local]))
+    failing = [rank for rank, (failed, _) in told.items() if failed]
+    if not failing:
+        return found if alone else agreed_same("newest checkpoint", lambda: found)
+    if local is None or {held for _, held in told.values()} != {local}:
+        if unread is not None:
+            raise unread
+        raise PeerFailure(f"process {failing[0]} could not list the persistent checkpoints in "
+                          f"{checkpoints.directory}, and the pool holds no one local step to resume",
+                          phase="newest checkpoint", rank=failing[0])
+    _log.warning("the persistent checkpoints in %s could not be listed on process(es) %s; the run resumes "
+                 "its local step %d", checkpoints.directory, failing, local)
+    return local
+
+
 @contextlib.contextmanager
-def chose(checkpoints: Checkpoints, prepared: Selected | None = None
+def chose(checkpoints: Checkpoints, prepared: Selected | None = None, *, fresh: bool = False
           ) -> Iterator[tuple[contextlib.ExitStack, Selected]]:
     """One lifetime from choosing a step (`Selected.of`, checking again the generation a build `prepared`)
     through placing its arrays, and the choice: its local saves stand as they were chosen
@@ -149,20 +203,21 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
     with contextlib.ExitStack() as scope:
         local = checkpoints.local_directory is not None
         scope.enter_context(_local.kept() if local else contextlib.nullcontext())
-        selected = Selected.of(checkpoints, prepared)
+        selected = Selected.of(checkpoints, prepared, fresh=fresh)
         scope.callback(released)
         checkpoints._reading_resume = (selected, scope)
         yield scope, selected
 
 
-def selecting[T](checkpoints: Checkpoints | None, work: Callable[[contextlib.ExitStack], T]) -> T:
+def selecting[T](checkpoints: Checkpoints | None, work: Callable[[contextlib.ExitStack], T], *,
+                 fresh: bool = False) -> T:
     """`work` given `chose`'s scope, where a run reads `checkpoints`, or a scope of its own where it reads
     none, entered and left within a hold, `work` alone let in (`interrupts_held_but`), so the choice and its
     saves' scope stand whole however `work` ends (the review of the swept reads' fix)."""
     if checkpoints is None:
         with interrupts_held_but() as let, contextlib.ExitStack() as scope:
             return let(lambda: work(scope))
-    with interrupts_held_but() as let, chose(checkpoints) as (scope, _):
+    with interrupts_held_but() as let, chose(checkpoints, fresh=fresh) as (scope, _):
         return let(lambda: work(scope))
 
 

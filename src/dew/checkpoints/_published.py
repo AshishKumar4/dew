@@ -70,18 +70,20 @@ def published_for(directory: str, step: int) -> Mapping[str, object] | None:
     return _read(_path(directory, step))
 
 
-def published_records(checkpoints: Checkpoints, steps: Iterable[int]) -> dict[int, tuple[dict, dict]]:
+def published_records(checkpoints: Checkpoints, steps: Iterable[int], *, opened: bool = True
+                      ) -> dict[int, tuple[dict, dict]]:
     """The metrics and custom metadata of each of `steps` that has committed, as its save recorded them
-    (`Checkpoints._committed`, read where it is not yet), with the scores published for that save merged in
-    (`merged`), as they stand now: read afresh at each call, so a reader open when another checkpointer
-    published them reads them."""
+    (`Checkpoints._committed`, read where it is not yet, through the store, or, not `opened`, through the one
+    open, else none, `Checkpoints.kept`), with the scores published for that save merged in (`merged`), as
+    they stand now: read afresh at each call, so a reader open when another checkpointer published them reads
+    them."""
     root = epath.Path(checkpoints.directory) / SCORES
     late = {int(path.stem): _read(path) for path in (root.glob("*.json") if root.exists() else ())
             if path.stem.isdigit()}
     records = {}
     for step in steps:
         if checkpoints._known(step) is None and checkpoints._complete(step):
-            checkpoints._cache_step(step, checkpoints._open())
+            checkpoints._cache_step(step, checkpoints._open() if opened else checkpoints._manager)
         if (saved := checkpoints._committed.get(step)) is not None:
             records[step] = merged(saved.metrics, saved.custom, late.get(step))
     return records

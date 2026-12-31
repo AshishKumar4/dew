@@ -84,6 +84,23 @@ def test_a_file_written_once_is_never_replaced_by_a_later_writer_of_its_name(tmp
     assert target.stat().st_ino == held and list(tmp_path.iterdir()) == [target]
 
 
+def test_an_object_a_store_holds_by_url_written_once_is_made_by_one_writer_and_never_replaced(tmp_path):
+    """Concurrent writers of one object a store holds by its URL each write it only where none stands
+    (`written_once`, through the data layer's store, as a bucket's: its create-if-absent precondition):
+    exactly one makes it, and its contents stay past a later writer (the review of row 21683's fix: a bucket
+    named for a run's rescue was refused, as nothing claimed it at once)."""
+    from dew.data.storage import Store
+
+    url = f"file://{tmp_path / 'run.json'}"
+    contents = [bytes([index]) * 1024 for index in range(4)]
+    with concurrent.futures.ThreadPoolExecutor(len(contents)) as pool:
+        writes = [pool.submit(written_once, url, content) for content in contents]
+    assert sum(write.result() for write in writes) == 1
+    held = Store(url).get_versioned().data
+    assert held in contents and written_once(url, b"another") is False
+    assert Store(url).get_versioned().data == held
+
+
 def test_a_directory_is_published_by_the_writer_that_finishes_first_and_kept_whole(tmp_path):
     """Two writers stage one cache entry; the one whose write ends first
     publishes it, the later one's is dropped, and no staging is left."""
