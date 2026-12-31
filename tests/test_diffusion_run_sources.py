@@ -277,7 +277,7 @@ def test_a_pretrained_run_stores_its_pipelines_weights_in_the_dtype_it_names(pip
                                 objective=objective)
     built = config.build()
     state = Trainer(built, optax.sgd(1e-2), key=jax.random.PRNGKey(3),
-                    numerics=config.trained_numerics()).initial_state()
+                    numerics=config.trained_numerics(built)).initial_state()
     floating = [leaf for leaf in jax.tree.leaves(state.variables["params"])
                 if jnp.issubdtype(leaf.dtype, jnp.floating)]
     assert floating and all(leaf.dtype == jnp.bfloat16 for leaf in floating)

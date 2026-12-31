@@ -1395,8 +1395,14 @@ def mode_training_contract(args) -> dict:
     def build():
         return Trainer(Rows(composite=True), optax.adamw(.03, weight_decay=.1), key=jax.random.PRNGKey(9),
                        accumulation=2, numerics=Numerics(loss_scaling="dynamic"), checkpoints=checkpoints)
+
+    def short(state):
+        """`state` under a loss scale that grows after every finite update, so the rejection's back-off and
+        the growth past it both fall within the run."""
+        return dataclasses.replace(state, scale=state.scale.replace(growth_interval=1))
+
     trainer = build()
-    state, _, _ = trainer.place()
+    state = short(trainer.place()[0])
     rank, processes = jax.process_index(), jax.process_count()
     per_process = 8 // processes
     begin, end = rank * per_process, (rank + 1) * per_process
@@ -1418,7 +1424,7 @@ def mode_training_contract(args) -> dict:
     checkpoints.wait()
     uninterrupted = as_numpy(state)
     resumed_trainer = build()
-    restored, _, _ = resumed_trainer.place()
+    restored = short(resumed_trainer.place()[0])
     step = resumed_trainer.compile(restored, data[2])
     for batch in data[2:]:
         restored, *_ = step(restored, batch)

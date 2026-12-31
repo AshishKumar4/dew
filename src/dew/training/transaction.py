@@ -907,14 +907,19 @@ def compact_qk(tree, calls: bool = False):
     return folded(compacted) if calls and isinstance(compacted, Mapping) else compacted
 
 
+def _computes[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> set[str | None]:
+    """The compute dtypes the modules `objective` trains state as their own (a Flax module's `dtype` field),
+    None for each that states none (Flax's None, its compute inferred from its inputs and parameters
+    together, or a module that takes no dtype, computing as it is written)."""
+    return {jnp.dtype(dtype).name if (dtype := _own(entry.module, "dtype")) is not None else None
+            for entry in objective.program_key() if entry.trained}
+
+
 def stated_compute[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> str | None:
-    """The one compute dtype every module `objective` trains states as its own (a Flax module's `dtype`
-    field): a model computes in the dtype it was built with, a field of its own no trainer sets. None where
-    one states none (Flax's None, its compute inferred from its inputs and parameters together, or a
-    module that takes no dtype, computing as it is written), or they state several: no reading of a
-    module's own fields establishes what its submodules compute in."""
-    stated = {jnp.dtype(dtype).name if (dtype := _own(entry.module, "dtype")) is not None else None
-              for entry in objective.program_key() if entry.trained}
+    """The one compute dtype every module `objective` trains states as its own (`_computes`): a model
+    computes in the dtype it was built with, a field of its own no trainer sets. None where one states none,
+    or they state several: no reading of a module's own fields establishes what its submodules compute in."""
+    stated = _computes(objective)
     return next(iter(stated)) if len(stated) == 1 else None
 
 
@@ -930,15 +935,22 @@ def numerics_read[LossT, EffectsT](objective: Objective[LossT, EffectsT],
     """A trainer's `numerics` (`Trainer`'s) over `objective`: the numerics every program it traces runs
     under, whether it scales its loss dynamically and the dtype it stores the parameters it draws fresh in,
     the one resolution of the three, a run config's among them (`dew.config.RunConfig.trained_numerics`).
-    Their compute dtype is the one every module `objective` trains states as its own (`stated_compute`), a
-    field of the model no trainer sets, which wins where the numerics state another (said, as a run
-    config's model stating its own dtype wins); where the modules state none or several, the numerics' own.
-    Each module's storage as its own field states it, unknown where it states none (a wrapper's, whose
-    submodules draw as they are written): the numerics' dtype is applied to every fresh leaf then; where no
-    one compute is stated, as Flax draws them, in float32 (`Numerics.drawn_dtype`)."""
+
+    Where every module `objective` trains states one compute dtype as its own (`stated_compute`), a field of
+    the model no trainer sets, the numerics compute in it, winning where they state another (said, as a run
+    config's model stating its own dtype wins), and each module's storage is as its own field states it,
+    unknown where it states none (a wrapper's, whose submodules draw as they are written): the numerics'
+    dtype is applied to every fresh leaf then. Where they state none or several (a wrapper's None, a
+    head computing in its inputs' dtype beside the backbone that states one), no compute is established:
+    the programs run under the numerics as given, the loss is scaled at the compute the modules that state
+    one agree on (`Numerics.scales_loss`; the numerics' own where none agree), and each module draws its
+    fresh parameters itself unless the numerics store them other than Flax's float32
+    (`Numerics.drawn_dtype`)."""
     stated = stated_compute(objective)
     if stated is None:
-        return numerics, numerics.scales_loss(), numerics.drawn_dtype()
+        agreed = _computes(objective) - {None}
+        return (numerics, numerics.scales_loss(next(iter(agreed)) if len(agreed) == 1 else None),
+                numerics.drawn_dtype())
     if stated != jnp.dtype(numerics.dtypes.compute).name:
         _log.info("the model computes in %s, the dtype its modules state, not its numerics' %s: its loss "
                   "scale and its programs read %s", stated, numerics.dtypes.compute, stated)

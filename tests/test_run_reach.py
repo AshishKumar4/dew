@@ -310,6 +310,33 @@ def test_a_runs_numerics_are_named_on_the_command_line_in_its_record_and_at_a_lo
         dew.pipeline(str(named), precision="accurate")
 
 
+def test_a_decision_run_scales_its_loss_at_its_backbones_compute_and_records_its_own_precision(tmp_path):
+    """A decision run whose backbone computes in float32 (its record's `dtype`) beside a head that states no
+    compute of its own, under `16-mixed`: its trainer (`RunConfig.built`) scales no loss, as its backbone
+    computes in float32, and its programs run and its checkpoints record the run's precision as it is
+    (`RunConfig.trained_numerics`, `numerics_record`), the very record a resume of such a run compares: no
+    compute is established over its modules. A record's stored dtype it hands such a run's trainer none of,
+    each module drawing as its record builds it."""
+    from dew.training import MeshSpec
+    from dew.training.distributed import trainer_scope
+    from dew.training.phase_passes import numerics_record
+    from dew.training.transaction import stated_compute
+
+    run = decision(tmp_path, drawn=False)
+    precision = Numerics(DTYPE_PRESETS["16-mixed"])
+    run = dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, precision=precision))
+    objective = run.prepare().objective
+    assert stated_compute(objective) is None
+    trainer = run.built(objective, MeshSpec(), None)
+    assert trainer.numerics == precision and not trainer.dynamic_scale
+    with run.traced():
+        traced = numerics_record()
+        with trainer_scope(trainer):
+            assert numerics_record() == traced
+    stored = dataclasses.replace(run, model=run.model.with_fields(param_dtype="bfloat16"))
+    assert stored.trained_numerics(objective) == precision
+
+
 def test_a_decision_run_that_ends_on_its_best_loads_at_its_calibrated_step(tmp_path):
     """A decision run that ends on its best step (`--trainer.restore-best`) calibrates that step, and its
     saved task loads there by default, through `Decide.from_run` and `dew.pipeline` alike, where the

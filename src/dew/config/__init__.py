@@ -2052,10 +2052,10 @@ class RunConfig:
         return training.Trainer(
             objective, self.optim, key=trainer.key, mesh=mesh, accumulation=trainer.accumulation,
             update_tokens=trainer.update_tokens, split=trainer.split, remat=trainer.remat,
-            microbatches=trainer.microbatches, layout=trainer.layout, numerics=self.trained_numerics(),
-            rollout=rollout, data_resume=trainer.data_resume, skip_nonfinite=trainer.skip_nonfinite,
-            inspection=trainer.inspection, diloco=trainer.diloco, links=self.diagnostics.links,
-            _tune_kernels=self.diagnostics.tune_kernels, **resources)
+            microbatches=trainer.microbatches, layout=trainer.layout,
+            numerics=self.trained_numerics(objective), rollout=rollout, data_resume=trainer.data_resume,
+            skip_nonfinite=trainer.skip_nonfinite, inspection=trainer.inspection, diloco=trainer.diloco,
+            links=self.diagnostics.links, _tune_kernels=self.diagnostics.tune_kernels, **resources)
 
     def compute_dtype(self) -> str:
         """The dtype the run's model computes in: the one its record states, else its numerics'
@@ -2065,18 +2065,22 @@ class RunConfig:
         held = registry.dtype_name(stated) if isinstance(stated, str | np.dtype | type) else None
         return held if held is not None else self.trainer.precision.dtypes.compute
 
-    def trained_numerics(self) -> Numerics:
-        """The run's numerics as its trainer is handed them (`Trainer`'s `numerics`): its precision, its
-        parameters stored in the dtype its model's record states, which the model then draws them in itself.
-        The trainer reads them at the compute dtype its modules state as their own where they state one
+    def trained_numerics[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> Numerics:
+        """The run's numerics as its trainer is handed them over `objective` (`Trainer`'s `numerics`): its
+        precision, which its trainer reads at the compute dtype its modules state as their own
         (`numerics_read`: the record's where the run built them, `numerics_fields`, a handed model's own),
-        and at the precision's where they state none or several, as the run's programs trace under it
-        (`traced`)."""
+        its parameters stored in the dtype its model's record states, which the model then draws them in
+        itself. Where its modules state no one compute dtype (Flax's None, a head beside its backbone), its
+        precision as it is: the one its programs trace under (`traced`) and its checkpoints record, each
+        module drawing as its record builds it."""
+        from dew.training.transaction import stated_compute
+
         precision = self.trainer.precision
         stated = self.model.fields.get("param_dtype")
         named = registry.dtype_name(stated) if isinstance(stated, str | np.dtype | type) else None
-        return precision if named is None else dataclasses.replace(
-            precision, dtypes=dataclasses.replace(precision.dtypes, params=named))
+        if named is None or stated_compute(objective) is None:
+            return precision
+        return dataclasses.replace(precision, dtypes=dataclasses.replace(precision.dtypes, params=named))
 
     def numerics_fields(self) -> dict[str, str]:
         """The fields the run's numerics derive for its model (`ModelConfig.build`): its compute dtype,

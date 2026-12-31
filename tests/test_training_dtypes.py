@@ -649,6 +649,47 @@ def test_a_trainer_reads_numerics_at_the_compute_its_model_states():
         assert trainer.initial_state().scale is not None
 
 
+def test_numerics_over_a_backbone_and_a_head_stating_none_run_as_given_and_keep_each_modules_storage():
+    """A backbone stating float32 compute and bfloat16 storage beside a head stating no compute (a decision
+    objective's), so no one compute is established over them: the programs run under the numerics as given
+    (as a run config's checkpoints record its precision), the loss scaled at the compute the stating backbone
+    states, float32 under `16-mixed` (none), and each module keeps the storage it draws in under float32
+    parameters, the backbone's bfloat16 and the head's float32 (`numerics_read`)."""
+    from dew.objectives.base import ProgramModule
+
+    numerics = Numerics(DTYPE_PRESETS["16-mixed"])
+    backbone = nn.Dense(1, dtype=jnp.float32, param_dtype=jnp.bfloat16)
+    head = numerics_reader([])(None)
+
+    class Decided(Fitted):
+        def __init__(self):
+            self.model, self.other = backbone, head
+
+        def program_key(self):
+            return (ProgramModule(self.model, None, trained=True),
+                    ProgramModule(self.other, None, trained=True))
+
+        def fresh_variables(self, key, held):
+            x = jnp.ones((1, 2), jnp.float32)
+            first, second = jax.random.split(key)
+            return {"params": {"model": nn.unbox(self.model.init(first, x))["params"],
+                               "head": nn.unbox(self.other.init(second, x))["params"]}}
+
+        def loss(self, variables, batch, step):
+            params = variables["params"]
+            prediction = (self.model.apply({"params": params["model"]}, batch["x"]).astype(jnp.float32)
+                          + self.other.apply({"params": params["head"]}, batch["x"]).astype(jnp.float32))
+            return jnp.mean((prediction - batch["y"]) ** 2), Aux({})
+
+    trainer = Trainer(Decided(), optax.sgd(.1), key=jax.random.key(0), numerics=numerics)
+    assert trainer.numerics == numerics and not trainer.dynamic_scale
+    state = trainer.initial_state()
+    assert state.scale is None
+    params = state.variables["params"]
+    assert {leaf.dtype for leaf in jax.tree.leaves(params["model"])} == {jnp.dtype(jnp.bfloat16)}
+    assert {leaf.dtype for leaf in jax.tree.leaves(params["head"])} == {jnp.dtype(jnp.float32)}
+
+
 @pytest.mark.parametrize("decay", [0.5, 0.999, 0.9999])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 def test_an_ema_leaf_the_step_left_alone_keeps_its_average_bit_for_bit(dtype, decay):
