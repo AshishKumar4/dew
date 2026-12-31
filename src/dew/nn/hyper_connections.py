@@ -354,10 +354,9 @@ def stream_mixes(streams, fn, norm_eps: float):
     `[rows, hc * width]` value either way, on each device's whole rows (`norm_swiglu._per_shard`). Its
     forward mode and every order past the first are `_mixes_as_written`'s. A product a quantization rule owns
     at the site (`precision.quantized`: Qwix's, its operands' codes multiplied) is `_mixes_as_written`
-    itself, its derivative the provider's, whose reverse reads the operands as the provider's forward read
-    them."""
-    if quantized(jnp.matmul):
-        return _mixes_as_written(streams, fn, norm_eps)
+    itself on each device's whole rows alike, its derivative the provider's, whose reverse reads the
+    operands as the provider's forward read them."""
+    owned = quantized(jnp.matmul)
 
     def forward(streams, fn):
         mixed, total = _written_with_total(streams, fn, norm_eps)
@@ -392,6 +391,8 @@ def stream_mixes(streams, fn, norm_eps: float):
 
     def local(streams, fn):
         meaning = functools.partial(_mixes_as_written, norm_eps=norm_eps)
+        if owned:
+            return meaning(streams, fn)
         return bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=meaning),
                     Realization(value, forward=forward, pulled=pulled))(streams, fn)
 
