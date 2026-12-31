@@ -28,7 +28,7 @@ import threading
 import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 
@@ -224,7 +224,7 @@ def agreed_values[T](phase: str, operation: Callable[[], T],
         word = json.dumps(said(held[0]))
     except BaseException as failure:
         error = _unheard(failure)
-    if len(participants()) == 1:
+    if len(participants()) == 1 and _ROUND_TRANSPORT.get() is None:
         if error is not None:
             raise error
         words = [word]
@@ -409,6 +409,39 @@ def _place() -> str:
     return f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
 
 
+_ROUND_TRANSPORT: contextvars.ContextVar[Callable[[str, str], list[str]] | None] = contextvars.ContextVar(
+    "dew_agreement_round", default=None)
+"""The round transport this context's agreements exchange words through (`round_through`), None the pool's."""
+
+
+@contextlib.contextmanager
+def round_through(exchange: Callable[[str, str], list[str]]) -> Iterator[None]:
+    """Within the block, this context's agreements exchange words through `exchange(phase, word)` instead
+    of the pool's coordination service while preserving `_agree`'s ranked outcome and failure propagation."""
+    token = _ROUND_TRANSPORT.set(exchange)
+    try:
+        yield
+    finally:
+        _ROUND_TRANSPORT.reset(token)
+
+
+_READY_CLIENT: contextvars.ContextVar[Any] = contextvars.ContextVar("dew_ready_client", default=None)
+"""The client this context's waits for a ready process go through (`ready_through`), None the pool's."""
+
+
+@contextlib.contextmanager
+def ready_through(client) -> Iterator[None]:
+    """Within the block, this context's waits for the pool's first ready process (`first_ready`) tell,
+    hear and forget it through `client`, an object answering the jax.distributed client's key-value calls,
+    such as one that observes or holds the pool's own as it speaks: the process's client and every other
+    agreement stay as they are."""
+    token = _READY_CLIENT.set(client)
+    try:
+        yield
+    finally:
+        _READY_CLIENT.reset(token)
+
+
 def first_ready(ready: Callable[[], bool], changed: Notice, *, phase: str) -> None:
     """Return on every process of a pool once `ready` holds on one of them, all waiting here together, at one
     place among their agreements. A process that waited by itself for work of its own would hold one that goes
@@ -418,8 +451,9 @@ def first_ready(ready: Callable[[], bool], changed: Notice, *, phase: str) -> No
     the service takes or refuses is the wait's, and no caller's who gave the work (row 19768). A process that
     fails here ends the others' wait, and none returns before they agree none failed (`agreed`): each raises
     otherwise, where a peer that went on would meet the failed one at nothing after (row 19778). As patient as
-    an agreement (`agreement_patience`), and told as `phase`'s once past the first of `watched_seconds`."""
-    client, key = _client(), f"dew/ready/{_place()}"
+    an agreement (`agreement_patience`), and told as `phase`'s once past the first of `watched_seconds`. The
+    word goes through the pool's client, or the one this context names (`ready_through`)."""
+    client, key = _READY_CLIENT.get() or _client(), f"dew/ready/{_place()}"
     heard: Produced[str] = Produced()
 
     def listen() -> None:
@@ -457,7 +491,7 @@ def first_ready(ready: Callable[[], bool], changed: Notice, *, phase: str) -> No
             telling.cancel()
 
     agreed(phase, waited)
-    _forgotten(key)
+    _forgotten(key, client)
 
 
 def agree_process_phase(error: BaseException | None, *, phase: str,
@@ -563,9 +597,10 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
     cancelled = error is not None and not isinstance(error, Exception)
     word = f"= {word}" if error is None else (
         f"{CANCELLED if cancelled else '! '}{_shown(f'{type(error).__name__}: {error}')}")
+    transport = _ROUND_TRANSPORT.get()
     with interrupts_held():
-        published = error is not None and publish_failure(error, f"phase {phase}")
-        words = _round(word, phase, published=published)
+        published = error is not None and transport is None and publish_failure(error, f"phase {phase}")
+        words = _round(word, phase, published=published) if transport is None else transport(phase, word)
         failed = [rank for rank, said in enumerate(words) if said.startswith("!")]
         if not failed:
             return [said[2:] for said in words]
@@ -618,15 +653,15 @@ def _round(word: str, phase: str, *, published: bool = False) -> list[str]:
     if published:
         withdraw_failure()
     client.wait_at_barrier(f"{directory}/read", patience, ranks)
-    _forgotten(directory)
+    _forgotten(directory, _client())
     return [said[f"{directory}/{index}"] for index in ranks]
 
 
-def _forgotten(key: str) -> None:
-    """Have the first participant delete `key` after every reader has finished."""
+def _forgotten(key: str, client) -> None:
+    """Have the first participant delete `key` through `client` after every reader has finished."""
     if jax.process_index() == participants()[0]:
         try:
-            _client().key_value_delete(key)
+            client.key_value_delete(key)
         except jax.errors.JaxRuntimeError as refused:
             _log.warning("the coordination service keeps %s, which every process has read: %s", key,
                          str(refused))

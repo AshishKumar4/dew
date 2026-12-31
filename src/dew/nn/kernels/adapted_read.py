@@ -178,17 +178,23 @@ def _packed_shifted_with_plan(prep: _ShiftPlan, sources, weights, shares, starts
         assert isinstance(sources[-1], mixed_sources.Partial)
         sides.append(Side(sources[-1].state, ("rows", "columns")))
     single_knot = False
+    grouped_betas = False
     if prep.anchored:
         per = prep.per
         if weights.shape[0] == 1:
-            # Scalar or single-batch-row `at` (`R_a == 1`): pre-contract `weights @ bias` into `n` tables
-            # once instead of mixing `r` knots per token in the store epilogue (row 18759).
-            single_betas = jnp.einsum("ar,rnd->and", weights, jnp.asarray(bias, wide)).reshape(count, width)
+            # Scalar or single-batch-row `at` (`R_a == 1`): mix `weights` and `bias` in FP32 elementwise
+            # (`knot_mix`) once instead of mixing `r` knots per token in the epilogue (rows 18759, 21544).
+            single_betas = mixed_sources.knot_mix(weights, jnp.asarray(bias, wide)).reshape(count, width)
             sides.append(Side(single_betas, ("whole", "columns")))
             single_knot = True
+        elif per > 1:
+            # Batch-row `at` (`[B, 1, r]` with `B > 1`): mix `weights` and `bias` in FP32 elementwise
+            # (`knot_mix`) into `[B, n, D]` once and pass compact `("groups", "columns")` sides over a
+            # shared `[1, r·k, D]` matrix via `rime.grouped_gmm` `shared_matrix` (rows 20922, 21544).
+            betas = mixed_sources.knot_mix(weights, jnp.asarray(bias, wide))
+            sides.extend(Side(betas[:, at], ("groups", "columns")) for at in range(count))
+            grouped_betas = True
         else:
-            if per > 1:
-                weights = jnp.repeat(weights, per, axis=0)
             sides.append(Side(jnp.asarray(bias, wide).reshape(knots * count, width), ("whole", "columns")))
             sides.append(Side(jnp.swapaxes(weights, 0, 1), ("whole", "rows")))
         sides.append(Side(jnp.swapaxes(shares_flat, 0, 1), ("whole", "rows")))
@@ -208,29 +214,35 @@ def _packed_shifted_with_plan(prep: _ShiftPlan, sources, weights, shares, starts
     shift = functools.partial(
         _packed_shift, partials=prep.partials, stated=prep.extra_state,
         state_is_partial=prep.state_is_partial, anchored=prep.anchored, single_knot=single_knot,
-        folded=folded)
+        grouped_betas=grouped_betas, folded=folded)
     epilogue = Hook(ColumnLocal(shift, rows_local=True), tuple(sides))
+    if grouped_betas:
+        sizes = np.full((weights.shape[0],), prep.per, np.int32)
+        return gemm.gemm(low_flat, adapter_b_flat[None], sizes, epilogue=epilogue, out_dtype=out_dtype,
+                         interpret_on_cpu=bool(interpret))
     return gemm.gemm(low_flat, adapter_b_flat, None, epilogue=epilogue, out_dtype=out_dtype,
                      interpret_on_cpu=bool(interpret))
 
 
 def _packed_shift(acc: jax.Array, *sides, partials: tuple[bool, ...], stated: bool,
                   state_is_partial: bool, anchored: bool, single_knot: bool = False,
-                  folded: tuple[float, ...] | None) -> jax.Array:
+                  grouped_betas: bool = False, folded: tuple[float, ...] | None) -> jax.Array:
     """Packed-shift epilogue on a tile: interpolates packed per-knot bias tables in exact FP32
-    (`tables[k * n + s]` weighed by `weights[k]`, or pre-contracted `tables[s]` when `single_knot`), folds
-    `Partial(state, anchor)` sources in registers, adds the contraction accumulator `acc`, and adds the
-    shifted state before the launch's single rounding."""
+    (`tables[k * n + s]` weighed by `weights[k]`, pre-contracted `tables[s]` when `single_knot`, or
+    per-group `("groups", "columns")` `tables[s]` when `grouped_betas`), folds `Partial(state, anchor)`
+    sources in registers, adds the contraction accumulator `acc`, and adds the shifted state before the
+    launch's single rounding."""
     from . import mixed_sources
 
     given = iter(sides)
     state = next(given) if (stated or state_is_partial) else None
-    tables = next(given) if anchored else ()
-    weights = next(given) if anchored and not single_knot else ()
+    count = len(partials)
+    tables = (tuple(next(given) for _ in range(count)) if grouped_betas
+              else next(given) if anchored else ())
+    weights = next(given) if anchored and not (single_knot or grouped_betas) else ()
     shares = next(given)
     offsets = next(given) if anchored and folded is None else ()
     wide = shares[0].dtype
-    count = len(partials)
     departed = acc.astype(wide)
     if state is not None:
         departed = state.astype(wide) + departed
@@ -242,7 +254,7 @@ def _packed_shift(acc: jax.Array, *sides, partials: tuple[bool, ...], stated: bo
             return mixed_sources.partial_offset(raw_state.astype(wide), next(given), raw_state.dtype, wide)
         return next(given).astype(wide)
 
-    if anchored and not single_knot and len(weights) > count:
+    if anchored and not (single_knot or grouped_betas) and len(weights) > count:
         assert weights and tables
         scaled: list[jax.Array] = []
         for source, is_partial in enumerate(partials):
@@ -261,7 +273,9 @@ def _packed_shift(acc: jax.Array, *sides, partials: tuple[bool, ...], stated: bo
         value = next_source(source, is_partial)
         if anchored:
             assert tables
-            if single_knot:
+            if grouped_betas:
+                mixed = tables[source]
+            elif single_knot:
                 mixed = tables[source][None, :]
             else:
                 assert weights
@@ -324,12 +338,16 @@ def _shift_epilogue_tile(
                 if cfg.need_bias or cfg.weighed:
                     b_parts.append(jnp.sum(shares_c[:, pos:pos + 1] * ov, axis=0))
             else:
+                from . import mixed_sources
+
+                prec = mixed_sources.knot_precision()
                 if cfg.need_bias:
                     b_parts.append(jnp.einsum("tr,td->rd", w_c * shares_c[:, pos:pos + 1], ov,
-                                              preferred_element_type=cfg.wide))
+                                              precision=prec, preferred_element_type=cfg.wide))
                 if w_part is not None:
                     w_part = w_part + shares_c[:, pos:pos + 1] * jnp.einsum(
-                        "td,rd->tr", ov, bias_w[:, pos, :], preferred_element_type=cfg.wide)
+                        "td,rd->tr", ov, bias_w[:, pos, :], precision=prec,
+                        preferred_element_type=cfg.wide)
             d_shares_list.append(jnp.sum(ov * (starts_row[0, pos] + beta_s), axis=-1))
             if cfg.need_starts:
                 st_parts.append(jnp.sum((shares_c[:, pos] - 1.0) * jnp.sum(ov, axis=-1)))
@@ -425,9 +443,12 @@ def _shift_tile_pullback(
         q_rows_c = q_group[None, :]
     else:
         need_q = cfg.need_queries
-        k_part = w_c.T @ d_scores_c if known_w is not None else None
+        prec = mixed_sources.knot_precision()
+        k_part = (jnp.matmul(w_c.T, d_scores_c, precision=prec, preferred_element_type=cfg.wide)
+                  if known_w is not None else None)
         if w_part is not None and known_w is not None:
-            w_part = w_part + d_scores_c @ known_w.T
+            w_part = w_part + jnp.matmul(d_scores_c, known_w.T, precision=prec,
+                                         preferred_element_type=cfg.wide)
         q_rows_c = mixed_sources.knot_mix(w_c, queries_w)
 
     need_q_acc = need_q or (not grouped and w_part is not None)
@@ -491,8 +512,8 @@ def _pull_grouped_shift(
     from . import mixed_sources
 
     rows_a, n, tail_n = ws.shape[0], len(srcs), len(srcs) - cfg.pre
-    q_mix = ws @ qs
-    betas_mix = None if bs is None else jnp.einsum("ar,rnd->and", ws, bs, preferred_element_type=cfg.wide)
+    q_mix = mixed_sources.knot_mix(ws, qs)
+    betas_mix = None if bs is None else mixed_sources.knot_mix(ws, bs)
     one_group = functools.partial(_pull_one_group, st_arr=st_arr, a_m=a_m, va=va, qs=qs, bs=bs, kn=kn,
                                   cfg=cfg)
 
@@ -515,20 +536,26 @@ def _pull_grouped_shift(
     s_bars = [jax.tree.map(lambda leaf: leaf.reshape(tokens, cfg.width), o) for o in s_all]
     fixed_bar = None if fx_all is None else fx_all.reshape(tokens, cfg.pre)
 
-    queries_bar = ws.T @ d_q_mix if (cfg.need_queries and d_q_mix is not None) else jnp.zeros_like(qs)
+    prec = mixed_sources.knot_precision()
+    queries_bar = (jnp.matmul(ws.T, d_q_mix, precision=prec, preferred_element_type=cfg.wide)
+                   if (cfg.need_queries and d_q_mix is not None) else jnp.zeros_like(qs))
     bias_bar = (None if bs is None else (
-        jnp.einsum("ar,and->rnd", ws, d_betas_mix, preferred_element_type=cfg.wide)
+        jnp.einsum("ar,and->rnd", ws, d_betas_mix, precision=prec, preferred_element_type=cfg.wide)
         if (cfg.need_bias and d_betas_mix is not None) else jnp.zeros_like(bs)))
     known_bar = (None if kn is None else (
-        ws.T @ d_scores_grouped if d_scores_grouped is not None else jnp.zeros_like(kn)))
+        jnp.matmul(ws.T, d_scores_grouped, precision=prec, preferred_element_type=cfg.wide)
+        if d_scores_grouped is not None else jnp.zeros_like(kn)))
     if cfg.weighed:
         w_bar = d_at_low if d_at_low is not None else jnp.zeros_like(ws)
         if d_q_mix is not None:
-            w_bar = w_bar + d_q_mix @ qs.T
+            w_bar = w_bar + jnp.matmul(d_q_mix, qs.T, precision=prec,
+                                       preferred_element_type=cfg.wide)
         if bs is not None and d_betas_mix is not None:
-            w_bar = w_bar + jnp.einsum("and,rnd->ar", d_betas_mix, bs, preferred_element_type=cfg.wide)
+            w_bar = w_bar + jnp.einsum("and,rnd->ar", d_betas_mix, bs, precision=prec,
+                                       preferred_element_type=cfg.wide)
         if kn is not None and d_scores_grouped is not None:
-            w_bar = w_bar + d_scores_grouped @ kn.T
+            w_bar = w_bar + jnp.matmul(d_scores_grouped, kn.T, precision=prec,
+                                       preferred_element_type=cfg.wide)
     else:
         w_bar = jnp.zeros_like(ws)
     return s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar
@@ -592,7 +619,7 @@ def _adapted_shift_pulled(
         sizes_t = jnp.asarray([tokens], jnp.int32) if use_shifted else None
         b_bar = gemm.gemm_t(
             low_flat, d_out_compute, sizes_t,
-            out_dtype=compute, interpret_on_cpu=interpret is not None)[0].reshape(
+            out_dtype=compute, interpret_on_cpu=interpret is not None, derived=True)[0].reshape(
                 b_m.shape).astype(b_m.dtype)
     else:
         b_bar = jnp.zeros_like(b_m)
@@ -711,7 +738,7 @@ def adapted_shift_bound(
             out = ((held.astype(wide) + departed) if held is not None else departed).astype(out_dtype)
         elif use_shifted:
             formed = tuple(v.state - v.anchor if isinstance(v, mixed_sources.Partial) else v for v in srcs)
-            betas = None if bs is None else jnp.einsum("ar,rnd->and", ws, bs)
+            betas = None if bs is None else mixed_sources.knot_mix(ws, bs)
             out = shifted(
                 formed, shares, low.reshape(tokens, knots * rank), b_m.reshape(knots * rank, width),
                 starts=folded if folded is not None else st_arr[0], betas=betas, state=held,

@@ -35,6 +35,7 @@ from dew.nn.mixers import AttentionMixer
 from dew.nn.sharding import boxed
 from dew.nn.visibility import with_served_blocks
 from dew.sampling import Sampling, Speculative
+from dew.sampling.text import Generation
 from dew.training import Layout, MeshSpec
 
 SERVED_BUDGET = 3
@@ -181,27 +182,43 @@ def padded(prompt: Sequence[int], width: int = 8) -> ModelInputs:
                        {"attention_mask": jnp.asarray([[False] * lead + [True] * len(prompt)])})
 
 
+def lone_shape(prompts: Sequence[Sequence[int]], budgets: Sequence[int], room: int) -> tuple[int, int] | None:
+    """The width every prompt is padded to and the budget each is drawn to, so one program draws each alone:
+    the longest prompt's, in eights, and the largest, where a cache of `room` slots holds both; else None,
+    each at its own. A call pads and rounds alike only where its cache holds the rounded shapes
+    (`tasks._bucketed`)."""
+    width, most = -(-max(map(len, prompts)) // 8) * 8, max(budgets)
+    return (width, most) if width + most <= room else None
+
+
 @functools.cache
-def drawn_alone(kind: str, prompt: tuple[int, ...], budget: int, key: int, impl: str | None = None,
-                target: str | None = None) -> tuple[list[int], int, bool]:
-    """What `kind`'s task draws after `prompt` alone at `key`, under row keys of `impl` and the kernels of
-    `target` where given, each of its layers run apart: its tokens, how many of them it drew, and whether a
-    stop ended them."""
+def drawn_alone(kind: str, prompt: tuple[int, ...], budget: int, key: int, width: int,
+                impl: str | None = None, target: str | None = None) -> Generation:
+    """What `kind`'s task draws after `prompt` alone at `key`, padded to `width`, under row keys of `impl` and
+    the kernels of `target` where given, each of its layers run apart."""
     from dew.nn.kernels import generation
 
     apart = contextlib.nullcontext() if target else generation.chosen(layer_scan="plain")
-    # Every short prompt at one width, which holds its draws past it, but where each launch's meaning runs.
     task = flow_task(kind)
-    width = 8 if target else min(24, task.model.max_seq_len - 16)
     with contextlib.nullcontext() if impl is None else jax.default_prng_impl(impl), kernels_of(target), apart:
-        return drew(task(padded(prompt, width), budget, key=key), budget)
+        return task(padded(prompt, width), budget, key=key).host()
 
 
 def drew(generation, budget: int) -> tuple[list[int], int, bool]:
     """A generation of one row's drawn tokens, how many of its `budget` it drew, and whether a stop ended
-    them."""
+    them, each as it states it: a server's result that miscounts its draws reads so."""
     held = generation.host()
     return held.tokens[0, -budget:].tolist(), int(held.lengths[0]), bool(held.terminated[0])
+
+
+def drew_first(alone, budget: int, drawn: int) -> tuple[list[int], int, bool]:
+    """What a lone draw of up to `drawn` tokens (`lone_shape`) holds of a request of `budget`: past it, cut
+    back as a call cuts the budget it rounds up (`tasks._cut`); at it, as `drew` reads it. The reference's
+    alone: a server's result is never cut."""
+    tokens, length, stopped = drew(alone, drawn)
+    if drawn == budget:
+        return tokens, length, stopped
+    return tokens[:budget], min(length, budget), stopped and length <= budget
 
 
 def kernels_of(target: str | None):
@@ -337,9 +354,15 @@ def stepped(server: Server) -> None:
 
 def assert_draws_alone(tickets: Sequence, flow: Flow, requests: Sequence[tuple], first: int = 0) -> None:
     """Each of `submitted`'s tickets drew what `flow`'s task draws of its request alone (`drawn_alone`)."""
+    # Every short prompt at one width, which holds its draws past it, but where each launch's meaning runs: a
+    # flow of those holds prompts nearly as long as its cache, and its requests share a shape of their own.
+    room = flow_task(flow.kind).model.max_seq_len
+    own = 8 if flow.target else min(24, room - 16)
+    shape = lone_shape(*zip(*requests, strict=True), room) if flow.target else None
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True), first):
-        alone = drawn_alone(flow.kind, tuple(prompt), budget, key, flow.impl, flow.target)
-        assert drew(ticket.result(), budget) == alone, (key, prompt)
+        width, drawn = shape or (own, budget)
+        alone = drawn_alone(flow.kind, tuple(prompt), drawn, key, width, flow.impl, flow.target)
+        assert drew(ticket.result(), budget) == drew_first(alone, budget, drawn), (key, prompt)
 
 
 def assert_flows(flow: Flow) -> Server:
@@ -471,9 +494,12 @@ def assert_drawn_alone(tickets: Sequence, lone: TextGeneration, requests: Sequen
     """Each of `submitted`'s tickets drew what `lone` draws of its request alone."""
     from model_support import Digits
 
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True), first):
-        ids = Digits().encode(prompt) if isinstance(prompt, str) else prompt
-        assert drew(ticket.result(), budget) == drew(lone(padded(ids), budget, key=key), budget), (key, ids)
+    prompts = [Digits().encode(prompt) if isinstance(prompt, str) else prompt for prompt, _ in requests]
+    shape = lone_shape(prompts, [budget for _, budget in requests], lone.model.max_seq_len)
+    for key, (ticket, ids, (_, budget)) in enumerate(zip(tickets, prompts, requests, strict=True), first):
+        width, drawn = shape or (8, budget)
+        alone = lone(padded(ids, width), drawn, key=key)
+        assert drew(ticket.result(), budget) == drew_first(alone, budget, drawn), (key, ids)
 
 
 def stacked_runs(model: nn.Module, variables: Variables, rows: int, *, held: Variables | None = None

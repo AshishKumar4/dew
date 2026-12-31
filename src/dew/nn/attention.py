@@ -1657,19 +1657,16 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                      key_runs=None, places=None, query_slots=None, dropout_rate=0.0, dropout_seed=None,
                      dropout_places=None, mask_fill=None, in_key: bool = False, tpu_descriptor=None,
                      prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None,
-                     decoding: bool = False, precision=None, key_sources: int | None = None):
-    """Run the kernel `implementation` names, at the query's head width: the executor of what the
-    attention selector chose (`resolve_implementation`, `_attention_kernel`), which held the call to
-    the kernel's requirements (`attention_kernels.ATTENTION`) before it reaches here.
-
-    A narrower value rides in padded and its columns come back out, at no runtime branch, except that the
-    launch takes its own value width. `key_value_seq_lengths` reaches cudnn, xla and Rime's attention as
-    lengths and 'tpu' as the mask it means; `key_value_seq_starts` reaches Rime's attention and the decode
-    kernel alone, and the groups, key validity and places Rime's alone (`_attention_kernel` folds them
-    into the mask elsewhere), as `mask_fill`, every hidden key's logit (`rime_attention`'s `fill`), an
-    `output` hook Rime's attention alone (`attention_kernel` gives it no other), and the call's `precision`
-    its products (`products_precision`).
-    """
+                     decoding: bool = False, precision=None, key_sources: int | None = None, documents=None):
+    """Run the kernel `implementation` names, at the query's head width: the executor of what the attention
+    selector chose (`resolve_implementation`, `_attention_kernel`), which held the call to the kernel's
+    requirements (`attention_kernels.ATTENTION`) before it reaches here. A narrower value rides in padded and
+    its columns come back out, except that the launch takes its own value width. `key_value_seq_lengths`
+    reaches cudnn, xla and Rime's attention as lengths and 'tpu' as the mask it means; `key_value_seq_starts`
+    reaches Rime's attention and the decode kernel alone, and the groups, key validity and places Rime's alone
+    (`_attention_kernel` folds them into the mask elsewhere), as `mask_fill`, every hidden key's logit
+    (`rime_attention`'s `fill`), an `output` hook Rime's attention alone (`attention_kernel` gives it no
+    other), the call's `precision` its products (`products_precision`), 'tpu' its own `documents`."""
     v_head_dim = value.shape[-1]
     # cuDNN takes the call at one head width and the query's own scale (`cudnn_attention`); a kernel of no
     # explicit scale its values no wider than its query (`attention_kernels.VALUE_WIDTH`), padded out.
@@ -1729,9 +1726,9 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                                  fill=mask_fill, in_key=in_key, prologues=prologues, output=output,
                                  decoding=decoding, precision=precision, key_sources=key_sources)
     else:  # 'tpu'
-        out = tpu_attention(query, key, value, bias, mask, causal, sliding_window,
-                            softcap=softcap, sinks=sinks, segment_ids=segment_ids,
-                            interpret=generation.backend() != 'tpu', descriptor=tpu_descriptor)
+        out = tpu_attention(query, key, value, bias, mask, causal, sliding_window, softcap=softcap,
+                            sinks=sinks, segment_ids=segment_ids, interpret=generation.backend() != 'tpu',
+                            descriptor=tpu_descriptor, documents=documents)
     return out if v_head_dim == out.shape[-1] else out[..., :v_head_dim]
 
 
@@ -2123,13 +2120,11 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                       prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None,
                       decoding: bool = False, key_sources: int | None = None):
     """Run one whole-sequence attention call on the kernel `attention_kernel` resolved, a decode step's where
-    the decode selector chose it (`decoding`, `attention_kernels.DECODE`).
-
-    Splash uses static intervals and packed IDs directly
-    and Rime accepts dynamic spans too. Flash and cuDNN take packed sequences where their indexing
-    matches the call. Other routes combine visibility into the mask. The reference and Rime also
-    accept a masked logit fill, handled by `_filled` for other kernels.
-    """
+    the decode selector chose it (`decoding`, `attention_kernels.DECODE`). Splash uses static intervals and
+    packed IDs directly and Rime accepts dynamic spans too. Flash and cuDNN take packed sequences where their
+    indexing matches the call. Other routes combine visibility into the mask. The reference and Rime also
+    accept a masked logit fill, handled by `_filled` for other kernels. 'tpu' and its meaning take the call's
+    own documents apart from the ids its kernel reads (`attention_tpu.apart_from_padding`)."""
     if implementation != 'rime':
         # A separable bias reaches Rime's attention as its two terms alone, a band as its band
         # (`rime_attention`).
@@ -2140,6 +2135,7 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
     visibility = {"block_groups": block_groups, "image_groups": image_groups, "key_valid": key_valid,
                   "key_runs": key_runs, "places": places, "query_slots": query_slots}
     aligned = isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None)
+    documents = segment_ids if implementation == 'tpu' else None
     tpu_descriptor = None
     q_len, kv_len = query.shape[-3], key.shape[-3]
     if implementation == 'tpu' and splash_takes(
@@ -2177,18 +2173,21 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
         # ones, which automatic selection keeps compact (`attention_kernels.CUDNN_SUPPORTS`' documents).
         segment_ids = None
 
-    def reference(query, key, value, bias, sinks, mask, segment_ids):
+    def reference(query, key, value, bias, sinks, mask, segment_ids, documents=None):
+        from .attention_tpu import apart_from_padding, document_padding
+
         if segment_ids is not None:
             mask = with_documents(mask, segment_ids)
         mask = combined_attention_mask(query.shape[-3], key.shape[-3], causal, sliding_window, mask)
         # The default (`mask_fill` None) excludes a hidden key as Rime's attention and the kernels do
         # (`excluded`), where its dtype's least would tie a visible key whose own logit was that least.
-        return reference_attention(query, key, value, mask=mask, bias=bias, sinks=sinks, softcap=softcap,
+        attend = functools.partial(reference_attention, mask=mask, bias=bias, sinks=sinks, softcap=softcap,
                                    dtype=dtype, precision=score_precision(precision),
                                    force_fp32_for_softmax=force_fp32_for_softmax, wide_logits=wide_logits,
                                    scale_logits=scale_logits, mask_fill=mask_fill, dropout_rate=dropout_rate,
                                    dropout_seed=dropout_seed, dropout_places=dropout_places,
                                    excluded=mask_fill is None)
+        return apart_from_padding(attend, query, key, value, document_padding(documents))
 
     plain = implementation == "reference" or (implementation == "xla" and (
         sinks is not None or softcap is not None or dropout_seed is not None))
@@ -2201,7 +2200,7 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
     if plain:
         return reference(query, key, value, bias, sinks, mask, segment_ids)
 
-    def fused(query, key, value, bias, sinks, mask, segment_ids):
+    def fused(query, key, value, bias, sinks, mask, segment_ids, documents):
         return _fused_attention(query, key, value, bias, mask, causal, sliding_window,
                                 implementation, softcap=softcap, sinks=sinks,
                                 segment_ids=segment_ids, max_segments=max_segments,
@@ -2211,10 +2210,11 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                                 dropout_rate=dropout_rate, dropout_seed=dropout_seed,
                                 dropout_places=dropout_places, mask_fill=mask_fill, in_key=in_key,
                                 tpu_descriptor=tpu_descriptor, prologues=prologues, output=output,
-                                decoding=decoding, precision=precision, key_sources=key_sources)
+                                decoding=decoding, precision=precision, key_sources=key_sources,
+                                documents=documents)
     # Standalone reverse-only kernels need to hold the precision over their backward trace.
     # TPU Flash handles that at its own launch. Splash binds its own products at every order.
-    operands = (query, key, value, bias, sinks, mask, segment_ids)
+    operands = (query, key, value, bias, sinks, mask, segment_ids, documents)
     if reverse_only(implementation) and not asks_default_precision(precision):
         return at_precision(precision, parameters=(3, 4))(fused)(*operands)
     with configured_precision(precision):

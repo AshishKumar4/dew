@@ -19,6 +19,7 @@ import numpy as np
 
 from dew._rime import composites, hooks as _rime_hooks, rows_dispatch
 from dew.nn.fake_quant import E4M3_MAX
+from dew.nn.float_bits import exact_power2, largest_magnitude, raw_fields
 from dew.nn.kernels import formats, generation
 from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.product import MXFP8
@@ -353,10 +354,29 @@ def grouped_coded(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     return codes.reshape(x.shape), _mx_scale_bytes(scales.reshape(rows, -1), 1).reshape(*x.shape[:-1], -1)
 
 
-def decoded(x: jax.Array, *, dtype) -> jax.Array:
-    """A float32 array's values quantized (`_blocked`) and decoded in `dtype` (`formats.MxFp8.decoded`'s
-    arithmetic): each code times its block's scale; `rime.block_quantize`'s decoded meaning."""
-    codes, stored = _blocked(x)
+def raised_coded(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """A float32 array's E4M3 codes and E8M0 scale bytes (uint8), each 32 along its last axis under the power
+    of two at or above its largest magnitude's 448th, so none saturates: `rime.block_quantize`'s meaning at
+    `ceil_pow2_scale`, vLLM's `_mxfp8_block` (`models/inkling2/nvidia/ops/mxfp8.py` at 627372b04). A block of
+    zeros stores byte 0 (2^-127)."""
+    codes, stored = _raised(x)
+    return codes.reshape(x.shape), stored.astype(jnp.uint8)[..., 0]
+
+
+def _raised(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`raised_coded`'s codes in the blocks' shape and each block's scale bytes, kept along its last axis."""
+    blocks = x.reshape(*x.shape[:-1], -1, MXFP8.depth)
+    share = largest_magnitude(blocks, -1, keepdims=True) * np.float32(1 / E4M3_MAX)
+    _, _, biased, fraction = raw_fields(share)
+    stored = biased.astype(jnp.int32) + (fraction != 0)
+    return e4m3(blocks * exact_power2(127 - stored, jnp.float32)), stored
+
+
+def decoded(x: jax.Array, *, dtype, raised: bool = False) -> jax.Array:
+    """A float32 array's values quantized (`_blocked`, or `raised_coded`'s rule where `raised`) and decoded in
+    `dtype` (`formats.MxFp8.decoded`'s arithmetic): each code times its block's scale;
+    `rime.block_quantize`'s decoded meaning."""
+    codes, stored = _raised(x) if raised else _blocked(x)
     held = stored.astype(jnp.int32)
     exponent, invalid = (jnp.broadcast_to(each, codes.shape) for each in (held - 127, held == 0xFF))
     return formats._mxfp8_decoded(dtype, codes, exponent, invalid).reshape(x.shape)

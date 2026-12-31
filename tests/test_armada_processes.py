@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -329,6 +330,51 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
     assert ran.expired and report in (tmp_path / "artifacts" / path).read_text()
     # It ended when it did, past its deadline, and not once its group was gone.
     assert asked + 1 < ran.ended < beat.stat().st_mtime
+
+
+def test_a_run_that_outlives_its_kill_leaves_its_supervisor_no_thread_and_no_descriptor(
+        ci, tmp_path, monkeypatch):
+    """A pytest in uninterruptible I/O ends no sooner for its kill, and may never: a worker, which runs task
+    after task, kept a thread and a pidfd for each."""
+    monkeypatch.setattr(ci.stalls, "dumped", lambda pid, spy: "")
+    survivors, stop = [], ci.child_groups.stop
+
+    def killed(processes, **_):
+        survivors.extend(processes)
+        return [process.pid for process in processes]
+
+    def refused(_) -> None:
+        raise RuntimeError("can't start new thread")
+
+    def ran_out():
+        with ci.running._console() as console:
+            return ci.running._run_group([sys.executable, "-c", "import time; time.sleep(600)"],
+                                         dict(os.environ), 0.5, 0.0, tmp_path / "test.pid", None, console)
+
+    def watching(*kinds: str) -> tuple[set[threading.Thread], int]:
+        """The threads and the descriptors of these kinds this process holds."""
+        links = [os.readlink(each) for each in Path("/proc/self/fd").iterdir() if each.is_symlink()]
+        return {*threading.enumerate()}, sum(any(kind in link for kind in kinds) for link in links)
+
+    # Nor does one whose reader this process may not start: its group ends with it, and every pipe to it.
+    before = watching("pidfd", "pipe:")
+    started, start = [], ci.child_groups.start
+    monkeypatch.setattr(ci.child_groups, "start", lambda *given, **options: started.append(
+        start(*given, **options)) or started[-1])
+    with monkeypatch.context() as full:
+        full.setattr(threading.Thread, "start", refused)
+        with pytest.raises(RuntimeError):
+            ran_out()
+    assert started[0].poll() is not None and watching("pidfd", "pipe:") == before
+    monkeypatch.setattr(ci.child_groups, "stop", killed)
+    before = watching("pidfd")
+    try:
+        ran = ci.watched_pytest([sys.executable, "-c", "import time; time.sleep(600)"], dict(os.environ), 0.5,
+                                0.0, tmp_path / "test.pid", "3.12", "left", time.monotonic())
+        assert (ran.returncode, ran.expired, ran.ended) == (None, True, None) and survivors[0].poll() is None
+        assert watching("pidfd") == before
+    finally:
+        stop(survivors)
 
 
 def test_a_launcher_that_stops_reading_cannot_hold_pytest_past_its_deadline(ci, tmp_path):

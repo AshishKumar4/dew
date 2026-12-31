@@ -31,6 +31,8 @@ def _draw(seed, dtype=jnp.bfloat16):
 
 
 SEEDS = 8
+SITU = activations.Situ(0.25, 0.5)
+"""A SiTU whose caps the projections drawn here reach."""
 
 
 def _apart(activation, limit, *, truth: bool = False):
@@ -677,11 +679,12 @@ def test_a_b300_stating_a_gather_fact_prices_its_expert_pairs_rows_by_their_gath
     ("swiglu", None, False),
     ("geglu", None, False),
     ("swiglu", 1.5, True),
+    pytest.param(SITU, None, False, id="situ"),
 ])
 def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
         generation_name, activation, limit, bias):
     """Dense gated MLPs route `gated_mlp="fused"` through Rime's `b_parts=2` composite across SwiGLU, GeGLU,
-    clamped and biased forms, matching the separate projections' outputs and gradients."""
+    SiTU, clamped and biased forms, matching the separate projections' outputs and gradients."""
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.mlp import GatedMLP
 
@@ -762,4 +765,41 @@ def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
                     truth_fn=with_gradients(truth_run))
 
 
+@pytest.mark.parametrize("generation_name", generations("sm90", "sm103"))
+def test_experts_gated_by_situ_run_fused_as_their_products_apart(generation_name):
+    """A mixture whose experts SiTU gates (Kimi K3's, Inkling 2's) forms its gate, up and activation in one
+    paired launch where the fused MLP is named, its output and gradients on par with the products apart
+    (check 1)."""
+    from dew.nn.moe import ExpertMLP
 
+    experts, tokens, chosen = 6, 48, 2
+    layer = ExpertMLP(num_experts=experts, hidden_features=HIDDEN, out_features=FEATURES, activation=SITU,
+                      dtype=jnp.bfloat16)
+    choice = np.random.default_rng(3)
+    indices = jnp.asarray(np.stack([choice.permutation(experts)[:chosen] for _ in range(tokens)]), jnp.int32)
+    weights = jnp.asarray(choice.dirichlet(np.ones(chosen), tokens), jnp.float32)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        banks = {name: {"kernel": jnp.asarray(rng.normal(size=(experts, *shape)) / np.sqrt(shape[0]),
+                                              jnp.bfloat16)}
+                 for name, shape in (("gate_proj", (FEATURES, HIDDEN)), ("up_proj", (FEATURES, HIDDEN)),
+                                     ("down_proj", (HIDDEN, FEATURES)))}
+        return (banks, *(jnp.asarray(rng.normal(size=(tokens, FEATURES)), jnp.bfloat16) for _ in range(2)))
+
+    def named(choices):
+        def run(banks, x):
+            with (generation.assumed(generation_name), generation.chosen(**choices),
+                  generation.routes() as routes):
+                out = layer.apply({"params": banks}, x, weights, indices)
+            assert {route.kernel for route in routes if route.choice == "gated_mlp"} == {choices["gated_mlp"]}
+            return out
+        return with_gradients(run)
+
+    def exact(banks, x):
+        wide = jax.tree.map(lambda each: each.astype(jnp.float64), (banks, x))
+        return layer.clone(dtype=jnp.float64).apply({"params": wide[0]}, wide[1], weights, indices)
+
+    assert_as_exact(named({"gated_mlp": "fused", "grouped_matmul": "rime"}),
+                    jax.jit(named({"gated_mlp": "apart"})), draw, "fused SiTU experts", seeds=SEEDS,
+                    truth_fn=with_gradients(exact))

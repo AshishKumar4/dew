@@ -870,7 +870,7 @@ def cell_entries(python: str, name: str, test: str, mark: "Mark", cells: Mapping
         for first, end in ci.costs.waves_of(mark, stopped)[1:]:
             if first >= min(look, mark.units):
                 break
-            spans = (share.cut(first, end, mark.per_task, most, 1, pace, ceiling) if share is not None
+            spans = (share.cut(first, end, mark.per_task, most, 1, pace, ceiling, target) if share is not None
                      else ci.costs.evenly(first, end, mark.per_task))
             for start, stop in spans:
                 group = f"{test}[{cell}].draws-{start}-{stop}"

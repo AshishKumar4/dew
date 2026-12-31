@@ -247,6 +247,15 @@ class Landed(NamedTuple):
     grouped: jax.Array
 
 
+def landed_places(places: jax.Array | None, rows: int, landed: Landed, *,
+                  axes: tuple[str, ...]) -> jax.Array | None:
+    """Each of `rows` landed rows' place in the routed positions' order, `places` the sent rows' moved over
+    `landed`'s pieces as the rows are (`dew.nn.expert_rules.placed_rows`); None where the rows carry none."""
+    if places is None:
+        return None
+    return _ragged(places, jnp.zeros((rows,), places.dtype), landed.sent, landed.received, axes=axes)
+
+
 def _landed(counts: jax.Array, start, share: int, base: jax.Array | None = None, *,
             axes: tuple[str, ...]) -> Landed:
     """Where a round of `_exchange_shard` moves its rows, from the exchange's counts alone (`counts`,
@@ -715,6 +724,11 @@ class ExchangeRows(NamedTuple):
         cut = projected.reshape(self.shards, self.held, *projected.shape[1:])[:, :self.taken]
         return cut.reshape(self.rows, *projected.shape[1:])
 
+    def lay(self, operand: jax.Array) -> jax.Array:
+        """`operand`, rows as the dispatch's, laid out as the map takes them (`laid_out`), its padding
+        zero."""
+        return _laid(operand, self.shards, self.taken, self.held)
+
 
 def _split_at_both(spec: P, extent: int) -> P:
     """`spec` splitting rows it divides with its rows' leading axes kept in turn while they divide `extent`
@@ -766,16 +780,19 @@ def laid_out(operands: Rows, shards: int, taken: int, held: int, sentinel: int) 
     """`operands` whose rows lie in `shards` leading shards, each taking `taken` rows in turn, padded once to
     `held` a shard (`ExchangeRows`), its routes' padding to the `sentinel`: past the rows where they fill no
     `shards` of `taken` (each shard then taking `held`), else each shard's where it lies, so none moves."""
-    def laid(operand: jax.Array, value: int = 0) -> jax.Array:
-        rows, tail = operand.shape[0], ((0, 0),) * (operand.ndim - 1)
-        if rows < shards * taken:
-            return jnp.pad(operand, ((0, shards * taken - rows), *tail), constant_values=value)
-        if held == taken:
-            return operand
-        grid = operand.reshape(shards, taken, *operand.shape[1:])
-        return jnp.pad(grid, ((0, 0), (0, held - taken), *tail),
-                       constant_values=value).reshape(shards * held, *operand.shape[1:])
-
     x, indices, input_weights, initial = operands
-    return (laid(x), laid(indices, sentinel), None if input_weights is None else laid(input_weights),
-            None if initial is None else laid(initial))
+    return (_laid(x, shards, taken, held), _laid(indices, shards, taken, held, sentinel),
+            None if input_weights is None else _laid(input_weights, shards, taken, held),
+            None if initial is None else _laid(initial, shards, taken, held))
+
+
+def _laid(operand: jax.Array, shards: int, taken: int, held: int, value: int = 0) -> jax.Array:
+    """One of `laid_out`'s operands laid out, its padding `value`."""
+    rows, tail = operand.shape[0], ((0, 0),) * (operand.ndim - 1)
+    if rows < shards * taken:
+        return jnp.pad(operand, ((0, shards * taken - rows), *tail), constant_values=value)
+    if held == taken:
+        return operand
+    grid = operand.reshape(shards, taken, *operand.shape[1:])
+    return jnp.pad(grid, ((0, 0), (0, held - taken), *tail),
+                   constant_values=value).reshape(shards * held, *operand.shape[1:])

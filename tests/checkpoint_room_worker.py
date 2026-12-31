@@ -730,17 +730,21 @@ def refused_write(args) -> dict:
     next, process 0's writer refusing it past the save's admission as process 1 writes its whole copy, a
     replica of every shard: reports what each save raised, whether a second handle on the run's directories
     then reads the first step as the latest, before any wait, and whether the pool does once a wait settled
-    the write. As `refused_withdrawal`, process 1's withdrawal of its copy fails as the refused save ends,
-    and the wait withdraws it (the review of the swept reads' fix: that copy stood, and a handle read the
-    refused save from it; a withdrawal failing on one process left the write in flight there alone)."""
+    the write. As `refused_withdrawal`, process 1's deletion of its copy fails with an I/O error as the
+    refused save ends, and the wait withdraws it; the report says too whether any withdrawn copy's directory
+    is left on a process once the wait settled it (the review of the swept reads' fix: that copy stood, and a
+    handle read the refused save from it; a withdrawal failing on one process left the write in flight there
+    alone; row 21511: a deletion failing on one process left its whole replica for a fresh handle to read)."""
     import contextlib
     import dataclasses
+    import errno
     from unittest import mock
 
     import jax
     import optax
     import orbax.checkpoint as ocp
     from affine_run import BATCH, Counting, Regression
+    from etils import epath
 
     from dew.data.dataset import Loader
     from dew.training import Trainer
@@ -750,32 +754,35 @@ def refused_write(args) -> dict:
     checkpoints, first = _own_local(args), int(state.step)
     checkpoints.save_local(first, state, None)
     checkpoints.wait()
-    save, reload, refusals = ocp.CheckpointManager.save, ocp.CheckpointManager.reload, []
+    root = epath.Path(checkpoints.local_path)
+    paths = type(root)
+    save, rmtree, refusals = ocp.CheckpointManager.save, paths.rmtree, []
 
     def saving(manager, *given, **asked):
         if jax.process_index() == 0:
             raise RuntimeError("writer refused")
         return save(manager, *given, **asked)
 
-    def reloading(manager) -> None:
-        # The withdrawal's reload alone, the save refused by then (`Unlanded.withdrawn`).
+    def deleting(path, *given, **asked) -> None:
+        # The withdrawal's deletion alone, the save refused by then (`Unlanded.withdrawn`).
         refused = checkpoints._local_unlanded is not None and checkpoints._local_unlanded.withdrawn
         if args.mode == "refused_withdrawal" and jax.process_index() == 1 and refused and not refusals:
             refusals.append(True)
-            raise RuntimeError("reload refused")
-        reload(manager)
+            raise OSError(errno.EIO, "Input/output error deleting a withdrawn copy")
+        rmtree(path, *given, **asked)
 
     raised = None
     try:
         with mock.patch.object(ocp.CheckpointManager, "save", saving), \
-                mock.patch.object(ocp.CheckpointManager, "reload", reloading):
+                mock.patch.object(paths, "rmtree", deleting):
             checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
     except Exception as failure:  # the refusal's outcome is the report
         raised = type(failure).__name__
     with contextlib.closing(_own_local(args)) as other:
         before = other.latest == first
     checkpoints.wait()
-    report = {"raised": raised, "before": before, "first": checkpoints.latest == first}
+    left = sorted(entry.name for entry in root.iterdir() if "withdrawn" in entry.name)
+    report = {"raised": raised, "before": before, "first": checkpoints.latest == first, "left": left}
     checkpoints.close()
     return report
 
@@ -946,9 +953,27 @@ def _local_run(args):
                                 checkpoints=checkpoints, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
 
 
+def _held_digest(state) -> str:
+    """A digest of the shards of `state`'s weights this process holds."""
+    import hashlib
+
+    import jax
+    import numpy as np
+
+    digest = hashlib.sha256()
+    for leaf in jax.tree.leaves(state.variables):
+        for shard in leaf.addressable_shards:
+            digest.update(np.ascontiguousarray(np.asarray(shard.data)).tobytes())
+    return digest.hexdigest()[:16]
+
+
 def replace_local(args) -> dict:
-    """Two processes copying step 2 of a fit to their own disks (`_local_run`), then copying it again over the
-    first copy, both landing: reports the two saves' ids and this process's local directory."""
+    """Two processes copying step 2 of a fit to their own disks (`_local_run`), then copying a step 2 of other
+    weights over the first copy, both landing: reports the two saves' ids, a digest of the shards of each
+    one's weights this process holds, and this process's local directory."""
+    import dataclasses
+
+    import jax
     from affine_run import BATCH, Counting
 
     from dew.data.dataset import Loader
@@ -959,25 +984,30 @@ def replace_local(args) -> dict:
                         checkpoint_final=False)
     checkpoints.wait()
     first = checkpoints.local_save(2)
-    checkpoints.save_local(2, state, None)
+    other = dataclasses.replace(state, variables=jax.tree.map(lambda leaf: leaf + 1, state.variables))
+    checkpoints.save_local(2, other, None)
     checkpoints.wait()
-    return {"first": first, "second": checkpoints.local_save(2), "local": checkpoints.local_path}
+    return {"first": first, "second": checkpoints.local_save(2), "local": checkpoints.local_path,
+            "weights": [_held_digest(state), _held_digest(other)]}
 
 
 def reread_local(args) -> dict:
     """Two processes opening the local copies `replace_local` wrote, as a test left them: the step the pool
-    reads, its save's id, the save in step 2's place on this process's disk once it was read, and the
-    directory the run names as the one it reads, below the local directory."""
+    reads, its save's id, the save in step 2's place on this process's disk once it was read, the directory
+    the run names as the one it reads, below the local directory, and a digest of the shards of the weights
+    this process restores of step 2 (`_held_digest`)."""
     from etils import epath
 
     from dew.checkpoints._step_records import step_header
 
-    checkpoints, _ = _local_run(args)
+    checkpoints, trainer = _local_run(args)
     latest, save = checkpoints.latest, checkpoints.local_save(2)
     header = step_header(epath.Path(checkpoints.local_path) / "2")
     source = Path(checkpoints.source(2)).relative_to(checkpoints.local_directory or "")
+    restored, _ = checkpoints.restore(trainer.place()[0], 2)
     return {"latest": latest, "save": save, "source": source.as_posix(),
-            "placed": None if header is None else (header.custom_metadata or {}).get("save")}
+            "placed": None if header is None else (header.custom_metadata or {}).get("save"),
+            "weights": _held_digest(restored)}
 
 
 MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_full": one_process_full,

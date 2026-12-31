@@ -1368,18 +1368,19 @@ def test_a_dense_layer_named_on_rimes_gemms_plans_its_product_on_abstract_operan
 
 @COMPILES_ON_CPU
 def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_it():
-    """A kernel gradient stored through a translatable entrywise epilogue (`gemm.gemm_t`'s `epilogue`, its
-    sums rounded to bf16 in the launch, stored fp32) runs inside `rime.grouped_tgmm` with its hook, while an
-    untranslatable whole-matrix epilogue is refused cleanly and never runs `rime.grouped_tgmm` without it."""
+    """A reverse pass's kernel gradient (`gemm.gemm_t`, `derived`) stored through a translatable entrywise
+    epilogue (its sums rounded to bf16 in the launch, stored fp32) runs inside `rime.grouped_tgmm` with its
+    hook, while an untranslatable whole-matrix epilogue is handed to the ordinary product and never runs
+    `rime.grouped_tgmm` without it."""
     from dew.nn.kernels import gemm, generation
 
     def gradient(x, cotangent):
         return gemm.gemm_t(x, cotangent, None, out_dtype=jnp.float32,
-                           epilogue=lambda sums: sums.astype(jnp.bfloat16))
+                           epilogue=lambda sums: sums.astype(jnp.bfloat16), derived=True)
 
     def untranslatable_gradient(x, cotangent):
         return gemm.gemm_t(x, cotangent, None, out_dtype=jnp.float32,
-                           epilogue=lambda sums: sums - jnp.mean(sums))
+                           epilogue=lambda sums: sums - jnp.mean(sums), derived=True)
 
     specs = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((384, 768), jnp.bfloat16))
     with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),

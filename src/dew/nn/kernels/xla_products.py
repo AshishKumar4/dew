@@ -589,6 +589,20 @@ def step_scaled(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, ro
     )
 
 
+def blockwise_values(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, row_scales: jax.Array,
+                     column_scales: jax.Array, *, precision: PrecisionLike) -> jax.Array:
+    """`step_scaled`'s product of its operands' values instead of its codes' (each code times its scale: a
+    row's 128-deep step's, its group's columns'), in fp32 under `precision`: the product a declared
+    arithmetic other than the codes' asks of a blockwise FP8 product (`gemm.blockwise_fp8_product`), whose
+    codes' products, unscaled, are no operands of it."""
+    wide = jnp.float32
+    rows = tokens.astype(wide) * jnp.repeat(row_scales.T.astype(wide), SCALE_DEPTH, axis=-1)
+    per = kernel.shape[2] // column_scales.shape[2]
+    scales = jnp.repeat(jnp.repeat(column_scales.astype(wide), SCALE_DEPTH, axis=-2), per, axis=-1)
+    return xla_ragged_dot(rows, kernel.astype(wide) * scales, group_sizes, precision=precision,
+                          preferred_element_type=wide)
+
+
 def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth: int, start: Callable,
                 added: Callable, finished: Callable, *, precision: PrecisionLike,
                 dtype=jnp.float32) -> jax.Array:

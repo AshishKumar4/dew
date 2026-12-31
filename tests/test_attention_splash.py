@@ -181,6 +181,65 @@ def test_the_flash_fallback_reads_the_one_key_its_mask_leaves_under_a_constant_b
     np.testing.assert_array_equal(np.asarray(out, np.float32), np.asarray(value, np.float32))
 
 
+@pytest.mark.parametrize("call", ["flash beside a bias", "flash beside a bias in forward mode",
+                                  "flash over aligned cross documents", "splash", "splash under a pair mask",
+                                  "splash over head-valid keys"])
+def test_a_tpu_call_reads_nothing_of_document_zero_and_lends_it_nothing(call):
+    """Rows 21531 and 21580: document 0 is padding, read by nothing and reading nothing, on either of the
+    TPU's kernels (`attention_tpu.tpu_attention`, interpreted off a TPU), whatever ids the kernel reads:
+    the flash fallback beside a bias, over its packed ids or over causal cross documents its mask holds
+    (`attention._attention_kernel`'s aligned documents), and Splash over lane-aligned bf16 packed ids, under
+    a pair mask that folds them into its own (`splash_inputs`), or beside key validity each head holds its
+    own of (its key ids `[B, H, K]`). A public call whose padding tokens hold NaN in their queries, keys and
+    values gives a padding query zeros and every other token the value and gradients it gives finite
+    padding, all finite; and in forward mode (`forward_mode_attention`, flash's portable tangent) the value
+    and tangent, every token's queries, keys and values moving."""
+    from dew.nn.documents import CrossDocuments
+    from dew.nn.programs import equations
+
+    splash = call.startswith("splash")
+    length, dtype = (384, jnp.bfloat16) if splash else (300, jnp.float32)
+    ids = jnp.asarray(packed_ids((100, 150), length=length))
+    padding = (ids == 0)[:, :, None, None]
+    drawn = jax.random.split(jax.random.key(21580), 3)
+    named = {"causal": True, "segment_ids": ids}
+    if not splash:
+        named["bias"] = SeparableBias(*(0.5 * jax.random.normal(key, (1, 4, length), jnp.float32)
+                                        for key in drawn[:2]))
+    if call == "flash over aligned cross documents":
+        named["segment_ids"] = CrossDocuments(ids, ids)
+    elif call == "splash under a pair mask":
+        kept = jax.random.bernoulli(drawn[2], 0.8, (1, 1, length, length))
+        named["mask"] = kept | jnp.eye(length, dtype=bool)
+    elif call == "splash over head-valid keys":
+        named["key_valid"] = jax.random.bernoulli(drawn[2], 0.8, (1, 4, length))
+    operands = qkv((1, length, 4, 128), dtype, seed=5)
+    cotangent = jax.random.normal(jax.random.key(4), (1, length, 4, 128), dtype)
+
+    def run(query, key, value):
+        return scaled_dot_product_attention(query, key, value, implementation="tpu", **named)
+
+    program = jax.make_jaxpr(run)(*operands)
+    launched = {str(each.params.get("name_and_src_info", each.params.get("name")))
+                for each in equations(program.jaxpr) if each.primitive.name == "pallas_call"}
+    assert any(name.startswith("splash_mha_fwd") for name in launched) == splash, launched
+
+    def pulled(*given):
+        if call.endswith("in forward mode"):
+            with forward_mode_attention():
+                return list(jax.jvp(run, given, tuple(jnp.roll(x, 1, axis=-1) for x in operands)))
+        out, pull = jax.vjp(run, *given)
+        return [out, *pull(cotangent)]
+
+    finite = pulled(*operands)
+    spoiled = pulled(*(jnp.where(padding, jnp.nan, x) for x in operands))
+    live = np.asarray(ids[0] != 0)
+    assert not np.asarray(spoiled[0])[:, ~live].any()
+    for clean, nan in zip(finite, spoiled, strict=True):
+        assert np.isfinite(np.asarray(nan)[:, live]).all()
+        np.testing.assert_array_equal(np.asarray(nan)[:, live], np.asarray(clean)[:, live])
+
+
 @on_tpu
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 @pytest.mark.parametrize("case", ORACLE_CASES)

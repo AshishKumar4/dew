@@ -3,7 +3,6 @@
 import contextlib
 import dataclasses
 import functools
-import gc
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, TypedDict
@@ -27,6 +26,7 @@ from jax.sharding import Mesh
 
 import dew.nn.backbones
 import dew.nn.backbones.jepa  # noqa: F401  (registers the kind)
+from dew._heap import settled
 from dew.batch import Variables
 from dew.data import Memory, preferences
 from dew.data.chat import ROLES_KEY, Role
@@ -578,9 +578,9 @@ def compiled_step(case: Case, trainer: Trainer, *, fixed_batch: bool = False) ->
     Each step reads the next placed batch, or with `fixed_batch` the first
     one again. The batches stay placed until the block ends.
 
-    What the compile left of the heap is collected before the first step, as a fit collects it
-    (`dew.training._fit.settled_heap`): Python's collector otherwise did so among the steps, 0.4 to 1.1 s in
-    one window of 0.35 s, which then read as a step 2 to 8 times slower.
+    The heap is settled before the first step, as before a fit's (`dew._heap.settled`): Python's collector
+    otherwise walked what the compile left among the steps, 0.4 to 1.1 s in one window of 0.35 s, which then
+    read as a step 2 to 8 times slower.
     """
     with DevicePrefetchIterator(batches(case, trainer.device_mesh), trainer.device_mesh,
                                 prepare=functools.partial(step_batch, trainer)) as source:
@@ -591,7 +591,7 @@ def compiled_step(case: Case, trainer: Trainer, *, fixed_batch: bool = False) ->
         trials = Trials(state, first)
         compiled = trainer.compile(state, first, trials)
         compile_seconds = time.perf_counter() - start
-        gc.collect()
+        settled()
         state = trials.state
 
         def step(state: TrainState) -> tuple[TrainState, jax.Array, jax.Array]:

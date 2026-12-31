@@ -92,7 +92,7 @@ class Cost:
         return self.setup + sum(self.unit_at(index) for index in range(start, stop))
 
     def cut(self, first: int, stop: int, declared: int, most: float, least: int = 1, pace: float = 1.0,
-            ceiling: float | None = None) -> list[tuple[int, int]]:
+            ceiling: float | None = None, target: float = 0.0) -> list[tuple[int, int]]:
         """Units `first` to `stop` in tasks of at least `least` each (the last may be less), each as many as
         fit within `most` seconds by each unit's own seconds (`unit_at`), so a heavy span is a task alone and
         light ones merge; past its mark's `declared` count, as many as fit `most` on the slowest CPU class
@@ -115,7 +115,10 @@ class Cost:
         them into a neighbour's task could swing back and forth past it run after run; alone, each is measured
         by itself next. A span whose two units fit beside the setup holds no unit that heavy: past it
         only for its count, it is cut by its rate, never to units alone, which measure no later draw and
-        would be cut at the declared again, swinging between the two."""
+        would be cut at the declared again, swinging between the two. The units left past the last full task
+        are drawn by it where they take less than the setup a task of their own would pay again and it stays
+        within the plan's `target`, past which a task is listed as slow (a task of 10 draws took 105
+        CPU-seconds, some 6 of them its draws, after one of 155 draws and 146 s)."""
         held = math.inf if ceiling is None else ceiling / pace
         if self.setup >= held or not self.told:
             return evenly(first, stop, declared)
@@ -135,6 +138,13 @@ class Cost:
                 end += 1
             spans.append((start, end))
             start = end
+        if len(spans) > 1:
+            (before, left), (_, end) = spans[-2:]
+            tail = sum(rates[left - first:])
+            if (end - left < left - before and tail < self.setup
+                    and self.setup + sum(rates[before - first:]) <= min(target, held)
+                    and alone.isdisjoint(range(before, end))):
+                spans[-2:] = [(before, end)]
         return spans
 
 
@@ -502,7 +512,7 @@ def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace
         for first, end, weighed in stages:
             declared = mark.weighed_per_task if weighed else mark.per_task
             cost = rates[weighed]
-            found += (cost.cut(first, end, declared, most, min(least, declared), pace, ceiling)
+            found += (cost.cut(first, end, declared, most, min(least, declared), pace, ceiling, target)
                       if cost is not None else evenly(first, end, declared))
         return found
 

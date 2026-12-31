@@ -333,9 +333,56 @@ def test_a_bf16_relative_bias_layer_decodes_through_its_band_as_its_prefixes_com
                     truth_fn=attending("reference")(jax.jit(wide.apply)))
 
 
-def _paged_band_steps(spec):
+def test_a_windowed_relative_bias_layer_decodes_through_a_band_as_wide_as_its_window():
+    """Row 21543: a bf16 layer whose window (16 keys) reaches less far than its bias (96 places) over a cache
+    of 2048 slots, decoded step by step as one work list (`KVCache(documents=False)`, a 16-bit query's) on
+    Rime's routes interpreted off a GPU, scores its band over its window's columns alone, as its paged
+    steps' launches read it, never its extent's or its slots', and computes each step as the reference
+    computes each whole windowed prefix, against their float64 truth."""
+    from generation_support import rime_routes
+
+    from dew.nn.kv_cache import KVCache
+
+    spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=96)
+    prefill, length, capacity, window = 37, 42, 2048, 16
+    layer = CausalSelfAttention(MixerContext(
+        emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=capacity,
+        qk_norm=False, dtype=jnp.bfloat16, sliding_window=window, kv_cache=KVCache(documents=False)),
+        nope=True, relative_bias=spec)
+    prompt = jax.ShapeDtypeStruct((ROWS, prefill, FEATURES), jnp.bfloat16)
+    token = jax.ShapeDtypeStruct((ROWS, 1, FEATURES), jnp.bfloat16)
+    params = _weights(layer, prompt)
+
+    def step(variables, x):
+        return layer.apply(variables, x, MixerCall(decode=True), mutable=["cache"])
+
+    with rime_routes("sm90"), generation.chosen(attention="rime"):
+        _, opened = jax.eval_shape(step, params, token)
+        _, wrote = jax.eval_shape(step, {**params, **opened}, prompt)
+        program = jax.make_jaxpr(step)({**params, **wrote}, token)
+    staged = {var.aval.shape for eqn in equations(program.jaxpr) for var in eqn.outvars
+              if isinstance(var.aval, ShapedArray)}
+    assert (ROWS, HEADS, 1, window) in staged, staged
+    assert not any(len(shape) == 4 and shape[-1] in (spec.extent, capacity) for shape in staged), staged
+    _paged_band_steps(dataclasses.replace(spec, extent=1024), window=128)
+
+    draw = _decode_draws(params, length, 0x21543)
+
+    def decoded(variables, x):
+        with rime_routes("sm90"):
+            return decode_through(layer, variables, x, prefill)[0]
+
+    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+    assert_as_exact(attending("rime")(jax.jit(decoded)),
+                    attending("reference")(prefixes_forward(layer, prefill)), draw,
+                    "a windowed relative bias decoded through its band", seeds=SEEDS,
+                    truth_fn=attending("reference")(jax.jit(wide.apply)))
+
+
+def _paged_band_steps(spec, window: int | None = None):
     """Both an admitting prompt and a single subsequent token read the page table and band, a bf16 layer's
-    band in bf16 in the fast forms and in fp32 in the accurate ones (`attention_rime.band_dtype`)."""
+    band in bf16 in the fast forms and in fp32 in the accurate ones (`attention_rime.band_dtype`), over as
+    many columns as a query reads: the bias's extent, the cache's slots or the layer's `window`."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
@@ -343,7 +390,9 @@ def _paged_band_steps(spec):
     from dew.nn.numerics import Numerics
 
     ctx = MixerContext(emb_features=128, num_heads=8, num_kv_heads=2, head_dim=64, max_seq_len=1024,
-                       qk_norm=False, dtype=jnp.bfloat16, kv_cache=KVCache(page_size=64, documents=False))
+                       qk_norm=False, dtype=jnp.bfloat16, sliding_window=window,
+                       kv_cache=KVCache(page_size=64, documents=False))
+    width = min(spec.extent, ctx.max_seq_len, *(() if window is None else (window,)))
     layer = CausalSelfAttention(ctx, nope=True, relative_bias=spec)
 
     def step(variables, x):
@@ -360,7 +409,7 @@ def _paged_band_steps(spec):
                  if call.name in ("attention_decode_direct", "attention_decode_split_kv")]
         walk, = walks
         band = "bf16" if form == "fast" else "f32"
-        assert ((2, 8, queries, min(spec.extent, ctx.max_seq_len)), band) in walk.signature[0], walk
+        assert ((2, 8, queries, width), band) in walk.signature[0], walk
         assert (2, 16) in walk.operands
         lowered.compile()
 

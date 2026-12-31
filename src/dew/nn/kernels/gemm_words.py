@@ -15,6 +15,7 @@ from jax.custom_derivatives import zero_from_primal
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.gemm import RimeRead, _abstract, decoded_matrix, rime_read, wide_transpose
 from dew.nn.kernels.grouped_rows import grouped_spec, product_sizes
+from dew.nn.kernels.product import DECLARED
 
 
 @dataclasses.dataclass(eq=False)
@@ -22,11 +23,13 @@ class WordPackedCase:
     """Facts deciding whether a word-packed matrix's product runs on Rime's GEMM reading it where it lies
     (`RimeRead`): the abstract `operands` `rime_read` takes and whether it is `dense`, planned only once the
     requirements before `rime` take the call; `whole`, whether its launch reads its operands whole
-    (`launched_whole`)."""
+    (`launched_whole`); `declared`, why its launch computes no product the call declares, None where it does
+    (`product.packed_declared`)."""
     read: RimeRead
     operands: tuple
     dense: bool
     whole: bool
+    declared: str | None = None
 
     @functools.cached_property
     def rime(self) -> str | None:
@@ -43,6 +46,7 @@ def word_packed_op(reference: str, row: str) -> selection.Op[WordPackedCase]:
     they lie wherever it takes the call, else `reference`, XLA's product of the matrix made whole."""
     return selection.Op(generation.Choice.GROUPED_MATMUL, (
         selection.Kernel('rime', (
+            DECLARED,
             selection.Requirement(
                 'sharding', lambda case: case.whole,
                 f"a mesh axis or its operands' placement splits them: {reference} partitions them, which a "
@@ -54,14 +58,16 @@ def word_packed_op(reference: str, row: str) -> selection.Op[WordPackedCase]:
 
 
 def word_packed(op: selection.Op[WordPackedCase], read: RimeRead, packed, lhs, group_sizes: jax.Array | None,
-                second, whole: Callable, *, name: str, interpret_on_cpu: bool) -> tuple:
+                second, whole: Callable, *, name: str, interpret_on_cpu: bool, declared: str | None = None
+                ) -> tuple:
     """A word-packed matrix's call (`ternary_weight_product`, `window_product`, `name`): `packed` admitted
     at its call's rank, and `(dense, words, sizes, bank, rime)`: its words and group sizes as its launch
     reads them (a dense matrix its one group), its bank of its words and `second` leaf (`bank(words,
     second)`: the call's own static fields over its leaves, its tree's structure alone held, so a rule
     closing over it fingerprints no plane on the host), and whether `op` takes Rime's read of it (`read`,
     asked of the rows as bf16, `whole(words, sizes)` its `WordPackedCase.whole`); the sizes every route of it
-    takes, a bank its groups share one group of the routed rows (`product_sizes`)."""
+    takes, a bank its groups share one group of the routed rows (`product_sizes`). `declared` is
+    `WordPackedCase`'s."""
     packed.admitted()
     dense = group_sizes is None
     if len(packed.shape) != (2 if dense else 3):
@@ -79,7 +85,7 @@ def word_packed(op: selection.Op[WordPackedCase], read: RimeRead, packed, lhs, g
     operands = (jax.ShapeDtypeStruct(lhs.shape, jnp.bfloat16), grouped_spec(words), *_abstract(sizes),
                 *(grouped_spec(side) for side in sides))
     with xla_products.interpreted_context(interpret_on_cpu):
-        case = WordPackedCase(read, operands, dense, whole(words, sizes))
+        case = WordPackedCase(read, operands, dense, whole(words, sizes), declared)
         rime = selection.select(op, case).kernel == 'rime'
     return dense, words, sizes, bank, rime
 

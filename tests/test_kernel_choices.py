@@ -3,6 +3,7 @@ kernels that op's selectors serve and a site's own kernels, so a command line of
 other (api03), and a block naming them runs them."""
 
 import dataclasses
+import functools
 import gc
 import threading
 import typing
@@ -1312,4 +1313,120 @@ def test_an_fp32_product_asked_whole_hands_its_declaration_to_the_portable_produ
                if route.choice is generation.Choice.GROUPED_MATMUL]
     assert grouped and all(kernel == "xla" and refusal is not None
                            and (refusal.code, refusal.kind) == ("declaration", "handoff")
+                           for kernel, refusal in grouped), grouped
+
+
+@pytest.mark.parametrize("derived", [False, True], ids=["asked", "derived"])
+def test_an_fp32_transposed_product_at_highest_hands_off_unnamed_and_refuses_named_asked(derived):
+    """An fp32 transposed product (`kernels.gemm.gemm_t`) at 'highest' traced for an H100, a reverse pass's
+    (`derived`) or asked for of its own: its declaration alone refuses Rime's TF32 kernels, settled before a
+    derivative's hand-off (`grouped_matmul._rime_direction`), so unnamed it hands the call to XLA's product
+    on the declaration whatever its role. Named onto Rime, asked for of its own it raises the product's
+    refusal, never handed to XLA under the name; a reverse pass's is the ordinary derivative product's."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.nn.kernels import selection
+    from dew.nn.kernels.gemm import gemm_t
+
+    rows = jax.ShapeDtypeStruct((256, 64), jnp.float32)
+    cotangent = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+
+    def transposed(rows, cotangent):
+        return gemm_t(rows, cotangent, None, out_dtype=jnp.float32, derived=derived)
+
+    def grouped(taken):
+        return [(route.kernel, route.refusal) for route in taken
+                if route.choice is generation.Choice.GROUPED_MATMUL]
+
+    with generation.assumed("sm90"), jax.default_matmul_precision("highest"):
+        with generation.routes() as unnamed:
+            jax.eval_shape(transposed, rows, cotangent)
+        with generation.chosen(grouped_matmul="rime"):
+            if derived:
+                with generation.routes() as named:
+                    jax.eval_shape(transposed, rows, cotangent)
+            else:
+                with pytest.raises(selection.KernelRefused) as refused:
+                    jax.eval_shape(transposed, rows, cotangent)
+    if derived:
+        assert grouped(named) and all(kernel == "xla" and refusal is not None
+                                      and (refusal.code, refusal.kind) == ("direction", "handoff")
+                                      for kernel, refusal in grouped(named)), grouped(named)
+    else:
+        assert refused.value.first.code == "product", refused.value.first
+    assert grouped(unnamed) and all(kernel == "xla" and refusal is not None
+                                    and (refusal.code, refusal.kind) == ("declaration", "handoff")
+                                    for kernel, refusal in grouped(unnamed)), grouped(unnamed)
+
+
+
+@pytest.mark.parametrize("derived", [False, True], ids=["asked", "derived"])
+def test_a_row_sharded_transposed_product_named_onto_rime_hands_off_derived_and_refuses_asked(derived):
+    """A bf16 transposed product (`kernels.gemm.gemm_t`) of rows an Explicit axis splits over two
+    compile-only H100s (`P('data', None)`), named onto Rime, whose kernels see whole arrays alone
+    ('placement'): a reverse pass's (`derived`) is the ordinary derivative product's, its route holding the
+    hand-off, its declaration asked before it alone; one asked for of its own raises the placement refusal."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import selection
+    from dew.nn.kernels.gemm import gemm_t
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90", 2)), ("data",), axis_types=(AxisType.Explicit,))
+    split = NamedSharding(mesh, PartitionSpec("data", None))
+    rows = jax.ShapeDtypeStruct((256, 64), jnp.bfloat16, sharding=split)
+    cotangent = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16, sharding=split)
+
+    def transposed(rows, cotangent):
+        return gemm_t(rows, cotangent, None, out_dtype=jnp.bfloat16, derived=derived)
+
+    with (generation.assumed("sm90"), jax.set_mesh(mesh), jax.default_matmul_precision("default"),
+          generation.chosen(grouped_matmul="rime")):
+        if derived:
+            with generation.routes() as taken:
+                jax.eval_shape(transposed, rows, cotangent)
+        else:
+            with pytest.raises(selection.KernelRefused) as refused:
+                jax.eval_shape(transposed, rows, cotangent)
+    if derived:
+        grouped = [(route.kernel, route.refusal) for route in taken
+                   if route.choice is generation.Choice.GROUPED_MATMUL]
+        assert grouped and all(kernel == "xla" and refusal is not None
+                               and (refusal.code, refusal.kind) == ("direction", "handoff")
+                               for kernel, refusal in grouped), grouped
+    else:
+        assert refused.value.first.code == "placement", refused.value.first
+
+
+def test_a_transposed_product_rime_does_not_take_named_onto_rime_refuses_asked_and_hands_off_derived():
+    """A bf16 transposed product (`kernels.gemm.gemm_t`) into fp32 at 'highest' traced for an H100: its sums
+    promoted apart (`product.promoted`), which Rime's GEMMs do not take (`grouped_matmul._rime_unfit`). Named
+    onto Rime, asked for of its own it is a primal's and raises Rime's refusal; a reverse pass's
+    (`derived`) is the ordinary derivative product's, XLA's, its route holding the hand-off."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.nn.kernels import selection
+    from dew.nn.kernels.gemm import gemm_t
+
+    rows = jax.ShapeDtypeStruct((256, 64), jnp.bfloat16)
+    cotangent = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+
+    def transposed(rows, cotangent, *, derived):
+        return gemm_t(rows, cotangent, None, out_dtype=jnp.float32, derived=derived)
+
+    with (generation.assumed("sm90"), jax.default_matmul_precision("highest"),
+          generation.chosen(grouped_matmul="rime")):
+        with pytest.raises(selection.KernelRefused) as refused:
+            jax.eval_shape(functools.partial(transposed, derived=False), rows, cotangent)
+        with generation.routes() as taken:
+            jax.eval_shape(functools.partial(transposed, derived=True), rows, cotangent)
+    assert refused.value.first.code == "rime", refused.value.first
+    grouped = [(route.kernel, route.refusal) for route in taken
+               if route.choice is generation.Choice.GROUPED_MATMUL]
+    assert grouped and all(kernel == "xla" and refusal is not None
+                           and (refusal.code, refusal.kind) == ("direction", "handoff")
                            for kernel, refusal in grouped), grouped

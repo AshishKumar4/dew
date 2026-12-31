@@ -598,6 +598,58 @@ def test_a_bridged_loop_trains_its_gate_and_refinement_and_holds_its_calibrated_
     assert trained == {"gate_logit", "adapter_b"}, trained
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_gathered_bridged_loop_on_fsdp_batches_gathers_and_reshards_constants():
+    """`Loop(gathered=True)` with `ResidualReads(bridge_init=...)` on `MeshSpec(fsdp=2)` moves `constants`
+    (`LoopBridge` calibration) onto the Explicit mesh alongside batched `gathered_over_many` parameter gathers
+    and matches ungathered forward and backward numerically."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.sharding import boxed, boxed_axes, tracing
+    from dew.training import Layout, MeshSpec
+    from dew.training.execution import on_mesh
+
+    rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
+    plain = decoder(Loop(3, step_norm=False, rule=rule, gathered=False))
+    gathered = decoder(Loop(3, step_norm=False, rule=rule, gathered=True))
+    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
+    tokens = ids(rows=2, length=8)
+    axes = boxed_axes(jax.eval_shape(plain.init, jax.random.key(0), tokens))
+    variables = jax.jit(plain.init)(jax.random.key(0), tokens)
+    placed_tokens = jax.device_put(tokens, NamedSharding(mesh, PartitionSpec("fsdp", None)))
+    placed_vars = jax.tree.map(
+        lambda x: jax.device_put(x, NamedSharding(mesh, PartitionSpec())) if isinstance(x, jax.Array) else x,
+        nn.unbox(variables),
+    )
+
+    def run(model):
+        def loss(params):
+            out = model.apply({**placed_vars, "params": params}, placed_tokens, train=True)
+            return jnp.sum(out.astype(jnp.float32))
+
+        with (on_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
+              tracing(layout, DEFAULT_RULES, 1, {}, boxed(axes))):
+            traced = jax.jit(jax.value_and_grad(loss)).trace(placed_vars["params"])
+            val, grads = traced.lower().compile()(placed_vars["params"])
+            return val, grads, traced.jaxpr
+
+    ref_val, ref_grads, _ = run(plain)
+    got_val, got_grads, got_jaxpr = run(gathered)
+    assert_fp32_reduction_bound(np.asarray([[got_val]], np.float32), np.asarray([[ref_val]], np.float64),
+                                np.abs(np.asarray([[ref_val]], np.float64)) + 1.0, terms=64)
+    for got_leaf, ref_leaf in zip(jax.tree.leaves(got_grads["loop_bridge"]),
+                                  jax.tree.leaves(ref_grads["loop_bridge"]), strict=True):
+        ref_arr = np.asarray(ref_leaf, np.float64).reshape(-1, 1)
+        got_arr = np.asarray(got_leaf, np.float32).reshape(-1, 1)
+        assert_fp32_reduction_bound(got_arr, ref_arr, np.abs(ref_arr) + 1.0, terms=64)
+    shard_maps = [eqn for eqn in got_jaxpr.jaxpr.eqns if eqn.primitive.name == "shard_map"]
+    # Batched `gathered_over_many` emits one shared gather `shard_map` instead of one per parameter leaf.
+    assert len(shard_maps) < 10, len(shard_maps)
+
+
 def test_a_bridged_loop_rebound_over_a_loaded_source_draws_its_calibration_among_its_constants():
     """A loaded decoder holding no bridge rebound onto one gaining a bridged loop (`Pretrained.with_model`)
     draws the bridge's parameters, named fresh, and its calibration among its constants (`constants`, the

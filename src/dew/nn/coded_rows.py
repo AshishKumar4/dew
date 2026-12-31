@@ -32,7 +32,7 @@ from dew.nn.fake_quant import (
     fp8_rows_fit_bf16,
 )
 from dew.nn.kernels import bits
-from dew.nn.kernels.product import SCALE_DEPTH
+from dew.nn.kernels.product import SCALE_DEPTH, packed_declared
 from dew.nn.precision import SumsNarrow, SumsWide, as_summed, asks_bf16, at_least_fp32, float32_dot_general
 
 if TYPE_CHECKING:
@@ -207,18 +207,21 @@ def _to_steps(x: jax.Array) -> jax.Array:
 
 def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: jax.Array, *,
                      table: jax.Array | None = None, first: jax.Array | None = None,
-                     out_dtype: Dtype | None = None) -> jax.Array:
+                     out_dtype: Dtype | None = None, precision: PrecisionLike = None) -> jax.Array:
     """Each group's rows of `x` `[tokens, depth]`, rounded to `rows` (`fp8_row_codes`), those `table` names
     where given, times its matrix of `bank` `[bank, depth, width]` from the matrix `first` on: codes by codes,
     each 128-deep step's fp32 sum times its row's and its column's scale, rounded once to `out_dtype`, `x`'s
     where none is given (`gemm.blockwise_fp8_product`), as vLLM multiplies an FP8 release. Its derivative
     passes the rows' rounding straight through, `x`'s own product in `x`'s dtype, and the bank, a checkpoint's
     codes, has none. Each is its own to run, whatever a quantization provider over other layers takes of the
-    call (`unintercepted`); a rule over the bank's own layer its caller refuses (`dense.refuse_rule`)."""
+    call (`unintercepted`); a rule over the bank's own layer its caller refuses (`dense.refuse_rule`). A
+    `precision` declaring another arithmetic (a dot algorithm stated, `product.packed_declared`) its selector
+    resolves (`gemm.BLOCKWISE_FP8`), forward and back."""
     held = bank.admitted()
     # A bank read on the host holds NumPy arrays, which a loop over its steps cannot index.
     planes = jnp.asarray(held.codes), jnp.asarray(held.scales)
-    return _FP8_BANK_PRODUCT(x, rows, planes, group_sizes, table, first, jnp.dtype(out_dtype or x.dtype))
+    return _FP8_BANK_PRODUCT(x, rows, planes, group_sizes, table, first, jnp.dtype(out_dtype or x.dtype),
+                             precision)
 
 
 def fp8_share(x: jax.Array, form: str, compute: Dtype, bank: Fp8Bank, axes: tuple[str, ...]
@@ -279,13 +282,14 @@ def _steps_from(plane: jax.Array, first: jax.Array, steps: int, *, axis: int) ->
 
 
 def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str | None, ...] | None, *,
-                       out_dtype: Dtype) -> jax.Array:
+                       out_dtype: Dtype, precision: PrecisionLike = None) -> jax.Array:
     """`x` `[..., depth]`, rounded to `form`'s rows, times the one `matrix` of an FP8 release's Linear, its
     logical `axes` `[depth, width]` where it declares them (`fp8_bank_product`), in `out_dtype`. Under a mesh
     each device multiplies the rows it holds by its share of the matrix, their fp32 sums added over a split
     depth before their one rounding, as the parts of the rows' gradient are over a split width. An axis that
     splits the depth and the rows both hands each device every row's share of the depth and scatters their
-    sums back to the rows it held. A split may cut a block (`fp8_share`)."""
+    sums back to the rows it held. A split may cut a block (`fp8_share`). Its products are those the layer's
+    `precision` declares (`fp8_bank_product`)."""
     from dew.mesh import mesh_axes, spec_axes, spec_partitions
     from dew.nn.expert_shares import block_shares, summed_shares
     from dew.nn.precision import widened
@@ -296,7 +300,8 @@ def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str
 
     def product(x: jax.Array, bank: Fp8Bank, over: tuple[str, ...], out_dtype: Dtype) -> jax.Array:
         rows, codes, bank = fp8_share(x.reshape(-1, x.shape[-1]), form, compute, bank, over)
-        out = fp8_bank_product(rows, codes, bank, jnp.full((1,), len(rows), jnp.int32), out_dtype=out_dtype)
+        out = fp8_bank_product(rows, codes, bank, jnp.full((1,), len(rows), jnp.int32), out_dtype=out_dtype,
+                               precision=precision)
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
     shares = block_shares(bank, (None, *(axes or (None, None))), SCALE_DEPTH)
@@ -327,7 +332,8 @@ def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str
 
 
 def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Array], group_sizes: jax.Array,
-                    table: jax.Array | None, first: jax.Array | None, out_dtype: jnp.dtype) -> jax.Array:
+                    table: jax.Array | None, first: jax.Array | None, out_dtype: jnp.dtype,
+                    precision: PrecisionLike) -> jax.Array:
     from dew.nn.kernels import gemm
     from dew.nn.sharding import launched_whole
 
@@ -335,11 +341,11 @@ def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Ar
     codes, scales = planes
     return unintercepted(gemm.blockwise_fp8_product)(
         rows.codes, _to_steps(codes), group_sizes, rows.scales, scales, out_dtype=out_dtype, gather=table,
-        first=first, whole=launched_whole(rows, planes, group_sizes, table))
+        first=first, whole=launched_whole(rows, planes, group_sizes, table), precision=precision)
 
 
-def _fp8_bank_tangent(out_dtype: jnp.dtype, primals: tuple, tangents: tuple, value: jax.Array) -> jax.Array:
-    del out_dtype
+def _fp8_bank_tangent(out_dtype: jnp.dtype, precision: PrecisionLike, primals: tuple, tangents: tuple,
+                      value: jax.Array) -> jax.Array:
     from dew.nn.kernels.formats import Fp8Bank
     from dew.nn.kernels.xla_products import xla_ragged_dot
 
@@ -349,13 +355,17 @@ def _fp8_bank_tangent(out_dtype: jnp.dtype, primals: tuple, tangents: tuple, val
     codes, scales = planes
     held = Fp8Bank(jax.lax.stop_gradient(codes), jax.lax.stop_gradient(scales))
     matrices = held.decoded(at_least_fp32(x.dtype))
-    moved = tangents[0] if table is None else tangents[0][table]
-    return unintercepted(xla_ragged_dot)(moved.astype(matrices.dtype), matrices, group_sizes,
+    # Widened before they are read, so a token's routes add their cotangents wide and round once; under the
+    # product's declaration where it states another arithmetic than the codes' (`product.packed_declared`).
+    moved = tangents[0].astype(matrices.dtype)
+    declared = packed_declared(precision, out_dtype) is not None
+    return unintercepted(xla_ragged_dot)(moved if table is None else moved[table], matrices, group_sizes,
+                                         precision=precision if declared else None,
                                          preferred_element_type=matrices.dtype).astype(value.dtype)
 
 
 _FP8_BANK_PRODUCT = contracted("test_an_fp8_banks_product_holds_every_order")(
-    surrogate(_fp8_bank_value, _fp8_bank_tangent, nondiff_argnums=(6,)))
+    surrogate(_fp8_bank_value, _fp8_bank_tangent, nondiff_argnums=(6, 7)))
 
 
 class RoundedRows:

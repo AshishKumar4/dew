@@ -1133,9 +1133,10 @@ _REACHED = {jnp.einsum: ("einsum", "dot_general"), jnp.dot: ("dot", "dot_general
 `dot_general` (which every other contraction calls through)."""
 
 
-def _quantized(function: Callable) -> bool:
+def quantized(function: Callable) -> bool:
     """Whether Qwix quantizes the contraction `function` at the module calling it: a rule of its matching an
-    op the contraction reaches where it intercepts (`qwix_rule`). Qwix owns the products it quantizes; a
+    op the contraction reaches where it intercepts (`qwix_rule`). Qwix owns the products it quantizes, their
+    derivatives its own (a stated reverse around one would multiply the float operands it never read); a
     contraction no rule matches stays float, and Dew's sums govern it, so a quantized model's kept-in-float
     parts compute as the unquantized model's."""
     return any(qwix_rule(op) is not None for op in _REACHED.get(function, ("dot_general",)))
@@ -1145,12 +1146,12 @@ def _contraction(product: Callable, preferred_element_type) -> tuple | None:
     """`product` as a key of one of JAX's contractions (`CONTRACTIONS`, each as JAX defines it), bound through
     plain `functools.partial`s around it (a subclass may call it otherwise) to arguments with no array among
     them, with the dtype it is asked for: the contraction, the arguments' tree and their leaves; None for any
-    other product, and for one Qwix quantizes (`_quantized`), whose product is its own."""
+    other product, and for one Qwix quantizes (`quantized`), whose product is its own."""
     function, arguments, keywords = product, (), {}
     while isinstance(function, functools.partial) and type(function) is functools.partial:
         arguments, keywords = function.args + arguments, {**function.keywords, **keywords}
         function = function.func
-    if not any(function is contraction for contraction in CONTRACTIONS) or _quantized(function):
+    if not any(function is contraction for contraction in CONTRACTIONS) or quantized(function):
         return None
     leaves, tree = jax.tree.flatten((arguments, keywords, preferred_element_type))
     if not all(isinstance(leaf, Hashable) and not isinstance(leaf, jax.Array | np.ndarray)
@@ -2192,6 +2193,15 @@ class _HeadDotGeneral:
             return bf16_dot_general, bf16_logits
         wide = unrounded_head(self.dtype, self.asked, narrow=True)
         return dataclasses.replace(self, dtype=wide), as_summed
+
+
+def plainly_summed(product: Callable[..., jax.Array] | None) -> bool:
+    """Whether a Linear's `product` (its `dot_general`, None for the layer's plain one) makes no more of its
+    operands' sums than its precision and its rounding say, so a launch over a release's codes may form them
+    in its place: Dew's own, and JAX's. A caller's own `SumsWide` states its sums, and may make anything of
+    them."""
+    return product in (None, jax.lax.dot_general, float32_dot_general) or isinstance(
+        product, (_Fp32Result, _HeadDotGeneral))
 
 
 def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None) -> _HeadDotGeneral:
