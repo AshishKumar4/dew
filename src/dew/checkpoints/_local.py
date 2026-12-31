@@ -317,7 +317,9 @@ def _stood(directory: str, moving: bool) -> tuple[tuple[int, int], _Hold] | None
     held = _HOLDS.held
     try:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
+        # No directory stands there, nor one a file holds the place of, which a read lists as holding no
+        # save (row 21655: a file where a process's local directory goes ended the pool at its resume).
         if moving:
             raise
         return None
@@ -426,19 +428,10 @@ def held(checkpoints: Checkpoints) -> Held:
     def own() -> JSON:
         # Listed only where the directory stood as its read took the lock: one made after, by a first
         # publication, the read lists as empty, never unlocked (row 21556: a save published there was listed
-        # with no lock held, and moved before its read). One its storage fails to list (a file where the
-        # directory goes, an I/O error) holds no save the pool reads, said, each local save there failing
-        # in turn and skipped (row 21655: the listing's failure ended the pool at its resume).
-        try:
-            with interrupts_held_but() as let, standing(checkpoints) as stands:
-                if stands:
-                    let(found)
-        except OSError as unread:
-            _log.warning("the local checkpoints in %s could not be listed (%s), and none there is read", root,
-                         repr(unread))
-            places.clear()
-            marked.clear()
-            strays.clear()
+        # with no lock held, and moved before its read).
+        with interrupts_held_but() as let, standing(checkpoints) as stands:
+            if stands:
+                let(found)
         saves = {name: [json_value([*copy], "a local save") for copy, place in places.items()
                         if name == "held" or (name == "aside" and place != str(root))
                         or (name == "agreed" and copy in marked)] for name in ("held", "aside", "agreed")}
