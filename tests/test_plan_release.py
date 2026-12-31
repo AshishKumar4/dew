@@ -2,8 +2,10 @@
 against each rung's miss (`dew.training.planning.FitSearch.searched`, `Parting`, row 12463)."""
 
 import dataclasses
+import threading
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from test_plan import LONG_BATCH, free_until_placed, needs, one_device
 
@@ -136,3 +138,133 @@ def test_a_copy_release_is_asked_where_every_process_assents_to_one_split():
     assert covers([(2, 10)], [2]) and covers([(2, -5)], [2])
     assert not covers([(2, -5), (4, -20)], [4])
     assert not covers([(2, None)], [2]) and not covers([(2, -9)], [2])
+
+
+def _beside_start_case(compiling_after: tuple[bool, bool], cached: tuple[bool, bool], *,
+                       deferred: bool = False, deviceless: bool = False,
+                       has_remat: bool = True, deferrable: bool = True) -> tuple[list[int], int, bool]:
+    """Run two-rank `FitSearch.beside_start` under controlled completion, cache, deferral, and remat."""
+    from dew.nn.kernels import compiling, generation
+    from dew.training.candidate import ExecutableKey
+    from dew.training.contest import Contests
+    from dew.training.ladder import Beside, Rung
+    from dew.training.memory import CodeBounded
+    from dew.training.planning import FitSearch
+
+    @dataclasses.dataclass
+    class _StubCandidate:
+        program: object
+        lowered: object
+
+    low_cpu = jax.jit(lambda a: a + 1.0).lower(jax.ShapeDtypeStruct((4,), jnp.float32))
+    compiled_cpu = low_cpu.compile()
+    exec_key = ExecutableKey("exec-key", "", ())
+    lock, round_values, round_count = threading.Lock(), [], [0]
+    submitted: list[int] = []
+    kept_lowering: list[bool] = []
+    errors: list[BaseException] = []
+
+    def make_gather(rank: int):
+        seen_round = [0]
+
+        def gather(value):
+            with lock:
+                step = seen_round[0]
+                seen_round[0] += 1
+                while len(round_values) <= step:
+                    round_values.append([{}, threading.Event()])
+                slot, done = round_values[step]
+                slot[rank] = value
+                if len(slot) == 2:
+                    round_count[0] = max(round_count[0], step + 1)
+                    done.set()
+            assert done.wait(5), f"gather deadlock on rank {rank} round {step}"
+            return [slot[0], slot[1]]
+
+        return gather
+
+    gpu_mesh = jax.sharding.Mesh(np.array([generation.compile_only_gpus("sm103")[0]]), ("data",))
+    stub_rung = Rung((), None, fused=False, xla_defaults=False, narrow=False)
+
+    class _Search(FitSearch):
+        def __init__(self, rank: int, pf: compiling.Prefetch[tuple[int, str]]):
+            self._rank = rank
+            self.ahead = None
+            self.mesh = gpu_mesh
+            self.contests = Contests(deferred=deferred)
+            self.lowered = {}
+            self.kernels = {}
+            self.executables = CodeBounded()
+            self.beside = Beside()
+            self.beside.workers = 2
+            self.beside.prefetch = pf
+            self.gather = make_gather(rank)
+
+        @property
+        def timed(self) -> bool:
+            return not deviceless
+
+        def rung(self) -> str:
+            return "stub-rung"
+
+        def rung_now(self) -> Rung:
+            return stub_rung
+
+        def recomputing(self, _start: Rung, _narrow: bool, _ns_group: int | None) -> list[Rung]:
+            return [stub_rung] if has_remat else []
+
+        def compiled_options(self, _candidate):
+            return None
+
+        def compiled_key(self, _lowered, _options) -> ExecutableKey:
+            return exec_key
+
+        def lowered_here(self, split: int, *, companions: bool = True):
+            del companions
+            self.lowered[(split, self.rung())] = _StubCandidate(low_cpu, low_cpu)
+
+    def worker(rank: int) -> None:
+        try:
+            with compiling.Prefetch[tuple[int, str]](
+                2, compile_one=lambda _l, _o: (submitted.append(rank),
+                                               compiling.Attempt(compiled_cpu))[1],
+            ) as pf:
+                search = _Search(rank, pf)
+                if cached[rank]:
+                    search.executables.hold(exec_key, compiled_cpu, 0)
+                calls = [0]
+
+                def is_compiling() -> bool:
+                    calls[0] += 1
+                    return True if calls[0] == 1 else compiling_after[rank]
+
+                search.beside_start([1, 2], 0, is_compiling, deferrable=deferrable)
+                kept_lowering.append((2, "stub-rung") in search.lowered
+                                     and "compiled_beside" not in search.kernels)
+                pf.take((2, "stub-rung"), low_cpu, None)
+        except BaseException as failure:
+            errors.append(failure)
+
+    threads = [threading.Thread(target=worker, args=(rank,)) for rank in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert not errors, errors
+    return sorted(submitted), round_count[0], all(kept_lowering)
+
+
+def test_beside_start_asymmetric_completion_and_cache_vote():
+    """Real `FitSearch.beside_start` never invokes collective `_taken` inside a rank-local short-circuit:
+    asymmetric completion, asymmetric/symmetric cache votes, and attached-GPU deferred contests (suppressing
+    finer compile only when the active walk can defer the split and `recomputing` has a remat alternative,
+    keeping explicit-remat and non-deferring `prospective` forecast overlap intact)."""
+    assert _beside_start_case((False, True), (False, False))[:2] == ([], 2)
+    assert _beside_start_case((True, True), (True, False))[:2] == ([0, 1], 2)
+    assert _beside_start_case((True, True), (True, True))[:2] == ([], 2)
+    assert _beside_start_case((True, True), (False, False), deferred=True, deviceless=False) == ([], 2, True)
+    assert _beside_start_case((True, True), (False, False), deferred=True, deviceless=False,
+                              deferrable=False)[:2] == ([0, 1], 2)
+    assert _beside_start_case((True, True), (False, False), deferred=True, deviceless=False,
+                              has_remat=False)[:2] == ([0, 1], 2)
+    assert _beside_start_case((True, True), (False, False), deferred=True, deviceless=True)[:2] == ([0, 1], 2)

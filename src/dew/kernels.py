@@ -46,7 +46,7 @@ class Kernels:
     diagonal_scan: Literal['rime', 'xla'] | None = None
     gate_up: Literal['apart', 'joined'] | None = None
     gated_delta_rule: Literal['fla', 'rime', 'tpu', 'xla'] | None = None
-    gated_mlp: Literal['apart', 'fused'] | None = None
+    gated_mlp: Literal['adapted_fused', 'apart', 'fused'] | None = None
     # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
     gated_read: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     gemm_epilogue: Literal['fused', 'xla'] | None = None

@@ -1322,7 +1322,9 @@ class _Branch:
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None
         # The dtype the layer promotes its operands and bias to, and the adapter its factors (`_low_rank`).
         dtype = jnp.dtype(canonicalize_dtype(x, kernel, a, b, bias, dtype=module.dtype))
-        case = low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype, launched_whole(x, kernel, a, b, bias))
+        whole = launched_whole(x, kernel, a, b, bias)
+        col_sharded = not whole and low_rank.column_sharding(x, kernel, a, b, bias) is not None
+        case = low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype, whole, column_sharded=col_sharded)
         if selection.select(low_rank.LOW_RANK, case).kernel != "fused":
             return None
         kernel, bias, a, b = fetched((kernel, bias, a, b))

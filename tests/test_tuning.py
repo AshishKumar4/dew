@@ -677,6 +677,9 @@ def test_clock_reader_resolves_pci_bus_via_devices_gpu_place():
         assert reader is not None and reader() == 1830 and seen_bus == [b"0000:12:00.0"], (platform, seen_bus)
         assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=lambda _: None) is None
         assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=failing_place) is None
+    compile_only_rime = generation.compile_only_gpus("sm103", platform="rime_cuda")[0]
+    assert tuning_run._clock_reader(
+        compile_only_rime, nvml=_FakeNvml(), place_of=lambda o: f"0000:1{o}:00.0") is None
 
 
 B300 = "NVIDIA B300 SXM6 AC"
@@ -927,6 +930,12 @@ def test_a_node_is_probed_once_and_an_idle_clock_never_scales_it(shipped, tmp_pa
         b300_sku = rime_facts.sku_for_device(B300, pinned_only=True)
         assert b300_sku is not None
         assert silicon_cal._should_run_oracle(b300_sku, env_sh.parent, "auto") is False
+        # Compile-only `rime_cuda` targets are deviceless: never probe them or suppress off-GPU oracle.
+        compile_only_rime = generation.compile_only_gpus("sm103", platform="rime_cuda")[0]
+        assert silicon_cal.probe_node_silicon(compile_only_rime, force=True, use_cache=False) is None
+        assert silicon_cal.device_bus_id(compile_only_rime) is None
+        mp.setattr(jax_backend, "get_default_device", lambda: compile_only_rime)
+        assert silicon_cal._should_run_oracle(b300_sku, env_sh.parent, "auto") is True
 
 
 def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():
@@ -2382,115 +2391,3 @@ def test_a_collective_compile_a_step_waits_on_is_the_steps_on_every_rank():
             thread.join(5)
     assert all(slots._active() == 0 for slots in one_each)
     _check_tentative_kind_split_and_promotion()
-
-
-def test_beside_start_asymmetric_completion_and_cache_vote():
-    """Real `FitSearch.beside_start` never invokes collective `_taken` inside a rank-local short-circuit:
-    asymmetric compile completion during `beside.hold` completes cleanly with matched gather rounds and no
-    submission, asymmetric local cache hits agree to submit together, and symmetric cache hits skip submit."""
-    import dataclasses
-
-    from dew.nn.kernels import compiling
-    from dew.training.candidate import ExecutableKey
-    from dew.training.ladder import Beside
-    from dew.training.memory import CodeBounded
-    from dew.training.planning import FitSearch
-
-    @dataclasses.dataclass
-    class _StubCandidate:
-        program: object
-        lowered: object
-
-    low_cpu = jax.jit(lambda a: a + 1.0).lower(jax.ShapeDtypeStruct((4,), jnp.float32))
-    compiled_cpu = low_cpu.compile()
-    exec_key = ExecutableKey("exec-key", "", ())
-    lock, round_values = threading.Lock(), []
-    round_count = [0]
-
-    def make_gather(rank: int):
-        seen_round = [0]
-
-        def gather(value):
-            with lock:
-                step = seen_round[0]
-                seen_round[0] += 1
-                while len(round_values) <= step:
-                    round_values.append([{}, threading.Event()])
-                slot, done = round_values[step]
-                slot[rank] = value
-                if len(slot) == 2:
-                    round_count[0] = max(round_count[0], step + 1)
-                    done.set()
-            assert done.wait(5), f"gather deadlock on rank {rank} round {step}"
-            return [slot[0], slot[1]]
-
-        return gather
-
-    def run_case(compiling_after: tuple[bool, bool], cached: tuple[bool, bool]) -> tuple[list[int], int]:
-        round_values.clear()
-        round_count[0] = 0
-        submitted: list[int] = []
-        errors: list[BaseException] = []
-
-        class _Search(FitSearch):
-            def __init__(self, rank: int, pf: compiling.Prefetch[tuple[int, str]]):
-                self._rank = rank
-                self.ahead = None
-                self.lowered = {}
-                self.kernels = {}
-                self.executables = CodeBounded()
-                self.beside = Beside()
-                self.beside.workers = 2
-                self.beside.prefetch = pf
-                self.gather = make_gather(rank)
-
-            def rung(self) -> str:
-                return "stub-rung"
-
-            def compiled_options(self, _candidate):
-                return None
-
-            def compiled_key(self, _lowered, _options) -> ExecutableKey:
-                return exec_key
-
-            def lowered_here(self, split: int, *, companions: bool = True):
-                del companions
-                self.lowered[(split, self.rung())] = _StubCandidate(low_cpu, low_cpu)
-
-        def worker(rank: int) -> None:
-            try:
-                with compiling.Prefetch[tuple[int, str]](
-                    2, compile_one=lambda _l, _o: (submitted.append(rank),
-                                                   compiling.Attempt(compiled_cpu))[1],
-                ) as pf:
-                    search = _Search(rank, pf)
-                    if cached[rank]:
-                        search.executables.hold(exec_key, compiled_cpu, 0)
-                    calls = [0]
-
-                    def is_compiling() -> bool:
-                        calls[0] += 1
-                        return True if calls[0] == 1 else compiling_after[rank]
-
-                    search.beside_start([1, 2], 0, is_compiling)
-                    pf.take((2, "stub-rung"), low_cpu, None)
-            except BaseException as failure:
-                errors.append(failure)
-
-        threads = [threading.Thread(target=worker, args=(rank,)) for rank in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(10)
-        assert not errors, errors
-        return sorted(submitted), round_count[0]
-
-    # 1. Rank 0 finishes compiling during `_hold_lowered` while Rank 1 still compiles: no stall, no submit.
-    sub_asym_done, rounds_asym_done = run_case((False, True), (False, False))
-    assert sub_asym_done == [] and rounds_asym_done == 2
-    # 2. Both still compiling, Rank 0 cached locally while Rank 1 missed: both agree to submit together.
-    sub_asym_cache, rounds_asym_cache = run_case((True, True), (True, False))
-    assert sub_asym_cache == [0, 1] and rounds_asym_cache == 2
-    # 3. Both still compiling and both already hold the executable: neither submits.
-    sub_both_cached, rounds_both_cached = run_case((True, True), (True, True))
-    assert sub_both_cached == [] and rounds_both_cached == 2

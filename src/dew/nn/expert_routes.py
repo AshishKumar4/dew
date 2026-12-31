@@ -27,7 +27,7 @@ from .derivatives import Realization, Statement, bind
 from .kernels import formats
 from .kernels.combined import Combined, summed_routes, weighted
 from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
-from .precision import at_least_fp32, widened
+from .precision import at_least_fp32, rounded_operand, widened
 from .sharding import checked, explicit_placement, mapped_part, spec_partitions, varying, with_partitions
 
 
@@ -343,7 +343,13 @@ _slot_summed = bind(Statement("test_an_exchanges_slot_sums_hold_every_order", me
                     Realization(_slot_sums_value, pulled=_slot_sums_pulled))
 
 
-class Gathered(NamedTuple):
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=("tokens", "rows", "slots", "scales", "by_token", "weights"),
+    meta_fields=("token_dtype",),
+)
+@dataclasses.dataclass(frozen=True)
+class Gathered:
     """Expert-sorted rows read where they lie: row `i` is `tokens[rows[i]]`, slot `slots[i]`, times
     `scales[i]` where a dispatch scales its input (Llama 4's `scale_inputs`: each slot's routing weight)
     (`_sorted_locally`'s slots, for a project that takes them: `expert_dispatch`'s `gathered_project`). The
@@ -357,7 +363,8 @@ class Gathered(NamedTuple):
     token's rows (the gather's inverse), where the dispatch states it: the rows' cotangent read at them and
     summed back into each token wide (`gemm.gemm`'s `gathered`, `routed.routes_summed`), no scatter of its
     routes' rows into it (row 16705). `weights` are the rows' routing weights where the projection takes them
-    into its hidden rows (`WeighsHidden`)."""
+    into its hidden rows (`WeighsHidden`). `token_dtype`, when set, records the original narrow token dtype
+    after `expert_shares._widened` widens `tokens` for fp32 gradient reduction across shards."""
 
     tokens: jax.Array
     rows: jax.Array
@@ -365,6 +372,10 @@ class Gathered(NamedTuple):
     scales: jax.Array | None = None
     by_token: jax.Array | None = None
     weights: jax.Array | None = None
+    token_dtype: jnp.dtype | None = None
+
+    def _replace(self, **changes) -> "Gathered":
+        return dataclasses.replace(self, **changes)
 
 
 @runtime_checkable
@@ -393,13 +404,19 @@ def weighed_by(project: Callable, weights: jax.Array) -> tuple[jax.Array | None,
 
 
 def gathered(x: jax.Array | Gathered) -> jax.Array:
-    """`x`'s rows, gathered where they are `Gathered`, each times its scale in the tokens' dtype."""
+    """`x`'s rows, gathered where they are `Gathered`, each times its scale rounded in the original token
+    dtype (preserving straight-through fp32 gradients when widened for sharded reduction)."""
     if not isinstance(x, Gathered):
         return x
     # Rows stating each token's routes (`Gathered.by_token`) gathered with their reverse (`_routes`): no
     # scatter of the rows' cotangent into the tokens.
     rows = x.tokens[x.rows] if x.by_token is None else _routes(x.tokens, x.rows, x.by_token)
-    return rows if x.scales is None else rows * x.scales[:, None].astype(rows.dtype)
+    if x.scales is None:
+        return rows
+    orig_dt = jnp.dtype(rows.dtype) if x.token_dtype is None else x.token_dtype
+    scales = x.scales if jnp.can_cast(x.scales.dtype, orig_dt) else rounded_operand(x.scales, orig_dt)
+    scaled = rows * scales[:, None].astype(rows.dtype)
+    return scaled if jnp.can_cast(scaled.dtype, orig_dt) else rounded_operand(scaled, orig_dt)
 
 
 def _whole_rows(x: jax.Array | Gathered | formats.MxFp8, compute: Dtype) -> jax.Array:
@@ -418,7 +435,7 @@ def _rows_at(x: jax.Array | Gathered | formats.MxFp8, order: jax.Array, slots: j
         return Gathered(x, order, slots, by_token=placed[:, None])
     return Gathered(x.tokens, x.rows[order], slots, None if x.scales is None else x.scales[order],
                     None if x.by_token is None else placed[x.by_token],
-                    None if x.weights is None else x.weights[order])
+                    None if x.weights is None else x.weights[order], token_dtype=x.token_dtype)
 
 
 def expert_axes(experts: int, mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None

@@ -577,8 +577,9 @@ def _clock_reader(device, *, nvml=None,
     PCI bus `_devices.gpu_place` reports for its ordinal (under `CUDA_VISIBLE_DEVICES`, where NVML's own
     index counts every GPU); None where no NVML or driver loads here, or either places the GPU nowhere."""
     from dew import _devices
+    from dew.nn.kernels import silicon_cal
 
-    if not _devices.is_gpu(device.platform):
+    if not silicon_cal.attached_gpu(device):
         return None
     nvml = _nvml() if nvml is None else nvml
     if nvml is None:
