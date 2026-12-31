@@ -1,5 +1,5 @@
-"""Rime's attention surface (`dew._rime.composites.attention_surface`) as XLA runs its decomposition, the
-meaning Rime's launch holds to, against float64, forward and backward."""
+"""Rime's attention surface (`dew._rime.composites.attention.attention_surface`) as XLA runs its
+decomposition, the meaning Rime's launch holds to, against float64, forward and backward."""
 
 import math
 from typing import NamedTuple
@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 from reference_error import assert_rows_near
 
-from dew._rime import composites
+from dew._rime.composites import attention as rime_attention
 
 
 def _surface_f64(q, k, v, *, scale, mask, seen=None, sinks=None, bias=None, fill=None, drop=None):
@@ -61,8 +61,8 @@ def _drawn_spans(rng: np.random.Generator, batch: int, queries: int, keys: int):
     padded[..., :keys] = bits
     packed = (padded.reshape(batch, queries, words, 32).astype(np.int64) << np.arange(32)).sum(-1)
     packed = packed.astype(np.uint32).view(np.int32).transpose(0, 2, 1)
-    spans = composites.Spans(*(jnp.asarray(each, jnp.int32) for each in (start, end, query_ids, key_ids)),
-                             bits=jnp.asarray(packed))
+    spans = rime_attention.Spans(*(jnp.asarray(each, jnp.int32) for each in (start, end, query_ids, key_ids)),
+                                 bits=jnp.asarray(packed))
     return spans, seen
 
 
@@ -75,23 +75,23 @@ class _SurfaceCall(NamedTuple):
     k: np.ndarray
     v: np.ndarray
     sinks: np.ndarray
-    spans: composites.Spans
+    spans: rime_attention.Spans
     seen: np.ndarray
     scale: float
     dout: jax.Array
     dlse: jax.Array
 
     def __call__(self, *operands, **given):
-        return composites.attention_surface(*map(jnp.asarray, operands), scale=self.scale, **given)
+        return rime_attention.attention_surface(*map(jnp.asarray, operands), scale=self.scale, **given)
 
     def backward(self, q, k, v, dout, out, lse, tail, *, dlse=None, carried=None, dq_only=False,
                  products=False, **given):
         """The launch's reverse as its caller runs it: `D` from the output, or from its keys' weights where
         `products` (`attention_surface_delta`), then the backward from it; `(gradients, D)`."""
-        (delta,) = composites.attention_surface_delta(q, k, v, dout, out, lse, tail, scale=self.scale,
+        (delta,) = rime_attention.attention_surface_delta(q, k, v, dout, out, lse, tail, scale=self.scale,
                                                      dlse=dlse, carried=carried, products=products, **given)
-        return composites.attention_surface_backward(q, k, v, dout, lse, tail, delta, scale=self.scale,
-                                                     dq_only=dq_only, **given), delta
+        return rime_attention.attention_surface_backward(q, k, v, dout, lse, tail, delta, scale=self.scale,
+                                                         dq_only=dq_only, **given), delta
 
 
 def _surface_call(rng: np.random.Generator) -> _SurfaceCall:
@@ -116,7 +116,7 @@ def _near(got, want, label: str, *, statistics: bool = False) -> None:
     assert_rows_near(got, want, label, scaled=2e-5)
 
 
-def _surface_forward_holds(call: _SurfaceCall) -> composites.Carried:
+def _surface_forward_holds(call: _SurfaceCall) -> rime_attention.Carried:
     """The forward against float64 under spans and with a head's sinks, a query seeing no key its output
     zeros; a call over the later keys started from the earlier keys' state the call over every key, whose
     state it returns."""
@@ -132,7 +132,7 @@ def _surface_forward_holds(call: _SurfaceCall) -> composites.Carried:
     assert not call.seen[0, 0].any() and np.all(np.asarray(call(q, k, v, spans=call.spans)[0])[0, 0] == 0)
     whole, whole_lse, _ = call(q, k, v)
     early, early_lse, _ = call(q, k[:, :half], v[:, :half])
-    carried = composites.Carried(early_lse / composites.attention.LOG2E, jnp.ones_like(early_lse), early)
+    carried = rime_attention.Carried(early_lse / rime_attention.LOG2E, jnp.ones_like(early_lse), early)
     late, late_lse, _ = call(q, k[:, half:], v[:, half:], carried=carried)
     _near(late, whole, "carried output")
     _near(late_lse, whole_lse, "carried log-sum-exp", statistics=True)
@@ -176,8 +176,8 @@ def _surface_bias_holds(call: _SurfaceCall, rng: np.random.Generator) -> None:
              "separable": ((rows_bias, np.broadcast_to(columns_bias, (batch, heads, keys))), None),
              "band": ((band,), origins)}
     for form, (terms, at) in forms.items():
-        bias = composites.Bias(form, tuple(jnp.asarray(term, jnp.float32) for term in terms),
-                               None if at is None else jnp.asarray(at, jnp.int32))
+        bias = rime_attention.Bias(form, tuple(jnp.asarray(term, jnp.float32) for term in terms),
+                                   None if at is None else jnp.asarray(at, jnp.int32))
         added = {"key": lambda t: t[0][:, :, None, :], "dense": lambda t: t[0],
                  "separable": lambda t: t[0][..., :, None] + t[1][..., None, :],
                  "band": lambda t: banded}[form]
@@ -202,8 +202,8 @@ def _surface_dropout_holds(call: _SurfaceCall) -> None:
     log-sum-exp undropped; a cotangent of the log-sum-exp beside the output's pulled back through `D`."""
     q, k, v = call.q, call.k, call.v
     batch, queries, heads = q.shape[:3]
-    dropping = composites.Dropping(0.25, jnp.asarray([7, 11], jnp.uint32), jnp.arange(batch) + 3,
-                                   jnp.arange(heads) + 5, jnp.arange(queries) + 40)
+    dropping = rime_attention.Dropping(0.25, jnp.asarray([7, 11], jnp.uint32), jnp.arange(batch) + 3,
+                                       jnp.arange(heads) + 5, jnp.arange(queries) + 40)
     drop = np.asarray(dropping.weights(queries, jnp.arange(k.shape[1], dtype=jnp.int32)))
     assert 0 < np.mean(drop == 0) < 0.5
     out, lse, tail = call(q, k, v, mask="causal", dropout=dropping)
@@ -218,7 +218,7 @@ def _surface_dropout_holds(call: _SurfaceCall) -> None:
         _near(each, expected, "dropped gradient")
 
 
-def _surface_initial_holds(call: _SurfaceCall, carried: composites.Carried) -> None:
+def _surface_initial_holds(call: _SurfaceCall, carried: rime_attention.Carried) -> None:
     """A call started from sinks or a carried state: the launch's backward from its log-sum-exp, which holds
     their mass, and their own gradients stated outside it from its rows' statistics."""
     half = call.k.shape[1] // 2
@@ -232,7 +232,7 @@ def _surface_initial_holds(call: _SurfaceCall, carried: composites.Carried) -> N
         # A sink's `D` from its keys' weights, as the route forms it (`attention_rime._attend_backward`).
         got, delta = call.backward(q, late_k, late_v, call.dout, out, lse, tail, dlse=call.dlse,
                                    carried=given if named == "carried" else None, products=named == "sinks")
-        stated = composites.initial_gradients(call.dout, delta, lse, tail, **start)
+        stated = rime_attention.initial_gradients(call.dout, delta, lse, tail, **start)
         for each, want in zip((*got, *stated), (*expected[:3], *jax.tree.leaves(expected[3])), strict=True):
             _near(each, want, f"{named} gradient")
 
@@ -254,11 +254,11 @@ def _surface_walk_holds(call: _SurfaceCall) -> None:
 
 
 def test_rimes_attention_surface_holds_its_meaning_forward_and_backward():
-    """`composites.attention_surface` as XLA runs it (its decomposition, the meaning Rime's launch holds to)
-    against float64 (check 1), and its backward against the forward's gradient: a GQA call over bshd operands
-    under a causal mask and each query's two key runs, document ids and packed key bits, its output f32 and
-    its log-sum-exp base 2, a query seeing no key its output zeros and its log-sum-exp minus infinity; with
-    sinks a head, each a logit of no value; a call over a sequence's later keys started from its earlier
+    """`rime_attention.attention_surface` as XLA runs it (its decomposition, the meaning Rime's launch holds
+    to) against float64 (check 1), and its backward against the forward's gradient: a GQA call over bshd
+    operands under a causal mask and each query's two key runs, document ids and packed key bits, its output
+    f32 and its log-sum-exp base 2, a query seeing no key its output zeros and its log-sum-exp minus infinity;
+    with sinks a head, each a logit of no value; a call over a sequence's later keys started from its earlier
     keys' softmax state (`Carried`) the call over every key (`_surface_forward_holds`); the queries' gradient
     alone where asked, the values' in the keys' where they are the keys' leading columns
     (`_surface_backward_holds`); each bias form and a hidden key's fill (`_surface_bias_holds`); dropout at

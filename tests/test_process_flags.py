@@ -260,8 +260,9 @@ def test_a_step_compiled_ahead_on_a_cpu_host_states_the_flags_its_gpu_run_holds(
     from types import SimpleNamespace
 
     from dew._devices import cuda_plugin
+    from dew._xla_flags import computation_flags
     from dew.nn.kernels.generation import built_target
-    from dew.training.ahead import BuildTarget, computation_flags
+    from dew.training.ahead import BuildTarget
 
     py_paths = [str(ROOT / "src")]
     if not cuda_plugin():

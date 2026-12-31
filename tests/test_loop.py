@@ -2358,67 +2358,58 @@ def _steps_as_one_device(case: str, counts: tuple[int | None, ...], *, gathered:
 
 
 def gathered_matrices_move_once(axes: dict[str, int], devices: int, *, seeds: int | None = None) -> None:
-    """A bf16 step over fp32 parameters in a gathered block, a layer of experts reading the keys and values
-    the layer before the block published (row 16568) and a layer of a dense feed-forward, on `devices`
-    devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it gathers each matrix every read
-    of which computes it in bf16 once, in bf16 (each bank, each attention and dense feed-forward kernel), and
-    reduce-scatters its gradient once, in fp32, every pass's partial sum added first, and the router's fp32
-    kernel, which its gate reads in fp32, moves in fp32 (`loop_gathering.read_dtypes`); an exchange reads each
-    device's own experts of the copy. Each step on par with one device's. Its two-GPU flow runs it over NCCL
-    (tests/test_gpu_models.py)."""
+    """In a gathered bf16 loop over fp32 params, exchange-owned expert banks stay in place (0 bank
+    all-gather / reduce-scatter) while attention/dense kernels gather once in bf16 and router moves in fp32;
+    global-dispatched banks still gather once in bf16 and reduce-scatter once in fp32."""
     from dew.telemetry.trace import collective
 
-    # No other array of the model leads with as many rows as a bank's experts, whole or a shard's.
     experts = 16
 
-    def model(wide: bool):
-        # Experts in the looped layers alone, every one chosen, so no near tie routes a token apart in the
-        # arms.
+    def model(wide: bool, *, dispatch: str = "auto"):
         return tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=True), dtype="float64" if wide
-                    else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,)),
-                    kv_shared_layers=(1,))
+                    else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,),
+                                                     dispatch=dispatch), kv_shared_layers=(1,))
 
     stepping = gathered_steps(model, axes, devices, f"a gathered loop's experts over {axes}", seeds=seeds)
     if axes.get("fsdp", 1) == 1:
         return
-    # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered once
-    # to a device's own experts: the expert axis and fsdp together split a bank's experts, fsdp alone where
-    # the mesh has no expert axis (`mesh.DEFAULT_RULES`).
     whole = {(experts, 32, 64), (experts, 64, 32)}
     shard = experts // (axes.get("expert", 1) * axes.get("fsdp", 1))
 
     def banks(moved):
         return [each for each in moved if len(each[1]) == 3 and each[1][0] in (experts, shard)]
 
-    # What the step moves, as it traced it: a bank's shards and a dense kernel's in bf16, its gradient in
-    # fp32, the router's fp32 kernel in fp32. A CPU's compiler moves bf16 in fp32 (its float normalization);
-    # a GPU's moves the traced program's bits, below.
-    traced = [(eq.primitive.name, tuple(out.shape), read.dtype)
-              for eq in equations(stepping._compiled.planned.candidate.traced)
-              if eq.primitive.name in ("all_gather", "reduce_scatter")
-              and isinstance(out := eq.outvars[0].aval, ShapedArray)
-              and isinstance(read := eq.invars[0].aval, ShapedArray)]
-    held = banks(traced)
-    assert all(dtype == (jnp.bfloat16 if name == "all_gather" else jnp.float32)
-               for name, _, dtype in held), held
-    assert sum(name == "all_gather" and shape in whole for name, shape, _ in held) == 3, held
-    assert sum(name == "reduce_scatter" for name, *_ in held) == 3, held
-    router = {dtype for name, shape, dtype in traced if name == "all_gather" and shape == (32, experts)}
-    assert router == {jnp.dtype(jnp.float32)}, traced
-    # Every other matrix the block reads, its layers' attention kernels and the dense layer's feed-forward
-    # (`[32, 64]` gate and up, `[64, 32]` down), in bf16; the layer before the block, which the step reads
-    # where it lies, the partitioner's to gather.
-    narrow = {shape for name, shape, dtype in traced
-              if name == "all_gather" and len(shape) == 2 and dtype == jnp.bfloat16}
+    def traced_moves(run):
+        return [(eq.primitive.name, tuple(out.shape), read.dtype)
+                for eq in equations(run._compiled.planned.candidate.traced)
+                if eq.primitive.name in ("all_gather", "reduce_scatter")
+                and isinstance(out := eq.outvars[0].aval, ShapedArray)
+                and isinstance(read := eq.invars[0].aval, ShapedArray)]
+
+    def ran_banks(run):
+        return banks([(kind, shape, el, op.runs) for op in between_devices(run.executable)
+                      if (kind := collective(op.op)) and not op.op.endswith("-start")
+                      for shape, el in zip(op.shapes, op.arrays, strict=True)])
+
+    traced = traced_moves(stepping)
+    assert not banks(traced) and not ran_banks(stepping), (banks(traced), ran_banks(stepping))
+    assert {dt for n, s, dt in traced if n == "all_gather" and s == (32, experts)} == {jnp.dtype(jnp.float32)}
+    narrow = {s for n, s, dt in traced if n == "all_gather" and len(s) == 2 and dt == jnp.bfloat16}
     assert {(32, 64), (64, 32), (32, 32)} <= narrow and (32, experts) not in narrow, traced
-    # What the compiled step runs, each collective with its calls a step: none in a pass's loop.
-    ran = banks([(kind, shape, element, op.runs) for op in between_devices(stepping.executable)
-                 if (kind := collective(op.op)) and not op.op.endswith("-start")
-                 for shape, element in zip(op.shapes, op.arrays, strict=True)])
-    assert sum(runs for kind, shape, _, runs in ran if kind == "all-gather" and shape in whole) == 3, ran
-    assert sum(runs for kind, *_, runs in ran if kind == "reduce-scatter") == 3, ran
+
+    # Global dispatch needs all experts on every device, so banks still gather once in bf16 and RS in fp32.
+    g_mesh = MeshSpec(**axes).build(jax.devices()[:devices])
+    g_run = Trainer(LMObjective(model(wide=False, dispatch="global"), 16), optax.adam(1e-3), key=0,
+                    mesh=g_mesh, checkpoints=None, tracker=None, layout=Layout(min_shard=1))
+    g_run.compile(g_run.place()[0], shard_batch(g_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
+    g_held, g_ran = banks(traced_moves(g_run)), ran_banks(g_run)
+    assert all(dt == (jnp.bfloat16 if n == "all_gather" else jnp.float32) for n, _, dt in g_held), g_held
+    assert (sum(n == "all_gather" and s in whole for n, s, _ in g_held),
+            sum(n == "reduce_scatter" for n, *_ in g_held)) == (3, 3), g_held
+    assert (sum(r for k, s, _, r in g_ran if k == "all-gather" and s in whole),
+            sum(r for k, *_, r in g_ran if k == "reduce-scatter")) == (3, 3), g_ran
     if jax.default_backend() == "gpu":
-        assert {element for kind, _, element, _ in ran if kind == "all-gather"} == {"bf16"}, ran
+        assert {el for k, _, el, _ in g_ran if k == "all-gather"} == {"bf16"}, g_ran
 
 
 def test_an_exponential_clocks_walk_is_a_prefix_of_every_longer_ones():

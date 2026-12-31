@@ -15,7 +15,8 @@ import rime as _rime
 from jax.typing import DTypeLike
 from typing_extensions import TypedDict
 
-from dew._rime import composites, hooks
+from dew._rime import hooks
+from dew._rime.composites import common as rime_common
 from dew._rime.composites.common import _IO_DTYPE_TAGS
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT
@@ -123,7 +124,7 @@ class RowNormDesc:
 
 class _Launched(Protocol):
     @property
-    def launch(self) -> composites.Launch | None: ...
+    def launch(self) -> rime_common.Launch | None: ...
 
 
 class _NormSpec(Protocol):
@@ -525,7 +526,7 @@ def norm_rime_desc(x: _ArrayLike, scale: _ArrayLike | None, branch: _ArrayLike |
 
 def launch_declined(case: _Launched, sm: str) -> str | None:
     """Why Rime's planner declines on `sm` the launches `case` states its dispatch makes (its `launch`,
-    `composites.Launch.declined`); one that states none makes no launch of Rime's."""
+    `rime_common.Launch.declined`); one that states none makes no launch of Rime's."""
     launched = case.launch
     return "the call makes no launch of Rime's" if launched is None else launched.declined(sm)
 
@@ -613,10 +614,12 @@ def rime_rms_fwd(x: jax.Array, branch: jax.Array | None, scale: jax.Array | None
     """Run RMSNorm / stream RMSNorm / gated RMSNorm forward via `rime.row_norm_fwd`: the weight in its
     stored dtype and the output in the norm's, each row's sum of squares read from `total` where a
     projection supplies it."""
+    from dew._rime.composites import rows as rime_rows
+
     x_2d = x.reshape(-1, x.shape[-1])
     weight = None if scale is None else scale.astype(norm.stored)
     desc = _norm_desc(x, weight, norm, branch=branch, gate=gate, inject=inject, has_total=total is not None)
-    out = composites.row_norm_fwd(
+    out = rime_rows.row_norm_fwd(
         x_2d, weight=weight, branch=_flat_opt(branch),
         inject=None if inject is None else inject.reshape(-1).astype(jnp.float32), gate=_flat_opt(gate),
         total=None if total is None else total.reshape(-1).astype(jnp.float32), out_dtype=norm.dtype,
@@ -634,9 +637,11 @@ def rime_rms_bwd(stream: jax.Array, scale: jax.Array | None, gate: jax.Array | N
                  ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
     """Run RMSNorm / stream RMSNorm / gated RMSNorm backward via `rime.row_norm_bwd`: the stream's, the
     gate's, the weight's and an injected `branch`'s injection's cotangents."""
+    from dew._rime.composites import rows as rime_rows
+
     weight = None if scale is None else scale.astype(norm.stored)
     desc = _norm_desc(stream, weight, norm, branch=branch, gate=gate, inject=branch)
-    bwd_out = composites.row_norm_bwd(
+    bwd_out = rime_rows.row_norm_bwd(
         stream.reshape(-1, stream.shape[-1]), dy.reshape(-1, dy.shape[-1]).astype(norm.dtype),
         mean_square.astype(jnp.float32), weight=weight, gate=_flat_opt(gate), d_stream=_flat_opt(ds),
         branch=_flat_opt(branch), **desc.backward_attrs())
@@ -668,9 +673,11 @@ def _collapsed_inputs(streams: jax.Array, pre: jax.Array, scale: jax.Array | Non
 def rime_collapsed_fwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | None,
                        norm: _NormSpec) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
     """Run collapsed hyper-connection read + RMSNorm forward via `rime.mhc_collapsed_norm`."""
+    from dew._rime.composites import rows as rime_rows
+
     shape, _, _, x_2d, pre_2d, w_io, desc = _collapsed_inputs(streams, pre, scale, norm)
     extra = () if w_io is None else (w_io,)
-    y, read, msq = composites.mhc_collapsed_norm(
+    y, read, msq = rime_rows.mhc_collapsed_norm(
         x_2d, pre_2d, *extra, backward=False, out_dtype=norm.dtype, eps=norm.epsilon,
         **desc.collapsed_attrs(backward=False))
     return (read.reshape(shape), y.reshape(shape)), msq
@@ -680,13 +687,15 @@ def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
                        mean_square: jax.Array, dy: jax.Array, dread: jax.Array | None,
                        norm: _NormSpec) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Run collapsed hyper-connection read + RMSNorm backward via `rime.mhc_collapsed_norm`."""
+    from dew._rime.composites import rows as rime_rows
+
     _, rows, width, x_2d, pre_2d, w_io, desc = _collapsed_inputs(streams, pre, scale, norm)
     extra: list[jax.Array] = [dy.reshape(rows, width).astype(norm.dtype), mean_square.astype(jnp.float32)]
     if w_io is not None:
         extra.append(w_io)
     if dread is not None:
         extra.append(dread.reshape(rows, width))
-    bwd_out = composites.mhc_collapsed_norm(
+    bwd_out = rime_rows.mhc_collapsed_norm(
         x_2d, pre_2d, *extra, backward=True, has_read_cotangent=dread is not None,
         eps=norm.epsilon, **desc.collapsed_attrs(backward=True))
     dstreams = bwd_out[0].reshape(streams.shape)
@@ -697,26 +706,32 @@ def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
 
 def rime_swiglu_fwd(gate: jax.Array, up: jax.Array | None = None) -> jax.Array:
     """Run SwiGLU forward (apart or packed) via `rime.swiglu`."""
+    from dew._rime.composites import rows as rime_rows
+
     if up is None:
-        y = composites.swiglu(gate, layout="packed", backward=False)
+        y = rime_rows.swiglu(gate, layout="packed", backward=False)
     else:
-        y = composites.swiglu(gate, up, layout="apart", backward=False)
+        y = rime_rows.swiglu(gate, up, layout="apart", backward=False)
     assert isinstance(y, jax.Array)
     return y
 
 
 def rime_swiglu_bwd(gate: jax.Array, up: jax.Array | None,
-                    dy: jax.Array) -> composites.CompositeOut:
+                    dy: jax.Array) -> rime_common.CompositeOut:
     """Run SwiGLU backward (apart or packed) via `rime.swiglu`."""
+    from dew._rime.composites import rows as rime_rows
+
     if up is None:
-        return composites.swiglu(gate, dy.astype(gate.dtype), layout="packed", backward=True)
-    return composites.swiglu(gate, up, dy, layout="apart", backward=True)
+        return rime_rows.swiglu(gate, dy.astype(gate.dtype), layout="packed", backward=True)
+    return rime_rows.swiglu(gate, up, dy, layout="apart", backward=True)
 
 
 def rime_sinkhorn_fwd(logits: jax.Array, size: int, iters: int, eps: float) -> jax.Array:
     """Run softmax + Sinkhorn forward via `rime.sinkhorn`."""
+    from dew._rime.composites import rows as rime_rows
+
     rows = math.prod(logits.shape[:-2])
-    out = composites.sinkhorn(
+    out = rime_rows.sinkhorn(
         logits.reshape(rows, size * size), dim=size, iters=iters, backward=False, eps=eps)
     return out.reshape(logits.shape)
 
@@ -724,8 +739,10 @@ def rime_sinkhorn_fwd(logits: jax.Array, size: int, iters: int, eps: float) -> j
 def rime_sinkhorn_bwd(logits: jax.Array, cotangent: jax.Array, size: int, iters: int,
                       eps: float) -> jax.Array:
     """Run softmax + Sinkhorn backward via `rime.sinkhorn`."""
+    from dew._rime.composites import rows as rime_rows
+
     rows = math.prod(logits.shape[:-2])
-    pulled = composites.sinkhorn(
+    pulled = rime_rows.sinkhorn(
         logits.reshape(rows, size * size), cotangent.astype(logits.dtype).reshape(rows, size * size),
         dim=size, iters=iters, backward=True, eps=eps)
     return pulled.reshape(logits.shape)
@@ -735,10 +752,12 @@ def rime_memory_blend_fwd(lanes: jax.Array, mixing: jax.Array, rate: jax.Array,
                           total: jax.Array) -> jax.Array:
     """Run cross-pass memory blend forward via `rime.mhc_stream_mix`, its lanes' dtype and its total's
     each their own."""
+    from dew._rime.composites import rows as rime_rows
+
     size, width = lanes.shape[0], total.shape[-1]
     rows_n = math.prod(total.shape[:-1])
     row_lanes = lanes.reshape(size, rows_n, width).transpose(1, 0, 2).reshape(rows_n, size * width)
-    out = composites.mhc_stream_mix(
+    out = rime_rows.mhc_stream_mix(
         row_lanes, mixing.reshape(rows_n, size * size).astype(jnp.float32),
         rate.reshape(rows_n, size).astype(jnp.float32), total.reshape(rows_n, width),
         kind="memory_blend", streams=size, backward=False)
@@ -750,9 +769,11 @@ def rime_memory_blend_bwd(flat_mixing: jax.Array, flat_rate: jax.Array, flat_cot
                           size: int, dtype, total_dtype) -> tuple[jax.Array, jax.Array]:
     """Run cross-pass memory blend backward `(dlanes, dtotal)` via `rime.mhc_stream_mix`: the lanes'
     cotangent in their `dtype`, the total's in its own (`total_dtype`)."""
+    from dew._rime.composites import rows as rime_rows
+
     rows_n, width = flat_cot.shape[1], flat_cot.shape[2]
     row_cot = flat_cot.transpose(1, 0, 2).reshape(rows_n, size * width).astype(dtype)
-    dlanes_row, dtotal_row = composites.mhc_stream_mix(
+    dlanes_row, dtotal_row = rime_rows.mhc_stream_mix(
         row_cot, flat_mixing.astype(jnp.float32), flat_rate.astype(jnp.float32),
         kind="memory_blend", streams=size, backward=True, branch_dtype=total_dtype)
     dlanes = dlanes_row.reshape(rows_n, size, width).transpose(1, 0, 2)
@@ -764,10 +785,12 @@ def rime_mhc_stream_mix_fwd(streams: jax.Array, comb: jax.Array, post: jax.Array
     """Run mHC residual stream mix forward via `rime.mhc_stream_mix` (`kind='mhc_residual_mix'`), transposing
     `comb` `[..., from, to]` to the kernel's `[..., to, from]` while reading `streams` `[..., H, D]` in
     place."""
+    from dew._rime.composites import rows as rime_rows
+
     size, width = streams.shape[-2], streams.shape[-1]
     rows_n = math.prod(streams.shape[:-2])
     mix = jnp.swapaxes(comb, -1, -2).reshape(rows_n, size * size).astype(jnp.float32)
-    out = composites.mhc_stream_mix(
+    out = rime_rows.mhc_stream_mix(
         streams.reshape(rows_n, size * width), mix, post.reshape(rows_n, size).astype(jnp.float32),
         output.reshape(rows_n, width), kind="mhc_residual_mix", streams=size, backward=False)
     assert isinstance(out, jax.Array)
@@ -778,8 +801,10 @@ def rime_mhc_stream_mix_bwd(flat_mix: jax.Array, flat_post: jax.Array, flat_cot:
                             size: int, dtype, output_dtype) -> tuple[jax.Array, jax.Array]:
     """Run mHC residual stream mix backward `(dstreams, doutput)` via `rime.mhc_stream_mix`
     (`kind='mhc_residual_mix'`)."""
+    from dew._rime.composites import rows as rime_rows
+
     rows_n, width = flat_cot.shape[0], flat_cot.shape[2]
-    dstreams_row, doutput_row = composites.mhc_stream_mix(
+    dstreams_row, doutput_row = rime_rows.mhc_stream_mix(
         flat_cot.reshape(rows_n, size * width).astype(dtype), flat_mix.astype(jnp.float32),
         flat_post.astype(jnp.float32), kind="mhc_residual_mix", streams=size, backward=True,
         branch_dtype=output_dtype)

@@ -14,7 +14,8 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from dew._rime import composites, hooks, rows_dispatch
+from dew._rime import hooks, rows_dispatch
+from dew._rime.composites import common as rime_common, gemm as rime_gemm
 from dew._rime.hooks import Program
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import formats, generation, grouped_matmul, product, selection
@@ -81,10 +82,12 @@ def _hidden_program(activation: Callable, weights: jax.Array | None, shape: tupl
 def _coded(x: jax.Array, form: str, *sides: jax.Array, **options) -> Rows:
     """`x`'s rows coded to `form`, an element program of its column halves and `sides` formed first where
     `options` state one."""
+    from dew._rime.composites import rows as rime_rows
+
     if form == 'nvfp4':
-        codes, scales, by = composites.block_quantize(x, *sides, format=form, per_row_46_mae=True, **options)
+        codes, scales, by = rime_rows.block_quantize(x, *sides, format=form, per_row_46_mae=True, **options)
         return codes, scales, by
-    codes, scales = composites.block_quantize(x, *sides, format=form, ceil_pow2_scale=True, **options)
+    codes, scales = rime_rows.block_quantize(x, *sides, format=form, ceil_pow2_scale=True, **options)
     return codes, jax.lax.bitcast_convert_type(scales, jnp.float8_e8m0fnu), None
 
 
@@ -145,7 +148,7 @@ def _product(rows: Rows, banks: tuple[Bank, ...], sizes: jax.Array, first: jax.A
     program = grouped_matmul.epilogue_program(
         Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=(stored,)), tuple(sides),
         jnp.dtype(stored), (count, len(banks) * width))
-    made = composites.grouped_gmm(
+    made = rime_gemm.grouped_gmm(
         codes, _codes(banks[0]), group_offsets(sizes), scales,
         *(as_groups(jnp.asarray(bank.scales)) for bank in banks), *(() if table is None else (table,)),
         *(() if program is None else program.operands(tuple(sides), axes_of=axes)),
@@ -181,7 +184,7 @@ class Case:
     their operands' shapes, or why no launch states the layer (`asked`), whether each operand is whole where
     it runs, and why the launches compute no product the layer declares, None where they do (`declared`)."""
 
-    asked: composites.Launch | str
+    asked: rime_common.Launch | str
     whole: bool
     declared: str | None = None
 
@@ -230,7 +233,7 @@ def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes 
         selection.select(CODED, Case(hidden, launched_whole(operands), declared))
         return None
     served = functools.partial(_served, layer=Layer(form, hidden), summed=summed)
-    if selection.select(CODED, Case(composites.launch(served, *operands), launched_whole(operands),
+    if selection.select(CODED, Case(rime_common.launch(served, *operands), launched_whole(operands),
                                     declared)).kernel != 'rime':
         return None
     bound = bind(Statement("test_an_expert_layer_rounds_its_inputs_as_vllm_does", meaning=meaning),

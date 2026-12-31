@@ -13,7 +13,7 @@ from reference_error import FEWEST_SEEDS, assert_as_exact, dew_path
 from test_cache_opening import assert_opens_as_it_decodes
 from test_loop import VOCAB, tiny
 
-from dew._rime import composites
+from dew._rime.composites import attention as rime_attention
 from dew.layout import coordinates
 from dew.nn import attention_rime, kv_cache, kv_rings
 from dew.nn.attention_masks import spans as key_spans
@@ -449,11 +449,11 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning(order):
 
     def rime(query, key, value, lengths, carried):
         spans = key_spans(1, capacity, rows, lengths=lengths)
-        return attention_rime.decode(query[:, None], composites.DecodeCache(key, value), spans,
-                                     carried=composites.Carried(*carried))[:, 0]
+        return attention_rime.decode(query[:, None], rime_attention.DecodeCache(key, value), spans,
+                                     carried=rime_attention.Carried(*carried))[:, 0]
 
     def meaning(query, key, value, lengths, carried):
-        return _carried_merged(query, key, value, lengths, composites.Carried(*carried))
+        return _carried_merged(query, key, value, lengths, rime_attention.Carried(*carried))
 
     def ordered(decode):
         if order == "outputs":

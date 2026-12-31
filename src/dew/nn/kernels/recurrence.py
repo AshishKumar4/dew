@@ -1148,11 +1148,11 @@ def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtyp
     gates formed before it took launches of their own); the state and the history after each token, or
     after the last alone (`StagedStep.last_only`), that state written over the one it steps where
     `in_place`."""
-    from dew._rime import composites
+    from dew._rime.composites import recurrence as rime_recurrence
 
     given = read(hooks, operands)
     active = None if operands.active is None else jnp.asarray(operands.active, bool)
-    written = composites.recurrence_step_staged(
+    written = rime_recurrence.recurrence_step_staged(
         *_staged_operands(hooks, given, active, outputs=outputs),
         meaning=_staged_decomposition(hooks), inplace=in_place, **form.attrs())
     del dtype  # The tokens' own, as its form states (`_rime_staged_form`).
@@ -1283,7 +1283,7 @@ def _step_decomposition(hooks: Hooks):
 def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     """Run one shard's decode step through `rime.recurrence_step`, its state in place where the program gives
     it up (`_donated`)."""
-    from dew._rime import composites
+    from dew._rime.composites import recurrence as rime_recurrence
 
     given = read(hooks, local_operands)
     io_dtype = given['value'].dtype
@@ -1301,7 +1301,7 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     has_active = local_operands.active is not None
     if has_active:
         extra.append(jnp.asarray(local_operands.active, jnp.bool_).astype(jnp.uint8))
-    out, state_out = composites.recurrence_step(
+    out, state_out = rime_recurrence.recurrence_step(
         query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
         local_operands.state, *extra, meaning=_step_decomposition(hooks),
         decay=_rime_decay(hooks), delta_rule=hooks.delta, has_skip=hooks.skip,

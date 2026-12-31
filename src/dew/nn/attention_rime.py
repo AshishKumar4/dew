@@ -1,9 +1,9 @@
-"""Attention on Rime's launch (`rime.attention`, `dew._rime.composites.attention_surface`): a call's
+"""Attention on Rime's launch (`rime.attention`, `dew._rime.composites.attention.attention_surface`): a call's
 visibility (`attention_masks.KeySpans`) as Rime's static mask and its spans, its bias in one of Rime's forms
-(`composites.Bias`), a hidden key's fill, dropout at the call's global places (`composites.Dropping`), a
-head's or a query's sinks, a softcap and values within the keys, forward and backward. A GPU runs Rime's
-native kernel; every other host its XLA meaning, which walks the keys a block at a time
-(`composites.attention`), so no host holds a call's whole scores."""
+(`rime_attention.Bias`), a hidden key's fill, dropout at the call's global places (`rime_attention.Dropping`),
+a head's or a query's sinks, a softcap and values within the keys, forward and backward. A GPU runs Rime's
+native kernel; every other host its XLA meaning, which walks the keys a block at a time (`rime_attention`), so
+no host holds a call's whole scores."""
 
 import contextlib
 import dataclasses
@@ -18,7 +18,7 @@ import rime as _rime
 from jax.ad_checkpoint import checkpoint_name
 
 from dew._devices import deterministic_ops_requested
-from dew._rime import composites
+from dew._rime.composites import attention as rime_attention, common as rime_common
 from dew._rime.composites.attention import LOG2E, stored_output_dtype
 from dew._rime.rows_dispatch import on_device, target_sm
 from dew.nn.derivatives import Realization, Statement, bind, zero_cotangent
@@ -30,7 +30,7 @@ from .attention_masks import KeySpans
 
 
 def dropout_seed(dropout_rng) -> jax.Array:
-    """A call's dropout seed, two words (`composites.Dropping.seed`) drawn from `dropout_rng`."""
+    """A call's dropout seed, two words (`rime_attention.Dropping.seed`) drawn from `dropout_rng`."""
     return jax.random.bits(dropout_rng, (2,), jnp.uint32)
 
 
@@ -39,7 +39,7 @@ def dropout_seed(dropout_rng) -> jax.Array:
 class DropPlaces:
     """A call's global batch rows `[B]`, query heads `[H]`, and its queries' `[Q]` and keys' `[K]` places
     where they are not their own positions (a sequence or head exchange's slice of a call), which its dropout
-    draws at (`composites.Dropping`)."""
+    draws at (`rime_attention.Dropping`)."""
 
     rows: jax.Array
     heads: jax.Array
@@ -49,12 +49,12 @@ class DropPlaces:
 
 def dropout_keep(seed: jax.Array, rate: float, shape, places: DropPlaces | None = None) -> jax.Array:
     """Whether each probability of a call of `shape` `[..., H, Q, K]` is kept, drawn at its global `places`
-    (its own positions where None) as Rime's launch draws it (`composites.Dropping.weights`)."""
+    (its own positions where None) as Rime's launch draws it (`rime_attention.Dropping.weights`)."""
     *rows, heads, queries, keys = shape
     if places is None:
         places = DropPlaces(jnp.arange(math.prod(rows)), jnp.arange(heads))
-    dropping = composites.Dropping(rate, seed, places.rows.reshape(-1), places.heads, places.queries,
-                                   places.keys)
+    dropping = rime_attention.Dropping(rate, seed, places.rows.reshape(-1), places.heads, places.queries,
+                                       places.keys)
     return (dropping.weights(queries, jnp.arange(keys, dtype=jnp.int32)) != 0).reshape(shape)
 
 
@@ -63,11 +63,11 @@ class Statics(NamedTuple):
     static mask, natural scale, softcap, a hidden key's fill, its bias's form, the values' width within the
     keys where they are its leading columns, whether a row seeing no key reads zeros (else NaN, as jax.nn's
     softmax over no mass reads), its dropout's rate, its output gate's activation and scale, its queries'
-    prologue's own statics (`composites.Prologue`'s, its operands none) and whether it norms them, its
+    prologue's own statics (`rime_attention.Prologue`'s, its operands none) and whether it norms them, its
     keys' rotation's pairing and span where they arrive to be rotated (`attend`'s `key_angles`) and its
     launches' products' precision ("highest": an fp32 call declaring IEEE fp32 products,
-    `composites.attention_surface`'s), forward, delta and backward alike. Its launches' forms are the run's,
-    which each composite states itself (`composites.common.FORMED`)."""
+    `rime_attention.attention_surface`'s), forward, delta and backward alike. Its launches' forms are the
+    run's, which each composite states itself (`rime_common.FORMED`)."""
 
     mask: str
     window_size: int
@@ -79,7 +79,7 @@ class Statics(NamedTuple):
     excluded: bool
     dropout: float | None
     gate: tuple[str, float] | None = None
-    prologue: composites.Prologue | None = None
+    prologue: rime_attention.Prologue | None = None
     queries_normed: bool = False
     key_rope: tuple[str, str] | None = None
     precision: str = "default"
@@ -94,32 +94,32 @@ class Statics(NamedTuple):
     """Whether its caller rounds its output to the queries' dtype as the call returns it, nothing between
     (`attend`'s `rounded`)."""
     meaning: bool = False
-    """Whether forward ran inside `composites.meaning()` (`attention_kernels.BLOCKWISE`), so its reverse
+    """Whether forward ran inside `rime_common.meaning()` (`attention_kernels.BLOCKWISE`), so its reverse
     traces the blockwise decompositions too instead of failing `CompositeDeclined`."""
 
 
 class Parts(NamedTuple):
     """A call's operands no gradient reaches: its spans, a band bias's origins, its dropout's seed and
-    places (`composites.Dropping`'s arrays, its rate the call's statics') and its prologues' rotary angles
+    places (`rime_attention.Dropping`'s arrays, its rate the call's statics') and its prologues' rotary angles
     (the queries' and the keys', constants of their positions)."""
 
-    spans: composites.Spans | None
+    spans: rime_attention.Spans | None
     origins: jax.Array | None
     drops: tuple[jax.Array, jax.Array, jax.Array, jax.Array | None, jax.Array | None] | None
     angles: tuple[tuple[jax.Array, jax.Array] | None, tuple[jax.Array, jax.Array] | None] = (None, None)
 
-    def dropping(self, statics: Statics) -> composites.Dropping | None:
+    def dropping(self, statics: Statics) -> rime_attention.Dropping | None:
         if self.drops is None or statics.dropout is None:
             return None
-        return composites.Dropping(statics.dropout, *self.drops)
+        return rime_attention.Dropping(statics.dropout, *self.drops)
 
-    def prologue(self, statics: Statics, norm: jax.Array | None) -> composites.Prologue | None:
+    def prologue(self, statics: Statics, norm: jax.Array | None) -> rime_attention.Prologue | None:
         """The queries' prologue with its norm's weight `norm` and its angles, None without one."""
         if statics.prologue is None:
             return None
         return statics.prologue._replace(norm=norm, angles=self.angles[0])
 
-    def rotary(self, statics: Statics) -> composites.Rotary | None:
+    def rotary(self, statics: Statics) -> rime_attention.Rotary | None:
         """Rime's backward has one rotary layout. Keys need it there. A query's last rotation
         can share its pairing, span, table rows and width. The rest stays in `_query_pulled`."""
         query, key = self.angles
@@ -129,15 +129,15 @@ class Parts(NamedTuple):
             geometry = (prologue.rope, prologue.span)
             # Tables [batch or 1, sequence, pairs] may differ only in sequence length.
             if key is None or (geometry == statics.key_rope and query[0].shape[::2] == key[0].shape[::2]):
-                return composites.Rotary(query, key, *geometry)
-        return None if statics.key_rope is None else composites.Rotary(None, key, *statics.key_rope)
+                return rime_attention.Rotary(query, key, *geometry)
+        return None if statics.key_rope is None else rime_attention.Rotary(None, key, *statics.key_rope)
 
-    def gate(self, statics: Statics, values: jax.Array | None) -> composites.Gate | None:
+    def gate(self, statics: Statics, values: jax.Array | None) -> rime_attention.Gate | None:
         """The call's output gate over its `values`, None without one."""
-        return None if statics.gate is None or values is None else composites.Gate(values, *statics.gate)
+        return None if statics.gate is None or values is None else rime_attention.Gate(values, *statics.gate)
 
 
-def rime_spans(spans: KeySpans) -> tuple[str, int, composites.Spans | None]:
+def rime_spans(spans: KeySpans) -> tuple[str, int, rime_attention.Spans | None]:
     """Preserve static tile bounds even when IDs or per-query intervals narrow them further."""
     left, right = spans.reached
     if spans.form == "sliding_window":
@@ -150,16 +150,16 @@ def rime_spans(spans: KeySpans) -> tuple[str, int, composites.Spans | None]:
     def words(each: jax.Array | None) -> jax.Array | None:
         return None if each is None else each.astype(jnp.int32)
 
-    return mask, left + 1 if mask == "sliding_window" else 0, composites.Spans(
+    return mask, left + 1 if mask == "sliding_window" else 0, rime_attention.Spans(
         held.start.astype(jnp.int32), held.end.astype(jnp.int32),
         words(held.query_ids), words(held.key_ids), words(held.bits))
 
 
 def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: KeySpans, *,
-           bias: composites.Bias | None = None, fill: float | None = None,
-           dropout: composites.Dropping | None = None, sinks: jax.Array | None = None,
+           bias: rime_attention.Bias | None = None, fill: float | None = None,
+           dropout: rime_attention.Dropping | None = None, sinks: jax.Array | None = None,
            softcap: float | None = None, scale: float | None = None, value_dim: int | None = None,
-           gate: composites.Gate | None = None, prologue: composites.Prologue | None = None,
+           gate: rime_attention.Gate | None = None, prologue: rime_attention.Prologue | None = None,
            key_angles: tuple[jax.Array, jax.Array] | None = None,
            key_rope: tuple[str, str] = ("half", "leading"),
            precision: str = "default", rounded: bool = False) -> tuple[jax.Array, jax.Array]:
@@ -183,7 +183,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
                       None if prologue is None else prologue._replace(norm=None, angles=None),
                       prologue is not None and prologue.norm is not None,
                       None if key_angles is None else key_rope, precision, spans.reads, spans.reached,
-                      rounded, composites.in_meaning())
+                      rounded, rime_common.in_meaning())
     drops = None if dropout is None else (dropout.seed, dropout.rows, dropout.heads, dropout.queries,
                                           dropout.keys)
     parts = Parts(held, None if bias is None else bias.origins, drops,
@@ -207,7 +207,7 @@ def spans_apart(spans: KeySpans, low: int, high: int) -> KeySpans:
                                key_ids=None if spans.key_ids is None else spans.key_ids[..., low:high])
 
 
-def bias_apart(bias: composites.Bias | None, low: int, high: int) -> composites.Bias | None:
+def bias_apart(bias: rime_attention.Bias | None, low: int, high: int) -> rime_attention.Bias | None:
     """`bias` over the keys `[low, high)` alone: each term a key indexes (`Bias.keyed`) cut to them, one
     every key shares (an extent of one) as it is, a band's origins counted from `low`."""
     if bias is None:
@@ -265,9 +265,9 @@ def massless_nan(out: jax.Array, anchor: jax.Array) -> jax.Array:
     return out * jnp.where(jnp.isneginf(anchor), jnp.nan, 1.0).astype(out.dtype)[..., None]
 
 
-def _bias(statics: Statics, terms, parts: Parts) -> composites.Bias | None:
+def _bias(statics: Statics, terms, parts: Parts) -> rime_attention.Bias | None:
     """The call's bias in Rime's form, its terms in f32, None without one."""
-    return None if statics.form is None else composites.Bias(statics.form, tuple(
+    return None if statics.form is None else rime_attention.Bias(statics.form, tuple(
         term.astype(jnp.float32) for term in terms), parts.origins)
 
 
@@ -277,7 +277,7 @@ def _rotated_keys(statics: Statics, key: jax.Array, parts: Parts) -> jax.Array:
     if statics.key_rope is None:
         return key
     rope, span = statics.key_rope
-    return composites.Prologue(angles=parts.angles[1], rope=rope, span=span).applied(key)
+    return rime_attention.Prologue(angles=parts.angles[1], rope=rope, span=span).applied(key)
 
 
 def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts: Parts, *, kept: bool):
@@ -285,8 +285,8 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
     log-sum-exp and that's tail, and where it is `kept` for a backward its ungated output (the output
     itself without a gate) and its prologued queries (the queries themselves without a prologue)."""
     prologue = parts.prologue(statics, norm)
-    with (composites.meaning() if statics.meaning else contextlib.nullcontext()):
-        found = composites.attention_surface(
+    with (rime_common.meaning() if statics.meaning else contextlib.nullcontext()):
+        found = rime_attention.attention_surface(
             query, key, value, scale=statics.scale, mask=statics.mask, window_size=statics.window_size,
             softcap=statics.softcap,
             spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
@@ -306,7 +306,7 @@ def _route(statics: Statics) -> Callable:
     """A call of `statics` on Rime's launch as the binder takes it (`derivatives.bind`): its first-order
     reverse the launch's own backward (`_attend_backward`), each gradient at the leaves a reverse pass
     differentiates (`live`); its forward mode and every higher order the call's meaning, the same launch,
-    whose composites' tangents are their decompositions' (`composites.common._emit`)."""
+    whose composites' tangents are their decompositions' (`rime_common._emit`)."""
     def forward(query, key, value, gate, terms, sinks, norm, parts):
         keys = _rotated_keys(statics, key, parts)
         out, lse, lse2, tail, ungated, prologued = _launch(statics, query, keys, value, gate, terms, sinks,
@@ -330,7 +330,7 @@ def _route(statics: Statics) -> Callable:
 
     def pulled(saved, operands, cotangents, live):
         if statics.meaning:
-            with composites.meaning():
+            with rime_common.meaning():
                 gradients = _attend_backward(statics, saved, cotangents)
         else:
             gradients = _attend_backward(statics, saved, cotangents)
@@ -380,14 +380,14 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     gated = parts.gate(statics, gate)
     # A row a sink dominates holds a `dP - D` all but zero, which the output's rounding would swamp: its `D`
     # is its keys' weights' (the products form), as a dropping call's is.
-    delta, *through = composites.attention_surface_delta(
+    delta, *through = rime_attention.attention_surface_delta(
         prologued, keys, value, dout, ungated, lse2, tail,
         dlse=None if dlse is None else dlse.astype(jnp.float32) / jnp.float32(LOG2E),
         gate=gated, products=sinks is not None, **given)
     effective, dgate = through if gated is not None else (dout, None)
     rotary = parts.rotary(statics)
-    found = composites.attention_surface_backward(prologued, keys, value, effective, lse2, tail, delta,
-                                                  rotary=rotary, output_only=output_only, **given)
+    found = rime_attention.attention_surface_backward(prologued, keys, value, effective, lse2, tail, delta,
+                                                      rotary=rotary, output_only=output_only, **given)
     dq, dnorm = _query_pulled(statics, parts, query, norm, found[0], rotary)
     dk = found[1].astype(keys.dtype)
     dv = None if value is None else found[2].astype(value.dtype)
@@ -395,13 +395,13 @@ def _attend_backward(statics: Statics, residuals, cotangents):
                                                                   strict=True))
     dsinks = None
     if sinks is not None:
-        (dsinks,) = composites.initial_gradients(effective, delta, lse2, tail, sinks=sinks)
+        (dsinks,) = rime_attention.initial_gradients(effective, delta, lse2, tail, sinks=sinks)
         dsinks = dsinks.astype(sinks.dtype)
     return dq.astype(query.dtype), dk, dv, dgate, dterms, dsinks, dnorm, None
 
 
 def _query_pulled(statics: Statics, parts: Parts, query: jax.Array, norm: jax.Array | None, found: jax.Array,
-                  rotary: composites.Rotary | None) -> tuple[jax.Array, jax.Array | None]:
+                  rotary: rime_attention.Rotary | None) -> tuple[jax.Array, jax.Array | None]:
     """The queries' gradient `found` (the backward's: before their rotation where `rotary` rotated it back,
     else of the prologued queries) pulled back through the rest of their prologue in f32, and its norm
     weight's gradient, None without one."""
@@ -499,7 +499,7 @@ def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_
     `sinks` a head's, or each query's own (`query_sinks`); from a `carried` state of keys read elsewhere; of
     whose keys a row walks at most `walks`, which its split is planned over (`planned_keys`).
     The planner is asked of its split (`decode_plans`, its verdict's reason), then of the launches
-    themselves, traced abstractly on no mesh, as a device runs them (`composites.declined`, their verdicts'
+    themselves, traced abstractly on no mesh, as a device runs them (`rime_common.declined`, their verdicts'
     reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`)
     and in the run's forms, which they state: a kernel for these heads may take one of those forms and not
     another. None where it takes them."""
@@ -517,7 +517,7 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
                      quantized: KVDtype | None, query_sinks: bool, precision: str,
                      band_width: int | None, walks: int | None, carried: bool) -> str | None:
     """`decode_declined`'s verdict on the device whose `facts` its launches' plans read (`decode_plans`,
-    `composites.common._plan_of`), in the run's forms (`accurate`) its launches state."""
+    `rime_common._plan_of`), in the run's forms (`accurate`) its launches state."""
     _, reason = decode_plans(sm, rows, queries, planned_keys(keys, walks), heads, kv_heads, head_dim,
                              value_dim, dtype, page_size, softcap=softcap, sinks=sinks, ids=False,
                              accurate=accurate)
@@ -547,16 +547,16 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
                 held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band, state)
 
     def launch(query, pools, owner, start, end, lengths, sink, scales, band, state):
-        bias = None if not band else composites.Bias("band", (band[0],), band[1])
-        cache = composites.DecodeCache(*pools, table=owner if page_size else None,
-                                       sources=owner if sources else None, scales=scales or None,
-                                       value_dim=value_dim if in_key else None)
+        bias = None if not band else rime_attention.Bias("band", (band[0],), band[1])
+        cache = rime_attention.DecodeCache(*pools, table=owner if page_size else None,
+                                           sources=owner if sources else None, scales=scales or None,
+                                           value_dim=value_dim if in_key else None)
         seen = KeySpans(start, end, None, None, keys=keys, lengths=None if spans else lengths)
         return _decoded(sm, query, cache, seen, sinks=sink if sinks else None, bias=bias,
                         softcap=1.0 if softcap else None, scale=None, precision=precision, walks=walks,
-                        carried=composites.Carried(*state) if state else None)
+                        carried=rime_attention.Carried(*state) if state else None)
 
-    return generation.unplaced(lambda: composites.declined(sm, launch, *operands))
+    return generation.unplaced(lambda: rime_common.declined(sm, launch, *operands))
 
 
 def planned_keys(keys: int, walks: int | None) -> int:
@@ -573,30 +573,31 @@ def furthest(ends: jax.Array) -> jax.Array:
     return jnp.max(ends.reshape(ends.shape[0], -1), axis=-1).astype(jnp.int32)
 
 
-def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
+def decode(query: jax.Array, cache: rime_attention.DecodeCache, spans: KeySpans, *,
            reach: jax.Array | None = None, sinks: jax.Array | None = None, softcap: float | None = None,
            scale: float | None = None, precision: jax.lax.PrecisionLike = None,
-           bias: composites.Bias | None = None, walks: int | None = None,
-           carried: composites.Carried | None = None, gate: composites.Gate | None = None) -> jax.Array:
+           bias: rime_attention.Bias | None = None, walks: int | None = None,
+           carried: rime_attention.Carried | None = None,
+           gate: rime_attention.Gate | None = None) -> jax.Array:
     """A decode step on Rime's launches: `query` `[B, T, H, D]` over each batch row's keys of `cache`
-    (`composites.DecodeCache`, read where they lie, codes dequantized in the walk) under `spans` (`KeySpans`,
-    each query's interval as the step aligns it), from the layer's `sinks` (a head's `[H]`, or each query's
-    own `[B, T, H]`): `[B, T, H, Dv]` in the query's dtype. A step its lengths alone bound reads those; any
-    other its spans, to their furthest key: each row's `reach` `[B]` where its caller made it beside the spans
-    (`KVStore.attend_rows`), which a loop over layers then makes once. Rime's plan sizes its split over the
-    keys a row walks at most, `walks` where its caller bounds them (`decode_splits`, `planned_keys`): one runs
-    `attention_decode_direct`, more `attention_decode_split` (its launches at that count and their merge,
-    which folds the sinks and a carried state; its derivative the direct walk's); a host targeting no GPU runs
-    the direct launch's meaning, which walks the keys once whatever the count. Its products at the call's
-    `precision` (stated, or the run's: an fp32 call declaring IEEE fp32 products,
+    (`rime_attention.DecodeCache`, read where they lie, codes dequantized in the walk) under `spans`
+    (`KeySpans`, each query's interval as the step aligns it), from the layer's `sinks` (a head's `[H]`, or
+    each query's own `[B, T, H]`): `[B, T, H, Dv]` in the query's dtype. A step its lengths alone bound reads
+    those; any other its spans, to their furthest key: each row's `reach` `[B]` where its caller made it
+    beside the spans (`KVStore.attend_rows`), which a loop over layers then makes once. Rime's plan sizes its
+    split over the keys a row walks at most, `walks` where its caller bounds them (`decode_splits`,
+    `planned_keys`): one runs `attention_decode_direct`, more `attention_decode_split` (its launches at that
+    count and their merge, which folds the sinks and a carried state; its derivative the direct walk's); a
+    host targeting no GPU runs the direct launch's meaning, which walks the keys once whatever the count. Its
+    products at the call's `precision` (stated, or the run's: an fp32 call declaring IEEE fp32 products,
     `attention.products_precision`, at the highest, TF32's at the default), its launches' and their meaning's
-    and its planner's probe alike. A `carried` state (`composites.Carried`: `[B, H, T]` natural statistics,
-    `[B, T, H, Dv]` values) is the softmax's before the cache's first key, the output rounded once after both:
-    keys read elsewhere, as a loop's later pass reads its own window's beside its first pass's store
-    (`pass_keys.carried`) and a block drafter its block's beside its context (`block_draft.block_state`). An
-    output `gate` (`composites.Gate`, a model's `activations.Gated` hook as `attention._rime_gate` takes it)
-    gates the output in f32: in the merge's epilogue where the step splits, its output rounded once, and on
-    the direct launch's output where it does not."""
+    and its planner's probe alike. A `carried` state (`rime_attention.Carried`: `[B, H, T]` natural
+    statistics, `[B, T, H, Dv]` values) is the softmax's before the cache's first key, the output rounded once
+    after both: keys read elsewhere, as a loop's later pass reads its own window's beside its first pass's
+    store (`pass_keys.carried`) and a block drafter its block's beside its context
+    (`block_draft.block_state`). An output `gate` (`rime_attention.Gate`, a model's `activations.Gated` hook
+    as `attention._rime_gate` takes it) gates the output in f32: in the merge's epilogue where the step
+    splits, its output rounded once, and on the direct launch's output where it does not."""
     from dew.nn.attention import products_precision
 
     return _decoded(target_sm(), query, cache, spans, reach=reach, sinks=sinks, bias=bias, softcap=softcap,
@@ -604,11 +605,11 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
                     carried=carried, gate=gate)
 
 
-def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
+def _decoded(sm: str | None, query: jax.Array, cache: rime_attention.DecodeCache, spans: KeySpans, *,
              sinks: jax.Array | None, softcap: float | None, scale: float | None, precision: str,
-             reach: jax.Array | None = None, bias: composites.Bias | None = None,
-             walks: int | None = None, carried: composites.Carried | None = None,
-             gate: composites.Gate | None = None) -> jax.Array:
+             reach: jax.Array | None = None, bias: rime_attention.Bias | None = None,
+             walks: int | None = None, carried: rime_attention.Carried | None = None,
+             gate: rime_attention.Gate | None = None) -> jax.Array:
     """`decode`'s launches for `sm` (none for a host targeting no GPU), in the run's forms, their products at
     `precision`."""
     held = spans.per_query()
@@ -616,9 +617,9 @@ def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, sp
     if held.lengths is not None:
         lengths, visible = held.lengths.astype(jnp.int32), None
     else:
-        visible = composites.Spans(*(each.astype(jnp.int32) for each in (held.start, held.end)),
-                                   *(None if each is None else each.astype(jnp.int32)
-                                     for each in (held.query_ids, held.key_ids, held.bits)))
+        visible = rime_attention.Spans(*(each.astype(jnp.int32) for each in (held.start, held.end)),
+                                       *(None if each is None else each.astype(jnp.int32)
+                                         for each in (held.query_ids, held.key_ids, held.bits)))
         lengths = furthest(visible.end) if reach is None else reach
     scale = float(head_dim ** -0.5 if scale is None else scale)
     sinks = None if sinks is None else sinks.astype(jnp.float32)
@@ -629,7 +630,7 @@ def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, sp
     given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "precision": precision,
              "sinks": sinks, "carried": carried}
     if splits == 1:
-        out = composites.attention_decode_direct(query, cache, lengths, **given)[0]
-        return out if gate is None else composites.gate_applied(out, gate).astype(query.dtype)
-    return composites.attention_decode_split(query, cache, lengths, splits=splits, gate=gate, **given)
+        out = rime_attention.attention_decode_direct(query, cache, lengths, **given)[0]
+        return out if gate is None else rime_attention.gate_applied(out, gate).astype(query.dtype)
+    return rime_attention.attention_decode_split(query, cache, lengths, splits=splits, gate=gate, **given)
 

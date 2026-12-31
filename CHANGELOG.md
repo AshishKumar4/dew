@@ -7,6 +7,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A served FP8 release whose devices split a matrix's inputs inside its 128-deep blocks (Qwen3-30B-A3B's
+  experts' 768 over four) lies laid for them once as it is placed (`Fp8Bank.laid`), each device's share of
+  the codes and its blocks' scales as its launch reads them: every product laid them anew, its whole share of
+  the codes copied into zeros a decode step, and a scanned stack's layer copied out first. A checkpoint, a
+  decode of the matrix whole and a reload read it as it lies whole.
 - A run's numerics are its one statement of its loss scaling and its parameters' storage:
   `Trainer(dynamic_scale=)` and `Trainer(param_dtype=)` are removed. `Trainer(numerics=Numerics(...))` scales
   the loss where its `loss_scaling` says so (`"dynamic"`, or `"auto"` at a float16 compute), at Flax's
@@ -24,9 +29,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   and a `bf16-true` run's call returns them in fp32. It rounded them where those read them.
 - `Server.prepare` tells a prompt prefilled whole by its piece from its first token to its end, its replay's
   too, where it read the widest width a prompt prefilled at as the one it began at.
-- An attention layer's relative bias states and sinks join its projections only where its query, key and value
-  share a launch already: beside a packed layer's one projection they made a join of their own, which a bf16
-  run on a B300 refused.
+- An attention layer's own gate, indexer, relative bias states and sinks ride the join of its query, key and
+  value: beside a packed layer's one projection, or a query read alone, they join it where a launch or the
+  run's recipe takes them, and are each their own call where none does, a run naming its projections joined
+  too, which refused a bf16 run on a B300. So do Lightning's and a gated delta net's gates beside their one
+  projection of query, key and value.
 - A trainer stores every parameter it draws fresh as its numerics state (`dtypes.params`) whatever compute
   its modules establish, a backbone stating its own storage beside a head stating none among them, and reads
   numerics naming their compute by an alias (`'f4'`) as the dtype it names, at a resume too. A resume that

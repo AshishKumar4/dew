@@ -51,9 +51,10 @@ from dew.registry import from_record, to_record
 VOCAB = 37
 
 
-def decoder(loop: Loop | None) -> CausalTransformer:
-    """A two-layer decoder 32 wide over `loop`."""
-    return CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False, "loop": loop})
+def decoder(loop: Loop | None, **fields) -> CausalTransformer:
+    """A two-layer decoder 32 wide over `loop`, or as `fields` set it."""
+    return CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False, "loop": loop,
+                                **fields})
 
 
 def ids(rows: int = 2, length: int = 12, seed: int = 0) -> jax.Array:
@@ -629,14 +630,15 @@ def test_a_bridged_loop_trains_its_gate_and_refinement_and_holds_its_calibrated_
     assert trained == {"gate_logit", "adapter_b"}, trained
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_gathered_bridged_loop_on_fsdp_batches_gathers_and_reshards_constants():
-    """`Loop(gathered=True)` with `ResidualReads(bridge_init=...)` on `MeshSpec(fsdp=2)` moves `constants`
-    (`LoopBridge` calibration) onto the Explicit mesh alongside batched `gathered_over_many` parameter gathers
-    and matches ungathered forward and backward numerically."""
+def _bridged_loops_on_fsdp(prepared=lambda variables: variables, *, by_layout: bool = False,
+                           **fields) -> tuple:
+    """A decoder (`decoder`'s, of `fields`) over a bridged loop (`ResidualReads(bridge_init=...)`, its
+    calibration among `constants`), ungathered and gathered, on `MeshSpec(fsdp=2)`: each one's loss over its
+    draw's variables as `prepared` leaves them, every array placed on the mesh, replicated or where the
+    layout places it (`by_layout`), each collection but the parameters an argument of the step beside them,
+    its parameters' gradient and its step's program."""
     from flax import linen as nn
     from jax.sharding import NamedSharding, PartitionSpec
-    from reference_error import assert_fp32_reduction_bound
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.sharding import boxed, boxed_axes, tracing
@@ -644,31 +646,42 @@ def test_a_gathered_bridged_loop_on_fsdp_batches_gathers_and_reshards_constants(
     from dew.training.execution import on_mesh
 
     rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
-    plain = decoder(Loop(3, step_norm=False, rule=rule, gathered=False))
-    gathered = decoder(Loop(3, step_norm=False, rule=rule, gathered=True))
+    plain = decoder(Loop(3, step_norm=False, rule=rule, gathered=False), **fields)
+    gathered = decoder(Loop(3, step_norm=False, rule=rule, gathered=True), **fields)
     mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
     tokens = ids(rows=2, length=8)
     axes = boxed_axes(jax.eval_shape(plain.init, jax.random.key(0), tokens))
-    variables = jax.jit(plain.init)(jax.random.key(0), tokens)
+    variables = prepared(nn.unbox(jax.jit(plain.init)(jax.random.key(0), tokens)))
     placed_tokens = jax.device_put(tokens, NamedSharding(mesh, PartitionSpec("fsdp", None)))
-    placed_vars = jax.tree.map(
-        lambda x: jax.device_put(x, NamedSharding(mesh, PartitionSpec())) if isinstance(x, jax.Array) else x,
-        nn.unbox(variables),
-    )
+    def placed(path, x):
+        spec = layout.leaf_spec(mesh, path, x) if by_layout else PartitionSpec()
+        return jax.device_put(x, NamedSharding(mesh, spec)) if isinstance(x, jax.Array | np.ndarray) else x
+
+    placed_vars = jax.tree_util.tree_map_with_path(placed, variables)
+    rest = {name: tree for name, tree in placed_vars.items() if name != "params"}
 
     def run(model):
-        def loss(params):
-            out = model.apply({**placed_vars, "params": params}, placed_tokens, train=True)
+        def loss(params, rest):
+            out = model.apply({**rest, "params": params}, placed_tokens, train=True)
             return jnp.sum(out.astype(jnp.float32))
 
         with (on_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
               tracing(layout, DEFAULT_RULES, 1, {}, boxed(axes))):
-            traced = jax.jit(jax.value_and_grad(loss)).trace(placed_vars["params"])
-            val, grads = traced.lower().compile()(placed_vars["params"])
+            traced = jax.jit(jax.value_and_grad(loss)).trace(placed_vars["params"], rest)
+            val, grads = traced.lower().compile()(placed_vars["params"], rest)
             return val, grads, traced.jaxpr
 
-    ref_val, ref_grads, _ = run(plain)
-    got_val, got_grads, got_jaxpr = run(gathered)
+    return run(plain), run(gathered)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_gathered_bridged_loop_on_fsdp_batches_gathers_and_reshards_constants():
+    """`Loop(gathered=True)` with `ResidualReads(bridge_init=...)` on `MeshSpec(fsdp=2)` moves `constants`
+    (`LoopBridge` calibration) onto the Explicit mesh alongside batched `gathered_over_many` parameter gathers
+    and matches ungathered forward and backward numerically."""
+    from reference_error import assert_fp32_reduction_bound
+
+    (ref_val, ref_grads, _), (got_val, got_grads, got_jaxpr) = _bridged_loops_on_fsdp()
     assert_fp32_reduction_bound(np.asarray([[got_val]], np.float32), np.asarray([[ref_val]], np.float64),
                                 np.abs(np.asarray([[ref_val]], np.float64)) + 1.0, terms=64)
     for got_leaf, ref_leaf in zip(jax.tree.leaves(got_grads["loop_bridge"]),
@@ -679,6 +692,43 @@ def test_a_gathered_bridged_loop_on_fsdp_batches_gathers_and_reshards_constants(
     shard_maps = [eqn for eqn in got_jaxpr.jaxpr.eqns if eqn.primitive.name == "shard_map"]
     # Batched `gathered_over_many` emits one shared gather `shard_map` instead of one per parameter leaf.
     assert len(shard_maps) < 10, len(shard_maps)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_gathered_loop_reads_its_resident_windows_on_its_region_mesh():
+    """A float32 decoder's gathered loop on `MeshSpec(fsdp=2)` (an Auto axis outside its region, Explicit
+    within) whose MLP kernels are resident bfloat16 windows (`quantization.bf16_windows`, its `QUANTIZATION`
+    collection): the region places every collection it carries, the windows' planes beside the bridge's
+    constants, on its own mesh (row 21722), where its rows meet them, its planes whole over the region's
+    axes, replicated or split over fsdp outside it as the layout places them, and the loop computes and
+    learns as the ungathered one does."""
+    from reference_error import assert_rows_near
+
+    from dew import quantization
+
+    def windowed_site(path, leaf) -> bool:
+        return (jax.tree_util.keystr(path[-1:], simple=True) == "kernel" and jnp.ndim(leaf) == 2
+                and "mlp" in jax.tree_util.keystr(path, simple=True, separator="/").lower())
+
+    def windowed(variables):
+        # Its MLP kernels in bfloat16, which a window holds whole, the decoder computing in float32.
+        params = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: jnp.asarray(leaf, jnp.bfloat16) if windowed_site(path, leaf) else leaf,
+            variables["params"])
+        sites = sorted({jax.tree_util.keystr(path[:-1], simple=True, separator="/")
+                        for path, leaf in jax.tree_util.tree_leaves_with_path(params)
+                        if windowed_site(path, leaf)})
+        return quantization.bf16_windows({**variables, "params": params}, sites=sites)
+
+    for by_layout in (False, True):
+        # 128 wide, so each MLP kernel's depth is whole 128-deep groups, which a window encodes.
+        (ref, ref_grads, _), (got, got_grads, _) = _bridged_loops_on_fsdp(
+            windowed, by_layout=by_layout, emb_features=128, mlp_features=256)
+        for (path, found), wanted in zip(jax.tree_util.tree_leaves_with_path((got, got_grads)),
+                                         jax.tree.leaves((ref, ref_grads)), strict=True):
+            assert_rows_near(np.asarray(found, np.float64).reshape(1, -1),
+                             np.asarray(wanted, np.float64).reshape(1, -1),
+                             f"{jax.tree_util.keystr(path)} placed by layout: {by_layout}", scaled=2.0**-16)
 
 
 def test_a_bridged_loop_rebound_over_a_loaded_source_draws_its_calibration_among_its_constants():

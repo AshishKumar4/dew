@@ -25,7 +25,7 @@ from dew.mesh import STAGE_AXIS, logical_spec, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
-from .kernels.combined import Combined, summed_routes, weighted
+from .kernels.combined import Combined, combined_dtype, summed_routes, weighted
 from .kernels.grouped_rows import Gather, gather_rows, rows_taken_oob
 from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
 from .precision import at_least_fp32, rounded_operand, widened
@@ -107,14 +107,15 @@ def routed_order(ids: jax.Array, bound: int) -> tuple[ExpertOrder, jax.Array | N
     """Sort `ids` into expert order, returning `(order, bounds, inverse)` from one fused `rime.expert_order`
     launch when supported by the installed Rime schema and admitted by Rime's target planner, else
     `(expert_order(ids, bound), None, None)` so callers compute bounds and inverse lazily on XLA."""
-    from dew._rime import composites as _rime, rows_dispatch as _rows_dispatch
+    from dew._rime import rows_dispatch as _rows_dispatch
+    from dew._rime.composites import common as rime_common, rows as rime_rows
     from dew.nn.kernels import generation
 
-    if (_rime.EXPERT_ORDER and ids.ndim == 1 and ids.size > 0 and bound > 0
+    if (rime_rows.EXPERT_ORDER and ids.ndim == 1 and ids.size > 0 and bound > 0
             and generation.rime_at_least(8, 0) and launched_whole(ids)):
-        launch = _rime.launch(_rime.expert_order, ids, experts=bound)
+        launch = rime_common.launch(rime_rows.expert_order, ids, experts=bound)
         if _rows_dispatch.rime_planned(launch, lambda op, sm: op.declined(sm)):
-            slots, sorted_ids, bounds, inverse = _rime.expert_order(ids, experts=bound)
+            slots, sorted_ids, bounds, inverse = rime_rows.expert_order(ids, experts=bound)
             return ExpertOrder(slots, sorted_ids.astype(ids.dtype)), bounds, inverse
     return expert_order(ids, bound), None, None
 
@@ -284,11 +285,12 @@ def _combined_table(projected: jax.Array, inverse: jax.Array, shape: tuple[int, 
 def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
                       *rest: jax.Array, wide: bool = False, padded: bool = False) -> jax.Array:
     """`_combined_routes`' meaning: the routes' rows at their slots, weighed and summed wide after the
-    `initial` term where given (with OOB zero-fill when `padded` maps slots through block layout)."""
+    `initial` term where given (with OOB zero-fill when `padded` maps slots through block layout), kept in
+    that accumulator where `wide`."""
     del order
     place, initial = (rest[1], rest[2:]) if padded else (None, rest)
     table = _combined_table(projected, inverse, weights.shape, place)
-    out_dtype = at_least_fp32(projected.dtype) if wide else None
+    out_dtype = combined_dtype(projected, weights, next(iter(initial), None)) if wide else None
     return weighted(projected, table, weights, *initial, out_dtype=out_dtype, oob_fill=padded)
 
 
@@ -307,7 +309,8 @@ def _combined_pulled(saved, operands, cotangent, live, *, padded: bool = False) 
     del saved
     projected, weights, order, inverse, *rest = operands
     rows, top_k = weights.shape
-    wide = jnp.result_type(at_least_fp32(projected.dtype), weights.dtype)
+    # The forward's accumulator, a wide sum's cotangent read whole.
+    wide = at_least_fp32(projected.dtype, weights.dtype, cotangent.dtype)
     summed = cotangent.astype(wide)
     init_index = 6 if padded else 4
 

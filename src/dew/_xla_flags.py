@@ -16,12 +16,37 @@ from collections.abc import Callable
 SPACE = " \t\r\n"
 """What XLA reads as space between flags (parse_flags_from_env.cc's `kWS`): these four alone, never another
 character Python counts as whitespace."""
+DUMP_FLAGS = ("--xla_dump", "--xla_gpu_dump")
+"""XLA_FLAGS that decide whether and what XLA dumps, which `dew.telemetry.compiles.dumps` sets for a run
+alone."""
+PHASE_FLAGS = (*DUMP_FLAGS, "--xla_gpu_load_autotune_results",
+               "--xla_gpu_require_complete_aot_autotune_results", "--xla_gpu_per_fusion_autotune_cache_dir")
+"""XLA_FLAGS of one phase's own (where a run dumps, what a build loads), which compute nothing a program
+does."""
+HOST_FLAGS = ("--xla_force_host_platform_device_count",)
+"""XLA_FLAGS of a process's own host, which size its CPU client and compute nothing a program compiled in it
+does, its own devices compared apart (`dew.training.ahead.BuildTarget`): JAX's compilation cache leaves them
+out of its key too (jax/_src/cache_key.py, `xla_flags_to_exclude_from_cache_key`). A GPU tier part's prepare
+sees no GPU and its run the GPUs it holds, each its host devices (tests/lane_environment.py)."""
 
 
 def spans(flags: str) -> list[tuple[str, str]]:
     """`flags` (an XLA_FLAGS value, a file of them read for its flags, `_stated`) as XLA splits it: each flag
     its name (`--xla_...`) and its span (`_lexed`)."""
     return list(_lexed(_stated(flags)))
+
+
+def computation_flags(flags: str | None = None, *, gpu: bool = True) -> tuple[str, ...]:
+    """The XLA flags, `XLA_FLAGS` by default, that decide what a program of a GPU (`gpu`) or of another
+    device computes (Dew's rounding and division, dew/__init__.py, among them): every one but a phase's own
+    (`PHASE_FLAGS`), its host's (`HOST_FLAGS`) and for another device's XLA's GPU compiler's (`--xla_gpu_`, so
+    what it states holds alike on a host with JAX's CUDA plugin and one without; row 21720), in their order,
+    as XLA reads a flag given twice by its last value; text XLA reads past them (a flags file's comment) none.
+    Which a destination's are: `dew.nn.kernels.generation.target_flags`."""
+    given = os.environ.get("XLA_FLAGS", "") if flags is None else flags
+    apart = (*PHASE_FLAGS, *HOST_FLAGS) if gpu else (*PHASE_FLAGS, *HOST_FLAGS, "--xla_gpu_")
+    # Each flag read whole as XLA reads it: a quoted dump path naming a flag is no flag.
+    return tuple(span for name, span in spans(given) if name and not name.startswith(apart))
 
 
 def inline(flags: str) -> str:

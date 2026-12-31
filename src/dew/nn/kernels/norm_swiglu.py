@@ -31,7 +31,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax.custom_derivatives import SymbolicZero
 
-from dew._rime import composites, rows_dispatch as _rime_rows
+from dew._rime import rows_dispatch as _rime_rows
+from dew._rime.composites import common as rime_common
 from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 
@@ -210,7 +211,7 @@ class NormCase:
     """Whether epsilon is static or handled dynamically by the launch."""
     _epilogue_info: Callable[[], _rime_rows.Epilogue] | None = dataclasses.field(
         default=None, compare=False, repr=False)
-    _make_launch: Callable[[], composites.Launch | None] | None = dataclasses.field(
+    _make_launch: Callable[[], rime_common.Launch | None] | None = dataclasses.field(
         default=None, compare=False, repr=False)
 
     @property
@@ -221,7 +222,7 @@ class NormCase:
         return None if self._epilogue_info is None else self._epilogue_info().untranslated
 
     @property
-    def launch(self) -> composites.Launch | None:
+    def launch(self) -> rime_common.Launch | None:
         return None if self._make_launch is None else self._make_launch()
 
 
@@ -279,7 +280,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
 def _norm_launch(x, scale, dtype, branch, gate, epilogue, inject, *, activation, form: str,
                  weight_offset: bool, after_cast: bool, inverse_rounded: bool, weight_first: bool,
                  supplied_total: bool,
-                 epilogue_info: _rime_rows.Epilogue | None = None) -> composites.Launch | None:
+                 epilogue_info: _rime_rows.Epilogue | None = None) -> rime_common.Launch | None:
     """A norm call's launches as Rime's planner is asked of them (`NormCase.launch`, `_norm_launches`), its
     epsilon, an attribute no plan reads, fp32's; None where the activation after it is no element program
     of its entry (`rows_dispatch.norm_rime_desc`)."""
@@ -291,7 +292,7 @@ def _norm_launch(x, scale, dtype, branch, gate, epilogue, inject, *, activation,
         inverse_rounded=inverse_rounded, weight_first=weight_first, epilogue=epilogue,
         gate_first=form.startswith('gate first'), rounded=form.endswith('rounded'))
     total = jax.ShapeDtypeStruct((*x.shape[:-1], 1), jnp.float32) if supplied_total else None
-    return composites.launch(_norm_launches, x, branch, scale, gate, inject, total, norm=norm)
+    return rime_common.launch(_norm_launches, x, branch, scale, gate, inject, total, norm=norm)
 
 
 def _norm_launches(x, branch, scale, gate, inject, total, *, norm: "_Norm"):
@@ -424,7 +425,7 @@ class SwigluCase:
     shape_fits: bool
     placed: bool
     packed: bool = False
-    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
+    launch: rime_common.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
@@ -465,7 +466,7 @@ def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
     case = SwigluCase(dtypes=dts, shape_fits=shape_fits,
                       placed=rows_placed((gate, up), shard_spec(axes, gate, up, peers=((up, 0),))),
                       packed=False,
-                      launch=None if rows is None else composites.launch(
+                      launch=None if rows is None else rime_common.launch(
                           _swiglu_launches, *(jax.ShapeDtypeStruct(rows, each) for each in dts)))
     return _selected(SWIGLU, case, implementation)
 
@@ -476,7 +477,7 @@ def _packed_choice(implementation, gate_up, specs) -> str:
     rows = jax.ShapeDtypeStruct((math.prod(gate_up.shape[:-2]), 2 * gate_up.shape[-1]), dt)
     case = SwigluCase(dtypes=(dt,), shape_fits=shape_fits,
                       placed=rows_placed((gate_up,), None if specs is None else specs[0]), packed=True,
-                      launch=composites.launch(_swiglu_launches, rows, None) if shape_fits else None)
+                      launch=rime_common.launch(_swiglu_launches, rows, None) if shape_fits else None)
     return _selected(SWIGLU, case, implementation)
 
 
@@ -862,7 +863,7 @@ class SinkhornCase:
     square: bool = False
     size: int = 0
     iters: int = 0
-    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
+    launch: rime_common.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 SINKHORN_SUPPORTS: tuple[Requirement[SinkhornCase], ...] = (
@@ -895,8 +896,8 @@ def sinkhorn_kernel(implementation: str, logits, iters: int, eps: float, *, axes
     case = SinkhornCase(dtypes=(jnp.dtype(logits.dtype),),
                         placed=rows_placed((logits,), shard_spec(axes, logits)), square=square,
                         size=size, iters=iters,
-                        launch=composites.launch(_sinkhorn_launches, logits, size=size, iters=iters,
-                                                 eps=float(eps)) if square else None)
+                        launch=rime_common.launch(_sinkhorn_launches, logits, size=size, iters=iters,
+                                                  eps=float(eps)) if square else None)
     return _selected(SINKHORN, case, implementation)
 
 
@@ -929,7 +930,7 @@ class BlendCase:
     shape_fits: bool
     placed: bool
     size: int = 0
-    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
+    launch: rime_common.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
@@ -1000,7 +1001,7 @@ def blend_kernel(implementation: str, lanes, mixing, rate, total, *,
             if placed:
                 probed = ((lanes, mixing, rate, total) if plan is None
                           else shard_shapes((lanes, mixing, rate, total), plan.specs))
-                launch = composites.launch(_blend_launches, *probed)
+                launch = rime_common.launch(_blend_launches, *probed)
     else:
         placed = True
     case = BlendCase(dtypes=tuple(jnp.dtype(each.dtype) for each in (lanes, mixing, rate, total)),
@@ -1137,7 +1138,7 @@ class StreamMixCase:
     shape_fits: bool
     placed: bool
     size: int = 0
-    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
+    launch: rime_common.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 STREAM_MIX_SUPPORTS: tuple[Requirement[StreamMixCase], ...] = (
@@ -1232,7 +1233,7 @@ def stream_mix_kernel(implementation: str, streams, comb, post, output, *,
             if placed:
                 probed = ((streams, comb, post, output) if plan is None
                           else shard_shapes((streams, comb, post, output), plan.in_specs))
-                launch = composites.launch(_stream_mix_launches, *probed)
+                launch = rime_common.launch(_stream_mix_launches, *probed)
     else:
         placed = True
     case = StreamMixCase(

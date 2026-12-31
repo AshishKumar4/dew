@@ -125,7 +125,7 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
     # refused test_gpu_numerics' vocabulary cell on a GH200). It sees no GPU (its node hides them,
     # CUDA_VISIBLE_DEVICES empty), so one host device: a CPU client of none fails to open ("Could not
     # determine process_index", every GPU part's prepare at main b1f2612c4), and how many its run holds is
-    # no part of what either compiles (`ahead.HOST_FLAGS`).
+    # no part of what either compiles (`dew._xla_flags.HOST_FLAGS`).
     flagged = "cuda" if accelerator is None and tier_wire.preparing(environ) else accelerator
     if flagged is None:
         cpu_devices = MESH_DEVICES

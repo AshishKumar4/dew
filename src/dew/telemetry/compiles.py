@@ -454,10 +454,6 @@ def measured(kind: str) -> Iterator[None]:
                     ledger.heard(kind, seconds, {})
 
 
-DUMP_FLAGS = ("--xla_dump", "--xla_gpu_dump")
-"""XLA_FLAGS that decide whether and what XLA dumps, which `dumps` sets for a run alone."""
-
-
 def dumps(directory: Path, environment: Mapping[str, str]) -> dict[str, str]:
     """`environment` for a run whose every compile, in it or any process it starts from any directory, its
     compilers write under `directory`: XLA's (`--xla_dump_to`, unfiltered, whatever the environment said of
@@ -474,7 +470,7 @@ def dumps(directory: Path, environment: Mapping[str, str]) -> dict[str, str]:
         with tempfile.NamedTemporaryFile(dir=root / part, prefix=".written-"):
             pass
     dumping = _xla_flags.appended(environment.get("XLA_FLAGS", ""), f"--xla_dump_to={root / 'xla'}",
-                                  dropping=lambda name: name.startswith(DUMP_FLAGS))
+                                  dropping=lambda name: name.startswith(_xla_flags.DUMP_FLAGS))
     kept = {name: value for name, value in environment.items() if not name.startswith("MOSAIC_GPU_DUMP")}
     return {**kept, "XLA_FLAGS": dumping, "MOSAIC_GPU_DUMP_TO": str(root / "mosaic")}
 

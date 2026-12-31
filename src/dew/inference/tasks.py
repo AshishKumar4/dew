@@ -1874,10 +1874,13 @@ class _Held:
     def placed(self) -> Variables:
         """The tree held as its model decodes from it, on the devices, whole and frozen as the tree held is
         (`_whole`), so a program over either traces one structure: a load's placed from the host weights it
-        holds, where it placed them (`restored`), any other from the tree held (`resident`)."""
+        holds, where it placed them (`restored`), any other from the tree held (`resident`); an FP8 release's
+        matrices split inside their steps laid for their devices once (`coded_rows.laid_fp8_shares`)."""
+        from dew.nn.coded_rows import laid_fp8_shares
+
         layout = _layout(self.model, self.variables, split=self.split)
         if layout not in self._placed:
-            self._placed[layout] = (
+            self._placed[layout] = laid_fp8_shares(
                 self.restored.placed(self.model, self.variables, layout) if self.restored is not None else
                 _whole(resident(self.model, self.variables, split=self.split, layout=layout)))
         return self._placed[layout]

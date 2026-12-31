@@ -42,12 +42,13 @@ admitted by as this start finds it."""
 def name(digest: str, mesh: Mesh, rung: JSON, *, run: str) -> str | None:
     """What the step of `digest` (`rungs.step_digest`) at `rung` is kept by for the next process of `run`, the
     directory it is resumed from, on `mesh`'s kinds of device, beside every setting its trace reads of its
-    process (`restarts.surroundings`), as a program kept for a restart is: a start takes it with nothing
-    traced to hold it to. Another run of the same configuration searches its own. The facts its trace asked
-    of the process are kept beside it (`keep`), as another start's own trace may ask others. The memory its
-    devices had left is no part of it, which each process of a run finds its own: a start that takes the step
-    checks it against its devices'. None where no statement names some of that."""
-    around = restarts.surroundings()
+    process (`restarts.surroundings`, the XLA flags among them `mesh`'s), as a program kept for a restart
+    is: a start takes it with nothing traced to hold it to. Another run of the same configuration searches
+    its own. The facts its trace asked of the process are kept beside it (`keep`), as another start's own
+    trace may ask others. The memory its devices had left is no part of it, which each process of a run
+    finds its own: a start that takes the step checks it against its devices'. None where no statement names
+    some of that."""
+    around = restarts.surroundings(mesh.devices.flat[0])
     assignment = [(device.device_kind, device.id) for device in mesh.devices.flat]
     return None if around is None else hashlib.sha256(
         json.dumps([digest, assignment, rung, around, run], sort_keys=True).encode()).hexdigest()

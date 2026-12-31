@@ -15,7 +15,7 @@ from flax import linen as nn
 from jax.ad_checkpoint import checkpoint_name
 from jax.typing import DTypeLike
 
-from dew._rime import composites
+from dew._rime.composites import attention as rime_attention
 from dew.layout import Coordinates
 from dew.mesh import logical_spec
 from dew.nn import attention_rime
@@ -260,7 +260,7 @@ class _Masking(NamedTuple):
     sources: int | None = None
     """How many of `key`, the first, lie in a source of their own (a looped block's first pass's,
     `pass_keys.sources`), every run within one (`scaled_dot_product_attention`'s `key_sources`)."""
-    carried: composites.Carried | None = None
+    carried: rime_attention.Carried | None = None
     """A later pass's cached step's own keys of its window as the softmax's state before its first pass's
     store's first key, which its decode starts from where the store lies (`pass_keys.cached`)."""
 
@@ -1139,11 +1139,11 @@ class CausalSelfAttention(nn.Module):
         made where it is read."""
         B, S, _ = x.shape
         own_gate = need_gate and self.ctx.output_gate and self.gate_projection != 'query'
-        extras = ((self.gate_proj,) if own_gate else ()) + ((self.indexer.index_qk_proj,) if index else ())
-        # The bias's states and the sinks join a launch the query's projections share already: beside one
-        # projection alone (a packed one's) they would make a join of their own, which a run's kernels may
-        # refuse where its projection alone was taken (row 21696).
-        terms = ((self.relative,) if relative else ()) + ((self.sink_proj,) if sinks else ())
+        # The gate's, the indexer's, the bias states' and the sinks' projections ride the join of the query's
+        # (`joined.BesideCase.core`): beside a projection alone (a packed layer's query, key and value, or a
+        # query read apart) they join only where a launch or the run's recipe takes them (rows 21696, 21737).
+        extras = (((self.gate_proj,) if own_gate else ()) + ((self.indexer.index_qk_proj,) if index else ())
+                  + ((self.relative,) if relative else ()) + ((self.sink_proj,) if sinks else ()))
         projected_kv = joined = None
         group = self._group()
         if group is not None and self._packed():
@@ -1164,7 +1164,7 @@ class CausalSelfAttention(nn.Module):
             base = ((self.q_proj, self.k_proj, self.v_proj) if same and group is not None
                     else (self.q_proj, self.k_proj) if same and not self.ctx.kv_shared and self.ctx.k_eq_v
                     else (self.q_proj,))
-            joined = side_by_side_group(base, extras + (terms if len(base) > 1 else ()), x)
+            joined = side_by_side_group(base, extras, x)
             projected = self.q_proj(x) if joined is None else joined[id(self.q_proj)]
             if joined is not None and len(base) > 1:
                 second = self.v_proj if len(base) == 3 else self.k_proj
@@ -1924,7 +1924,7 @@ class CausalSelfAttention(nn.Module):
                      dense_kv: tuple[jax.Array, jax.Array] | Callable[[], tuple[jax.Array, jax.Array]],
                      paged_reads: jax.Array, dense_reads: jax.Array, starts, sinks,
                      route: tuple[Route | None, Route | None] | None = None, gate=None, at=None,
-                     carried: composites.Carried | None = None) -> jax.Array:
+                     carried: rime_attention.Carried | None = None) -> jax.Array:
         """Run one decode step through a paged kernel when available, else gathered `_decode_attention`,
         its output gated by `gate` where given: the gathered call's template takes it (`output_hook`), the
         paged kernel's output after it. Given `at` `[rows, S, K]`, a row's S queries each read slots of their

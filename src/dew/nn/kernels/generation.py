@@ -24,7 +24,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from dew import _cache, _keys
+from dew import _cache, _keys, _xla_flags
 from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, cuda_platform, is_gpu
 from dew._records import scoped
 from dew.nn.kernels.targets import (
@@ -372,6 +372,17 @@ def target_key() -> str:
     if assumption() is not None or is_gpu(jax.default_backend()):
         return gpu_target()._rime_handle.semantic_key()
     return jax.default_backend()
+
+
+def target_flags(target: GpuTarget | None = None, device=None) -> tuple[str, ...]:
+    """The XLA flags deciding what `target`'s programs (this process's, `gpu_target`, where None) on `device`
+    compute (`dew._xla_flags.computation_flags`), XLA's GPU compiler's where it compiles them (no Rime
+    plugin's, `dew._cache.rime_build`; XLA's where `device` is None): what a build and its pretrace key, a
+    rung, a kept step and a program kept for a restart state, alike on hosts with and without JAX's CUDA
+    plugin and its loop default (rows 21720, 21744)."""
+    target = gpu_target() if target is None else target
+    xla = capability(target.generation) is not None and (device is None or _cache.rime_build(device) is None)
+    return _xla_flags.computation_flags(gpu=xla)
 
 
 def gpu_target(identifier: str | None = None) -> GpuTarget:

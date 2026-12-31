@@ -54,9 +54,11 @@ class Shares(NamedTuple):
             spec = P(*(None,) * (stack.ndim - 2), self.depth or None, self.width or None)
             placed = jax.tree.map(lambda _: spec, stack)
         elif isinstance(stack, formats.PACKED_BANKS):
-            # Each leaf's axes are its matrix's leading ones (None) and its depth and width, by those names.
+            # Each leaf's axes are its matrix's leading ones (None) and its depth and width, by those names:
+            # a cut bank's scales whole, but where its placement laid them for its shares (`Fp8Bank.laid`).
             mesh = {None: None, "depth": self.depth or None, "width": self.width or None}
-            whole = {**mesh, "depth": None} if self.cut else mesh
+            laid = isinstance(stack, formats.Fp8Bank) and stack.laid is not None
+            whole = {**mesh, "depth": None} if self.cut and not laid else mesh
             leaves = stack.leaf_axes((*(None,) * (len(stack.shape) - 2), "depth", "width"))
             specs = {name: P(*((whole if name == "scales" else mesh)[axis] for axis in axes))
                      for name, axes in leaves.items()}

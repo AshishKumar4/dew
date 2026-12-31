@@ -152,7 +152,8 @@ class LightningAttention(nn.Module):
         shards = sequence_split(call.decode, tokens)
         # A server's mixed call runs its rows' memories apart, its projections and norm on its one row.
         admitted = admitted_rows(self, call.metadata, length, STATE) if call.decode else None
-        if (plan := side_by_side((self.qkv_proj, self.output_gate), x)) is not None:
+        # The gate rides the one projection of query, key and value (`joined.BesideCase.core`, row 21737).
+        if (plan := side_by_side((self.qkv_proj, self.output_gate), x, core=1)) is not None:
             qkv_raw, gate_raw = plan()
         else:
             qkv_raw, gate_raw = self.qkv_proj(x), None

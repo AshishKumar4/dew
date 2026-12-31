@@ -769,23 +769,34 @@ def gathering_planned[L, E](objective: Objective[L, E], variables: Variables, me
             if selected is None:
                 return None
             decoder, store = selected
+        from dew.nn.expert_parameters import retained_expert_axes
+
         dropped = gathered_axes(tuple(axis for axis in token_axes if mesh.shape.get(axis, 1) > 1))
+        entries = [
+            (tuple(jax.tree_util.DictKey(k) for k in (collection, *root)) + tuple(path),
+             keys, leaf, collection == "params" and decoder.summed_reads(keys, leaf.ndim))
+            for collection in ("params", FROZEN)
+            for path, leaf in jax.tree_util.tree_leaves_with_path(store.get(collection, {}))
+            if decoder.gathered_reads(keys := dict_keys(path), leaf.ndim)
+        ]
+        retained = retained_expert_axes(
+            [(full_path, leaf.shape,
+              leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding)
+              else jax.sharding.PartitionSpec(), summed)
+             for full_path, _, leaf, summed in entries],
+            mesh, dropped)
         reads = []
-        for collection in ("params", FROZEN):
-            for path, leaf in jax.tree_util.tree_leaves_with_path(store.get(collection, {})):
-                keys = dict_keys(path)
-                if not decoder.gathered_reads(keys, leaf.ndim):
-                    continue
-                if isinstance(leaf.sharding, NamedSharding):
-                    spec = leaf.sharding.spec
-                    kept = kept_axes(spec, lambda axis: axis not in dropped)
-                    held = NamedSharding(mesh, kept).shard_shape(leaf.shape)
-                    local = NamedSharding(mesh, spec).shard_shape(leaf.shape)
-                else:
-                    held = local = leaf.shape
-                reads.append(GatheredLeaf(keys, held, math.prod(held) - math.prod(local),
-                                          leaf.dtype.itemsize, collection == "params"
-                                          and decoder.summed_reads(keys, leaf.ndim)))
+        for (_, keys, leaf, summed), owned in zip(entries, retained, strict=True):
+            if isinstance(leaf.sharding, NamedSharding):
+                spec = leaf.sharding.spec
+                dropped_for = dropped - owned
+                kept = kept_axes(spec, lambda axis, _d=dropped_for: axis not in _d)
+                held = NamedSharding(mesh, kept).shard_shape(leaf.shape)
+                local = NamedSharding(mesh, spec).shard_shape(leaf.shape)
+            else:
+                held = local = leaf.shape
+            reads.append(GatheredLeaf(keys, held, math.prod(held) - math.prod(local),
+                                      leaf.dtype.itemsize, summed))
     return GatheredLoop(root, span, tuple(reads)) if any(read.extra for read in reads) else None
 
 

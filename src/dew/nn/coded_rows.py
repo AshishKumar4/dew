@@ -92,8 +92,9 @@ def expert_projections(activation: GatedActivation) -> tuple[str, ...]:
 def projection_forms(forms: ExpertForms, projections: tuple[str, ...]) -> FrozenDict[str, str]:
     """Each of an expert layer's `projections`' formats under its `forms` (`expert_forms`), by name, one whose
     rows stay as they are named none: the one spelling of a layer's rounding whichever `forms` states it in (a
-    format for every projection, or each named). A format named for a projection the experts do not have is
-    refused."""
+    format for every projection, or each named). A format named for a projection the experts do not have, or
+    one no `row_format` names, is refused, as a mixture's are."""
+    forms = expert_forms(forms)
     if isinstance(forms, Mapping) and (unknown := set(forms) - set(projections)):
         raise ValueError(f"these experts' projections are {', '.join(projections)}: no "
                          f"{', '.join(sorted(unknown))} rounds its rows")
@@ -125,7 +126,7 @@ class CodedRows(NamedTuple):
 def coded_rows(x: jax.Array, form: str, compute: Dtype) -> CodedRows:
     """`x` `[..., depth]` rounded to `form` (`row_format`) from the dtype it comes in, its values in
     `compute`. A derivative passes the rounding straight through: the rows' own, over their scales."""
-    return _CODED(x, form, jnp.dtype(compute))
+    return _CODED(x, row_format(form), jnp.dtype(compute))
 
 
 def formed_in(form: str | None, compute: Dtype) -> Dtype:
@@ -140,8 +141,12 @@ def formed_in(form: str | None, compute: Dtype) -> Dtype:
 def _coded(x: jax.Array, form: str, compute: jnp.dtype) -> CodedRows:
     if form == "mxfp8":
         return _fp8(x, fp8_row_format(32, power_of_two=True), compute, floor=_LEAST)
-    if form.startswith("fp8"):
-        return _fp8(x, form, compute)
+    if form == "nvfp4":
+        return _nvfp4(x, compute)
+    return _fp8(x, form, compute)
+
+
+def _nvfp4(x: jax.Array, compute: jnp.dtype) -> CodedRows:
     wide = at_least_fp32(x.dtype)
     codes, blocks, scales = bits.nvfp4_rows_coded(x.astype(wide))
     each = jnp.repeat(blocks.astype(wide), x.shape[-1] // blocks.shape[-1], axis=-1)
@@ -296,25 +301,30 @@ def fp8_share(x: jax.Array, form: str, compute: Dtype, bank: Fp8Bank, axes: tupl
     the scales or, of a split that cuts a 128-deep step (`Shares.cut`), all of them. Such a share is laid
     where it lies in the whole steps it spans, zeros beside it, which add nothing to the device's sums. A
     block of the rows several devices hold takes its scale from its largest magnitude over all of them, the
-    one value a row each exchanges of it; every other block's stays its device's own."""
+    one value a row each exchanges of it; every other block's stays its device's own. A bank its placement
+    laid for these shares (`Fp8Bank.laid`) is each device's share as it lies, laid once where each call laid
+    its codes and their steps' scales anew (row 21502)."""
+    from dew.nn.kernels.formats import fp8_share_steps
+
     share, size = x.shape[-1], math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in axes)
     block, _ = fp8_row_blocks(form, -(-share * size // SCALE_DEPTH) * SCALE_DEPTH)
     if size == 1 or share % block == 0:
+        # A bank laid for shares read whole here is its product's to read whole (`Fp8Bank.admitted`).
         return x, fp8_row_codes(x.astype(compute), form), bank
+    if bank.laid is not None and bank.laid != (size, share * size):
+        raise ValueError(f"an FP8 release's matrix laid for {bank.laid[0]} shares of its {bank.laid[1]} "
+                         f"inputs is read in {size} of {share}")
     start = jax.lax.axis_index(axes) * share
-    first, steps = start // SCALE_DEPTH, share // SCALE_DEPTH
+    first, steps = start // SCALE_DEPTH, fp8_share_steps(share)
     if share % SCALE_DEPTH:
-        # Shares start a multiple of `apart` into a step.
-        apart = math.gcd(share, SCALE_DEPTH)
-        steps = -(-(share + SCALE_DEPTH - apart) // SCALE_DEPTH)
-
         def laid(plane: jax.Array) -> jax.Array:
             held = jnp.zeros((*plane.shape[:-1], steps * SCALE_DEPTH), plane.dtype)
             return jax.lax.dynamic_update_slice_in_dim(held, plane, start % SCALE_DEPTH, axis=-1)
 
-        x, bank = laid(x), dataclasses.replace(
+        x = laid(x)
+        bank = (dataclasses.replace(bank, laid=None) if bank.laid is not None else dataclasses.replace(
             bank, codes=laid(jnp.asarray(bank.codes)),
-            scales=_steps_from(jnp.asarray(bank.scales), first, steps, axis=-2))
+            scales=_steps_from(jnp.asarray(bank.scales), first, steps, axis=-2)))
 
     # The blocks a boundary between two shares cuts, and each step's block, counted from the device's first.
     cut = np.unique([at // block for at in range(share, share * size, share) if at % block])
@@ -337,6 +347,69 @@ def fp8_share(x: jax.Array, form: str, compute: Dtype, bank: Fp8Bank, axes: tupl
         return own[..., jnp.minimum(of, held - 1)][..., None]
 
     return x, fp8_row_codes(jax.lax.stop_gradient(x).astype(compute), form, agreed=agreed), bank
+
+
+def laid_fp8_shares(variables):
+    """`variables` with each FP8 release's matrix whose placement splits its depth inside its 128-deep steps
+    laid for that split once (`Fp8Bank.laid_over`), its codes and scales split alike along the depth, where
+    each product of a share laid its codes and their steps' scales anew (`fp8_share`, row 21502); every other
+    leaf as it is placed."""
+    from dew.mesh import mesh_axes, spec_partitions
+    from dew.nn.kernels.formats import Fp8Bank
+    from dew.nn.kernels.options import program
+
+    def laid(bank):
+        placed = getattr(bank.codes, "sharding", None) if isinstance(bank, Fp8Bank) else None
+        if not isinstance(placed, jax.sharding.NamedSharding) or bank.laid is not None:
+            return bank
+        spec = spec_partitions(placed.spec, bank.codes.ndim)
+        shares, depth = math.prod(placed.mesh.shape[axis] for axis in mesh_axes(spec[-1])), bank.shape[-2]
+        if shares == 1 or not depth // shares % SCALE_DEPTH:
+            return bank
+        # The scales split as the codes' depth and width lie (`Fp8Bank.leaf_axes`).
+        scales = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
+            *spec[:-2], spec[-1], spec[-2]), memory_kind=placed.memory_kind)
+        laying = program(_laid_planes, static_argnums=(1,), out_shardings=(placed, scales))
+        codes, scales = laying(bank, shares)
+        return dataclasses.replace(bank, codes=codes, scales=scales, laid=(shares, depth))
+
+    return jax.tree.map(laid, variables, is_leaf=lambda leaf: isinstance(leaf, Fp8Bank))
+
+
+def _laid_planes(bank, shares: int) -> tuple:
+    """`bank`'s codes and scales laid for `shares` devices splitting its depth (`Fp8Bank.laid_over`)."""
+    held = bank.laid_over(shares)
+    return held.codes, held.scales
+
+
+def whole_fp8_shares(variables, *, shapes: bool = False):
+    """`variables` with each FP8 release's matrix laid for its devices (`laid_fp8_shares`) as it lies whole
+    (`Fp8Bank.unlaid`), what a reload checks a tree against and places it onto: its arrays unlaid, or where
+    `shapes`, the whole matrix's shapes, its codes where the laid ones lie and its scales whole along the
+    depth, which `laid_fp8_shares` lays again once placed; every other leaf as it is."""
+    from dew.mesh import spec_partitions
+    from dew.nn.kernels.formats import Fp8Bank
+
+    def as_whole(bank):
+        if not isinstance(bank, Fp8Bank) or bank.laid is None:
+            return bank
+        if not shapes:
+            return bank.unlaid()
+        # Read from its statics alone, never traced: a gather along a split axis is no shape's to ask.
+        (*leading, width, _), depth = bank.codes.shape, bank.laid[1]
+        planes = (((*leading, width, depth), bank.codes.dtype),
+                  ((*leading, -(-depth // SCALE_DEPTH), width), bank.scales.dtype))
+        placed, wheres = getattr(bank.codes, "sharding", None), (None, None)
+        if isinstance(placed, jax.sharding.NamedSharding):
+            spec = spec_partitions(placed.spec, bank.codes.ndim)
+            wheres = (placed, jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
+                *spec[:-2], None, spec[-2]), memory_kind=placed.memory_kind))
+        # Its codes and scales, its leaves in their order.
+        return jax.tree.unflatten(jax.tree.structure(dataclasses.replace(bank, laid=None)), [
+            jax.ShapeDtypeStruct(shape, dtype, sharding=where)
+            for (shape, dtype), where in zip(planes, wheres, strict=True)])
+
+    return jax.tree.map(as_whole, variables, is_leaf=lambda leaf: isinstance(leaf, Fp8Bank))
 
 
 def _steps_from(plane: jax.Array, first: jax.Array, steps: int, *, axis: int) -> jax.Array:

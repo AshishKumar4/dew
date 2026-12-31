@@ -32,7 +32,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import PartitionSpec as P
 
-from dew._rime import composites as _rime_composites
+from dew._rime.composites import common as rime_common
 from dew._rime.rows_dispatch import rime_kernel
 from dew.nn import norms
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
@@ -941,7 +941,7 @@ def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tu
                   slots: tuple[int, int, int, bool] | None, delta: bool, turns: int = 0,
                   state_read: tuple[str, int] = ('after', 1), own: bool = False,
                   leaves: bool = False, lane: int = 0, independent: bool = False,
-                  wide: bool = False, skip: bool = False, whole: bool = False) -> _rime_composites.Launch:
+                  wide: bool = False, skip: bool = False, whole: bool = False) -> rime_common.Launch:
     """The chunked rule's launches of a shard's call as Rime's planner is asked of them (`_delta_launches`):
     its queries and keys of `heads`' key heads, its values of their value heads and widths, over `tokens`,
     a decay a head's or a key's each (`per_key`, None for none), a forked call's table of memories its
@@ -967,7 +967,7 @@ def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tu
     weights = jax.ShapeDtypeStruct((value_heads, key_width), jnp.float32) if own else None
     frames = (jax.ShapeDtypeStruct((batch, documents, value_heads, turns, 2), jnp.float32)
               if slots and turns else None)
-    return _rime_composites.launch(
+    return rime_common.launch(
         _delta_launches, keys, keys, values, g, scalars, state, starts, keys if reads else None, forks, forks,
         forks, entries, weights, frames, key_width=key_width, held=held, delta=delta, state_read=state_read,
         training=training, leaves=leaves, lane=lane, independent=independent, wide=wide, whole=whole)

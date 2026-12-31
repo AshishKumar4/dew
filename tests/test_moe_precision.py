@@ -551,7 +551,7 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
 
 def _check_paired_mxfp8_and_rime_composites(rng, numerics, indices) -> None:
     """Verify sm103 native b_parts=2 + gathered_rows (with/without Residual.MX_CODES) and Rime decomps."""
-    from dew._rime import composites as rime_comp
+    from dew._rime.composites import common as rime_common, rows as rime_rows
     from dew.nn import expert_routes, programs
     from dew.nn.expert_routes import _inverted, expert_order as ref_expert_order
     from dew.nn.moe import ExpertMLP
@@ -589,13 +589,13 @@ def _check_paired_mxfp8_and_rime_composites(rng, numerics, indices) -> None:
     g3_idx = jnp.asarray([1, 0, 2], jnp.int32)
     ref3_in = g3_src.at[g3_idx].get(mode="fill", fill_value=0, wrap_negative_indices=False)
     e_ids = indices.ravel()
-    with rime_comp.meaning():
-        gc, gs = rime_comp.block_quantize(g_src, gather=g_idx, format="mxfp8", transpose=True,
+    with rime_common.meaning():
+        gc, gs = rime_rows.block_quantize(g_src, gather=g_idx, format="mxfp8", transpose=True,
                                           tiled_scales=True)
-        rc, rs = rime_comp.block_quantize(ref_in, format="mxfp8", transpose=True, tiled_scales=True)
-        gc3, gs3 = rime_comp.block_quantize(g3_src, gather=g3_idx, format="mxfp8")
-        rc3, rs3 = rime_comp.block_quantize(ref3_in, format="mxfp8")
-        slots, s_ids, bounds, inv = rime_comp.expert_order(e_ids, experts=4)
+        rc, rs = rime_rows.block_quantize(ref_in, format="mxfp8", transpose=True, tiled_scales=True)
+        gc3, gs3 = rime_rows.block_quantize(g3_src, gather=g3_idx, format="mxfp8")
+        rc3, rs3 = rime_rows.block_quantize(ref3_in, format="mxfp8")
+        slots, s_ids, bounds, inv = rime_rows.expert_order(e_ids, experts=4)
     np.testing.assert_array_equal(np.asarray(gc), np.asarray(rc))
     np.testing.assert_array_equal(np.asarray(gs), np.asarray(rs))
     np.testing.assert_array_equal(np.asarray(gc3), np.asarray(rc3))
@@ -618,7 +618,9 @@ def _check_paired_mxfp8_and_rime_composites(rng, numerics, indices) -> None:
 
 
 def _check_explicit_paired_mxfp8() -> None:
-    """Equal Explicit N-sharded paired MXFP8 halves keep native b_parts=2 locally per shard on sm103."""
+    """Equal Explicit N-sharded paired MXFP8 halves keep native b_parts=2 at local width 256 on sm103."""
+    from jax.core import ShapedArray
+
     from dew.distributed.placement import MeshSpec
     from dew.nn import programs
     from dew.nn.kernels import projections
@@ -643,10 +645,16 @@ def _check_explicit_paired_mxfp8() -> None:
     with (jax.default_device(devices[0]), generation.assumed("sm103"), recomputing((), retained=saved)):
         traced = jax.jit(chain).trace(rows, gate, up, down)
         traced.lower(lowering_platforms=("cuda",))
-    eqns = list(programs.equations(traced.jaxpr.jaxpr))
-    gmm_attrs = [{key: leaves[0] for key, leaves, _ in eq.params["attributes"]} for eq in eqns
-                 if eq.primitive.name == "composite" and eq.params["name"] == "rime.grouped_gmm"]
-    assert any(a.get("b_parts") == 2 for a in gmm_attrs), gmm_attrs
+    paired_eqns = [
+        eq for eq in programs.equations(traced.jaxpr.jaxpr)
+        if eq.primitive.name == "composite" and eq.params["name"] == "rime.grouped_gmm"
+        and {key: leaves[0] for key, leaves, _ in eq.params["attributes"]}.get("b_parts") == 2
+    ]
+    assert paired_eqns, "expected native b_parts=2 grouped_gmm on equal Explicit N-sharded halves"
+    shapes = [(a.shape, b.shape) for eq in paired_eqns
+              if isinstance(a := eq.invars[1].aval, ShapedArray)
+              and isinstance(b := eq.invars[2].aval, ShapedArray)]
+    assert shapes and all(s == ((2, 256, 256), (2, 256, 256)) for s in shapes), shapes
 
 
 def test_a_mixtures_shared_experts_join_its_routes_in_one_sum():

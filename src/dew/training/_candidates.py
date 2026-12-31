@@ -954,10 +954,24 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
         # matrices. A window holding sums laid out otherwise is relaid as the step's (`_windows.relaid`).
         return None
     # Read where the decoder's parameters are stored (`stored_at`), retaining non-`axes` shards (row 17651).
+    from dew.nn.expert_parameters import retained_expert_axes
+    from dew.nn.sharding import stored_on
+
+    stored_mesh, axes_set = stored_on(mesh), frozenset(axes)
+    prefix = tuple(jax.tree_util.DictKey(k) for k in ("params", *root))
     with stored_at(*root):
+        entries = list(jax.tree_util.tree_leaves_with_path(params))
+        leaf_info = [
+            (prefix + tuple(path), leaf.shape,
+             settings.layout.leaf_spec(stored_mesh, prefix + tuple(path), leaf),
+             decoder.summed_reads(dict_keys(path), leaf.ndim))
+            for path, leaf in entries
+        ]
+        retained = retained_expert_axes(leaf_info, stored_mesh, axes_set)
         paths = tuple(
-            root + keys for path, leaf in jax.tree_util.tree_leaves_with_path(params)
-            if decoder.summed_reads(keys := dict_keys(path), leaf.ndim)
+            root + dict_keys(path)
+            for (path, _), (_, _, _, summed), owned in zip(entries, leaf_info, retained, strict=True)
+            if summed and not (owned & axes_set)
         )
     return HandedCopies(paths, axes, mesh) if paths else None
 
