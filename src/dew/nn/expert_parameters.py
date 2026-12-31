@@ -306,63 +306,69 @@ def _read_wide[Parameters](parameters: Parameters, *, deferred: bool = False,
     return leaves, wide, read
 
 
-def _expert_dim(axes: LogicalAxes | None) -> int | None:
+class RetainedAxes(struct.PyTreeNode):
+    """Per-leaf exchange axes kept split in place (`owned`) and storage-only state axes (`release`) that
+    must be unsharded outside active token reduction axes so `exp` retains its exchange prefix."""
+
+    owned: frozenset[str] = struct.field(pytree_node=False)
+    release: frozenset[str] = struct.field(pytree_node=False)
+
+
+NO_RETAINED = RetainedAxes(frozenset(), frozenset())
+
+
+def _expert_dim(axes: LogicalAxes | None, *, packed_plane: bool = False) -> int | None:
     """Leading declared `exp` dimension past any leading stacked layer axes, or None."""
     if axes is None:
         return None
     exp_dim = next((index for index, axis in enumerate(axes) if axis is not None), len(axes))
-    return exp_dim if len(axes) - exp_dim >= 2 and over_experts(axes[exp_dim:]) else None
+    min_rank = 1 if packed_plane else 2
+    return exp_dim if len(axes) - exp_dim >= min_rank and over_experts(axes[exp_dim:]) else None
 
 
 def _expert_group(path) -> tuple[str, ...]:
-    """Dispatch-group key for an `over_experts` parameter: its enclosing `experts` subtree."""
+    """Dispatch-group key for an `over_experts` parameter: its enclosing `experts` subtree across
+    `params`, `FROZEN`, and `QUANTIZATION`."""
     from dew.batch import FROZEN
 
+    from .dense import QUANTIZATION
     from .sharding import parameter_path
 
     names = parameter_path(path)
-    trimmed = names[1:] if names and names[0] in ('params', FROZEN) else names
+    trimmed = names[1:] if names and names[0] in ('params', FROZEN, QUANTIZATION) else names
     at = next((index for index in range(len(trimmed) - 1, -1, -1) if trimmed[index] == 'experts'), None)
     return trimmed[:at + 1] if at is not None else trimmed[:-1]
-
-
-def exchanged_expert_axes(path, shape: tuple[int, ...], spec: P,
-                          mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh) -> frozenset[str]:
-    """Mesh axes splitting an expert parameter's `exp` dimension that its mixture exchanges tokens over."""
-    from .expert_routes import exchange_axes
-    from .sharding import declared_axes, declared_dispatch
-
-    exp_dim = _expert_dim(declared_axes(path, len(shape)))
-    if exp_dim is None:
-        return frozenset()
-    placed = mesh_axes(spec_partitions(spec, len(shape))[exp_dim])
-    if not placed:
-        return frozenset()
-    return frozenset(exchange_axes(declared_dispatch(path), shape[exp_dim], placed, mesh))
 
 
 def retained_expert_axes(
     leaves: Sequence[tuple[Sequence, tuple[int, ...], P, bool]],
     mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
     gather_axes: Collection[str],
-) -> list[frozenset[str]]:
-    """Complete-layer exchange axes retained in place per `(path, shape, spec, reduced)` leaf when
-    `gather_axes` would otherwise be gathered: mirrors `banks_placed_over`/`own_split` after releasing
-    non-exchange gathered axes (such as `sequence` folded onto `exp` by `Layout.state_spec`), so every
-    `over_experts` leaf of a mixture shares one coherent decision across gathering, handoff, and planning."""
+) -> list[RetainedAxes]:
+    """Complete-layer exchange axes retained in place (`owned`) and non-exchange storage state axes to
+    release (`release`) per `(path, shape, spec, reduced)` leaf when `gather_axes` are active reduction
+    axes: mirrors `banks_placed_over`/`own_split` after releasing non-exchange gathered and state axes
+    (such as `sequence` folded onto `exp` by `Layout.state_spec`, even on indivisible sequence lengths),
+    unifying dense and packed `QUANTIZATION` planes of each mixture across gathering, handoff, and sizing."""
+    from dew.mesh import STATE_AXES
+
     from .expert_routes import exchange_axes, expert_axes
     from .sharding import declared_axes, declared_dispatch
 
-    gather_set = frozenset(gather_axes)
-    retained: list[frozenset[str]] = [frozenset() for _ in leaves]
-    groups: dict[tuple[str, ...], list[tuple[int, int, str, tuple[str, ...], bool]]] = {}
-    for index, (path, shape, spec, reduced) in enumerate(leaves):
-        exp_dim = _expert_dim(declared_axes(path, len(shape)))
+    reduce_set = frozenset(gather_axes)
+    state_set = frozenset(axis for axis in STATE_AXES if mesh.shape.get(axis, 1) > 1)
+    releasable = reduce_set | state_set
+    retained = [NO_RETAINED] * len(leaves)
+    groups: dict[tuple[str, ...], list[tuple[int, int, str, tuple[str, ...], frozenset[str]]]] = {}
+    for index, (path, shape, spec, _) in enumerate(leaves):
+        packed_plane = bool(path and isinstance(path[-1], jax.tree_util.GetAttrKey))
+        exp_dim = _expert_dim(declared_axes(path, len(shape)), packed_plane=packed_plane)
         if exp_dim is None:
             continue
         placed = mesh_axes(spec_partitions(spec, len(shape))[exp_dim])
+        elsewhere = frozenset(spec_axes(spec)) - frozenset(placed)
         groups.setdefault(_expert_group(path), []).append(
-            (index, shape[exp_dim], declared_dispatch(path), placed, reduced))
+            (index, shape[exp_dim], declared_dispatch(path), placed, elsewhere))
     for members in groups.values():
         counts = {count for _, count, *_ in members}
         dispatches = {dispatch for _, _, dispatch, *_ in members}
@@ -374,16 +380,26 @@ def retained_expert_axes(
         while held:
             cand = exp_axes[:held]
             if exchange_axes(dispatch, num_experts, cand, mesh) == cand:
-                released = gather_set - frozenset(cand)
-                if all(
-                    (kept := tuple(a for a in placed if a not in released)) == cand[:len(kept)]
-                    and (not (whole := cand[len(kept):]) or (reduced and set(whole) <= gather_set))
-                    for _, _, _, placed, reduced in members
-                ):
-                    break
+                released = releasable - frozenset(cand)
+                kept_lens = []
+                valid = True
+                for _, _, _, placed, elsewhere in members:
+                    kept = tuple(a for a in placed if a not in released)
+                    whole = cand[len(kept):]
+                    if kept != cand[:len(kept)] or (elsewhere - released) & set(whole):
+                        valid = False
+                        break
+                    kept_lens.append(len(kept))
+                if valid:
+                    if (supported := max(kept_lens, default=0)) == held:
+                        break
+                    held = supported
+                    continue
             held -= 1
         if held:
             cand_set = frozenset(exp_axes[:held])
             for index, _, _, placed, _ in members:
-                retained[index] = cand_set & frozenset(placed)
+                placed_set = frozenset(placed)
+                retained[index] = RetainedAxes(
+                    cand_set & placed_set, (placed_set & state_set) - cand_set - reduce_set)
     return retained

@@ -186,7 +186,10 @@ def rows_at(table: jax.Array | CodedRows, ids: jax.Array) -> jax.Array:
         codes, scales = (_held_rows_of(part, held) for part in (table.codes, table.scales))
         return codes.astype(jnp.float32) * jnp.where(real[..., None], scales.astype(jnp.float32), jnp.nan)
     if not on_host(table):
-        return jnp.take(table.reshape(-1, table.shape[-1]), jnp.where(real, places, count), axis=0)
+        from .sharding import rows_taken
+
+        return rows_taken(jnp.asarray(table).reshape(-1, table.shape[-1]), jnp.where(real, places, count),
+                          mode="fill")
     return jnp.where(real[..., None], _held_rows_of(table, held), jnp.nan)
 
 
@@ -198,7 +201,9 @@ def _held_rows_of(table: jax.Array | np.ndarray, ids: jax.Array) -> jax.Array:
 
 def _taken(table: jax.Array | np.ndarray, ids: jax.Array) -> jax.Array:
     """`table`'s rows at `ids`, its leading axes counted in order, where it lies."""
-    return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0, mode="clip")
+    from .sharding import rows_taken
+
+    return rows_taken(jnp.asarray(table).reshape(-1, table.shape[-1]), ids, mode="clip")
 
 
 def _host_gathered(table: jax.Array, ids: jax.Array) -> jax.Array:

@@ -27,11 +27,11 @@ from dew.mesh import (
     DATA_AXIS,
     DEFAULT_RULES,
     DILOCO_AXIS,
-    EXPERT_AXIS,
     FSDP_AXIS,
     MESH_AXES,
     SEQUENCE_AXIS,
     STAGE_AXIS,
+    STATE_AXES,
     LayoutRefused,
     LogicalAxes,
     LogicalAxisRules,
@@ -72,23 +72,6 @@ UNSPLIT_AXES = (DILOCO_AXIS, DATA_AXIS, STAGE_AXIS)
 EXPERTS = "exp"
 """The logical axis a mixture's expert banks declare their experts along (`dew.nn.moe`), which the rules
 place on the expert axis: each device holds its experts whole there, so that split is no stored share."""
-
-
-STATE_AXES = (EXPERT_AXIS, FSDP_AXIS, SEQUENCE_AXIS)
-"""The axes whose devices compute their own share of one batch with the same
-weights, expert's and fsdp's rows and sequence's positions, in mesh order, and
-so each hold one share of the persistent state, as fully sharded data
-parallelism defines it. What the rules place on fsdp, `Layout` splits over
-fsdp and each of the others that does not split the leaf already, where
-together they divide it (`state_spec`): a sequence-parallel run then holds its
-parameters, optimizer moments, EMA and gradients in shares rather than whole
-on every device of a sequence, which torchtitan's FSDP mesh does over dp_shard
-and cp alike (`resolve_fsdp_mesh`), and an expert-parallel one holds a mixture's
-dense weights, embeddings and vocabulary in shares over its expert axis, whose
-experts it splits apart, as MaxText's rules store 'embed' over fsdp and expert
-together. Leaves below `Layout.min_shard`, or that the group cannot divide,
-keep their own placement. A step reads a weight split so as it reads an fsdp
-split."""
 
 
 def parameter_axes(names) -> tuple[str, ...]:

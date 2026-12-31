@@ -328,7 +328,7 @@ def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies
         stack = stacked.get(dict_keys(path))
         if stack is None:
             return own
-        layout = handed_layout(sharding.spec, own.ndim, handed.axes)
+        layout = handed_layout(sharding.spec, own.ndim, handed.axes_for(dict_keys(path)))
 
         def added(local: jax.Array, shard: jax.Array) -> jax.Array:
             # The shard's window of the device's copy (`local`, the stack's one place): each dimension
@@ -359,13 +359,14 @@ def folded_partials(gradient: Variables, handed: HandedCopies, placed: Variables
     def folded(path, grad: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
         if dict_keys(path) not in paths:
             return grad
-        layout = handed_layout(sharding.spec, grad.ndim - 1, handed.axes)
+        leaf_axes = handed.axes_for(dict_keys(path))
+        layout = handed_layout(sharding.spec, grad.ndim - 1, leaf_axes)
 
-        def reduced(local: jax.Array) -> jax.Array:
+        def reduced(local: jax.Array, _axes=leaf_axes) -> jax.Array:
             whole = local[0]
             for dim, axes in layout.splits:
                 for axis in axes:
-                    if axis in handed.axes:
+                    if axis in _axes:
                         whole = jax.lax.psum_scatter(whole, axis, scatter_dimension=dim, tiled=True)
             return jax.lax.psum(whole, layout.replicas) if layout.replicas else whole
         folded_out = manual_map(reduced, in_specs=layout.stack, out_specs=layout.aligned)(grad)
