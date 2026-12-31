@@ -157,6 +157,11 @@ class Committed:
     """Post-`DeviceStep` learner admission verdict (`Objective.admit_device`, row 18804): scalar bool `True`
     when every microbatch of the step passed admission, `False` when rejected before transaction effects,
     and `None` when no `DeviceStep` runs device admission."""
+    kept: jax.Array | None = None
+    """Whether the call's attempt was kept, its update's window not dropped, where the step owns the clocks
+    that say when an update ends (a custom step's admission, `TrainerAdvanced.step`), apart from the commits
+    it made (`count`: none at a call before its update's last); None where its window's closing call's
+    commits say (`dew.training.contest.kept_of`)."""
 
     @classmethod
     def counted(cls, applied, norm, tokens, inspected, **details) -> Committed:

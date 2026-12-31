@@ -1056,10 +1056,12 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
             # commits at that call trains on with the others'; no gradient norm stated (row 21525: it
             # stated none committed, which a contest read as a window dropped and the run's counts as no
             # commit; row 21597: an update of two calls counted at both).
+            # Its attempt kept where admitted, whether or not it committed (`Committed.kept`).
             commits = jnp.where(admitted, advanced.updates - state.updates, 0).astype(jnp.int32)
             none = jnp.zeros((2,), jnp.uint32)
             return kept, loss, aux, Committed(None, commits, none if tokens is None
-                                              else jnp.where(admitted, tokens, none), admitted=admitted)
+                                              else jnp.where(admitted, tokens, none), admitted=admitted,
+                                              kept=admitted)
 
         body = run
     body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh)

@@ -718,6 +718,28 @@ def test_a_repeated_concatenation_reads_its_shuffled_member_on_where_a_cut_or_a_
     assert len(member) == 3 * size and len(set(passes)) == 3, read
 
 
+def test_a_repeated_pack_past_a_shuffle_reads_on_past_an_empty_pass_a_later_window_fills():
+    """Shuffled indexed documents packed into windows of 16 tokens, filtered of the window the first pass
+    packs first, and cut to their first window, repeated endlessly: the first pass is empty, and the next,
+    packing its own pass's order of the documents, makes another first window, which the repeat reads on to
+    (row 21596's review: a pack groups its documents in their order, so a filter past it may drop a pass's
+    windows and keep a later one's)."""
+    documents = Memory([{"text": np.full(4 + index % 5, 10 + index, np.int32)} for index in range(16)])
+
+    def read(dropped: tuple[int, ...] | None, count: int) -> list[tuple[int, ...]]:
+        packed = documents.shuffle(seed=3).pack(16, fields=("text",))
+        if dropped is not None:
+            packed = packed.filter(lambda row: tuple(int(each) for each in row["text"]) != dropped,
+                                   reason="first", identity=f"other-than-{hash(dropped)}@1")
+        data = compile(packed.take(1).repeat().batch(1), read="indexed", seed=0, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            return [tuple(int(each) for each in np.asarray(batch["text"])[0])
+                    for batch in itertools.islice(stream, count)]
+
+    first, second = read(None, 2)
+    assert first != second and read(first, 1) == [second], (first, second)
+
+
 @pytest.mark.parametrize("repeat", ["written", "unwritten"])
 def test_an_endless_join_dropping_every_row_before_its_cut_is_refused_at_its_first_empty_pass(repeat):
     """A concatenation of shuffled indexed rows and an expansion, which streams, each filtered of every row,
