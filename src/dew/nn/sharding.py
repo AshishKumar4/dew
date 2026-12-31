@@ -1401,14 +1401,12 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = (),
                   sides: Sequence[tuple[str | None, ...]] | None = None,
                   out: tuple[str | None, ...] = ("rows",)) -> R:
     """`local(*operands, *whole)`, a map of a call's rows each to a row of its own beside arrays every row
-    reads `whole`, on each shard of its rows and queries, inside an active mesh or outside one (`manual_map`,
-    `typed_mesh`): its sorts, searches, gathers, scatters and iotas read their own rows' entries alone. Each
-    array leaf of `operands` names its leading dimensions by `sides` (in leaf order: `"rows"`, `"queries"`,
-    another name `local` reads apart, or None each; its leading one its rows where None), the result its own
-    by `out`. One placement holds every leaf: each name's Explicit split as the first leaf splitting it
-    splits it (`mesh.named_partitions`' `first`), the rows and queries beside it on the Auto axes the
-    residual stream lays them on (`placed_on_mesh`, rows 21519, 21534), every other dimension, and one of a
-    single entry, whole; a single row broadcast to the rows the others hold (`_each_rows`)."""
+    reads `whole`, on each shard of its rows and queries inside an active mesh or outside one (`manual_map`).
+    Each leaf of `operands` names its leading dimensions by `sides` (`"rows"`, `"queries"`, another name
+    `local` reads apart, or None; its rows where None), the result its own by `out`: each name split as the
+    first leaf splitting it splits it (`mesh.named_partitions`' `first`), the rows and queries beside it on
+    the Auto axes the residual stream lays them on, planned together at their widest (`laid_beside`, row
+    21534), every other dimension whole; a single row broadcast to the rows the others hold (`_each_rows`)."""
     leaves, tree = jax.tree.flatten(operands)
     leaves = [jnp.asarray(leaf) for leaf in leaves]
     names = [(*side, *(None,) * (leaf.ndim - len(side)))
@@ -1426,11 +1424,12 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = (),
     if found is not None and any(found[1]):
         laid = [jax.sharding.NamedSharding(found[0], spec) for spec in (*specs(), *(every,) * len(whole))]
         leaves, whole = jax.sharding.reshard((leaves, whole), (laid[:len(leaves)], tuple(laid[len(leaves):])))
-    rowed = [at for at, dims in enumerate(names) if dims[:1] == ("rows",)]
-    if rowed:  # The leaf of the most rows and queries (a single row every row shares splits none).
-        anchor = max(rowed, key=lambda at: leaves[at].shape[:2])
-        placed = placed_on_mesh(leaves[anchor], RESIDUAL[:2 if names[anchor][1:2] == ("queries",) else 1])
-        held.update(zip(("rows", "queries"), spec_partitions(placed)))
+    named = [name for name in ("rows", "queries") if any(name in side for side in names)]
+    widest = {name: max(leaf.shape[side.index(name)] for leaf, side in zip(leaves, names, strict=True)
+                        if name in side) for name in named}
+    held.update(zip(widest, spec_partitions(laid_beside(
+        None if found is None else found[0], [held[name] for name in widest], tuple(widest.values()),
+        tuple(RESIDUAL[("rows", "queries").index(name)] for name in widest)))))
     if not any(held.values()):
         return local(*_each_rows(jax.tree.unflatten(tree, leaves)), *whole)
 
@@ -1443,9 +1442,8 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = (),
 
 
 def _each_rows[Rowed](arrays: Rowed) -> Rowed:
-    """`arrays`, a tree of a call's arrays each of its rows first, with each of one row every row shares (a
-    call's documents `[1, K]` beside its rows' own packed words) broadcast to the rows the others hold, which
-    a read walks together (`row_shards`)."""
+    """`arrays`, a tree of a call's arrays each of its rows first, one of one row every row shares (a call's
+    documents `[1, K]`) broadcast to the rows the others hold (`row_shards`)."""
     rows = max((jnp.shape(leaf)[0] for leaf in jax.tree.leaves(arrays)), default=1)
     return jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (rows, *jnp.shape(leaf)[1:])), arrays)
 
@@ -1805,17 +1803,23 @@ def rows_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
 
 def placed_on_mesh(array, names: LogicalAxes, *,
                    apart: Collection[str] = ()) -> jax.sharding.PartitionSpec:
-    """Place `array`'s leading `len(names)` dimensions by keeping each dimension's typed Explicit axes
-    (excluding `apart`) and appending Auto axes from `logical_spec(names, ...)` that are outside `apart`
-    and unused on any dimension and divide what the Explicit axes leave of that dimension."""
-    ambient = jax.sharding.get_abstract_mesh()
+    """`array`'s leading `len(names)` dimensions on their typed Explicit axes outside `apart` and the Auto
+    axes their logical layout lays them on beside (`laid_beside`)."""
     placed = explicit_placement(jax.typeof(array))
-    mesh = placed.mesh.abstract_mesh if not ambient.axis_names and placed is not None else ambient
-    lead = len(names)
     kept = () if placed is None else spec_partitions(kept_axes(placed.spec, lambda axis: axis not in apart))
+    return laid_beside(None if placed is None else placed.mesh, kept, array.shape[:len(names)], names, apart)
+
+
+def laid_beside(placed, kept: Sequence[MeshAxes], shape: tuple[int, ...], names: LogicalAxes,
+                apart: Collection[str] = ()) -> jax.sharding.PartitionSpec:
+    """Dimensions of `shape` named `names` on the active mesh (`placed`, their Explicit one, off any), each
+    on its Explicit axes `kept` and the Auto ones its layout names outside `apart`, unused, dividing it."""
+    ambient = jax.sharding.get_abstract_mesh()
+    mesh = placed.abstract_mesh if not ambient.axis_names and placed is not None else ambient
+    lead = len(names)
     used = set(apart) | spec_axes(jax.sharding.PartitionSpec(*kept))
     stated = (*kept, *(None,) * lead)[:lead]
-    laid = spec_partitions(logical_spec(names, array.shape[:lead], mesh=mesh), lead)[:lead]
+    laid = spec_partitions(logical_spec(names, shape, mesh=mesh), lead)[:lead]
 
     def joined(explicit_entry, logical_entry, size: int):
         explicit, logical = mesh_axes(explicit_entry), mesh_axes(logical_entry)
@@ -1829,27 +1833,23 @@ def placed_on_mesh(array, names: LogicalAxes, *,
         return None if not axes else axes[0] if len(axes) == 1 else axes
 
     return jax.sharding.PartitionSpec(*(
-        joined(each, logical, size)
-        for each, logical, size in zip(stated, laid, array.shape[:lead], strict=True)))
+        joined(each, logical, size) for each, logical, size in zip(stated, laid, shape, strict=True)))
 
 
 def ordered_axes(explicit: tuple[str, ...], logical: tuple[str, ...], fits: tuple[str, ...]
                  ) -> tuple[str, ...]:
-    """A dimension's mesh axes from the Explicit ones its type places it on and the Auto ones its logical
-    layout names that fit beside them (`fits`): in the layout's order where it names the Explicit ones in
-    theirs, so a placement the layout made keeps its order, else the Explicit ones first. The one order a
-    row map's placement (`placed_on_mesh`, `row_maps.whole_rows`) takes (row 17940: a batch rule's
-    `('data', 'fsdp')` reversed exchanged every shard of rows already placed so)."""
+    """A dimension's mesh axes from its Explicit ones and the Auto ones its logical layout names that fit
+    beside them (`fits`): in the layout's order where it names the Explicit ones in theirs, else the Explicit
+    ones first, the one order a row map's placement takes (row 17940: a reversed `('data', 'fsdp')`
+    exchanged every shard of rows already placed so)."""
     if [axis for axis in logical if axis in explicit] == list(explicit):
         return tuple(axis for axis in logical if axis in explicit or axis in fits)
     return (*explicit, *fits)
 
 
 def rows_on_mesh(array) -> jax.sharding.PartitionSpec:
-    """The axes an array of a call's rows lays its leading dimensions on, all but its last and at most two (a
-    selection's `[B, Q, T]` batch and queries, a `[R, T]` row's batch): `placed_on_mesh` of the residual
-    stream's layout (`RESIDUAL`). An active axis neither names holds a launch over the rows whole on each of
-    its shards. A projection's rows (`projections.rows_split`) and a selection's split alike."""
+    """The axes an array of a call's rows lays its leading dimensions on, all but its last and at most two
+    (`placed_on_mesh` of the residual stream's layout, `RESIDUAL`): a projection's rows and a selection's."""
     lead = min(array.ndim - 1, 2)
     return placed_on_mesh(array, RESIDUAL[:lead])
 
