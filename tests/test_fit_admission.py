@@ -137,7 +137,7 @@ def test_a_custom_steps_token_budget_ends_its_fit_at_the_update_reaching_it_and_
     def fitted(tokens: int):
         trainer = Trainer(objective(), optax.sgd(0.1), key=jax.random.key(0),
                           checkpoints=Checkpoints(str(tmp_path / "run")),
-                          advanced=TrainerAdvanced(step=_update_of_two_calls))
+                          step=_update_of_two_calls)
         return trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=10,
                            max_tokens=tokens)
 
