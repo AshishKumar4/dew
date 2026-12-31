@@ -1783,37 +1783,42 @@ class Checkpoints:
         (`_check_placement`).
         A non-finite state is refused before an earlier local step is touched (`refuse_non_finite`): a local
         copy is the one a restarted node reads first."""
-        snapshot = self._stage_item(step, state, saved, share, rollout, _laid)
-        rows, apart = laid_out(state)
-        written = placement(snapshot.tree)
-        grids = Grid.each({name: leaf for name, leaf in snapshot.tree.items() if name != 'position'})
-        coded, deltas, profile_deltas = snapshot.encoded
-        state_tree = dict(coded)
-        if saved is not None:
-            state_tree['position'] = jax.tree.map(
-                lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
-        identity = _save or generation()
-        order = _local.made_room(self, step)
-        self._local_written = step, identity
-        self._metadata = None
-        profiles = _profiles_at(snapshot.tree)
-        profile_metadata = _profile_metadata(snapshot.tree, profiles)
-        enc = DELTA_ENCODING if (deltas or profile_deltas) else None
-        custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
-                                profile_deltas=profile_deltas, delta_encoding=enc, full_tree=snapshot.tree,
-                                tables=rows),
-                  "order": order, "profiles": profile_metadata, "processes": jax.process_count(),
-                  "placement": written,
-                  "grids": None if grids is None else [to_record(grid, Grid) for grid in grids]}
-        with region("checkpoint.submit_local"):
-            # Its writer opened, its directory made on a first save, inside the submission's agreement.
-            _local.submitted(self, step, need_here(state_tree), lambda: self._open_local().save(
-                step, args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
-                force=True, custom_metadata=custom))
-        if _in_place(state_tree):
-            # Pinned-host state is written before returning (`_in_place` says why).
-            with region("checkpoint.write_in_place"):
-                _local.landed(self)
+        # Held from its start through its last agreement (`_local.made_room`, `_local.submitted`): an
+        # interrupt lands inside the next agreed operation of the save, every process's failure of it, never
+        # between two of its rounds, where its peers would wait at the next for this one (the review of the
+        # swept reads' fix); one arriving in its last round is handed on past it.
+        with interrupts_held():
+            snapshot = self._stage_item(step, state, saved, share, rollout, _laid)
+            rows, apart = laid_out(state)
+            written = placement(snapshot.tree)
+            grids = Grid.each({name: leaf for name, leaf in snapshot.tree.items() if name != 'position'})
+            coded, deltas, profile_deltas = snapshot.encoded
+            state_tree = dict(coded)
+            if saved is not None:
+                state_tree['position'] = jax.tree.map(
+                    lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
+            identity = _save or generation()
+            order = _local.made_room(self, step)
+            self._local_written = step, identity
+            self._metadata = None
+            profiles = _profiles_at(snapshot.tree)
+            profile_metadata = _profile_metadata(snapshot.tree, profiles)
+            enc = DELTA_ENCODING if (deltas or profile_deltas) else None
+            custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
+                                    profile_deltas=profile_deltas, delta_encoding=enc,
+                                    full_tree=snapshot.tree, tables=rows),
+                      "order": order, "profiles": profile_metadata, "processes": jax.process_count(),
+                      "placement": written,
+                      "grids": None if grids is None else [to_record(grid, Grid) for grid in grids]}
+            with region("checkpoint.submit_local"):
+                # Its writer opened, its directory made on a first save, inside the submission's agreement.
+                _local.submitted(self, step, need_here(state_tree), lambda: self._open_local().save(
+                    step, args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
+                    force=True, custom_metadata=custom))
+            if _in_place(state_tree):
+                # Pinned-host state is written before returning (`_in_place` says why).
+                with region("checkpoint.write_in_place"):
+                    _local.landed(self)
 
     def _stage_item(self, step: int, state: TrainState, saved: bytes | None, share: DataPartition | None,
                     rollout: Mapping[str, object] | None, laid: _Laid, *, weights_only: bool = False

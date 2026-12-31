@@ -774,6 +774,17 @@ def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_t
 
 
 @pytest.mark.distributed
+def test_an_interrupt_arriving_as_a_local_saves_listing_ends_lands_in_its_next_agreement_on_both(tmp_path):
+    """Two processes copying a second step, an interrupt arriving on process 0 as the pool's listing of their
+    local saves ends: process 0's save raises it and process 1's the cancellation, both in the room's
+    agreement, and the pool reads the first step after it, together (the review of the swept reads' fix: it
+    landed between the two agreements, process 1 waiting at the room's while process 0 went on)."""
+    reports = run_pool("room_interrupt", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": "KeyboardInterrupt", "first": True},
+                       {"raised": "PeerCancelled", "first": True}], reports
+
+
+@pytest.mark.distributed
 def test_a_process_reading_a_lost_local_copys_replica_names_the_directory_its_holder_holds_it_in(tmp_path):
     """Two processes whose hosts' local copies lie under directories of their own, rank 1's copies lost: the
     pool reads the step from rank 0's copy, and rank 1 names the directory rank 0 holds it in as its replica's

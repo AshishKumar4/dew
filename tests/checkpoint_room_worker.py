@@ -551,6 +551,53 @@ def cut_commit(args) -> dict:
     return {"raised": raised, "cut": cut, "read": read}
 
 
+def room_interrupt(args) -> dict:
+    """Two processes, each with a local directory of its own, copying a step and then the next, an interrupt
+    arriving on process 0 as the pool's listing of their local saves for the second ends (`_local.held`): it
+    lands in the save's next agreement, its room's, on both. Reports what each process's save raised and
+    whether the pool then reads the first step as its latest, every process reading it together (the review of
+    the swept reads' fix: it landed between the listing and the room's agreement, process 1 waiting at the
+    room's for process 0, which went on to its next read)."""
+    import dataclasses
+    import signal
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.checkpoints import Checkpoints, _local
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    checkpoints = Checkpoints(str(args.out.parent / "run"), local_every=1,
+                              local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+    first = int(state.step)
+    checkpoints.save_local(first, state, None)
+    checkpoints.wait()
+    agreed, armed = _local.agreed_values, [True]
+
+    def agreeing(phase, operation, said):
+        values = agreed(phase, operation, said)
+        if phase == "this process's local steps" and armed and jax.process_index() == 0:
+            armed.clear()
+            signal.raise_signal(signal.SIGINT)
+        return values
+
+    _local.agreed_values = agreeing
+    raised = None
+    try:
+        checkpoints.save_local(first + 1, dataclasses.replace(state, step=state.step + 1), None)
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    finally:
+        _local.agreed_values = agreed
+    latest = checkpoints.latest
+    checkpoints.close()
+    return {"raised": raised, "first": latest == first}
+
+
 def replica_local(args) -> dict:
     """Two processes, one device each, copying every step of a fit replicated on both to their hosts' own
     disks, each under a local directory of its own (`local<rank>`); rank 1's copies then lost, and the pool's
@@ -766,7 +813,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "untransported_projection": unclearable, "unlockable_local": unclearable,
          "unlockable_resume": unclearable, "unprunable_save": unclearable, "unlistable_save": unclearable,
          "interrupted_deletion": interrupted_deletion, "replica_local": replica_local,
-         "late_interrupt": late_interrupt, "cut_commit": cut_commit,
+         "late_interrupt": late_interrupt, "cut_commit": cut_commit, "room_interrupt": room_interrupt,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 

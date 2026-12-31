@@ -27,7 +27,7 @@ from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
 from dew._coordination import agreed, agreed_values, by_rank
 from dew._files import locked, unlocked
-from dew._interrupts import interrupts_held, interrupts_let, interrupts_let_within
+from dew._interrupts import interrupts_held, interrupts_landed, interrupts_let, interrupts_let_within
 from dew._records import JSON, integer, integers, json_value, listed, record, text
 from dew.checkpoints._handlers import _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
@@ -449,6 +449,7 @@ def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[],
     the save is waited for (`landed`), any other failure raised on each, before one waits for a save another
     never began."""
     def submitting() -> Exception | None:
+        interrupts_landed()  # What the save kept lands in its agreement (`Checkpoints.save_local`).
         return (_lacking(checkpoints, lambda: _set_aside(checkpoints, step), 0)
                 or _lacking(checkpoints, save, size))
 
@@ -467,6 +468,7 @@ def landed(checkpoints: Checkpoints) -> None:
 
     def landing() -> int:
         """The bytes this process's disk had no room for, none where its copy landed."""
+        interrupts_landed()  # What a held save or wait kept lands in its agreement.
         failed = unlanded.lacking or _lacking(checkpoints, checkpoints._open_local, 0) or _lacking(
             checkpoints, lambda: interrupts_let(checkpoints._open_local().wait_until_finished), unlanded.size)
         if failed is None:
@@ -496,17 +498,17 @@ def made_room(checkpoints: Checkpoints, step: int) -> int:
     (`latest`): its moves, and another's in the wait for them, change what they listed (the review of the
     swept reads' fix: a move inside a kept read gave up the read's shared lock as it waited for the exclusive
     one, and a writer that moved a save meanwhile left the listing naming it), so a read after them lists
-    the pool's saves again, with the pool. Let go under one hold with the listing's round, on every process
-    or on none: a process the round failed on, as one an interrupt reached before it, and its peers, keep
-    theirs, none having moved a save."""
+    the pool's saves again, with the pool. Let go once the listing's round passed on every process, within the
+    save's hold (`Checkpoints.save_local`), so every process lets go or none: an interrupt arriving before or
+    in that round lands in the room's agreement, after it, every process's failure there."""
     landed(checkpoints)
-    with interrupts_held():
-        inventory = held(checkpoints)
-        _HOLDS.listed.clear()
+    inventory = held(checkpoints)
+    _HOLDS.listed.clear()
     found = readable(checkpoints, inventory, lambda copy: copy.step <= step)
     kept = None if found is None else found.copy
 
     def room() -> None:
+        interrupts_landed()  # What the save kept lands in its agreement (`Checkpoints.save_local`).
         doomed = [epath.Path(directory) / str(copy.step) for copy, directory in inventory.places.items()
                   if copy != kept]
 
