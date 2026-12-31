@@ -1004,6 +1004,67 @@ def test_a_written_repeat_of_a_programs_grain_step_draws_each_pass_anew_and_resu
         assert _drawn_rows(itertools.islice(resumed, 5)) == read[1:]
 
 
+@dataclasses.dataclass(frozen=True)
+class _LazyCursor:
+    """A program's own lazy iterator's position, exactly the field it states (`_LazyRows`)."""
+
+    stream: object
+
+
+class _LazyRows(pygrain.IterDataset):
+    """A program's own stream over `rows`, which it opens at its first row: its position names them `stream`,
+    None before it opens them, and it restores exactly the field it states (`_LazyCursor`)."""
+
+    def __init__(self, rows: pygrain.IterDataset):
+        super().__init__(rows)
+        self._rows = rows
+
+    def __iter__(self) -> pygrain.DatasetIterator:
+        return _LazyIterator(self._rows)
+
+
+class _LazyIterator(pygrain.DatasetIterator):
+    def __init__(self, rows: pygrain.IterDataset):
+        super().__init__()
+        self._dataset, self._rows = rows, None
+
+    def _opened(self) -> pygrain.DatasetIterator:
+        if self._rows is None:
+            self._rows = self._dataset.__iter__()
+        return self._rows
+
+    def __next__(self):
+        return next(self._opened())
+
+    def get_state(self):
+        return {"stream": None if self._rows is None else self._rows.get_state()}
+
+    def set_state(self, state) -> None:
+        cursor = _LazyCursor(**state)
+        if cursor.stream is None:
+            self._rows = None
+        else:
+            self._opened().set_state(cursor.stream)
+
+
+def test_a_programs_lazy_iterator_over_a_grain_steps_draws_is_handed_its_own_position_at_each_pass():
+    """A program's own iterator opening its rows at its first row, its position naming them `stream`, None
+    before (`_LazyRows`), over a stream its Grain step gives a draw a row, repeated as written: each pass's
+    rewind and a restore hand it its position as it stated it, and the read restored to a position it saved in
+    its first pass reads on as though it never stopped (the review of row 21676's fix: the carry of an elastic
+    order's draws to its stream's start was read into a program's position naming its rows `stream`)."""
+    rows = Memory([{"i": np.int64(index)} for index in range(2)])
+    chain = rows.grain(lambda read: _LazyRows(read.random_map(_drawn).map(dict)), identity="drawn-lazy@1")
+    data = compile(chain.repeat().batch(1), read="streamed", seed=0, loading=READ)
+    with positioned(data.train) as stream:
+        read = _drawn_rows(itertools.islice(stream, 6))
+    with positioned(data.train) as stream:
+        next(stream)
+        saved = stream.get_state()
+    with positioned(data.train, state=saved) as resumed:
+        assert _drawn_rows(itertools.islice(resumed, 5)) == read[1:]
+
+
 def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_anew():
     """A join of two streams read in turn, the first giving its two rows a draw each, repeated as written:
     each pass opens the first afresh past the draws it counted, so its rows draw anew each pass, and the read

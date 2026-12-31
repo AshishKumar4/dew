@@ -448,6 +448,11 @@ random step (`_draws`)."""
 STREAM_AT = "stream"
 """An elastic order's position of the stream it reads (`dew.data.elastic_order._StreamOrder`): None at the
 stream's start, before its first group."""
+DRAWN_STREAM = "dew.drawn.stream"
+"""An elastic order's mark in its position, where its read carries a pass's draws to its stream opened at its
+start (`DRAWN_START`, `dew.data.plan.NATIVE_DRAWS`): Dew's own, which no program's position holds, so a rewind
+carries them there alone (the review of row 21676's fix: a program's iterator whose position named its rows
+`stream` was handed the carry)."""
 DRAWN_START = "dew.drawn.start"
 """In place of an elastic order's stream at its start (`STREAM_AT`), as a repeat's rewind leaves it
 (`rewound`), the counts the stream's draws marks carry at the pass's end (`_draws`), which the stream opened
@@ -1521,7 +1526,7 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object], *,
     if (advancing and COUNTS_NATIVE_DRAWS in start and COUNTS_NATIVE_DRAWS in current
             and isinstance(found := _draws(current), Mapping)):
         kept = dict(_drawn_onto(kept, found))
-    if (advancing and STREAM_AT in start and start[STREAM_AT] is None
+    if (advancing and DRAWN_STREAM in start and start.get(STREAM_AT) is None
             and isinstance(stream := current.get(STREAM_AT), Mapping)
             and (found := _draws(stream)) is not None):
         # An elastic order's stream at its start, which opens afresh: its draws' counts carried to it.
