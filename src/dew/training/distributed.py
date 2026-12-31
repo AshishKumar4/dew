@@ -114,8 +114,8 @@ class Scoped(Protocol):
 def trainer_scope(trainer: Scoped) -> Iterator[None]:
     """The block every program `trainer` traces is traced within: its state storing its decoders' runs
     stacked as their scan reads them (`decoder_stages.trained`), under its numerics where it holds any
-    (`TrainerAdvanced.numerics`, `generation.run_precision`): their products, forms, recipe and outputs. A
-    run sampling its rollouts from its state (`TrainerAdvanced.rollout`) keeps it on its layers: a decode's
+    (`Trainer`'s `numerics`, `generation.run_precision`): their products, forms, recipe and outputs. A
+    run sampling its rollouts from its state (`Trainer`'s `rollout`) keeps it on its layers: a decode's
     scan copies every layer's matrices out of a stacked store for a kernel XLA has no FFI handler for, on
     each step admitting a prompt or drawing more rows than XLA's product takes (row 19991: 2.51 ms against
     1.73 ms a step at one row). Its entry points take it (`in_trainer_scope`), and the preamble a step

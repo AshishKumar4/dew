@@ -237,7 +237,7 @@ def test_a_jepa_run_keeping_its_target_on_the_host_trains_draws_and_scores_throu
     from dew.batch import part
     from dew.inputs import unit_range
     from dew.objectives.jepa.objective import CONTEXT_ENCODER
-    from dew.training import Layout, TrainerAdvanced
+    from dew.training import Layout
     from dew.training.transaction import with_ema
 
     encoded = []
@@ -252,7 +252,7 @@ def test_a_jepa_run_keeping_its_target_on_the_host_trains_draws_and_scores_throu
                               momentum=(0.5, 0.5), momentum_steps=1)
     tracker = RecordingTracker()
     trainer = Trainer(objective, optax.adam(1e-2), key=jax.random.key(0), tracker=tracker,
-                      advanced=TrainerAdvanced(layout=Layout(host=("ema",)), rollout=rollout))
+                      layout=Layout(host=("ema",)), rollout=rollout)
     state = trainer.fit(dataset(image_batches, val=lambda: itertools.islice(image_batches(), 2), batch=8),
                         steps=2, log_every=1, eval_every=1)
     scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]

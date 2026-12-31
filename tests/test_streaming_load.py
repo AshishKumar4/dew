@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 from model_support import attending
 
-from dew.training import TrainerAdvanced
 
 
 @attending("reference")
@@ -40,7 +39,7 @@ def test_a_source_trained_from_keeps_its_arrays_after_the_step_donates_the_state
     # The default layout replicates a small source's leaves, so its placed state can share their buffers.
     layout = Layout(host=("variables",)) if where == "host" else Layout()
     trainer = Trainer(LMObjective(loaded, 8, ema_decay=None), optax.sgd(0.1), key=jax.random.key(5),
-                      advanced=TrainerAdvanced(layout=layout))
+                      layout=layout)
     batch = {"text": jnp.tile(jnp.arange(1, 10, dtype=jnp.int32)[None], (jax.device_count(), 1))}
     states = [trainer.place()[0]] + ([trainer.initial_state()] if where == "device" else [])
     for state in states:

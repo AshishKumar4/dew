@@ -23,7 +23,7 @@ from dew.config.lm import PromptRollout
 from dew.objectives.rl import RolloutScheduler, Synchronous
 from dew.objectives.rl.grpo import GRPOObjective
 from dew.objectives.rl.sessions import Call, Session, Status, Task
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 
 
 def composed(name, model, seq_len, *, max_new_tokens=8, overlong_cache=None, **fields):
@@ -120,8 +120,8 @@ def test_a_run_drawing_further_batches_resumes_after_the_last_it_drew(tmp_path):
                                                           for batch in batches)),
                         val=None, records=None, batch=8)
         trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3),
-                          advanced=TrainerAdvanced(rollout=scheduler, layout=Layout(min_shard=1,
-                                                                                    tolerance=1.0)),
+                          rollout=scheduler, layout=Layout(min_shard=1,
+                                                           tolerance=1.0),
                           checkpoints=checkpoints)
         trainer.fit(stream, steps=steps, log_every=steps, checkpoint_every=None if checkpoints is None else 1)
         return collector.collected
@@ -164,7 +164,7 @@ class Served:
 
 
 def test_an_asynchronous_run_drawing_further_batches_draws_each_batch_ahead_at_its_steps_count():
-    """An asynchronous run of a looped policy drawing its pass count (`TrainerAdvanced(sampled_passes=)`)
+    """An asynchronous run of a looped policy drawing its pass count (`Trainer(sampled_passes=)`)
     whose step draws the stream's next batch to fill its groups (`generation_batches`): the batch opened
     ahead behind the one drawn trains a step sooner than the draw placed it, and it is submitted at the
     run's count at that step before it opens, every submission at a count; each step's rows at its own
@@ -203,8 +203,8 @@ def test_an_asynchronous_run_drawing_further_batches_draws_each_batch_ahead_at_i
                                     val=None, records=None, batch=8))
     sampled = SampledPasses(2.0, 0.5, 3)
     trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3),
-                      advanced=TrainerAdvanced(rollout=scheduler, sampled_passes=sampled,
-                                               layout=Layout(min_shard=1, tolerance=1.0)))
+                      rollout=scheduler, sampled_passes=sampled,
+                      layout=Layout(min_shard=1, tolerance=1.0))
     try:
         trainer.fit(stream, steps=2, log_every=2)
     finally:
@@ -317,8 +317,8 @@ def split_run(fields: dict, sampled, key, *, split: int, rescore_chunk: int | No
                                     batch=2))
     trainer = Trainer(trained, optax.sgd(1.0), key=key, split=split,
                       mesh=MeshSpec().build(jax.devices()[:2]),
-                      advanced=TrainerAdvanced(rollout=scheduler, sampled_passes=sampled,
-                                               layout=Layout(min_shard=1, tolerance=1.0)))
+                      rollout=scheduler, sampled_passes=sampled,
+                                               layout=Layout(min_shard=1, tolerance=1.0))
     try:
         state = trainer.fit(stream, steps=SPLIT_STEPS, log_every=SPLIT_STEPS)
     finally:
@@ -383,7 +383,7 @@ def test_a_rollout_stating_no_row_split_is_read_whole():
             return batch
 
     def built(rollout, split):
-        return Trainer(objective, optax.sgd(0.1), split=split, advanced=TrainerAdvanced(rollout=rollout))
+        return Trainer(objective, optax.sgd(0.1), split=split, rollout=rollout)
 
     for rollout in (unstated, Unsplit()):
         built(rollout, 1)
@@ -417,7 +417,7 @@ def test_a_run_drawing_further_batches_past_its_orders_end_trains_the_groups_it_
     order = compile(Pipeline(Memory({"task_id": np.asarray(tasks, np.int32)})).repeat(1).batch(8), seed=0,
                     loading=Loading(workers=0))
     trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3),
-                      advanced=TrainerAdvanced(rollout=scheduler, layout=Layout(min_shard=1, tolerance=1.0)))
+                      rollout=scheduler, layout=Layout(min_shard=1, tolerance=1.0))
     state = trainer.fit(order, steps=2, log_every=1)
     assert int(state.step) == 1
     assert [collected for collected, _ in collector.collected] == [tasks]

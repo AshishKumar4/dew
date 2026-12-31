@@ -1058,8 +1058,8 @@ its layers in a DiLoCo run (its groups' copies stack apart) and one keeping ever
 (`Layout(stage_local=False)`)."""
 
 
-def _advanced(store: str) -> dict:
-    """The fields of a `TrainerAdvanced` keeping its state in `store` (`STORES`)."""
+def _settings(store: str) -> dict:
+    """The `Trainer` settings keeping its state in `store` (`STORES`)."""
     from dew.training import DiLoCo
 
     return {"stacked": {}, "diloco": {"diloco": DiLoCo(every=2)},
@@ -1081,7 +1081,7 @@ def test_a_trainers_step_scans_its_decoders_runs_where_its_state_stores_them_sta
     from dew.config import Diagnostics
     from dew.kernels import Kernels
     from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.training import Trainer, TrainerAdvanced
+    from dew.training import Trainer
 
     model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
                               max_seq_len=SEQ_LEN + 1)
@@ -1089,7 +1089,7 @@ def test_a_trainers_step_scans_its_decoders_runs_where_its_state_stores_them_sta
 
     def compiled(scope: bool | None = None) -> tuple[int, bool]:
         trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0),
-                          mesh=MeshSpec(), advanced=TrainerAdvanced(**_advanced(store)))
+                          mesh=MeshSpec(), **_settings(store))
         trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
         with contextlib.nullcontext() if scope is None else stacked(scope):
             state = trainer._as_step(trainer.initial_state())
@@ -1107,7 +1107,7 @@ def test_a_trainers_step_scans_its_decoders_runs_where_its_state_stores_them_sta
 
 
 def test_a_rollout_run_keeps_its_state_on_its_layers_and_a_call_follows_its_store():
-    """A run sampling its rollouts from its state (`TrainerAdvanced.rollout`) keeps it on its layers, where
+    """A run sampling its rollouts from its state (`Trainer(rollout=)`) keeps it on its layers, where
     a decode's scan of a stacked store copies every layer out of it for a kernel XLA has no FFI handler for
     (row 19991; the default's head review: its sampler read the trainer's stacked state). Within a trainer's
     scope a call follows the store it is bound to (`decoder_stages.scanned`): a store on its layers runs them
@@ -1118,7 +1118,7 @@ def test_a_rollout_run_keeps_its_state_on_its_layers_and_a_call_follows_its_stor
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.rl import GRPOObjective, RolloutScheduler
     from dew.sampling import Sampling
-    from dew.training import Trainer, TrainerAdvanced
+    from dew.training import Trainer
     from dew.training.distributed import trainer_scope
 
     model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
@@ -1129,7 +1129,7 @@ def test_a_rollout_run_keeps_its_state_on_its_layers_and_a_call_follows_its_stor
 
     def stacks(given) -> bool:
         policy = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(),
-                         advanced=TrainerAdvanced(rollout=given))
+                         rollout=given)
         policy.device_mesh = MeshSpec().build(jax.devices()[:1])
         params = policy._as_step(policy.initial_state()).variables["params"]
         return any(key.key == "stages" for path, _ in jax.tree_util.tree_leaves_with_path(params)

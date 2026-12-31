@@ -80,11 +80,11 @@ def trainer_of(model, mesh, steps: int | None = None, **given):
     """A trainer of `model` under Muon on `mesh`, its optimizer built over `steps` where a compile ahead asks
     it, as `fit` builds it over its own."""
     from dew.objectives.lm import LMObjective
-    from dew.training import Layout, Trainer, TrainerAdvanced
+    from dew.training import Layout, Trainer
 
     optimizer = OptimConfig(optimizer=Muon(), lr=1e-3)
     return Trainer(LMObjective(model, SEQ), optimizer if steps is None else optimizer.build(steps), key=0,
-                   mesh=mesh, advanced=TrainerAdvanced(layout=Layout(min_shard=1)), **given)
+                   mesh=mesh, layout=Layout(min_shard=1), **given)
 
 
 MESHES = {"fsdp": {"fsdp": 8}, "expert": {"expert": 4, "fsdp": 2}}

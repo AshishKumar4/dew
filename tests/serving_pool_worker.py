@@ -10,7 +10,6 @@ from multiprocess_worker import TINY
 from process_support import serve_mode, worker_parser
 from rl_support import pooled_rollout
 
-from dew.training import TrainerAdvanced
 
 
 def refused_reloads(server) -> list[bool]:
@@ -261,7 +260,7 @@ def served_run(records: list) -> tuple:
                                       ahead=1, max_lag=2, sync_every=2, log=records.append)
     trainer = Trainer(objective, optax.sgd(0.01), key=jax.random.key(5),
                       mesh=MeshSpec(fsdp=jax.device_count()),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=TINY), rollout=rollout))
+                      layout=Layout(min_shard=TINY), rollout=rollout)
     data = Loader(train=lambda partition: itertools.repeat(local), val=None, records=rows * processes,
                   batch=rows * processes)
     return rollout, trainer, rollout.tasks(data)

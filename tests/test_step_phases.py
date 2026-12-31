@@ -49,9 +49,10 @@ from dew.data.pipeline import DeviceStep, ObjectiveData, Pipeline
 from dew.data.plan import PLAN_VERSION, PlanChanged
 from dew.data.ramp import RampedStream, ramped
 from dew.mesh import LayoutRefused
+from dew.nn.numerics import Numerics
 from dew.objectives.base import Aux, Objective
 from dew.telemetry.records import ProfileTraced, StepCompiled, StepLaunched
-from dew.training import Checkpoints, Layout, ProfileWindow, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, ProfileWindow, Trainer
 
 
 def fits(row) -> bool:
@@ -501,8 +502,8 @@ def test_a_profile_window_in_a_phase_that_reads_an_earlier_phases_batches_names_
     same signatures (`StepLaunched`, read from each executable: row 21016)."""
     pytest.importorskip("xprof.convert.raw_to_tool_data", reason="optional profile extra")
     tracker = RecordingTracker()
-    trainer_of(Counted(), rate=0.1, tracker=tracker, advanced={
-        "profile": ProfileWindow(str(tmp_path / "window"), steps=1, warmup=4)}).fit(
+    trainer_of(Counted(), rate=0.1, tracker=tracker,
+               profile=ProfileWindow(str(tmp_path / "window"), steps=1, warmup=4)).fit(
             compiled("indexed", (source(1, 256), 2), (source(2), 4), (source(3, 256), None)), steps=6,
             log_every=100)
     first, second = [value for _, value in tracker.artifacts if isinstance(value, StepCompiled)]
@@ -891,7 +892,7 @@ def test_later_phases_take_the_steps_planned_off_the_loop_and_resume_as_read(tmp
     def run(name: str) -> Trainer:
         return Trainer(phase_device_worker.Pooled(), optax.sgd(0.125), key=jax.random.key(0),
                        checkpoints=Checkpoints(str(tmp_path / name)),
-                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                       layout=Layout(min_shard=1, tolerance=1.0))
 
     jax.monitoring.register_event_duration_secs_listener(compiled)
     try:
@@ -1236,8 +1237,8 @@ def test_a_window_a_rejection_emptied_still_closes_where_a_ramped_phase_begins(s
         stream.close()
     def trainer() -> Trainer:
         return Trainer(_RejectedOn(int(first["id"][0])), optax.sgd(0.125), key=jax.random.key(0),
-                       accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True,
-                                                                layout=Layout(min_shard=1, tolerance=1.0)))
+                       accumulation=2, numerics=Numerics(loss_scaling="dynamic"),
+                       layout=Layout(min_shard=1, tolerance=1.0))
 
     # Through step 2, one update: step 1's, alone in the window the rejection emptied.
     assert int(trainer().fit(data(), steps=3, log_every=100).updates) == 1
@@ -1321,7 +1322,7 @@ def test_a_run_ending_before_a_phase_that_waits_reads_none_of_it_and_returns(fed
     data = compile(phases(DataPhase(first, Steps(100)),
                           DataPhase(second.map(phase_device_worker.Shifted()))), loading=READ)
     trainer = Trainer(phase_device_worker.Pooled(), optax.sgd(0.125), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                      layout=Layout(min_shard=1, tolerance=1.0))
     returned, steps = threading.Event(), []
 
     def fit() -> None:

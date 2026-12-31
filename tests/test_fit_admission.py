@@ -26,7 +26,7 @@ from dew.distributed.batches import shard_batch
 from dew.inputs import Field, InputSpec
 from dew.objectives.base import Aux
 from dew.objectives.supervised import Supervised
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 from dew.training.compiler import host_admitted
 from dew.training.contest import dropped, kept_of
 from dew.training.observe import Observe
@@ -72,7 +72,7 @@ class _Admitted(Regression):
 
 
 def _own_update(objective, optimizer):
-    """A custom step (`TrainerAdvanced.step`) whose every call is its own update, its loss its batch's
+    """A custom step (`Trainer(step=)`) whose every call is its own update, its loss its batch's
     mean."""
     del objective, optimizer
 
@@ -94,7 +94,7 @@ def _counted_batch(trainer: Trainer, rows: int, position: int) -> dict:
 
 
 def _update_of_two_calls(objective, optimizer):
-    """A custom step (`TrainerAdvanced.step`) that owns its clocks: an update of two calls, committed at the
+    """A custom step (`Trainer(step=)`) that owns its clocks: an update of two calls, committed at the
     second, which alone advances its state's `updates`."""
     del objective, optimizer
 
@@ -124,7 +124,7 @@ def test_a_custom_steps_admitted_calls_commit_the_updates_its_state_counts_and_k
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(contests, "time", SimpleNamespace(perf_counter=lambda: clock.now))
     trainer = Trainer(_Admitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None,
-                      advanced=TrainerAdvanced(step=_update_of_two_calls))
+                      step=_update_of_two_calls)
     rows = BATCH * jax.device_count()
 
     def batch(position: int) -> dict:
@@ -169,7 +169,7 @@ def test_a_restored_custom_steps_calls_charge_their_tokens_as_the_checkpoint_kep
     def trainer() -> Trainer:
         return Trainer(_Admitted(), optax.sgd(0.1), key=jax.random.key(0),
                        checkpoints=Checkpoints(str(tmp_path / "run")),
-                       advanced=TrainerAdvanced(step=_update_of_two_calls))
+                       step=_update_of_two_calls)
 
     rows = BATCH * jax.device_count()
     first = trainer()
@@ -196,13 +196,13 @@ def test_a_restored_custom_steps_calls_charge_their_tokens_as_the_checkpoint_kep
 
 
 def test_a_custom_steps_admitted_call_commits_its_own_update_and_states_no_gradient_norm():
-    """A custom step (`TrainerAdvanced(step=)`) whose objective admits only its even batches: an admitted call
+    """A custom step (`Trainer(step=)`) whose objective admits only its even batches: an admitted call
     commits its own update and states no gradient norm, which a contest reads as no window dropped; a refused
     one commits none, its state as it was; and a run of such calls, each admitted, logs no gradient norm
     (row 21525: every call stated no commit, which a contest read as a window dropped and the run's counts
     as none)."""
     trainer = Trainer(_EvenAdmitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None,
-                      advanced=TrainerAdvanced(step=_own_update))
+                      step=_own_update)
     rows = BATCH * jax.device_count()
 
     def batch(position: int) -> dict:
@@ -221,7 +221,7 @@ def test_a_custom_steps_admitted_call_commits_its_own_update_and_states_no_gradi
     assert read == [(1, None, True, False), (0, None, False, True)] * 2 and int(state.updates) == 2, read
     tracker = RecordingTracker()
     Trainer(_Admitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None, tracker=tracker,
-            advanced=TrainerAdvanced(step=_own_update)).fit(
+            step=_own_update).fit(
         Loader(lambda partition: Counting(rows), None, None, rows), steps=4, log_every=1)
     logged = [scalars for _, scalars in tracker.scalars if "train/loss" in scalars]
     assert logged and not any("train/grad_norm" in scalars for scalars in logged), logged
@@ -441,8 +441,8 @@ def test_a_step_built_with_its_evaluations_needs_their_room_beside_the_state_onc
             objective.ema = EMASpec(decay=optax.constant_schedule(0.9))
         trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0),
                           mesh=MeshSpec().build(gpus("sm90")),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD,
-                                                                 host=("ema",) if average == "host" else ())))
+                          layout=Layout(min_shard=TINY_SHARD,
+                                        host=("ema",) if average == "host" else ()))
         if scale is None:
             return trainer, compile_ahead(trainer, batch)
         scored = scale * BATCH

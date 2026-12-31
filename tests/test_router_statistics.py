@@ -16,7 +16,6 @@ from dew.nn.inputs import ModelInputs
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance, UntrainedRouter
-from dew.training import TrainerAdvanced
 
 
 @pytest.fixture(scope="module", params=[0, 1], ids=["trunk", "mtp"])
@@ -57,7 +56,7 @@ def padded(kind, extra, *, empty=False):
 
 
 def lowered(objective: LMObjective) -> None:
-    """Lower one training step of `objective` through a trainer (`lower_for`, its trace alone): returns where
+    """Lower one training step of `objective` through a trainer (`_lower_for`, its trace alone): returns where
     the step traces, raises where it refuses."""
     import optax
 
@@ -65,8 +64,7 @@ def lowered(objective: LMObjective) -> None:
     from dew.training._lowering import Lowered
 
     trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=64)))
-    trainer.lower_for = "sm90"
+                      layout=Layout(min_shard=64), _lower_for="sm90")
     with pytest.raises(Lowered):
         trainer.compile(trainer.initial_state(), {TEXT_KEY: jnp.zeros((8, 9), jnp.int32)})
 

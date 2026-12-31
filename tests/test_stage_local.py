@@ -47,7 +47,7 @@ from dew.optim import (
     weight_decay_mask,
 )
 from dew.registry import models, optimizers
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 from dew.training.inspection import Inspection
 
 pytestmark = pytest.mark.mesh
@@ -73,8 +73,8 @@ def trainer(model, optimizer, mesh: MeshSpec, devices: int, *, variables=None, e
     objective = LMObjective(model, SEQ, ema_decay=ema) if variables is None else LMObjective(
         model, SEQ, ema_decay=ema, variables=variables)
     run = Trainer(objective, optimizer, key=jax.random.key(key), mesh=mesh,
-                  advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD, stage_local=stage_local),
-                                           inspection=inspection),
+                  layout=Layout(min_shard=TINY_SHARD, stage_local=stage_local),
+                  inspection=inspection,
                   checkpoints=checkpoints,
                   tracker=None)
     run.device_mesh = mesh.build(jax.devices()[:devices])
@@ -676,7 +676,7 @@ def test_a_fresh_runs_start_traces_its_objectives_draw_once():
             return super().fresh_variables(key, held)
 
     run = Trainer(Counted(decoder(), SEQ), optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
-                  advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)), tracker=None)
+                  layout=Layout(min_shard=TINY_SHARD), tracker=None)
     run.device_mesh = MeshSpec().build(jax.devices()[:1])
     run.place()
     assert len(draws) == 1

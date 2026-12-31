@@ -15,7 +15,6 @@ from jax.sharding import Mesh
 from dew.nn.kernels.generation import assumed, device_generation, gpu_mesh, gpu_target, routes, runtime_facts
 from dew.nn.kernels.targets import TARGETS, GpuTarget
 from dew.telemetry import instrumentation
-from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
 
@@ -1644,7 +1643,7 @@ def _topology_trainer(topology: str, checkpoints=None):
                               dtype=jnp.bfloat16)
     return Trainer(LMObjective(model, 64), optax.adamw(1e-4), key=jax.random.key(0),
                    mesh=MeshSpec(fsdp=len(devices)).build(devices), checkpoints=checkpoints,
-                   advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                   layout=Layout(min_shard=1))
 
 
 def _topology_ahead(topology: str):
@@ -1721,7 +1720,7 @@ def test_a_resumed_run_compiles_ahead_for_a_tpu_topology_where_its_checkpoint_le
                               dtype=jnp.bfloat16)
     here = Trainer(LMObjective(model, 64), optax.adamw(1e-4), key=jax.random.key(0),
                    mesh=Mesh(np.asarray(jax.devices()[:4]), ("fsdp",)),
-                   advanced=TrainerAdvanced(layout=Layout(min_shard=1)),
+                   layout=Layout(min_shard=1),
                    checkpoints=Checkpoints(str(tmp_path / "run")))
     here.fit(data, steps=1, checkpoint_every=1)
     assert read[0] == 0

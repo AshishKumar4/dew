@@ -164,12 +164,12 @@ def _handoff() -> bool:
     from affine_run import Counting, Regression
 
     from dew.data.dataset import Loader
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
 
     def run(devices):
         return Trainer(Regression(), optax.adamw(0.01), key=4,
                        mesh=MeshSpec(fsdp=len(devices)).build(devices),
-                       advanced=TrainerAdvanced(layout=Layout(tolerance=1.0)))
+                       layout=Layout(tolerance=1.0))
 
     state = run(jax.devices()).place()[0]
     target = _target()
@@ -188,7 +188,7 @@ def _loaded() -> bool:
 
     from dew.objectives.lm import LMObjective
     from dew.registry import models
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
 
     model = models.build("causal_transformer", vocab_size=160, emb_features=16, num_layers=1,
                          num_heads=2, mlp_features=32, max_seq_len=8)
@@ -196,7 +196,7 @@ def _loaded() -> bool:
     def place(devices, variables=None):
         return Trainer(LMObjective(model, 7, variables=variables, ema_decay=None), optax.sgd(0.01), key=4,
                        mesh=MeshSpec(fsdp=len(devices)).build(devices),
-                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0))).place()[0]
+                       layout=Layout(min_shard=1, tolerance=1.0)).place()[0]
 
     source = place(jax.devices())
     target = place(_target(), source.variables)

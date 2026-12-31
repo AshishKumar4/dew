@@ -39,7 +39,7 @@ from dew.objectives.diffusion.end_to_end import AUTOENCODER, LATENT_STATS, TUNED
 from dew.objectives.rl.flow import OLD_LOG_PROBS_KEY, REWARDS_KEY, FlowGRPOObjective
 from dew.registry import ModelConfig
 from dew.sampling import Euler
-from dew.training import MeshSpec, Trainer, TrainerAdvanced
+from dew.training import MeshSpec, Trainer
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -276,8 +276,8 @@ def test_a_pretrained_run_stores_its_pipelines_weights_in_the_dtype_it_names(pip
                                 val_metrics=(),
                                 objective=objective)
     built = config.build()
-    advanced = TrainerAdvanced(numerics=config.trained_numerics(built))
-    state = Trainer(built, optax.sgd(1e-2), key=jax.random.PRNGKey(3), advanced=advanced).initial_state()
+    state = Trainer(built, optax.sgd(1e-2), key=jax.random.PRNGKey(3),
+                    numerics=config.trained_numerics()).initial_state()
     floating = [leaf for leaf in jax.tree.leaves(state.variables["params"])
                 if jnp.issubdtype(leaf.dtype, jnp.floating)]
     assert floating and all(leaf.dtype == jnp.bfloat16 for leaf in floating)
@@ -325,11 +325,9 @@ def grpo_run(beta: float = 0.0, directory: str = "./checkpoints") -> DiffusionRu
         rollout=FlowRolloutConfig(reward="psnr", groups=2, steps=3))
 
 
-def grpo_step(objective, rollout, advanced=None, **trainer):
+def grpo_step(objective, rollout, **trainer):
     """One rollout over a batch and the policy step on its transitions."""
-    trainer = Trainer(objective, optax.sgd(1e-2), key=jax.random.PRNGKey(1),
-                      advanced=dataclasses.replace(advanced or TrainerAdvanced(), rollout=rollout),
-                      **trainer)
+    trainer = Trainer(objective, optax.sgd(1e-2), key=jax.random.PRNGKey(1), rollout=rollout, **trainer)
     initial = trainer.initial_state()
     prepared = rollout(initial, batch_for(objective, 4), jax.random.PRNGKey(2), objective=objective)
     started = [np.asarray(leaf) for leaf in jax.tree.leaves(initial.variables["params"])]

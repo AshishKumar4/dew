@@ -404,7 +404,7 @@ def test_a_push_publishes_the_model_rows_of_a_host_table(tmp_path, coded):
     from dew.interop.safetensors_io import read_weights
     from dew.objectives.lm import LMObjective
     from dew.quantization import coded_tables
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
     from dew.training.rollout import on_devices
 
     source = Pretrained.load(FIXTURE.with_name("qwen3-tiny"), dtype="float32", param_dtype="float32")
@@ -413,7 +413,7 @@ def test_a_push_publishes_the_model_rows_of_a_host_table(tmp_path, coded):
     table = f"{collection}/embed_tokens/embedding"
     layout = Layout(min_shard=1, tolerance=1.0, stage_local=False, host_parameters=(table,))
     trainer = Trainer(LMObjective(source.model, 7, variables=tree, ema_decay=None), optax.sgd(0.1), key=3,
-                      mesh=MeshSpec(fsdp=3).build(jax.devices()[:3]), advanced=TrainerAdvanced(layout=layout))
+                      mesh=MeshSpec(fsdp=3).build(jax.devices()[:3]), layout=layout)
     state = trainer.place()[0]
     placed = on_devices(state, state.key, trainer.device_mesh, reference=False)[0].variables
     live = placed[collection]["embed_tokens"]["embedding"]

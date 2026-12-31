@@ -35,7 +35,7 @@ from dew._coordination import Produced
 from dew.data.dataset import Loader
 from dew.telemetry import compiles, hlo
 from dew.telemetry.instrumentation import StepFlops, hlo_flops, step_flops
-from dew.training import Layout, Observe, Trainer, TrainerAdvanced
+from dew.training import Layout, Observe, Trainer
 from dew.training.interval import Interval, logged_scalars
 
 # Needs the eight simulated CPU devices conftest configures; the GPU lane skips it.
@@ -1872,7 +1872,7 @@ def accumulating(tracker, steps: int, log_every: int, **fitted):
             yield {"x": x, "y": 2 * x[:, :2]}
 
     make_trainer(tracker=tracker, accumulation=4,
-                 advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0))).fit(
+                 layout=Layout(min_shard=1, tolerance=1.0)).fit(
         Loader(lambda partition: rows(), None, batch=4 * BATCH, records=None), steps=steps,
         log_every=log_every, **fitted)
 

@@ -30,7 +30,6 @@ from dew.objectives.distillation import TEACHER
 from dew.objectives.lm.objective import LMObjective
 from dew.objectives.passes import exiting, exits_weighed
 from dew.objectives.refinement import RefinementLoss
-from dew.training import TrainerAdvanced
 
 PASS_SEEDS = 64
 """Draws of each check-1 site here: tiny models, whose losses' errors settle well inside it."""
@@ -288,18 +287,14 @@ def phased_loader(tokens):
     return Loader(train=lambda partition: PhasedTokens(tokens), val=None, records=None, batch=len(tokens))
 
 
-def phased_trainer(model, seed, phases: tuple[int, ...] | None = (1, STEPS), advanced=None, pass_weights=None,
-                   **options):
+def phased_trainer(model, seed, phases: tuple[int, ...] | None = (1, STEPS), pass_weights=None, **options):
     """A trainer of `model`'s LM over 16 tokens, its passes weighed by `pass_weights`, its loop at 1 pass in
     phase 0 and STEPS in phase 1 (none where `phases` is None)."""
     from dew.training import Layout, Trainer
 
     return Trainer(LMObjective(model, 16, pass_weights=pass_weights), optax.sgd(0.1),
-                   key=jax.random.key(int(seed)),
-                   advanced=dataclasses.replace(advanced or TrainerAdvanced(), layout=Layout(min_shard=1,
-                                                                                             tolerance=1.0),
-                                                phase_passes=phases),
-                   **options)
+                   key=jax.random.key(int(seed)), layout=Layout(min_shard=1, tolerance=1.0),
+                   phase_passes=phases, **options)
 
 
 def phased_params(trainer, tokens, steps: int = 4, **fitted) -> dict:
@@ -490,14 +485,12 @@ def test_a_phased_fit_steps_each_phase_as_a_run_of_its_own_pass_count_does(tmp_p
     data = compile(phases(DataPhase(corpus(1), Steps(2)), DataPhase(corpus(2))), read="indexed", loading=READ)
     model = looped()
 
-    def trainer_of(model, directory, advanced=None, **phased):
+    def trainer_of(model, directory, **phased):
         return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=jax.random.key(0),
-                       advanced=dataclasses.replace(advanced or TrainerAdvanced(), layout=Layout(min_shard=1,
-                                                                                                 tolerance=1.0),
-                                                    rollout=rollout),
+                       layout=Layout(min_shard=1, tolerance=1.0), rollout=rollout,
                        checkpoints=Checkpoints(str(directory), keep=8), **phased)
 
-    whole = trainer_of(model, tmp_path / "phased", advanced=TrainerAdvanced(phase_passes=(1, STEPS))).fit(
+    whole = trainer_of(model, tmp_path / "phased", phase_passes=(1, STEPS)).fit(
         data, steps=4, log_every=100, checkpoint_every=None)
     trainer_of(model.with_passes(1), tmp_path / "apart").fit(data, steps=2, log_every=100, checkpoint_every=1)
     apart = trainer_of(model, tmp_path / "apart").fit(data, steps=4, log_every=100, checkpoint_every=1)
@@ -520,6 +513,6 @@ def test_a_one_phase_fit_over_a_loader_that_marks_no_phase_trains_past_its_first
     tokens = np.random.default_rng(4).integers(0, 256, (rows, 17)).astype(np.int32)
     loader = Loader(lambda partition: Replaying(lambda position: {"text": tokens}), None, batch=rows,
                     records=None)
-    advanced = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), phase_passes=(STEPS,))
-    trainer = Trainer(LMObjective(looped(), 16), optax.sgd(0.1), key=jax.random.key(0), advanced=advanced)
+    trainer = Trainer(LMObjective(looped(), 16), optax.sgd(0.1), key=jax.random.key(0),
+                      layout=Layout(min_shard=1, tolerance=1.0), phase_passes=(STEPS,))
     assert int(trainer.fit(loader, steps=3, log_every=100, checkpoint_every=None).step) == 3

@@ -435,16 +435,17 @@ def test_a_clipped_run_of_bfloat16_parameters_keeps_its_parameter_typed_moments_
     idle branches hold one optimizer state, compiles and steps, where a gradient widened to float32 promoted
     the moments and the two branches' states disagreed."""
     from dew.batch import TEXT_KEY
+    from dew.nn.numerics import Dtypes, Numerics
     from dew.objectives.lm import LMObjective
     from dew.optim import AdamW
-    from dew.training import MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import MeshSpec, Trainer
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, num_kv_heads=1,
                               mlp_features=64, max_seq_len=16, dtype=jnp.bfloat16)
     clipped = OptimConfig(optimizer=AdamW(state_dtype="params"), lr=1e-3, clip=1.0)
     trainer = Trainer(LMObjective(model, seq_len=8), clipped, key=jax.random.key(0), mesh=MeshSpec(),
                       accumulation=2, checkpoints=None, tracker=None,
-                      advanced=TrainerAdvanced(param_dtype="bfloat16"))
+                      numerics=Numerics(Dtypes(params="bfloat16")))
     trainer._horizon(2)
     state = trainer.initial_state()
     batch = {TEXT_KEY: jnp.asarray(np.random.default_rng(0).integers(1, 64, (16, 9)), jnp.int32)}

@@ -53,7 +53,7 @@ from dew.nn.rope import LongRopeScaling, RopeScaling, YarnScaling
 from dew.nn.sharding import down_projection
 from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "mla"
 CONFIG = json.loads((FIXTURES / "config.json").read_text())
@@ -411,7 +411,7 @@ def test_the_deepseek_stack_fits_on_the_mesh(fsdp, expert):
     trainer = Trainer(
         LMObjective(model, 16, balance=ExpertBalance(balance_rate=0.01)), optax.adam(1e-3),
         key=jax.random.key(0), mesh=MeshSpec(fsdp=fsdp, expert=expert),
-        advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)), tracker=tracker)
+        layout=Layout(min_shard=TINY_SHARD), tracker=tracker)
 
     state = trainer.fit(Loader(lambda partition: token_batches(), None, batch=8, records=None),
                         steps=2, log_every=1)

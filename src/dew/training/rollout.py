@@ -98,7 +98,7 @@ class Rollout(Protocol):
     contract is the post-training spec's (docs/design/post-training.md, §14).
 
     `objective` is the one the step it feeds trains: the run's own, or, where its data's phases set the loop's
-    pass count (`TrainerAdvanced(phase_passes=)`), the copy at the count of the phase the step's batch was
+    pass count (`Trainer(phase_passes=)`), the copy at the count of the phase the step's batch was
     read in (`PhasePasses.objective_for`), which a policy drawn for the step samples as. A rollout that acts
     with a policy of its own compiled once refuses one other than its own (`own_objective`), and one that
     reads its objective's own programs refuses an objective of another kind (PPO's rollout, its critic's
@@ -126,7 +126,7 @@ class Rewinding(Protocol):
 @runtime_checkable
 class PassDrawing(Protocol):
     """A rollout that draws each of its batches at the count of a looped model's passes the run draws for
-    it (`TrainerAdvanced(sampled_passes=)`, `dew.training.phase_passes.SampledPasses`), which every
+    it (`Trainer(sampled_passes=)`, `dew.training.phase_passes.SampledPasses`), which every
     microbatch of the batch then trains at: its batch holds the count (`dew.batch.LOOP_PASSES`), which the
     run's drawing step keeps (`dew.training.compiler.DrawingStep`). `draws_passes(draw)`, which the trainer
     calls once a fit, before its first step, hands it the run's count at a global position

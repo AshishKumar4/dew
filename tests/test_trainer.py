@@ -35,17 +35,17 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.base import Aux, Objective
 from dew.objectives.lm import LMObjective
 from dew.optim import Muon, OptimConfig
-from dew.training import Best, Checkpoints, Cooldowns, Layout, MeshSpec, Plateau, Trainer, TrainerAdvanced
+from dew.training import Best, Checkpoints, Cooldowns, Layout, MeshSpec, Plateau, Trainer
 
 
-def make_trainer(tmp_path=None, objective=None, optimizer=None, keep=3, advanced=None, **kwargs):
+def make_trainer(tmp_path=None, objective=None, optimizer=None, keep=3, **kwargs):
     checkpoints = None if tmp_path is None else Checkpoints(str(tmp_path / "run"), keep=keep)
     return Trainer(
         Regression() if objective is None else objective,
         optax.sgd(0.1) if optimizer is None else optimizer,
         key=jax.random.key(0),
-        advanced=dataclasses.replace(advanced or LOOSE, layout=LOOSE.layout),
         checkpoints=checkpoints,
+        **LOOSE,
         **kwargs,
     )
 
@@ -161,7 +161,7 @@ def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(t
                 windows.setdefault(int(step.step), []).extend(each.kind for each in heard.programs[before:])
 
     trainer = Trainer(Landed(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
-                      tracker=tracker, advanced=dataclasses.replace(LOOSE, tune_kernels=tuned))
+                      tracker=tracker, _tune_kernels=tuned, **LOOSE)
     with heard:
         trainer.fit(dataset(val=val_batches(3)), steps=5, eval_every=2, checkpoint_every=5)
     # The warm's and the midway evaluations' compiles; the final evaluation's follows the run's last save, 5.
@@ -376,12 +376,12 @@ class Ending(NamedTuple):
     fit: dict
     left: dict
     objective: type[Regression] = Regression
-    advanced: Mapping = MappingProxyType({})
+    settings: Mapping = MappingProxyType({})
     saves: Callable[[Path], Checkpoints] | None = None
     train: Callable = Counting
 
 
-TUNED = {"tune_kernels": True}
+TUNED = {"_tune_kernels": True}
 """Kernels tuned, as a GPU's autotuned launches are, no warm compiles the validation programs beside training:
 the first evaluation compiles them on the live path."""
 MIDWAY = {"steps": 6, "log_every": 1, "eval_every": 2}
@@ -392,9 +392,9 @@ WARM_FIRST = {"steps": 4, "log_every": 1, "eval_every": 3}
 ENDINGS = {
     # No step is held for programs no warm compiles, saved before the first evaluation or not (row 17286: a
     # run's step 1 waited on a live validation pass, out of the memory its collectives' buffers had left).
-    "tuned": Ending(WARM_FIRST, {"warmed": [], "scored": [3, 4]}, advanced=TUNED),
+    "tuned": Ending(WARM_FIRST, {"warmed": [], "scored": [3, 4]}, settings=TUNED),
     "tuned, saved first": Ending({**WARM_FIRST, "checkpoint_every": 1}, {"warmed": [], "scored": [3, 4]},
-                                 advanced=TUNED, saves=saves),
+                                 settings=TUNED, saves=saves),
     "cooldown fails": Ending({**FINAL, "cooldowns": Cooldowns(at=(2,), length=2)}, {
         "at": 4, "failed": [2], "failures": [1.0], "cooled": [], "scored": [4]}, FailingOnce, saves=saves),
     "final fails": Ending(FINAL, {"at": 4, "failed": [4], "failures": [1.0], "scored": []}, FailingOnce),
@@ -402,20 +402,20 @@ ENDINGS = {
     "warm fails": Ending(MIDWAY, {"at": 6, "failures": [1.0], "scored": [2, 4, 6]}, FailingWarm),
     # The step's local copy and its persistent save are one, so the late scores and stopping state published
     # for the one are what a resume from the other reads, a best step's weights kept alone too (row 17772).
-    "tuned, local": Ending(LOCAL, {"published": (True, True)}, advanced=TUNED, saves=copied),
+    "tuned, local": Ending(LOCAL, {"published": (True, True)}, settings=TUNED, saves=copied),
     "best weights, local": Ending(
         {**LOCAL, "checkpoint_final": False, "best": Best("val/loss", mode="min", weights_only=True)},
         {"published": (True, True), "kept": "weights"}, saves=copied),
     # A landed local copy is not written over by a save that then lands short, nor its step evaluated.
     "tuned, local, save short": Ending(
         {"steps": 3, "eval_every": 2, "checkpoint_final": False},
-        {"copied": [2], "scored": [3], "committed": []}, advanced=TUNED,
+        {"copied": [2], "scored": [3], "committed": []}, settings=TUNED,
         saves=lambda root: saves(root, Copying, {2}, local=True, keep=10)),
     # A due save refused for room is not tried again for the evaluation, which waits for the next (row 17774);
     # a stream that ends on it lands it before a final validation that then fails.
     "tuned, save refused": Ending(
         {"steps": 5, "eval_every": 2, "checkpoint_every": 2},
-        {"refused": [2], "committed": [4, 5], "scored": [4, 5]}, advanced=TUNED,
+        {"refused": [2], "committed": [4, 5], "scored": [4, 5]}, settings=TUNED,
         saves=lambda root: saves(root, Quoted, scheduled({2: 1}), nospace, keep=10)),
     "final fails, last save refused": Ending(
         {"steps": 6, "checkpoint_every": 2, "eval_every": 4}, {"at": 2, "committed": [2]}, FailingOnce,
@@ -445,11 +445,11 @@ def test_a_run_trains_past_an_evaluation_or_the_save_before_it_failing(tmp_path,
     """A run trains past an evaluation that fails, or a warm of its programs beside training, counted to its
     tracker (`Evaluator.survived`), as every run does (row 21655), losing no training: a checkpoint due there
     lands before a live compile that could fail, and a step whose save a full disk refused goes unscored."""
-    fit, left, objective, advanced, saved, train = ENDINGS[case]
+    fit, left, objective, settings, saved, train = ENDINGS[case]
     FailingOnce.failed = False
     tracker, held = RecordingTracker(), saved and saved(tmp_path)
     trainer = Trainer(objective(), rated(), key=jax.random.key(0), checkpoints=held, tracker=tracker,
-                      advanced=dataclasses.replace(LOOSE, **advanced))
+                      **LOOSE, **settings)
     try:
         at = int(trainer.fit(dataset(train=train, val=val_batches(3)), **fit).step)
     except RuntimeError as failure:
@@ -485,10 +485,9 @@ def test_a_cooldown_pending_at_a_checkpoint_an_interrupt_landed_runs_first_on_re
             writes.append(pending)
             return super().cooling(pending)
 
-    def fitted(objective, kind=Checkpoints, tracker=None, **advanced):
+    def fitted(objective, kind=Checkpoints, tracker=None, **settings):
         return Trainer(objective, rated(), key=jax.random.key(0), tracker=tracker,
-                       checkpoints=saves(tmp_path, kind, local=local),
-                       advanced=dataclasses.replace(LOOSE, **advanced)).fit(
+                       checkpoints=saves(tmp_path, kind, local=local), **LOOSE, **settings).fit(
             dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=4,
             cooldowns=Cooldowns(at=(2,), length=2), checkpoint_every=None if local else 2)
 
@@ -550,7 +549,8 @@ def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     assert record.stat().st_mtime_ns == saved
 
 
-LOOSE = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0))
+LOOSE = {"layout": Layout(min_shard=1, tolerance=1.0)}
+"""The trainer settings these tests run under: a layout that splits even a small model's leaves."""
 
 
 @pytest.fixture
@@ -562,7 +562,7 @@ def held_lm():
 
     def build(container=dict, **settings):
         objective = LMObjective(model, seq_len=4, variables=container(weights), ema_decay=0.999)
-        return Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), advanced=LOOSE, **settings)
+        return Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), **LOOSE, **settings)
 
     return build
 
@@ -755,10 +755,9 @@ def a_conv_model_trains_to_the_bit_again_after_another_run_measured_kernels_into
         np.testing.assert_array_equal(first[name], again[name])
 
 
-def local_trainer(tmp_path, advanced=None, **kwargs):
+def local_trainer(tmp_path, **kwargs):
     return Trainer(
-        Regression(), optax.sgd(0.1), key=jax.random.key(0),
-        advanced=dataclasses.replace(advanced or LOOSE, layout=LOOSE.layout),
+        Regression(), optax.sgd(0.1), key=jax.random.key(0), **LOOSE,
         checkpoints=Checkpoints(str(tmp_path / "run"), keep=4,
                                 local_directory=str(tmp_path / "local"), local_every=2),
         **kwargs)

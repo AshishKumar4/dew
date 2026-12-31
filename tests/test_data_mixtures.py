@@ -51,10 +51,11 @@ from dew.data.sources import TokenFiles
 from dew.data.steps.text import CountTargets
 from dew.data.text import Tokenize
 from dew.mesh import LayoutRefused
+from dew.nn.numerics import Numerics
 from dew.objectives.base import Aux, Objective, Ratio
 from dew.optim import AdamW, OptimConfig
 from dew.telemetry.compiles import Compiles
-from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 from dew.training.ahead import first_step_batch
 from dew.training.cooldown import Cooldowns
 
@@ -1159,13 +1160,12 @@ class TokenCounted(Regression):
         return np.asarray(batch["id"]) % 3 + 1
 
 
-def trainer_of(objective, directory: Path | None = None, *, rate=0.5, mesh=None, host=(), advanced=None,
-               **settings) -> Trainer:
+def trainer_of(objective, directory: Path | None = None, *, rate=0.5, mesh=None, host=(), **settings
+               ) -> Trainer:
     """A trainer of `objective` by plain SGD at `rate`, its checkpoints in `directory` where given."""
     return Trainer(objective, rate if isinstance(rate, optax.GradientTransformation) else optax.sgd(rate),
                    key=jax.random.key(0), mesh=MeshSpec() if mesh is None else mesh,
-                   advanced=TrainerAdvanced(layout=Layout(host=host, min_shard=1, tolerance=1.0),
-                                            **(advanced or {})),
+                   layout=Layout(host=host, min_shard=1, tolerance=1.0),
                    checkpoints=None if directory is None else Checkpoints(str(directory), keep=8), **settings)
 
 
@@ -1405,7 +1405,7 @@ def test_a_window_a_rejection_emptied_still_closes_where_a_ramp_stage_begins(rou
         return trainer_of(Rejecting(rejected, frozen=route == "host-frozen"),
                           tmp_path / "run" if route == "resumed" else None, accumulation=2,
                           host=("variables",) if route.startswith("host") else (),
-                          advanced={"dynamic_scale": True})
+                          numerics=Numerics(loss_scaling="dynamic"))
 
     if route == "resumed":
         trainer().fit(data, steps=2, log_every=100, checkpoint_every=2)

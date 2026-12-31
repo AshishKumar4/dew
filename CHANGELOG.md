@@ -7,6 +7,14 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A run's numerics are its one statement of its loss scaling and its parameters' storage:
+  `Trainer(dynamic_scale=)` and `Trainer(param_dtype=)` are removed. `Trainer(numerics=Numerics(...))` scales
+  the loss where its `loss_scaling` says so (`"dynamic"`, or `"auto"` at a float16 compute), at Flax's
+  `DynamicScale` defaults, and stores the parameters it draws fresh in its `dtypes.params`. A trainer reads
+  them at the compute dtype its model states as its own, saying so where the numerics state another, and at
+  the numerics' own where the model states none or several; it refused both before. A run's kernel tuning
+  and its lowering for another GPU are its launcher's (`--diagnostics.tune-kernels`, `dew lower`), no longer
+  `Trainer` arguments.
 - A gated MLP or a mixture whose activation is a `Situ` (Kimi K3's, Inkling 2's) runs its gate and up products
   and its activation in one launch wherever the cost model prices that below the three apart, as SwiGLU's and
   GeGLU's do, and in an FP8 recipe's one chain. It ran them apart everywhere.
@@ -553,10 +561,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   `dew.nn.kernels.gemm` to `dew.nn.kernels.symmetric` with their `SYRK` selector.
 - Removed `images.MaxAspect`, `images.NotFlat` and `text.MinChars`: a predicate of your own counts its drops
   under the reason you give it (`Pipeline.filter(predicate, reason=...)`). `images.MinSide` stays.
-- A trainable parameter a run loads stored narrower than its params dtype (`TrainerAdvanced.param_dtype`, its
-  numerics' params dtype, float32 where neither is stated) is widened to it, so a bfloat16 release trains
-  float32 masters unless the run states `param_dtype="bfloat16"`; a wider one (float64, an adapter's
-  float32 factors) stays. Frozen trees stay as stored.
+- A trainable parameter a run loads stored narrower than its params dtype (its numerics' `dtypes.params`,
+  float32 where it states none) is widened to it, so a bfloat16 release trains float32 masters unless the
+  run's numerics store bfloat16 parameters; a wider one (float64, an adapter's float32 factors) stays.
+  Frozen trees stay as stored.
 
 - Restricting a grouped epilogue preserves an exact launch-key pin. A whole-program hook keeps its
   original gather and scatter tables instead of retrying on a second, untabled call.
@@ -660,12 +668,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A run's surface names its everyday settings plainly and once (API03). `Trainer(objective, Muon(), lr=3e-4)`
   takes an optimizer's spec with its rate, its schedule (`schedule=`, whose peak is `lr` where it names none)
   and its clip beside it, and `accumulation`, `update_tokens`, `split`, `remat` and `microbatches` as its own
-  arguments; the rest is `advanced=TrainerAdvanced(...)` (layout, rollout, data resume, custom step, ...). A
-  rate, schedule or clip beside an `OptimConfig` or an Optax transformation is refused. `OptimConfig` holds
-  `lr`, `schedule`, `clip` and `decay_norms_and_biases` (off: norms and biases are spared, as before)
-  where it held `learning_rate`, `clip_grads` and `spared`; `TrainerConfig` holds `steps`, `epochs`,
-  `tokens`, `examples`, `max_tokens`, `accumulation`, `update_tokens`, `split`, `remat` and `microbatches`
-  where it held `horizon`, `update` and `fit`, `keep` as a `Keep`, `best` as one `Best`, and
+  arguments, and every other setting (layout, numerics, rollout, data resume, custom step, ...) is a keyword
+  of its own. A rate, schedule or clip beside an `OptimConfig` or an Optax transformation is refused.
+  `OptimConfig` holds `lr`, `schedule`, `clip` and `decay_norms_and_biases` (off: norms and biases are spared,
+  as before) where it held `learning_rate`, `clip_grads` and `spared`; `TrainerConfig` holds `steps`,
+  `epochs`, `tokens`, `examples`, `max_tokens`, `accumulation`, `update_tokens`, `split`, `remat` and
+  `microbatches` where it held `horizon`, `update` and `fit`, `keep` as a `Keep`, `best` as one `Best`, and
   `TrainerConfig.accumulation(dataset)` is `update_batches(dataset)`. On the command line each choice is a
   subcommand of plain flags, no JSON: `optim.optimizer:muon --optim.optimizer.consistent-rms 0.2`,
   `optim.schedule:cosine --optim.schedule.warmup-steps 100`, `trainer.precision:bf16-true`,
@@ -688,7 +696,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   reports what its trial guided in its compile record, and its trial steps a window of its own.
 - One rule for the dtype a model computes in (`dew.nn.protocols.computes_in`): a release of fp8 codes that
   states no dtype computes in its scales' dtype.
-- `Trainer(lower_for=...)` lowers a step that keeps its variables on the host: its dry run's `Lowered`
+- `dew lower`'s check (`LowerFor`) lowers a step that keeps its variables on the host: its dry run's `Lowered`
   holds each program its steady steps call (`Lowered.programs`), the realizations' lowered for the GPU and
   the companion's for this host, none compiled. `Lowered.lowered` is a device step's one program.
 - A run that keeps its variables on the host samples its rollout from a copy of its weights on its

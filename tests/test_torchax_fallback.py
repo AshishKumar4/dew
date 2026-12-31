@@ -45,7 +45,7 @@ from dew.mesh import LayoutRefused
 from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
-from dew.training import MeshSpec, Trainer, TrainerAdvanced
+from dew.training import MeshSpec, Trainer
 
 # CI runs this file in tasks of its own: torchax renames torch's privateuse1 backend process-wide.
 pytestmark = pytest.mark.torchax
@@ -142,7 +142,7 @@ def test_trainer_steps_move_the_params_and_place_them_by_name(loaded, tokens):
     batch = tokens[np.arange(rows) % ROWS]
     data = Loader(train=lambda partition: iter([{"text": batch}] * 4), val=None, records=rows, batch=rows)
     trainer = Trainer(objective, optax.adamw(1e-2), key=jax.random.key(0),
-                      mesh=MeshSpec(fsdp=2, tensor=2), advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                      mesh=MeshSpec(fsdp=2, tensor=2), layout=Layout(min_shard=1))
     assert trainer.layout == objective.placement(Layout(min_shard=1)) != Layout(min_shard=1)
 
     state = trainer.fit(data, steps=4, log_every=1)
@@ -197,7 +197,7 @@ def test_a_frozen_torch_base_kept_whole_drops_fsdp_from_the_name_tables_placemen
         objective = LMObjective(loaded, seq_len=SEQ, ema_decay=None, variables=variables)
         trainer = Trainer(objective, optax.adamw(1e-2), key=jax.random.key(0), mesh=mesh, checkpoints=None,
                           tracker=None,
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, frozen_whole=frozen_whole)))
+                          layout=Layout(min_shard=1, frozen_whole=frozen_whole))
         trainer.device_mesh = mesh.build(jax.devices()[:4])
         state, shardings, _ = trainer.place()
         placed = shard_batch(trainer.device_mesh, batch)
@@ -666,7 +666,7 @@ def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path
     programs, from transformers' unrolled Llama in float64), each later pass at or past the count skipped,
     as a native loop's counted pass (`looping.counted_branch`, row 13144); its
     later passes run under one scan, the block traced once, so its program is as long at six passes as at
-    three; and a trainer drawing each microbatch's count (`TrainerAdvanced.sampled_passes`) steps it at more
+    three; and a trainer drawing each microbatch's count (`Trainer(sampled_passes=)`) steps it at more
     than one count, every loss finite."""
     from dew.training.compiler import DrawingStep
     from dew.training.interval import Interval
@@ -720,7 +720,7 @@ def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path
     assert equations_at(3) == equations_at(6)
     held = dataclasses.replace(loaded, model=looped)
     trainer = Trainer(LMObjective(held, 11, ema_decay=None), optax.sgd(0.1), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(sampled_passes=SampledPasses(mean=2.0, dispersion=0.5, cap=3)))
+                      sampled_passes=SampledPasses(mean=2.0, dispersion=0.5, cap=3))
     state, _, _ = trainer.place()
     batch = {"text": jnp.asarray(ids)}
     step = trainer.compile(state, batch)

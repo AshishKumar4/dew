@@ -17,6 +17,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import logging
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import Generic
 
@@ -90,13 +91,15 @@ from dew.training.model_flops import step_counts
 from dew.training.narrow import HandedCopies, dict_keys, forward_copies, forward_variables, held_copies
 from dew.training.staging import fetched, in_device, staged
 
+_log = logging.getLogger(__name__)
+
 Loss = TypeVar("Loss", default=Ratio | jax.Array | float)
 Effects = TypeVar("Effects", default=None)
 
 
 @dataclasses.dataclass(frozen=True)
 class PassesProgress[L, E]:
-    """A custom training step (`TrainerAdvanced(step=)`) that passes the run's progress to a model that reads
+    """A custom training step (`Trainer(step=)`) that passes the run's progress to a model that reads
     it (`dew.nn.progress`, `Progress(state.updates)`), as the objective's own loss does: `make`, its
     factory, wrapped. A custom step not so declared refuses such a model, which it would otherwise
     train at the run's end."""
@@ -114,7 +117,7 @@ def refuse_unpassed_progress[L, E](objective: Objective[L, E], *, passes: bool) 
     `PassesProgress`) over a module of `objective`'s that reads it (`Objective.progress_readers`): it
     would train the module at the run's end."""
     for module in () if passes else objective.progress_readers()[:1]:
-        raise ValueError(f"a custom training step (TrainerAdvanced(step=)) passes a {type(module).__name__}, "
+        raise ValueError(f"a custom training step (Trainer(step=)) passes a {type(module).__name__}, "
                          "which reads the run's progress (dew.nn.progress), none unless it says it does: "
                          "pass Progress(state.updates) as the model's progress= and wrap the step's factory "
                          "in dew.training.PassesProgress, or it trains at the run's end")
@@ -128,7 +131,7 @@ class Committed:
     leaf widened as it reads it, before its transforms such as clipping. Accumulation takes
     the pooled gradient at the window's commit, never each microbatch's
     norm; None where the step states none (a custom step's own update,
-    `TrainerAdvanced.step`). `tokens` is the real tokens the commit's update trained on, the
+    `Trainer`'s `step`). `tokens` is the real tokens the commit's update trained on, the
     window's accepted microbatches', as two uint32 words. Rejected attempts
     and partial windows contribute zero to all three; the loop sums them on
     device until its logging tick.
@@ -159,7 +162,7 @@ class Committed:
     and `None` when no `DeviceStep` runs device admission."""
     kept: jax.Array | None = None
     """Whether the call's attempt was kept, its update's window not dropped, where the step owns the clocks
-    that say when an update ends (a custom step's admission, `TrainerAdvanced.step`), apart from the commits
+    that say when an update ends (a custom step's admission, `Trainer`'s `step`), apart from the commits
     it made (`count`: none at a call before its update's last); None where its window's closing call's
     commits say (`dew.training.contest.kept_of`)."""
 
@@ -904,14 +907,6 @@ def compact_qk(tree, calls: bool = False):
     return folded(compacted) if calls and isinstance(compacted, Mapping) else compacted
 
 
-def loss_scale(dynamic_scale: bool | dynamic_scale_lib.DynamicScale) -> dynamic_scale_lib.DynamicScale | None:
-    """The dynamic loss scale a trainer's `dynamic_scale` asks for: Flax's at its defaults for True,
-    the one given (its growth interval and factors), or none."""
-    if isinstance(dynamic_scale, dynamic_scale_lib.DynamicScale):
-        return dynamic_scale
-    return dynamic_scale_lib.DynamicScale() if dynamic_scale else None
-
-
 def stated_compute[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> str | None:
     """The one compute dtype every module `objective` trains states as its own (a Flax module's `dtype`
     field): a model computes in the dtype it was built with, a field of its own no trainer sets. None where
@@ -931,23 +926,27 @@ def _own(module: linen.Module, name: str) -> DTypeLike | None:
 
 
 def numerics_read[LossT, EffectsT](objective: Objective[LossT, EffectsT],
-                                   numerics: Numerics) -> tuple[bool, str | None]:
-    """Whether a trainer under `numerics` scales its loss dynamically and the dtype it stores the parameters
-    it draws fresh in (`TrainerAdvanced.numerics`): the one resolution of both, a run config's among them
-    (`dew.config.RunConfig.trained_numerics`). Refused unless every module `objective` trains states the
-    numerics' compute dtype as its own (`stated_compute`): the trainer cannot set it, and the loss would be
-    scaled for a compute the model may not run."""
-    stated, compute = stated_compute(objective), jnp.dtype(numerics.dtypes.compute).name
-    if stated != compute:
-        raise ValueError(f"the run's numerics compute in {compute}, which every module it trains states as "
-                         f"its own dtype (dtype={compute}); "
-                         + ("they state none, or several" if stated is None else f"they compute in {stated}"))
-    # Each module's storage as its own field states it, unknown where it states none (a wrapper's, whose
-    # submodules draw as they are written): the numerics' dtype is applied to every fresh leaf then.
+                                   numerics: Numerics) -> tuple[Numerics, bool, str | None]:
+    """A trainer's `numerics` (`Trainer`'s) over `objective`: the numerics every program it traces runs
+    under, whether it scales its loss dynamically and the dtype it stores the parameters it draws fresh in,
+    the one resolution of the three, a run config's among them (`dew.config.RunConfig.trained_numerics`).
+    Their compute dtype is the one every module `objective` trains states as its own (`stated_compute`), a
+    field of the model no trainer sets, which wins where the numerics state another (said, as a run
+    config's model stating its own dtype wins); where the modules state none or several, the numerics' own.
+    Each module's storage as its own field states it, unknown where it states none (a wrapper's, whose
+    submodules draw as they are written): the numerics' dtype is applied to every fresh leaf then; where no
+    one compute is stated, as Flax draws them, in float32 (`Numerics.drawn_dtype`)."""
+    stated = stated_compute(objective)
+    if stated is None:
+        return numerics, numerics.scales_loss(), numerics.drawn_dtype()
+    if stated != jnp.dtype(numerics.dtypes.compute).name:
+        _log.info("the model computes in %s, the dtype its modules state, not its numerics' %s: its loss "
+                  "scale and its programs read %s", stated, numerics.dtypes.compute, stated)
+        numerics = dataclasses.replace(numerics, dtypes=dataclasses.replace(numerics.dtypes, compute=stated))
     owned = [_own(entry.module, "param_dtype") for entry in objective.program_key() if entry.trained]
     drawn = numerics.dtypes.params if None in owned else numerics.drawn_dtype(
         [dtype for dtype in owned if dtype is not None])
-    return numerics.scales_loss(), drawn
+    return numerics, numerics.scales_loss(), drawn
 
 
 def _advance_scale(scale: dynamic_scale_lib.DynamicScale, finite: jax.Array):
@@ -1199,7 +1198,7 @@ class Transaction:
         self.handed = handed
         self.tables = tables
         # Whether a step with no loss scale whose loss or gradient is not finite is skipped (the run's opt-in,
-        # `TrainerAdvanced(skip_nonfinite=True)`): else it is taken as it is formed and the run stops at its
+        # `Trainer(skip_nonfinite=True)`): else it is taken as it is formed and the run stops at its
         # next log, naming it (training.md, a step that is not finite).
         self.skip = skip
         self.record = record

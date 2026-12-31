@@ -30,7 +30,7 @@ from dew.nn.vision import GemmaProjector, SiglipVision
 from dew.objectives.base import Step
 from dew.objectives.lm import IndexerTraining, LMObjective
 from dew.objectives.perturbation import NodePerturbation
-from dew.training import Layout, Trainer, TrainerAdvanced
+from dew.training import Layout, Trainer
 
 LAYOUT = Layout(min_shard=1, tolerance=1.0)
 
@@ -110,8 +110,8 @@ def test_an_indexer_warmup_trains_its_indexer_alone_without_backpropagation():
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(estimate))
     def trained(objective, steps):
         data = Memory([{"text": row} for row in tokens]).repeat().batch(8)
-        return Trainer(objective, optax.adam(1e-2), key=0, advanced=TrainerAdvanced(layout=LAYOUT)).fit(data,
-                                                                                                        steps=steps).variables
+        return Trainer(objective, optax.adam(1e-2), key=0, layout=LAYOUT).fit(data,
+                                                                               steps=steps).variables
 
     once, twice = trained(objective, 1), trained(objective, 2)
     backpropagated = trained(LMObjective(model, 16, indexer=IndexerTraining("warmup")), 2)

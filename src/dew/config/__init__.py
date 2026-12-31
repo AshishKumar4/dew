@@ -1806,7 +1806,7 @@ class RunConfig:
             ahead = _ahead_of(trainer.ahead)
             built = self.built(objective, trainer.mesh, rollout, checkpoints=checkpoints, tracker=tracker,
                                profile=trainer.window(checkpoints.directory, name),
-                               lower_for=lower_for, ahead=ahead)
+                               _lower_for=lower_for, ahead=ahead)
 
             def record_run() -> None:
                 """Write the run's record and name where it is tracked, on rank zero."""
@@ -2043,26 +2043,19 @@ class RunConfig:
                                mesh: MeshSpec | jax.sharding.Mesh, rollout: Rollout | None,
                                **resources) -> "Trainer[LossT, EffectsT]":
         """The run's trainer over `mesh`: how it steps, every numeric choice its `TrainerConfig`
-        holds (key, layout, update, fit policy, loss scale, kernel tuning), and the
+        holds (key, layout, update, fit policy, numerics, kernel tuning), and the
         `resources` its mode adds (checkpoints, tracker, profile, a lowering or a step compiled
         ahead), so a run that trains and one that compiles ahead build the one trainer. The trainer is
         the training package's lazy export (`dew.training`), read where a run trains or compiles
         ahead, so a config read alone reads none of it."""
         trainer = self.trainer
-        checkpoints, tracker = resources.pop("checkpoints", None), resources.pop("tracker", None)
-        numerics = self.trained_numerics(objective)
-        scaled, drawn = (False, None) if numerics is not None else self.trained_knobs()
         return training.Trainer(
             objective, self.optim, key=trainer.key, mesh=mesh, accumulation=trainer.accumulation,
             update_tokens=trainer.update_tokens, split=trainer.split, remat=trainer.remat,
-            microbatches=trainer.microbatches, checkpoints=checkpoints, tracker=tracker,
-            advanced=training.TrainerAdvanced(
-                layout=trainer.layout, rollout=rollout, data_resume=trainer.data_resume,
-                skip_nonfinite=trainer.skip_nonfinite, numerics=numerics, dynamic_scale=scaled,
-                param_dtype=drawn,
-                tune_kernels=self.diagnostics.tune_kernels,
-                inspection=trainer.inspection, diloco=trainer.diloco,
-                **{"links": self.diagnostics.links, **resources}))
+            microbatches=trainer.microbatches, layout=trainer.layout, numerics=self.trained_numerics(),
+            rollout=rollout, data_resume=trainer.data_resume, skip_nonfinite=trainer.skip_nonfinite,
+            inspection=trainer.inspection, diloco=trainer.diloco, links=self.diagnostics.links,
+            _tune_kernels=self.diagnostics.tune_kernels, **resources)
 
     def compute_dtype(self) -> str:
         """The dtype the run's model computes in: the one its record states, else its numerics'
@@ -2072,34 +2065,18 @@ class RunConfig:
         held = registry.dtype_name(stated) if isinstance(stated, str | np.dtype | type) else None
         return held if held is not None else self.trainer.precision.dtypes.compute
 
-    def trained_numerics[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> Numerics | None:
-        """The run's numerics as its trainer reads them over `objective` (`TrainerAdvanced.numerics`): its
-        precision, with the compute dtype its modules state as their own in place of its own
-        (`stated_compute`: the record's where the run built them, `numerics_fields`, a handed model's own),
-        and the parameters' dtype its model's record states, which the model then draws them in itself. None
-        where its modules state no one compute dtype (Flax's None, a wrapper's, several among a multipart
-        objective's), which no trainer establishes: the run then hands its trainer the loss scale and drawn
-        dtype its record names (`trained_knobs`), as before numerics reached the trainer, its programs traced
-        under its numerics all the same (`traced`)."""
-        from dew.training.transaction import stated_compute
-
-        computes = stated_compute(objective)
-        if computes is None:
-            return None
+    def trained_numerics(self) -> Numerics:
+        """The run's numerics as its trainer is handed them (`Trainer`'s `numerics`): its precision, its
+        parameters stored in the dtype its model's record states, which the model then draws them in itself.
+        The trainer reads them at the compute dtype its modules state as their own where they state one
+        (`numerics_read`: the record's where the run built them, `numerics_fields`, a handed model's own),
+        and at the precision's where they state none or several, as the run's programs trace under it
+        (`traced`)."""
         precision = self.trainer.precision
         stated = self.model.fields.get("param_dtype")
         named = registry.dtype_name(stated) if isinstance(stated, str | np.dtype | type) else None
-        params = precision.dtypes.params if named is None else named
-        return dataclasses.replace(precision, dtypes=dataclasses.replace(
-            precision.dtypes, compute=computes, params=params))
-
-    def trained_knobs(self) -> tuple[bool, str | None]:
-        """The loss scale and drawn dtype a trainer takes for a run whose numerics it cannot hold
-        (`trained_numerics`): its numerics' loss scaling at its record's compute dtype (`compute_dtype`), and
-        its parameters' dtype where that is not Flax's float32 and its model's record states none."""
-        precision = self.trainer.precision
-        drawn = None if "param_dtype" in self.model.fields else precision.drawn_dtype()
-        return precision.scales_loss(self.compute_dtype()), drawn
+        return precision if named is None else dataclasses.replace(
+            precision, dtypes=dataclasses.replace(precision.dtypes, params=named))
 
     def numerics_fields(self) -> dict[str, str]:
         """The fields the run's numerics derive for its model (`ModelConfig.build`): its compute dtype,

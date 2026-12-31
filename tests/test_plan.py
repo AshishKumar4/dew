@@ -46,7 +46,7 @@ from dew.objectives.lm import LMObjective
 from dew.registry import mixers
 from dew.state import TrainState, apart
 from dew.telemetry.compiles import Compiles, Ledger
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 from dew.training.compiler import UNPLACED_REFUSED
 from dew.training.guided import Trials
 from dew.training.memory import FirstRunFailed, first_run, local_devices, memory_record, step_fits
@@ -702,9 +702,8 @@ def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(mo
     assert released == [None], released
 
     free(monkeypatch, LIMIT)
-    observed = TrainerAdvanced(inspection=Inspection(paths=("*",), histogram=True))
     trainer = one_device(Trainer(lm().objective, optax.sgd(.01), key=0, remat="none", split=1,
-                                 advanced=observed))
+                                 inspection=Inspection(paths=("*",), histogram=True)))
     state = trainer.place()[0]
     trainer.compile(state, BATCH)
     plan = trainer._compiled.planned
@@ -1626,7 +1625,7 @@ from dew.data.dataset import Loader
 from dew.distributed.placement import MeshSpec
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.lm import LMObjective
-from dew.training import ProfileWindow, Trainer, TrainerAdvanced
+from dew.training import ProfileWindow, Trainer
 spec = importlib.util.spec_from_file_location("guest_limits",
                                               {str(root / "site/live/container/guest_limits.py")!r})
 limits = importlib.util.module_from_spec(spec)
@@ -1635,8 +1634,8 @@ spec.loader.exec_module(limits)
 model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
                           max_seq_len={SEQ})
 trainer = Trainer(LMObjective(model, seq_len={SEQ}), optax.sgd(1e-2), key=jax.random.key(0),
-                  advanced=TrainerAdvanced(profile=ProfileWindow({str(tmp_path / "trace")!r}, steps=2,
-                                                         warmup=0, wait=True)))
+                  profile=ProfileWindow({str(tmp_path / "trace")!r}, steps=2,
+                                warmup=0, wait=True))
 trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
 text = np.asarray((np.arange({ROWS} * {SEQ + 1}).reshape({ROWS}, {SEQ + 1}) * 7) % 64, np.int32)
 rows = Replaying(lambda position: dict(text=text))
@@ -1863,7 +1862,7 @@ def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1
                               mlp_features=16, max_seq_len=max(8, seq_len), remat=remat)
     return one_device(Trainer(objective(model, seq_len=seq_len), optax.adam(1e-2), key=jax.random.key(0),
                               accumulation=accumulation, split=split,
-                              advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
+                              layout=Layout(min_shard=1, tolerance=1.0),
                               checkpoints=Checkpoints(str(directory / "run"))))
 
 

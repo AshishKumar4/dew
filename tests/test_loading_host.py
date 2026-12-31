@@ -288,7 +288,7 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
     from dew.data.pipeline import Pipeline
     from dew.data.sources.grain import from_grain
     from dew.telemetry.records import ReadTimed
-    from dew.training import Layout, Observe, Trainer, TrainerAdvanced
+    from dew.training import Layout, Observe, Trainer
     from dew.training.reading import TIMED_STEPS, _changes
 
     def chained(source):
@@ -308,7 +308,7 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
 
     def fitted(loader, tracker=None, observe=None):
         trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), tracker=tracker,
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+                          layout=Layout(min_shard=1, tolerance=1.0))
         return parameters(trainer.fit(loader, steps=20, log_every=1, observe=observe))
 
     def processes():

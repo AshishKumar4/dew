@@ -1239,12 +1239,12 @@ def _local_run(args):
     from affine_run import Regression
 
     from dew.checkpoints import Checkpoints
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training import Layout, MeshSpec, Trainer
 
     checkpoints = Checkpoints(str(args.out.parent / "run"), local_directory=str(args.out.parent / "local"),
                               local_every=1)
     return checkpoints, Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), mesh=MeshSpec(fsdp=2),
-                                checkpoints=checkpoints, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                                checkpoints=checkpoints, layout=Layout(min_shard=1))
 
 
 def _held_digest(state) -> str:

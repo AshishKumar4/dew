@@ -728,7 +728,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     beside: Beside = dataclasses.field(default_factory=Beside)
     """The steps lowered and prefetched beside a compile (`beside_start`, frontier waves)."""
     tuned: bool = False
-    """Whether it tunes launches on the devices (`TrainerAdvanced.tune_kernels`): none lowered beside one."""
+    """Whether it tunes launches on the devices (`Trainer`'s `_tune_kernels`): none lowered beside one."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
     found spilling (`refusals.misses`, `spill_record`), each launch config they refused

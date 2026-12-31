@@ -404,7 +404,7 @@ To keep training, build the bundle's objective and feed the trainer `{"text": in
 ```python
 import optax
 from dew.data.dataset import Loader
-from dew.training import Layout, MeshSpec, TrainerAdvanced
+from dew.training import Layout, MeshSpec
 
 mm_objective = LMObjective(bundle, inputs.tokens.shape[1] - 1, pad_id=0)
 rows = 2 * jax.device_count()
@@ -412,7 +412,7 @@ batch = inputs.take_rows(jax.numpy.arange(rows) % 2)
 mm_data = Loader(train=lambda partition: iter([{"text": batch}]), val=None,
                   records=rows, batch=rows)
 mm_trainer = Trainer(mm_objective, optax.sgd(1e-4), key=jax.random.key(3),
-                     mesh=MeshSpec(), advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)))
+                     mesh=MeshSpec(), layout=Layout(min_shard=2**30))
 mm_state = mm_trainer.fit(mm_data, steps=1, log_every=1)
 bundle.save("gemma3-tiny-step1", variables=mm_state.variables)
 ```

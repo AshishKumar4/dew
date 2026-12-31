@@ -33,13 +33,13 @@ from dew.objectives import DistillationObjective
 from dew.objectives.base import TEACHER, Step
 from dew.objectives.lm import LMObjective
 from dew.sampling.text import Sampling, generate
-from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Layout, MeshSpec, Trainer
 from dew.training.execution import HostExecution, host_bank, stack_sites
 
 MODEL = CausalTransformer(vocab_size=32, num_layers=2, emb_features=16, num_heads=2, num_kv_heads=2,
                           head_dim=8, mlp_features=32, max_seq_len=16, dtype="float32")
 BATCH = {"text": jax.random.randint(jax.random.key(5), (2, 9), 0, 32)}
-HOSTED = TrainerAdvanced(layout=Layout(host=("variables",), min_shard=1, tolerance=1.))
+HOSTED = Layout(host=("variables",), min_shard=1, tolerance=1.)
 SHARING = {
     # Layer 0 frozen and shared alone, a row of the run (row 19304: the teacher's run lost it).
     "a run's row": (lambda path: "layers_0" not in path, MODEL),
@@ -99,9 +99,9 @@ def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sha
     objective, unshared = (DistillationObjective(student, teacher, alpha=0.25, shared_frozen=paths)
                            for paths in (shared, ()))
     with generation.chosen(layer_scan="scanned"):
-        hosted = trainer(objective, advanced=HOSTED)
+        hosted = trainer(objective, layout=HOSTED)
         state, alone = (run.fit(BATCH, steps=1, log_every=100)
-                        for run in (hosted, trainer(unshared, advanced=HOSTED)))
+                        for run in (hosted, trainer(unshared, layout=HOSTED)))
         # The teacher's tree as its step reads it: the student's rows, not a copy of them.
         sites, mesh = stack_sites(objective, objective.drawn_shapes()), hosted.device_mesh
         execution = HostExecution(objective, hosted.layout, mesh, companion_mesh(mesh), sites)
@@ -136,7 +136,7 @@ def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sha
     with monkeypatch.context() as patched, generation.chosen(layer_scan="scanned"):
         patched.setattr(StoredRow, "__array__", unread)
         patched.setattr(StoredRow, "__jax_array__", unread)
-        trainer(objective, advanced=HOSTED).validate()
+        trainer(objective, layout=HOSTED).validate()
     seeded = trainer(objective).place()[0].variables
     for got, want in ((seeded[FROZEN], freeze(drawn(), trainable)[FROZEN]),
                       (spread(seeded[TEACHER]["params"], read_rows), drawn(teaching)["params"])):

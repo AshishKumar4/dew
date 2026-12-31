@@ -326,7 +326,7 @@ class Lowered(SystemExit):
     def __init__(self, target: str | targets.GpuTarget, programs: Sequence[tuple[str, jax.stages.Lowered]],
                  routes=(), *, options: jax.stages.CompilerOptions | None = None):
         super().__init__(0)
-        # The generation lowered for: a target's own (an attached GPU's SKU, `TrainerAdvanced.lower_for`).
+        # The generation lowered for: a target's own (an attached GPU's SKU, `Trainer`'s `_lower_for`).
         self.generation = target if isinstance(target, str) else target.generation
         self.programs = tuple(programs)
         self.options = options

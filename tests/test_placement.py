@@ -81,7 +81,7 @@ from dew.sampling.decoding import nucleus_kept, top_k_kept, top_k_top_p_kept
 from dew.telemetry import hlo
 from dew.telemetry.compiles import Compiles
 from dew.telemetry.instrumentation import element_type, hlo_instructions
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 from dew.training.diloco import on_groups, shared_by_groups
 from dew.training.distributed import ruled, start_compiled
 from dew.training.memory import splits_parameter
@@ -195,7 +195,7 @@ def test_each_parameter_is_placed_by_its_declared_axes(name):
         return
     trainer = Trainer(LMObjective(module, args[0].shape[1], ema_decay=0.9), optax.adamw(1e-3),
                       key=jax.random.key(0), mesh=LAYOUT,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=MIN_SHARD)), tracker=None)
+                      layout=Layout(min_shard=MIN_SHARD), tracker=None)
     trainer.device_mesh = mesh
     state = jax.eval_shape(trainer.initial_state)
     placed = trainer.shardings(state)
@@ -320,7 +320,7 @@ def test_coded_policy_and_adapter_inputs_split_their_codes_and_scales_by_vocabul
         path = "/".join((*location, "embed_tokens", "embedding"))
         layout = Layout(host_parameters=(path,), min_shard=1, tolerance=1.)
         trainer = Trainer(objective, optax.sgd(0.01), key=4, mesh=mesh,
-                          advanced=TrainerAdvanced(layout=layout))
+                          layout=layout)
         with objective.boxes():
             held = trainer.place()[0].variables
         if objective is distilling:
@@ -354,7 +354,7 @@ def pipeline_placed(name: str, source):
     _, objective = source_objective(source)
     mesh = LAYOUT.build(jax.devices()[:8])
     trainer = Trainer(objective, optax.adamw(1e-3), key=jax.random.key(0), mesh=LAYOUT,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=MIN_SHARD)), tracker=None)
+                      layout=Layout(min_shard=MIN_SHARD), tracker=None)
     trainer.device_mesh = mesh
     state = jax.eval_shape(trainer.initial_state)
     placed = trainer.shardings(state)

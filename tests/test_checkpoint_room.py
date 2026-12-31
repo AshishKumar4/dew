@@ -58,7 +58,7 @@ from dew.config import RunConfig, TrainerConfig
 from dew.data.dataset import Loader
 from dew.state import TrainState
 from dew.telemetry.records import CheckpointRequested, CheckpointSkipped
-from dew.training import Layout, Trainer, TrainerAdvanced
+from dew.training import Layout, Trainer
 
 ROOM_WORKER = Path(__file__).with_name("checkpoint_room_worker.py")
 
@@ -354,7 +354,7 @@ def test_a_local_step_its_hosts_disk_has_no_room_for_is_skipped_and_the_run_trai
         checkpoints = LocalFull(str(tmp_path / name), full, failure, local_every=1,
                                 local_directory=str(tmp_path / f"{name}-local"), **options)
         trainer = Trainer(Regression(), optax.sgd(0.01, momentum=0.9), key=jax.random.key(0), tracker=tracker,
-                          checkpoints=checkpoints, advanced=TrainerAdvanced(layout=Layout(host=host)))
+                          checkpoints=checkpoints, layout=Layout(host=host))
         steps = Loader(lambda partition: Counting(), None, None, BATCH)
         return checkpoints, tracker, lambda: trainer.fit(steps, steps=4, checkpoint_final=False)
 
@@ -475,7 +475,7 @@ def test_a_kept_read_that_saves_and_waits_lets_its_writers_publication_take_the_
     the writer's publication, which asks the lock whole on Orbax's writer's thread, and neither went on)."""
     host = ("opt_state",) if written == "pinned" else ()
     state = Trainer(Regression(), optax.sgd(0.01, momentum=0.9), key=jax.random.key(0),
-                    advanced=TrainerAdvanced(layout=Layout(host=host))).fit(
+                    layout=Layout(host=host)).fit(
         Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
     writer = Checkpoints(str(tmp_path / "run"), local_directory=str(tmp_path / "local"), local_every=1)
     writer.save_local(2, state, None)

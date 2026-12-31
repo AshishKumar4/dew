@@ -34,11 +34,12 @@ from dew.data.dataset import DataPartition, GlobalStream
 from dew.data.sources.tokens import TokenFiles
 from dew.interop import Pretrained
 from dew.nn.kernels import generation
+from dew.nn.numerics import Numerics
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
 from dew.state import without_window
 from dew.telemetry.instrumentation import compilation_cache_counts
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer
 from dew.training.runtime import prepare_process
 from dew.training.tracker import LocalTracker
 
@@ -130,7 +131,7 @@ def run(directory: Path, mode: str) -> None:
     data = compile(train, validation=held, read="memory", seed=17, loading=Loading(workers=0, threads=1))
     trainer = Trainer(objective, optax.chain(optax.clip_by_global_norm(0.5),
                                              optax.adamw(0.003, weight_decay=0.01)), key=jax.random.key(11),
-                      accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True), checkpoints=checkpoints,
+                      accumulation=2, numerics=Numerics(loss_scaling="dynamic"), checkpoints=checkpoints,
                       tracker=Interrupting(out / "metrics"))
 
     def fit():

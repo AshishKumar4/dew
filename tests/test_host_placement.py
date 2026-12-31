@@ -45,22 +45,22 @@ from selection_margins import MARGIN, top_margin
 from dew.data.dataset import Loader
 from dew.inference.banks import HeldBanks
 from dew.nn.kv_cache import row_axis
+from dew.nn.numerics import Dtypes, Numerics
 from dew.registry import models
 from dew.sampling.text import Sampling, generate
-from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, MeshSpec, Trainer
 
 DEVICE = Layout(min_shard=1, tolerance=1.0)
 HOST = Layout(min_shard=1, tolerance=1.0, host=("opt_state", "ema"))
 BANKS = Layout(min_shard=1, tolerance=1.0, host_parameters=("params/layers_*",))
 
 
-def fit(layout, directory, steps, optimizer=None, advanced=None, **options):
+def fit(layout, directory, steps, optimizer=None, **options):
     checkpoints = Checkpoints(str(directory), keep=3)
     # A validation pass needs a consumer, so the objective that scores
     # features stands in for the plain regression and a metric reads them.
     trainer = Trainer(Features(), optimizer or optax.adam(0.1), key=jax.random.key(0),
-                      advanced=dataclasses.replace(advanced or TrainerAdvanced(), layout=layout),
-                      checkpoints=checkpoints, **options)
+                      layout=layout, checkpoints=checkpoints, **options)
     data = Loader(
         train=lambda partition: Counting(), val=lambda partition: val_batches()(), records=None, batch=BATCH
     )
@@ -70,7 +70,7 @@ def fit(layout, directory, steps, optimizer=None, advanced=None, **options):
     return state
 
 
-def trained(layout, seed, steps, optimizer=None, advanced=None, **options):
+def trained(layout, seed, steps, optimizer=None, **options):
     """`steps` updates of the affine model from the start `seed` draws, without evaluation or checkpoints:
     a check-1 arm's run (`layouts_agree`), in float64 where the process runs in it."""
     wide = x64()
@@ -82,9 +82,7 @@ def trained(layout, seed, steps, optimizer=None, advanced=None, **options):
         return (jax.tree.map(held, batch) for batch in Counting())
 
     trainer = Trainer(Features(), optimizer or optax.adam(0.1), key=jax.random.key(int(seed)),
-                      advanced=dataclasses.replace(advanced or TrainerAdvanced(), layout=layout,
-                                                   param_dtype="float64" if wide else None),
-                      **options)
+                      layout=layout, numerics=Numerics(Dtypes(params="float64")) if wide else None, **options)
     return trainer.fit(Loader(train=stream, val=None, records=None, batch=BATCH), steps=steps,
                        log_every=steps)
 
@@ -175,7 +173,7 @@ def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tm
             task.ema = EMASpec(optax.constant_schedule(.99), select=selected)
         return Trainer(task, optax.adamw(1e-3), key=jax.random.key(0), split=1,
                        mesh=MeshSpec().build(jax.devices()[:1]), checkpoints=directory,
-                       advanced=TrainerAdvanced(layout=HOST))
+                       layout=HOST)
 
     data = Loader(train=lambda _: iter([{"text": inputs}]), val=None, batch=1, records=1)
     whole = trainer().fit(data, steps=1, log_every=1, checkpoint_every=1)
@@ -211,7 +209,7 @@ def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tm
     loop = Loop(2, layers=(2, 4), step_norm=False, rule=ResidualReads(1, PassReads(2)))
     looped = model.clone(language_model=CausalTransformer(num_layers=4, loop=loop, **SHAPE))
     host = Trainer(LMObjective(looped, 3), optax.adamw(1e-3), mesh=run.device_mesh,
-                   advanced=TrainerAdvanced(layout=HOST))
+                   layout=HOST)
     placed = host.place()[0]
     stored = host.stored(placed)
     for moments, layered in zip(placed.opt_state[0][1:], stored.opt_state[0][1:], strict=True):
@@ -244,7 +242,7 @@ def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tm
     from dew.distributed.batches import shard_batch
 
     resident = Trainer(LMObjective(model, 3), optax.adamw(1e-3), key=jax.random.key(0), split=1,
-                       mesh=run.device_mesh, advanced=TrainerAdvanced(layout=DEVICE))
+                       mesh=run.device_mesh, layout=DEVICE)
     start = resident.place()[0]
     batch = shard_batch(run.device_mesh, {"text": inputs})
     *_, committed = resident.compile(start, batch)(start, batch)
@@ -521,7 +519,7 @@ def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_br
         optimizer = optax.MultiSteps(optimizer, 2, should_skip_update_fn=skip).gradient_transformation()
     trainer = Trainer(LMObjective(model, seq_len=seq), optimizer, key=jax.random.key(0), split=4,
                       mesh=MeshSpec().build(gpus("sm90", 1)),
-                      advanced=TrainerAdvanced(layout=HOST, dynamic_scale=scaled))
+                      layout=HOST, numerics=Numerics(loss_scaling="dynamic") if scaled else None)
     compile_ahead(trainer, {"text": (np.arange(rows * (seq + 1)).reshape(rows, seq + 1) * 7 % vocab
                                      ).astype(np.int32)})
     module = hlo.walk(trainer.executable.runtime_executable().hlo_modules()[0])
@@ -587,7 +585,7 @@ def test_a_held_back_update_with_an_infinite_injected_bound_on_the_host_trains_a
     batch = next(Counting())
     for layout, scaled in ((HOST, False), (HOST, True), (DEVICE, True)):
         run = Trainer(Features(), optax.GradientTransformation(multi.init, broken), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(layout=layout, dynamic_scale=scaled), split=1)
+                      layout=layout, numerics=Numerics(loss_scaling="dynamic") if scaled else None, split=1)
         current = run.place()[0]
         step = run.compile(current, batch)
         current, _, _, finite, *_ = step(current, batch)
@@ -740,7 +738,7 @@ def fit_three_steps(objective, layout: Layout, checkpoints: Checkpoints | None =
     mesh = MeshSpec() if devices is None else MeshSpec(fsdp=devices).build(jax.devices()[:devices])
     trainer = Trainer(objective, optimizer or optax.sgd(0.1), key=jax.random.key(3), checkpoints=checkpoints,
                       mesh=mesh, accumulation=accumulation,
-                      advanced=TrainerAdvanced(layout=layout, diloco=diloco))
+                      layout=layout, diloco=diloco)
     start = int(options["state"].step) if "state" in options else 0
     return trainer.fit(data, steps=options.pop("steps", start + 3), log_every=3, **options)
 
@@ -825,7 +823,7 @@ def test_a_placed_state_saved_outside_its_trainer_records_its_host_tables_own_ro
     from flax.traverse_util import flatten_dict
 
     objective, layout, table = frozen_engram_run()
-    run = Trainer(objective, optax.sgd(0.1), key=3, advanced=TrainerAdvanced(layout=layout),
+    run = Trainer(objective, optax.sgd(0.1), key=3, layout=layout,
                   mesh=MeshSpec(fsdp=5).build(jax.devices()[:5]))
     placed = run.place()[0]
     own = np.asarray(flatten_dict(run.stored(placed).variables)[table])
@@ -839,7 +837,7 @@ def test_a_placed_state_saved_outside_its_trainer_records_its_host_tables_own_ro
     read = Checkpoints(str(tmp_path / "direct")).variables(mesh=MeshSpec(fsdp=4).build(jax.devices()[:4]),
                                                            layout=DEVICE)
     np.testing.assert_array_equal(np.asarray(flatten_dict(read)[table]), own)
-    restored = Trainer(objective, optax.sgd(0.1), key=3, advanced=TrainerAdvanced(layout=layout),
+    restored = Trainer(objective, optax.sgd(0.1), key=3, layout=layout,
                        mesh=MeshSpec(fsdp=4).build(jax.devices()[:4]),
                        checkpoints=Checkpoints(str(tmp_path / "direct"))).place()[0]
     held_split(restored.variables, table, 168, own)
@@ -872,7 +870,7 @@ def test_a_direct_restore_uses_the_saved_steps_rows_when_its_frozen_store_lies_e
     if coded:
         for hosted, resident in (("codes", "scales"), ("scales", "codes")):
             mixed = dataclasses.replace(layout, host_parameters=("/".join((*table, hosted)),))
-            placed = Trainer(objective, optax.sgd(0.1), key=3, advanced=TrainerAdvanced(layout=mixed),
+            placed = Trainer(objective, optax.sgd(0.1), key=3, layout=mixed,
                              mesh=mesh, checkpoints=legacy).place()[0]
             read = legacy.restore(placed, 6)[0]
             assert identical(read.variables, second.variables)
@@ -902,7 +900,7 @@ def test_a_direct_restore_uses_the_saved_steps_rows_when_its_frozen_store_lies_e
     # A layout can replicate a frozen table after sizing it for this mesh's
     # vocabulary rule. The legacy step did not record that physical extent.
     whole = dataclasses.replace(layout, frozen_whole=True)
-    trainer = Trainer(objective, optax.sgd(0.1), key=3, advanced=TrainerAdvanced(layout=whole),
+    trainer = Trainer(objective, optax.sgd(0.1), key=3, layout=whole,
                       mesh=mesh, checkpoints=legacy)
     replicated = trainer.place()[0]
     assert identical(legacy.restore(replicated, 6)[0].variables, second.variables)
@@ -1180,7 +1178,7 @@ def test_students_held_rows_never_change_a_teachers_table_at_the_same_layer():
     weights = nn.unbox(model.init(jax.random.key(13), jnp.zeros((1, 4), jnp.int32)))
     task = DistillationObjective(student, LMObjective(model, 7, variables=weights))
     mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
-    trainer = Trainer(task, optax.adamw(0.001), key=0, mesh=mesh, advanced=TrainerAdvanced(layout=layout))
+    trainer = Trainer(task, optax.adamw(0.001), key=0, mesh=mesh, layout=layout)
     start = trainer._started()
     expected = np.asarray(flatten_dict(weights)[table])
     assert np.shape(flatten_dict(start.abstract.variables["teacher"])[table]) == expected.shape
@@ -1262,7 +1260,7 @@ def _factored_donor(model, donor, vocab):
     mesh = MeshSpec(fsdp=4).build(jax.devices()[:4])
     optimizer = optax.adafactor(1e-3)
     trainer = Trainer(objective, optimizer, mesh=mesh, key=1,
-                      advanced=TrainerAdvanced(layout=DEVICE))
+                      layout=DEVICE)
     fresh = trainer.initial_state()
     trainer.validate()
     for state in (fresh, trainer.place()[0]):
@@ -1324,8 +1322,8 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
         return Trainer(LMObjective(model, 7, variables=objective.held_variables(), ema_decay=None),
                        optimizer.build(3), key=jax.random.key(3), mesh=mesh,
                        accumulation=accumulation, checkpoints=None, tracker=None,
-                       advanced=TrainerAdvanced(layout={"host": layout, "device": DEVICE}[placed],
-                                                param_dtype="float64" if wide else None))
+                       layout={"host": layout, "device": DEVICE}[placed],
+                       numerics=Numerics(Dtypes(params="float64")) if wide else None)
 
     steps: dict = {}
     last: dict[str, TrainState] = {}
@@ -1473,7 +1471,7 @@ def test_an_adapter_saves_a_host_table_it_trained_whole_at_its_own_rows(tmp_path
     layout = dataclasses.replace(DEVICE, host_parameters=("params/embed_tokens/embedding",))
     state = Trainer(LMObjective(adapter.model, 7, variables=adapter.variables, ema_decay=None),
                     optax.sgd(0.1), key=3, mesh=MeshSpec(fsdp=3).build(jax.devices()[:3]),
-                    advanced=TrainerAdvanced(layout=layout)).place()[0]
+                    layout=layout).place()[0]
     own = np.asarray(variables["params"]["embed_tokens"]["embedding"])
     held_split(state.variables, ("params", "embed_tokens", "embedding"), 291, own)
     adapter.save(state.variables, tmp_path)
@@ -1528,7 +1526,7 @@ def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen)
         mesh = MeshSpec(fsdp=count).build(jax.devices()[:count])
         objective = LMObjective(model, 7, variables=tree, ema_decay=None)
         return Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh,
-                       advanced=TrainerAdvanced(layout=layout)).place()[0].variables
+                       layout=layout).place()[0].variables
 
     def value(tree):
         return tree[table[0]]["embed_tokens"]["embedding"]
@@ -1542,7 +1540,7 @@ def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen)
         nested = dataclasses.replace(layout, host_parameters=("/".join(("teacher", *table)),))
         mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
         trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh,
-                          advanced=TrainerAdvanced(layout=nested))
+                          layout=nested)
         placed_tree = trainer.place()[0].variables
         held_split(placed_tree["teacher"], table, 130, np.asarray(value(variables)))
         student_table = objective.student_variables(placed_tree)["params"]["embed_tokens"]["embedding"]
@@ -1550,7 +1548,7 @@ def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen)
 
         whole = dataclasses.replace(nested, frozen_whole=True)
         trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh,
-                          advanced=TrainerAdvanced(layout=whole))
+                          layout=whole)
         replicated = value(trainer.place()[0].variables["teacher"])
         assert replicated.shape[0] == 130 and replicated.sharding.is_fully_replicated
         np.testing.assert_array_equal(np.asarray(replicated)[:129], value(variables))
@@ -1581,7 +1579,7 @@ def test_coded_planes_move_together_from_a_padded_donor_into_a_fresh_run(plane):
     def placed(tree, mesh, destination=layout):
         task = LMObjective(model, 7, variables=tree, ema_decay=None)
         trainer = Trainer(task, optax.sgd(0.01), key=3, mesh=mesh,
-                          advanced=TrainerAdvanced(layout=destination))
+                          layout=destination)
         return trainer.place()[0].variables
 
     def table(tree):
@@ -1616,7 +1614,7 @@ def test_coded_planes_move_together_from_a_padded_donor_into_a_fresh_run(plane):
         task = DistillationObjective(LMObjective(model, 7), LMObjective(model, 7, variables=donor))
         nested = dataclasses.replace(layout, host_parameters=(f"teacher/{name}",))
         trainer = Trainer(task, optax.sgd(0.01), key=3, mesh=meshes[1],
-                          advanced=TrainerAdvanced(layout=nested))
+                          layout=nested)
         read(trainer.place()[0].variables["teacher"], meshes[1], 130)
 
 
@@ -1632,7 +1630,7 @@ def test_a_loaded_ppo_policy_places_the_actor_table_before_its_critic_is_drawn()
     table = ("params", "policy", *tables[0])
     layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
     mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
-    trainer = Trainer(policy, optax.sgd(0.1), key=3, mesh=mesh, advanced=TrainerAdvanced(layout=layout))
+    trainer = Trainer(policy, optax.sgd(0.1), key=3, mesh=mesh, layout=layout)
     with trainer_scope(trainer):
         start = trainer._started()
         inputs = held_shapes(start.initializer, start.abstract.variables, start.shardings.variables, mesh,
@@ -1657,7 +1655,7 @@ def test_a_packed_output_projection_keeps_its_columns_on_a_mesh_that_does_not_di
     mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
     layout = dataclasses.replace(DEVICE, host_parameters=("quantization/lm_head",), stage_local=False)
     state, _, _ = Trainer(objective, optax.sgd(0.01), key=3, mesh=mesh,
-                          advanced=TrainerAdvanced(layout=layout)).place()
+                          layout=layout).place()
     packed = state.variables["quantization"]["lm_head"]["kernel"]
     assert packed.words.sharding.memory_kind == "pinned_host"
     assert packed.shape == loaded.variables["quantization"]["lm_head"]["kernel"].shape

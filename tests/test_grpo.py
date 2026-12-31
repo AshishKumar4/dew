@@ -96,7 +96,6 @@ from dew.training import (
     MeshSpec,
     Observe,
     Trainer,
-    TrainerAdvanced,
     planning,
     trainer as trainer_module,
 )
@@ -148,10 +147,9 @@ def chat_prompts():
 
 
 def trainer_of(objective, rollout=None, *, rate=0.1, mesh=None, split="auto", accumulation=1,
-               layout=ONE_SHARD, **advanced) -> Trainer:
+               layout=ONE_SHARD, **settings) -> Trainer:
     return Trainer(objective, optax.sgd(rate), key=jax.random.key(0), split=split, accumulation=accumulation,
-                   mesh=MeshSpec() if mesh is None else mesh,
-                   advanced=TrainerAdvanced(layout=layout, rollout=rollout, **advanced))
+                   mesh=MeshSpec() if mesh is None else mesh, layout=layout, rollout=rollout, **settings)
 
 
 def rewarded(objective, scheduler=RolloutScheduler, **sampling) -> RolloutScheduler:
@@ -166,7 +164,7 @@ def scored_as(objective, state, packed, **subtree) -> np.ndarray:
 
 
 def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_count():
-    """A GRPO run of a looped policy drawing its pass count (`TrainerAdvanced(sampled_passes=)`) draws each
+    """A GRPO run of a looped policy drawing its pass count (`Trainer(sampled_passes=)`) draws each
     step's batch at the run's count at that step, every row of it (`LOOP_PASSES`; row 17291), its sampled ids
     holding the likelihoods the policy scores them at that count and not at every pass (row 17697); a later
     fit through the same scheduler that draws no count draws its batches at every pass."""
@@ -603,7 +601,7 @@ def test_a_grpo_policy_rewarded_for_its_language_learns_it():
     def gains(runs):
         before, after = held_out_measures(objective, optax.adam(1e-2), loader, held_out, runs=runs,
                                           steps=COUNT_STEPS, measure=reward,
-                                          advanced=TrainerAdvanced(rollout=rollout))
+                                          rollout=rollout)
         return {"training raises the held-out reward": np.log(after / before)}
 
     assert_learns(gains, "a GRPO policy learning its language", units=COUNT_RUNS)
@@ -1326,7 +1324,7 @@ def test_a_run_admits_the_batch_its_device_steps_make(handed):
         rollout = None if handed else lambda policy, batch, key, *, objective: given
         optimizer = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
         trainer = Trainer(CENTERING, optimizer, key=jax.random.key(0), tracker=settings.pop("tracker", None),
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1), rollout=rollout))
+                          layout=Layout(min_shard=1), rollout=rollout)
         return trainer.fit(Pipeline(Memory(columns)).repeat().batch(rows).map(Changed(change)),
                            **{"steps": 3, "log_every": 3, "eval_every": 100, **settings})
 

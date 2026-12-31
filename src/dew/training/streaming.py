@@ -120,7 +120,7 @@ def unchosen(trainer, *, stated: bool, ahead: bool) -> str | None:
         return "the run states its layout"
     if trainer.step is not None:
         return "a custom step owns its execution"
-    if trainer.lower_for is not None:
+    if trainer._lower_for is not None:
         return "the run lowers its step for another target, whose devices price no plan here"
     if trainer.rollout is not None:
         return ("the run's rollout makes its steps' batches, which its stream's first batch is none of: no "
