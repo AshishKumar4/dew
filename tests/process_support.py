@@ -1420,3 +1420,18 @@ def an_interrupt_at(landing: int, *functions: Callable[..., object],
             monitoring.register_callback(tool, event, None)
         monitoring.free_tool_id(tool)
         signal.signal(signal.SIGINT, previous)
+
+
+def interrupted_at(landing: int, functions: Sequence[Callable[..., object]], called: Callable[..., object],
+                   *given, **named) -> bool:
+    """`called(*given, **named)`, an interrupt landing at the `landing`-th event of `functions`' own frames
+    (`an_interrupt_at`): whether it ended the call, as it does wherever it landed, and nothing else does."""
+    with an_interrupt_at(landing, *functions) as calls:
+        try:
+            called(*given, **named)
+        except KeyboardInterrupt:
+            interrupted = True
+        else:
+            interrupted = False
+    assert interrupted == (calls[0] > landing)
+    return interrupted
