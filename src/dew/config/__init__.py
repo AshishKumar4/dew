@@ -2044,10 +2044,10 @@ class RunConfig:
                                **resources) -> "Trainer[LossT, EffectsT]":
         """The run's trainer over `mesh`: how it steps, every numeric choice its `TrainerConfig`
         holds (key, layout, update, fit policy, numerics, kernel tuning), and the
-        `resources` its mode adds (checkpoints, tracker, profile, a lowering or a step compiled
-        ahead), so a run that trains and one that compiles ahead build the one trainer. The trainer is
-        the training package's lazy export (`dew.training`), read where a run trains or compiles
-        ahead, so a config read alone reads none of it."""
+        `resources` its mode adds (checkpoints, tracker, profile, a lowering, a step compiled ahead, or
+        `links` stated in place of its diagnostics'), so a run that trains and one that compiles ahead
+        build the one trainer. The trainer is the training package's lazy export (`dew.training`), read where
+        a run trains or compiles ahead, so a config read alone reads none of it."""
         from dew.training.run_numerics import Stated
 
         trainer = self.trainer
@@ -2060,8 +2060,8 @@ class RunConfig:
             microbatches=trainer.microbatches, layout=trainer.layout,
             numerics=self.trained_numerics(objective), rollout=rollout, data_resume=trainer.data_resume,
             skip_nonfinite=trainer.skip_nonfinite, inspection=trainer.inspection, diloco=trainer.diloco,
-            links=self.diagnostics.links, _tune_kernels=self.diagnostics.tune_kernels, _stated=stated,
-            **resources)
+            links=resources.pop("links", self.diagnostics.links), _tune_kernels=self.diagnostics.tune_kernels,
+            _stated=stated, **resources)
 
     def compute_dtype(self) -> str:
         """The dtype the run's model computes in: the one its record states, else its numerics'

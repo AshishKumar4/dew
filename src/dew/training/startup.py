@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Protocol
 
 import jax
+import jax.numpy as jnp
 
 from dew._cache import carried
 from dew._coordination import Produced, agreed_same, produced
@@ -419,14 +420,22 @@ def numerics_differs(saved: JSON | None) -> list[str]:
     if not isinstance(saved, dict) or not isinstance(numerics, dict):
         return []
     now = numerics_record()
-    found = _differing({key: value for key, value in numerics.items() if key != "matmul"}, now["numerics"],
-                       "training.numerics")
+    found = _differing(_dtypes_named({key: value for key, value in numerics.items() if key != "matmul"}),
+                       _dtypes_named(now["numerics"]), "training.numerics")
     if "products" in saved:
         return found + _differing(saved["products"], now["products"], "training.products")
     declared = generation.numerics().matmul
     if "matmul" in numerics and _declared(numerics["matmul"]) != _declared(declared):
         found.append("training.numerics.matmul")
     return found
+
+
+def _dtypes_named(numerics: JSON) -> JSON:
+    """`numerics`, a training record's, its dtypes each named as JAX names it (`'f4'` and `'float32'` one
+    dtype, row 21688): a record holds a dtype as its run spelled it."""
+    if not isinstance(numerics, dict) or not isinstance(dtypes := numerics.get("dtypes"), dict):
+        return numerics
+    return {**numerics, "dtypes": {name: jnp.dtype(str(dtype)).name for name, dtype in dtypes.items()}}
 
 
 def _declared(matmul: JSON | str | jax.lax.Precision | jax.lax.DotAlgorithmPreset) -> frozenset[str] | None:

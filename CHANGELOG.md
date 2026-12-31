@@ -15,6 +15,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   the numerics' own where the model states none or several; it refused both before. A run's kernel tuning
   and its lowering for another GPU are its launcher's (`--diagnostics.tune-kernels`, `dew lower`), no longer
   `Trainer` arguments.
+- A trainer stores every parameter it draws fresh as its numerics state (`dtypes.params`) whatever compute
+  its modules establish, a backbone stating its own storage beside a head stating none among them, and reads
+  numerics naming their compute by an alias (`'f4'`) as the dtype it names, at a resume too. A resume that
+  would store a parameter narrower than its checkpoint saved it is refused: it narrowed float32 masters
+  unsaid, a decision run's kept under `bf16-true` by its record and resumed by a trainer handed those numerics
+  alone.
 - `dew.training` no longer exports `UpdateBatch` and `FitPolicy`, which no argument takes since a
   `Trainer` states `accumulation`, `update_tokens`, `split`, `remat` and `microbatches` itself; both stay in
   `dew.training.policy`. A trainer's and a run config's plumbing is private: `Trainer.stated_objective`,
