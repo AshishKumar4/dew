@@ -45,7 +45,8 @@ def _held(matrix, values, rows, *, sizes=None, cotangent=None, gpu: str | None =
         return gemm.nvfp4_product(x, matrix, grouped, out_dtype=jnp.float32, precision=precision,
                                   interpret_on_cpu=gpu is not None)
 
-    out, gradient = routed(product, rows, cotangent=cotangent, gpu=gpu, choice=choice, kernel=kernel, **chosen)
+    out, gradient = routed(product, rows, cotangent=cotangent, gpu=gpu, choice=choice, kernel=kernel,
+                           **chosen)
     counts = None if sizes is None else np.asarray(sizes)
     np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
     if cotangent is not None:
