@@ -60,6 +60,15 @@ class _EvenAdmitted(Regression):
         return lambda batch, updates: batch["index"][0] % 2 == 0
 
 
+class _Admitted(Regression):
+    """`Regression` checking each batch it trains on and admitting every one, as a run that trains admits
+    only the batches it may (a refused one ends it)."""
+
+    @property
+    def clocked_admission(self):
+        return lambda batch, updates: batch["index"][0] >= 0
+
+
 def _own_update(objective, optimizer):
     """A custom step (`TrainerAdvanced.step`) whose every call is its own update, its loss its batch's
     mean."""
@@ -74,11 +83,11 @@ def _own_update(objective, optimizer):
 def test_a_custom_steps_admitted_call_commits_its_own_update_and_states_no_gradient_norm():
     """A custom step (`TrainerAdvanced(step=)`) whose objective admits only its even batches: an admitted call
     commits its own update and states no gradient norm, which a contest reads as no window dropped; a refused
-    one commits none, its state as it was; and a run of them logs no gradient norm (row 21525: every call
-    stated no commit, which a contest read as a window dropped and the run's counts as none)."""
-    tracker = RecordingTracker()
+    one commits none, its state as it was; and a run of such calls, each admitted, logs no gradient norm
+    (row 21525: every call stated no commit, which a contest read as a window dropped and the run's counts
+    as none)."""
     trainer = Trainer(_EvenAdmitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None,
-                      tracker=tracker, advanced=TrainerAdvanced(step=_own_update))
+                      advanced=TrainerAdvanced(step=_own_update))
     rows = BATCH * jax.device_count()
 
     def batch(position: int) -> dict:
@@ -93,7 +102,10 @@ def test_a_custom_steps_admitted_call_commits_its_own_update_and_states_no_gradi
         read.append((int(committed.count), committed.norm, bool(committed.admitted),
                      dropped(commits_of(committed))))
     assert read == [(1, None, True, False), (0, None, False, True)] * 2 and int(state.updates) == 2, read
-    trainer.fit(Loader(lambda partition: Counting(rows), None, None, rows), steps=4, log_every=1)
+    tracker = RecordingTracker()
+    Trainer(_Admitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None, tracker=tracker,
+            advanced=TrainerAdvanced(step=_own_update)).fit(
+        Loader(lambda partition: Counting(rows), None, None, rows), steps=4, log_every=1)
     logged = [scalars for _, scalars in tracker.scalars if "train/loss" in scalars]
     assert logged and not any("train/grad_norm" in scalars for scalars in logged), logged
 

@@ -55,8 +55,12 @@ class Moves(NamedTuple):
     drops: bool = False
 
 
+STORED = Moves()
+"""The moves of the rows a chain reads from a store, none: nothing it reads moves past its own steps."""
+
+
 def moving(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = frozenset(),
-           joined: Moves = Moves()) -> tuple[str, ...]:
+           joined: Moves = STORED) -> tuple[str, ...]:
     """The steps of `stages`, those a stream's repeat reads each pass through, that may make another row on a
     later pass: a step that varies, and where each pass reads its own pass of the indexed rows (`advancing`),
     a shuffle a cut follows that orders those rows, which keeps other rows each pass: one lowered over the
