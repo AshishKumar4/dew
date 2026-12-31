@@ -182,6 +182,7 @@ from dew.data.sources.base import (
     materialized,
     record_count,
     records_of,
+    stated,
     stream_manifest,
     tokenizer_contract,
 )
@@ -304,6 +305,12 @@ class _Facts(View[Source]):
 
     def metadata(self) -> Mapping[str, object]:
         return self._metadata
+
+    def stated(self) -> Mapping[str, object]:
+        """What its store states of its records (`stated`), its rows the store's as read, where pinning read
+        its facts; none of a stream's, whose members pinning opens none of (row 9009; row 21739: a compiled
+        read's steps were given no fact of its stores, a join's added rows among them)."""
+        return {} if self.stated_metadata is None else stated(self.source)
 
     def asked(self, keys: frozenset[str]) -> Mapping[str, object]:
         """Those of its facts named by `keys`: as pinning read them, or, where it read none, asked of its

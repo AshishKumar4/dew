@@ -1620,7 +1620,7 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object], *,
         kept[DRAWS] = current[DRAWS]
     if (advancing and COUNTS_NATIVE_DRAWS in start and COUNTS_NATIVE_DRAWS in current
             and isinstance(found := _draws(current, passes=True), Mapping)):
-        kept = drawn_onto(kept, found)
+        kept = dict(drawn_onto(kept, found))
     if (advancing and DRAWN_STREAM in start and start.get(STREAM_AT) is None
             and isinstance(stream := current.get(STREAM_AT), Mapping)
             and (found := _draws(stream, passes=True)) is not None):

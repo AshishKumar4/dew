@@ -1057,7 +1057,8 @@ class _LazyIterator(pygrain.DatasetIterator):
             self._opened().set_state(cursor.stream)
 
 
-def test_a_programs_lazy_iterator_over_a_grain_steps_draws_is_handed_its_own_position_at_each_pass():
+@pytest.mark.parametrize("layers", [1, 2], ids=["lazy", "within_lazy"])
+def test_a_programs_lazy_iterator_over_a_grain_steps_draws_is_handed_its_own_position_at_each_pass(layers):
     """A program's own iterator opening its rows at its first row, its position naming them `stream`, None
     before (`_LazyRows`), a Grain step of its own over the stream another Grain step gives a draw a row,
     whose count that step's mark carries within the lazy iterator's `stream`, repeated as written: each
@@ -1066,11 +1067,14 @@ def test_a_programs_lazy_iterator_over_a_grain_steps_draws_is_handed_its_own_pos
     input, opened afresh, draws on from the counts the rewind handed it (the review of row 21676's fix: the
     carry of an elastic order's draws to its stream's start was read into a program's position naming its
     rows `stream`; row 21691: each pass replayed the first's draws, and the read restored replayed them
-    alike)."""
+    alike). Read through a second lazy iterator within the first, the outer hands the inner the counts once,
+    which the inner hands the step (row 21741: each lazy step carried its input's counts beside its own
+    again, and the outer's input dropped those it handed the inner)."""
     rows = Memory([{"i": np.int64(index)} for index in range(2)])
-    drawn = rows.grain(lambda read: read.random_map(_drawn).map(dict), identity="drawn-native@1")
-    data = compile(drawn.grain(_LazyRows, identity="drawn-lazy@1").repeat().batch(1), read="streamed", seed=0,
-                   loading=READ)
+    lazy = rows.grain(lambda read: read.random_map(_drawn).map(dict), identity="drawn-native@1")
+    for identity in ("drawn-lazy@1", "drawn-lazier@1")[:layers]:
+        lazy = lazy.grain(_LazyRows, identity=identity)
+    data = compile(lazy.repeat().batch(1), read="streamed", seed=0, loading=READ)
     with positioned(data.train) as stream:
         read = _drawn_rows(itertools.islice(stream, 6))
     assert read[2:4] != read[:2] and read[4:6] != read[2:4], read
@@ -1124,48 +1128,6 @@ def test_reads_of_a_lazy_grain_step_interleaved_or_restored_each_draw_as_one_rea
         assert _drawn_rows(itertools.islice(resumed, 3)) == alone[3:]
 
 
-def test_a_written_repeat_of_a_join_holding_a_lazy_grain_step_draws_its_rows_each_pass_anew():
-    """A join of two streams read in turn, the first a program's lazy iterator (`_LazyRows`) over a Grain step
-    giving its two rows a draw each, repeated as written: each pass reopens the first, which hands the step's
-    input the counts it drew, so its rows draw anew each pass, and the read restored to a position it saved
-    in its first pass reads on as though it never stopped (row 21740: a reopened member handed its input none,
-    and each pass replayed the first's draws)."""
-    rows = Memory([{"i": np.int64(index)} for index in range(2)])
-    drawn = rows.grain(lambda read: read.random_map(_drawn).map(dict), identity="drawn-joined@1").grain(
-        _LazyRows, identity="drawn-joined-lazy@1")
-    kept = Memory([{"i": np.int64(10 + index), "draw": np.int64(0)} for index in range(2)])
-    data = compile(concat([drawn, kept]).repeat().batch(1), read="streamed", seed=0, loading=READ)
-    with positioned(data.train) as stream:
-        read = _drawn_rows(itertools.islice(stream, 8))
-    assert [row for row, _ in read] == [0, 1, 10, 11] * 2 and read[4:6] != read[:2], read
-    with positioned(data.train) as stream:
-        next(stream)
-        saved = stream.get_state()
-    with positioned(data.train, state=saved) as resumed:
-        assert _drawn_rows(itertools.islice(resumed, 7)) == read[1:]
-
-
-def test_a_grain_step_read_through_two_lazy_iterators_draws_each_pass_anew_and_resumes_on():
-    """A Grain step giving two rows a draw each, read through a program's lazy iterator (`_LazyRows`) within
-    another, repeated as written: the outer hands the inner the counts it drew once, which the inner hands
-    the step as each opens, so each pass draws anew, and the read restored to a position it saved in its
-    first pass reads on as though it never stopped (row 21741: each lazy step carried its input's counts
-    beside its own again, and the outer's input dropped those it handed the inner)."""
-    rows = Memory([{"i": np.int64(index)} for index in range(2)])
-    drawn = rows.grain(lambda read: read.random_map(_drawn).map(dict), identity="drawn-stacked@1")
-    stacked = drawn.grain(_LazyRows, identity="drawn-stacked-lazy@1").grain(
-        _LazyRows, identity="drawn-stacked-lazier@1")
-    data = compile(stacked.repeat().batch(1), read="streamed", seed=0, loading=READ)
-    with positioned(data.train) as stream:
-        read = _drawn_rows(itertools.islice(stream, 6))
-    assert read[2:4] != read[:2] and read[4:6] != read[2:4], read
-    with positioned(data.train) as stream:
-        next(stream)
-        saved = stream.get_state()
-    with positioned(data.train, state=saved) as resumed:
-        assert _drawn_rows(itertools.islice(resumed, 5)) == read[1:]
-
-
 def test_a_grain_step_hiding_its_draws_in_its_own_lazy_iterator_replays_them_each_pass_and_says_so(caplog):
     """A program's Grain step whose own lazy iterator (`_LazyRows`) holds its random map above the step's
     input, which no step of Dew's opens again, repeated as written: the read goes on, each pass drawing as
@@ -1181,12 +1143,18 @@ def test_a_grain_step_hiding_its_draws_in_its_own_lazy_iterator_replays_them_eac
     assert len(said) == 1, caplog.records
 
 
-def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_anew():
-    """A join of two streams read in turn, the first giving its two rows a draw each, repeated as written:
-    each pass opens the first afresh past the draws it counted, so its rows draw anew each pass, and the read
-    restored to a position it saved in its first pass reads on through the next as though it never stopped
-    (row 21652: a joined member opened again each pass drew its rows as its first pass drew them)."""
-    drawn = Memory([{"i": np.int64(index)} for index in range(2)]).random_map(_drawn, identity="drawn@1")
+@pytest.mark.parametrize("member", ["random", "lazy"])
+def test_a_written_repeat_of_a_join_of_streams_draws_its_members_rows_each_pass_anew(member):
+    """A join of two streams read in turn, the first giving its two rows a draw each (Dew's random step, or a
+    Grain step's read through a program's lazy iterator, `_LazyRows`), repeated as written: each pass opens
+    the first afresh past the draws it counted, so its rows draw anew each pass, and the read restored to a
+    position it saved in its first pass reads on through the next as though it never stopped (row 21652: a
+    joined member opened again each pass drew its rows as its first pass drew them; row 21740: a reopened lazy
+    member handed the Grain step's input none)."""
+    rows = Memory([{"i": np.int64(index)} for index in range(2)])
+    drawn = rows.random_map(_drawn, identity="drawn@1") if member == "random" else rows.grain(
+        lambda read: read.random_map(_drawn).map(dict), identity="drawn-joined@1").grain(
+        _LazyRows, identity="drawn-joined-lazy@1")
     kept = Memory([{"i": np.int64(10 + index), "draw": np.int64(0)} for index in range(2)])
     data = compile(concat([drawn, kept]).repeat().batch(1), read="streamed", seed=0, loading=READ)
     with positioned(data.train) as stream:

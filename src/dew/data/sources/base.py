@@ -471,11 +471,7 @@ class View[S: Source]:
         return {}
 
     def stated(self) -> Mapping[str, object]:
-        """What its source states of its records (`stated`), as its facts take them (`_viewed`): whole where
-        its rows are the source's as read (a compile's pinned read), without their counts where some of them;
-        none where it makes rows of its own (row 21739: a compiled read's steps were given no fact of its
-        stores, a join's added rows among them)."""
-        return self._viewed(stated(self.source)) if self.rows in SAME_ROWS else {}
+        return _uncounted(stated(self.source)) if self.rows == "selected" else {}
 
     def _over_source(self, source: Source) -> Self:
         return dataclasses.replace(self, source=source)
