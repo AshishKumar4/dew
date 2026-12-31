@@ -14,6 +14,7 @@ import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
+from xml.etree import ElementTree
 
 import process_support
 import pytest
@@ -31,6 +32,34 @@ from process_support import (
     start_process,
     terminate,
 )
+
+
+def test_a_run_fails_where_a_session_resource_it_dropped_fails_to_end(tmp_path):
+    """Under the suite's own conftest, pytest's collections as a run ends still reach what a session's fixture
+    held until then: a resource in a reference cycle whose finalizer raises fails the run that asks for such
+    errors, its test having passed, whatever the suite froze before (`rare_collection`, row 21594)."""
+    site, report, ended = (tmp_path / name for name in ("test_site.py", "report.xml", "ended"))
+    site.write_text(
+        "from pathlib import Path\n\n"
+        "import pytest\n\n\n"
+        "class Resource:\n"
+        "    def __init__(self):\n"
+        "        self.itself = self\n\n"
+        "    def __del__(self):\n"
+        f"        Path({str(ended)!r}).touch()\n"
+        "        raise RuntimeError\n\n\n"
+        "@pytest.fixture(scope='session')\n"
+        "def resource():\n"
+        "    yield Resource()\n\n\n"
+        "def test_reads(resource):\n"
+        "    pass\n")
+    path = os.pathsep.join([str(REPO_ROOT / "tests"), os.environ.get("PYTHONPATH", "")])
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "conftest", "-p", "no:cacheprovider",
+                           "-W", "error::pytest.PytestUnraisableExceptionWarning", f"--junitxml={report}",
+                           str(site)], cwd=tmp_path, env={**os.environ, "PYTHONPATH": path})
+    (case,) = ElementTree.parse(report).iter("testcase")
+    assert case.get("name") == "test_reads" and not list(case)
+    assert ended.exists() and done.returncode != 0
 
 
 def test_finalizer_kills_descendants_after_the_session_leader_exits():

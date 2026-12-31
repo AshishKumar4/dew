@@ -4,7 +4,9 @@ before JAX (tests/conftest.py, tests/fork_server.py, `process_support.Primed`): 
 and the full collections they led to walked every module's long-lived ones again each time, 6 to 19 percent
 of a test's CPU. What each imports is frozen past them (`freeze_imports`), and what it holds as it ends,
 once every other exit handler has run, past the interpreter's own last collections, which would walk it whole
-to free it a moment before the process does: 1.5 s of a process that had imported PyTorch beside JAX."""
+to free it a moment before the process does. Nothing is frozen between a session's first fixture and then:
+pytest collects as it ends to find the errors of finalizers its fixtures and plugins left, which it would not
+find in what was frozen while they still held it (row 21594)."""
 
 import atexit
 import gc
