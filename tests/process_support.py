@@ -382,6 +382,30 @@ pool's coordinator as the process joins it, the test pytest runs). A worker whos
 server's in any other variable is forked from a server of its own environment's."""
 
 
+@contextlib.contextmanager
+def selected_platforms(platforms: str | None) -> Iterator[None]:
+    """Within the block, this process's platform selection `platforms` (None: none named), its environment's
+    JAX_PLATFORMS and JAX's live `jax_platforms` alike, as a process started with it holds them: the one
+    selection Dew reads (`dew._devices.platform_env`), which the environment alone, changed past JAX's
+    import, no longer states. Both restored after."""
+    import jax
+
+    given, live = os.environ.get("JAX_PLATFORMS"), jax.config.jax_platforms
+    if platforms is None:
+        os.environ.pop("JAX_PLATFORMS", None)
+    else:
+        os.environ["JAX_PLATFORMS"] = platforms
+    jax.config.update("jax_platforms", platforms)
+    try:
+        yield
+    finally:
+        if given is None:
+            os.environ.pop("JAX_PLATFORMS", None)
+        else:
+            os.environ["JAX_PLATFORMS"] = given
+        jax.config.update("jax_platforms", live)
+
+
 def reapplied(name: str) -> bool:
     """Whether a forked worker's environment may hold variable `name` apart from its server's (`REAPPLIED`):
     one of those, or one of Dew's own, which Dew reads where it uses it (`dew._environment.read`: a test's own
