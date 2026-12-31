@@ -248,6 +248,30 @@ def test_a_closure_holds_none_of_the_source_trees_its_walk_parsed():
     assert fresh(TREES_LEFT, platforms="cpu") == 0
 
 
+def test_a_walk_reads_each_module_once_whatever_order_it_reaches_a_lazy_package_in():
+    """Row 21654: a closure's walk reads and parses each module once where it reaches a lazy package (its
+    `_EXPORTS` table) before a module that reads the package's table: the package's tree is held until its
+    table is read, never let go with its imports and parsed again, so the number of modules a walk parses
+    hangs on no order its traversal took (a set's, the process's hash seed: a `scoped_code` run and its root's
+    alone parsed 194 and 195 modules)."""
+    from collections import Counter
+
+    from dew._imports import Walk
+
+    sources = {"pkg/__init__.py": b"import pkg.reader\n_EXPORTS = {'thing': 'pkg.made'}\n",
+               "pkg/reader.py": b"from pkg import thing\n", "pkg/made.py": b"thing = 1\n"}
+    files = {"pkg": "pkg/__init__.py", "pkg.reader": "pkg/reader.py", "pkg.made": "pkg/made.py"}
+    reads = Counter()
+
+    def read(module: str) -> bytes:
+        reads[module] += 1
+        return sources[files[module]]
+
+    modules, _ = Walk(files, read, packages=("pkg",)).closure("pkg")
+    assert modules == set(files)
+    assert reads == dict.fromkeys(files, 1), reads
+
+
 KERNELS = """
 import json
 from pathlib import Path
