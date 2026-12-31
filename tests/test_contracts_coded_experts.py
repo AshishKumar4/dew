@@ -7,8 +7,10 @@ import contextlib
 import dataclasses
 import functools
 import json
+import re
 import shutil
 from collections.abc import Callable
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -397,10 +399,11 @@ def _experts(form: str, x, weights, indices, gate, up, down, coded=None):
 @pytest.mark.parametrize('form, held, routed_by', [
     ('nvfp4', 'dense', 'global'), ('nvfp4', 'packed', 'global'), ('nvfp4', 'launched', 'global'),
     ('fp8_128', 'dense', 'global'), ('mxfp8', 'dense', 'global'), ('mxfp8', 'dense', 'capacity'),
-    ('mxfp8', 'launched', 'global'), *(
+    ('mxfp8', 'launched', 'global'), ('mxfp8', 'launched', 'global, each projection named'), *(
         pytest.param(form, held, 'exchange', marks=pytest.mark.mesh(devices=2))
         for form, held in (('mxfp8', 'dense'), ('mxfp8', 'launched'), ('nvfp4', 'launched'))),
-    pytest.param('mxfp8', 'launched', 'tensor', marks=pytest.mark.mesh(devices=2))])
+    *(pytest.param('mxfp8', 'launched', routed, marks=pytest.mark.mesh(devices=2))
+      for routed in ('tensor', 'tensor, each projection named'))])
 def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     """A layer whose release declares its experts' inputs quantized, its banks dense or packed as the release
     stores them, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing
@@ -409,10 +412,13 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     features split by a tensor axis into shares of whole blocks, whose down sums are added before they round.
     An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over
     its rows' codes (`coded_launches.CODED`), here as those launches' own meaning. A packed layer's input and
-    routing weights take their gradients either way, each token's routes summed wide and rounded once."""
+    routing weights take their gradients either way, each token's routes summed wide and rounded once. Its
+    format named for each of its projections alike is its one format, launched and split alike."""
     # Six routes a token: added in bfloat16, their cotangents' roundings show past the check.
     experts, width, inner, tokens, chosen = 8, 256, 256, 48, 6
-    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
+    named, routed_by = routed_by.endswith('each projection named'), routed_by.split(',')[0]
+    forms = dict.fromkeys(('gate_proj', 'up_proj', 'down_proj'), form) if named else form
+    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=forms,
                       activation='swiglu' if form.startswith('fp8') else Situ(GATE_CAP, UP_CAP),
                       dtype=jnp.bfloat16, dispatch='exchange' if routed_by == 'exchange' else 'global',
                       capacity_factor=float(experts) if routed_by == 'capacity' else None)
@@ -465,7 +471,7 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
             assert ('rows gathered', (tokens * chosen, width)) in shapes, shapes
             assert ('float scatter', (tokens, width)) not in shapes, shapes
         assert_as_exact(jax.jit(pulled(dew)), jax.jit(pulled(stated)), draw,
-                        f'{form} experts, {held}, {routed_by}', seeds=16)
+                        f'{form} experts, {held}, {routed_by}{", named" if named else ""}', seeds=16)
 
 
 def test_a_quantize_launchs_kept_and_decoded_outputs_follow_its_scale_rule():
@@ -694,6 +700,10 @@ def test_a_load_rounds_the_fp8_inputs_its_release_declares(source, form, tmp_pat
         assert (declared.model.expert_inputs, alone.model.expert_inputs) == (form, None)
         with pytest.raises(ExportRefused):
             dataclasses.replace(declared, model=declared.model.with_expert_inputs({})).export()
+        # The same rounding stated projection by projection releases as the one format does.
+        named = dataclasses.replace(declared, model=declared.model.with_expert_inputs(dict.fromkeys(
+            declared.model.sparse_layers, dict.fromkeys(('gate_proj', 'up_proj', 'down_proj'), form))))
+        assert set(named.export()) == set(stored)
     ids = jnp.asarray(np.random.default_rng(0).integers(0, declared.model.vocab_size, (2, 12)), jnp.int32)
     computed = []
     for name, loaded in (('declared', declared), ('alone', alone)):
@@ -706,6 +716,60 @@ def test_a_load_rounds_the_fp8_inputs_its_release_declares(source, form, tmp_pat
         np.testing.assert_array_equal(logits, again)
         computed.append(logits)
     assert np.any(computed[0] != computed[1])
+
+
+
+@attending('reference')
+def test_a_load_rounds_the_inputs_of_the_expert_projections_its_release_stores_in_fp8_alone(tmp_path):
+    """A dynamic-FP8 release whose experts store their gate and up projections in FP8 and their down
+    projections as they are (`modules_to_not_convert`): its load rounds the gate and up projections' inputs
+    alone (`coded_rows.expert_forms`), so each down projection reads its hidden rows as they are, where a
+    model rounding every projection's computes otherwise; it writes a release of the same tensors that loads
+    as it computes, and the model rounding every projection's, which its config does not state, is refused
+    its release."""
+    directory = Path(shutil.copytree(FIXTURES.parent / 'hf/minimax-m2-fp8-tiny', tmp_path / 'source'))
+    weights = directory / 'model.safetensors'
+    tensors = load_shards(directory)
+    downs = [name for name in tensors if re.search(r'\.experts\.\d+\.w2\.weight$', name)]
+    assert downs
+    for name in downs:
+        tensors[name] = codecs.dequantize_fp8_blocks(tensors[name], tensors.pop(f'{name}_scale_inv'))
+    save_file(tensors, weights)
+    config = json.loads((directory / 'config.json').read_text())
+    config['quantization_config']['modules_to_not_convert'].append('w2')
+    (directory / 'config.json').write_text(json.dumps(config))
+    loaded = Pretrained.load(directory, dtype='float32')
+    assert loaded.model.expert_inputs == {'gate_proj': 'fp8_128', 'up_proj': 'fp8_128'}
+    every = dataclasses.replace(loaded, model=loaded.model.with_expert_inputs(
+        dict.fromkeys(range(loaded.model.num_layers), 'fp8_128')))
+    ids = jnp.asarray(np.random.default_rng(0).integers(0, loaded.model.vocab_size, (2, 12)), jnp.int32)
+    computed, rounded = (np.asarray(each.model.apply(each.variables, ids)) for each in (loaded, every))
+    assert np.any(computed != rounded)
+    loaded.save(tmp_path / 'written')
+    written, read = load_shards(tmp_path / 'written'), Pretrained.load(tmp_path / 'written', dtype='float32')
+    assert set(written) == set(tensors)
+    for part, tensor in tensors.items():
+        np.testing.assert_array_equal(np.asarray(written[part]), np.asarray(tensor), err_msg=part)
+    np.testing.assert_array_equal(np.asarray(read.model.apply(read.variables, ids)), computed)
+    with pytest.raises(ExportRefused):
+        every.export()
+
+
+
+def test_an_expert_layer_rounds_no_projection_it_lacks():
+    """An expert layer's input formats name its own projections (`coded_rows.expert_projections`): a `relu2`
+    layer's up and down alone, so one naming a gate projection's is refused, as a gated layer naming its gate
+    projection's runs."""
+    given = jnp.ones((8, 128), jnp.bfloat16), jnp.ones((8, 1), jnp.float32), jnp.zeros((8, 1), jnp.int32)
+    forms = {'gate_proj': 'fp8_128', 'up_proj': 'fp8_128'}
+    for activation in ('swiglu', 'relu2'):
+        layer = ExpertMLP(num_experts=4, hidden_features=256, out_features=128, activation=activation,
+                          input_format=forms, dtype=jnp.bfloat16)
+        if activation == 'relu2':
+            with pytest.raises(ValueError):
+                layer.init(jax.random.key(0), *given)
+        else:
+            layer.init(jax.random.key(0), *given)
 
 
 def test_a_config_declares_the_rows_of_its_fp8_weights_alone():

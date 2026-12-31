@@ -32,6 +32,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
+from flax.core import FrozenDict
 from flax.traverse_util import unflatten_dict
 from flax.typing import Dtype, PrecisionLike
 
@@ -53,6 +54,7 @@ from dew.quantization import LinearProducts
 from ..activations import GatedActivation
 from ..attention_residuals import AttentionResiduals, shifted_input
 from ..block_draft import BlockDrafter, MarkovBlockDraft, fewest_passes
+from ..coded_rows import ExpertForms, expert_forms, expert_projections, projection_forms
 from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass, message_modules
 from ..dex import DexStart, DifferentialExtension, HeadOutputs, LayerDex, folded
@@ -1072,7 +1074,7 @@ class CausalTransformer(LinearProducts):
         ple = self.per_layer_input_dim
         spec = specs[index]
         # A routed layer's router, hash-routed or not, keeps its rows of change (`Loop.router_deltas`).
-        passed: dict[str, int | str] = {"pass_rows": spec.pass_rows} if spec.pass_rows else {}
+        passed: dict[str, int | ExpertForms] = {"pass_rows": spec.pass_rows} if spec.pass_rows else {}
         if spec.expert_inputs is not None:
             passed["expert_inputs"] = spec.expert_inputs
         return DecoderBlock(
@@ -2060,20 +2062,32 @@ class CausalTransformer(LinearProducts):
         return self.clone(kv_cache=layout)
 
     @property
-    def expert_inputs(self) -> str | tuple[str | None, ...] | None:
-        """The format its experts round their input rows to (`Mixture.expert_inputs`), None without any."""
-        return None if self.mixture is None else self.mixture.expert_inputs
+    def expert_inputs(self) -> ExpertForms | tuple[ExpertForms, ...]:
+        """The formats its experts round their input rows to (`Mixture.expert_inputs`), None without any."""
+        return None if self.mixture is None else self.mixture.held_inputs
 
     @nn.nowrap
-    def with_expert_inputs(self, forms: Mapping[int, str]) -> Self:
-        """The same decoder, the routed layers `forms` names rounding their experts' input rows to its format
-        each and every other's as they are (`Mixture.expert_inputs`, `RoundsExperts`)."""
+    def projection_inputs(self) -> Mapping[int, FrozenDict[str, str]]:
+        """Each routed layer's experts' projections' input formats by name (`coded_rows.projection_forms`),
+        the layers that round none apart: one spelling of its rounding, whichever its mixture states it in."""
+        projections = expert_projections(self.mlp)
+        forms = {index: projection_forms(self.mixture.inputs_at(index), projections)
+                 for index in self.sparse_layers} if self.mixture is not None else {}
+        return {index: each for index, each in forms.items() if each}
+
+    @nn.nowrap
+    def with_expert_inputs(self, forms: Mapping[int, str | Mapping[str, str | None] | None]) -> Self:
+        """The same decoder, the routed layers `forms` names rounding their experts' input rows to its formats
+        each (`coded_rows.expert_forms`: one for every projection or each projection's own, as a mixture holds
+        them) and every other's as they are (`Mixture.expert_inputs`, `RoundsExperts`)."""
         if self.mixture is None:
             if not forms:
                 return self
             raise ValueError(f"layers {sorted(forms)} round their experts' inputs, and this decoder has none")
-        each = {forms.get(index) for index in self.sparse_layers} or {None}
-        stated = each.pop() if len(each) == 1 else tuple(map(forms.get, range(self.num_layers)))
+        held = {index: expert_forms(form) for index, form in forms.items()}
+        each = [held.get(index) for index in self.sparse_layers] or [None]
+        alike = all(form == each[0] for form in each)
+        stated = each[0] if alike else tuple(map(held.get, range(self.num_layers)))
         return self.clone(mixture=dataclasses.replace(self.mixture, expert_inputs=stated))
 
     @nn.nowrap

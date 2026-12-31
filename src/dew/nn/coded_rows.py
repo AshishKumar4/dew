@@ -12,12 +12,13 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax.core import FrozenDict
 from flax.typing import Dtype, PrecisionLike
 from jax.sharding import PartitionSpec as P
 
@@ -36,6 +37,7 @@ from dew.nn.kernels.product import SCALE_DEPTH, packed_declared
 from dew.nn.precision import SumsNarrow, SumsWide, as_summed, asks_bf16, at_least_fp32, float32_dot_general
 
 if TYPE_CHECKING:
+    from dew.nn.activations import GatedActivation
     from dew.nn.kernels.formats import Fp8Bank
 
 
@@ -48,6 +50,64 @@ def row_format(name: str) -> str:
         return name
     raise ValueError(f"input rows round to 'nvfp4', 'mxfp8' or an FP8 format ('fp8', 'fp8_128', "
                      f"'fp8_128_ue8m0'), not {name!r}")
+
+
+EXPERT_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+"""An expert MLP's projections by name, a gated one's three (a `relu2` one has the last two)."""
+
+type ExpertForms = str | Mapping[str, str] | None
+"""The formats an expert layer's projections round their input rows to (`expert_forms`), each projection's
+held in a FrozenDict, so a module holding them hashes."""
+
+
+def expert_forms(forms: str | Mapping[str, str | None] | None) -> ExpertForms:
+    """An expert layer's input row formats as a mixture holds them (`Mixture.expert_inputs`): one format
+    every projection's rows round to, each projection's own by name (`EXPERT_PROJECTIONS`), one it names
+    none of or None reading its rows as they are, or None where none round. Each format is one `row_format`
+    names; a projection no expert has is refused."""
+    if forms is None or isinstance(forms, str):
+        return None if forms is None else row_format(forms)
+    if unknown := set(forms) - set(EXPERT_PROJECTIONS):
+        raise ValueError(f"an expert's projections are {', '.join(EXPERT_PROJECTIONS)}, not "
+                         f"{', '.join(sorted(unknown))}")
+    named = {name: row_format(form) for name, form in sorted(forms.items()) if form is not None}
+    return FrozenDict(named) if named else None
+
+
+def projection_form(forms: ExpertForms, name: str) -> str | None:
+    """The format an expert projection `name`'s input rows round to under its layer's `forms`
+    (`expert_forms`), None where they stay as they are."""
+    if forms is None or isinstance(forms, str):
+        return forms
+    return forms.get(name)
+
+
+def expert_projections(activation: GatedActivation) -> tuple[str, ...]:
+    """The projections an expert MLP of `activation` has (`EXPERT_PROJECTIONS`): a `relu2` one's up and down,
+    a gated one's three."""
+    return EXPERT_PROJECTIONS[1:] if activation == 'relu2' else EXPERT_PROJECTIONS
+
+
+def projection_forms(forms: ExpertForms, projections: tuple[str, ...]) -> FrozenDict[str, str]:
+    """Each of an expert layer's `projections`' formats under its `forms` (`expert_forms`), by name, one whose
+    rows stay as they are named none: the one spelling of a layer's rounding whichever `forms` states it in (a
+    format for every projection, or each named). A format named for a projection the experts do not have is
+    refused."""
+    if isinstance(forms, Mapping) and (unknown := set(forms) - set(projections)):
+        raise ValueError(f"these experts' projections are {', '.join(projections)}: no "
+                         f"{', '.join(sorted(unknown))} rounds its rows")
+    named = {name: projection_form(forms, name) for name in projections}
+    return FrozenDict({name: form for name, form in named.items() if form is not None})
+
+
+def layer_forms(forms: ExpertForms, projections: tuple[str, ...]) -> ExpertForms:
+    """An expert layer's `forms` as the layer of `projections` runs them: one format where every projection
+    rounds to it, however stated (a format, or each projection's named alike), which a launch coding the rows
+    once takes (`coded_experts`); each projection's own where they differ or some stay as they are
+    (`projection_forms`); None where none round. A format named for a projection it lacks is refused."""
+    named = projection_forms(forms, projections)
+    alike = set(named.values())
+    return alike.pop() if len(named) == len(projections) and len(alike) == 1 else named or None
 
 
 class CodedRows(NamedTuple):
@@ -67,12 +127,13 @@ def coded_rows(x: jax.Array, form: str, compute: Dtype) -> CodedRows:
     return _CODED(x, form, jnp.dtype(compute))
 
 
-def formed_in(form: str, compute: Dtype) -> Dtype:
+def formed_in(form: str | None, compute: Dtype) -> Dtype:
     """The dtype an expert layer's hidden rows are formed in before they round to `compute`, which they are
-    coded to `form` from: `compute`, as an FP8 release's layer takes them, or at least fp32, in which vLLM
-    forms Inkling 2's activation and its routing weight and rounds the two to bfloat16 once
-    (`models/inkling2/nvidia/ops/activation.py` `_situ` at 627372b04)."""
-    return compute if form.startswith("fp8") else at_least_fp32(compute)
+    coded to `form` from: `compute`, as an FP8 release's layer takes them and as rows its down projection
+    reads as they are (`form` None) are, or at least fp32, in which vLLM forms Inkling 2's activation and its
+    routing weight and rounds the two to bfloat16 once (`models/inkling2/nvidia/ops/activation.py` `_situ` at
+    627372b04)."""
+    return compute if form is None or form.startswith("fp8") else at_least_fp32(compute)
 
 
 def _coded(x: jax.Array, form: str, compute: jnp.dtype) -> CodedRows:

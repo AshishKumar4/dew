@@ -26,6 +26,7 @@ from dew.interop.loop_release import decoder_of, with_decoder
 from dew.interop.safetensors_io import LazyTensors
 from dew.interop.streaming import WeightLayout
 from dew.nn.backbones.layer_names import LAYERS
+from dew.nn.coded_rows import EXPERT_PROJECTIONS, ExpertForms, expert_forms
 from dew.nn.kernels.formats import PackedBank
 from dew.nn.protocols import RoundsExperts
 from dew.objectives.base import Variables
@@ -116,22 +117,26 @@ _LAYER = re.compile(r"\.layers\.(\d+)\.")
 
 
 class Rounded(NamedTuple):
-    """The input rows a model rounds as it runs, at scales formed of them: the format
-    (`dew.nn.coded_rows.row_format`) of each expert layer's, by its index, and of each Linear's, by its scope
-    in the stored variables, `/`-joined."""
+    """The input rows a model rounds as it runs, at scales formed of them: the formats of each expert layer's,
+    by its index (`dew.nn.coded_rows.expert_forms`: one for every projection, or each projection's own where
+    its release rounds some alone), and the format (`dew.nn.coded_rows.row_format`) of each Linear's, by its
+    scope in the stored variables, `/`-joined."""
 
-    experts: Mapping[int, str]
+    experts: Mapping[int, ExpertForms]
     linears: Mapping[str, str]
 
 
 def declared_rounding(layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
                       names: Collection[str]) -> Rounded:
     """The input rows a source's config declares rounded as its model runs (`SourceQuantization.input_rows`):
-    those of each weight it stores quantized, by its stored `names`, a routed expert's in its layer's format.
-    A layer it leaves dense reads its input as it is, whatever the scheme. Inkling 2 stores a layer's experts
-    as banks (`codecs.inkling2_bank`), whose layouts are each expert's, so its layer is the one its name
-    numbers: NVFP4 where it holds a factor an expert, else MXFP8 (vLLM's `Inkling2Experts` at 627372b04)."""
-    experts, linears = {}, {}
+    those of each weight it stores quantized, by its stored `names`, a routed expert's projection in its
+    format, one its layer's experts store as they are reading its rows as they are, and a layer whose every
+    projection rounds to one format holding that one. A layer it leaves dense reads its input as it is,
+    whatever the scheme. Inkling 2 stores a layer's experts as banks (`codecs.inkling2_bank`), whose layouts
+    are each expert's, so its layer is the one its name numbers: NVFP4 where it holds a factor an expert,
+    else MXFP8 (vLLM's `Inkling2Experts` at 627372b04)."""
+    experts: dict[int, ExpertForms] = {}
+    linears: dict[str, str] = {}
     if codec is None:
         return Rounded(experts, linears)
     declared, partners = codec.input_rows, codec.partners
@@ -145,19 +150,45 @@ def declared_rounding(layouts: tuple[WeightLayout, ...], codec: SourceQuantizati
             numbered = _LAYER.search(name)
             assert numbered is not None, f"{name} is a decoder layer's bank"
             experts[int(numbered[1])] = "nvfp4" if name + "_amax" in names else "mxfp8"
+    # Each expert layer's projections, every one its experts store, and the format each reads its rows in.
+    projections: dict[int, dict[str, str | None]] = {}
     for layout in layouts:
-        if (form := form_of(layout.name)) is None:
-            continue
+        form = form_of(layout.name)
         for path in layout.paths:
             if layout.expert_index is not None:
-                experts.update({int(part.removeprefix(LAYERS)): form for part in path
-                                if part.startswith(LAYERS)})
+                if (projection := _projection(layout.name, path, form)) is None:
+                    continue
+                for layer in (int(part.removeprefix(LAYERS)) for part in path if part.startswith(LAYERS)):
+                    held = projections.setdefault(layer, {}).setdefault(projection, form)
+                    if held != form:
+                        raise ValueError(f"layer {layer}'s experts store their {projection} as {held} and as "
+                                         f"{form} ({layout.name}): one projection's rows round to one format")
+            elif form is None:
+                continue
             elif path[-1] == "kernel":
                 if layout.concatenate not in (None, -1):
                     raise ValueError(f"{layout.name} splits its inputs among several Linears, and the blocks "
                                      "its config rounds them in lie across the split")
                 linears["/".join(path[1:-1])] = form
+    for layer, forms in projections.items():
+        # A layer whose every stored projection rounds to one format holds that one, else each its own.
+        alike = set(forms.values())
+        if (stated := alike.pop() if len(alike) == 1 else expert_forms(forms)) is not None:
+            experts[layer] = stated
     return Rounded(experts, linears)
+
+
+def _projection(name: str, path: tuple[str, ...], form: str | None) -> str | None:
+    """The expert projection (`EXPERT_PROJECTIONS`) whose kernel the stored weight `name` fills at `path`,
+    None for any other leaf of an expert's (a bias, a mixture's own projection); refused where its rows round
+    to `form` and it fills no one projection's kernel, whose rows no expert layer rounds apart."""
+    found = [part for part in path if part in EXPERT_PROJECTIONS]
+    if path[-1] == "kernel" and len(found) == 1:
+        return found[0]
+    if form is not None:
+        raise ValueError(f"{name} rounds its rows to {form} and fills {'/'.join(path)}, no one projection's "
+                         "kernel of an expert's MLP")
+    return None
 
 
 def rounded_inputs(model: nn.Module, variables: Variables, layouts: tuple[WeightLayout, ...],
@@ -197,11 +228,13 @@ def _keeps_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: 
                if isinstance(record := layer._dew_wrapper(), InputQuantization)]
     linears = {site: record.rows for record in records for site, kind in record.sites if kind == "fp8_rows"}
     scaled = {site: kind for record in records for site, kind in record.sites if kind != "fp8_rows"}
-    experts = stated = None
+    # Each routed layer's projections' formats as the experts read them, whichever spelling states them.
+    experts = stated = {}
     if isinstance(decoder, RoundsExperts):
-        experts, stated = decoder.expert_inputs, decoder.with_expert_inputs(declared.experts).expert_inputs
-    if experts is None and not linears and not scaled:
-        return stated is None and not declared.linears and not _input_scales(codec, names)
+        experts = decoder.projection_inputs()
+        stated = decoder.with_expert_inputs(declared.experts).projection_inputs()
+    if not experts and not linears and not scaled:
+        return not stated and not declared.linears and not _input_scales(codec, names)
     held = {"/".join(site): kind for kind, sites in _input_bindings(layouts, codec, names).values()
             for site in sites} if codec is not None and _input_scales(codec, names) else {}
     if (experts, linears, scaled) == (stated, declared.linears, held):
