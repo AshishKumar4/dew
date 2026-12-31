@@ -31,6 +31,7 @@ from dew._pool import (
     XLA_GPU_PLATFORMS,
     answered,
     cuda_driver,
+    named_platforms,
     runs_on_gpu,
     slurm_tasks_here,
 )
@@ -38,6 +39,18 @@ from dew._records import JSON
 
 _log = logging.getLogger(__name__)
 _late_policy_warned = False
+
+
+def _write_xla_flags(updated: str) -> None:
+    """Write `XLA_FLAGS` (clearing the variable when empty) and refresh `_UNPARSED`/`_UNOPENED`, the policy
+    flags Dew appended still its own (`_applied`) where they were before the write."""
+    held = _applied()
+    if updated:
+        os.environ['XLA_FLAGS'] = updated
+    else:
+        os.environ.pop('XLA_FLAGS', None)
+    _seen()
+    _record_applied(held)
 
 
 def apply_xla_flags(flags: str | None) -> None:
@@ -50,8 +63,7 @@ def apply_xla_flags(flags: str | None) -> None:
     """
     if not flags:
         return
-    os.environ['XLA_FLAGS'] = _xla_flags.appended(os.environ.get('XLA_FLAGS', ''), flags)
-    _seen()
+    _write_xla_flags(_xla_flags.appended(os.environ.get('XLA_FLAGS', ''), flags))
 
 
 _UNPARSED: str | None = None
@@ -77,6 +89,9 @@ def _seen() -> None:
     given = os.environ.get('XLA_FLAGS', '')
     flags = _xla_flags.inline(given)
     if _xla_flags.names_file(given):
+        # A file of flags is a caller's, whatever it holds: Dew writes its flags themselves, so the
+        # provenance a parent's Dew passed of the flags it wrote holds none of these (`_applied`, row 21664).
+        _record_applied(set())
         os.environ['XLA_FLAGS'] = flags
     if unparsed:
         _UNPARSED = flags
@@ -224,17 +239,80 @@ def xla_flag(name: str) -> str | None:
     return _xla_flags.flag(os.environ.get('XLA_FLAGS', ''), name)
 
 
+def _policy_default(name: str) -> str | None:
+    """The single value Dew's policy (`_POLICY` / `_CUDA_POLICY`) appends for `name`, or None."""
+    setting = _POLICY.get(name) or _CUDA_POLICY.get(name)
+    return None if setting is None else _xla_flags.flag(setting, name)
+
+
 def run_flag(name: str) -> str | None:
     """The value the run itself names for `--<name>` in XLA_FLAGS (`xla_flag`), None where it names none or
-    holds the setting `keep_roundings` appended there (`APPLIED`, inherited by a process `import dew`
-    started): an option a program's compiler options may take over
-    (`dew.nn.kernels.options.compiler_options`), where a flag the run named wins, though it is Dew's own
-    value."""
-    value = xla_flag(name)
-    policy = _POLICY.get(name)
-    applied = (name in (_environment.read(APPLIED) or "").split() and policy is not None
-               and _xla_flags.flag(policy, name) == value)
-    return None if value is None or applied else value
+    holds only the single setting `keep_roundings`/`graph_loops` appended there (`APPLIED`, inherited by a
+    process `import dew` started): an option a program's compiler options may take over
+    (`dew.nn.kernels.options.compiler_options`), where a flag the run named or appended wins, though it
+    carries Dew's own value."""
+    values = _occurrences(os.environ.get('XLA_FLAGS', '')).get(f"--{name}", [])
+    if not values:
+        return None
+    default = _policy_default(name)
+    sole_default = name in _applied() and default is not None and values == [default]
+    return None if sole_default else values[-1]
+
+
+def _applied() -> set[str]:
+    """The names of the policy flags Dew appended to XLA_FLAGS as they stand (`APPLIED`): none where XLA_FLAGS
+    no longer go on from the flags Dew wrote (`POLICY_FLAGS`), a caller having replaced them (a child given
+    flags of its own, or a file of flags, under the variables it inherited), whose settings are its own,
+    Dew's values though they carry (row 21664)."""
+    written = _environment.read(POLICY_FLAGS)
+    flags = os.environ.get("XLA_FLAGS", "")
+    if written is None or _xla_flags.names_file(flags):
+        return set()
+    # Flag by flag, as XLA splits them: a caller's flag running on past one Dew wrote is no flag of Dew's.
+    wrote = _xla_flags.spans(written)
+    if _xla_flags.spans(flags)[:len(wrote)] != wrote:
+        return set()
+    return set((_environment.read(APPLIED) or "").split())
+
+
+def _record_applied(names: set[str]) -> None:
+    """Record `names` as the policy flags Dew appended to XLA_FLAGS (`APPLIED`) beside XLA_FLAGS as they
+    stand (`POLICY_FLAGS`), or neither where it appended none."""
+    if names:
+        os.environ[APPLIED] = " ".join(sorted(names))
+        os.environ[POLICY_FLAGS] = os.environ.get("XLA_FLAGS", "")
+    else:
+        os.environ.pop(APPLIED, None)
+        os.environ.pop(POLICY_FLAGS, None)
+
+
+def _apply_policy(policy: Mapping[str, str]) -> None:
+    """Append each unset flag in `policy` to `XLA_FLAGS` and record its provenance (`_record_applied`)."""
+    applied = _applied()
+    for name, setting in policy.items():
+        if xla_flag(name) is None:
+            apply_xla_flags(setting)
+            applied.add(name)
+    _record_applied(applied)
+
+
+def _strip_policy(policy: Mapping[str, str]) -> None:
+    """Remove each Dew default in `policy` Dew appended to XLA_FLAGS as they stand (`_applied`: always the
+    first occurrence, since `_apply_policy` appends only when unset) from them and from its provenance,
+    refreshing `_seen()` and leaving any caller pin, a later caller-appended override, and every flag of
+    XLA_FLAGS a caller replaced intact."""
+    applied = _applied()
+    to_check = applied & policy.keys()
+    flags = os.environ.get("XLA_FLAGS", "")
+    changed = False
+    for name in to_check:
+        target = _policy_default(name)
+        if flags and target is not None:
+            flags, removed = _xla_flags.without_first(flags, name, target)
+            changed = changed or removed
+    if changed:
+        _write_xla_flags(flags)
+    _record_applied(applied - to_check)
 
 
 def keep_roundings() -> None:
@@ -251,10 +329,7 @@ def keep_roundings() -> None:
                 "Dew was imported after the JAX backend opened; its compiler defaults cannot take effect. "
                 "Restart with XLA_FLAGS='%s' set before importing JAX.", " ".join(_POLICY.values()))
         return
-    for name, setting in _POLICY.items():
-        if xla_flag(name) is None:
-            apply_xla_flags(setting)
-            os.environ[APPLIED] = " ".join(sorted({*(_environment.read(APPLIED) or "").split(), name}))
+    _apply_policy(_POLICY)
 
 
 # Dew's departures from XLA's defaults, each applied by `keep_roundings` only where
@@ -269,10 +344,19 @@ _POLICY = {
     # The producer and consumers then spill despite fitting in the block's register pool.
     "xla_gpu_enable_libnvjitlink": "--xla_gpu_enable_libnvjitlink=false",
 }
+_CUDA_POLICY = {
+    "xla_gpu_enable_command_buffer": "--xla_gpu_enable_command_buffer=+WHILE",
+}
 APPLIED = "DEW_XLA_POLICY_APPLIED"
-"""The names of the `_POLICY` flags `keep_roundings` appended to XLA_FLAGS itself, in the environment its
-process's children inherit with them: which of XLA_FLAGS' settings are Dew's defaults (`run_flag`), and which
-the run named, a caller's though it names Dew's value."""
+"""The names of the `_POLICY` / `_CUDA_POLICY` flags `keep_roundings` or `graph_loops` appended to XLA_FLAGS
+itself, in the environment its process's children inherit with them: which of XLA_FLAGS' settings are Dew's
+defaults (`run_flag`), and which the run named, a caller's though it names Dew's value; while XLA_FLAGS go
+on from the flags Dew wrote (`POLICY_FLAGS`, `_applied`)."""
+
+POLICY_FLAGS = "DEW_XLA_POLICY_FLAGS"
+"""XLA_FLAGS as Dew last wrote them beside `APPLIED`, inherited with it: a child whose XLA_FLAGS go on from
+them (flags appended past them) holds Dew's defaults where Dew appended them, one given flags of its own
+none (`_applied`)."""
 
 
 def backend_open() -> bool:
@@ -281,6 +365,45 @@ def backend_open() -> bool:
     # test covers this path without opening a backend just to inspect it.
     bridge = sys.modules.get("jax._src.xla_bridge")
     return bridge is not None and bridge.backends_are_initialized()
+
+
+def _platform_env() -> Mapping[str, str]:
+    """Process environment with `JAX_PLATFORMS` overlaid by JAX's live `jax_platforms` when imported."""
+    jax = sys.modules.get("jax")
+    if jax is None or jax.config.jax_platforms == os.environ.get("JAX_PLATFORMS"):
+        return os.environ
+    return {**os.environ, "JAX_PLATFORMS": jax.config.jax_platforms or ""}
+
+
+def opens_tpu() -> bool:
+    """Whether this process's JAX backend will be a TPU's: its platforms name `tpu` (`_platform_env`),
+    or name none on a Cloud TPU VM (`cloud_tpu_vm`), where JAX opens the TPU. A CPU process compiling for
+    compile-only GPUs opens none."""
+    from dew.clusters import cloud_tpu_vm
+
+    named = named_platforms(_platform_env().get("JAX_PLATFORMS"))
+    return "tpu" in named if named else cloud_tpu_vm(os.environ)
+
+
+def opens_cuda() -> bool:
+    """Whether this process's JAX backend will open XLA's CUDA plugin: the CUDA plugin is installed, the
+    process is not opening a TPU (`opens_tpu`), and the live platform and visibility policy leaves XLA's CUDA
+    backend open (`runs_on_gpu(..., XLA_GPU_PLATFORMS)`)."""
+    return cuda_plugin() and not opens_tpu() and runs_on_gpu(_platform_env(), XLA_GPU_PLATFORMS)
+
+
+def graph_loops() -> None:
+    """Have XLA's GPU compiler run a while loop as a CUDA command buffer's node (`WHILE` beside XLA's default
+    kinds) when opening XLA's CUDA backend (`opens_cuda`), unless the run named the kinds: outside one, each
+    trip's predicate is read back to the host before the next trip launches, the GPU idle meanwhile
+    (row 15421, row 21577). Records provenance in `APPLIED` so child processes distinguish Dew's default from
+    an explicit user pin and strip inherited Dew defaults when settling a non-CUDA environment (row 21659)."""
+    if backend_open():
+        return
+    if opens_cuda():
+        _apply_policy(_CUDA_POLICY)
+    else:
+        _strip_policy(_CUDA_POLICY)
 
 
 ASYNC_DISPATCH = "PJRT_GPU_ENABLE_ASYNC_DISPATCH"

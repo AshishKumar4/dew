@@ -373,6 +373,27 @@ def test_an_mxfp8_banks_product_runs_the_grouped_kernel_and_precision_its_call_a
     assert_fp32_reduction_bound(out, want, np.einsum("rk,rkn->rn", np.abs(held), np.abs(matrices)), 128)
 
 
+def test_a_declared_mxfp8_banks_product_takes_a_matrix_beside_it_as_its_values_do():
+    """An `MxFp8Bank`'s product declaring an arithmetic its read does not compute (F32_F32_F32), a matrix
+    beside it (`beside`) and no `compute` named: the call over the bank's values, as over its decoded
+    matrices, forward and in the rows' gradient (row 21626), its values in the rows' own dtype, never a
+    `compute` the call did not name, which matrices beside refuse."""
+    keys = jax.random.split(jax.random.key(21626), 3)
+    bank = formats.MxFp8Bank.of(jax.random.normal(keys[0], (2, 128, 128), jnp.float32))
+    beside = jax.random.normal(keys[1], (2, 128, 64), jnp.float32).astype(jnp.bfloat16)
+    rows = jax.random.normal(keys[2], (64, 128), jnp.float32).astype(jnp.bfloat16)
+    sizes = jnp.asarray([24, 40], jnp.int32)
+
+    def product(rows, matrix):
+        return gemm.gemm(rows, matrix, sizes, beside=(beside,), out_dtype=jnp.float32,
+                         precision=jax.lax.DotAlgorithmPreset.F32_F32_F32)
+
+    got, pull = jax.vjp(lambda rows: product(rows, bank), rows)
+    want, pull_want = jax.vjp(lambda rows: product(rows, bank.decoded(jnp.bfloat16)), rows)
+    for found, expected in zip((*got, *pull(got)), (*want, *pull_want(want)), strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+
+
 def test_an_mxfp8_banks_gathered_rows_gradient_is_summed_in_fp32_before_its_rounding():
     """An `MxFp8Bank`'s product on Rime's read (`gemm.MXFP8_BANK`) of fp32 rows a gather reads twice each,
     computed in bfloat16: each row's gradient is the packed products' (`gemm._packed`), each route's cotangent

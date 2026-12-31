@@ -71,9 +71,17 @@ def _gemm_probe_op(x: jax.Array, y: jax.Array) -> jax.Array:
     return x @ y
 
 
+def attached_gpu(device: _DeviceLike) -> bool:
+    """Whether `device` is an attached physical GPU (excluding compile-only `cuda`/`rime_cuda` handles,
+    which carry a `compile_only_runtime` client and cannot execute live probes)."""
+    if not _devices.is_gpu(device.platform):
+        return False
+    return _devices.attached(device) if isinstance(device, jax.Device) else True
+
+
 def device_bus_id(device: _DeviceLike) -> str | None:
-    """PCI bus id of a concrete `jax.Device` GPU (`None` on non-GPU or mock devices)."""
-    if not isinstance(device, jax.Device) or not _devices.is_gpu(device.platform):
+    """PCI bus id of an attached concrete `jax.Device` GPU (`None` on non-GPU, compile-only, or mocks)."""
+    if not isinstance(device, jax.Device) or not attached_gpu(device):
         return None
     try:
         return _devices.gpu_place(device.local_hardware_id)
@@ -143,7 +151,7 @@ def probe_node_silicon(
     from dew.telemetry.benchmark import CuptiHeld, NoKernels, device_time
 
     target_device: _DeviceLike = get_default_device() if device is None else device
-    if not _devices.is_gpu(target_device.platform):
+    if not attached_gpu(target_device):
         return None
     kind = target_device.device_kind
     sku = cost.sku_for_device(kind, pinned_only=True)
@@ -298,7 +306,7 @@ def _should_run_oracle(sku: str, nvgpu_home: Path, mode: Literal["off", "on", "a
         from jax.extend.backend import get_default_device
 
         dev = get_default_device()
-        if _devices.is_gpu(dev.platform):
+        if attached_gpu(dev):
             live_sku = cost.sku_for_device(dev.device_kind, pinned_only=True)
             if live_sku == sku:
                 # Physical target GPU is attached; live hardware timing is orders of magnitude faster.

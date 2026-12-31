@@ -508,12 +508,14 @@ def _check_seam_numerical_parity(rng: np.random.Generator, x: jax.Array, g: jax.
             assert_rows_near(np.asarray(dg_got, np.float32), np.asarray(dg_ref, np.float32),
                              f"gated_bwd_{form}", scaled=5e-2)
 
-    # 3. `gather_row(kind="gather_sum")` starts FP32 sum at `initial` and adds routes in order.
-    r_ord = jnp.asarray([[1.0, 1.0], [-1.0, -1.0]], jnp.float32)
-    t_ord = jnp.asarray([[0, 1]], jnp.int32)
+    # 3. `gather_row(kind="gather_sum")` sums routes in 0..routes FP32 order, then adds `initial` post-sum.
+    r_ord = jnp.asarray([[1.0, 1.0], [-1.0, -1.0], [float(np.float32(2.0 ** -25))] * 2], jnp.float32)
     i_ord = jnp.full((1, 2), np.float32(2.0 ** -25), jnp.float32)
-    got_ord = composites.gather_row(r_ord, t_ord, kind="gather_sum", initial=i_ord)
-    np.testing.assert_array_equal(np.asarray(got_ord), np.zeros((1, 2), np.float32))
+    got_post = composites.gather_row(r_ord[:2], jnp.asarray([[0, 1]], jnp.int32),
+                                     kind="gather_sum", initial=i_ord)
+    np.testing.assert_array_equal(np.asarray(got_post), np.asarray(i_ord))
+    got_seq = composites.gather_row(r_ord, jnp.asarray([[0, 2, 1]], jnp.int32), kind="gather_sum")
+    np.testing.assert_array_equal(np.asarray(got_seq), np.zeros((1, 2), np.float32))
 
 
 def test_dew_public_kernel_seams_emit_rime_composites():

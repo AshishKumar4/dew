@@ -485,6 +485,17 @@ attributes its keywords as its decomposition takes them. Raises `dew.nn.flops.Mi
 cannot state it, the launch then unsized."""
 
 
+ZERO_WORK = Work(0.0, 0.0, bounded=False)
+"""Work for composites whose decomposition performs no matrix products or convolutions (`zero_work`)."""
+
+
+def zero_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
+              **attrs: AttrInput) -> Work:
+    """O(1) `WorkRule` for composites with zero dot/conv FLOPs, avoiding a `jax.make_jaxpr` CPU trace."""
+    del decomposition, operands, attrs
+    return ZERO_WORK
+
+
 def products_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
                   **attrs: AttrInput) -> Work:
     """A launch's work as its decomposition's products (`dew.nn.flops.traced_flops`), model and hardware: the
@@ -492,6 +503,7 @@ def products_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct,
     convolution's, a recurrence's chunks', a rows composite's none)."""
     from dew.nn.flops import traced_flops
 
+    jax.monitoring.record_event("/dew/composite/products_work")
     flops = traced_flops(functools.partial(decomposition, **attrs), *operands)
     return Work(flops, flops, bounded=False)
 
@@ -514,10 +526,10 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
 
 
 def _emit_inlined[T](name: str, decomposition: Callable[..., T], inlined: Callable[..., T], *args: jax.Array,
-                     **attrs: AttrInput) -> T:
+                     work: WorkRule = products_work, **attrs: AttrInput) -> T:
     """`_emit`, whose value XLA runs as `inlined` computes it where Rime leaves a CUDA launch to it: the
     decomposition's, in fewer launches. The decomposition stays what every derivative is of."""
-    return _emitted(name, decomposition, products_work, args, attrs, inlined=inlined)
+    return _emitted(name, decomposition, work, args, attrs, inlined=inlined)
 
 
 def _emit_working[T](name: str, decomposition: Callable[..., T], work: WorkRule, *args: jax.Array,

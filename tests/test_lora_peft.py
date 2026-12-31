@@ -1101,3 +1101,49 @@ def test_a_sources_value_experts_adapt_as_one_bank_and_save_as_each_experts_own(
     expected = sum(projection_flops(chosen, sum(_leaf(whole, (*path, "kernel")).shape[1:]), 2)
                    for path in adapter.targets)
     assert adapter.model.model_flops(lengths) - decoder.model.model_flops(lengths) == expected
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_gathered_loop_with_lora_reuses_its_enclosing_interceptor():
+    """`Loop(gathered=True)` calls `model.apply` recursively (`loop_gathering.read_dtypes`) on a sharded
+    training mesh: nested `Wrapped` calls reuse the enclosing interceptor instead of double-declaring
+    `lora_A`."""
+    import optax
+    from model_support import TINY_DECODER
+
+    from dew.data.dataset import Loader
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import PassReads, ResidualReads
+    from dew.objectives.base import Step
+    from dew.objectives.lm import LMObjective
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+
+    def make(gathered: bool):
+        rule = ResidualReads(1, PassReads(3))
+        return CausalTransformer(**{"vocab_size": 37, **TINY_DECODER, "tie_embeddings": False,
+                                    "mixture": Mixture(experts=4, top_k=2),
+                                    "loop": Loop(3, step_norm=False, rule=rule, gathered=gathered)})
+
+    toks = np.asarray(jax.random.randint(jax.random.key(0), (2, 9), 0, 37))
+    spec = LoRA(rank=2, modules=("gate_proj", "up_proj", "down_proj"), trained=("gate",))
+    plain, gathered = make(gathered=False), make(gathered=True)
+    plain_vars = nn.unbox(plain.init(jax.random.key(1), toks[:, :-1]))
+    gathered_vars = nn.unbox(gathered.init(jax.random.key(1), toks[:, :-1]))
+    plain_ad = spec.apply(plain, plain_vars, key=0)
+    gathered_ad = spec.apply(gathered, gathered_vars, key=0)
+    batch, step = {"text": jnp.asarray(toks)}, Step(jnp.int32(0), jax.random.key(2), None)
+
+    def run_loss(ad):
+        obj = LMObjective(ad.model, toks.shape[1] - 1, variables=ad.variables, ema_decay=None)
+        trainer = Trainer(obj, optax.sgd(0.1), key=jax.random.key(3),
+                          mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+        data = Loader(train=lambda _p: iter([{"text": toks}]), val=None, records=2, batch=2)
+        state = trainer.fit(data, steps=1, log_every=1)
+        return obj.scalar_loss(jax.tree.map(np.asarray, state.variables), batch, step)[0]
+
+    plain_loss = np.asarray([[run_loss(plain_ad)]], np.float64)
+    gathered_loss = np.asarray([[run_loss(gathered_ad)]], np.float32)
+    assert_fp32_reduction_bound(gathered_loss, plain_loss, np.abs(plain_loss) + 1.0, terms=64)

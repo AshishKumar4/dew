@@ -19,7 +19,6 @@ from .common import (
     AttrInput,
     Work,
     _dtype_tag,
-    _emit,
     _emit_working,
     _first_split,
     _logistic_f32,
@@ -27,6 +26,7 @@ from .common import (
     _take_optional,
     bounded_products_work,
     formed_accurate,
+    zero_work,
 )
 
 
@@ -747,19 +747,12 @@ def _stripped(found: tuple[jax.Array, ...], lead: int, taken: int) -> tuple[jax.
     return (*found[:lead], *found[lead + taken:])
 
 
-def _at_its_precision[**P, R](meaning: Callable[P, R]) -> Callable[P, R]:
-    """`meaning`, a decomposition, with its products at its launch's `precision` attribute: the run's at the
-    default, IEEE fp32's at the highest, whatever the run declares."""
-    @functools.wraps(meaning)
-    def computed(*args: P.args, **kwargs: P.kwargs) -> R:
-        highest = kwargs.get("precision") == "highest"
-        with jax.default_matmul_precision("highest") if highest else contextlib.nullcontext():
-            return meaning(*args, **kwargs)
-
-    return computed
+def _precision_scope(precision: str):
+    """Context setting IEEE fp32 matmuls when `precision == "highest"`, keeping decompositions pure
+    zero-closure module functions so `derivatives.seal_span` seals `rime.attention*` spans."""
+    return jax.default_matmul_precision("highest") if precision == "highest" else contextlib.nullcontext()
 
 
-@_at_its_precision
 def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: float, layout: str = "bhsd",
                     heads: int = 1, spans: bool = False, runs: int = 1, ids: bool = False, bits: bool = False,
                     sinks: str | None = None, initial: str | None = None, values: str = "value",
@@ -781,86 +774,87 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
     and the gate after V; a deterministic backward's two counters follow the queries' gradient. A forward's
     query prologue's operands follow every other input, as a backward's rotary angles do (the bias
     gradients' storage after them); a backward and a delta take the prologued queries and keys in their
-    places. Its products at the launch's `precision` (`_at_its_precision`)."""
+    places. Its products at the launch's `precision` (`_precision_scope`)."""
     # The portable delta uses the same score products as the backward, including single-key rows.
-    del accurate, uses_pdl, runs, precision, output_only
-    forward = direction in ("forward", "fwd")
-    in_key = values == "key"
-    q, k = operands[0], operands[1]
-    at = 2 if in_key else 3
-    v = None if in_key else operands[2]
-    gated = None
-    if gate is not None and direction != "backward":
-        gated, at = Gate(operands[at], gate, 1.0 if output_scale is None else float(output_scale)), at + 1
-    reverse, counters = None, ()
-    products = (delta_form or ("products" if dropout is not None else "output")) == "products"
-    if not forward:
-        dout, lse, tail = operands[at:at + 3]
-        at += 3
+    del accurate, uses_pdl, runs, output_only
+    with _precision_scope(precision):
+        forward = direction in ("forward", "fwd")
+        in_key = values == "key"
+        q, k = operands[0], operands[1]
+        at = 2 if in_key else 3
+        v = None if in_key else operands[2]
+        gated = None
+        if gate is not None and direction != "backward":
+            gated, at = Gate(operands[at], gate, 1.0 if output_scale is None else float(output_scale)), at + 1
+        reverse, counters = None, ()
+        products = (delta_form or ("products" if dropout is not None else "output")) == "products"
+        if not forward:
+            dout, lse, tail = operands[at:at + 3]
+            at += 3
+            if direction == "delta":
+                # The output form reads the ungated output; the products form neither it nor a gate.
+                (out,), at = _take_optional(operands, at, not products)
+                reverse, at = (dout, lse, tail, out, operands[at]), at + 1
+                taken = _counted(bool(deterministic))
+                counters, at = tuple(operands[at:at + taken]), at + taken
+            else:
+                # The delta, then the zero `dq` a summing backward adds its queries' gradient into.
+                taken = 1 + int(_dq_summed(bool(deterministic), bool(prologue.get("query_rope"))))
+                reverse, at = (dout, lse, tail, *operands[at:at + taken]), at + taken
+        walked, at = _walked_parts(operands, at, layout, heads, spans=spans, ids=ids, bits=bits, bias=bias,
+                                   dropout=dropout, drop_queries=drop_queries, drop_keys=drop_keys,
+                                   query_scales=query_scales, key_scales=key_scales)
+        sink, carried = None, None
+        if forward:
+            (sink,), at = _take_optional(operands, at, sinks is not None)
+            if initial is not None:
+                acc = operands[at + 2] if initial == "carried_values" else None
+                carried = Carried(_stats_bhs(operands[at], layout, heads),
+                                  _stats_bhs(operands[at + 1], layout, heads),
+                                  None if acc is None else _bshd(acc, layout, heads))
+                at += 3 if acc is not None else 2
+        prologued, rotary = None, None
+        if forward:
+            prologued, at = _prologue_taken(operands, at, prologue)
+        elif direction == "backward":
+            rotary, at = _rotary_taken(operands, at, prologue)
+        hkv = k.shape[0] // (q.shape[0] // heads) if layout == "bhsd" else k.shape[2]
+        qs, ks = _bshd(q, layout, heads), _bshd(k, layout, hkv)
+        if prologued is not None:
+            qs = prologued.applied(qs)
+        vs = ks[..., :value_dim] if v is None else _bshd(v, layout, hkv)
+        biased = walked["bias"]
+        walk = _walk(qs, ks, vs, () if biased is None else biased.terms, scale=scale, mask=mask,
+                     window_size=window_size, softcap=softcap_val if softcap else None, spans=walked["spans"],
+                     bias=biased, fill=fill, dropout=walked["dropout"], query_scales=walked["query_scales"],
+                     key_scales=walked["key_scales"], rounds=rounds)
+        if reverse is None:
+            out, lse, tail = _surface_forward_f32(walk, sinks=sink, carried=carried)
+            found = gate_applied(out, gated) if gated is not None else out
+            if output_dtype is not None:
+                # A narrow output (`output_dtype`, the queries' 16-bit dtype): stored rounded once, as the
+                # launch stores it, the kept ungated output alike.
+                found, out = found.astype(q.dtype), out.astype(q.dtype)
+            return (_laid(found, layout), _stats(lse, layout), _stats(tail, layout),
+                    *((_laid(out, layout),) if gated is not None and keeps_ungated else ()),
+                    *((_laid(qs, layout),) if prologued is not None and keeps_prologued else ()))
         if direction == "delta":
-            # The output form reads the ungated output; the products form neither it nor a gate.
-            (out,), at = _take_optional(operands, at, not products)
-            reverse, at = (dout, lse, tail, out, operands[at]), at + 1
-            taken = _counted(bool(deterministic))
-            counters, at = tuple(operands[at:at + taken]), at + taken
-        else:
-            # The delta, then the zero `dq` a summing backward adds its queries' gradient into.
-            taken = 1 + int(_dq_summed(bool(deterministic), bool(prologue.get("query_rope"))))
-            reverse, at = (dout, lse, tail, *operands[at:at + taken]), at + taken
-    walked, at = _walked_parts(operands, at, layout, heads, spans=spans, ids=ids, bits=bits, bias=bias,
-                               dropout=dropout, drop_queries=drop_queries, drop_keys=drop_keys,
-                               query_scales=query_scales, key_scales=key_scales)
-    sink, carried = None, None
-    if forward:
-        (sink,), at = _take_optional(operands, at, sinks is not None)
-        if initial is not None:
-            acc = operands[at + 2] if initial == "carried_values" else None
-            carried = Carried(_stats_bhs(operands[at], layout, heads),
-                              _stats_bhs(operands[at + 1], layout, heads),
-                              None if acc is None else _bshd(acc, layout, heads))
-            at += 3 if acc is not None else 2
-    prologued, rotary = None, None
-    if forward:
-        prologued, at = _prologue_taken(operands, at, prologue)
-    elif direction == "backward":
-        rotary, at = _rotary_taken(operands, at, prologue)
-    hkv = k.shape[0] // (q.shape[0] // heads) if layout == "bhsd" else k.shape[2]
-    qs, ks = _bshd(q, layout, heads), _bshd(k, layout, hkv)
-    if prologued is not None:
-        qs = prologued.applied(qs)
-    vs = ks[..., :value_dim] if v is None else _bshd(v, layout, hkv)
-    biased = walked["bias"]
-    walk = _walk(qs, ks, vs, () if biased is None else biased.terms, scale=scale, mask=mask,
-                 window_size=window_size, softcap=softcap_val if softcap else None, spans=walked["spans"],
-                 bias=biased, fill=fill, dropout=walked["dropout"], query_scales=walked["query_scales"],
-                 key_scales=walked["key_scales"], rounds=rounds)
-    if reverse is None:
-        out, lse, tail = _surface_forward_f32(walk, sinks=sink, carried=carried)
-        found = gate_applied(out, gated) if gated is not None else out
-        if output_dtype is not None:
-            # A narrow output (`output_dtype`, the queries' 16-bit dtype): stored rounded once, as the launch
-            # stores it, the kept ungated output alike.
-            found, out = found.astype(q.dtype), out.astype(q.dtype)
-        return (_laid(found, layout), _stats(lse, layout), _stats(tail, layout),
-                *((_laid(out, layout),) if gated is not None and keeps_ungated else ()),
-                *((_laid(qs, layout),) if prologued is not None and keeps_prologued else ()))
-    if direction == "delta":
-        dout, lse, tail, out, terms = reverse
-        cotangent = _bshd(dout, layout, heads).astype(jnp.float32)
-        out_u = None if out is None else _bshd(out, layout, heads).astype(jnp.float32)
-        if gated is not None and out_u is None:
-            raise ValueError("a gated delta reads its ungated output: the products form takes no gate")
-        pulled = () if gated is None or out_u is None else _gate_pulled(cotangent, out_u, gated)
-        # D and the backward read the same rounded gate pullback, including a one-key row.
-        effective = pulled[0].astype(dout.dtype) if pulled else cotangent
-        delta = _surface_delta_f32(
-            walk, effective.astype(jnp.float32),
-            None if products else out_u,
-            _stats_bhs(lse, layout, heads), _stats_bhs(tail, layout, heads), _stats_bhs(terms, layout, heads))
-        return (_stats(delta, layout),
-                *(() if not pulled else (_laid(effective, layout), pulled[1])), *counters)
-    return _surface_backward_decomp(operands, reverse, walk, rotary, layout, heads, hkv, counters,
-                                    in_key=in_key, keys_too=grads != "dq", bias_grads=bias_grads)
+            dout, lse, tail, out, terms = reverse
+            cotangent = _bshd(dout, layout, heads).astype(jnp.float32)
+            out_u = None if out is None else _bshd(out, layout, heads).astype(jnp.float32)
+            if gated is not None and out_u is None:
+                raise ValueError("a gated delta reads its ungated output: the products form takes no gate")
+            pulled = () if gated is None or out_u is None else _gate_pulled(cotangent, out_u, gated)
+            # D and the backward read the same rounded gate pullback, including a one-key row.
+            effective = pulled[0].astype(dout.dtype) if pulled else cotangent
+            delta = _surface_delta_f32(
+                walk, effective.astype(jnp.float32), None if products else out_u,
+                _stats_bhs(lse, layout, heads), _stats_bhs(tail, layout, heads),
+                _stats_bhs(terms, layout, heads))
+            return (_stats(delta, layout),
+                    *(() if not pulled else (_laid(effective, layout), pulled[1])), *counters)
+        return _surface_backward_decomp(operands, reverse, walk, rotary, layout, heads, hkv, counters,
+                                        in_key=in_key, keys_too=grads != "dq", bias_grads=bias_grads)
 
 
 
@@ -1323,7 +1317,6 @@ def _initial(carried: Carried | None) -> str | None:
     return None if carried is None else ("carried" if carried.acc is None else "carried_values")
 
 
-@_at_its_precision
 def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_head_major_pages: bool = False,
                    sources: bool = False, spans: bool = False, ids: bool = False, bits: bool = False,
                    bias: str | None = None, sinks: str | None = None, initial: str | None = None,
@@ -1331,7 +1324,8 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
                    codes: str | None = None, values: str | None = None, value_dim: int | None = None,
                    softcap: bool = False, softcap_val: float | None = None,
                    requested_splits: int | None = None, gate: str | None = None,
-                   output_scale: float | None = None, **unread: AttrInput) -> tuple[jax.Array, jax.Array]:
+                   output_scale: float | None = None, precision: str = "default",
+                   **unread: AttrInput) -> tuple[jax.Array, jax.Array]:
     """`rime.attention_decode_direct`'s and `_split_kv`'s arithmetic in XLA (`DecodeCache`): each query of
     each batch row over its row's first `kv_lens` keys, within its `spans` where given, as
     `rime.attention`'s walk takes them (`_surface_forward_f32`). Direct (`requested_splits` None) its output
@@ -1340,52 +1334,55 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
     first split's), the sinks and carried state the merge's. Direct, an output `gate` after the carried state
     (`[B, T, H, Dv]` or a head's `[B, T, H, 1]`, `Gate`) gates its output in f32 before it is rounded once, as
     the merge's epilogue does (`attention_decode_split`'s derivative). Its products at the launch's
-    `precision` (`_at_its_precision`), so its declared tangent is the derivative of what the launch
+    `precision` (`_precision_scope`), so its declared tangent is the derivative of what the launch
     computes."""
     del unread
-    q, k = operands[:2]
-    in_key = values == "key"
-    v = None if in_key else operands[2]
-    at = 2 if in_key else 3
-    taken = None
-    if spans:
-        (start, end), at = operands[at:at + 2], at + 2
-        (query_ids, key_ids, words), at = _take_optional(operands, at, ids, ids, bits)
-        taken = Spans(start, end, query_ids, key_ids, words)
-    kv_lens, at = operands[at], at + 1
-    (table, rows), at = _take_optional(operands, at, page_size > 0, sources)
-    scaled = kv_scales is not None
-    (k_scale, v_scale), at = _take_optional(operands, at, scaled, scaled)
-    terms, at = _bias_taken(operands, at, bias)
-    (sink,), at = _take_optional(operands, at, sinks is not None)
-    carried = None
-    if initial is not None:
-        acc = operands[at + 2] if initial == "carried_values" else None
-        carried, at = Carried(operands[at], operands[at + 1], acc), at + (3 if acc is not None else 2)
-    gating = None if gate is None else Gate(operands[at], gate, 1.0 if output_scale is None else output_scale)
-    del codes
-    cache = DecodeCache(k, v, rows, table, kv_head_major_pages, None, value_dim)
-    keys = cache.rows(k, k_scale)
-    vals = keys[..., :value_dim] if v is None else cache.rows(v, v_scale)
-    # The keys past a row's length are no key of it: every query's span ends there.
-    bound = kv_lens.astype(jnp.int32)[:, None]
-    if taken is None:
-        taken = Spans(jnp.zeros(q.shape[:2], jnp.int32), jnp.broadcast_to(bound, q.shape[:2]))
-    else:
-        taken = taken._replace(end=jnp.minimum(taken.end, bound if taken.end.ndim == 2 else bound[..., None]))
-    walk = _walk(q, keys, vals, () if terms is None else terms.terms, scale=scale, mask="full",
-                 window_size=0, softcap=softcap_val if softcap else None, spans=taken, bias=terms,
-                 fill=None, dropout=None)
-    split = requested_splits is not None
-    out, lse, _ = _surface_forward_f32(walk, sinks=None if split else sink,
-                                       carried=None if split else carried)
-    if not split:
-        return (out if gating is None else gate_applied(out, gating)).astype(q.dtype), lse
-    batch, queries, heads, width = out.shape
-    splits = max(1, requested_splits)
-    partials = jnp.swapaxes(out, 1, 2).reshape(batch * heads, queries, width)
-    return (_first_split(partials, splits, 2),
-            _first_split(lse.reshape(batch * heads, queries), splits, 2, -math.inf))
+    with _precision_scope(precision):
+        q, k = operands[:2]
+        in_key = values == "key"
+        v = None if in_key else operands[2]
+        at = 2 if in_key else 3
+        taken = None
+        if spans:
+            (start, end), at = operands[at:at + 2], at + 2
+            (query_ids, key_ids, words), at = _take_optional(operands, at, ids, ids, bits)
+            taken = Spans(start, end, query_ids, key_ids, words)
+        kv_lens, at = operands[at], at + 1
+        (table, rows), at = _take_optional(operands, at, page_size > 0, sources)
+        scaled = kv_scales is not None
+        (k_scale, v_scale), at = _take_optional(operands, at, scaled, scaled)
+        terms, at = _bias_taken(operands, at, bias)
+        (sink,), at = _take_optional(operands, at, sinks is not None)
+        carried = None
+        if initial is not None:
+            acc = operands[at + 2] if initial == "carried_values" else None
+            carried, at = Carried(operands[at], operands[at + 1], acc), at + (3 if acc is not None else 2)
+        gating = (None if gate is None
+                  else Gate(operands[at], gate, 1.0 if output_scale is None else output_scale))
+        del codes
+        cache = DecodeCache(k, v, rows, table, kv_head_major_pages, None, value_dim)
+        keys = cache.rows(k, k_scale)
+        vals = keys[..., :value_dim] if v is None else cache.rows(v, v_scale)
+        # The keys past a row's length are no key of it: every query's span ends there.
+        bound = kv_lens.astype(jnp.int32)[:, None]
+        if taken is None:
+            taken = Spans(jnp.zeros(q.shape[:2], jnp.int32), jnp.broadcast_to(bound, q.shape[:2]))
+        else:
+            taken = taken._replace(
+                end=jnp.minimum(taken.end, bound if taken.end.ndim == 2 else bound[..., None]))
+        walk = _walk(q, keys, vals, () if terms is None else terms.terms, scale=scale, mask="full",
+                     window_size=0, softcap=softcap_val if softcap else None, spans=taken, bias=terms,
+                     fill=None, dropout=None)
+        split = requested_splits is not None
+        out, lse, _ = _surface_forward_f32(walk, sinks=None if split else sink,
+                                           carried=None if split else carried)
+        if not split:
+            return (out if gating is None else gate_applied(out, gating)).astype(q.dtype), lse
+        batch, queries, heads, width = out.shape
+        splits = max(1, requested_splits)
+        partials = jnp.swapaxes(out, 1, 2).reshape(batch * heads, queries, width)
+        return (_first_split(partials, splits, 2),
+                _first_split(lse.reshape(batch * heads, queries), splits, 2, -math.inf))
 
 
 
@@ -1567,7 +1564,7 @@ def attention_decode_merge(partial_o: jax.Array, partial_lse: jax.Array, *, out_
     log-sum-exp `[B * H, T]`."""
     # `out_dtype` is the bridge's from `results[0].dtype` (no attribute).
     decomp = _merge_of(jnp.dtype(out_dtype))
-    return _emit("rime.attention_decode_merge", decomp, partial_o, partial_lse,
+    return _emit_working("rime.attention_decode_merge", decomp, zero_work, partial_o, partial_lse,
                  *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried)),
                  *(() if gate is None else (gate.values,)),
                  sinks=None if sinks is None else ("head" if sinks.ndim == 1 else "query"),

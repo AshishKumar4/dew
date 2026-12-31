@@ -62,6 +62,7 @@ from dew.nn.precision import (
 )
 
 if TYPE_CHECKING:
+    from flax.core import FrozenDict
     from flax.linen.module import Interceptor
 
     from dew._records import JSON
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
     from dew.nn.attention_residuals import AttentionResiduals
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.backbones.decoder_stack import DecoderBank, Loop, StackView
+    from dew.nn.coded_rows import ExpertForms
     from dew.nn.continuum import HeadTerms, LevelTerms
     from dew.nn.cross_attention import CrossBlocks
     from dew.nn.cross_pass import CrossPass
@@ -1677,9 +1679,11 @@ class RoundsExperts(Protocol):
     does: a quantized release's load states each layer's."""
 
     @property
-    def expert_inputs(self) -> str | tuple[str | None, ...] | None: ...
+    def expert_inputs(self) -> ExpertForms | tuple[ExpertForms, ...]: ...
 
-    def with_expert_inputs(self, forms: Mapping[int, str]) -> Self: ...
+    def with_expert_inputs(self, forms: Mapping[int, str | Mapping[str, str | None] | None]) -> Self: ...
+
+    def projection_inputs(self) -> Mapping[int, FrozenDict[str, str]]: ...
 
 
 class HookedDecoder(Bounded, CacheCapacity, Layered, Protocol):

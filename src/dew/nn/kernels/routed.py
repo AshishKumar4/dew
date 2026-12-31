@@ -31,7 +31,7 @@ class RoutedCase:
     placed: bool
     whole: bool
     dtypes: frozenset[jnp.dtype]
-    pull: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct, jnp.dtype] | None = None
+    unweighted_tokens: int | None = None
     matching_dtypes: bool = False
     launch: _rime_composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
@@ -57,22 +57,25 @@ truth's), handed to XLA's sums even where the launches are named."""
 
 
 def _preferred(case: RoutedCase) -> str:
-    """The B200's unweighted pull matched the fused XLA reduction. Compare the
-    scheduled waves including repeated table reads against a single pass: Rime's
-    launch takes one CTA a token on sm80+ at any width. The weighted combine's
-    reverse has a separate dot and conversion and stays on XLA."""
-    if case.pull is None or not case.placed or not case.whole:
+    """The B200's unweighted pull matched the fused XLA reduction. Compare scheduled
+    SM-wave tokens against actual tokens: Rime's launch takes one CTA a token on
+    sm80+ at any width. On XLA, weighted/initial forward combines and weight-gradient
+    dots (`against` set) stay on XLA by default until measured weighted timings prove
+    parity across targets (explicit `routed_sum="rime"` and Rime's own compiler still
+    select `rime.gather_row`; row 21645)."""
+    if not case.placed or not case.whole or not case.matching_dtypes:
+        return 'xla'
+    if not generation.xla_lowers():
+        return 'rime' if _rime_rows.rime_planned(case, _rime_rows.launch_declined) else 'xla'
+    if case.unweighted_tokens is None:
         return 'xla'
     target = generation.gpu_target()
-    values, table, out = case.pull
-    tokens, count = table.shape
+    tokens = case.unweighted_tokens
     if (not target.multiprocessors or not tokens
             or not _rime_rows.rime_planned(case, _rime_rows.launch_declined)):
         return 'xla'
-    column_bytes = count * values.dtype.itemsize + out.itemsize
-    token_bytes = values.shape[1] * column_bytes + count * table.dtype.itemsize
-    scheduled = -(-tokens // target.multiprocessors) * target.multiprocessors * token_bytes
-    return 'rime' if scheduled <= generation.PARITY * tokens * token_bytes else 'xla'
+    scheduled = -(-tokens // target.multiprocessors) * target.multiprocessors
+    return 'rime' if scheduled <= generation.PARITY * tokens else 'xla'
 
 
 RIME_ROUTED = _rime_rows.rime_kernel(ROUTED_SUPPORTS, _rime_rows.launch_declined, "routed sum",
@@ -88,15 +91,13 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
     """Resolve `ROUTED` (`'rime'` or `'xla'`) for a routed sum or weight-gradient dot."""
     cuda = generation.capability(generation.device_generation())
     extras = tuple(op for op in (weights, initial, against) if op is not None)
-    pull = None
-    if output is not None and weights is None and initial is None and against is None:
-        pull = (jax.ShapeDtypeStruct(rows.shape, rows.dtype), jax.ShapeDtypeStruct(table.shape, table.dtype),
-                jnp.dtype(output))
     rows_dt = jnp.dtype(rows.dtype)
     dtypes = {rows_dt, *(jnp.dtype(op.dtype) for op in extras if jnp.issubdtype(op.dtype, jnp.floating))}
     if output is not None:
         dtypes.add(jnp.dtype(output))
     out_dt = rows_dt if output is None else jnp.dtype(output)
+    unweighted_tokens = (table.shape[0]
+                         if weights is None and initial is None and against is None else None)
     # Rime's launches read a dot's `against` as its rows and a sum's initial as its output.
     if against is not None:
         matching = jnp.dtype(against.dtype) == rows_dt
@@ -105,7 +106,7 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
         matching = initial is None or jnp.dtype(initial.dtype) == out_dt
         launch = _rime_composites.launch(gather_sum, rows, table, weights, initial=initial, dtype=output)
     case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, table, *extras),
-                      frozenset(dtypes), pull, matching_dtypes=matching, launch=launch)
+                      frozenset(dtypes), unweighted_tokens, matching_dtypes=matching, launch=launch)
     return select(ROUTED, case).kernel
 
 

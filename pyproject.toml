@@ -159,7 +159,7 @@ profile = ["xprof>=2.23.1,!=2.23.2,<3"]
 # thread by public names: its interceptions, pallas' rules at a module path and
 # the root of the current module's tree (post7 to post9), and its providers' rules
 # captured to answer at any module later (post10).
-quantization = ["qwix==0.1.8.post10"]
+quantization = ["qwix==0.1.8.post12"]
 test = [
     "pytest",
     # tools/armada/ci.py's coverage report: branch coverage of src/dew over the suite on armada.

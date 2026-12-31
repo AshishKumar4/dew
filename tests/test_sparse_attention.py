@@ -957,9 +957,16 @@ def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_
     complete = (windows.live[:, None] & (ends[:, None] <= slots + 1)
                 & (windows.document[:, None] == docs[..., None]))
     expected = jnp.max(jnp.where(complete, ends[:, None], 0), axis=-1)
-    found = _tail_starts(windows, ends, docs, jnp.broadcast_to(jnp.arange(1, length + 1), docs.shape))
+    places = jnp.broadcast_to(jnp.arange(1, length + 1), docs.shape)
+    found = _tail_starts(windows, ends, docs, places)
     assert np.asarray(expected).any(), expected
     np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+    from dew.nn.programs import equations
+
+    traced = jax.make_jaxpr(_tail_starts)(windows, ends, docs, places).jaxpr
+    scans = [eqn for eqn in equations(traced)
+             if eqn.primitive.name == "scan" and eqn.params.get("length") == ends.shape[1].bit_length()]
+    assert len(scans) == 2 and all(eqn.params.get("unroll") == 1 for eqn in scans), scans
 
 
 @pytest.mark.parametrize("length", [32768, 131072])

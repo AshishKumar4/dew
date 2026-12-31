@@ -29,10 +29,12 @@ import contextlib
 import contextvars
 import copy
 import dataclasses
+import enum
 import functools
 import inspect
 import logging
 import math
+import threading
 import types
 import weakref
 from collections.abc import Callable, Collection, Hashable, Sequence
@@ -1196,11 +1198,11 @@ SPANS_HELD = 4096
 
 _KERNEL_RECORD_DEPS = None
 _SPAN_KEY_DEPS = None
-_SEALED_SPANS: weakref.WeakKeyDictionary[types.FunctionType, tuple[types.FunctionType, ...]] = (
+_SEALED_SPANS: weakref.WeakKeyDictionary[types.FunctionType, tuple[Callable, ...]] = (
     weakref.WeakKeyDictionary()
 )
 """Weak mapping from private composite wrapper closures (`_declared_composite`) to their pure zero-closure
-library dependencies; values hold no reference back to the key."""
+library dependencies (or immutable `functools.partial`s); values hold no reference back to the key."""
 
 
 def _kernel_record_deps():
@@ -1215,53 +1217,198 @@ def _kernel_record_deps():
 def _span_key_deps():
     global _SPAN_KEY_DEPS
     if _SPAN_KEY_DEPS is None:
+        from dew import _sources
         from dew._stated import Unestablished, library_function, stated
         from dew.nn.kernels import options, refusals
 
-        _SPAN_KEY_DEPS = (Unestablished, library_function, stated, options, refusals)
+        _SPAN_KEY_DEPS = (Unestablished, library_function, stated, options, refusals, _sources.own_source)
     return _SPAN_KEY_DEPS
 
 
+_GUARD_ATOMS = (bool, int, float, complex, str, bytes, np.dtype)
+_GUARD_TYPES = frozenset({bool, int, float, complex, str, bytes, tuple, frozenset})
+
+
+def _immutable_guard(
+    value,
+    library_fn: Callable[[types.FunctionType], bool] | None = None,
+    own_source: Callable[[str | None], bool] | None = None,
+) -> tuple[bool, Hashable]:
+    """Return `(True, key)` iff `value` is deeply immutable and hashable (so its `_stated.stated` digest
+    cannot mutate in place), distinguishing types (`1` vs `True`) and float NaN/signed zero."""
+    if value is None:
+        return True, None
+    kind = type(value)
+    if kind in _GUARD_ATOMS or isinstance(value, np.dtype):
+        if kind in (float, complex):
+            return True, (kind, repr(value))
+        return True, (kind, value)
+    if kind is tuple:
+        parts: list[Hashable] = []
+        for element in value:
+            ok, key = _immutable_guard(element, library_fn, own_source)
+            if not ok:
+                return False, None
+            parts.append(key)
+        return True, (tuple, tuple(parts))
+    if kind is frozenset:
+        fparts: list[Hashable] = []
+        for element in value:
+            ok, key = _immutable_guard(element, library_fn, own_source)
+            if not ok:
+                return False, None
+            fparts.append(key)
+        return True, (frozenset, tuple(fparts))
+    if isinstance(value, jax.sharding.PartitionSpec):
+        return True, (jax.sharding.PartitionSpec, value.partitions, tuple(value.unreduced),
+                      tuple(value.reduced))
+    if isinstance(value, enum.Enum):
+        if own_source is None or own_source(kind.__module__):
+            return False, None
+        return True, (enum.Enum, kind, value.name)
+    if isinstance(value, jax.tree_util.PyTreeDef):
+        node = value.node_data()
+        if node is None:
+            return True, (jax.tree_util.PyTreeDef, None, ())
+        node_type, aux = node
+        if (node_type is VJP or own_source is None
+                or not isinstance(node_type, type) or own_source(node_type.__module__)):
+            return False, None
+        raw_aux = tuple(aux) if node_type is dict and type(aux) is list else aux
+        ok_aux, aux_key = _immutable_guard(raw_aux, library_fn, own_source)
+        if not ok_aux:
+            return False, None
+        child_keys: list[Hashable] = []
+        for child in value.children():
+            ok_c, c_key = _immutable_guard(child, library_fn, own_source)
+            if not ok_c:
+                return False, None
+            child_keys.append(c_key)
+        return True, (jax.tree_util.PyTreeDef, node_type, aux_key, tuple(child_keys))
+    if isinstance(value, type):
+        if (own_source is not None and not own_source(value.__module__)
+                and (value in _GUARD_TYPES or issubclass(value, np.generic))):
+            return True, (type, value)
+        return False, None
+    if library_fn is not None and kind in (types.FunctionType, functools.partial):
+        fn_guard = _pure_function_guard(value, library_fn, allow_sealed=True)
+        if fn_guard is not None:
+            return True, ("fn", fn_guard)
+    return False, None
+
+
 def _pure_function_guard(
-    function: Callable, library_fn: Callable[[types.FunctionType], bool],
-) -> tuple[str, str, types.CodeType] | None:
-    """Return `(module, qualname, code)` iff `function` is a zero-closure library function with no defaults
-    or `__wrapped__` attribute whose canonical `_stated.stated` digest cannot silently mutate."""
-    if (isinstance(function, types.FunctionType) and type(function) is types.FunctionType
-            and library_fn(function) and function.__closure__ is None
-            and function.__defaults__ is None and function.__kwdefaults__ is None
-            and "__wrapped__" not in function.__dict__):
-        return (function.__module__, function.__qualname__, function.__code__)
+    function: Callable,
+    library_fn: Callable[[types.FunctionType], bool],
+    *,
+    allow_sealed: bool = False,
+) -> Hashable | None:
+    """Return an immutable guard key iff `function` is a zero-closure library function (or a sealed composite
+    when `allow_sealed=True`, or a `functools.partial` over one) with deeply immutable defaults/arguments and
+    no `__wrapped__` attribute whose canonical `_stated.stated` digest cannot silently mutate."""
+    own_source = _span_key_deps()[5]
+    if isinstance(function, functools.partial) and type(function) is functools.partial:
+        if function.__dict__:
+            return None
+        inner = _pure_function_guard(function.func, library_fn, allow_sealed=allow_sealed)
+        if inner is None:
+            return None
+        ok_args, args_key = _immutable_guard(function.args, library_fn, own_source)
+        if not ok_args:
+            return None
+        kw_parts: list[tuple[str, Hashable]] = []
+        for name, bound in function.keywords.items():
+            ok_bound, bound_key = _immutable_guard(bound, library_fn, own_source)
+            if not ok_bound:
+                return None
+            kw_parts.append((name, bound_key))
+        return ("partial", inner, args_key, tuple(kw_parts))
+    if not isinstance(function, types.FunctionType) or type(function) is not types.FunctionType:
+        return None
+    if "__wrapped__" in function.__dict__:
+        return None
+    if library_fn(function) and function.__closure__ is None:
+        ok_def, def_key = _immutable_guard(function.__defaults__, library_fn, own_source)
+        if not ok_def:
+            return None
+        if function.__kwdefaults__ is None:
+            kwdef_key: Hashable = None
+        else:
+            kwdef_parts: list[tuple[str, Hashable]] = []
+            for name, default in function.__kwdefaults__.items():
+                ok_default, default_key = _immutable_guard(default, library_fn, own_source)
+                if not ok_default:
+                    return None
+                kwdef_parts.append((name, default_key))
+            kwdef_key = tuple(kwdef_parts)
+        return ("pure", function.__globals__.get("__name__"), function.__module__, function.__qualname__,
+                function.__code__, def_key, kwdef_key)
+    if (allow_sealed and (deps := _SEALED_SPANS.get(function)) is not None
+            and function.__defaults__ is None and function.__kwdefaults__ is None):
+        dep_guards = tuple(_pure_function_guard(dep, library_fn) for dep in deps)
+        if all(dep_guard is not None for dep_guard in dep_guards):
+            return ("sealed", weakref.ref(function), function.__code__, dep_guards)
     return None
 
 
 def seal_span(function: types.FunctionType, dependencies: tuple[Callable, ...]) -> None:
     """Register a private composite wrapper whose own closures are immutable and depend only on pure
-    zero-closure library `dependencies`, holding no strong reference to `function`."""
-    _, library_fn, _, _, _ = _span_key_deps()
-    pure_deps: list[types.FunctionType] = []
-    for dep in dependencies:
-        if not isinstance(dep, types.FunctionType) or _pure_function_guard(dep, library_fn) is None:
-            return
-        pure_deps.append(dep)
-    _SEALED_SPANS[function] = tuple(pure_deps)
+    zero-closure library `dependencies` (or immutable partials over them), holding no strong reference to
+    `function`."""
+    _, library_fn, _, _, _, _ = _span_key_deps()
+    if any(_pure_function_guard(dep, library_fn) is None for dep in dependencies):
+        return
+    _SEALED_SPANS[function] = tuple(dependencies)
 
 
-@jax_util.weakref_lru_cache(maxsize=SPANS_HELD, trace_context_in_key=False)
-def _cached_span_statement(
-    function: types.FunctionType,
-    kind_name: str,
-    guard: Hashable,
-) -> str | None:
-    """Bounded weak-keyed cache mapping a pure library or sealed composite span function to its canonical
-    `_stated.stated` digest string alone (zero strong reference to `function` or any closure)."""
-    del guard
-    unestablished, _, stated, _, _ = _span_key_deps()
-    try:
-        return stated(function, f"a marked span of {kind_name}", {})
-    except unestablished as unstated:
-        _log.debug("a marked span no statement holds is traced at each call: %s", str(unstated))
-        return None
+class _SpanStatementCache:
+    """Bounded LRU cache mapping `(kind_name, guard)` for pure library functions, sealed composites, and
+    immutable `functools.partial` spans (`_bound_span`) to their canonical `_stated.stated` digest string
+    alone (zero strong reference to any span function, partial, or closure)."""
+
+    def __init__(self, maxsize: int) -> None:
+        self._maxsize = maxsize
+        self._lock = threading.Lock()
+        self._entries: collections.OrderedDict[tuple[str, Hashable], str | None] = collections.OrderedDict()
+        self._hits = 0
+        self._misses = 0
+
+    def __call__(self, function: Callable, kind_name: str, guard: Hashable) -> str | None:
+        key = (kind_name, guard)
+        with self._lock:
+            if key in self._entries:
+                self._hits += 1
+                self._entries.move_to_end(key)
+                return self._entries[key]
+        unestablished, _, stated, _, _, _ = _span_key_deps()
+        try:
+            digest: str | None = stated(function, f"a marked span of {kind_name}", {})
+        except unestablished as unstated:
+            _log.debug("a marked span no statement holds is traced at each call: %s", str(unstated))
+            digest = None
+        with self._lock:
+            if key in self._entries:
+                self._hits += 1
+                self._entries.move_to_end(key)
+                return self._entries[key]
+            self._misses += 1
+            self._entries[key] = digest
+            if len(self._entries) > self._maxsize:
+                self._entries.popitem(last=False)
+        return digest
+
+    def cache_info(self) -> functools._CacheInfo:
+        with self._lock:
+            return functools._CacheInfo(self._hits, self._misses, self._maxsize, len(self._entries))
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+
+_cached_span_statement = _SpanStatementCache(SPANS_HELD)
 
 
 class Recorded(NamedTuple):
@@ -1408,7 +1555,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     pullback of JAX's the call holds by its program's identity
     (`_pullbacks`). None for a function no statement holds (a value of the
     enclosing trace among its reads) or within a launch's trace, whose span is traced at every call."""
-    unestablished, library_fn, stated, options, refusals = _span_key_deps()
+    unestablished, library_fn, stated, options, refusals, _ = _span_key_deps()
     if refusals.launch_tracing() or any(variable.get() is not None for variable in _cache.UNHELD):
         # Within a launch's trace (a Mosaic kernel's body): the launch's own, which its held trace holds
         # (`tuning.lowered_once`); keyed here, its pending launch would miss at every launch and pin its
@@ -1422,15 +1569,8 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     pullbacks = (tuple(program for program in _pullbacks(function, structure) if program in _HELD_PULLBACKS)
                  if _HELD_PULLBACKS else ())
     statement: str | None = None
-    if not pullbacks and isinstance(function, types.FunctionType) and type(function) is types.FunctionType:
-        guard: Hashable | None = _pure_function_guard(function, library_fn)
-        if guard is None and (
-            (deps := _SEALED_SPANS.get(function)) is not None and function.__defaults__ is None
-            and function.__kwdefaults__ is None and "__wrapped__" not in function.__dict__
-        ):
-            dep_guards = tuple(_pure_function_guard(dep, library_fn) for dep in deps)
-            if all(dep_guard is not None for dep_guard in dep_guards):
-                guard = (function.__code__, dep_guards)
+    if not pullbacks and type(function) in (types.FunctionType, functools.partial):
+        guard: Hashable | None = _pure_function_guard(function, library_fn, allow_sealed=True)
         if guard is not None:
             statement = _cached_span_statement(function, type(kind).__name__, guard)
             if statement is None:

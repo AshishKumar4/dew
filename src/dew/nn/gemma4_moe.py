@@ -18,6 +18,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.activations import GatedActivation
+from dew.nn.coded_rows import ExpertForms
 from dew.nn.dense import Dense
 from dew.nn.flops import projection_flops
 from dew.nn.kernels.router import renormalized_softmax
@@ -96,8 +97,8 @@ class Gemma4Experts(nn.Module):
     implementation: str = 'auto'
     dispatch: str = 'auto'
     capacity_factor: float | None = None
-    expert_inputs: str | None = None
-    """The format its experts round their input rows to (`ExpertMLP.input_format`)."""
+    expert_inputs: ExpertForms = None
+    """The formats its experts round their input rows to (`ExpertMLP.input_format`)."""
     norm_eps: float = 1e-6
     scale_offset: bool = False
     scale_after_cast: bool = False

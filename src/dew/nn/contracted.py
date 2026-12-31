@@ -34,38 +34,65 @@ def kept_partial(requested: frozenset[str], summed: tuple[str, ...],
     return frozenset((requested & set(summed)) - spec_axes(out.spec))
 
 
-def partial_contraction(local: Callable[..., jax.Array], operands: Sequence[jax.Array], *,
+def _placed_operand(operand: jax.Array | tuple[jax.Array, ...], summed: tuple[str, ...]
+                    ) -> jax.sharding.PartitionSpec | tuple[jax.sharding.PartitionSpec, ...] | None:
+    """Explicit `shard_map` input spec for one contracted operand or a tuple of joined operands."""
+    if isinstance(operand, tuple):
+        if not operand:
+            return None
+        specs = [explicit_placement(jax.typeof(part)) for part in operand]
+        if any(placed is None for placed in specs):
+            return None
+        return tuple(mapped_part(placed.spec, summed) for placed in specs if placed is not None)
+    placed = explicit_placement(jax.typeof(operand))
+    return None if placed is None else mapped_part(placed.spec, summed)
+
+
+def partial_contraction(local: Callable[..., jax.Array],
+                        operands: Sequence[jax.Array | tuple[jax.Array, ...] | None], *,
                         summed: tuple[str, ...], out: jax.sharding.NamedSharding,
                         requested: frozenset[str], always: bool = False,
-                        native_unreduced: bool = False) -> jax.Array | None:
+                        native_unreduced: bool = False,
+                        reduced_dtype: jnp.dtype | None = None) -> jax.Array | None:
     """`local`, each shard's contraction of `operands` (Explicit, `summed` splitting their contracted
-    dimension alike: `dew.mesh.align_contracted_pair`; an operand no axis of `summed` splits replicated over
-    them first, `replicated_over`), under `shard_map` over `summed`: summed (`psum`) over those axes the
-    call does not keep partial, the `requested` ones its output `out` (unreduced-free) leaves unsplit, the
-    result at `out` and unreduced over the kept (`kept_partial`). None where the caller's own product
-    carries its output to JAX: no axis kept, or every summed one kept by a product with an unreduced rule of
-    its own (`native_unreduced`: `dot_general`'s, which `ragged_dot_general` lacks), unless the call asks for
-    the map regardless (`always`: a forced XLA product's psum held outside its composite)."""
+    dimension alike: `dew.mesh.align_contracted_pair`; the first two entries may each be a single array or a
+    tuple of arrays contracted together along `summed`, and any trailing non-None entry is replicated over
+    `summed`, `replicated_over`), under `shard_map` over `summed`: summed (`psum`) over those axes the call
+    does not keep partial (and cast to `reduced_dtype` when given), the `requested` ones its output `out`
+    (unreduced-free) leaves unsplit, the result at `out` and unreduced over the kept (`kept_partial`). None
+    where the caller's own product carries its output to JAX: no axis kept, or every summed one kept by a
+    product with an unreduced rule of its own (`native_unreduced`: `dot_general`'s, which `ragged_dot_general`
+    lacks), unless the call asks for the map regardless (`always`: a forced XLA product's psum held outside
+    its composite, or a joined backward contraction)."""
     kept = kept_partial(requested, summed, out)
     reduced_over = tuple(axis for axis in summed if axis not in kept)
     if not summed or not (always or (kept and (reduced_over or not native_unreduced))):
         return None
-    placed = [explicit_placement(jax.typeof(operand)) for operand in operands]
-    if placed[0] is None or placed[1] is None:
+    first, second = operands[0], operands[1]
+    if first is None or second is None:
         return None
-    rest = [replicated_over(operand, summed) for operand in operands[2:]]
+    first_spec = _placed_operand(first, summed)
+    second_spec = _placed_operand(second, summed)
+    if first_spec is None or second_spec is None:
+        return None
+    rest = [(None, None) if operand is None else replicated_over(operand, summed)
+            for operand in operands[2:] if not isinstance(operand, tuple)]
+    if len(rest) != len(operands) - 2:
+        return None
     out = jax.sharding.NamedSharding(out.mesh, out.spec.update(unreduced=kept)) if kept else out
 
-    def partitioned(*parts: jax.Array) -> jax.Array:
+    def partitioned(*parts) -> jax.Array:
         product = local(*parts)
-        return jax.lax.psum(product, reduced_over) if reduced_over else product
+        if not reduced_over:
+            return product
+        reduced = jax.lax.psum(product, reduced_over)
+        return reduced if reduced_dtype is None else reduced.astype(reduced_dtype)
 
     return jax.shard_map(
         partitioned, mesh=out.mesh,
-        in_specs=(mapped_part(placed[0].spec, summed), mapped_part(placed[1].spec, summed),
-                  *(spec for _, spec in rest)),
+        in_specs=(first_spec, second_spec, *(spec for _, spec in rest)),
         out_specs=mapped_part(out.spec, summed), axis_names=frozenset(summed), check_vma=False,
-    )(*operands[:2], *(operand for operand, _ in rest))
+    )(first, second, *(operand for operand, _ in rest))
 
 
 def replicated_over(array: jax.Array, axes: tuple[str, ...]) -> tuple[jax.Array, jax.sharding.PartitionSpec]:

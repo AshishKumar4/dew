@@ -126,9 +126,12 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
     if compute is not None:
         # Summed and kept at least fp32 (an fp64 product's in fp64), the accumulator the epilogue reads.
         wide = at_least_fp32(compute)
-        products = tuple(row if prologue is None
-                         else prologue(row.astype(compute), *prologue_arrays).astype(compute)
-                         for row in rows)
+        if isinstance(prologue, hooks.ScaledRows):
+            products = tuple(prologue.wide(row, *prologue_arrays) for row in rows)
+        else:
+            products = tuple(row if prologue is None
+                             else prologue(row.astype(compute), *prologue_arrays).astype(compute)
+                             for row in rows)
         accs = tuple(xla_products.portable_projection(product, matrix, group_sizes, compute, precision, wide,
                                                       transpose_rhs)
                      for product, matrix in zip(products, matrices, strict=True))

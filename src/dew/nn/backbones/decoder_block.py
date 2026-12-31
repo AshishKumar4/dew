@@ -35,7 +35,7 @@ from ..attention_residuals import (
     sources,
     zero_read_eps,
 )
-from ..coded_rows import row_format
+from ..coded_rows import ExpertForms, expert_forms
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
 from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites, served_messages
 from ..engram import Engram
@@ -332,8 +332,10 @@ class Mixture:
     `Router.logit_softcap`), and `excluded_group_score` is what an expert outside
     a token's best groups is chosen by (`Router.excluded_group_score`).
     `expert_inputs` is the format the experts round their input rows to before each product
-    (`coded_rows.row_format`: 'nvfp4', 'fp8_128'), as a release quantized in its inputs declares and its load
-    sets, one for every sparse layer or one a decoder layer by index; None leaves the rows as they are.
+    (`coded_rows.row_format`: 'nvfp4', 'fp8_128'), or each projection's own by name where a release rounds
+    some of them alone (`coded_rows.expert_forms`: its gate and up projections stored FP8, its down one
+    not), as a release quantized in its inputs declares and its load sets, one for every sparse layer or one
+    a decoder layer by index; None leaves the rows as they are.
     """
 
     experts: int
@@ -365,16 +367,15 @@ class Mixture:
     latent_features: int | None = None
     latent_norm: bool = False
     media_bias: bool = False
-    expert_inputs: str | tuple[str | None, ...] | None = None
+    expert_inputs: str | Mapping[str, str] | tuple[str | Mapping[str, str] | None, ...] | None = None
 
     def __post_init__(self):
         if self.layers is not None:
             object.__setattr__(self, "layers", tuple(self.layers))
-        if self.expert_inputs is not None and not isinstance(self.expert_inputs, str):
-            object.__setattr__(self, "expert_inputs", tuple(self.expert_inputs))
-        for each in self.expert_inputs if isinstance(self.expert_inputs, tuple) else (self.expert_inputs,):
-            if each is not None:
-                row_format(each)
+        # Each layer's formats held hashable and checked (`expert_forms`), a layer's apart.
+        stated = self.expert_inputs
+        object.__setattr__(self, "expert_inputs", tuple(map(expert_forms, stated))
+                           if isinstance(stated, list | tuple) else expert_forms(stated))
         if self.hash_layers is not None:
             object.__setattr__(self, "hash_layers", tuple(int(index) for index in self.hash_layers))
             if self.groups != 1 or self.parallel or self.routing_block is not None:
@@ -430,9 +431,11 @@ class Mixture:
         rather than in its place: Gemma 4's parallel branch (`build`)."""
         return self.parallel
 
-    def inputs_at(self, index: int) -> str | None:
-        """The format the decoder layer at `index` rounds its experts' inputs to (`expert_inputs`)."""
-        return self.expert_inputs[index] if isinstance(self.expert_inputs, tuple) else self.expert_inputs
+    def inputs_at(self, index: int) -> ExpertForms:
+        """The formats the decoder layer at `index` rounds its experts' inputs to (`expert_inputs`, held as
+        `coded_rows.expert_forms` holds them since construction)."""
+        held = self.expert_inputs
+        return held[index] if isinstance(held, tuple) else held
 
     def fork_refusal(self) -> str | None:
         """Why the layers this mixture builds would not compute a document over its ancestors
@@ -510,7 +513,8 @@ class Mixture:
                 num_local_experts=self.experts, num_experts_per_tok=self.top_k,
                 implementation=self.implementation, dispatch=self.dispatch,
                 capacity_factor=self.capacity_factor, dtype=dtype, precision=precision)
-        inputs = self.expert_inputs if isinstance(self.expert_inputs, str) else None
+        held = self.expert_inputs
+        inputs = None if isinstance(held, tuple) else held
         if self.parallel:
             return functools.partial(
                 Gemma4Experts, num_experts=self.experts, top_k=self.top_k, hidden_features=width,

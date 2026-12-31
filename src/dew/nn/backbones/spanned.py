@@ -63,14 +63,16 @@ from ..pass_rules import (
     ResidualReads,
     WriteCarry,
     WriteSpec,
+    answers_refined,
     flatten_periodic_writes,
     loop_keys,
+    residual_reads,
     split_slots,
     stacked_zeros,
 )
 from ..precision import at_least_fp32
 from ..programs import holes
-from ..protocols import BankedStacks, fixed_remat
+from ..protocols import REFINEMENT, BankedStacks, fixed_remat
 from ..scoped import applied_in_scope
 from ..sharding import over_replicas, scanned_run, with_stacked_axes, with_unstacked_axes
 from .decoder_block import RematPolicy, Rematted, scanned_remat, span_forward
@@ -828,12 +830,34 @@ def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], firs
 
 __all__ = [
     "SPANNED_ENDPOINTS",
+    "first_pass_runs",
+    "forms_offsets",
     "in_recomputed",
     "in_recomputed_pass",
     "offloads",
     "recomputed_pass",
     "spanned_run",
 ]
+
+
+def forms_offsets(module) -> bool:
+    """Whether a residual-read loop's first pass records its sub-blocks' offsets: where a later evaluation
+    reads them, or a caller collects the walk's ends (`REFINEMENT`); a call of one pass forms none."""
+    collecting = (answers_refined(module.loop) and module.is_mutable_collection(REFINEMENT)
+                  and not module.is_initializing())
+    reads = residual_reads(module.loop)
+    return module.loop.steps > 1 or collecting or (reads is not None and reads.core_read)
+
+
+def first_pass_runs(module, reads: ResidualReads, span: tuple[int, int], *, train: bool,
+                    decode: bool) -> tuple[tuple[tuple[int, int], ...], bool] | None:
+    """How a residual-read loop's first pass groups `span`: None when it forms no offsets (`forms_offsets`,
+    plain `module.stack`), else `(runs, scan_sub_block)` from `sub_block_runs` and
+    `grouped and reads.block_size > 1`."""
+    if not forms_offsets(module):
+        return None
+    grouped = grouped_pass(module, train, decode)
+    return sub_block_runs(module, reads, span, grouped=grouped), grouped and reads.block_size > 1
 
 
 def grouped_pass(module, train: bool, decode: bool) -> bool:

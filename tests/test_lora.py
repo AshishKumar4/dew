@@ -1915,7 +1915,8 @@ def test_adapted_gated_experts_sm103_preserves_fusion_and_combine():
         assert (slots, width) not in g_adds and (slots, width) not in g_muls
         assert (slots, hidden) not in g_adds
         g_calls, _ = _compiled_rime_calls(g_low.compile())
-        assert sum(1 for s, aliased in g_calls if s == (slots, hidden) and aliased) == 2, g_calls
+        assert sum(1 for s, aliased in g_calls if s == (slots, hidden) and aliased) == 1, g_calls
+        assert sum(1 for s, _ in g_calls if s == ((slots, hidden), (slots, hidden))) == 2, g_calls
 
         # 3. k == 1 (expert_groups=1) lowers LoRA to dense rime.gemm, factoring Gathered & Combined onto T,
         #    aliases gate/up B (`bf16`), fuses wide f32 base combine into down B's bf16 store, and keeps
@@ -1931,7 +1932,8 @@ def test_adapted_gated_experts_sm103_preserves_fusion_and_combine():
                     and op[2][1] in (rank, 2 * rank)], d_rime
         assert (slots, width) not in d_adds and (slots, hidden) not in d_adds
         d_calls, _ = _compiled_rime_calls(d_low.compile())
-        assert sum(1 for s, aliased in d_calls if s == (slots, hidden) and aliased) == 2, d_calls
+        assert sum(1 for s, aliased in d_calls if s == (slots, hidden) and aliased) == 1, d_calls
+        assert sum(1 for s, _ in d_calls if s == ((slots, hidden), (slots, hidden))) == 2, d_calls
         assert (tokens, width) in dense_outs and any(s == (tokens, width) for s, _ in d_calls), d_calls
         d_bwd = lowered_for(
             jax.grad(lambda v, t: jnp.sum(jnp.asarray(one_ad.model.apply(v, t), jnp.float32))),

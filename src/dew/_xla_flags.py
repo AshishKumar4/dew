@@ -64,6 +64,18 @@ def without(flags: str, *names: str) -> str:
     return _joined([(name, span) for name, span in spans(flags) if name not in names])
 
 
+def without_first(flags: str, name: str, expected: str) -> tuple[str, bool]:
+    """`flags` with the first occurrence of `--<name>` removed iff its value equals `expected` (leaving any
+    later caller-appended occurrences in order), plus whether an occurrence was removed."""
+    spanned = spans(flags)
+    flag_name = f"--{name}"
+    first = next((i for i, (fn, _) in enumerate(spanned) if fn == flag_name), None)
+    if first is None or value(flag_name, spanned[first][1]) != expected:
+        return flags, False
+    spanned.pop(first)
+    return _joined(spanned), True
+
+
 def appended(inherited: str, added: str, dropping: Callable[[str], bool] | None = None) -> str:
     """`inherited` flags with `added` after them, every flag of both kept in its order, as XLA reads a flag
     given twice (its last value; a list flag's occurrences amending one another in turn), so XLA reads them;

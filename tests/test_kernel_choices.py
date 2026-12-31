@@ -401,20 +401,46 @@ def test_an_assumption_that_rimes_plugin_compiles_lowers_none_of_xlas_kernel_lan
     import jax.numpy as jnp
 
     from dew.nn import attention
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import compiling, mx_quantize, recurrence_chunk, restarts, routed
     from dew.nn.programs import own_preset
 
     with generation.assumed("sm100"):
         assert generation.xla_lowers() and generation.lowering_platform() == "cuda"
         assert generation.lowering_capability() == (10, 0)
+        assert generation.rime_at_least(8, 9) and generation.cuda_at_least(8, 9)
         assert compiling.args_target_gpu(()) is True
     with generation.assumed("sm100", rime=True):
         assert not generation.xla_lowers() and generation.lowering_platform() == "rime_cuda"
         assert generation.lowering_capability() is None and generation.rime_capability() == (10, 0)
+        assert generation.rime_at_least(8, 9) and not generation.cuda_at_least(8, 9)
         assert compiling.args_target_gpu(()) is False
+        assert mx_quantize.launched(mx_quantize.QUANTIZE, jax.ShapeDtypeStruct((128, 128), jnp.bfloat16),
+                                    transpose=False, tiled=False)
+        with jax.default_matmul_precision("highest"):
+            fp32_case = recurrence_chunk.PortCase(
+                varying=False, dtype=jnp.dtype(jnp.float32), key_width=64, heads=(4, 4, 64))
+            assert not recurrence_chunk._port_precision(fp32_case)
+        assert routed.routed_kernel(
+            jax.ShapeDtypeStruct((64, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((32, 4), jnp.int32),
+            jax.ShapeDtypeStruct((32, 4), jnp.float32),
+            output=jnp.bfloat16,
+        ) == "rime"
 
+    assert "rime_cuda" not in restarts.XLA_GPU_PLATFORMS
     monkeypatch.setattr(jax, "default_backend", lambda: "rime_cuda")
     assert attention._jax_nn_algorithm(jnp.float16, None) == own_preset(jnp.float16)
+    rime_b300 = generation.compile_only_gpus("sm103", 1, platform="rime_cuda")[0]
+    rime_h100 = generation.compile_only_gpus("sm90", 1, platform="rime_cuda")[0]
+
+    class PeerGpu:
+        id = 1
+        process_index = 1
+        device_kind = rime_h100.device_kind
+
+    monkeypatch.setattr(jax, "devices", lambda *a, **k: [rime_b300, PeerGpu()])
+    with jax.default_device(rime_b300), pytest.raises(ValueError):
+        generation.gpu_target()
 
 
 def test_a_kernels_price_states_the_compiler_its_branch_lowers_for(monkeypatch):

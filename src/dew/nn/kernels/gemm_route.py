@@ -6,6 +6,7 @@ machinery (row 5556)."""
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import functools
 import math
@@ -589,6 +590,10 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
 
     def apart(lhs, sizes, table, *cotangents):
+        if (len(cotangents) >= 2 and not dense and table is not None and not interpret_on_cpu
+                and jnp.dtype(lhs.dtype) == jnp.dtype(first.dtype)
+                and (pre := grouped_matmul.gather_for_tgmm(lhs, table)) is not None):
+            lhs, table = pre, None
         tables = None if table is None else (table, None)
         return tuple(_gemm_t(lhs, each, None if dense else sizes, None, (), (), out_dtype=out_dtype,
                              precision=precision, interpret_on_cpu=interpret_on_cpu, gather=tables,
@@ -638,3 +643,241 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
         Statement("test_a_paired_products_kernel_gradients_hold_every_order", meaning=apart),
         Realization(dispatched, launch=True, pulled=_pulled_by(apart)))
     return differentiable(lhs, sizes, table, *cotangents)
+
+
+def _joined_contraction_axes(
+    d_placed: jax.sharding.NamedSharding | None, m_placed: jax.sharding.NamedSharding | None,
+    m_ndim: int, mat_k_axis: int, first, group_sizes,
+) -> tuple[str, ...] | None:
+    """Matching Explicit axes splitting the contracted axis of `d` and `m` (empty when unsharded, None when
+    mismatched or incompatible with local joining inside `shard_map`)."""
+    from dew.mesh import explicit_placement, mesh_axes
+    from dew.nn.sharding import spec_partitions
+
+    d_parts = None if d_placed is None else spec_partitions(d_placed.spec, 2)
+    m_parts = None if m_placed is None else spec_partitions(m_placed.spec, m_ndim)
+    if first is not None and m_parts is not None and m_parts[0] is not None:
+        return None
+    d_k = () if d_parts is None else mesh_axes(d_parts[1])
+    m_k = () if m_parts is None else mesh_axes(m_parts[mat_k_axis])
+    if d_k != m_k:
+        return None
+    if not d_k:
+        return ()
+    assert d_placed is not None and m_placed is not None and d_parts is not None and m_parts is not None
+    if (d_placed.mesh != m_placed.mesh or d_placed.spec.reduced or d_placed.spec.unreduced
+            or m_placed.spec.reduced or m_placed.spec.unreduced):
+        return None
+    k_set = frozenset(d_k)
+    if not k_set.isdisjoint(mesh_axes(d_parts[0])):
+        return None
+    k_idx = m_ndim + mat_k_axis if mat_k_axis < 0 else mat_k_axis
+    if any(not k_set.isdisjoint(mesh_axes(p)) for i, p in enumerate(m_parts) if i != k_idx):
+        return None
+    if (group_sizes is not None and (sz_p := explicit_placement(jax.typeof(group_sizes))) is not None
+            and not k_set.isdisjoint(mesh_axes(spec_partitions(sz_p.spec, 1)[0]))):
+        return None
+    return d_k
+
+
+def _manual_k_mesh(mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh, k_set: frozenset[str]
+                   ) -> jax.sharding.AbstractMesh:
+    """Abstract mesh identical to `mesh` with `k_set` marked Manual for local route probing."""
+    axis_types = tuple(jax.sharding.AxisType.Manual if a in k_set else t
+                       for a, t in zip(mesh.axis_names, mesh.axis_types, strict=True))
+    return jax.sharding.AbstractMesh(mesh.axis_sizes, mesh.axis_names, axis_types=axis_types,
+                                     abstract_device=mesh.abstract_mesh.abstract_device)
+
+
+def _joined_local_plan(
+    d0: jax.Array, m0: jax.Array, d_placed: jax.sharding.NamedSharding | None,
+    m_placed: jax.sharding.NamedSharding | None, k_axes: tuple[str, ...], group_sizes,
+    joined_m_shape: list[int], total_k: int, groups: int, mat_k_axis: int, mat_n_axis: int,
+    compute: jnp.dtype, stored: jnp.dtype, wide: jnp.dtype, unreduced: frozenset[str],
+    options: dict,
+) -> tuple:
+    """Build per-device probe shapes, byte dimensions, and contraction-axis reduction plan for
+    `joined_input_cotangent`."""
+    from dew.mesh import kept_axes
+    from dew.nn.contracted import kept_partial
+    from dew.nn.kernels.projections import device_rows as rows_held, rows_split
+    from dew.nn.sharding import spec_partitions
+
+    rows, out_cols, first = d0.shape[0], m0.shape[mat_n_axis], options['first']
+    if not k_axes:
+        d_sds = jax.ShapeDtypeStruct((rows, total_k), compute, sharding=d_placed)
+        m_sds = jax.ShapeDtypeStruct(tuple(joined_m_shape), compute, sharding=m_placed)
+        whole = launched_whole(d0, m0, group_sizes, (), (), None, first, None, None, ())
+        split0 = None if whole else rows_split(d0)
+        local_rows = rows if split0 is None else rows_held(d0, split0).shape[0]
+        return (d0, m0, d_sds, m_sds, group_sizes, None, stored,
+                local_rows, out_cols, groups, total_k, contextlib.nullcontext())
+    assert d_placed is not None and m_placed is not None
+    mesh, k_set = d_placed.mesh, frozenset(k_axes)
+    k_shards = math.prod(mesh.shape[a] for a in k_axes)
+    manual_mesh = _manual_k_mesh(mesh, k_set)
+    d_local_spec = kept_axes(d_placed.spec, lambda a: a not in k_set)
+    m_local_spec = kept_axes(m_placed.spec, lambda a: a not in k_set)
+    d_local_sh = jax.sharding.NamedSharding(manual_mesh, d_local_spec)
+    m_local_sh = jax.sharding.NamedSharding(manual_mesh, m_local_spec)
+    m0_local_shape = list(m0.shape)
+    m0_local_shape[mat_k_axis] //= k_shards
+    mj_local_shape = list(joined_m_shape)
+    mj_local_shape[mat_k_axis] = total_k // k_shards
+    d0_probe = jax.ShapeDtypeStruct((rows, d0.shape[1] // k_shards), compute, sharding=d_local_sh)
+    m0_probe = jax.ShapeDtypeStruct(tuple(m0_local_shape), compute, sharding=m_local_sh)
+    d_sds = jax.ShapeDtypeStruct((rows, total_k // k_shards), compute, sharding=d_local_sh)
+    m_sds = jax.ShapeDtypeStruct(tuple(mj_local_shape), compute, sharding=m_local_sh)
+    sz_probe = (None if group_sizes is None else jax.ShapeDtypeStruct(
+        group_sizes.shape, group_sizes.dtype,
+        sharding=jax.sharding.NamedSharding(manual_mesh, jax.sharding.PartitionSpec())))
+    out_free = jax.sharding.PartitionSpec(
+        spec_partitions(d_local_spec, 2)[0], spec_partitions(m_local_spec, m0.ndim)[mat_n_axis])
+    out_sharding = jax.sharding.NamedSharding(mesh, out_free)
+    kept_u = kept_partial(unreduced, k_axes, out_sharding)
+    local_out_dtype = wide if any(axis not in kept_u for axis in k_axes) else stored
+    local_rows = d_local_sh.shard_shape(d0_probe.shape)[0]
+    m_shard = m_local_sh.shard_shape(tuple(m0_local_shape))
+    local_groups = (1 if options['dense'] or group_sizes is None
+                    else (groups if first is not None else m_shard[0]))
+    return (d0_probe, m0_probe, d_sds, m_sds, sz_probe, out_sharding, local_out_dtype,
+            local_rows, m_shard[mat_n_axis], local_groups, total_k // k_shards,
+            jax.sharding.use_abstract_mesh(manual_mesh))
+
+
+def _joined_route_choice(
+    d0_probe, m0_probe, d_sds, m_sds, sz_probe, first, operand_dtype, wide, local_out_dtype,
+    prior_bytes: int, concat_bytes: int, can_k_part: bool, options: dict, joined_options: dict, probe_ctx,
+) -> tuple[Callable | None, bool]:
+    """Select `(kp_launch, can_concat)` for `joined_input_cotangent`: return `(None, False)` with zero
+    probes when neither concatenation nor `k_parts=2` is eligible; otherwise check the separate route once,
+    carry its quote directly to compete against `k_parts=2`, and gate concatenation on traffic parity."""
+    from dew.nn.kernels.gemm import _local_rime_row_programs
+    from dew.nn.kernels.projections import rows_split
+
+    concat_fits = concat_bytes < prior_bytes
+    if not concat_fits and not can_k_part:
+        return None, False
+
+    def route_of(lhs_arg, rhs_arg, out_dtype, first_arg, opts, *, need_quote: bool = False
+                 ) -> tuple[str, selection.Refusal | None, float | None]:
+        w = launched_whole(lhs_arg, rhs_arg, sz_probe, (), (), None, first_arg, None, None, ())
+        sp = None if w else rows_split(lhs_arg)
+        if sp is not None and _local_rime_row_programs(
+                sp, lhs_arg, rhs_arg, sz_probe, None, (), (), None, (), (), (out_dtype,), first_arg,
+                several=False, transpose_rhs=opts['transpose_rhs'], precision=opts['precision'],
+                dense=opts['dense'], summed_as=(operand_dtype,), stages=(),
+                derived=opts['derived']) is not None:
+            return grouped_matmul.RIME.name, None, None
+        case = _case(lhs_arg, rhs_arg, sz_probe, (None, (), (), (out_dtype,)), (operand_dtype,), opts)
+        route = selection.decided(grouped_matmul.GROUPED, case)
+        secs = (case.rime.quote.seconds
+                if (need_quote and route.kernel == grouped_matmul.RIME.name
+                    and isinstance(case.rime, grouped_matmul.RimeLaunch)) else None)
+        return route.kernel, route.refusal, secs
+
+    with probe_ctx, _cache.trial():
+        sep_kernel, sep_refusal, sep_s = route_of(
+            d0_probe, m0_probe, wide, first, options, need_quote=can_k_part)
+        can_concat = False
+        if concat_fits:
+            join_kernel, join_refusal, _ = route_of(d_sds, m_sds, local_out_dtype, None, joined_options)
+            can_concat = join_kernel == sep_kernel and not (sep_refusal is None and join_refusal is not None)
+        kp_launch: Callable | None = None
+        if can_k_part and sep_kernel == grouped_matmul.RIME.name and sep_s is not None:
+            planned = grouped_matmul.k_parted_plan(
+                d0_probe, m0_probe, d0_probe, m0_probe, sz_probe, out_dtype=local_out_dtype, first=first,
+                precision=options['precision'])
+            if (planned is not None and planned.quote.seconds is not None
+                    and planned.quote.seconds <= 2.0 * sep_s):
+                kp_launch = planned.launch
+    return kp_launch, can_concat
+
+
+def joined_input_cotangent(
+    reached: list[tuple[jax.Array, jax.Array]], group_sizes, compute: jnp.dtype, operand_dtype: jnp.dtype,
+    stored: jnp.dtype, wide: jnp.dtype, unreduced: frozenset[str], options: dict,
+) -> jax.Array | None:
+    """Sum `reached`'s `d @ matrix` input gradients along a joined contraction axis in one `_gemm` when
+    concatenating `(d, matrix)` moves strictly fewer per-device bytes than materializing `(len(reached) - 1)`
+    wide prior intermediates and the joined launch preserves the separate product's placement and kernel.
+    Supports both unsharded contractions and Explicit contraction-axis sharding (e.g. Explicit TP, row 21621)
+    through `contracted.partial_contraction`, preserving requested `unreduced` axes and summing the rest once
+    in `wide` before rounding to `stored`."""
+    from dew.mesh import explicit_placement
+    from dew.nn import programs
+    from dew.nn.contracted import partial_contraction
+    from dew.nn.precision_values import effective_precision
+
+    if options['gather'] is not None:
+        return None
+    # Joining `[d_gate, d_up] @ [W_gate^T; W_up^T]` merges separate contractions' sums into one
+    # accumulation; decline when the declared dot algorithm accumulates narrower than `wide` (e.g.
+    # `F16_F16_F16`) or permits imprecise accumulation so regrouping cannot erase small terms.
+    algo = programs.dot_arithmetic(effective_precision(options['precision']), compute, compute)
+    if algo is not None and (algo.accumulation_bits < jnp.finfo(wide).bits or algo.imprecise):
+        return None
+    d0, m0 = reached[0]
+    mat_k_axis = -1 if options['transpose_rhs'] else -2
+    mat_n_axis = -2 if options['transpose_rhs'] else -1
+    if (d0.ndim != 2 or m0.ndim < 2 or d0.dtype != compute
+            or any(d.ndim != 2 or d.shape[0] != d0.shape[0] or d.dtype != compute for d, _ in reached)
+            or any(m.ndim != m0.ndim or m.shape[:-2] != m0.shape[:-2]
+                   or m.shape[mat_n_axis] != m0.shape[mat_n_axis] for _, m in reached)):
+        return None
+    d_placed = explicit_placement(jax.typeof(d0))
+    m_placed = explicit_placement(jax.typeof(m0))
+    if (any(explicit_placement(jax.typeof(d)) != d_placed for d, _ in reached)
+            or any(explicit_placement(jax.typeof(m)) != m_placed for _, m in reached)):
+        return None
+    first = options['first']
+    k_axes = _joined_contraction_axes(d_placed, m_placed, m0.ndim, mat_k_axis, first, group_sizes)
+    if k_axes is None:
+        return None
+    rows, out_cols = d0.shape[0], m0.shape[mat_n_axis]
+    total_k = sum(d.shape[1] for d, _ in reached)
+    groups = 1 if options['dense'] or group_sizes is None else group_sizes.shape[0]
+    if rows <= 0 or out_cols <= 0 or total_k <= 0:
+        return None
+    joined_m_shape = list(m0.shape)
+    joined_m_shape[mat_k_axis] = total_k
+    if first is not None:
+        joined_m_shape[0] = groups
+    joined_options = {**options, 'first': None}
+    (d0_probe, m0_probe, d_sds, m_sds, sz_probe, out_sharding, local_out_dtype,
+     local_rows, local_out_cols, local_groups, local_total_k, probe_ctx) = _joined_local_plan(
+        d0, m0, d_placed, m_placed, k_axes, group_sizes, joined_m_shape, total_k, groups,
+        mat_k_axis, mat_n_axis, compute, stored, wide, unreduced, options)
+    k_set = frozenset(k_axes)
+    prior_bytes = (len(reached) - 1) * 2 * local_rows * local_out_cols * wide.itemsize
+    concat_bytes = 2 * (local_rows + local_groups * local_out_cols) * local_total_k * compute.itemsize
+    can_k_part = (len(reached) == 2 and sz_probe is not None and options['transpose_rhs']
+                  and not options['dense'] and not options['interpret_on_cpu']
+                  and not (unreduced - k_set) and grouped_matmul.k_parts_eligible()
+                  and reached[1][0].shape == d0.shape and reached[1][1].shape == m0.shape)
+    kp_launch, can_concat = _joined_route_choice(
+        d0_probe, m0_probe, d_sds, m_sds, sz_probe, first, operand_dtype, wide, local_out_dtype,
+        prior_bytes, concat_bytes, can_k_part, options, joined_options, probe_ctx)
+    if kp_launch is None and not can_concat:
+        return None
+
+    def run_local(ds, ms, sz_local, first_local, out_dt, unred):
+        if kp_launch is not None:
+            return jnp.asarray(kp_launch(ds[0], ms[0], ds[1], ms[1], sz_local, first_local))
+        jd = jnp.concatenate(ds, axis=1)
+        sl = ([jax.lax.dynamic_slice_in_dim(m, first_local, groups, axis=0) for m in ms]
+              if first_local is not None else list(ms))
+        jm = jnp.concatenate(sl, axis=mat_k_axis)
+        return jnp.asarray(_gemm(
+            jd, jm, sz_local, None, (), (), None, (), (), (out_dt,), several=False,
+            summed_as=(operand_dtype,), unreduced=unred, **joined_options))
+
+    ds_all, ms_all = tuple(d for d, _ in reached), tuple(m for _, m in reached)
+    if k_axes:
+        assert out_sharding is not None
+        return partial_contraction(
+            lambda ds, ms, sz_local, first_local: run_local(
+                ds, ms, sz_local, first_local, local_out_dtype, unreduced - k_set),
+            (ds_all, ms_all, group_sizes, first),
+            summed=k_axes, out=out_sharding, requested=unreduced, always=True, reduced_dtype=stored)
+    return run_local(ds_all, ms_all, group_sizes, first, stored, unreduced)
