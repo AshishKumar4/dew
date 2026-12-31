@@ -319,22 +319,32 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
     """Run the pallas TPU flash kernel, with every mask but the documents as
     an additive bias.
 
-    A window and an explicit mask become one [B, H, Q, K] array of zeros and the
-    dtype's minimum; causality is a flag and packed documents its `segment_ids`,
+    A window and an explicit mask become one [B, H, Q, K] array of zeros and a
+    hidden logit; causality is a flag and packed documents its `segment_ids`,
     with splash's padding rule. That rectangle is what splash avoids, so only the
     calls `tpu_attention` names come here. 1/sqrt(d) goes onto the query and
     `sm_scale` stays 1, because the kernel adds `ab` before it multiplies by
     `sm_scale` (flash_attention.py:402-409), which would scale T5's bias too.
 
     The kernel walks whole blocks of queries and keys (`_flash_blocks`), so the call's
-    are padded to them, a padded key hidden by the minimum. `sinks`, a logit of no
+    are padded to them, a padded key hidden too. A hidden logit is half the room the
+    kernel's own mask value (`DEFAULT_MASK_VALUE`, which it adds to each logit it masks
+    by causality or the documents) leaves below float32's least: a logit hidden by both
+    stays finite, where the least plus the mask value overflowed to -inf, and a row whose
+    first key block was hidden whole by both (a padded query of a packed call, a document
+    whose first keys are invalid) took exp(-inf + inf) as its weights, NaN through every
+    key's gradient. `sinks`, a logit of no
     value a head (`[H]`) or a query and head (`[B, Q, H]`), are one more key of zero
     values past the call's, its logit the sink (the kernel differentiates `ab`, so
     its gradient is the column's); that key sits past every query, so causality and
     the documents join the mask there. A query that sees no key reads zeros, as
     every other path's does.
     """
-    from jax.experimental.pallas.ops.tpu.flash_attention import SegmentIds, flash_attention
+    from jax.experimental.pallas.ops.tpu.flash_attention import (
+        DEFAULT_MASK_VALUE,
+        SegmentIds,
+        flash_attention,
+    )
 
     heads = query.shape[-2]
     key = repeat_kv_heads(key, heads)
@@ -358,7 +368,7 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         query_ids, key_ids = document_ids(segment_ids)
         own = (query_ids[:, None, :, None] == key_ids[:, None, None, :]) & (query_ids[:, None, :, None] != 0)
         mask = own if mask is None else jnp.logical_and(mask, own)
-    hidden = jnp.finfo(q.dtype).min
+    hidden = (float(jnp.finfo(jnp.float32).min) - DEFAULT_MASK_VALUE) / 2
     if mask is not None:
         seated = jnp.broadcast_to(jnp.where(mask, 0, hidden).astype(q.dtype), rectangle)
         combined = seated if combined is None else combined + seated
