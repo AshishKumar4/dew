@@ -1429,7 +1429,7 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = (),
                         if name in side) for name in named}
     held.update(zip(widest, spec_partitions(laid_beside(
         None if found is None else found[0], [held[name] for name in widest], tuple(widest.values()),
-        tuple(RESIDUAL[("rows", "queries").index(name)] for name in widest)))))
+        tuple(RESIDUAL[("rows", "queries").index(name)] for name in widest))), strict=True))
     if not any(held.values()):
         return local(*_each_rows(jax.tree.unflatten(tree, leaves)), *whole)
 
