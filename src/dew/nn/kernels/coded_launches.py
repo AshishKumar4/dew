@@ -19,8 +19,8 @@ from dew._rime.hooks import Program
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import formats, generation, grouped_matmul, selection
 from dew.nn.kernels._gemm.hooks import Hooks
-from dew.nn.kernels.gemm import packed_declared
 from dew.nn.kernels.grouped_rows import as_groups, group_offsets
+from dew.nn.kernels.product import packed_declared
 from dew.nn.sharding import launched_whole
 
 type Bank = formats.NvFp4 | formats.MxFp8Bank

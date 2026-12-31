@@ -32,7 +32,7 @@ from dew.nn.fake_quant import (
     fp8_rows_fit_bf16,
 )
 from dew.nn.kernels import bits
-from dew.nn.kernels.product import SCALE_DEPTH
+from dew.nn.kernels.product import SCALE_DEPTH, packed_declared
 from dew.nn.precision import SumsNarrow, SumsWide, as_summed, asks_bf16, at_least_fp32, float32_dot_general
 
 if TYPE_CHECKING:
@@ -215,7 +215,7 @@ def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: ja
     passes the rows' rounding straight through, `x`'s own product in `x`'s dtype, and the bank, a checkpoint's
     codes, has none. Each is its own to run, whatever a quantization provider over other layers takes of the
     call (`unintercepted`); a rule over the bank's own layer its caller refuses (`dense.refuse_rule`). A
-    `precision` declaring another arithmetic (a dot algorithm stated, `gemm.packed_declared`) its selector
+    `precision` declaring another arithmetic (a dot algorithm stated, `product.packed_declared`) its selector
     resolves (`gemm.BLOCKWISE_FP8`), forward and back."""
     held = bank.admitted()
     # A bank read on the host holds NumPy arrays, which a loop over its steps cannot index.
@@ -346,7 +346,6 @@ def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Ar
 
 def _fp8_bank_tangent(out_dtype: jnp.dtype, precision: PrecisionLike, primals: tuple, tangents: tuple,
                       value: jax.Array) -> jax.Array:
-    from dew.nn.kernels import gemm
     from dew.nn.kernels.formats import Fp8Bank
     from dew.nn.kernels.xla_products import xla_ragged_dot
 
@@ -357,9 +356,9 @@ def _fp8_bank_tangent(out_dtype: jnp.dtype, precision: PrecisionLike, primals: t
     held = Fp8Bank(jax.lax.stop_gradient(codes), jax.lax.stop_gradient(scales))
     matrices = held.decoded(at_least_fp32(x.dtype))
     # Widened before they are read, so a token's routes add their cotangents wide and round once; under the
-    # product's declaration where it states another arithmetic than the codes' (`gemm.packed_declared`).
+    # product's declaration where it states another arithmetic than the codes' (`product.packed_declared`).
     moved = tangents[0].astype(matrices.dtype)
-    declared = gemm.packed_declared(precision, out_dtype) is not None
+    declared = packed_declared(precision, out_dtype) is not None
     return unintercepted(xla_ragged_dot)(moved if table is None else moved[table], matrices, group_sizes,
                                          precision=precision if declared else None,
                                          preferred_element_type=matrices.dtype).astype(value.dtype)

@@ -1240,6 +1240,11 @@ def test_a_coded_layer_declaring_a_dot_algorithm_computes_it(form):
         assert _rows_coded(graph) == 0
         said = [route.refusal.code for route in routes if route.refusal is not None]
         assert 'precision' in said, routes
+    if form == 'nvfp4':
+        # Its products' dots lie within their factored products (`gemm.nvfp4_product`), each its decoded
+        # bank's (`test_gemm_nvfp4`'s witness of their arithmetic).
+        assert {route.kernel for route in routes if route.choice == 'nvfp4'} == {'xla'}, routes
+        return
     dots = [each for each in equations(graph) if each.primitive.name in ('dot_general', 'ragged_dot_general')]
     stated = [each for each in dots if algorithm in jax.tree.leaves(each.params.get('precision'))]
     assert len(stated) >= 3, [each.params.get('precision') for each in dots]
