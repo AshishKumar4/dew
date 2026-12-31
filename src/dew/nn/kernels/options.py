@@ -1059,9 +1059,9 @@ class OuterProgram:
         # answered by a program whose facts are not held (another thread's, between JAX's cache taking it and
         # its trace returning) is no program a call takes.
         self._programs: weakref.WeakKeyDictionary[jax_core.Jaxpr, Facts] = weakref.WeakKeyDictionary()
-        # Its jits within another trace and under an eager transformation, one each (`_held_call`), which
-        # every layer calling it shares: one program, lowered once.
-        self._nested_jits: dict[Hashable, jax.stages.Wrapped] = {}
+        # Its jits within another trace and under an eager transformation, one for each answer of the facts
+        # their traces read, the latest first (`_held_call`), which every layer calling it shares.
+        self._nested_jits: dict[Hashable, tuple[jax.stages.Wrapped, ...]] = {}
         # The static positions and names as jit resolves them, the ones given and those it infers.
         numbers, names = arguments.get("static_argnums"), arguments.get("static_argnames")
         signature = api_util.fun_signature(function)
@@ -1071,8 +1071,7 @@ class OuterProgram:
         # Every compile, in flight or settled, by its call's key and the refusals it began under
         # (`_reserved`), its future answering with what it kept (`_Kept`), the least recently used first and
         # at most `CACHED` (`_bounded`).
-        self._compiles: collections.OrderedDict[tuple, Produced[_Kept | None]] = (
-            collections.OrderedDict())
+        self._compiles: collections.OrderedDict[tuple, Produced[_Kept | None]] = collections.OrderedDict()
         # What each call's key runs, read without the lock: a call of a signature compiled before costs its
         # key and a lookup (row 3326) and, where a refusal moved the registry since, the refusals its trace
         # read (`_holding`). Live and warmed calls share one reservation per abstract signature. Each
@@ -1204,10 +1203,8 @@ class OuterProgram:
     def _eager(self, ambient: Mapping[str, Option] | None = None) -> jax.stages.Wrapped:
         """A jit of it called under an eager transformation, which traces it where no trace of it can be read
         first, one program as its compiles'."""
-        if not ambient:
-            return jax.jit(_fresh(self.function), **self.arguments)
-        arguments = {**self.arguments, "compiler_options": merged(self.options, ambient)}
-        return jax.jit(_fresh(self.function), **arguments)
+        options = {"compiler_options": merged(self.options, ambient)} if ambient else {}
+        return jax.jit(_fresh(self.function), **{**self.arguments, **options})
 
     def _nested(self) -> jax.stages.Wrapped:
         """A jit of it within another trace, compiling under the enclosing program's options (JAX takes
@@ -1230,21 +1227,26 @@ class OuterProgram:
         return found
 
     def _held_call(self, mode: Hashable, made: Callable[[], jax.stages.Wrapped], args: tuple, kwargs: dict):
-        """Bind the exact nested trace whose facts held. Looking up the jit again could bind a
-        concurrent trace of another signature, or a stale program after a refusal."""
+        """Bind the exact nested trace whose facts held: the first of `mode`'s jits whose trace's facts answer
+        as they did, or a new one kept first (the most recent `JITS_HELD`), a fact answering as it did again
+        reusing its own. Looking up the jit again could bind a concurrent trace of another signature, or a
+        stale program after a refusal."""
         from dew.nn.sharding import link_context
 
+        def traced_by(jit: jax.stages.Wrapped) -> tuple[jax.stages.Traced, bool]:
+            traced, reads = _read_by(lambda: jit.trace(*args, **kwargs))
+            return traced, self._trace_facts(traced.jaxpr, reads) is not None
+
         mode = mode, link_context()
-        with interrupts_held(), self._compiling:
-            held = self._nested_jits.get(mode)
-            if held is None:
-                held = self._nested_jits[mode] = made()
-        traced, reads = _read_by(lambda: held.trace(*args, **kwargs))
-        if self._trace_facts(traced.jaxpr, reads) is None:
+        for jit in self._nested_jits.get(mode, ()):
+            traced, holds = traced_by(jit)
+            if holds:
+                break
+        else:
+            jit = made()
             with interrupts_held(), self._compiling:
-                if self._nested_jits.get(mode) is held:
-                    del self._nested_jits[mode]
-            return made()(*args, **kwargs)
+                self._nested_jits[mode] = (jit, *self._nested_jits.get(mode, ()))[:self.JITS_HELD]
+            traced, _ = traced_by(jit)
         _, dynamic, named = self._arguments(args, kwargs)
         return traced.call(*dynamic, **named)
 
@@ -1605,9 +1607,8 @@ class OuterProgram:
                 raise
             return outputs, pending, None
 
-    def _settle(self, reserved: tuple, pending: Produced[_Kept | None],
-                executable: jax.stages.Compiled, settled: _Accepted,
-                args: tuple, kwargs: dict, digest: str | None = None) -> _Kept:
+    def _settle(self, reserved: tuple, pending: Produced[_Kept | None], executable: jax.stages.Compiled,
+                settled: _Accepted, args: tuple, kwargs: dict, digest: str | None = None) -> _Kept:
         """Publish only under the refusal snapshot and facts of the lowering the compiler accepted.
         If its snapshot changed, tell waiters to resolve in their own context. Later calls replay
         the accepted trace's facts."""
@@ -1669,8 +1670,7 @@ class OuterProgram:
                 if kept.executable is executable:
                     kept.executable = replacement
 
-    def _released(self, key: tuple, pending: Produced[_Kept | None],
-                  failure: BaseException) -> None:
+    def _released(self, key: tuple, pending: Produced[_Kept | None], failure: BaseException) -> None:
         """Fail the compile reserved under `key` (`_reserved`: a call's key and the refusals it began under),
         the program keeping none; one settled (`_settle`, done) is committed, and left as it is."""
         with interrupts_held():

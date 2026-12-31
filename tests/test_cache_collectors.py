@@ -207,7 +207,8 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
     """A program reading a traced fact (`_facts.traced_fact`) under `options.collecting`, the fact reading
     `1`, then `True`, an equal value of another type, then each again (or tuples holding them): one executable
     for each type, each computing with its own fact's (an int32 and a bool; row 21717), and a fact answering
-    as it did reusing the one it made, collected or called."""
+    as it did reusing the one it made, collected, called or under an eager transformation, tracing none."""
+    import jax
     import jax.numpy as jnp
 
     from dew import _facts
@@ -215,6 +216,7 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
 
     first, other = answers
     state: list[object] = [first]
+    traces: list[object] = []
 
     @_facts.traced_fact
     def probe_fact():
@@ -222,15 +224,21 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
 
     @options.program
     def read(x):
+        traces.append(state[0])
         return x, jnp.asarray(probe_fact())
 
-    x_in = jnp.ones((2,), jnp.float32)
-    answered = []
-    with options.collecting() as collected:
+    def answered_by(call) -> None:
+        answered, traced = [], []
         for value in (first, other, first, other):
             state[0] = value
-            answered.append(str(read(x_in)[1].dtype))
-    assert answered == ["int32", "bool", "int32", "bool"], answered
+            answered.append(str(call(x_in)[1].dtype))
+            traced.append(len(traces))
+        # Each answer's first call traces its program; its second, answering as it did, traces none.
+        assert answered == ["int32", "bool", "int32", "bool"] and traced[1] == traced[3], (answered, traced)
+
+    x_in = jnp.ones((2,), jnp.float32)
+    with options.collecting() as collected:
+        answered_by(read)
     # One executable for each type, none compiled again as the fact answers as it did.
     assert len(collected) == 2 and len(collected.live) == 2, (collected, collected.live)
     assert [str(executable(x_in)[1].dtype) for executable in collected.values()] == ["int32", "bool"]
@@ -239,3 +247,4 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
         state[0] = value
         called.append(read.executable(x_in))
     assert called[2] is called[0] and called[3] is called[1] and called[1] is not called[0], called
+    answered_by(jax.vmap(read))
