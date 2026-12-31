@@ -15,7 +15,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 21281, 21282, 21284]
 - The kernel challenge's lessons in the templates. [5271]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 21224]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 19380, 19640, 19641, 19914, 19967, 20007, 20390, 20400, 20731, 20748, 20749, 20769, 21100, 21151, 21526, 21527, 21537, 21547, 21548, 21549, 21550, 21551, 21552, 21554, 21558, 21561, 21572, 21574, 21575, 21589, 21590]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 19380, 19640, 19641, 19914, 19967, 20007, 20390, 20400, 20731, 20748, 20749, 20769, 21100, 21151, 21526, 21527, 21537, 21547, 21548, 21549, 21550, 21551, 21552, 21554, 21572, 21574, 21575, 21589, 21590]
 - P0 findings. [16706, 20045, 20046, 20063, 20885]
 - The full November-December audit's findings, each fixed at its cause. [19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20728, 20732]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [20829]
@@ -40,7 +40,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Models and interop
 
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
-- Every model comparison on check 1. [2300, 5212, 21571]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
 - P1 findings. [21528, 21529]
@@ -82,6 +81,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Dory: the release qualified and its tests' oracles. [638]
 - Qwix's quantized convolution from its fork alone. [783]
 - The monograph's transformer pieces as configurations of the shared seams. [1404]
+- Every model comparison on check 1. [2300, 5212]
 - TFDS decoder identity, derived source preparation, cache close cancellation, conventional fields, prepared-dataset concatenation, and export/tokenizer contracts. [5778]
 
 ## Tutorials and docs
