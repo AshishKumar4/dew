@@ -1050,8 +1050,10 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
             if admitted is None:
                 return advanced, loss, aux, None
             kept = jax.tree.map(lambda new, old: jnp.where(admitted, new, old), advanced, state)
-            return kept, loss, aux, Committed.counted(
-                jnp.zeros((), jnp.bool_), jnp.asarray(0.0, jnp.float32), None, None, admitted=admitted)
+            # Its own update, committed where admitted, with its batch's tokens (`tokens`, the whole batch
+            # it reads, unsplit), stating no gradient norm (row 21525: it stated none committed, which a
+            # contest read as a window dropped and the run's counts as no commit).
+            return kept, loss, aux, Committed.counted(admitted, None, tokens, None, admitted=admitted)
 
         body = run
     body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh)

@@ -10,17 +10,23 @@ from pathlib import Path
 
 import flax.linen as nn
 import jax
+import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
+from affine_run import BATCH, FEATURES, Counting, Regression
 from model_support import attending
+from recording import RecordingTracker
 
 from dew.data import Loading, Memory
 from dew.data.dataset import Loader
 from dew.data.pipeline import DeviceStep, Pipeline
+from dew.distributed.batches import shard_batch
 from dew.inputs import Field, InputSpec
+from dew.objectives.base import Aux
 from dew.objectives.supervised import Supervised
 from dew.training import Trainer, TrainerAdvanced
+from dew.training.contest import commits_of, dropped
 from dew.training.observe import Observe
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +49,53 @@ key = trainer.key
 print(json.dumps({"built": built, "read": backend_open()}))
 """
 """A fresh process that builds a trainer from a seed, then reads its key."""
+
+
+class _EvenAdmitted(Regression):
+    """`Regression` admitting only the batches whose rows say they are an even one (`Counting`'s `index`), a
+    check the step makes on each batch (`Objective.clocked_admission`)."""
+
+    @property
+    def clocked_admission(self):
+        return lambda batch, updates: batch["index"][0] % 2 == 0
+
+
+def _own_update(objective, optimizer):
+    """A custom step (`TrainerAdvanced.step`) whose every call is its own update, its loss its batch's
+    mean."""
+    del objective, optimizer
+
+    def step(state, batch):
+        stepped = state.replace(microstep=state.microstep + 1, updates=state.updates + 1)
+        return stepped, jnp.mean(batch["x"]), Aux({})
+    return step
+
+
+def test_a_custom_steps_admitted_call_commits_its_own_update_and_states_no_gradient_norm():
+    """A custom step (`TrainerAdvanced(step=)`) whose objective admits only its even batches: an admitted call
+    commits its own update and states no gradient norm, which a contest reads as no window dropped; a refused
+    one commits none, its state as it was; and a run of them logs no gradient norm (row 21525: every call
+    stated no commit, which a contest read as a window dropped and the run's counts as none)."""
+    tracker = RecordingTracker()
+    trainer = Trainer(_EvenAdmitted(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=None,
+                      tracker=tracker, advanced=TrainerAdvanced(step=_own_update))
+    rows = BATCH * jax.device_count()
+
+    def batch(position: int) -> dict:
+        x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
+        return shard_batch(trainer.device_mesh,
+                           {"x": x, "y": 2 * x[:, :2], "index": np.full((rows,), position)})
+
+    state = trainer.place()[0]
+    step, read = trainer.compile(state, batch(0)), []
+    for position in range(4):
+        state, *_, committed = step(state, batch(position))
+        read.append((int(committed.count), committed.norm, bool(committed.admitted),
+                     dropped(commits_of(committed))))
+    assert read == [(1, None, True, False), (0, None, False, True)] * 2 and int(state.updates) == 2, read
+    trainer.fit(Loader(lambda partition: Counting(rows), None, None, rows), steps=4, log_every=1)
+    logged = [scalars for _, scalars in tracker.scalars if "train/loss" in scalars]
+    assert logged and not any("train/grad_norm" in scalars for scalars in logged), logged
 
 
 def test_a_trainer_opens_no_backend_until_its_key_is_read():

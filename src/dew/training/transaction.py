@@ -127,12 +127,13 @@ class Committed:
     `norm` is optax.global_norm of the gradient passed to the optimizer, each
     leaf widened as it reads it, before its transforms such as clipping. Accumulation takes
     the pooled gradient at the window's commit, never each microbatch's
-    norm. `tokens` is the real tokens the commit's update trained on, the
+    norm; None where the step states none (a custom step's own update,
+    `TrainerAdvanced.step`). `tokens` is the real tokens the commit's update trained on, the
     window's accepted microbatches', as two uint32 words. Rejected attempts
     and partial windows contribute zero to all three; the loop sums them on
     device until its logging tick.
     """
-    norm: jax.Array
+    norm: jax.Array | None
     count: jax.Array
     tokens: jax.Array
     inspected: Summaries | None = None
@@ -161,7 +162,7 @@ class Committed:
     def counted(cls, applied, norm, tokens, inspected, **details) -> Committed:
         """Only an applied update contributes its norm, tokens and inspected values."""
         none = jnp.zeros((2,), jnp.uint32)
-        return cls(jnp.where(applied, norm, 0.), applied.astype(jnp.int32),
+        return cls(None if norm is None else jnp.where(applied, norm, 0.), applied.astype(jnp.int32),
                    none if tokens is None else jnp.where(applied, tokens, none),
                    stacked(inspected, applied), **details)
 
