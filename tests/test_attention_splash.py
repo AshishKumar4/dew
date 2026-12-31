@@ -141,15 +141,22 @@ HIDDEN_CALLS = {
 def test_the_flash_fallback_hides_what_its_mask_or_bias_hides_and_stays_finite(call, dtype):
     """Rows 20942/20943: the flash fallback, interpreted off a TPU, where a whole first key block is hidden
     (by the kernel's documents and the wrapper's padding, by a mask and a bias at the dtype's least together,
-    or by a bias at -inf alone) is finite through every gradient; a query left no key reads zeros, and its
-    cotangent reaches no key's gradient."""
+    or by a bias at -inf alone) is finite through every gradient, taken outside a jit given the call's ids and
+    validity; a query left no key reads zeros, and its cotangent reaches no key's gradient."""
     length = 300
     structure, bias, empty = HIDDEN_CALLS[call](dtype, length)
     operands = qkv((1, length, 4, 128), dtype, seed=3)
     cotangent = jax.random.normal(jax.random.key(4), (1, length, 4, 128), dtype)
 
+    # The call jitted with its ids and validity as its arguments, its gradient taken outside the jit: the
+    # flash fallback's forward is staged past the jit's trace.
+    flags = {name: given for name, given in structure.items() if isinstance(given, bool)}
+    jitted = jax.jit(lambda query, key, value, arrays: scaled_dot_product_attention(
+        query, key, value, implementation="tpu", bias=bias, **flags, **arrays))
+    arrays = {name: jnp.asarray(given) for name, given in structure.items() if name not in flags}
+
     def run(query, key, value):
-        return scaled_dot_product_attention(query, key, value, implementation="tpu", bias=bias, **structure)
+        return jitted(query, key, value, arrays)
 
     out, pull = jax.vjp(run, *operands)
     grads, alone = pull(cotangent), pull(cotangent.at[:, :empty].set(0))

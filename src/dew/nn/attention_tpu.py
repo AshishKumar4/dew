@@ -411,8 +411,9 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         # A padded key is no query's document (-1); a padded query's row is cut.
         segments = SegmentIds(jnp.pad(query_ids, ((0, 0), (0, padded_q - queries))),
                               jnp.pad(key_ids, ((0, 0), (0, padded_k - keys)), constant_values=-1))
-    run = functools.partial(flash_attention, segment_ids=segments, causal=causal and not folded)
-    flashed = _interpreted_flash(run, q, k, v, combined) if interpret else run(q, k, v, combined)
+    run = functools.partial(flash_attention, causal=causal and not folded)
+    flashed = (_interpreted_flash(run, q, k, v, combined, segments) if interpret
+               else run(q, k, v, combined, segments))
     out = jnp.moveaxis(flashed[:, :, :queries], -3, -2)
     if mask is None:
         return out
@@ -427,26 +428,38 @@ def _interpreted() -> jax_config.UserContext:
     return jax_config.UserContext(jax_config.pallas_tpu_interpret_mode_context_manager, new_value=True)
 
 
-def _interpreted_flash(run: Callable, q, k, v, ab):
-    """`run(q, k, v, ab)`, upstream's flash kernel (its documents and causality bound), interpreted off a TPU
+def _interpreted_flash(run: Callable, q, k, v, ab, segments):
+    """`run(q, k, v, ab, segments)`, upstream's flash kernel (its causality bound), interpreted off a TPU
     forward and backward (`_interpreted`): its backward's `pallas_call`s are formed where its pullback is
-    traced, past any scope around its forward, so a reverse law of its own (its forward's pullback the
-    residual) runs each part within one."""
+    traced, past any scope around its forward, so a reverse law of its own (its forward's pullback over the
+    differentiable operands the residual) runs each part within one. Every array is an operand, the
+    documents' ids too (no cotangent of theirs), so a forward staged past the trace that made them (a
+    gradient taken outside a jit) closes over none of that trace's values."""
+    from jax.experimental.pallas.ops.tpu.flash_attention import SegmentIds
+
+    biased = ab is not None
+    ids = () if segments is None else (segments.q, segments.kv)
+
+    def call(q, k, v, *rest):
+        return run(q, k, v, rest[0] if biased else None,
+                   SegmentIds(*rest[biased:]) if rest[biased:] else None)
+
     def primal(*operands):
         with _interpreted():
-            return run(*operands)
+            return call(*operands)
 
     def forward(*operands):
+        differentiable, held = operands[:3 + biased], operands[3 + biased:]
         with _interpreted():
-            return jax.vjp(run, *operands)
+            return jax.vjp(lambda *moving: call(*moving, *held), *differentiable)
 
     def backward(pull, cotangent):
         with _interpreted():
-            return pull(cotangent)
+            return (*pull(cotangent), *(None,) * len(ids))
 
     flashed = bind(Statement("test_the_tpu_flash_fallback_holds_its_reverse_orders",
                              law=Reverse(forward, backward)), Realization(primal, kind=KernelGlue()))
-    return flashed(q, k, v, *(() if ab is None else (ab,)))
+    return flashed(q, k, v, *((ab,) if biased else ()), *ids)
 
 
 def _kernel_masked(segment_ids, causal: bool, queries: int, keys: int) -> jax.Array | None:
