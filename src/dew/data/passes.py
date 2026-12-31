@@ -283,14 +283,16 @@ class Drawn(pygrain.IterDataset):
 def drawn_native(rows: pygrain.MapDataset | pygrain.IterDataset,
                  function: Callable[[pygrain.MapDataset | pygrain.IterDataset],
                                     pygrain.MapDataset | pygrain.IterDataset],
-                 seed: int, *, counts: bool) -> pygrain.MapDataset | pygrain.IterDataset:
-    """`function`, a program's Grain step, of `rows` seeded `seed`: where its draws over a stream count on
-    past a pass (`counts`, `dew.data.plan.NATIVE_DRAWS`; row 21676), its input marked where its datasets end
-    (`DRAWN_INPUT`) and the stream it makes marked for every random map's draws among them
-    (`COUNTS_NATIVE_DRAWS`)."""
-    given = Drawn(rows, DRAWN_INPUT) if counts and isinstance(rows, pygrain.IterDataset) else rows
+                 seed: int, *, counts: Callable[[], bool]) -> pygrain.MapDataset | pygrain.IterDataset:
+    """`function`, a program's Grain step, of `rows` seeded `seed`, the stream it makes, whether it reads one
+    or makes one of indexed rows (`to_iter_dataset`), marked for every random map's draws among its datasets
+    (`COUNTS_NATIVE_DRAWS`) where those count on past a pass (`counts`, which names the rule,
+    `dew.data.plan.NATIVE_DRAWS`; row 21676), and a stream it reads marked where its datasets end
+    (`DRAWN_INPUT`); indexed rows hold no draws' count to end (the review of row 21676's fix: a step making
+    its stream of indexed rows was counted nowhere)."""
+    given = Drawn(rows, DRAWN_INPUT) if isinstance(rows, pygrain.IterDataset) and counts() else rows
     made = function(given.seed(seed))
-    return Drawn(made, COUNTS_NATIVE_DRAWS) if counts and isinstance(made, pygrain.IterDataset) else made
+    return Drawn(made, COUNTS_NATIVE_DRAWS) if isinstance(made, pygrain.IterDataset) and counts() else made
 
 
 class DrawnIterator(pygrain.DatasetIterator):

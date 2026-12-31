@@ -929,15 +929,27 @@ def test_a_written_repeat_of_a_stream_draws_each_pass_anew_as_the_reads_own_repe
             assert _drawn_rows(itertools.islice(resumed, 5)) == streamed[1:], written
 
 
-def test_a_written_repeat_of_a_programs_grain_step_draws_each_pass_anew_and_resumes_on():
+def _streamed_draws(rows):
+    """A stream's rows given a draw each, under a `map`."""
+    return rows.random_map(_drawn).map(dict)
+
+
+def _indexed_draws(rows):
+    """Indexed rows made a stream (`to_iter_dataset`), given a draw each, under a `map`."""
+    return rows.to_iter_dataset().random_map(_drawn).map(dict)
+
+
+@pytest.mark.parametrize("mode, step", [("streamed", _streamed_draws), ("indexed", _indexed_draws)],
+                         ids=["stream", "indexed"])
+def test_a_written_repeat_of_a_programs_grain_step_draws_each_pass_anew_and_resumes_on(mode, step):
     """Two rows a program's own Grain step gives a draw each, deeper than the last dataset it makes (Grain's
-    `random_map`, then a `map`), repeated as written and read as a stream: each pass draws anew, and the read
-    restored to a position it saved in its first pass reads on through the next as though it never stopped
-    (row 21676: the step's draws were counted nowhere past a pass, and each pass replayed the first's)."""
+    `random_map`, then a `map`), over a stream it reads or one it makes of indexed rows, repeated as written:
+    each pass draws anew, and the read restored to a position it saved in its first pass reads on through the
+    next as though it never stopped (row 21676: the step's draws were counted nowhere past a pass, and each
+    pass replayed the first's; its review: so they were where the step made its stream of indexed rows)."""
     rows = Memory([{"i": np.int64(index)} for index in range(2)])
-    drawn = rows.grain(lambda read: read.random_map(_drawn).map(dict), identity="drawn-grain@1")
-    chain = drawn.repeat().batch(1)
-    data = compile(chain, read="streamed", seed=0, loading=READ)
+    chain = rows.grain(step, identity=f"drawn-grain-{mode}@1").repeat().batch(1)
+    data = compile(chain, read=mode, seed=0, loading=READ)
     with positioned(data.train) as stream:
         read = _drawn_rows(itertools.islice(stream, 6))
     assert read[2:4] != read[:2] and read[4:6] != read[2:4], read
