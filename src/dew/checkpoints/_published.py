@@ -70,6 +70,14 @@ def published_for(directory: str, step: int) -> Mapping[str, object] | None:
     return _read(_path(directory, step))
 
 
+def published_beside(checkpoints: Checkpoints, step: int) -> Mapping[str, object] | None:
+    """The scores published for `step` beside the run's persistent steps (`published_for`); none read for the
+    step a resume chose from the local tier as the persistent one's listing failed, every process alike
+    (`Selected.apart`), which resumes as its local save recorded it (row 21743: the read of the tier its
+    storage failed ended the local resume row 21711 made)."""
+    return None if step == checkpoints._apart else published_for(checkpoints.directory, step)
+
+
 def published_records(checkpoints: Checkpoints, steps: Iterable[int], *, opened: bool = True
                       ) -> dict[int, tuple[dict, dict]]:
     """The metrics and custom metadata of each of `steps` that has committed, as its save recorded them

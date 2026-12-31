@@ -54,6 +54,7 @@ from test_multiprocess import (
 
 from dew.checkpoints import Checkpoints, Keep, _step_records
 from dew.checkpoints._local import ASIDE
+from dew.checkpoints._published import SCORES
 from dew.checkpoints._room import MARGIN, need
 from dew.checkpoints._step_records import selecting, step_header
 from dew.config import RunConfig, TrainerConfig
@@ -1133,11 +1134,13 @@ def test_a_runs_last_save_waiting_through_a_storm_of_sigusr1_lands_once_its_stor
 @pytest.mark.parametrize("resume", ["auto", "never", "never_beside"])
 def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_step_or_starts_afresh(
         tmp_path, monkeypatch, resume):
-    """A run whose persistent checkpoints' listing fails with an I/O error as it starts: resuming ("auto"), it
-    resumes the step its local tier holds, said; started afresh ("never"), it lists nothing to choose a step
-    and trains from its first, the directory's failure said, and is refused where its local tier holds a step
-    (row 21711: the listing's failure ended the run, a valid local save beside it, or one that resumes none;
-    its review: a fresh run trained beside the local step the failed listing hid)."""
+    """A run whose persistent checkpoints' listing fails with an I/O error as it starts, and every read of the
+    scores published beside them: resuming ("auto"), it resumes the step its local tier holds as that save
+    recorded it, said; started afresh ("never"), it lists nothing to choose a step and trains from its first,
+    the directory's failure said, and is refused where its local tier holds a step (row 21711: the listing's
+    failure ended the run, a valid local save beside it, or one that resumes none; its review: a fresh run
+    trained beside the local step the failed listing hid; row 21743: the resume read the step's published
+    scores from the failed tier, which ended it)."""
     directory, local = str(tmp_path / "run"), str(tmp_path / "local")
 
     def trainer(tracker=None):
@@ -1157,7 +1160,16 @@ def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_ste
             raise OSError(errno.EIO, f"Input/output error listing {root}")
         return find_all(name_format, root)
 
+    paths = type(epath.Path(directory))
+    read = paths.read_text
+
+    def reading(path, *given, **asked):
+        if Path(str(path)).parent == Path(directory) / SCORES:
+            raise OSError(errno.EIO, f"Input/output error reading {path}")
+        return read(path, *given, **asked)
+
     monkeypatch.setattr(names, "find_all", listed)
+    monkeypatch.setattr(paths, "read_text", reading)
     if resume == "never_beside":
         with pytest.raises(ValueError):
             trainer().fit(data, steps=4, checkpoint_every=2, resume="never")

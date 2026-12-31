@@ -77,6 +77,9 @@ class Selected:
     local: int | None
     custom: Mapping[str, object]
     legacy_commit: int | None = None
+    apart: bool = False
+    """Whether the step is the local tier's, chosen as some process failed to list the persistent tier
+    (`_newest_agreed`), which every process agrees."""
 
     @classmethod
     def of(cls, checkpoints: Checkpoints, prepared: Selected | None = None, *, fresh: bool = False
@@ -85,9 +88,10 @@ class Selected:
         touching the run record or the data, even if a newer step exists beside it. A run started afresh
         (`fresh`, `resume="never"`) chooses none, listing nothing (row 21711)."""
         alone = pool_size() == 1
+        apart = prepared is not None and prepared.apart
         if prepared is None or prepared.step is None:
             local = checkpoints._local_latest()
-            step = None if fresh else _newest_agreed(checkpoints, local, alone=alone)
+            step, apart = (None, False) if fresh else _newest_agreed(checkpoints, local, alone=alone)
             if prepared is not None and step is not None:
                 raise ValueError(f"a checkpoint appeared in {checkpoints.directory} after preparation")
             if step is None:
@@ -107,7 +111,7 @@ class Selected:
             if prepared is not None and (prepared.custom.get("save") != identity or (
                     identity is None and (stamp is None or stamp != prepared.legacy_commit))):
                 raise ValueError(f"checkpoint {step} in {checkpoints.directory} was replaced during resume")
-            return cls(step, local, custom, stamp)
+            return cls(step, local, custom, stamp, apart)
 
         if alone:
             return metadata()
@@ -121,7 +125,7 @@ class Selected:
 
             custom = checkpoints._from_holder(recovery.holders, held)
             if selected is None:
-                selected = cls(step, local, record(custom, "local checkpoint"))
+                selected = cls(step, local, record(custom, "local checkpoint"), apart=apart)
         assert selected is not None
         agreed_same("checkpoint generation", lambda: selected.custom.get("save"))
         return selected
@@ -151,13 +155,13 @@ def any_step(checkpoints: Checkpoints) -> int | None:
         return local
 
 
-def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) -> int | None:
+def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) -> tuple[int | None, bool]:
     """The newest step a resume reads (`Checkpoints._newest`) of the persistent tier and this process's
-    `local` one, as every process agrees it (`agreed_same`): where some process's storage fails the
-    persistent tier's listing (an `OSError`), every process's local step, where each holds that same one,
-    said; the listing's failure raised on every process otherwise, the failing process's own, a peer's on the
-    others, never read as a tier with no step (row 21711: an I/O error listing the persistent tier ended a
-    run whose local tier held its resume)."""
+    `local` one, as every process agrees it (`agreed_same`), and whether it is the local one apart from the
+    persistent tier: where some process's storage fails the persistent tier's listing (an `OSError`), every
+    process's local step, where each holds that same one, said; the listing's failure raised on every process
+    otherwise, the failing process's own, a peer's on the others, never read as a tier with no step (row
+    21711: an I/O error listing the persistent tier ended a run whose local tier held its resume)."""
     from dew.checkpoints._payloads import RESUME
 
     unread: OSError | None = None
@@ -168,7 +172,7 @@ def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) 
     told = by_rank(from_every_process([unread is not None, local]))
     failing = [rank for rank, (failed, _) in told.items() if failed]
     if not failing:
-        return found if alone else agreed_same("newest checkpoint", lambda: found)
+        return (found if alone else agreed_same("newest checkpoint", lambda: found)), False
     if local is None or {held for _, held in told.values()} != {local}:
         if unread is not None:
             raise unread
@@ -177,7 +181,7 @@ def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) 
                           phase="newest checkpoint", rank=failing[0])
     _log.warning("the persistent checkpoints in %s could not be listed on process(es) %s; the run resumes "
                  "its local step %d", checkpoints.directory, failing, local)
-    return local
+    return local, True
 
 
 @contextlib.contextmanager
@@ -204,6 +208,7 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None, *, fresh: 
         local = checkpoints.local_directory is not None
         scope.enter_context(_local.kept() if local else contextlib.nullcontext())
         selected = Selected.of(checkpoints, prepared, fresh=fresh)
+        checkpoints._apart = selected.step if selected.apart else None
         scope.callback(released)
         checkpoints._reading_resume = (selected, scope)
         yield scope, selected

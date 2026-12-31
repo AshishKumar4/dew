@@ -123,7 +123,7 @@ from dew.checkpoints._published import (
     Retained,
     generation,
     merged,
-    published_for,
+    published_beside,
     published_records,
     published_scores,
     swept,
@@ -824,6 +824,7 @@ class Checkpoints:
                              preservation.PreservationContext] | None = None
         self._metadata: tuple[bool, int, str, _StepFacts, dict] | None = None
         self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
+        self._apart: int | None = None  # A resume's local step, the persistent tier unread (`Selected.apart`)
         # The local save this process wrote last, its step and save id, and the one in flight.
         self._local_written: tuple[int, str] | None = None
         self._local_unlanded: _local.Unlanded | None = None
@@ -844,9 +845,8 @@ class Checkpoints:
                 if rank.score is not None and self._rank_active(dataclasses.asdict(rank))]
 
     def _candidates(self, rankings: Sequence[Ranking], *, opened: bool = True) -> tuple[Ranking, ...]:
-        """The `rankings` whose scores enter their best-K sets against the retained steps and the save in
-        flight their ranking ranks alike (`_rank_active`; row 19331), as this process reads them (`kept`);
-        a run's evaluation agrees them (`_room.ranked_candidates`)."""
+        """The `rankings` whose scores enter their best-K sets against the steps kept and the save in flight
+        (`_rank_active`; row 19331), as this process reads them (`kept`; `_room.ranked_candidates`)."""
         eligible = self._eligible(rankings)
         if not eligible:
             return ()
@@ -984,8 +984,8 @@ class Checkpoints:
         return saved_under(self, step, "training")
 
     def control(self, step: int) -> dict:
-        """Return `step`'s control record merged with any late published scores."""
-        custom = merged({}, self._custom_of(step), published_for(self.directory, step))[1]
+        """Return `step`'s control record merged with any late published scores (`published_beside`)."""
+        custom = merged({}, self._custom_of(step), published_beside(self, step))[1]
         return copy.deepcopy(dict(record(custom.get('control', {}), 'control')))
 
     def _header(self, step: int, *, local: bool, root: str | None = None):
