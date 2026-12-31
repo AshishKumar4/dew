@@ -9,8 +9,10 @@ import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 
 import process_support
@@ -21,6 +23,7 @@ from process_support import (
     Stuck,
     an_interrupt_at,
     drained,
+    interrupted_wait,
     output,
     run_pool,
     run_pools,
@@ -423,3 +426,67 @@ def test_an_interrupt_sweep_lands_alike_however_soon_its_profile_rests(monkeypat
     whole, never = landings(sys.maxsize)
     assert (rested, never) == ({False}, {True})
     assert rests == whole and len(whole) > 20
+
+
+def test_a_wait_that_holds_its_interrupt_fails_wherever_one_lands_before_it_blocks(monkeypatch):
+    """`interrupted_wait` over a main thread's wait on a condition (`condition_waited`): one that lets
+    interrupts in passes wherever one lands, and one that holds them through its poll fails at each landing
+    before it blocks, as its condition is given back among them, and at none after (rows 21517, 21522: what
+    it waited for was let go where the interrupt was not yet counted, and it passed)."""
+    from dew._interrupts import Letting, interrupts_held, interrupts_let
+    from dew._waits import SignalWake, condition_told, condition_waited
+
+    monkeypatch.setattr(process_support, "SEEN_WITHIN", 1.0)
+
+    def holding[T](work: Callable[[], T]) -> T:
+        return work()
+
+    def waiting(let: Letting, release: threading.Event) -> tuple[threading.Condition, Callable[[], None]]:
+        """A condition, told once `release` is set, and the wait on it for that, its interrupts let in by
+        `let`."""
+        condition = threading.Condition(threading.Lock())
+
+        def arrived() -> None:
+            release.wait()
+            with condition:
+                condition_told(condition)
+
+        def waited() -> None:
+            with interrupts_held(), condition:
+                condition_waited(condition, release.is_set, let=let)
+
+        threading.Thread(target=arrived, daemon=True).start()
+        return condition, waited
+
+    def outcome(landing: int, let: Letting) -> str:
+        release = threading.Event()
+        condition, waited = waiting(let, release)
+        try:
+            ended = interrupted_wait(landing, (SignalWake.wait,), release, lambda on: on is condition, waited)
+        except AssertionError:
+            return "failed"
+        return "interrupted" if ended else "whole"
+
+    def outcomes(let: Letting) -> list[str]:
+        found: list[str] = []
+        while found[-1:] != ["whole"]:
+            found.append(outcome(len(found), let))
+        return found
+
+    # The events the wait runs before it polls, counted as it calls its poll.
+    before: list[int] = []
+    release = threading.Event()
+
+    def counting[T](work: Callable[[], T]) -> T:
+        before.append(calls[0])
+        release.set()
+        return work()
+
+    _, waited = waiting(counting, release)
+    with an_interrupt_at(sys.maxsize, SignalWake.wait) as calls:
+        waited()
+
+    held, let_in = outcomes(holding), outcomes(interrupts_let)
+    assert held[:before[0]] == ["failed"] * before[0] and before[0] > 2
+    assert "failed" not in held[before[0]:] and len(held) > before[0] + 1
+    assert set(let_in[:-1]) == {"interrupted"} and len(let_in) == len(held)
