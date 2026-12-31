@@ -2042,14 +2042,39 @@ def test_a_combined_exchange_with_fewer_shards_than_top_k_packs_pairs_and_routes
                       frozenset())
     with (generation.assumed("sm103"), nn.logical_axis_rules(DEFAULT_RULES),
           placing(layout), boxed(axes_s)):
-        low = lowered_for(jax.value_and_grad(sm103_step, argnums=(0, 1, 2, 4)),
-                          (vars_s, x_s, w_s, i_s, init_s), "sm103", placed)
-    gather_calls = [c for c in kernel_calls(low, unrun=True)
-                    if c.kind == "rime" and c.name == "gather_row" and 'kind = "gather_sum"' in c.config]
-    table_shapes = {c.signature[0][1][0] for c in gather_calls}
-    assert (shards * count, top_k) in table_shapes, (table_shapes, gather_calls)
-    assert (count, shards) in table_shapes, (table_shapes, gather_calls)
-    comp = low.compile()
+        low_auto = lowered_for(jax.value_and_grad(sm103_step, argnums=(0, 1, 2, 4)),
+                               (vars_s, x_s, w_s, i_s, init_s), "sm103", placed)
+        with generation.chosen(routed_sum="rime"):
+            low_rime = lowered_for(jax.value_and_grad(sm103_step, argnums=(0, 1, 2, 4)),
+                                   (vars_s, x_s, w_s, i_s, init_s), "sm103", placed)
+        # Direct selector contract (row 21645): unweighted pulls follow SM-wave occupancy on XLA `sm103`,
+        # weighted/initial forward combines stay on XLA under default auto and route to Rime when explicit.
+        from dew.nn.kernels import routed as routed_k
+
+        r_s = jax.ShapeDtypeStruct((2048, width), jnp.bfloat16)
+        t_big = jax.ShapeDtypeStruct((1024, 2), jnp.int32)
+        t_tiny = jax.ShapeDtypeStruct((1, 2), jnp.int32)
+        w_big = jax.ShapeDtypeStruct((1024, 2), jnp.float32)
+        init_big = jax.ShapeDtypeStruct((1024, width), jnp.bfloat16)
+        assert routed_k.routed_kernel(r_s, t_big, output=jnp.bfloat16) == "rime"
+        assert routed_k.routed_kernel(r_s, t_tiny, output=jnp.bfloat16) == "xla"
+        assert routed_k.routed_kernel(r_s, t_big, w_big, output=jnp.bfloat16) == "xla"
+        assert routed_k.routed_kernel(r_s, t_big, w_big, initial=init_big, output=jnp.bfloat16) == "xla"
+        with generation.chosen(routed_sum="rime"):
+            assert routed_k.routed_kernel(r_s, t_big, w_big, initial=init_big, output=jnp.bfloat16) == "rime"
+    # On XLA `sm103`, weighted forward combines stay on XLA by default while unweighted backward pulls still
+    # use `rime.gather_row`; explicit `routed_sum="rime"` lowers both weighted combines to `rime.gather_row`.
+    auto_weighted = [c for c in kernel_calls(low_auto, unrun=True)
+                     if c.kind == "rime" and c.name == "gather_row"
+                     and 'kind = "gather_sum"' in c.config and 'has_weights = true' in c.config]
+    assert not auto_weighted, auto_weighted
+    rime_weighted = [c for c in kernel_calls(low_rime, unrun=True)
+                     if c.kind == "rime" and c.name == "gather_row"
+                     and 'kind = "gather_sum"' in c.config and 'has_weights = true' in c.config]
+    table_shapes = {c.signature[0][1][0] for c in rime_weighted}
+    assert (shards * count, top_k) in table_shapes, (table_shapes, rime_weighted)
+    assert (count, shards) in table_shapes, (table_shapes, rime_weighted)
+    comp = low_auto.compile()
     r2a_rows = [int(np.prod(each.dims[:-1])) for each in hlo_instructions(comp).values()
                 if each.op == "ragged-all-to-all" and each.element in ("bf16", "f32")
                 and len(each.dims) == 2 and each.dims[-1] == width]
