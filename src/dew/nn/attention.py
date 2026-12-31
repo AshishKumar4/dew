@@ -274,18 +274,16 @@ def dense_bias(bias, keys: int | None = None):
 
 
 def one_head_width(query, key, value) -> tuple[jax.Array, jax.Array, jax.Array, float]:
-    """`query`, `key` and `value` zero-padded out to one head width, the wider of the query's and the value's,
-    the queries and keys by the same columns (keys of another width reach the kernel unlike, refused there,
-    row 21627), and the logits' scale at the query's width: a zero query and key column adds nothing to a
-    logit, a zero value column gives a zero output column the caller crops (DeepSeek's latent attention, 128
-    values beside 192 queries; transformers pads FlashAttention alike), so a kernel of explicit scale (jax's
-    cuDNN attention) runs any widths at one, one of none values no wider than queries (`VALUE_WIDTH`)."""
-    width, own = max(query.shape[-1], value.shape[-1]), query.shape[-1]
-
-    def padded(x, wide=own):
-        return jnp.pad(x, ((0, 0),) * (x.ndim - 1) + ((0, width - wide),))
-
-    return padded(query), padded(key), padded(value, value.shape[-1]), own ** -0.5
+    """`query`, `key` and `value` zero-padded out to one head width, the wider of the query's and the
+    value's, and the logits' scale at the query's own width: a zero query and key column adds nothing to a
+    logit and a zero value column gives a zero output column the caller crops (DeepSeek's latent attention,
+    values of 128 beside queries of 192; transformers pads FlashAttention alike), so a kernel taking an
+    explicit scale (jax's cuDNN attention) computes the call of any widths at the one it runs, and one of
+    none a call of values no wider than its queries (`attention_kernels.VALUE_WIDTH`)."""
+    width = max(query.shape[-1], value.shape[-1])
+    q, k, v = (jnp.pad(x, ((0, 0),) * (x.ndim - 1) + ((0, width - x.shape[-1]),))
+               for x in (query, key, value))
+    return q, k, v, query.shape[-1] ** -0.5
 
 
 def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
@@ -1428,7 +1426,7 @@ def _scaled_dot_product_attention_body(
         scale_logits, mask_fill: float | None, route: Route | None, deciding: list[Route] | None,
         query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None,
         context_named: bool = False, key_sources: int | None = None):
-    value, in_key = _value_of(key, value)
+    value, in_key = _value_of(query, key, value)
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
     # One form of the documents before any placement reads which side each lies on (`query_axes`).
@@ -1520,14 +1518,16 @@ def dispatched_route(query, key, value, **call) -> Route:
     return decided[0]
 
 
-def _value_of(key: jax.Array, value) -> tuple[jax.Array, bool]:
+def _value_of(query: jax.Array, key: jax.Array, value) -> tuple[jax.Array, bool]:
     """A call's value as an array, and whether it was given as its keys' leading columns (`KeyColumns`):
-    then their slice, within the keys' width."""
+    then their slice, within the keys' width. Its queries and keys share one head width, which every route's
+    logits contract, refused before any routes (row 21627: a kernel's padding read a narrower key's zeros)."""
+    if query.shape[-1] != key.shape[-1]:
+        raise ValueError(f"queries and keys share a head width, not {query.shape[-1]} and {key.shape[-1]}")
     if not isinstance(value, KeyColumns):
         return value, False
     if not 0 < value.width <= key.shape[-1]:
-        raise ValueError(f"a value of the keys' leading {value.width} columns is within the keys' "
-                         f"{key.shape[-1]}")
+        raise ValueError(f"a value of the keys' leading {value.width} columns lies within {key.shape[-1]}")
     return key[..., :value.width], True
 
 
