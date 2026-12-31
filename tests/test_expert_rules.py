@@ -155,6 +155,17 @@ def test_a_rematerialized_quantized_mixture_learns_as_the_plain_one(spec):
     assert float(kept[0]) != float(learned(layer, params, call[0])[0])
 
 
+def _learned(model: nn.Module, params, x: jax.Array, rest: tuple) -> list[np.ndarray]:
+    """`model`'s output of `x` (`rest` the rest of its call) and the gradients of its squares' sum in
+    `params` and `x`, jitted, each as fp32."""
+    def loss(params, x):
+        out = jnp.asarray(model.apply(params, x, *rest), jnp.float32)
+        return jnp.sum(jnp.square(out)), out
+
+    (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(params, x)
+    return [np.asarray(leaf, np.float32) for leaf in jax.tree.leaves((out, grads))]
+
+
 @pytest.mark.mesh(devices=4)
 def test_quantized_experts_split_over_devices_compute_and_learn_as_on_one():
     """Experts a mesh splits, their rows exchanged, quantize as on one device, forward and backward: no scale
@@ -167,15 +178,7 @@ def test_quantized_experts_split_over_devices_compute_and_learn_as_on_one():
     mesh = jax.make_mesh((EXPERTS,), ("expert",), devices=jax.devices()[:EXPERTS])
 
     def learned(dispatch, placed):
-        model = spec.apply(_layer(dispatch=dispatch))
-
-        def loss(params, x):
-            out = jnp.asarray(model.apply(params, x, *call[1:]), jnp.float32)
-            return jnp.sum(jnp.square(out)), out
-
-        (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(
-            placed(params), placed(call[0]))
-        return [np.asarray(leaf, np.float32) for leaf in jax.tree.leaves((out, grads))]
+        return _learned(spec.apply(_layer(dispatch=dispatch)), placed(params), placed(call[0]), call[1:])
 
     with jax.set_mesh(mesh):
         split = learned("exchange", lambda tree: jax.device_put(tree, jax.sharding.NamedSharding(
@@ -201,12 +204,7 @@ def test_an_expert_product_over_an_explicit_mesh_computes_and_learns_as_on_one()
                          axis_types=(AxisType.Explicit, AxisType.Explicit))
 
     def learned(kernel, x):
-        def loss(kernel, x):
-            out = jnp.asarray(model.apply({"params": {"kernel": kernel}}, x), jnp.float32)
-            return jnp.sum(jnp.square(out)), out
-
-        (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(kernel, x)
-        return [np.asarray(leaf, np.float32) for leaf in (out, *grads)]
+        return _learned(model, {"params": {"kernel": kernel}}, x, ())
 
     with jax.set_mesh(mesh):
         placed = learned(jax.device_put(kernel, NamedSharding(mesh, P(None, None, "tensor"))),
@@ -231,14 +229,7 @@ def test_quantized_experts_over_an_explicit_mesh_compute_and_learn_as_on_one():
                          axis_types=(AxisType.Explicit, AxisType.Explicit))
 
     def learned(placed):
-        model = spec.apply(_layer(dispatch="global"))
-
-        def loss(params, x):
-            out = jnp.asarray(model.apply(params, x, *call[1:]), jnp.float32)
-            return jnp.sum(jnp.square(out)), out
-
-        (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(*placed(params))
-        return [np.asarray(leaf, np.float32) for leaf in jax.tree.leaves((out, grads))]
+        return _learned(spec.apply(_layer(dispatch="global")), *placed(params), call[1:])
 
     def split(params):
         def matrix(path, leaf):
