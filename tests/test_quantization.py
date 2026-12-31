@@ -1378,13 +1378,19 @@ def test_a_declared_reverse_reads_its_calls_rules_until_a_provider_enters_within
     assert seen == [("reverse", jnp.int8), (None, None), ("reverse", jnp.int8), ("leaf", jnp.int8)]
 
 
-def test_a_hyper_connection_sites_mixes_an_int8_rule_owns_take_the_providers_derivative():
+@pytest.mark.parametrize("split", [False, pytest.param(True, marks=pytest.mark.mesh(devices=2))],
+                         ids=["whole", "features split"])
+def test_a_hyper_connection_sites_mixes_an_int8_rule_owns_take_the_providers_derivative(split):
     """A hyper-connection site's mixes (`hyper_connections.stream_mixes`) where an int8 Qwix rule selects the
     site (`quantize_with`): the provider owns the product, so the streams' and `fn`'s gradients are its own
     derivative of the formula as written (the product through its rule at the site), exactly, never a stated
     reverse's product of the float `fn` its forward never read; and the rule's derivative is not the float
-    formula's, so the gradients tell the two apart."""
+    formula's, so the gradients tell the two apart. Streams whose features an Explicit tensor axis splits
+    (`P(None, None, None, 'tensor')`) take the same streams' gradient, the provider's formula run on each
+    token's whole rows as the site's own reverse is (`norm_swiglu._per_shard`)."""
     qwix = pytest.importorskip("qwix")
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
     from dew.nn.hyper_connections import stream_mixes
     from dew.nn.precision import rms_of_total
 
@@ -1415,13 +1421,22 @@ def test_a_hyper_connection_sites_mixes_an_int8_rule_owns_take_the_providers_der
     variables = Site(written=True).init(jax.random.key(2), streams)
     rule = qwix.QtRule(module_path=".*attn_hc", weight_qtype=jnp.int8, act_qtype=jnp.int8)
 
-    def gradients(model):
-        return jax.grad(lambda variables, streams: jnp.sum(model.apply(variables, streams) * cotangent),
-                        argnums=(0, 1))(variables, streams)
+    def gradients(model, streams):
+        def loss(variables, streams):
+            return jnp.sum(model.apply(variables, streams) * cotangent)
 
-    site, formula = (gradients(quantize_with(Site(written=written), qwix.QtProvider([rule])))
-                     for written in (False, True))
-    for got, want in zip(jax.tree.leaves(site), jax.tree.leaves(formula), strict=True):
-        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
-    unquantized = gradients(Site(written=True))
+        return jax.jit(jax.grad(loss, argnums=(0, 1)))(variables, streams)
+
+    placed = streams
+    if split:
+        mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+        placed = jax.device_put(streams, NamedSharding(mesh, PartitionSpec(None, None, None, "tensor")))
+    site = gradients(quantize_with(Site(written=False), qwix.QtProvider([rule])), placed)
+    formula = gradients(quantize_with(Site(written=True), qwix.QtProvider([rule])), streams)
+    np.testing.assert_array_equal(np.asarray(site[1], np.float32), np.asarray(formula[1], np.float32))
+    if not split:
+        # `fn`'s gradient sums every token's term, in another order where the features lie split.
+        (got,), (want,) = jax.tree.leaves(site[0]), jax.tree.leaves(formula[0])
+        np.testing.assert_array_equal(got, want)
+    unquantized = gradients(Site(written=True), streams)
     assert not np.array_equal(np.asarray(site[1], np.float32), np.asarray(unquantized[1], np.float32))
