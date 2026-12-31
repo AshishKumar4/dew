@@ -549,7 +549,7 @@ def _unopened(kept: Mapping[str, object], current: Mapping[str, object], found: 
     held: dict[str, object] = {}
     within = [gap for gap in gaps if entry is not None and entry[0][:len(gap)] == gap]
     if within and entry is not None and (counts := _draws(entry[1], passes=True)) is not None:
-        held[INPUT_DRAWS] = counts
+        held[INPUT_DRAWS] = _handing(entry[1], counts)
     if any(gap not in within or (entry is not None and _above(_at(found, gap), entry[0][len(gap):]))
            for gap in gaps):
         held[DRAWS_HIDDEN] = True
@@ -567,7 +567,7 @@ def _handing(state: Parts | None, found: Parts) -> Parts:
             and isinstance(counted, Mapping | list | tuple) else counted for key, counted in found.items()}
         entry = _input_at(state, ()) if COUNTS_NATIVE_DRAWS in state else None
         if entry is not None and (counts := _draws(entry[1], passes=True)) is not None:
-            held[INPUT_DRAWS] = counts
+            held[INPUT_DRAWS] = _handing(entry[1], counts)
         return held
     if isinstance(state, list | tuple) and not isinstance(found, Mapping) and len(state) == len(found):
         return [_handing(each, counted) if isinstance(each, Mapping | list | tuple)
@@ -633,10 +633,16 @@ def drawn_start(position: Mapping[str, object], start: Callable[[], Mapping[str,
 
 
 def drawn_onto(state: Mapping[str, object], draws: Mapping[str, object]) -> Mapping[str, object]:
-    """`state` with each count `draws` holds (`_draws`) where it holds one, every other part as it is."""
+    """`state` with each count `draws` holds (`_draws`) where it holds one, an elastic order's stream at its
+    start in place the counts beneath it, which the stream takes as it opens (`DRAWN_START`, as `rewound`
+    leaves them; the review of row 21691's fix: a Grain step's input reading its rows through such an order
+    opened them at their first pass each pass), every other part as it is."""
     held = {key: _drawn_on(part, found) if isinstance(part, Mapping | list | tuple)
             and isinstance(found := draws.get(key), Mapping | list | tuple) else part
             for key, part in state.items()}
+    if DRAWN_STREAM in state and state.get(STREAM_AT) is None and isinstance(
+            found := draws.get(STREAM_AT), Mapping):
+        held[STREAM_AT] = {DRAWN_START: found}
     return {**held, **{key: draws[key] for key in (DRAWS, PASS, INPUT_DRAWS) if key in draws}}
 
 

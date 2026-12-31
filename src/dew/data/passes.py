@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import operator
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from typing import NamedTuple
@@ -305,8 +306,7 @@ class Drawn(pygrain.IterDataset):
             return drawn
         carrier = Carrier()
         own = Drawn(self.input._rows, self.input.mark, name=self.input.name, carrier=carrier)
-        rows = owned(self._rows, self.input, own, self.name)
-        return DrawnIterator(rows.__iter__(), self, carrier if rows is not self._rows else None)
+        return DrawnIterator(owned(self._rows, self.input, own).__iter__(), self, carrier)
 
 
 def drawn_native(rows: pygrain.MapDataset | pygrain.IterDataset,
@@ -328,14 +328,14 @@ def drawn_native(rows: pygrain.MapDataset | pygrain.IterDataset,
         given = Drawn(rows, DRAWN_INPUT)
     made = function(given.seed(seed))
     if isinstance(made, pygrain.IterDataset) and ruled("native_passes"):
-        made = passing(made, given, name)
+        made = passing(made, given)
     if not isinstance(made, pygrain.IterDataset) or not ruled("native_draws"):
         return made
     opened = given if isinstance(given, Drawn) and ruled("native_passes") else None
     return Drawn(made, COUNTS_NATIVE_DRAWS, input=opened, name=name)
 
 
-def passing(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset, name: str
+def passing(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset
             ) -> pygrain.IterDataset:
     """`made`, a program's Grain step's stream over `given`, each of Grain's conversions of indexed rows
     within it (`MapDataset.to_iter_dataset`) read a pass at a time as Dew's own are (`IndexedStream`, with the
@@ -345,38 +345,43 @@ def passing(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterD
     held = {id(node): IndexedStream(node.parents[0], node._read_options, allow_nones=node._allow_nones)
             for node in _graph(made, given) if isinstance(node, PrefetchIterDataset)
             and len(node.parents) == 1 and isinstance(node.parents[0], pygrain.MapDataset)}
-    return _rebuilt(made, given, given, held, name) if held else made
+    return _rebuilt(made, given, held) if held else made
 
 
 def owned(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset,
-          own: pygrain.MapDataset | pygrain.IterDataset, name: str) -> pygrain.IterDataset:
-    """`made`, a program's Grain step's stream over `given`, its datasets above `given` copied for one read of
-    it, with `own` in place of `given` wherever they hold it, their own references to it among them
-    (`copy.deepcopy`), indexed rows and everything beneath `given` shared."""
-    return _rebuilt(made, given, own, {}, name)
+          own: pygrain.IterDataset) -> pygrain.IterDataset:
+    """`made`, a program's Grain step's stream over `given`, its streams above `given` copied for one read of
+    it, with `own` in place of `given` wherever they hold it (`_rebuilt`)."""
+    return _rebuilt(made, given, {id(given): own})
 
 
 def _rebuilt(made: pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset,
-             own: pygrain.MapDataset | pygrain.IterDataset, held: Mapping[int, pygrain.IterDataset], name: str
-             ) -> pygrain.IterDataset:
-    """`made`'s datasets above `given` copied (`copy.deepcopy`), `own` in place of `given` and each of `held`
-    in place of the one its key names, indexed rows shared as they are; `made` itself, said once, where a
-    dataset of the program's own holds what no copy takes (a lock, an open file)."""
-    memo: dict[int, object] = {id(given): own, **held}
-    memo.update((id(node), node) for node in _graph(made, given)
-                if isinstance(node, pygrain.MapDataset) and id(node) not in memo)
-    try:
-        return copy.deepcopy(made, memo)
-    except (TypeError, copy.Error) as refused:
-        if not _REFUSED.get(name):
-            _REFUSED[name] = True
-            _log.warning("%s holds datasets no copy takes (%s), so each of its passes reads its input and "
-                         "its indexed rows as the first did", name, repr(refused))
-        return made
+             swaps: Mapping[int, pygrain.IterDataset]) -> pygrain.IterDataset:
+    """`made`'s streams above `given` each copied alone (`copy.copy`), holding the copies of those it holds
+    (`_swapped`), each of `swaps` in place of the one its key names; indexed rows, everything beneath `given`
+    and whatever else a stream holds (a counter, a tokenizer, a lock) shared as they are (the review of row
+    21691's fix: each read's deep copy of the step copied what it holds, and a program's own counts of its
+    reads counted none)."""
+    above = [node for node in _graph(made, given) if isinstance(node, pygrain.IterDataset)
+             and id(node) not in swaps]
+    copies = {**swaps, **{id(node): copy.copy(node) for node in above}}
+    for node in above:
+        vars(copies[id(node)]).update((key, _swapped(held, copies)) for key, held in vars(node).items())
+    return copies.get(id(made), made)
 
 
-_REFUSED: dict[str, bool] = {}
-"""The Grain steps said to hold datasets no copy takes (`_rebuilt`), each said once."""
+def _swapped(value, copies: Mapping[int, pygrain.IterDataset]):
+    """`value`, held by a stream `_rebuilt` copies, as its copy holds it: the copy of a stream it is, or a
+    list, tuple or dict of the copies of those it holds; itself where it holds none."""
+    if id(value) in copies:
+        return copies[id(value)]
+    if type(value) in (list, tuple):
+        items = [_swapped(item, copies) for item in value]
+        return value if all(map(operator.is_, items, value)) else type(value)(items)
+    if type(value) is dict:
+        entries = {key: _swapped(item, copies) for key, item in value.items()}
+        return value if all(map(operator.is_, entries.values(), value.values())) else entries
+    return value
 
 
 def _graph(made: pygrain.MapDataset | pygrain.IterDataset, given: pygrain.MapDataset | pygrain.IterDataset
