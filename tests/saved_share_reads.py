@@ -170,6 +170,19 @@ def renamed_alone() -> Pipeline:
         4, balance=WorkBalance(steps=2))
 
 
+def labels_left() -> Pipeline:
+    """Three token fields packed together, `text`, `ids` and `labels`, the first's column and layout and the
+    second's column removed: `labels` alone reaches the batch, in batches of four balanced by its size. Main
+    117412657 named no rule and read `labels`, the columns its packs made (`Pack.columns`)."""
+    rows = Pipeline(Memory([{"text": np.full(2 + index % 6, 200 + index, np.int32),
+                             "ids": np.full(2 + index % 6, 400 + index, np.int32),
+                             "labels": np.full(2 + index % 6, 600 + index, np.int32)}
+                            for index in range(12)]))
+    packed = rows.pack(16, fields=("text", "ids", "labels"))
+    left = packed.remove_columns("text", "text_segment_ids", "text_positions", "ids")
+    return left.batch(4, balance=WorkBalance(steps=2))
+
+
 def whole(batch) -> str:
     """A digest of every leaf of a batch, each by its path, its type, its shape and its bytes."""
     digest = hashlib.sha256()
@@ -185,7 +198,7 @@ def seen(batch) -> dict:
     each document's tokens one value of its own."""
     if "i" in batch or "index" in batch:
         return {key: np.asarray(batch[key]).tolist() for key in ("i", "index") if key in batch}
-    field = "text" if "text" in batch else "tokens"
+    field = next(name for name in ("text", "tokens", "labels") if name in batch)
     return {field: [[int(token) for token in dict.fromkeys(row.tolist()) if token]
                     for row in np.asarray(batch[field])]}
 
@@ -200,7 +213,8 @@ SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2),
              lambda: compile(overwritten_validity(), read="indexed", seed=0, loading=READ), 2),
          "inventoried": (lambda: compile(inventoried(), seed=0, loading=READ), 2),
          "masked_apart": (lambda: compile(masked_apart(), read="indexed", seed=0, loading=READ), 2),
-         "renamed_alone": (lambda: compile(renamed_alone(), read="indexed", seed=0, loading=READ), 2)}
+         "renamed_alone": (lambda: compile(renamed_alone(), read="indexed", seed=0, loading=READ), 2),
+         "labels_left": (lambda: compile(labels_left(), seed=0, loading=READ), 2)}
 """Each read whose position a main saved, and the steps it read before."""
 
 NEXT = {
@@ -244,7 +258,8 @@ NEXT = {
     "renamed_alone": [
         {"index": [9, 13, 11, 15]},
         {"index": [12, 10, 14, 8]},
-        {"index": [16, 18, 20, 23]}]}
+        {"index": [16, 18, 20, 23]}],
+    "labels_left": [{"labels": [[600, 601, 602, 603, 606], [604, 605, 607], [608, 609, 610], [611]]}] * 3}
 """The batches a main read next of each read past its position (`seen`): main 07214f13f70 a share it drew
 with replacement under its shuffle's endless repeat, and windows it dealt by their work along `text`; main
 6b3f5b9af the windows of the joined layouts renamed apart and of the two fields, dealt by `text`'s size; main
@@ -262,5 +277,6 @@ WHOLE = {
     "overwritten_validity": ["a7d327ff5939dbf0", "4b81f71cf07b0acc", "95c09bd33c7fd6fe"],
     "inventoried": ["80ab780965578257", "14d3b752eb56734d", "80ab780965578257"],
     "masked_apart": ["8ae450218af01c6e", "414183fd35860480", "af5ae95353564c80"],
-    "renamed_alone": ["0fd70e5450303cee", "4844a45ff79f1873", "42bec15da7965725"]}
+    "renamed_alone": ["0fd70e5450303cee", "4844a45ff79f1873", "42bec15da7965725"],
+    "labels_left": ["c474dc2227b83a4c"] * 3}
 """The digests (`whole`) of every leaf of the batches those mains read next, where recorded."""
