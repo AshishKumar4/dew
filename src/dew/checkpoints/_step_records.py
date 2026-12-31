@@ -27,7 +27,6 @@ from dew._coordination import (
     seen_by_every_process,
 )
 from dew._files import is_uri
-from dew._interrupts import interrupts_held
 from dew._records import JSON, json_value, record
 from dew.checkpoints._state_trees import _item_metadata
 from dew.mesh import LogicalAxes
@@ -131,9 +130,10 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
     """One lifetime from choosing a step (`Selected.of`, checking again the generation a build `prepared`)
     through placing its arrays, and the choice: its local saves stand as they were chosen
     (`Checkpoints.standing`) until the scope closes, as a fit closes it once placed (`Trainer._started_fit`).
-    Nested readers borrow that scope and its choice. Its saves' scope is taken, and the choice published
-    with what lets it go, each under a hold; its owner closes it within one, its own work let in
-    (`interrupts_held_but`: `Trainer._started_fit`, `Trainer.place`)."""
+    Nested readers borrow that scope and its choice. Entered and left within its owner's hold, the owner's
+    work alone let in (`interrupts_held_but`: `Trainer._fit`, `Trainer.place`, `TrainerConfig._read`; a fit
+    closes it as it starts within one, `Trainer._started_fit`), so the scope is taken, published with what
+    lets it go, and let go whole however its owner ends (the review of the swept reads' fix)."""
     if (reading := checkpoints._reading_resume) is not None:
         yield reading[1], reading[0]
         return
@@ -142,12 +142,10 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None
         checkpoints._reading_resume = None
 
     with contextlib.ExitStack() as scope:
-        with interrupts_held():
-            scope.enter_context(checkpoints.standing())
+        scope.enter_context(checkpoints.standing())
         selected = Selected.of(checkpoints, prepared)
-        with interrupts_held():
-            scope.callback(released)
-            checkpoints._reading_resume = (selected, scope)
+        scope.callback(released)
+        checkpoints._reading_resume = (selected, scope)
         yield scope, selected
 
 

@@ -758,8 +758,8 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     live = Pretrained.load(tmp_path, dtype="bfloat16", **run.source_keywords(frozen=True))
     with trainer.checkpoints("adapted") as checkpoints:
         checkpoints.save(1, {"variables": live.variables})
-    with trainer._reading("adapted"):
-        resumed = Pretrained.load(tmp_path, dtype="bfloat16", **run.source_keywords(frozen=True))
+    resumed = trainer._read("adapted", lambda _: Pretrained.load(tmp_path, dtype="bfloat16",
+                                                                **run.source_keywords(frozen=True)))
     assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(resumed.variables))
     assert jax.tree.structure(resumed.variables) == jax.tree.structure(live.variables)
     assert resumed.quantized_dtypes == live.quantized_dtypes

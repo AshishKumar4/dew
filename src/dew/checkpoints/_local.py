@@ -145,29 +145,24 @@ def kept() -> Iterator[None]:
     (`latest`). It takes no lock itself: the first is taken where the pool lists its local saves together
     (`held`), inside that agreement, so a process refused it fails there with its peers told.
 
-    Entered and left within a hold, its work alone let in (`interrupts_let_within`, `_standing_read`; a
-    resume's choice, `dew.checkpoints._step_records.chose`): an interrupt landing as a block's exit began
-    left its count taken and its listing standing, and the process's next read of a handle at the same
-    address took that listing for its own, entering no agreement of the pool's listing where its peers did
-    (the review of the swept reads). Its count is taken and given back whole besides, for a scope a
-    generator's block closes."""
-    depth: int | None = None
+    Entered and left within its owner's hold, the owner's work alone let in (`interrupts_let_within`:
+    `_standing_read`; a resume's choice, `dew.checkpoints._step_records.chose`, whose owners hold it so): an
+    interrupt landing as a block's exit began left its count taken and its listing standing, and the
+    process's next read of a handle at the same address took that listing for its own, entering no agreement
+    of the pool's listing where its peers did (the review of the swept reads)."""
+    depth = _HOLDS.keeping
+    if not depth:
+        _HOLDS.listed.clear()
+    _HOLDS.keeping = depth + 1
     try:
-        with interrupts_held():
-            depth = _HOLDS.keeping
-            if not depth:
-                _HOLDS.listed.clear()
-            _HOLDS.keeping = depth + 1
         yield
     finally:
-        if depth is not None:
-            with interrupts_held():
-                _HOLDS.keeping = depth
-                if not depth:
-                    _HOLDS.listed.clear()
-                    for key, hold in list(_HOLDS.held.items()):
-                        if not (hold.reads or hold.moves):
-                            _let_go(key, hold)
+        _HOLDS.keeping = depth
+        if not depth:
+            _HOLDS.listed.clear()
+            for key, hold in list(_HOLDS.held.items()):
+                if not (hold.reads or hold.moves):
+                    _let_go(key, hold)
 
 
 class Published(ocp.path.atomicity.AtomicRenameTemporaryPath):
@@ -201,18 +196,15 @@ def _standing(directory: str, *, moving: bool = False) -> Iterator[None]:
     then opens it moved or gone (Code-12's review of the set-aside: a second handle listing a step's save
     opened the step's place after the writer set that save aside). Each is taken inside the agreement of
     the pool's work it is part of, on this process alone. A read where no directory stands takes no lock
-    and makes none."""
-    stood: tuple[tuple[int, int], _Hold] | None = None
+    and makes none. Entered and left within its owner's hold (`interrupts_let_within`; a rename's, held
+    whole), the wait for another's move and the owner's work alone let in: an interrupt lands with no hold
+    half counted (the review of the swept reads)."""
+    stood = _stood(directory, moving)
     try:
-        # Taken whole or not at all, and given back whole: an interrupt lands with no hold half counted (the
-        # review of the swept reads), the wait for another's move alone let in.
-        with interrupts_held():
-            stood = _stood(directory, moving)
         yield
     finally:
         if stood is not None:
-            with interrupts_held():
-                _unstood(*stood, moving)
+            _unstood(*stood, moving)
 
 
 def _stood(directory: str, moving: bool) -> tuple[tuple[int, int], _Hold] | None:
@@ -242,7 +234,8 @@ def _stood(directory: str, moving: bool) -> tuple[tuple[int, int], _Hold] | None
             elif not hold.moves:
                 # The reads standing in it shared again: `flock` lets a shared lock go before it waits for
                 # the exclusive one (the review of the swept reads' fix: an interrupt in that wait left a
-                # counted read unlocked).
+                # counted read unlocked). What another moved meanwhile no listing of the thread's holds
+                # (`made_room`).
                 locked(hold.fd, shared=True)
             raise
     hold.moves += moving
@@ -497,7 +490,14 @@ def made_room(checkpoints: Checkpoints, step: int) -> int:
     place or set aside, agreed, so no process submits the save where another failed to make its room; that
     save, where it stands in `step`'s place, set aside in turn as the new one is submitted (`submitted`). So
     as a step is written each disk holds one whole step at most beside it, and the pool one it resumes from
-    where the run ends before the write commits."""
+    where the run ends before the write commits.
+
+    It lets go every listing this thread's kept reads took (`latest`), every process alike, before it moves
+    a save: its moves, and another's in the wait for them, change what they listed (the review of the swept
+    reads' fix: a move inside a kept read gave up the read's shared lock as it waited for the exclusive one,
+    and a writer that moved a save meanwhile left the listing naming it), so a read after them lists the
+    pool's saves again, with the pool."""
+    _HOLDS.listed.clear()
     landed(checkpoints)
     inventory = held(checkpoints)
     found = readable(checkpoints, inventory, lambda copy: copy.step <= step)

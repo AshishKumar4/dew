@@ -1284,8 +1284,8 @@ class Trainer(Generic[Loss, Effects]):
         directory = None if self.checkpoints is None else self.checkpoints.directory
         self._ready()
         cache = _cache.kept_compilations()  # As the fit finds it, before any of its traces or compiles.
-        with (signal_wake(), _faults.recording(directory),
-              selecting(self.checkpoints if state is None else None) as scope):
+
+        def fitting(scope: contextlib.ExitStack, admitted: Resumed | None) -> TrainState:
             if resume == "require" and (self.checkpoints is None or state is not None):
                 raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
             plan = None
@@ -1348,6 +1348,13 @@ class Trainer(Generic[Loss, Effects]):
                         after(returned)
                     return returned
                 return run.over(returning)
+
+        with signal_wake(), _faults.recording(directory):
+            # The resume's choice taken and let go held, its saves' scope whole however the fit ends
+            # (`chose`), the fit itself let in.
+            reading = self.checkpoints if state is None else None
+            with interrupts_held_but() as let, selecting(reading) as scope:
+                return let(lambda: fitting(scope, admitted))
 
     def _fit_plan(
         self,
