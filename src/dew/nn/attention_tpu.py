@@ -329,7 +329,8 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
     The kernel walks whole blocks of queries and keys (`_flash_blocks`), so the call's
     are padded to them, a padded key hidden too. A hidden logit is half the room the
     kernel's own mask value (`DEFAULT_MASK_VALUE`, which it adds to each logit it masks
-    by causality or the documents) leaves below float32's least: a logit hidden by both
+    by causality or the documents) leaves below float32's least, and replaces the bias of
+    a key the mask hides, a bias of the call's own held no lower: a logit hidden by both
     stays finite, where the least plus the mask value overflowed to -inf, and a row whose
     first key block was hidden whole by both (a padded query of a packed call, a document
     whose first keys are invalid) took exp(-inf + inf) as its weights, NaN through every
@@ -368,10 +369,15 @@ def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window
         query_ids, key_ids = document_ids(segment_ids)
         own = (query_ids[:, None, :, None] == key_ids[:, None, None, :]) & (query_ids[:, None, :, None] != 0)
         mask = own if mask is None else jnp.logical_and(mask, own)
-    hidden = (float(jnp.finfo(jnp.float32).min) - DEFAULT_MASK_VALUE) / 2
+    hidden = jnp.asarray((float(jnp.finfo(jnp.float32).min) - DEFAULT_MASK_VALUE) / 2, q.dtype)
+    if combined is not None:
+        # A bias of the call's own hides no more below the hidden logit, and stays finite where the kernel
+        # masks its logit again (a key column hidden by the dtype's least).
+        combined = jnp.maximum(combined, hidden)
     if mask is not None:
-        seated = jnp.broadcast_to(jnp.where(mask, 0, hidden).astype(q.dtype), rectangle)
-        combined = seated if combined is None else combined + seated
+        # A key the mask hides takes the hidden logit in place of the bias, never added to it.
+        visible = jnp.broadcast_to(mask, rectangle)
+        combined = jnp.where(visible, jnp.zeros((), q.dtype) if combined is None else combined, hidden)
     if folded:
         sink = (jnp.broadcast_to(sinks.astype(q.dtype)[None, :, None], (batch, heads, queries))
                 if sinks.ndim == 1 else jnp.moveaxis(sinks.astype(q.dtype), 2, 1))
