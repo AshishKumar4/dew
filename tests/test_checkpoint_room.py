@@ -1130,13 +1130,14 @@ def test_a_runs_last_save_waiting_through_a_storm_of_sigusr1_lands_once_its_stor
     assert reports == [{"step": 4, "committed": [2, 4]}], reports
 
 
-@pytest.mark.parametrize("resume", ["auto", "never"])
+@pytest.mark.parametrize("resume", ["auto", "never", "never_beside"])
 def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_step_or_starts_afresh(
         tmp_path, monkeypatch, resume):
     """A run whose persistent checkpoints' listing fails with an I/O error as it starts: resuming ("auto"), it
     resumes the step its local tier holds, said; started afresh ("never"), it lists nothing to choose a step
-    and trains from its first, the directory's failure said (row 21711: the listing's failure ended the run,
-    a valid local save beside it, or one that resumes none)."""
+    and trains from its first, the directory's failure said, and is refused where its local tier holds a step
+    (row 21711: the listing's failure ended the run, a valid local save beside it, or one that resumes none;
+    its review: a fresh run trained beside the local step the failed listing hid)."""
     directory, local = str(tmp_path / "run"), str(tmp_path / "local")
 
     def trainer(tracker=None):
@@ -1145,7 +1146,7 @@ def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_ste
                        tracker=tracker)
 
     data = Loader(lambda partition: Counting(), None, None, BATCH)
-    if resume == "auto":
+    if resume != "never":
         trainer().fit(data, steps=2, checkpoint_every=2)
     names, failed = type(ocp.step.standard_name_format()), []
     find_all = names.find_all
@@ -1157,6 +1158,11 @@ def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_ste
         return find_all(name_format, root)
 
     monkeypatch.setattr(names, "find_all", listed)
+    if resume == "never_beside":
+        with pytest.raises(ValueError):
+            trainer().fit(data, steps=4, checkpoint_every=2, resume="never")
+        assert len(failed) == 1
+        return
     tracker = RecordingTracker()
     state = trainer(tracker).fit(data, steps=4, checkpoint_every=2, resume=resume)
     started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))

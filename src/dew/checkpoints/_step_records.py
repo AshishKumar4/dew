@@ -129,14 +129,16 @@ class Selected:
 def any_step(checkpoints: Checkpoints) -> int | None:
     """The newest step `checkpoints` hold of either tier, whatever it holds, which a run started afresh
     (`resume="never"`) never writes beside (`Checkpoints.resumed`); None where none does, or where its storage
-    fails the listing, said, the directory's check as the fit starts saying what fails it
-    (`dew.checkpoints._room.preflight`; row 21711: an unreadable directory ended a run that resumes none)."""
+    fails the persistent tier's listing, said, the directory's check as the fit starts saying what fails it
+    (`dew.checkpoints._room.preflight`; row 21711: an unreadable directory ended a run that resumes none),
+    whatever the local tier holds kept (its review: a local step a failed listing hid was written beside)."""
+    local = checkpoints._local_latest()
     try:
-        return checkpoints._newest(None, checkpoints._local_latest())
+        return checkpoints._newest(None, local)
     except OSError as unread:
-        _log.warning("resume='never' starts the run afresh, and the checkpoints in %s could not be listed "
-                     "(%s)", checkpoints.directory, repr(unread))
-        return None
+        _log.warning("resume='never' starts the run afresh, and the persistent checkpoints in %s could not "
+                     "be listed (%s)", checkpoints.directory, repr(unread))
+        return local
 
 
 def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) -> int | None:
