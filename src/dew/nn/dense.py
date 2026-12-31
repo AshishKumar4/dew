@@ -38,7 +38,7 @@ from flax.linen.dtypes import promote_dtype
 from flax.linen.module import InterceptorContext
 from flax.typing import Array
 
-from dew._cache import INPUT_ROWS, INTERCEPTED
+from dew._cache import INPUT_ROWS, INTERCEPTED, PROJECTION_ROLE
 from dew.batch import FROZEN
 from dew.mesh import vocabulary_held
 
@@ -314,7 +314,7 @@ def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, di
         refuse_recipe("a quantizer's product class", *extents)
         product = layer.dot_general_cls()
     elif intercepted():
-        refuse_recipe("a wrapper's product (an adapter's, a quantizer's)", *extents)
+        refuse_recipe(WRAPPER_OWNER, *extents)
         if INPUT_ROWS.value is not None:
             from .coded_rows import rows_dot_general
 
@@ -613,6 +613,9 @@ class _LinearEnvelope(nn.Module):
 PACKED_OWNER = "a checkpoint's packed codes (`packed_weights`)"
 """What holds a packed Linear's product where the run's recipe would take it (`refuse_recipe`)."""
 
+WRAPPER_OWNER = "a wrapper's product (an adapter's, a quantizer's)"
+"""What holds an intercepted layer's product (`intercepted`) where the run's recipe would take it."""
+
 
 class Dense(_LinearEnvelope, nn.Dense):
     """Flax's Dense, its bias added by `biased` (the module docstring). `kernel_axes` are its kernel's
@@ -632,14 +635,23 @@ class Dense(_LinearEnvelope, nn.Dense):
         (`column_product`)."""
         return _ruled()
 
-    def owned_columns(self, inputs: Array, spans: Sequence[tuple[int, int]]) -> jax.Array | None:
+    def owned_columns(self, inputs: Array, kernel, bias: Array | None,
+                      spans: Sequence[tuple[int, int]]) -> jax.Array | None:
         """`column_product` of a layer under a quantization's scope (`INTERCEPTED`, a direct Qwix
         provider's), run within its own scope, so a rule over its path reads its path as its whole call's
-        does: each span's columns of its kernel (a stored quantized kernel's with its scales, each column's
-        own, `STORED_COLUMNS`) multiplied as its whole call multiplies its kernel (`_biased`:
-        the rule's product, or lax's accumulated one where none matches), its bias's columns added, side by
-        side. None where a span cuts a scale's tile."""
-        kernel = fetched(nn.meta.unbox(self.get_variable("params", "kernel")))
+        does: each span's columns of its `kernel` (its parameter, a packed one's decode, or a stored quantized
+        kernel with its scales, each column's own, `STORED_COLUMNS`) multiplied as its whole call multiplies
+        it (`_biased`: the rule's product, or lax's accumulated one where none matches), its `bias`'s columns
+        added, side by side. The run's recipe is asked of the whole layer, as its call asks it: refused where
+        a wrapper holds the product; None where it is the recipe's, which no slice's own widths and scales
+        quantize alike; and where the recipe leaves the layer it takes no columns of it, whatever their
+        widths. None too where a span cuts a scale's tile."""
+        depth = jnp.shape(inputs)[-1]
+        if intercepted():
+            refuse_recipe(WRAPPER_OWNER, depth, self.features)
+        elif projections.recipe_takes(depth, self.features):
+            return None
+        kernel = fetched(kernel)
         if isinstance(kernel, (jax.Array, np.ndarray)):
             parts = [kernel[..., start:end] for start, end in spans]
         else:
@@ -647,13 +659,13 @@ class Dense(_LinearEnvelope, nn.Dense):
             parts = STORED_COLUMNS[0](kernel, spans) if STORED_COLUMNS else None
         if parts is None:
             return None
-        bias = fetched(nn.meta.unbox(self.get_variable("params", "bias"))) if self.use_bias else None
         outputs = []
-        for part, (start, end) in zip(parts, spans, strict=True):
-            stored = None if bias is None else bias[start:end]
-            rows, kernel, added = _promoted(self, inputs, part, stored)
-            dimensions = (((rows.ndim - 1,), (0,)), ((), ()))
-            outputs.append(_biased(self, rows, kernel, dimensions, added, lambda bias: bias, stored))
+        with PROJECTION_ROLE(None):
+            for part, (start, end) in zip(parts, spans, strict=True):
+                stored = None if bias is None else bias[start:end]
+                rows, kernel, added = _promoted(self, inputs, part, stored)
+                dimensions = (((rows.ndim - 1,), (0,)), ((), ()))
+                outputs.append(_biased(self, rows, kernel, dimensions, added, lambda bias: bias, stored))
         return outputs[0] if len(outputs) == 1 else jnp.concatenate(outputs, axis=-1)
 
     def _linear(self, inputs: Array) -> jax.Array:
@@ -815,17 +827,15 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
             kernel = _tied_decoded(matrix, inputs)
     elif form is not None:
         return None
-    elif INTERCEPTED.value or providing():
-        # A training rule's kernel is its parameter, an array; a served one's is stored quantized.
-        stored = nn.meta.unbox(layer.get_variable("params", "kernel"))
-        if layer.ruled() and isinstance(stored, (jax.Array, np.ndarray)):
-            return None
-        return layer.owned_columns(inputs, spans)
     else:
         kernel = nn.meta.unbox(layer.get_variable("params", "kernel"))
-        if not _held(kernel, (depth, layer.features)):
+    if INTERCEPTED.value or providing():
+        # A training rule's kernel is its parameter, an array; a served one's is stored quantized.
+        if layer.ruled() and isinstance(kernel, (jax.Array, np.ndarray)):
             return None
-    if not projections.recipe_keeps(depth, layer.features, spans):
+        return layer.owned_columns(inputs, kernel, bias, spans)
+    if (not _held(kernel, (depth, layer.features))
+            or not projections.recipe_keeps(depth, layer.features, spans)):
         return None
     whole = bias
     inputs, kernel, bias = _promoted(layer, inputs, kernel, bias)
