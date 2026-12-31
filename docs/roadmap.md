@@ -62,7 +62,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Data
 
-- P0 findings. [16800, 21652]
+- P0 findings. [16800]
 - P1 findings. [16021]
 - Training and serving efficiency. [5292]
 - The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353]
