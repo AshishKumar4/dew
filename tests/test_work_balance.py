@@ -1430,14 +1430,16 @@ class TextKeptAt(pygrain.MapTransform):
         return element
 
 
-def test_a_balanced_join_gives_the_steps_past_it_its_members_counts_added():
+@pytest.mark.parametrize("read", ["indexed", "streamed"])
+def test_a_balanced_join_gives_the_steps_past_it_its_members_counts_added(read):
     """A join of two chains, each a read stating eight rows (a join of chains, not of stores, which one store
     joins), past it a step keeping `text` only of rows stated sixteen, balanced by its rows' work: the
     balance gives the step the join's sixteen rows, its members' counts added, so its work is read along
     `text` and every row is dealt once; the step keeping it only of rows stated eight, a member's count, keeps
     none, and no work is read (row 21657: the balance merged a join's facts as a mixture's, its counts not
     added; row 21712: its witness read the facts alone, not what the balanced read gave the step; row 21739:
-    its step dropped `text` of a fixed shape alone, which the rows held of none, and kept it of any count)."""
+    its step dropped `text` of a fixed shape alone, which the rows held of none, and kept it of any count);
+    read by index or as a stream (row 21788: a stream's join was given none of its stores' stated rows)."""
     rows = [[{"index": np.asarray(start + index), "text": np.full(4, start + index + 1, np.int32)}
              for index in range(8)] for start in (0, 8)]
 
@@ -1448,7 +1450,8 @@ def test_a_balanced_join_gives_the_steps_past_it_its_members_counts_added():
     with pytest.raises(ValueError):
         balance.arriving_work(balanced(8))
     assert balance.arriving_work(balanced(16)).field == "text"
-    assert sorted(itertools.chain(*steps_of(opened(balanced(16)), 4))) == list(range(16))
+    data = compile(balanced(16), read=read, loading=READ)
+    assert sorted(itertools.chain(*steps_of(data.train, 4))) == list(range(16))
 
 
 def test_a_balanced_join_of_caption_chains_tokenized_past_it_is_read_along_the_text_it_makes():

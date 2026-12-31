@@ -47,7 +47,6 @@ from jax.typing import ArrayLike, DTypeLike
 from dew import _records
 from dew._cache import persist_compilations
 from dew._coordination import agreed, spanned, within
-from dew._files import is_uri, staged
 from dew._records import (
     ADDED,
     JSON,
@@ -117,7 +116,7 @@ if TYPE_CHECKING:
 
     # A run processor's tokenizer is read through its methods alone, so image generation, which builds none,
     # reads no tokenizer library (tests/test_imports.py's optional backends).
-    from dew.data.text import HFTokenizer, Tokenizer
+    from dew.data.text import Tokenizer
     from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
     from dew.interop.decoder_parts import MaskedWalk
@@ -898,86 +897,6 @@ def saved_artifact(checkpoints: Checkpoints, step: int, trust: Sequence[str] = (
     return None if record is None else earlier_shapes(named_fields(record, 'checkpoint artifact'))
 
 
-def declared_tokenizer(artifact: JSON,
-                       tokenizer: Tokenizer | None) -> tuple[HFTokenizer, Mapping[str, str]] | None:
-    """The tokenizer a checkpoint declaring `artifact` holds, beside the files' hashes `artifact` states
-    (`tokenizer_files`): `tokenizer`, an objective's run tokenizer (`Objective.run_tokenizer`), whose files
-    must be those; None where `artifact` states none. One whose files are not the declared ones is refused
-    (TypeError), naming the objective's want: a wrapper that records another objective's task holds that
-    one's tokenizer. The rule a save holds by (`hold_sources`) and a fit checks before its first step."""
-    from dew.data.text import HFTokenizer
-
-    match artifact:
-        case {"tokenizer_files": dict(files)}:
-            hashed = {str(path): str(digest) for path, digest in files.items()}
-            if not isinstance(tokenizer, HFTokenizer) or tokenizer.pinned.files != hashed:
-                raise TypeError("the run's record states a tokenizer's files its objective's run_tokenizer() "
-                                "does not hold: an objective recording another's task returns that one's "
-                                "tokenizer from run_tokenizer()")
-            return tokenizer, hashed
-        case _:
-            return None
-
-
-def hold_sources(artifact: JSON, run: str, tokenizer: Tokenizer | None) -> None:
-    """Hold in the run in `run` (`held_place`), once, each source `artifact`, the step's inference declaration
-    a checkpoint of the run carries, records the files of, as the one writer of such a checkpoint does
-    before it writes the step (`Checkpoints.save`): `tokenizer`, the objective's own, where it records its
-    files (`tokenizer_files`) and a run hands it; and a media processor's source, where it records its files
-    (`processor_files`, `dew.interop.processors.Processor.source_files`), read from its source where this
-    process reads it (`sources.snapshot`). Each copied by the first process (`dew.data.text.copy_checked`),
-    `HELD_FILES` written last, a local run's directory published whole (`dew._files.staged`), and never
-    resolved by its name again: the record keeps each source's name and files as they are, and a load finds
-    the held copy by them (`dew.data.text.held_copy`) on any host, the source a run started from gone
-    (row 15383). A declaration whose tokenizer's files are not `tokenizer`'s is refused: the run would hold
-    another tokenizer than it records."""
-    # A save handed no tokenizer (a direct one, no run's) holds none of it.
-    held_sources(artifact, run, None if tokenizer is None else declared_tokenizer(artifact, tokenizer))
-
-
-def held_sources(artifact: JSON, run: str, declared: tuple[HFTokenizer, Mapping[str, str]] | None) -> None:
-    """`hold_sources`' writes, by the first process, of the tokenizer `declared` (`declared_tokenizer`), where
-    given, and of `artifact`'s media processor's source."""
-    if jax.process_index() != 0:
-        return
-    if declared is not None:
-        held, hashed = declared
-        _hold(run, lambda: epath.Path(held.pinned.directory), hashed)
-    match artifact:
-        case {"processor": dict(source), "processor_files": dict(files)}:
-            _hold(run, lambda: epath.Path(processor_root(source)),
-                  {str(path): str(digest) for path, digest in files.items()})
-
-
-def processor_root(source: Mapping[str, object]) -> Path:
-    """The directory a media processor's recorded `source` (`DecideSettings.processor`) reads its files
-    from on this host: its snapshot's root, its subfolder within (`sources.snapshot`)."""
-    from dew.interop.sources import SourceReference, snapshot
-    from dew.registry import from_record
-
-    reference = from_record(SourceReference, source)
-    return snapshot(reference.name, reference.revision, weights=False)
-
-
-def _hold(run: str, source: Callable[[], epath.Path], hashed: Mapping[str, str]) -> None:
-    """The files `hashed` names copied from `source()`'s directory into the run in `run` (`held_place`), once:
-    a place holding them whole (its `HELD_FILES`) is left, its source never read."""
-    from dew.data.text import HELD_FILES, copy_checked, held_place
-
-    target = held_place(run, hashed)
-    if (target / HELD_FILES).exists():
-        return
-    if is_uri(run):
-        copy_checked(source(), target, hashed)
-        (target / HELD_FILES).write_text(json.dumps(hashed, sort_keys=True))
-        return
-    def held(building: Path) -> None:
-        copy_checked(source(), epath.Path(building), hashed)
-        (epath.Path(building) / HELD_FILES).write_text(json.dumps(hashed, sort_keys=True))
-
-    staged(Path(target), held)
-
-
 def earlier_shapes(record: Mapping[str, object]) -> Mapping[str, object]:
     """A run's record with its components in the shapes Dew writes now, every earlier shape read here
     and nowhere else (`SavedRun.pinned`), so no component keeps two readers: a decision head's
@@ -1032,7 +951,7 @@ def earlier_shapes(record: Mapping[str, object]) -> Mapping[str, object]:
         # hub snapshot directory of the host that read it: named as the pinned resolver finds it on any host,
         # its repo and commit (`dew.data.text.snapshot_here`), fetched where this host's cache lacks it. That
         # first resolution trusts the hub's files at that commit, which no recorded hash can check; the run
-        # holds them from its next save (`hold_sources`).
+        # holds them from its next save (`dew.interop.saved_sources.hold_sources`).
         from dew.data.text import snapshot_here
 
         current["tokenizer"] = snapshot_here(tokenizer)
@@ -1602,7 +1521,7 @@ def recorded_tokenizer(processor: Processor | None) -> str | None:
     """The tokenizer name a run's record keeps for `processor`, which
     `_saved_processor` rebuilds through `tokenizer_for`: a run tokenizer's
     own name, byte or Hugging Face, which a checkpoint then holds in the run itself
-    (`hold_sources`). Any other processor records none, and the
+    (`dew.interop.saved_sources.hold_sources`). Any other processor records none, and the
     run loads as weights that take ids."""
     from dew.data.text import ByteTokenizer, HFTokenizer
 

@@ -293,6 +293,9 @@ class _Facts(View[Source]):
     opened outside the compile would take again (row 803)."""
     stated_label: str
     memory_count: int | None = None
+    drawn: bool = False
+    """Whether a combination draws its rows lazily (a mixture's member, a phase's corpus), which a stream
+    opens only as it draws it (`stated`)."""
 
     def label(self) -> str:
         return self.stated_label
@@ -307,11 +310,11 @@ class _Facts(View[Source]):
         return self._metadata
 
     def stated(self) -> Mapping[str, object]:
-        """What its store states of its records (`stated`), its rows the store's as read: an indexed or a
-        memory read's, which opens every store it pins; none of a stream's, which opens a member only as it
-        draws it (row 9009; row 21739: a compiled read's steps were given no fact of its stores, a join's
-        added rows among them)."""
-        return {} if self.read == "streamed" else stated(self.source)
+        """What its store states of its records (`stated`), its rows the store's as read; none of a member a
+        stream draws lazily (`drawn`), which it opens only as it draws it (row 9009; row 21739: a compiled
+        read's steps were given no fact of its stores, a join's added rows among them; row 21788: a stream's
+        join of stores stating their rows was given none)."""
+        return {} if self.read == "streamed" and self.drawn else stated(self.source)
 
     def asked(self, keys: frozenset[str]) -> Mapping[str, object]:
         """Those of its facts named by `keys`: as pinning read them, or, where it read none, asked of its
@@ -375,23 +378,25 @@ def _read_together[Result](sources: Iterable[Source], read: Callable[[list[Sourc
         return dict(pair for group in pool.map(lambda task: task(), work) for pair in group)
 
 
-def _requests(pipeline: Pipeline, above: tuple[Measuring, ...] = ()
-              ) -> Iterator[tuple[Pipeline, Source, tuple[Measuring, ...]]]:
-    """One measurement context per leaf occurrence, including the stages above its mixture."""
+def _requests(pipeline: Pipeline, above: tuple[Measuring, ...] = (), drawn: bool = False
+              ) -> Iterator[tuple[Pipeline, Source, tuple[Measuring, ...], bool]]:
+    """One measurement context per leaf occurrence, including the stages above its mixture, and whether a
+    combination above it draws it lazily (a mixture's, phases'; `_Facts.drawn`)."""
     passed = (dataclasses.replace(need, before=(*pipeline.stages, *need.before)) for need in above)
     needed = (*_measures(pipeline.stages), *passed)
     if isinstance(pipeline.source, Combined):
+        lazily = drawn or isinstance(pipeline.source, Mixture | Phases)
         for child in children(pipeline):
-            yield from _requests(child, needed)
+            yield from _requests(child, needed, lazily)
     else:
-        yield pipeline, pipeline.source, needed
+        yield pipeline, pipeline.source, needed, drawn
 
 
 def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, ...]:
     leaves = [request for branch in pipelines for request in _requests(branch)]
-    stores = {id(source): source for _, source, _ in leaves}
+    stores = {id(source): source for _, source, _, _ in leaves}
     uses: dict[int, list[int]] = {}
-    for index, (_, source, _) in enumerate(leaves):
+    for index, (_, source, _, _) in enumerate(leaves):
         uses.setdefault(id(source), []).append(index)
 
     def group(sources: list[Source]):
@@ -400,8 +405,8 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
             source = _consumed(given, read)
             known = {}
             for i in uses[id(given)]:
-                needed = leaves[i][2]
-                key = tuple((id(m.measure), tuple(map(id, m.before))) for m in needed)
+                needed, drawn = leaves[i][2], leaves[i][3]
+                key = (drawn, tuple((id(m.measure), tuple(map(id, m.before))) for m in needed))
                 if key not in known:
                     if isinstance(source, _Facts):
                         pinned = source
@@ -409,7 +414,7 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
                         metadata = _stated(source, read, needed)
                         extent = record_count(source, read) if read == "memory" else None
                         pinned = _Facts(source, read, source.fingerprint(), metadata, source.describe(),
-                                        given.label(), extent)
+                                        given.label(), extent, drawn)
                     known[key] = pinned
                 occurrences.append((i, known[key]))
         return occurrences

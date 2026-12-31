@@ -409,6 +409,55 @@ def unopened_inventory(args) -> dict:
     return {"candidates": len(candidates), "latest": latest}
 
 
+def planned_save(args) -> dict:
+    """Two processes saving steps 1, 2 and 3 of a fit's state, a late score published for step 1, process 1's
+    read of the published scores step 2's retention is planned by, within that save's submission, failing
+    with an I/O error: reports whether each save was taken and the steps committed."""
+    import dataclasses
+    import functools
+    from unittest import mock
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+    from etils import epath
+
+    from dew.checkpoints import Checkpoints
+    from dew.checkpoints._published import SCORES
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    run, armed = str(args.out.parent / "run"), []
+    paths = type(epath.Path(run))
+    glob = paths.glob
+
+    class Armed(Checkpoints):
+        def _submit(self, persistent, step, *given):
+            armed[:] = [True] if step == 2 and jax.process_index() == 1 else []
+            super()._submit(persistent, step, *given)
+
+    def globbing(path, *given):
+        if armed and path.name == SCORES:
+            armed.clear()
+            raise OSError(errno.EIO, "Input/output error reading the published scores")
+        return glob(path, *given)
+
+    checkpoints, taken = Armed(run, keep=10), []
+    with mock.patch.object(paths, "glob", globbing):
+        for step in (1, 2, 3):
+            saved = dataclasses.replace(state, step=state.step + step - 1)
+            write = functools.partial(checkpoints.save, step, saved)
+            taken.append(checkpoints.written(step, write, final=False, say=print))
+            checkpoints.wait()
+            if step == 1:
+                checkpoints.scored(1, {"val/loss": 1.0})
+    report = {"taken": taken, "committed": checkpoints.committed()}
+    checkpoints.close()
+    return report
+
+
 def named_resume(args) -> dict:
     """Two processes training a configured run named "run" for two steps, then again for four, resuming it,
     process 1's every read of the run's record (`RUN_FILE`) failing with an I/O error in the second: reports
@@ -1481,7 +1530,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank,
          "blind_record": blind_rank, "signalled_wait": signalled_wait,
-         "unopened_inventory": unopened_inventory, "named_resume": named_resume}
+         "unopened_inventory": unopened_inventory, "named_resume": named_resume, "planned_save": planned_save}
 
 
 def main(argv=None) -> None:

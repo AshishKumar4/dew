@@ -146,10 +146,14 @@ def any_step(checkpoints: Checkpoints) -> int | None:
     fails the persistent tier's listing, said, the directory's check as the fit starts saying what fails it
     (`dew.checkpoints._room.preflight`; row 21711: an unreadable directory ended a run that resumes none),
     whatever the local tier holds kept (its review: a local step a failed listing hid was written beside)."""
+    from dew.checkpoints._room import storage_failed
+
     local = checkpoints._local_latest()
     try:
         return checkpoints._newest(None, local)
-    except OSError as unread:
+    except Exception as unread:
+        if not storage_failed(unread):
+            raise
         _log.warning("resume='never' starts the run afresh, and the persistent checkpoints in %s could not "
                      "be listed (%s)", checkpoints.directory, repr(unread))
         return local
@@ -158,19 +162,29 @@ def any_step(checkpoints: Checkpoints) -> int | None:
 def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) -> tuple[int | None, bool]:
     """The newest step a resume reads (`Checkpoints._newest`) of the persistent tier and this process's
     `local` one, as every process agrees it (`agreed_same`), and whether it is the local one apart from the
-    persistent tier: where some process's storage fails the persistent tier's listing (an `OSError`), every
-    process's local step, where each holds that same one, said; the listing's failure raised on every process
-    otherwise, the failing process's own, a peer's on the others, never read as a tier with no step (row
-    21711: an I/O error listing the persistent tier ended a run whose local tier held its resume)."""
+    persistent tier: where some process's storage fails the persistent tier's listing (`storage_failed`, a
+    bucket's transport's among it), every process's local step, where each holds that same one, said; the
+    listing's failure raised on every process otherwise, the failing process's own, a peer's on the others,
+    never read as a tier with no step (row 21711: an I/O error listing the persistent tier ended a run whose
+    local tier held its resume); a failure of the program's raised so, every process told it first (row
+    21784: a transport's failure on one process left its peers at the agreement)."""
     from dew.checkpoints._payloads import RESUME
+    from dew.checkpoints._room import storage_failed
 
-    unread: OSError | None = None
+    unread: Exception | None = None
     try:
         found = checkpoints._newest(RESUME, local)
-    except OSError as failure:
+    except Exception as failure:
         found, unread = local, failure
-    told = by_rank(from_every_process([unread is not None, local]))
-    failing = [rank for rank, (failed, _) in told.items() if failed]
+    kind = None if unread is None else "storage" if storage_failed(unread) else "program"
+    told = by_rank(from_every_process([kind, local]))
+    failing = [rank for rank, (said, _) in told.items() if said is not None]
+    if (program := next((rank for rank in failing if told[rank][0] == "program"), None)) is not None:
+        if kind == "program" and unread is not None:
+            raise unread
+        raise PeerFailure(f"process {program}'s listing of the persistent checkpoints in "
+                          f"{checkpoints.directory} failed, no fault of its storage",
+                          phase="newest checkpoint", rank=program)
     if not failing:
         return (found if alone else agreed_same("newest checkpoint", lambda: found)), False
     if local is None or {held for _, held in told.values()} != {local}:
@@ -208,7 +222,6 @@ def chose(checkpoints: Checkpoints, prepared: Selected | None = None, *, fresh: 
         local = checkpoints.local_directory is not None
         scope.enter_context(_local.kept() if local else contextlib.nullcontext())
         selected = Selected.of(checkpoints, prepared, fresh=fresh)
-        checkpoints._apart = selected.step if selected.apart else None
         scope.callback(released)
         checkpoints._reading_resume = (selected, scope)
         yield scope, selected

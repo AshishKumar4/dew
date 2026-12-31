@@ -40,6 +40,17 @@ class ForeignRun(FileExistsError):
     the other run wrote (`dew.checkpoints._room.recovered`; row 21728)."""
 
 
+HELD_RUN = "run_record"
+"""Where a local step's record holds the configured run's record as it saved it (`RUN_FILE`'s text), which a
+resume choosing that step reads in place of the persistent tier's (`dew.config.trainer.ResumeRead.of`; row
+21783: a resume from the local tier, the persistent one failing, read its record there)."""
+
+
+def held_record(checkpoints: Checkpoints) -> dict[str, JSON]:
+    """A local step's record of the configured run it saves (`HELD_RUN`), none of a run defined in Python."""
+    return {} if checkpoints._run_record is None else {HELD_RUN: record_text(checkpoints)}
+
+
 def run_record(checkpoints: Checkpoints) -> dict[str, JSON]:
     """The record the run `checkpoints` keep writes at its root (`RUN_FILE`): a configured run's own
     (`Checkpoints.hold_run`), else `PYTHON_RUN`, with why the run is not rebuildable

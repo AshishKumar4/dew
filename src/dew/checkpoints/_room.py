@@ -188,6 +188,14 @@ def faulted(error: BaseException, seam: bool, room: Callable[[], tuple[int, int,
     return "storage" if seam and not isinstance(error, BUGS) else None
 
 
+def storage_failed(error: BaseException) -> bool:
+    """Whether `error`, raised by a read or a listing of storage where no code of the program's runs (a
+    storage seam, `faulted`), is its storage's failure: an `OSError` among its causes, or any failure no
+    bug raises (`BUGS`), a bucket's transport's among them, which raises no `OSError` (row 21784: a
+    listing's transport failure read as the program's)."""
+    return faulted(error, True, lambda: None, 0) is not None
+
+
 def remedy(error: BaseException) -> str:
     """What fixes a save's storage fault `error`, by what it is: what its operator can do while the run trains
     on, or before its last save's wait ends (`waited`)."""

@@ -2370,7 +2370,7 @@ class Trainer(Generic[Loss, Effects]):
         before step 0, not at the first checkpoint (train 972's and 978's reviews). `previewed` is the pool's
         preview (`fit`'s ask where rank 0's tracker takes it), so each refusal is every rank's."""
         if self.checkpoints is not None:
-            from dew.inference.tasks import declared_tokenizer
+            from dew.interop.saved_sources import declared_tokenizer
 
             declared_tokenizer(self._artifact(), self.objective.run_tokenizer())
             given = {"a rollout (rollout=)": _rollout_admitted(self.rollout),

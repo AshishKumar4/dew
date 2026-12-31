@@ -139,7 +139,12 @@ from dew.checkpoints._replicas import (
     _zeros,
 )
 from dew.checkpoints._room import Deletion, Room, cleared, deletion_settled, landed, maintained, need, written
-from dew.checkpoints._run_record import PYTHON_RUN as PYTHON_RUN, RUN_FILE as RUN_FILE, identified
+from dew.checkpoints._run_record import (
+    PYTHON_RUN as PYTHON_RUN,
+    RUN_FILE as RUN_FILE,
+    held_record,
+    identified,
+)
 from dew.checkpoints._state_trees import (
     DELTA_ENCODING,
     TreePath,
@@ -233,6 +238,8 @@ Resume = Literal["auto", "require", "never"]
 COOLDOWN_FILE = "cooldown.json"
 """The cooldown branch a run began at a step and has not finished (`Checkpoints.cooldown`), kept beside
 the step's checkpoint, which it outlives: a resume from that step runs it first."""
+COOLING = "cooldown"
+"""Where a local step's record holds that branch as it stood at the step (`Checkpoints.cooldown`)."""
 
 
 def location(directory: str) -> epath.Path:
@@ -730,7 +737,7 @@ class Checkpoints:
                              preservation.PreservationContext] | None = None
         self._metadata: tuple[bool, int, str, _StepFacts, dict] | None = None
         self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
-        self._apart: int | None = None  # A resume's local step, the persistent tier unread (`Selected.apart`)
+        self._cooling: Mapping[str, object] | None = None  # The cooldown branch begun, not ended (`cooling`)
         # The local save this process wrote last, its step and save id, and the one in flight.
         self._local_written: tuple[int, str] | None = None
         self._local_unlanded: _local.Unlanded | None = None
@@ -840,14 +847,22 @@ class Checkpoints:
 
     def cooldown(self, step: int) -> Mapping[str, object] | None:
         """The cooldown branch the run began at `step` and has not finished, as it was resolved there
-        (`dew.training.cooldown`); None where none is (`COOLDOWN_FILE`)."""
-        path = epath.Path(self.directory) / COOLDOWN_FILE
-        pending = record(json.loads(path.read_text()), COOLDOWN_FILE) if path.exists() else None
+        (`dew.training.cooldown`); None where none is: as the step's own local save recorded it where a
+        resume chose it from that tier (`COOLING`; row 21783: a resume from the local tier, the persistent
+        one failing, read it there), else as its file beside the persistent steps (`COOLDOWN_FILE`)."""
+        chosen = None if self._reading_resume is None else self._reading_resume[0]
+        if chosen is not None and chosen.step == step == chosen.local and COOLING in chosen.custom:
+            held = chosen.custom[COOLING]
+            pending = None if held is None else record(held, COOLING)
+        else:
+            path = epath.Path(self.directory) / COOLDOWN_FILE
+            pending = record(json.loads(path.read_text()), COOLDOWN_FILE) if path.exists() else None
         return pending if pending is not None and pending.get("step") == step else None
 
     def cooling(self, pending: Mapping[str, object] | None) -> None:
         """Keep `pending` as the cooldown branch the run has begun, or with None that it has none
-        unfinished; process zero writes it, beside the steps (`cooldown`)."""
+        unfinished; process zero writes it, beside the steps (`cooldown`), and each local save records it."""
+        self._cooling = None if pending is None else dict(pending)
         if jax.process_index() != 0:
             return
         path = epath.Path(self.directory) / COOLDOWN_FILE
@@ -1169,20 +1184,20 @@ class Checkpoints:
     def _hold(self, artifact: JSON, tokenizer: Tokenizer | None) -> None:
         """The run's record (`_run_record.identified`) and the run holding `tokenizer`, where given, as
         `artifact`, a step's inference declaration, states it, and each other source it records the files of
-        (`dew.inference.tasks.hold_sources`): process 0's writes beside a step, agreed before the frozen
+        (`dew.interop.saved_sources.hold_sources`): process 0's writes beside a step, agreed before the frozen
         store's sweep, so one its storage fails meets every process at one agreement, a fault of the save
         (row 21679: process 0 failed them alone, met its peers' sweep with its fault, and the rounds
         crossed), within the save's storage seam, a bucket's transport's failure its storage's (row 21727);
         a declaration naming another tokenizer refused before it, the program's own, every process's read of
         its tokenizer's files agreed (row 21746: one process's refusal left its peers at the writes)."""
-        from dew.inference.tasks import declared_tokenizer, held_sources
+        from dew.interop.saved_sources import declared_tokenizer, hold_sources
 
         declared = None if tokenizer is None else agreed(
             "the declaration's tokenizer read", lambda: declared_tokenizer(artifact, tokenizer))
 
         def held() -> None:
             identified(self)
-            held_sources(artifact, self.directory, declared)
+            hold_sources(artifact, self.directory, declared)
 
         with self._storage(seam=True):
             agreed("the run's record and held sources written", held)
@@ -1208,9 +1223,9 @@ class Checkpoints:
     ) -> None:
         """Write `state` under `step`, asynchronously, a train state with its rollout's tree of arrays where
         it holds one (`rollout`), which `rollout_state` reads back, and the run holding `tokenizer`, where
-        given, the one the step's inference declaration (`artifact`) states the files of, before the step is
-        written (`dew.inference.tasks.hold_sources`): a committed step's tokenizer is in its run. A train
-        state's form (`TrainState.form`), however its save is reached, writes its stacked runs as their
+        given, the one the step's inference declaration (`artifact`) states the files of, before the step
+        is written (`dew.interop.saved_sources.hold_sources`): a committed step's tokenizer is in its run. A
+        train state's form (`TrainState.form`), however its save is reached, writes its stacked runs as their
         layers, a pipeline's rows each array on part of the pool by the processes holding it, each leaf one
         global array placed alike on every process (never a value each process holds of its own under one
         name, which Orbax refuses as host-local), and its host tables as held, their own rows recorded.
@@ -1469,7 +1484,9 @@ class Checkpoints:
                 digests[tree][name] = key
                 paths[key] = digest_paths(value)
         root = epath.Path(self.directory) / FROZEN_STORE
-        stored = frozen_swept(self, {digest for values in digests.values() for digest in values.values()})
+        self._writing = need(state_tree)
+        with self._storage(seam=True):  # Its listing and deletions storage's, a bucket's transport's (21786).
+            stored = frozen_swept(self, {digest for values in digests.values() for digest in values.values()})
         anew = {digests[tree][name]: value for tree, values in held.items() for name, value in values.items()
                 if digests[tree][name] not in stored}
         apart = sum(need(value) for values in held.values() for value in values.values())
@@ -1725,7 +1742,7 @@ class Checkpoints:
                                     profile_deltas=profile_deltas, delta_encoding=enc,
                                     full_tree=snapshot.tree, tables=rows),
                       "order": order, "profiles": profile_metadata, "processes": jax.process_count(),
-                      "placement": written, "agreed": True,
+                      "placement": written, "agreed": True, COOLING: self._cooling, **held_record(self),
                       "grids": None if grids is None else [to_record(grid, Grid) for grid in grids]}
             with region("checkpoint.submit_local"):
                 # Its writer opened, its directory made on a first save, inside the submission's agreement.

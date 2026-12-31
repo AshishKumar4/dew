@@ -74,10 +74,13 @@ def published_for(directory: str, step: int) -> Mapping[str, object] | None:
 
 def published_beside(checkpoints: Checkpoints, step: int) -> Mapping[str, object] | None:
     """The scores published for `step` beside the run's persistent steps (`published_for`); none read for the
-    step a resume chose from the local tier as the persistent one's listing failed, every process alike
-    (`Selected.apart`), which resumes as its local save recorded it (row 21743: the read of the tier its
-    storage failed ended the local resume row 21711 made)."""
-    return None if step == checkpoints._apart else published_for(checkpoints.directory, step)
+    step a resume chose from the local tier as the persistent one's listing failed, every process alike, while
+    that choice stands (`Selected.apart`, `_step_records.chose`), which resumes as its local save recorded it
+    (row 21743: the read of the tier its storage failed ended the local resume row 21711 made; row 21785: the
+    step's scores published past it were never read again)."""
+    reading = checkpoints._reading_resume
+    apart = reading is not None and reading[0].apart and reading[0].step == step
+    return None if apart else published_for(checkpoints.directory, step)
 
 
 def published_records(checkpoints: Checkpoints, steps: Iterable[int], *, opened: bool = True
@@ -109,9 +112,17 @@ class RankedSteps(preservation.PreservationPolicy):
 
     def should_preserve(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo], *,
                         context: preservation.PreservationContext) -> Sequence[bool]:
-        held = self.plan(checkpoints, context)
-        self.checkpoints._plan = (max(checkpoint.step for checkpoint in checkpoints), held) if held else None
-        deleting = self.checkpoints._deleting
+        # Every process's plan agreed before any goes on to Orbax's meeting past this callback, its reads a
+        # storage seam's whatever the submission around it is, the predicate's own failure the program's
+        # (`_program`), kept as a failure leaves it for the save's recovery (`_room.attempted`; row 21781: one
+        # process's failed read left its peers at that meeting; row 21786: a transport's failure in it ended
+        # the run).
+        owner = self.checkpoints
+        seam, owner._seam = owner._seam, True
+        held = agreed("the run's retention planned", lambda: self.plan(checkpoints, context))
+        owner._seam = seam
+        owner._plan = (max(checkpoint.step for checkpoint in checkpoints), held) if held else None
+        deleting = owner._deleting
         # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
         # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
         # it dispatches the save's write, so what the deletion failed on waits for the run's next join.
@@ -119,7 +130,7 @@ class RankedSteps(preservation.PreservationPolicy):
         if deletion is not None and any(not held[checkpoint.step] and checkpoint.step in cut
                                         for checkpoint in checkpoints):
             interrupts_let(deletion.ended.wait)
-        self.checkpoints._planned = checkpoints, context
+        owner._planned = checkpoints, context
         return [bool(held[checkpoint.step]) for checkpoint in checkpoints]
 
     def plan(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
@@ -212,17 +223,22 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
     landed(checkpoints)
     skipped = step in checkpoints._lacking
     if metrics and not skipped:
-        # The scores' check, the program's own, changing nothing: a ranking turned refused on every process.
         scores = dict(metrics)
-        rules = agreed("a late score's rankings", lambda: checkpoints._ranked(rankings, scores, held=False))
 
         def prepared() -> dict:
-            # Each process's read of the step's record, changing nothing.
+            # Each process's read of the step's record, the run's rankings' directions among the store's as it
+            # opens, changing nothing.
             persistent = checkpoints._open()
             if step not in checkpoints._committed:
                 checkpoints._cache_step(step, persistent)
-            return {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
-                    "save": checkpoints._committed[step].custom.get("save"),
+            return {"save": checkpoints._committed[step].custom.get("save")}
+
+        def checked(read: dict) -> dict:
+            # The scores' check against the directions the store holds, the program's own: a ranking turned
+            # refused on every process before anything is published (row 21780: checked before the store
+            # opened, a turned ranking was published, then refused).
+            rules = checkpoints._ranked(rankings, scores, held=False)
+            return {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None), **read,
                     **({} if control is None else {"control": dict(control)})}
 
         def written(late: dict) -> None:
@@ -238,12 +254,17 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         # store reopened, a bucket's transport among it: one failing anywhere is said, the step's scores
         # unpublished and the run going on (row 21747: a transport's failure, no `OSError`, ended the run).
         try:
-            late = agreed("a late score prepared", prepared)
-            agreed("published scores", lambda: written(late))
+            read = agreed("a late score prepared", prepared)
         except Exception as failed:
             maintained(checkpoints, "a late score's publication", failed)
         else:
-            checkpoints._ranked(rankings, dict(metrics))
+            late = agreed("a late score's rankings", lambda: checked(read))
+            try:
+                agreed("published scores", lambda: written(late))
+            except Exception as failed:
+                maintained(checkpoints, "a late score's publication", failed)
+            else:
+                checkpoints._ranked(rankings, dict(metrics))
     if provisional:
         checkpoints._provisional = None
     if skipped:
