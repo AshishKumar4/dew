@@ -636,16 +636,26 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
                          f"{'/'.join(unread[0])}'s")
     # The handed copies read into the parameters, the region holds none of them: a scan of the passes'
     # layers stacks every collection they are handed (`decoder_stages.scanned`), the copies typed on the mesh
-    # outside the region among them, which no stack of the region's joins. Constants (such as a loop bridge's
-    # calibration leaves) must also move onto the Explicit region mesh so operations inside never mix Auto
-    # and Explicit avals.
-    held = {name: tree for name, tree in variables.items() if name != GATHERED_COPY}
-    if 'constants' in held:
-        whole = jax.sharding.PartitionSpec()
-        held['constants'] = jax.tree.map(
-            lambda value: (jax.sharding.reshard(unboxed(value), whole)
-                           if isinstance(unboxed(value), jax.Array) else value),
-            held['constants'],
-            is_leaf=lambda value: isinstance(value, meta.AxisMetadata),
-        )
-    return {**held, 'params': params, **({COPIES: unflatten_dict(copies)} if COPIES in variables else {})}
+    # outside the region among them, which no stack of the region's joins. Every other collection it carries
+    # (a loop bridge's calibration among `constants`, a resident window's planes among `QUANTIZATION`) is
+    # placed on the region's mesh once, so an operation inside never mixes Auto and Explicit avals.
+    carried = {name: _region_placed(tree, (name, *gathering.scope[1:]), layout, mesh, axes)
+               for name, tree in variables.items() if name not in (GATHERED_COPY, 'params', COPIES)}
+    return {**carried, 'params': params, **({COPIES: unflatten_dict(copies)} if COPIES in variables else {})}
+
+
+def _region_placed(tree, prefix: tuple[str, ...], layout, mesh, axes: Collection[str]):
+    """`tree`'s arrays, a collection's at `prefix` (its name, then the scope's path), typed on the gathered
+    region's `mesh` where the layout places each, whole over the region's own `axes` (`kept_axes`) as the
+    region reads its parameters (`sharding.gathered_over`), each other split kept: a packed matrix's planes
+    each its own leaf, placed as its plane is."""
+    def placed(where, value):
+        raw = unboxed(value)
+        if not isinstance(raw, jax.Array):
+            return value
+        keys = tuple(map(jax.tree_util.DictKey, prefix)) + tuple(where)
+        whole = kept_axes(layout.leaf_spec(mesh, keys, raw), lambda axis: axis not in axes)
+        return jax.sharding.reshard(raw, whole)
+
+    return jax.tree_util.tree_map_with_path(placed, tree,
+                                            is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
