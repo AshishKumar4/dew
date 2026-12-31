@@ -20,7 +20,16 @@ from process_support import assert_exits_cleanly
 from reference_error import assert_computes_the_oracle
 
 from dew import _cache
-from dew.nn.kernels import generation, launch_names, launches, pick_store, refusals, tuning, tuning_run
+from dew.nn.kernels import (
+    generation,
+    launch_names,
+    launches,
+    pick_store,
+    refusals,
+    tuning,
+    tuning_run,
+    value_json,
+)
 from dew.telemetry import compiles
 
 
@@ -32,7 +41,7 @@ def stored(launches: list) -> list:
 
 def _step_launches() -> list:
     """The launches a gated delta rule step makes as it traces, each keyed as the tuner reads, measures and
-    stores it (`tuning.seen`, test_tuning's `step`)."""
+    stores it (`generation.seen`, test_tuning's `step`)."""
     from test_tuning import traced
 
     return [observed.keyed for observed in traced(64)]
@@ -172,7 +181,7 @@ def test_a_launch_traced_under_no_mesh_reads_the_default_devices_pick_under_any_
 def test_a_launch_of_numpy_descriptors_keys_and_round_trips_by_their_values():
     """The gated delta rule unpacked passes its chunk and span descriptors as NumPy arrays, host constants
     its launches read as they trace; each launch, recorded as the tuner records it while the rule traces
-    (`tuning.seen`), keys them by their shapes, dtypes and values (`KernelOp.keyed`, `tuning.Stated`), and
+    (`generation.seen`), keys them by their shapes, dtypes and values (`KernelOp.keyed`, `tuning.Stated`), and
     its launches round-trip through Dew's JSON (`host`) as every other's."""
     import jax.numpy as jnp
 
@@ -183,7 +192,7 @@ def test_a_launch_of_numpy_descriptors_keys_and_round_trips_by_their_values():
     g = jax.ShapeDtypeStruct((1, 64, 2), jnp.float32)
     beta = jax.ShapeDtypeStruct((1, 64, 2), jnp.bfloat16)
     h0 = jax.ShapeDtypeStruct((1, 2, 64, 64), jnp.float32)
-    with tuning.seen() as found:
+    with generation.seen() as found:
         jax.make_jaxpr(lambda *args: fla_gdn.chunk_gated_delta_rule(*args, None, 0.125, 64,
                                                                     interpret=True))(q, q, v, g, beta, h0)
     # The rule's launches as `KernelOp.keyed` gives them from the NumPy descriptors (`fla_gdn.sequences`),
@@ -622,11 +631,11 @@ def test_a_stored_config_reads_a_field_its_checkout_added_with_a_default_as_that
     when the pick was measured) reads back with that default; a field added with no default, or a stored
     field the checkout no longer has, leaves the pick unreadable."""
     name = f"{__name__}:{_Grown.__qualname__}"
-    assert tuning.decoded({"dataclass": name, "fields": {"block": 64}}) == _Grown(64)
-    with pytest.raises(tuning.Unreadable):
-        tuning.decoded({"dataclass": f"{__name__}:{_Required.__qualname__}", "fields": {"block": 64}})
-    with pytest.raises(tuning.Unreadable):
-        tuning.decoded({"dataclass": name, "fields": {"block": 64, "gone": 1}})
+    assert value_json.decoded({"dataclass": name, "fields": {"block": 64}}) == _Grown(64)
+    with pytest.raises(value_json.Unreadable):
+        value_json.decoded({"dataclass": f"{__name__}:{_Required.__qualname__}", "fields": {"block": 64}})
+    with pytest.raises(value_json.Unreadable):
+        value_json.decoded({"dataclass": name, "fields": {"block": 64, "gone": 1}})
 
 
 def test_a_programs_key_holds_what_its_equations_evaluate_under():

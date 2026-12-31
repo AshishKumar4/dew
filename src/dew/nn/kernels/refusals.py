@@ -27,6 +27,7 @@ import numpy as np
 from dew import _cache, _facts, _records
 from dew._interrupts import interrupts_held
 from dew.nn.kernels import generation, lowerings
+from dew.nn.kernels.call_scope import once_a_call
 from dew.nn.kernels.kernel_names import kernel_of
 from dew.telemetry import derivations
 from dew.telemetry.instrumentation import LAUNCH
@@ -213,7 +214,7 @@ def _identity(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget |
     capacities of the `target` it is for that size its generated program (None for no GPU's). Clock rates
     are not code inputs once its config is chosen: an attached device and its compile-only target may
     report different rates while emitting exactly that config. Built once a kernel call's making for the
-    op and the arguments (`tuning.once_a_call`: a derivation reads it at each config it weighs, under each
+    op and the arguments (`call_scope.once_a_call`: a derivation reads it at each config it weighs, under each
     weighing's collection, which it reads none of), held by the arguments' own mapping, which takes a weak
     reference where the bound arguments take none (slots): its tracers held no longer than the trace. Each
     read described the arguments and printed them before the call's table was read: a cold MLA step's
@@ -232,7 +233,7 @@ def _identity(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget |
     key = (options.kernel_context() if context is None else context).key
     hardware = _hardware(target)
     given = arguments.arguments
-    return tuning.once_a_call(given, ("launch identity", id(op), hardware, key), lambda: repr((
+    return once_a_call(given, ("launch identity", id(op), hardware, key), lambda: repr((
         hardware, tuning._identity(op), tuple((name, described(name, value)) for name, value in sorted(
             given.items())), key)), recorded=False)
 

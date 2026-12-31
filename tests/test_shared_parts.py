@@ -6,7 +6,7 @@ stated in its parts' size, not its paths' (a run's state walked by its paths hel
 import dataclasses
 
 from dew import _facts
-from dew.nn.kernels import tuning
+from dew.nn.kernels import value_json
 
 
 @dataclasses.dataclass(frozen=True)
@@ -47,7 +47,7 @@ def test_a_fact_answer_holding_itself_states_by_itself():
 
 
 def test_a_hook_bundle_sharing_its_parts_at_every_level_keys_in_its_parts_size():
-    key = tuning.held_key(_shared(18, _Pair), [])
+    key = value_json.held_key(_shared(18, _Pair), [])
     assert len(repr(key)) < 4_000, len(repr(key))
-    assert key == tuning.held_key(_shared(18, _Pair), [])
-    assert key != tuning.held_key(_shared(17, _Pair), [])
+    assert key == value_json.held_key(_shared(18, _Pair), [])
+    assert key != value_json.held_key(_shared(17, _Pair), [])

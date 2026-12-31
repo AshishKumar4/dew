@@ -29,8 +29,8 @@ from dew.nn.precision import at_least_fp32, exact_products
 from dew.nn.sharding import shard_shapes, varying, varying_like
 
 from . import generation, recurrence_algebra as algebra
-from .chunked_launch import Forked
 from .diagonal import channel_plan, channel_spec, channel_walk, on_operands_mesh
+from .forked_documents import Forked
 from .generation import INHERENT, Choice
 from .recurrence_chunk import _per_product, _varying
 from .selection import Kernel, Op, Requirement, select

@@ -68,7 +68,7 @@ from dew.nn.derivative_kinds import (
 from dew.telemetry import derivations
 
 if TYPE_CHECKING:
-    from dew.nn.kernels.tuning import Seen
+    from dew.nn.kernels.generation import Seen
 
 
 _log = logging.getLogger(__name__)
@@ -1203,9 +1203,8 @@ def _kernel_record_deps():
     global _KERNEL_RECORD_DEPS
     if _KERNEL_RECORD_DEPS is None:
         from dew.nn.kernels import generation
-        from dew.nn.kernels.tuning import noted, seen as launched
 
-        _KERNEL_RECORD_DEPS = (generation, noted, launched)
+        _KERNEL_RECORD_DEPS = (generation, generation.noted, generation.seen)
     return _KERNEL_RECORD_DEPS
 
 

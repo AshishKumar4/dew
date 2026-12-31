@@ -41,7 +41,7 @@ from dew.nn.kernels import launches
 from dew.nn.precision import accurate_exp, vanishing
 
 from . import generation
-from .chunked_launch import TURN_LOAD_SCALE
+from .forked_documents import TURN_LOAD_SCALE, Forked, entry_write, zero_padded
 
 MIN_WIDTH = 8
 """The narrowest chunk, head width or state width the kernel is chosen for.
@@ -455,13 +455,9 @@ def _slot(given_ref, table, at, zero):
 
 
 def _entry_writes(entry: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
-    """Each forked document's materialized entry write `[B, H, D, P, N]` (`chunked_launch.entry_write`),
+    """Each forked document's materialized entry write `[B, H, D, P, N]` (`forked_documents.entry_write`),
     formed outside the Pallas kernels so Mosaic TPU keeps no aligned-sum scratch or cotangent tree in scoped
     VMEM (a v5e's 16 MiB OOM'd in `ssd_backward` at rank-7 cancelling writes, rows 12124, 12125)."""
-    # Imported here: the kernels' package imports this module, and the launch's module reaches the run's
-    # stated values (`dew._stated`) through its tuning, which a test imports before the package.
-    from dew.nn.kernels.chunked_launch import entry_write
-
     key, value, weight = entry
     return entry_write(key, value, weight, values_first=True)
 
@@ -828,8 +824,6 @@ def tpu_documents(state, forked, length: int, chunk_size: int, work, widths: tup
     """A forked call's documents as the TPU's Pallas scan walks them in place (`_chunk_scan`'s `forked`):
     `(given [B, S', H, P, N] float32, tokens, entry)` (plus `turning` `(cos, sin [B, D, H, N])` when
     `forked.turning` is given for a turned call, row 7940)."""
-    from dew.nn.kernels.chunked_launch import zero_padded
-
     padding = -length % chunk_size
     loads, stores, begun = forked.tokens(length)
     adds = jnp.zeros_like(loads) if forked.adds is None else jnp.where(
@@ -861,8 +855,6 @@ def tpu_documents(state, forked, length: int, chunk_size: int, work, widths: tup
 def tpu_document_specs(documents, rows, heads):
     """`tpu_documents`' placements on a shard map (`manual_map`)."""
     from jax.sharding import PartitionSpec as P
-
-    from dew.nn.kernels.chunked_launch import Forked
 
     if documents is None:
         return None
@@ -909,7 +901,6 @@ def scan_layout(x, key, query, state, starts, forked, chunk_size, work):
     """Pad SSD feature axes once; lay out its entering memory or document table for the
     per-shard scan. The caller supplies the rated or unrated operands in their own dtype.
     """
-    from dew.nn.kernels.chunked_launch import zero_padded
     from dew.nn.sharding import rows_like, varying_like
 
     batch, length, heads, values = x.shape

@@ -424,7 +424,7 @@ def _verdict_key(identity: str, config: Hashable, context: "PriceContext | None"
     `verdict_store.stored_verdict`) before it traces: its code's provenance, as a stored decision's
     (`verdict_store.sealed_key`), the verdict fields and the CUDA assemblers its launch uses.
     A TPU needs no GPU binding. Only a sealed installation with known assemblers shares verdicts."""
-    from dew.nn.kernels.tuning import encoded
+    from dew.nn.kernels.value_json import encoded
 
     if context is None:
         return None
@@ -701,7 +701,7 @@ class _Site:
     calls: tuple
 
     def wire(self) -> str:
-        from dew.nn.kernels.tuning import encoded
+        from dew.nn.kernels.value_json import encoded
 
         return json.dumps([self.shared, encoded(self.config), self.calls], sort_keys=True)
 
