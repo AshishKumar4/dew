@@ -439,6 +439,8 @@ def _interpreted_flash(run: Callable, q, k, v, ab, segments):
 
     biased = ab is not None
     ids = () if segments is None else (segments.q, segments.kv)
+    # The ids' structural zero cotangents, static: no rule holds a value of the trace that made the ids.
+    unmoved = (None,) * len(ids)
 
     def call(q, k, v, *rest):
         return run(q, k, v, rest[0] if biased else None,
@@ -455,7 +457,7 @@ def _interpreted_flash(run: Callable, q, k, v, ab, segments):
 
     def backward(pull, cotangent):
         with _interpreted():
-            return (*pull(cotangent), *(None,) * len(ids))
+            return (*pull(cotangent), *unmoved)
 
     flashed = bind(Statement("test_the_tpu_flash_fallback_holds_its_reverse_orders",
                              law=Reverse(forward, backward)), Realization(primal, kind=KernelGlue()))
