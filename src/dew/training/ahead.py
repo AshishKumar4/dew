@@ -180,6 +180,8 @@ def host_gpus(generation: str, topology: str | Path, count: int, share: float = 
     compile_only_gpus(generation, 1, platform=platform)
     serialized = Path(topology).read_bytes()
     devices = topologies.TopologyDescription.deserialize(serialized).devices
+    if (wrote := devices[0].platform if devices[0].platform in RIME_PLATFORMS else "cuda") != platform:
+        raise ValueError(f"the topology at {topology} is {wrote}'s, and its step is asked of {platform}")
     _HOSTS_GPUS.update(devices)
     memory = devices[0].memory_bytes if platform in RIME_PLATFORMS else topology_memory(serialized)
     if memory is not None:

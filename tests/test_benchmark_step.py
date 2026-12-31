@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -323,6 +324,7 @@ def test_decision_case_with_muon_and_loop_measures_and_compiles_ahead_through_th
     generation named as its run's, its mesh over them, saved under the name its run's `--ahead` reads
     (`ahead_name`), and nothing measured. The planner's own process, outside the suite's settings, is
     tests/test_perf_gate.py's."""
+    from dew.nn.kernels.generation import compile_only_gpus
     from dew.training.ahead import AheadOfTime
 
     tool = load("benchmark_step")
@@ -374,12 +376,27 @@ def test_decision_case_with_muon_and_loop_measures_and_compiles_ahead_through_th
     assert tool.main(prepare) == []
     assert [path.name for path in ahead_dir.iterdir()] == [tool.ahead_name(split)]
     assert AheadOfTime.load(ahead_dir / tool.ahead_name(split)).executable.device_ids == (1, 0)
-    # A run on other devices refuses the step it is handed, never compiling its own in its place.
+    with pytest.raises(ValueError):
+        models.ahead_of(split, "sm90", 80 << 30, 2, "rime-cuda")
+    # Two of a larger pool's GPUs take the step compiled for those two in their order; one, or the two the
+    # other way round, are refused it. A run that cannot take it never compiles its own in its place.
+    kept, pool = AheadOfTime.load(ahead_dir / tool.ahead_name(split)), compile_only_gpus("sm90", 4, 80 << 30)
+
+    def over(**other) -> list:
+        ordered = dataclasses.replace(split, **other)
+        return list(models.build_trainer(ordered, devices=pool).device_mesh.devices.flat)
+
+    assert kept.held(over()) == [pool[1], pool[0]]
+    for other in ({"mesh": {}, "device_order": [1]}, {"device_order": [0, 1]}):
+        with pytest.raises(ValueError):
+            kept.held(over(**other))
     with pytest.raises(ValueError):
         tool.measure(split, dataclasses.replace(prepare, compile_ahead=None, ahead=str(ahead_dir),
                                                 warmup=1, steps=1))
-    with pytest.raises(ValueError):
-        models.ahead_of(split, "sm90", 80 << 30, 2, "rime-cuda")
+    # A step it compiled itself, a file of XLA's untuned program in hand, is not said to be the file's.
+    for ran in (False, True):
+        probes = [{"fits": False, "ahead": True}, {"fits": True, "ahead": ran}]
+        assert tool.ran_ahead(SimpleNamespace(plan={"probes": probes})) is ran
 
 
 def test_decision_measure_reports_actual_batch_geometry_and_refuses_media_or_conflicting_packing(
