@@ -128,3 +128,45 @@ def test_a_published_generation_after_a_shuffle_reads_as_the_steps_it_stands_for
             first_batches(dropping(shuffled).cache(dropped), read, loading)
         with pytest.raises(ValueError):
             first_batches(base.map(Configured(Bind(Keeps(5)), needs=(), one_to_one=True)), read, loading)
+
+
+@dataclass(frozen=True)
+class Split:
+    """A step that makes `outputs` rows of each."""
+
+    outputs: int
+    identity = "split@1"
+
+    def __call__(self, row):
+        return [{"id": row["id"], "value": index} for index in range(self.outputs)]
+
+
+def test_a_generations_row_index_grows_with_its_rows_alone(tmp_path):
+    """Each row a generation holds names its input and its place among that input's outputs, so the index of
+    inputs that make many rows each is as long as its rows are, its rows read back in order; and the order a
+    saved position names stays the digest of each row with its input's whole completion, as an index that held
+    it whole stated it."""
+    import hashlib
+
+    from dew.data.compile import publish
+    from dew.data.dataset import Loading
+    from dew.data.pipeline import Pipeline
+
+    loading = Loading(workers=0, threads=1, read_buffer=1)
+    sizes = {}
+    for outputs in (8, 64):
+        chain = Pipeline(Memory([{"id": index} for index in range(4)])).flat_map(Split(outputs))
+        generation = publish(chain, Cache(str(tmp_path / str(outputs))), read="indexed", loading=loading)
+        rows = [generation[index] for index in range(len(generation))]
+        assert [(row["id"], row["value"]) for row in rows] == [
+            (index, value) for index in range(4) for value in range(outputs)]
+        (page,) = generation.manifest["row_pages"]
+        sizes[outputs] = page["bytes"] / len(generation)
+        held = {row: entry for each in generation.manifest["pages"].values()
+                for row, entry in json.loads(Store(generation.url + "/" + each["path"]).read()).items()}
+        unstated = {"length": None, "valid_targets": None, "rule": None}
+        whole = [{**held[json.dumps(index)], "output": value, **unstated}
+                 for index in range(4) for value in range(outputs)]
+        encoded = json.dumps(whole, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        assert page["accepted"] == hashlib.sha256(encoded).hexdigest()
+    assert sizes[64] < 2 * sizes[8], sizes

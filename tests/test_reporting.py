@@ -119,3 +119,20 @@ def test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_
     warned = [record for record in caplog.records if record.name == "dew._cache"
               and record.levelno == logging.WARNING]
     assert any(fresh.glob("*-cache")) and warned, caplog.records
+
+
+def test_a_run_record_states_every_package_dew_runs_on_that_is_installed():
+    """What a run's record says trained it is each dependency Dew declares that is installed here, its
+    extras' among them, at its release, beside the Python: no list of names kept apart from them."""
+    import importlib.metadata
+    import platform
+
+    from dew import _stated
+    from dew.telemetry.records import packages_installed
+
+    held = packages_installed()
+    assert held["python"] == platform.python_version() and {"jax", "jaxlib", "flax", "numpy"} <= held.keys()
+    installed = {distribution.metadata["Name"].lower().replace("_", "-").replace(".", "-")
+                 for distribution in importlib.metadata.distributions()}
+    assert held.keys() - {"python", "dewml"} == _stated.dependencies() & installed
+    assert all(held[name] == importlib.metadata.version(name) for name in held if name != "python")

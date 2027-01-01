@@ -74,13 +74,17 @@ def tracker_json(value: object) -> JSON:
 
 
 def packages_installed() -> dict[str, str]:
+    """The Python, the Dew and the release of each package Dew runs on that trained a run
+    (`dew._stated.releases`), its extras' installed ones among them."""
+    from dew import _stated
+
     versions = {'python': platform.python_version()}
-    for name in ('dewml', 'jax', 'jaxlib', 'flax', 'optax', 'orbax-checkpoint', 'grain', 'numpy'):
-        try:
-            versions[name] = importlib.metadata.version(name)
-        except importlib.metadata.PackageNotFoundError:
-            continue
-    return versions
+    try:
+        versions['dewml'] = importlib.metadata.version('dewml')
+    except importlib.metadata.PackageNotFoundError:
+        # A source tree on the path, no installed package: its revision says which (`checkout_revision`).
+        _log.info("Dew is no installed package here, so the run records no release of it")
+    return {**versions, **_stated.releases()}
 
 
 def checkout_revision() -> str | None:

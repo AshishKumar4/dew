@@ -27,7 +27,15 @@ from dew.data.sources.files import Format, _arrow_filesystem, declared_format
 from dew.data.sources.index import length_index
 from dew.data.sources.records import write_array_record
 from dew.data.steps.text import count_rules, stated_rules
-from dew.data.storage import EXPORT_MANIFEST, Store, commit_export, hub_head, hub_repository, is_filesystem
+from dew.data.storage import (
+    ENCODED,
+    EXPORT_MANIFEST,
+    Store,
+    commit_export,
+    hub_head,
+    hub_repository,
+    is_filesystem,
+)
 
 if TYPE_CHECKING:
     from dew.data.pipeline import Dataset, Pipeline
@@ -312,6 +320,7 @@ def export(
                 index = _length_index(root, writer, number, batch, length_field)
                 files.append(_array_shard(root, writer, number, batch, index))
             written: Format = "array_record"
+            codec = ENCODED
         else:
             native = _Parquet(partitioning) if format == "parquet" else format
             stream = _streamed(counted())
@@ -321,10 +330,11 @@ def export(
                 native.write(stream, directory, _arrow_filesystem(fs))
                 _drained(stream, native)
             files, written = _written(target, f"shards/{writer}"), native.format
+            codec = None
         # The rules other than every target's its rows were counted by, which a pack of them by a
         # plan of their lengths could not count (`dew.data.analysis._ruled`).
-        return commit_export(root, format=written, codec=1 if format == "array_record" else None, rows=count,
-                             files=files, metadata=metadata,
+        return commit_export(root, format=written, codec=codec, rows=count, files=files,
+                             metadata=metadata,
                              certified={"count_rules": [list(rule) for rule in sorted(rules, key=repr)],
                                         "partitioning": None if partitioning is None else list(partitioning)})
     finally:

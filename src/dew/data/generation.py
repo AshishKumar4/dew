@@ -210,9 +210,14 @@ def _publish(
         indexes[page] = {"path": path, **_facts(target.child(path).verified(payload))}
     row_pages = []
     for offset in range(0, len(dense), ROW_PAGE):
-        payload = _json(dense[offset : offset + ROW_PAGE])
+        rows = dense[offset : offset + ROW_PAGE]
+        # Each row names its input and which of its outputs it is, whose completion the input's page holds
+        # once; the digest of them whole, `accepted`, is the order a saved position names
+        # (`order_fingerprints`), as the pages that held them whole were named.
+        payload = _json([{"id": entry["id"], "output": entry["output"]} for entry in rows])
         path = f"index/rows-{len(row_pages):06d}.json"
-        row_pages.append({"path": path, **_facts(target.child(path).verified(payload))})
+        row_pages.append({"path": path, **_facts(target.child(path).verified(payload)),
+                          "accepted": _hash(_json(rows))})
     metadata = {}
     lengths = [entry["length"] for entry in dense]
     if all(length is not None for length in lengths):
@@ -663,7 +668,8 @@ class _GenerationSource:
     def order_fingerprints(self) -> Mapping[str, str]:
         manifest = self.generation.manifest
         metadata = manifest["metadata"]
-        facts = {"accepted_ids": _hash(_json([entry["sha256"] for entry in manifest["row_pages"]]))}
+        facts = {"accepted_ids": _hash(_json([entry.get("accepted", entry["sha256"])
+                                              for entry in manifest["row_pages"]]))}
         if "lengths" in metadata:
             facts["lengths"] = metadata["lengths"]["sha256"]
         if "valid_targets" in metadata:

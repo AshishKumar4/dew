@@ -13,7 +13,6 @@ import dataclasses
 import functools
 import hashlib
 import importlib
-import importlib.metadata
 import inspect
 import io
 import json
@@ -62,14 +61,7 @@ def _releases() -> list[_records.JSON] | None:
     None where JAX's code is no installed build's (`dew._builds.installation`), which nothing states."""
     if (installation := _builds.installation()) is None:
         return None
-    held: list[_records.JSON] = [["jax", installation]]
-    for name in sorted(_stated.dependencies()):
-        try:
-            held.append([name, importlib.metadata.version(name)])
-        except importlib.metadata.PackageNotFoundError:
-            # An extra's, not installed here.
-            continue
-    return held
+    return [["jax", installation], *([name, release] for name, release in _stated.releases().items())]
 
 
 def _parts(held: value_json.Rebuilt) -> tuple:

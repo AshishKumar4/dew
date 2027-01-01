@@ -40,7 +40,9 @@ from dew.interop.families.deepseek import (
     v4_depth,
     v4_layer_routes,
     v4_prepare,
+    v4_projections,
     v4_routes,
+    v4_streams,
 )
 from dew.interop.layouts import Route, mapped, one_of
 from dew.interop.towers.deepseek_v41 import (
@@ -52,7 +54,6 @@ from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.deepseek_v4 import DeepseekV4Mixer
 from dew.nn.engram import Engram
-from dew.nn.hyper_connections import HyperConnections
 
 # The release's config.json nests the text model's fields under text_config
 # beside a vision tower.
@@ -181,12 +182,9 @@ def _v41_decoder(hf_config: Mapping[str, object], used: set[str], *, media_bias:
              'index_head_dim': record_int(text, 'index_head_dim')}
     seen.update(index)
     fields: dict[str, object] = {
-        'q_lora_rank': record_int(text, 'q_lora_rank'),
-        'o_groups': record_int(text, 'o_groups'), 'o_lora_rank': record_int(text, 'o_lora_rank'),
-        'rope_head_dim': rope_width, 'compressor': None, 'compress_rate': None,
+        **v4_projections(text, seen), 'rope_head_dim': rope_width, 'compressor': None, 'compress_rate': None,
         'query_norm': False, 'kv_qat': True}
     mixer = {'class': 'deepseek_v4', 'fields': fields}
-    seen.update(('q_lora_rank', 'o_groups', 'o_lora_rank'))
     compressed = native_fields(LayerKind)(window=window, rope_theta=compress_theta, rope_scaling=None)
     compressed['rope_scaling'] = ramp
     kinds, layer_types, shared = _v41_kinds(text, layers, ratios[:layers], modes, fields,
@@ -203,8 +201,9 @@ def _v41_decoder(hf_config: Mapping[str, object], used: set[str], *, media_bias:
     if not isinstance(norm_topk, bool):
         refuse('norm_topk_prob', 'expected a boolean')
     seen.update(('moe_intermediate_size', 'scoring_func', 'n_shared_experts', 'norm_topk_prob',
-                 'n_routed_experts', 'num_experts_per_tok', 'routed_scaling_factor', 'swiglu_limit',
-                 'hc_mult', 'hc_eps', 'hc_sinkhorn_iters'))
+                 'n_routed_experts', 'num_experts_per_tok', 'routed_scaling_factor', 'swiglu_limit'))
+    streams = v4_streams(text, seen)
+    streams.update(head='carried', single_pass=True)
     config.update(
         mixer=mixer, kinds=kinds, kv_shared_layers=tuple(shared),
         mixture=native_fields(Mixture)(experts=record_int(text, 'n_routed_experts'),
@@ -214,9 +213,7 @@ def _v41_decoder(hf_config: Mapping[str, object], used: set[str], *, media_bias:
                  scaling=record_float(text, 'routed_scaling_factor', 1.0),
                  shared_features=moe, expert_features=moe, media_bias=media_bias),
         swiglu_limit=record_float(text, 'swiglu_limit', 0.0) or None,
-        hyper_connections=native_fields(HyperConnections)(
-            hc_mult=record_int(text, 'hc_mult', 4), hc_eps=record_float(text, 'hc_eps', 1e-6),
-            hc_sinkhorn_iters=record_int(text, 'hc_sinkhorn_iters', 20), head='carried', single_pass=True))
+        hyper_connections=streams)
     engram = _v41_engram(text, seen)
     if engram is not None:
         config['engram'] = engram

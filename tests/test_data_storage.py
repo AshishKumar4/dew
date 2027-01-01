@@ -225,3 +225,33 @@ def test_a_runs_mirror_metrics_count_its_loading_workers_reads(tmp_path, workers
     own = since.metrics()
     assert {name: statistics[name] for name in COUNTED} == {name: own.get(name, 0.0) + workers_did[name]
                                                             for name in COUNTED}
+
+
+@pytest.mark.parametrize("read", ["indexed", "streamed"])
+def test_an_exports_records_are_read_in_the_codec_its_manifest_names(tmp_path, read):
+    """A sharded export is read as its manifest says its records are written: Dew's rows decoded, and one in a
+    codec this Dew has no reader for refused, never handed on as the bytes it holds.""" import hashlib
+
+    import numpy as np
+
+    from dew.data import Loading, Memory
+    from dew.data.compile import compile
+    from dew.data.dataset import DataPartition
+    from dew.data.sinks import export
+    from dew.data.storage import EXPORT_MANIFEST
+
+    root = tmp_path / "records"
+    export(Memory([{"id": np.int64(index)} for index in range(4)]), str(root), format="array_record")
+
+    def rows():
+        loader = compile(Files(str(root)).repeat().batch(4), read=read, loading=Loading(workers=0))
+        return sorted(np.asarray(next(loader.train(DataPartition()))["id"]).tolist())
+
+    assert rows() == [0, 1, 2, 3]
+    manifest = json.loads((root / EXPORT_MANIFEST).read_text())
+    for codec in (manifest["codec"] + 1, "zstd"):
+        stated = json.dumps({**manifest, "codec": codec}, sort_keys=True, separators=(",", ":")).encode()
+        (root / EXPORT_MANIFEST).write_bytes(stated)
+        (root / "_SUCCESS").write_text(hashlib.sha256(stated).hexdigest())
+        with pytest.raises(ValueError):
+            rows()

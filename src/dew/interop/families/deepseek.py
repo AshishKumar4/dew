@@ -835,6 +835,22 @@ def dspark_fields(text: Mapping[str, object], layers: int, ratios: Sequence[obje
             layer_type='sliding_attention', reads=reads)
 
 
+def v4_projections(text: Mapping[str, object], used: set[str]) -> dict[str, int]:
+    """A V4-family attention's low-rank query and grouped output projections, as its config sizes them."""
+    names = ('q_lora_rank', 'o_groups', 'o_lora_rank')
+    used.update(names)
+    return {name: record_int(text, name) for name in names}
+
+
+def v4_streams(text: Mapping[str, object], used: set[str]) -> NativeFields[HyperConnections]:
+    """A V4-family block's residual streams (mHC), as its config states them, which each release then reads
+    out by a head of its own."""
+    used.update(('hc_mult', 'hc_eps', 'hc_sinkhorn_iters'))
+    return native_fields(HyperConnections)(
+        hc_mult=record_int(text, 'hc_mult', 4), hc_eps=record_float(text, 'hc_eps', 1e-6),
+        hc_sinkhorn_iters=record_int(text, 'hc_sinkhorn_iters', 20))
+
+
 def _v4_pattern(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
     """A DeepSeek V4 config's layers' kinds (`_v4_layer_types`), read before the shared decoder's."""
     record['layer_types'] = _v4_layer_types(hf_config, record_int(hf_config, 'num_hidden_layers'), used)
@@ -862,7 +878,7 @@ def _deepseek_v4_config(hf_config: Mapping[str, object], used: set[str],
     layers = record_int(hf_config, 'num_hidden_layers')
     heads = record_int(hf_config, 'num_attention_heads')
     head_dim = record_int(hf_config, 'head_dim', record_int(hf_config, 'hidden_size') // heads)
-    layer_types = _v4_layer_types(hf_config, layers, used)
+    layer_types = _records.strings(config['layer_types'], 'layer_types')
     mlp_kinds = _v4_mlp_kinds(hf_config, layers, used)
     rope_width, partial = _v4_rope_width(hf_config, used, head_dim)
     max_pos = record_int(hf_config, 'max_position_embeddings', DEFAULT_MAX_SEQ_LEN)
@@ -889,9 +905,7 @@ def _deepseek_v4_config(hf_config: Mapping[str, object], used: set[str],
         refuse("attention_bias=True",
                 "V4 builds every attention projection bias-free "
                 "(modeling_deepseek_v4.py:777-786)")
-    used.update(('q_lora_rank', 'o_groups', 'o_lora_rank',
-                 'index_topk', 'index_n_heads', 'index_head_dim',
-                 'swiglu_limit', 'hc_mult', 'hc_eps', 'hc_sinkhorn_iters'))
+    used.update(('index_topk', 'index_n_heads', 'index_head_dim', 'swiglu_limit'))
     # Transformers omits the prediction depth (modeling_deepseek_v4.py:1212);
     # the released inference/model.py MTPBlock executes its raw-stream
     # e_proj/h_proj composition, and V4-Flash-0731's replaces it with DSpark's
@@ -901,11 +915,10 @@ def _deepseek_v4_config(hf_config: Mapping[str, object], used: set[str],
     # parallel hint.
     used.update(('num_nextn_predict_layers', 'output_router_logits',
                  'router_aux_loss_coef', 'router_jitter_noise', 'ep_size'))
-    groups = record_int(hf_config, 'o_groups')
+    projections = v4_projections(hf_config, used)
+    groups = projections['o_groups']
     fields: dict[str, object] = {
-        'q_lora_rank': record_int(hf_config, 'q_lora_rank'),
-        'o_groups': groups,
-        'o_lora_rank': record_int(hf_config, 'o_lora_rank'),
+        **projections,
         'rope_head_dim': rope_width,
         'compressor': None, 'compress_rate': None,
         'index_topk': None, 'index_n_heads': None, 'index_head_dim': None}
@@ -936,9 +949,8 @@ def _deepseek_v4_config(hf_config: Mapping[str, object], used: set[str],
     config['num_nextn_predict_layers'] = depth
     # The residual streams every V4 layer reads and writes, each layer collapsing them through a learned
     # head of its own (DeepseekV4HyperHead, modeling_deepseek_v4.py:946-962).
-    streams = native_fields(HyperConnections)(
-        hc_mult=record_int(hf_config, 'hc_mult', 4), hc_eps=record_float(hf_config, 'hc_eps', 1e-6),
-        hc_sinkhorn_iters=record_int(hf_config, 'hc_sinkhorn_iters', 20), head='weighted')
+    streams = v4_streams(hf_config, used)
+    streams['head'] = 'weighted'
     config.update(
         mixer=mixer,
         kinds=kinds,

@@ -187,6 +187,7 @@ class PromptRollout:
 class LMRunConfig(DecoderRunConfig):
     """A decoder's run (`DecoderRunConfig`) plus the settings specific to language models."""
 
+    BUILT: ClassVar[tuple[str, ...]] = (*DecoderRunConfig.BUILT, "tokenizer")
     DERIVED: ClassVar[Mapping[str, tuple[str, ...]]] = {"objective": ("exit_entropy",)}
     """`RunConfig.DERIVED`: its objective's exit weight, which a new run of a gated loop derives
     (`fresh_gate`)."""
@@ -211,8 +212,9 @@ class LMRunConfig(DecoderRunConfig):
     optim: OptimConfig = dataclasses.field(
         default_factory=lambda: OptimConfig(lr=6e-4, optimizer=AdamW(weight_decay=0.1),
                                             clip=1.0))
-    tokenizer: str = "byte"
-    """The tokenizer the ids were written with: 'byte', or an HF tokenizer name."""
+    tokenizer: str | None = None
+    """The tokenizer the ids were written with, which the data states: 'byte', or an HF tokenizer name. None
+    takes it, which the run's record then names; one stated here is held to it."""
     prompt: str = ""
     """The prompt that validation samples continue; an empty prompt continues a newline."""
     max_new_tokens: int = 128
@@ -260,6 +262,8 @@ class LMRunConfig(DecoderRunConfig):
         if objectives.label(self.objective.name) == "block_diffusion" and tokens.packed:
             raise ValueError("block_diffusion trains on spans of the stream, not packed documents")
         written, vocab_size = tokens.tokenizer, tokens.vocab_size
+        if self.tokenizer is None:
+            return dataclasses.replace(self, tokenizer=written).build_run()
         if self.tokenizer != written:
             # Decoding with a different tokenizer than the ids were written with
             # produces text that says nothing about the model.
@@ -364,6 +368,11 @@ class LMRunConfig(DecoderRunConfig):
         """Perplexity, where the run evaluates a validation split it holds."""
         return (MetricConfig(functools.partial(Perplexity)),) if validates else ()
 
+    @property
+    def written(self) -> str:
+        """The tokenizer the run's ids were written with: its own where it states one, else its data's."""
+        return self.tokens().tokenizer if self.tokenizer is None else self.tokenizer
+
     def tokens(self) -> Tokens:
         """The token windows this run trains on, as its chain states them (`Dataset.facts`): their
         tokenizer, vocabulary and length. Raises ValueError for a chain that states none, which an LM
@@ -398,7 +407,7 @@ class LMRunConfig(DecoderRunConfig):
         """The run's tokenizer as its checkpoints record it for every loader."""
         from dew.inference import RunProcessor
 
-        return RunProcessor(tokenizer_for(self.tokenizer))
+        return RunProcessor(tokenizer_for(self.written))
 
     def samples(self) -> Samples:
         """What the objective generates and decodes at every validation. The
@@ -406,7 +415,7 @@ class LMRunConfig(DecoderRunConfig):
         export and `dew.pipeline` decode with it."""
         if self.max_new_tokens <= 0:
             return Samples(prompt=[], max_new_tokens=0, sampling=self.sampling)
-        tokenizer = tokenizer_for(self.tokenizer)
+        tokenizer = tokenizer_for(self.written)
         return Samples(prompt=tokenizer.encode(self.prompt or "\n"), max_new_tokens=self.max_new_tokens,
                        sampling=self.sampling, decode=tokenizer.decode)
 
@@ -482,7 +491,7 @@ class LMRunConfig(DecoderRunConfig):
             raise ValueError("masked_diffusion trains a model with a mask token id: continue a --pretrained "
                              "diffusion checkpoint, which carries one, or name the model's mask_token_id "
                              "beside causal=False")
-        decode = None if self.max_new_tokens <= 0 else tokenizer_for(self.tokenizer).decode
+        decode = None if self.max_new_tokens <= 0 else tokenizer_for(self.written).decode
         return self.objective.build(model=model if source is None else source,
                                     process=MDLM(mask_id=int(mask))(), seq_len=self.tokens().seq_len + 1,
                                     decode=decode, variables=variables, processor=self.processor())

@@ -24,7 +24,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TextIO
+from typing import TYPE_CHECKING, Any, Protocol, TextIO
 
 import jax
 import numpy as np
@@ -353,6 +353,17 @@ class LocalTracker(_OwnedTracker):
         files = write_artifact(value, prefix)
         self._write('records.jsonl', {'type': type(value).__name__, 'step': step,
                                     'time': time.time(), 'files': [path.name for path in files]})
+
+    def records(self, kind: type) -> list[dict[str, Any]]:
+        """The fields of each record of `kind` the journal holds (`artifact`), in the order they were
+        reported, as `tracker_json` wrote them; none where no report wrote one yet."""
+        self._check()
+        journal = self.directory / 'records.jsonl'
+        if not journal.exists():
+            return []
+        with journal.open() as handle:
+            rows = [json.loads(line) for line in handle]
+        return [row['value'] for row in rows if row['type'] == kind.__name__]
 
     def scalars(self) -> list[tuple[int, dict[str, float]]]:
         """The scalars the journal holds, each report's step and values in the order they were
