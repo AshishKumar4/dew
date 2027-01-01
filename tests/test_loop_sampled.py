@@ -18,7 +18,6 @@ from dew.objectives.base import Step
 from dew.objectives.lm.objective import LMObjective
 from dew.training.phase_passes import SampledPasses
 
-
 DRAWS = 2_500
 """The microbatches a seed's key draws a law's counts at."""
 

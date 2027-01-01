@@ -16,7 +16,6 @@ from dew.nn.kernels.diagonal import diagonal_scan
 from dew.nn.kernels.generation import Choice
 from dew.nn.mixers import mamba
 
-
 S, BF, F32 = jax.ShapeDtypeStruct, jnp.bfloat16, jnp.float32
 ROWS = P("data")
 

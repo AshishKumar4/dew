@@ -16,7 +16,6 @@ from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures
 
 from dew.nn.kernels import compiling, generation, targets
 
-
 TRITON_TARGETS = ("sm80", "sm120")
 """The GPUs the Triton kernels' compile gates take: mma.sync's two shared-memory budgets, an A100's 164 KiB
 and the consumer parts' ~100 KiB (an Ada's 100 KiB the same budget an RTX PRO 6000's is, for the same
