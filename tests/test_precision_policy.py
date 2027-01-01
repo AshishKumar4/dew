@@ -101,8 +101,8 @@ def test_an_fp32_call_stating_highest_multiplies_every_product_at_highest(implem
     (`precision.at_precision`, which holds the call's precision over the backward a custom derivative traces
     after the call): jax.nn's xla attention, traced as an H100 runs it; Rime's route, whose launch's meaning
     (`composites.attention_surface`'s decomposition) a host targeting no GPU runs, its composites stating the
-    call's precision (`attention.fp32_products`), as Rime's launch computes at it where its planner takes an
-    fp32 call; and splash's route, its Pallas kernels interpreted off a TPU. Never at the run's default."""
+    call's precision, as Rime's launch computes at it where its planner takes an fp32 call; and splash's
+    route, its Pallas kernels interpreted off a TPU. Never at the run's default."""
     def loss(q, k, v):
         return jnp.sum(scaled_dot_product_attention(q, k, v, implementation=implementation,
                                                     precision="highest", causal=True) ** 2)

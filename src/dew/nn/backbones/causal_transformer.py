@@ -1329,6 +1329,11 @@ class CausalTransformer(LinearProducts):
         """Whether the model holds a continuum level (`SteppedInContext`)."""
         return self.continuum is not None
 
+    @property
+    def in_context_levels(self) -> int:
+        """The continuum levels the model holds, a chain's count (`SteppedInContext`)."""
+        return 0 if self.continuum is None else len(continuum_chain(self.continuum))
+
     def head_bounds(self, states) -> HeadTerms:
         """What bounds a slot loss's curvature and slope in the `states` `head_logits` reads
         (`decoder_head.bounds`)."""

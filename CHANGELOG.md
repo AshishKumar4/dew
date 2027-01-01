@@ -8,7 +8,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 ## Unreleased
 
 - `dew.GpuFacts` no longer states `bundles`, the thread counts of Pallas Mosaic GPU launches, which no kernel
-  of Dew's makes. A GPU's clocks, memories and instruction facts are as they were.
+  of Dew's makes, and `dew.nn.kernels.targets` no longer names them (`register_bundles`, `MMA`, `WGMMA` and
+  their variants). A GPU's clocks, memories and instruction facts are as they were.
+- `dew.nn.moe.paired_projections` is gone. `gated_experts` runs the gate and up products as one pair.
+  `dew.nn.router_losses.sequence_router_losses` is gone too: `ExpertBalance(seq_aux=True)` takes the same
+  loss, and `sequence_router_moments` with `global_router_loss` computes it.
 - A mixture quantized for serving decodes reading its experts where their stack holds them: a scanned decode
   hands each layer the stacked banks whole, FP8 weights alone read in place by Rime's GEMM on Hopper and
   Blackwell (each code times its column's scale, as Qwix dequantizes it), where every step cut each layer's
