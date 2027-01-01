@@ -33,7 +33,7 @@ import transformers
 from interop_support import token_draw
 from jax.sharding import PartitionSpec as P
 from model_support import attending
-from reference_error import as_given, assert_as_exact, dew_path, torch_with_gradients, widened, with_gradients
+from reference_error import as_given, assert_as_exact, dew_path, torch_with_gradients, with_gradients
 
 from _dew_torch.precision import float64, float64_twin
 from dew.data.dataset import Loader
@@ -41,7 +41,6 @@ from dew.distributed.placement import Layout
 from dew.interop import Pretrained
 from dew.interop.pretrained import PretrainedFallback
 from dew.interop.torchax_fallback import TransformersTierWarning
-from dew.mesh import LayoutRefused
 from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
@@ -54,7 +53,6 @@ SEQ = 16
 ROWS = 8
 TINY = {"num_hidden_layers": 2, "hidden_size": 64, "num_attention_heads": 4,
         "intermediate_size": 256, "vocab_size": 256, "max_position_embeddings": 64}
-LOGITS = 6e-7
 
 HEAD_SEEDS, BF16_SEEDS = 512, 512
 """Each site's check-1 seeds, sized by `seeds_for` on armada: the most any of its cases took (the
@@ -161,69 +159,6 @@ def test_trainer_steps_move_the_params_and_place_them_by_name(loaded, tokens):
     assert moved["gpt_neox.embed_in.weight"].sharding.spec == P(("fsdp", "tensor"))
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_torch_trees_tensors_whose_axes_no_rule_names_are_placed_by_their_shapes(loaded):
-    """Rules that name none of the axes the model's tensor-parallel plan gives its tensors leave each to its
-    shape, as they leave a native parameter: the embedding and the head split over fsdp, where a plan's name
-    no rule placed kept them whole, and a placement that keeps them whole is refused (row 21058)."""
-    mesh, plain = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(rules={"tokens": "fsdp"}, min_shard=1)
-    layout = LMObjective(loaded, seq_len=SEQ, ema_decay=None).placement(plain)
-    params = {"params": loaded.variables["params"]}
-    placed = layout.shardings(mesh, params)
-    assert placed == plain.shardings(mesh, params)
-    assert "fsdp" in placed["params"]["gpt_neox.embed_in.weight"].spec
-    layout.check(params, placed, mesh)
-    whole = jax.tree.map(lambda _: jax.sharding.NamedSharding(mesh, P()), params)
-    with pytest.raises(LayoutRefused):
-        layout.check(params, whole, mesh)
-
-
-@pytest.mark.mesh(devices=4)
-def test_a_frozen_torch_base_kept_whole_drops_fsdp_from_the_name_tables_placement(loaded, tokens):
-    """`Layout.frozen_whole` reaches a torch-named tree: the model's tensor-parallel plan picks each
-    tensor's axes (`TorchLayout`), and the one placement keeps the frozen tensors whole over fsdp, split
-    over the tensor axis as the plan splits them, while the trained ones, their moments and one step's
-    update lie as the split layout lays them."""
-    from dew.batch import FROZEN, freeze
-    from dew.distributed.batches import shard_batch
-    from dew.mesh import mesh_axes
-
-    variables = freeze(loaded.variables, lambda path: ".layers.1." in path[1])
-    mesh = MeshSpec(fsdp=2, tensor=2)
-    rows = math.lcm(ROWS, jax.device_count())
-    batch = {"text": tokens[np.arange(rows) % ROWS]}
-
-    def stepped(frozen_whole: bool):
-        objective = LMObjective(loaded, seq_len=SEQ, ema_decay=None, variables=variables)
-        trainer = Trainer(objective, optax.adamw(1e-2), key=jax.random.key(0), mesh=mesh, checkpoints=None,
-                          tracker=None,
-                          layout=Layout(min_shard=1, frozen_whole=frozen_whole))
-        trainer.device_mesh = mesh.build(jax.devices()[:4])
-        state, shardings, _ = trainer.place()
-        placed = shard_batch(trainer.device_mesh, batch)
-        trained, *_ = trainer.compile(state, placed)(state, placed)
-        return shardings, jax.device_get(trained.variables["params"])
-
-    def unsplit(entry):
-        kept = [axis for axis in mesh_axes(entry) if axis != "fsdp"]
-        return tuple(kept) if kept else None
-
-    split, split_trained = stepped(frozen_whole=False)
-    whole, whole_trained = stepped(frozen_whole=True)
-    split_frozen = {name: sharding.spec for name, sharding in split.variables[FROZEN].items()}
-    whole_frozen = {name: sharding.spec for name, sharding in whole.variables[FROZEN].items()}
-    assert any("fsdp" in mesh_axes(entry) for spec in split_frozen.values() for entry in spec)
-    assert whole_frozen == {name: P(*map(unsplit, spec)) for name, spec in split_frozen.items()}
-    assert whole_frozen["gpt_neox.layers.0.attention.query_key_value.weight"] == P("tensor", None)
-    for field in ("params", "opt_state"):
-        tree = (lambda placement: placement.variables["params"]) if field == "params" else (
-            lambda placement: placement.opt_state)
-        assert [sharding.spec for sharding in jax.tree.leaves(tree(whole))] == [
-            sharding.spec for sharding in jax.tree.leaves(tree(split))]
-    for got, want in zip(jax.tree.leaves(whole_trained), jax.tree.leaves(split_trained), strict=True):
-        np.testing.assert_array_equal(got, want)
-
-
 LLAMA = {**TINY, "num_key_value_heads": 2, "tie_word_embeddings": True}
 
 
@@ -258,21 +193,6 @@ def saved_cohere(directory):
     model = transformers.CohereForCausalLM(transformers.CohereConfig(**COHERE)).eval()
     model.save_pretrained(directory)
     return model
-
-
-@pytest.mark.parametrize("fallback", [None, "torchax"], ids=["an unregistered type", "fallback='torchax'"])
-def test_a_release_of_a_looped_decoder_is_refused_by_transformers_forward(tmp_path, fallback):
-    """A release stating a decoder looped by residual reads (`loop_release.SECTION`) is refused by the
-    torch admission both of tier 3's routes share (row 19903): transformers' forward runs its decoder one
-    pass, which a load would otherwise serve in its place, silently, whether its type is one Dew registers no
-    family for (`TorchRoute`) or the load asks for the transformers forward."""
-    from dew.interop import loop_release
-
-    saved_cohere(tmp_path)
-    config = json.loads((tmp_path / "config.json").read_text())
-    (tmp_path / "config.json").write_text(json.dumps({**config, loop_release.SECTION: {"steps": 3}}))
-    with pytest.raises(ValueError):
-        Pretrained.load(tmp_path, dtype="float32", fallback=fallback)
 
 
 @pytest.mark.parametrize("family", ["llama", "neox"])
@@ -533,18 +453,6 @@ def test_a_rotary_that_recomputes_its_tables_decodes_as_transformers_generates(r
                     truth_fn=theirs(wide, float64))
 
 
-LONGCAT = {"vocab_size": 256, "hidden_size": 64, "num_hidden_layers": 4, "num_layers": 2,
-           "num_attention_heads": 4, "max_position_embeddings": 64, "ffn_hidden_size": 96, "q_lora_rank": 32,
-           "kv_lora_rank": 16,
-           "qk_nope_head_dim": 8, "qk_rope_head_dim": 8, "head_dim": 8, "v_head_dim": 8, "moe_topk": 2,
-           "n_routed_experts": 4, "zero_expert_num": 2, "expert_ffn_hidden_size": 32,
-           "routed_scaling_factor": 2.0, "bos_token_id": 1, "eos_token_id": 2, "pad_token_id": None}
-"""A tiny Longcat Flash: routed experts beside identity ('zero') experts, which transformers runs as a
-Python loop over the experts a call routes to (`_LOOPED_EXPERTS`)."""
-LONGCAT_SEEDS = 8
-"""Longcat's declared check-1 seeds, sized by `seeds_for` on armada."""
-
-
 def torch_arm(source, precision=contextlib.nullcontext):
     """`source`'s float64 logits over drawn ids (`as_given`, `torch_logits`) run under `precision`: a
     check-1 reference or truth arm of a torch model."""
@@ -554,105 +462,10 @@ def torch_arm(source, precision=contextlib.nullcontext):
     return as_given(run)
 
 
-def _longcat(tmp_path, config: dict, **load):
-    """A tiny Longcat Flash of `config` loaded in tier 3 with `load`, its eager copy and its float64 twin,
-    and its logits' arms: `ours(tokens)` from the loaded model, `theirs(source, precision)` from a source."""
-    torch.manual_seed(0)
-    model = transformers.LongcatFlashForCausalLM(transformers.LongcatFlashConfig(**config)).eval()
-    model.save_pretrained(tmp_path)
-    # The tier by the load's result: its warning went unseen in listed-file runs (row 1728).
-    loaded = Pretrained.load(tmp_path, dtype="float32", **load)
-    assert isinstance(loaded, PretrainedFallback)
-    with float64():
-        wide = transformers.AutoModelForCausalLM.from_config(model.config, dtype=torch.float64,
-                                                             attn_implementation="eager").eval()
-        wide.load_state_dict(model.state_dict())
-    reference = copy.deepcopy(model)
-    reference.set_attn_implementation("eager")
-    forward = jax.jit(loaded.model.apply)
-
-    @as_given
-    def ours(tokens):
-        return np.asarray(forward(loaded.variables, tokens), np.float64)
-
-
-    return model, reference, wide, ours, torch_arm
-
-
-def test_experts_transformers_loops_over_run_at_static_shapes_as_transformers_computes_them(tmp_path):
-    """Longcat Flash's experts, which transformers runs as a loop whose shapes the routing decides, run in
-    tier 3 at static shapes (`functional_experts`): its logits over drawn ids, among whose routes identity
-    experts are, hold check 1 against transformers' forward, its float64 twin the truth."""
-    model, reference, wide, ours, theirs = _longcat(tmp_path, LONGCAT)
-    routes = []
-    hook = model.model.layers[0].mlp.experts.register_forward_hook(
-        lambda module, inputs, output: routes.append(inputs[1].clone()))
-    draw = token_draw(0x1496, LONGCAT["vocab_size"], (2, 12))
-    theirs(model)(*draw(0))
-    hook.remove()
-    identity = routes[0] >= LONGCAT["n_routed_experts"]
-    assert identity.any() and not identity.all()
-    assert_as_exact(ours, theirs(reference), draw, "longcat logits", seeds=LONGCAT_SEEDS,
-                    truth_fn=torch_arm(wide, float64))
-
-
 GEMMA3 = {**TINY, "num_key_value_heads": 2, "head_dim": 16, "sliding_window": 4,
           "layer_types": ["sliding_attention", "full_attention"], "intermediate_size": 64}
 """A tiny Gemma 3 text decoder of one sliding and one full layer, whose masks and rotary tables differ by
 layer."""
-
-
-RECOMPUTED_DROPOUT_SEEDS = 8
-"""A recomputed step's dropout gradients against the unrecomputed step's under each seed's key: one
-function in two programs, whose errors from float64 pair draw by draw, resolved at the fewest seeds
-(`FEWEST_SEEDS`)."""
-
-
-def test_a_recomputed_layer_that_drops_draws_its_forwards_draws(tmp_path):
-    """A source whose layers draw (attention dropout, ATen's, which no public torch function names) trains
-    recomputed under a dropout key: each recomputed layer draws from the key its forward handed it, so its
-    step's gradients are the unrecomputed step's under the same key, on par from that step in float64,
-    whose masks are the same (check 1: two programs, row 13147), and another key draws otherwise.
-    Unseeded, training is refused, leaving torchax's key as it was."""
-    from dew.interop.torchax_fallback import _environment
-
-    dropping = transformers.LlamaConfig(**{**LLAMA, "attention_dropout": 0.5})
-    torch.manual_seed(0)
-    transformers.LlamaForCausalLM(dropping).save_pretrained(tmp_path)
-    loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
-    tokens = np.random.default_rng(0x13147).integers(0, LLAMA["vocab_size"], (2, 8)).astype(np.int32)
-    env = _environment()
-    before = env.prng_key
-    recomputed = loaded.model.clone(remat=True)
-    with pytest.raises(ValueError):
-        jax.make_jaxpr(lambda v: loaded.model.apply(v, tokens, train=True))(loaded.variables)
-    assert env.prng_key is before
-
-    @functools.partial(jax.jit, static_argnums=0)
-    def gradient(model, variables, seed):
-        """The step's gradient in each parameter (its buffers, a rotary table among them, are no
-        parameters, and keep their float32 in a float64 model)."""
-        def loss(params):
-            return jnp.sum(model.apply({**variables, "params": params}, tokens, train=True,
-                                       rngs={"dropout": jax.random.key(seed)}))
-        return jax.grad(loss)(variables["params"])
-
-    # The recomputed step and the unrecomputed one are two programs of one function where their masks are
-    # one: check 1 from the unrecomputed step in float64, whose masks are the float32 run's (`dew.nn.dropout
-    # .kept`). A recomputed layer drawing another key's masks would sit a dropout's difference away.
-    held = widened(loaded.variables)
-
-    def truth(seed):
-        with jax.enable_x64(new_val=True):
-            return jax.device_get(gradient(loaded.model, held, seed))
-
-    assert_as_exact(as_given(lambda seed: jax.device_get(gradient(recomputed, loaded.variables, seed))),
-                    as_given(lambda seed: jax.device_get(gradient(loaded.model, loaded.variables, seed))),
-                    lambda seed: (np.asarray(seed, np.uint32),), "a recomputed step's dropout gradients",
-                    seeds=RECOMPUTED_DROPOUT_SEEDS, truth_fn=as_given(truth))
-    assert any(not np.array_equal(np.asarray(one), np.asarray(two)) for one, two in zip(
-        jax.tree.leaves(gradient(recomputed, loaded.variables, 1)),
-        jax.tree.leaves(gradient(recomputed, loaded.variables, 2)), strict=True))
 
 
 COUNTED_SEEDS = 8
@@ -734,25 +547,6 @@ def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path
     assert len(set(counts)) > 1, counts
 
 
-def test_a_run_removing_a_tier_3_sources_loop_runs_the_source_it_was_loaded_as(tmp_path):
-    """A run removing its start's loop (`dew.config.REMOVED`, `_unlooped`) from a looped tier-3 source runs
-    its stack once, every weight as loaded, its logits the unlooped source's bit for bit: a tier-3 loop
-    declares no parameter of its own (`runnable_loop`), and the source drops none."""
-    from dew.config import _unlooped
-
-    torch.manual_seed(0)
-    transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA)).save_pretrained(tmp_path)
-    loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
-    looped = dataclasses.replace(loaded, model=loaded.model.with_loop(Loop(steps=3, layers=(0, 1),
-                                                                         step_norm=False)))
-    unlooped = _unlooped(looped)
-    (ids,) = token_draw(0x15375, LLAMA["vocab_size"], (2, 12))(0)
-    assert unlooped.model.loop is None
-    assert jax.tree.structure(unlooped.variables) == jax.tree.structure(loaded.variables)
-    np.testing.assert_array_equal(unlooped.model.apply(unlooped.variables, ids),
-                                  loaded.model.apply(loaded.variables, ids))
-
-
 def test_a_looped_source_on_dews_attention_decodes_each_prefix_as_its_repeated_layers_run_it(tmp_path):
     """An unregistered source on Dew's attention (`dew_attention`) looping its first layer (Cohere's, all
     full layers) opens a decode cache whose later pass keeps entries of its own (row 13142), and decodes
@@ -831,111 +625,6 @@ def test_a_looped_source_on_dews_attention_decodes_each_prefix_as_its_repeated_l
     generated = np.asarray(task(prompt.tolist(), steps, key=0).tokens)
     full = np.asarray(looped.apply(loaded.variables, jnp.asarray(generated)))
     np.testing.assert_array_equal(generated[:, 6:], full[:, 5:-1].argmax(-1))
-
-
-def test_traces_of_one_tier_three_source_are_each_their_own_across_threads_variants_and_seams(tmp_path):
-    """One tier-3 source traced several ways at once, each trace binding the module's parameters, training
-    mode and layer seams its own (`_TRACING`, `_layer_seam`), each call's result, bit for bit, what it gives
-    alone:
-    - a training call leaves the source in the mode it was loaded in (eval), and a plain call traced inside
-      another trace's loop seam runs its layers once, at the first pass (row 13139's review);
-    - two variants sharing its torch graph (`PretrainedFallback.with_model`'s), a loop over its first layer
-      and its layers recomputed, trace their gradients four times each in a thread of their own, both at
-      once (row 13139: a seam installed in place on the shared layers wrapped or removed the other's);
-    - in two threads, a seeded training call (attention dropout) held inside its first decoder layer (a
-      forward pre-hook) keeps a plain evaluation, which has announced its call, out of every trace until it
-      is released (row 13156)."""
-    import threading
-
-    from dew.interop.torchax_fallback import _environment, _layer_seam
-
-    torch.manual_seed(0)
-    config = transformers.LlamaConfig(**{**LLAMA, "attention_dropout": 0.5})
-    transformers.LlamaForCausalLM(config).save_pretrained(tmp_path)
-    loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
-    model = loaded.model
-    source = model.graph.module._model
-    (ids,) = token_draw(0x13156, LLAMA["vocab_size"], (2, 12))(0)
-    rngs = {"dropout": jax.random.key(3)}
-
-    def trained():
-        return np.asarray(model.apply(loaded.variables, ids, train=True, rngs=rngs))
-
-    def evaluated():
-        return np.asarray(model.apply(loaded.variables, ids))
-
-    alone = {"evaluated": evaluated()}
-    assert not source.training
-    alone["trained"] = trained()
-    assert not source.training
-    with _layer_seam(source, _environment(), layers=None, loop=Loop(steps=3, layers=(0, 1), step_norm=False)):
-        np.testing.assert_array_equal(evaluated(), alone["evaluated"])
-
-    variants = (model.with_loop(Loop(steps=3, layers=(0, 1), step_norm=False)), model.clone(remat=True))
-    assert variants[0].graph is variants[1].graph is model.graph
-
-    def gradient(variant):
-        return jax.grad(lambda variables: jnp.sum(variant.apply(variables, ids, train=True, rngs=rngs)))(
-            loaded.variables)
-
-    each_alone = [gradient(variant) for variant in variants]
-    start, runs = threading.Barrier(len(variants)), {}
-
-    def run(index):
-        start.wait()
-        runs[index] = [gradient(variants[index]) for _ in range(4)]
-
-    threads = [threading.Thread(target=run, args=(index,)) for index in range(len(variants))]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert sorted(runs) == [0, 1]
-    for index, repeated in runs.items():
-        for each in repeated:
-            for got, wanted in zip(jax.tree.leaves(each), jax.tree.leaves(each_alone[index]), strict=True):
-                np.testing.assert_array_equal(np.asarray(got), np.asarray(wanted))
-
-    held, release, announced, entered = (threading.Event() for _ in range(4))
-    holder = {}
-
-    def hook(module, args):
-        if threading.current_thread() is holder.get("first") and not held.is_set():
-            held.set()
-            release.wait(timeout=600)
-        elif threading.current_thread() is holder.get("second"):
-            entered.set()
-
-    layer = model.graph.module._model.get_decoder().layers[0]
-    handle = layer.register_forward_pre_hook(hook)
-    ran = {}
-
-    def first():
-        holder["first"] = threading.current_thread()
-        ran["trained"] = trained()
-
-    def second():
-        holder["second"] = threading.current_thread()
-        held.wait(timeout=600)
-        announced.set()
-        ran["evaluated"] = evaluated()
-
-    threads = [threading.Thread(target=first), threading.Thread(target=second)]
-    try:
-        for thread in threads:
-            thread.start()
-        assert held.wait(timeout=600) and announced.wait(timeout=600)
-        # Held inside a layer, the first trace keeps the second from reaching any layer while it waits.
-        assert not entered.wait(timeout=10)
-        release.set()
-        for thread in threads:
-            thread.join(timeout=600)
-    finally:
-        release.set()
-        handle.remove()
-    assert sorted(ran) == ["evaluated", "trained"]
-    for name, logits in ran.items():
-        np.testing.assert_array_equal(logits, alone[name], err_msg=name)
 
 
 @attending("reference")

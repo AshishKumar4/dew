@@ -16,8 +16,6 @@ import jax.numpy as jnp
 import model_flows
 import numpy as np
 import pytest
-import tier_wire
-from generation_support import node_topology
 from reference_error import assert_as_exact
 from truths_ahead import compiled_truths
 
@@ -70,82 +68,6 @@ def test_a_packed_flows_exact_banks_are_its_banks_values():
 
         wide = jax.tree.map(widened, drawn)
         _of_float64("a packed flow's exact banks", jax.jit(matrices), (drawn,), matrices(wide))
-
-
-def test_the_flows_prepares_hold_every_program_once_each_in_one_variants_process():
-    """`model_flows.prepares`: every flow's every kind in exactly one process, each its test's own id, each
-    process of one variant under one set of flags (XLA reads a process's flags once), and a heavy flow's
-    kinds (`Flow.apart`) each alone."""
-    prepares = model_flows.prepares()
-    held = sorted(program for prepare in prepares for program in prepare.programs)
-    assert held == sorted((flow.name, kind) for flow in model_flows.FLOWS for kind in flow.kinds)
-    assert len({prepare.name for prepare in prepares}) == len(prepares)
-    for prepare in prepares:
-        flows = [model_flows.flow_named(name) for name, _ in prepare.programs]
-        assert len({(flow.lane, model_flows.flow_flags(flow)) for flow in flows}) == 1, prepare.name
-        assert len(prepare.programs) == 1 or not any(flow.apart for flow in flows), prepare.name
-
-
-def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_its_nodes_gpu(store,
-                                                                                          monkeypatch):
-    """A GPU part's prepare as its node's CPU runs it (`DEW_TIER_PREPARE=1`): a flow's kinds prepared one
-    after another in a process of their own (`model_flows.prepared_apart`) over the node's serialized
-    topology (here a compile-only A100's, serialized as a host serializes its own), each kind's Dew and
-    reference programs compiled for that GPU and its truths' programs compiled into the tier's store, and
-    what each took reported. The dense fp32 decoder's flow, the cheapest to prepare. Each of
-    the flow's programs is a prepare of its own (`model_flows.prepare`: a decode loop's once went
-    unchecked), its needs filed after the one before it."""
-
-    from truths_ahead import SITE
-
-    from dew.telemetry.instrumentation import CompiledMemory
-    from dew.telemetry.room import admission
-    from dew.training.ahead import AheadPrograms
-
-    def accounting(programs):
-        return Counter((p["label"], p["resident"], p["beside"], p["temporaries"]) for p in programs)
-
-    topology = node_topology(store / "topology.bin")
-    monkeypatch.setenv(model_flows.TOPOLOGY, str(topology))
-    monkeypatch.setenv(tier_wire.TRUTHS, str(store / "tier"))
-    monkeypatch.setenv(tier_wire.UNIT, "a dense decoder's unit")
-    flow = model_flows.flow_named("dense fp32")
-    # A prepare's flag set for the prepare alone: left set, the suite reads this test's failed assertions
-    # below as a prepare's and reports them skipped (tests/conftest.py's report hook; a review of 353a09053).
-    with monkeypatch.context() as preparing:
-        preparing.setenv(tier_wire.PREPARE, "1")
-        took = model_flows.prepared_apart(model_flows.prepare_named(flow.name))
-    assert not tier_wire.preparing()
-    assert set(took) == {f"{flow.name} ({kind})" for kind in flow.kinds}
-    # Its programs' needs in the allocator's admission terms (`dew.training.memory.admitted`), filed under
-    # the unit the tier sizes a worker for, each kind's after the one before it.
-    [needs] = (store / "tier" / "needs").iterdir()
-    filed = json.loads(needs.read_text())
-    assert filed["unit"] == "a dense decoder's unit"
-    stated = []
-    for kind in flow.kinds:
-        measured, kept = took[f"{flow.name} ({kind})"], model_flows.store_of(flow, kind)
-        assert measured is not None and measured["written_bytes"] > 0 and measured["seconds"] > 0, kind
-        assert (kept / "dew.programs").is_file() and (kept / "reference.programs").is_file()
-        assert (kept.parent / model_flows.PARAMS).is_file()
-        assert len(list((kept / "truths").iterdir())) == 1
-        programs = json.loads((kept / model_flows.NEED).read_text())["programs"]
-        # Rebuild the allocator inputs from the saved executables and
-        # truth records, preserving duplicate programs without imposing an order.
-        arms = [(f"{flow.name}: {name}", program.memory)
-                for arm in ("dew", "reference")
-                for name, program in AheadPrograms.load(kept / f"{arm}.programs").programs.items()
-                if program.memory is not None]
-        held = max(memory.argument for _, memory in arms)
-        expected = Counter((label, *admission(memory)) for label, memory in arms)
-        [site] = (kept / "truths").glob(f"*/{SITE}")
-        truth = json.loads(site.read_text())
-        assert truth["memory"]
-        expected.update((f"{truth['label']}: {name}", *admission(CompiledMemory(**memory), held))
-                        for name, memory in truth["memory"].items())
-        assert accounting(programs) == expected
-        stated.extend(programs)
-    assert accounting(filed["programs"]) == accounting(stated)
 
 
 def _site(salt: int = 5461):

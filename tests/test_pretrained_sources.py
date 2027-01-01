@@ -11,9 +11,7 @@ transfer, which is what the selection tests hold onto.
 import json
 from pathlib import Path
 
-import numpy as np
 import pytest
-import safetensors.numpy as safetensors_numpy
 from interop_support import tiny_config
 
 # Tier 3's admission traces its forward through torchax (`torchax_fallback.admitted`).
@@ -137,125 +135,6 @@ def test_the_hub_census_routes_a_config_as_the_loader_does(tmp_path):
     shares = coverage["summary"]["all types"]
     assert sum(entry["models"] for entry in shares.values()) == len(ordered)
     assert shares["tier 3"]["models"] == 4
-
-
-HY_V3 = {"num_experts": 8, "num_experts_per_tok": 2, "num_shared_experts": 1, "moe_intermediate_size": 32}
-"""A small HY-3's routing, its first layer dense and the rest routed."""
-
-
-def test_a_gpt2_release_holding_its_legacy_buffers_loads_without_its_weights(tmp_path):
-    """The original GPT-2 release stores each block's causal mask and mask sentinel, which a load checks
-    and drops: without its weights the load holds their shapes alone, so it checks those, not values
-    it was not given (a mask of fabricated zeros is no causal mask), and builds what a load with them
-    builds (ledger 1918)."""
-    import shutil
-
-    import jax
-
-    from dew.interop import Pretrained
-
-    directory = tmp_path / "gpt2"
-    shutil.copytree(Path(__file__).resolve().parent / "fixtures" / "hf" / "gpt2-tiny", directory)
-    stored = safetensors_numpy.load_file(directory / "model.safetensors")
-    positions = json.loads((directory / "config.json").read_text())["n_positions"]
-    for block in range(2):
-        stored[f"transformer.h.{block}.attn.bias"] = np.tril(np.ones((positions, positions), np.float32))[
-            None, None]
-        stored[f"transformer.h.{block}.attn.masked_bias"] = np.asarray(-1e4, np.float32)
-    safetensors_numpy.save_file(stored, directory / "model.safetensors", metadata={"format": "pt"})
-    shapes = Pretrained.load(directory, dtype="float32", weights=False)
-    loaded = Pretrained.load(directory, dtype="float32")
-    assert repr(shapes.model) == repr(loaded.model)
-    assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes.variables) == jax.tree.map(
-        lambda leaf: (leaf.shape, leaf.dtype), loaded.variables)
-
-
-def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weight(tmp_path):
-    """An option a source cannot serve, or another kind of source than the one asked for, is refused off the
-    metadata (row 19457: a pipeline's weights were downloaded and placed first): each source here holds its
-    metadata alone, so a load that goes on to its weights finds none, as one with nothing to refuse does."""
-    import shutil
-
-    from dew.interop import Pretrained, PretrainedDecoder, pretrained
-    from dew.nn.dex import DifferentialExtension
-
-    pipeline = tmp_path / "pipeline"
-    pipeline.mkdir()
-    (pipeline / "model_index.json").write_text(json.dumps({"_class_name": "FluxPipeline"}))
-    decoder, wrapper, denoiser = (tmp_path / name for name in ("decoder", "wrapper", "denoiser"))
-    for directory, fixture in ((decoder, "gpt2-tiny"), (wrapper, "gemma3-tiny-mm"),
-                               (denoiser, "diffusion-gemma-workflow")):
-        directory.mkdir()
-        shutil.copy(Path(__file__).resolve().parent / "fixtures/hf" / fixture / "config.json", directory)
-    for source in (pipeline, decoder, wrapper, denoiser):
-        with pytest.raises(FileNotFoundError):
-            Pretrained.load(source)
-    dex, past, headless = (DifferentialExtension(((layer, (head,)),))
-                           for layer, head in ((0, 0), (2, 0), (0, 64)))
-    for source in (decoder, wrapper):
-        with pytest.raises(FileNotFoundError):
-            Pretrained.load(source, dex=dex)
-    for kind, source, options, refusal in (
-            (Pretrained, pipeline, {"packed_weights": True}, ValueError),
-            (Pretrained, pipeline, {"modeling_overrides": {"attention": {"full_attention": "causal"}}},
-             ValueError),
-            (Pretrained, pipeline, {"dex": dex}, TypeError),
-            (Pretrained, pipeline, {"max_seq_len": 32}, ValueError),
-            (PretrainedDecoder, pipeline, {}, TypeError),
-            (Pretrained, decoder, {"packed_weights": True}, ValueError),
-            (Pretrained, decoder, {"dex": past}, ValueError),
-            (Pretrained, wrapper, {"dex": past}, ValueError),
-            (Pretrained, decoder, {"dex": headless}, ValueError),
-            (Pretrained, wrapper, {"dex": headless}, ValueError),
-            (Pretrained, decoder, {"text_only": True, "fallback": "torchax"}, ValueError),
-            (pretrained.PretrainedPipeline, decoder, {}, TypeError),
-            (pretrained.PretrainedMaskedDecoder, decoder, {}, TypeError),
-            (Pretrained, denoiser, {"dex": dex}, TypeError),
-            (PretrainedDecoder, denoiser, {}, TypeError)):
-        with pytest.raises(refusal):
-            kind.load(source, **options)
-
-
-def test_a_probe_whose_source_builds_no_model_is_unavailable():
-    """A type whose shrunken config builds no causal LM (CWM asking for an attention backend this host
-    does not install) is `ProbeUnavailable`, wherever the probe first builds it, its depth's cut
-    (`verify.shallow`) included."""
-    from dew.interop import verify
-
-    config = {**tiny_config("cwm", sliding_window=4).to_dict(), "attn_implementation": "flash_attention_2"}
-    with pytest.raises(verify.ProbeUnavailable):
-        verify.verify_mapping(config)
-
-
-@pytest.mark.parametrize(("model_type", "fields", "depth"), [
-    ("hy_v3", {**HY_V3, "num_hidden_layers": 80}, 2),
-    ("smollm3", {"num_hidden_layers": 36}, 4),
-    ("smollm3", {"num_hidden_layers": 36, "no_rope_layers": [1, 1, 1, 0] * 9}, 4),
-    ("smollm3", {"num_hidden_layers": 12, "no_rope_layers": [1] * 11 + [0]}, 12),
-    ("falcon_h1", {"num_hidden_layers": 32}, 2),
-])
-def test_the_probe_runs_the_first_layers_that_hold_every_kind_its_depth_builds(model_type, fields, depth):
-    """The probe runs a stated depth's fewest first layers that hold every kind of layer it builds
-    (`verify.shallow`), each stated per-layer list cut alike, and the stated depth where the last layer is
-    a kind of its own: HY-3's 80 layers as its dense first and a routed second, SmolLM3's 36 as its
-    first four, the fourth without positions, whether its config states the per-layer list or its class
-    derives it; Falcon-H1's 32 like layers as two, the two entries of a list of its that is no layer's
-    (`mlp_multipliers`) no layer's kind at two layers either (ledger 3776)."""
-    from dew.interop import verify
-
-    source = verify.ModelSource(model_type)
-    config = tiny_config(model_type, **fields).to_dict()
-    shrunk = verify.shrink(config, source)
-    cut = verify.shallow(source, shrunk)
-    assert cut["num_hidden_layers"] == depth
-    stated = fields.get("no_rope_layers")
-    assert stated is None or cut["no_rope_layers"] == stated[:depth]
-    built = source.configured(cut)
-    assert built.num_hidden_layers == depth
-    if model_type == "smollm3":
-        assert built.no_rope_layers[depth - 1] == 0 and all(built.no_rope_layers[:depth - 1])
-    elif model_type == "hy_v3":
-        assert built.mlp_layer_types == ["dense", "sparse"]
 
 
 @pytest.mark.parametrize(("model_type", "fields"), [

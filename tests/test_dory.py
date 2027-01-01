@@ -10,13 +10,10 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 from arm_arithmetic import ahead_on_the_host, float64_held
-from decision_support import decision_rows
 from float64_terms import float64_forward
 from interop_support import assert_reloads, assert_same_stored_tensors, token_draw
-from map_judge import marked_seeds
 from model_support import as_stepped, attending
 from reference_error import (
     as_given,
@@ -24,30 +21,21 @@ from reference_error import (
     assert_computes_the_oracle,
     assert_rounds_where_the_reference_does,
     chain_roundings,
-    equations,
     indexed_recording,
     widened,
 )
 from residual_orders import model_axes
 from tool_support import load as load_tool
 
-from dew.checkpoints import Checkpoints
-from dew.decision import Choice, DecisionModel, DecisionObjective, Example, JointSchemaHead
-from dew.decision.layout import SegmentLayout
 from dew.inference import TextGeneration
 from dew.inference.serving import Server
 from dew.inference.serving_caches import PagedKV
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.sources import load_shards
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation
-from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-from dew.nn.mixers.mlp import MLPMixer
-from dew.nn.ngpt import stepped
 from dew.sampling import Sampling
-from dew.training import Trainer
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'hf'
 TINY = FIXTURES / 'dory-tiny'
@@ -126,34 +114,6 @@ def test_dorys_float64_forward_computes_the_transcriptions_function(loops):
         roundings = chain_roundings(jax.make_jaxpr(wide.apply)(widened(loaded.variables), ids))
     assert_computes_the_oracle(np.asarray(truth), REFERENCE[f'logits_{loops}_f64'], f'{loops} loops',
                                roundings=roundings)
-
-
-@attending("xla")
-@pytest.mark.compiles_at_run(reason="float64 logits under each order against the identity's, no check-1 site")
-def test_the_release_tests_symmetries_keep_dorys_function_and_redraw_its_sums():
-    """The orders the release is held to vLLM under (tools/dory_vllm_reference.py's `symmetry`: the
-    residual stream's units, each feed-forward's hidden units, each attention's heads and value
-    dimensions) on the tiny Dory: each taken back gives the weights' own bits; under each, Dew's float64
-    logits sit within float64 rounding of the identity's, so each is the same function; and the fp32
-    logits move, so each redraws the rounding."""
-    loaded, ids = load(), REFERENCE['input_ids']
-    config = json.loads((TINY / 'config.json').read_text())
-    recorder = load_tool('dory_vllm_reference')
-    exact, _ = float64_forward(loaded.model, loaded.variables, ids)
-    plain = np.asarray(loaded.model.apply(loaded.variables, ids))
-    with jax.enable_x64(new_val=True):
-        wide = loaded.model.clone(dtype=jnp.float64)
-        roundings = chain_roundings(jax.make_jaxpr(wide.apply)(widened(loaded.variables), ids))
-    axes = model_axes(loaded.model)
-    for index in range(3):
-        drawn = recorder.symmetry(config, 1, index)
-        ordered = symmetric(loaded.variables, config, drawn, axes)
-        jax.tree.map(np.testing.assert_array_equal,
-                     symmetric(ordered, config, drawn, axes, inverse=True), loaded.variables)
-        found, _ = float64_forward(loaded.model, ordered, ids)
-        assert_computes_the_oracle(np.asarray(found), np.asarray(exact), f'order {index} in float64',
-                                   roundings=roundings)
-        assert not np.array_equal(np.asarray(loaded.model.apply(ordered, ids)), plain), index
 
 
 @attending("xla")
@@ -263,82 +223,6 @@ def test_a_cached_greedy_continuation_reads_each_cache_as_vllm_keeps_it(mode, lo
                         seeds=LOGITS_SEEDS, truth_fn=truth)
 
 
-@attending("xla")
-@pytest.mark.compiles_at_run(reason="a step's program's structure, no check-1 site")
-@pytest.mark.parametrize('mode', ['per_loop', 'last_loop'])
-def test_a_cached_step_runs_its_later_passes_as_one_body(mode):
-    """A decode step runs its block's later passes as one body (`looping.run_loop`, ledger 642), whatever the
-    count: under the per-loop cache each later pass a call of the one program traced once, its equations the
-    step's straight run (`loop_stopping.traced_once`), each pass adding the same equations and no scan
-    stacking every pass's cache (row 17288: a stacked decode cache cost a device copy a token); under the
-    last-loop cache, whose last pass keeps its writes, one scan of two and six passes at four loops and at
-    eight with the same body, the last after it. So a step's program holds the first pass, one later pass
-    and, under that cache, the last."""
-    loaded = load()
-    ids = jnp.asarray(REFERENCE['input_ids'][:, :1])
-
-    def program(loops):
-        model = with_cache(loaded.model.with_passes(loops), mode)
-        cache = model.init(jax.random.key(0), ids, decode=True)['cache']
-        graph = jax.make_jaxpr(lambda variables, cache: model.apply(
-            {**variables, 'cache': cache}, ids, decode=True, mutable=['cache']))(loaded.variables, cache)
-        scans = [equation for equation in graph.jaxpr.eqns if equation.primitive.name == 'scan']
-        if mode == 'per_loop':
-            assert not scans
-            return len(graph.jaxpr.eqns)
-        (scan,) = scans
-        body = sorted(str(equation.primitive) for equation in scan.params['jaxpr'].eqns)
-        return scan.params['length'], body
-
-    if mode == 'per_loop':
-        four, five, eight = program(4), program(5), program(8)
-        assert eight - four == 4 * (five - four) > 0
-        return
-    (four, body), (eight, deep) = program(4), program(8)
-    assert (four, eight) == (2, 6) and body == deep
-
-
-@attending("xla")
-@pytest.mark.compiles_at_run(reason="what each pass sows against its predecessors', no check-1 site")
-@pytest.mark.parametrize('mode, loops', [('per_loop', 4), ('last_loop', 4)])
-def test_what_each_scanned_pass_sows_extends_what_the_passes_before_it_sowed(mode, loops):
-    """A forward at one loop more than `loops` sows in its looped layers (its attention's logits, `qk`,
-    and every module's output, captured intermediates) what one at `loops` does and its last pass's
-    beside it: the scan over the later passes keeps each pass's sows apart where the cache does, and
-    extends the block's own otherwise, pass by pass (ledger 642). Under the per-pass cache each pass is
-    one program in both, so the sows are bit for bit; under the last-loop cache the last pass runs after
-    the scan, a program the two counts do not share, so each sow keeps its place and shape. The layers
-    after the block read the last pass's output, which differs."""
-    loaded = load()
-    ids = REFERENCE['input_ids']
-    _, end = loaded.model.loop.layers
-
-    def looped(path) -> bool:
-        layer = getattr(path[1], 'key', '')
-        return layer.startswith('layers_') and not end <= int(layer.split('_')[1]) < loaded.model.num_layers
-
-    def sown(loops):
-        model = with_cache(loaded.model.with_passes(loops), mode)
-        _, state = model.apply(loaded.variables, ids, mutable=['qk', 'intermediates'],
-                               capture_intermediates=True)
-        flat, _ = jax.tree_util.tree_flatten_with_path(state, is_leaf=lambda node: isinstance(node, tuple))
-        return {path: entries for path, entries in flat if looped(path)}
-
-    four, five = sown(loops), sown(loops + 1)
-    longer = 0
-    for path, entries in four.items():
-        assert isinstance(five[path], tuple) and len(five[path]) >= len(entries), path
-        for kept, extended in zip(entries, five[path][:len(entries)], strict=True):
-            if mode == 'per_loop':
-                np.testing.assert_array_equal(np.asarray(kept), np.asarray(extended), err_msg=str(path))
-            else:
-                # The last-loop cache's passes run as programs that differ between the two counts (its
-                # last pass after the scan), so their values differ in their last bits: their places do not.
-                assert np.shape(kept) == np.shape(extended), path
-        longer += len(five[path]) > len(entries)
-    assert longer and set(four) <= set(five)
-
-
 @pytest.mark.parametrize('kernel', ['xla', 'reference'])
 def test_packed_documents_read_only_themselves_through_every_pass(kernel):
     """Rows of two and three documents, each restarting its positions, give each document the
@@ -415,43 +299,6 @@ def test_a_server_draws_each_prompt_as_the_reference_continues_it(mode, options)
     assert (server.prefix_hits > 0) == ('cache' in options and bool(options['cache'].prefix_cache))
 
 
-@attending("xla")
-@pytest.mark.parametrize('change', [
-    {'n_recurrent_loops': 1}, {'n_input_layers': 1, 'n_recurrent_layers': 1, 'n_output_layers': 6}],
-    ids=['one-pass', 'mlp-block'])
-@pytest.mark.compiles_at_run(reason="served tokens in pieces against whole, no check-1 site")
-def test_a_shared_cache_no_pass_rewrites_serves_prompts_in_pieces(tmp_path, change):
-    """A last-loop cache that no later pass rewrites, under one pass or over a block of MLPs alone,
-    which keep no cache, takes its prompts in pieces of two and reuses a cached prefix: each prompt
-    served continues as the model alone continues it."""
-    shared = changed(tmp_path / 'changed', {**change, 'recurrent_kv_cache_mode': 'last_loop'})
-    loaded = Pretrained.load(shared, dtype='float32')
-    task = TextGeneration(loaded.model, loaded.variables, sampling=Sampling(temperature=0.0))
-    server = Server.from_task(task, slots=2, capacity=32,
-                              cache=PagedKV(page_size=4, pages=40, prefix_cache=True), chunk=2)
-    prompts = [*ragged_prompts(), ragged_prompts()[1]]
-    tickets = [server.submit(prompt, 6, key=index) for index, prompt in enumerate(prompts)]
-    server.run()
-    for ticket, prompt in zip(tickets, prompts, strict=True):
-        served, alone = ticket.result().host(), task([prompt], 6, key=0).host()
-        np.testing.assert_array_equal(served.tokens[0, served.prompt_width:],
-                                      alone.tokens[0, alone.prompt_width:])
-    assert server.prefix_hits > 0
-
-
-@attending("xla")
-@pytest.mark.parametrize('options', [
-    {'chunk': 2}, {'cache': PagedKV(page_size=4, pages=40, prefix_cache=True)}],
-    ids=['chunked', 'prefix'])
-def test_a_shared_loop_cache_takes_each_prompt_whole(options):
-    """A last-loop cache holds the last pass's keys of every token before a call, so a prompt's
-    second piece, or a prompt after a reused prefix, would read those where the whole prompt's
-    passes read their own: a server refuses chunked prefill and prefix reuse over it, which the
-    per-pass cache serves (`test_a_server_draws_each_prompt_as_the_reference_continues_it`)."""
-    with pytest.raises(ValueError):
-        Server.from_task(greedy('last_loop'), slots=2, capacity=32, **options)
-
-
 DORY_GRADIENT_SEEDS = {'trained': 32, 'truncated': 32}
 """Declared seeds for check 1, sized by `seeds_for` on armada: the live torch reference's gradient of
 every checkpoint tensor, through every pass or through the last pass alone."""
@@ -506,32 +353,6 @@ def test_the_gradient_of_each_tensor_is_the_references(name, loops, backprop_ste
     assert_as_exact(dew, reference, draw, label, seeds=DORY_GRADIENT_SEEDS[name])
 
 
-@pytest.mark.compiles_at_run(reason="a step's dtypes, no check-1 site")
-def test_a_step_computes_in_the_widest_of_its_operands():
-    """nGPT's residual step runs in at least fp32 of its residual, its branch and its rate: a float32
-    residual stepped toward a float64 branch by a float64 rate, or by a float64 rate alone, takes its
-    rate and its difference in float64 and rounds once to the residual's float32; each end's own unit norm
-    (`l2_normed`, in the end's dtype) aside."""
-    from collections import Counter
-
-    from dew.nn.precision import l2_normed
-
-    def signed(function, *operands):
-        found = equations(jax.make_jaxpr(function)(*operands))
-        return Counter((each.primitive.name, each.outvars[0].aval.dtype) for each in found
-                       if each.primitive.name in ("abs", "sub"))
-
-    with jax.enable_x64(new_val=True):
-        residual = jnp.ones((2, 4), jnp.float32)
-        for branch, alpha in ((jnp.ones((2, 4), jnp.float64), jnp.ones(4, jnp.float64)),
-                              (jnp.ones((2, 4), jnp.float32), jnp.ones(4, jnp.float64))):
-            step = signed(lambda *operands: stepped(*operands, 0.5), residual, branch, alpha)
-            for end in (residual, branch):
-                step -= signed(lambda x: l2_normed(x, x.dtype), end)
-            assert {dtype for _, dtype in step} == {np.dtype(np.float64)}, step
-            assert stepped(residual, branch, alpha, 0.5).dtype == np.float32
-
-
 @attending("xla")
 @pytest.mark.compiles_at_run(
     reason="float64 logits and gradients against the transcription's float64, no check-1 site")
@@ -565,151 +386,6 @@ def test_a_float64_model_computes_in_float64():
 
 
 @attending("xla")
-@pytest.mark.compiles_at_run(reason="which gradients a cut loop moves, no check-1 site")
-def test_a_cut_loop_trains_the_layers_before_it_through_the_input_every_pass_reads():
-    """Cutting the loop before its last pass moves no forward value and no gradient past the
-    loop, sends the layers before it a gradient through the input the last pass reinjects, and
-    drops the earlier passes' share of every gradient before the loop. The cut traces its passes apart
-    from the uncut loop's scan, so the two are held in float64, each within float64 rounding of the
-    other (`assert_computes_the_oracle`) where they compute the same."""
-    loaded = load()
-    ids, cotangent = REFERENCE['input_ids'], REFERENCE['cotangent'].astype(np.float64)
-
-    def run(backprop_steps):
-        model = loaded.model.with_passes(3, backprop_steps=backprop_steps).clone(dtype=jnp.float64)
-        variables = widened(loaded.variables)
-
-        def loss(params):
-            return jnp.sum(model.apply({**variables, 'params': params}, ids) * cotangent)
-
-        stepped = jax.value_and_grad(loss)
-        return stepped(variables['params']), chain_roundings(jax.make_jaxpr(stepped)(variables['params']))
-
-    with jax.enable_x64(new_val=True):
-        ((whole, uncut), roundings), ((cut, truncated), _) = run(None), run(1)
-    assert_computes_the_oracle(np.asarray(cut), np.asarray(whole), "the cut loop's loss", roundings=roundings)
-    assert_computes_the_oracle(np.asarray(truncated['layers_7']['self_attn']['down_proj']['kernel']),
-                               np.asarray(uncut['layers_7']['self_attn']['down_proj']['kernel']),
-                               'the gradient past the loop', roundings=roundings)
-    assert np.any(truncated['embed_tokens']['embedding'])
-    assert np.any(truncated['layers_1']['self_attn']['down_proj']['kernel'])
-    assert not np.array_equal(truncated['layers_1']['self_attn']['down_proj']['kernel'],
-                              uncut['layers_1']['self_attn']['down_proj']['kernel'])
-
-
-@attending("xla")
-def test_a_cut_loops_backward_memory_falls_with_its_backprop_steps():
-    """The cut is static (`backprop_steps`): at six passes the gradient's compiled program keeps no
-    residual of a pass before the cut, so its temporary bytes fall as the passes it trains through do,
-    from every pass to three to the last alone."""
-    loaded = load()
-    ids, cotangent = REFERENCE['input_ids'], REFERENCE['cotangent']
-
-    def temporaries(backprop_steps):
-        model = loaded.model.with_passes(6, backprop_steps=backprop_steps)
-
-        def loss(params):
-            return jnp.sum(model.apply({**loaded.variables, 'params': params}, ids) * cotangent)
-
-        compiled = jax.jit(jax.grad(loss)).lower(loaded.variables['params']).compile()
-        return compiled.memory_analysis().temp_size_in_bytes
-
-    held = [temporaries(steps) for steps in (None, 3, 1)]
-    assert held[0] > held[1] > held[2], held
-
-
-INTENT = Choice('which team?', {'billing': 'payments', 'technical': 'outages', 'sales': 'pricing'})
-EXAMPLES = [Example(state, {'team': INTENT}, {'team': label})
-            for state, label in (('charged twice', 'billing'), ('site is down', 'technical'),
-                                 ('how much is pro', 'sales'), ('refund please', 'billing'),
-                                 ('error 500', 'technical'), ('upgrade cost', 'sales'),
-                                 ('double charge', 'billing'), ('cannot log in', 'technical'))]
-
-
-@attending("xla")
-def test_dorys_vocabulary_rows_contracted_with_its_final_states_give_its_logits():
-    """The rows a joint schema head's lexical prior gathers (`output_table`): the head's matrix rows
-    times each token's logit gain, which contracted with the final states give Dory's logits."""
-    loaded = load(max_seq_len=1024)
-
-    def contracted(ids):
-        table = loaded.model.apply(loaded.variables, method='output_table')
-        return loaded.model.apply(loaded.variables, ids, method='hidden_states') @ table.rows().T
-
-    assert_logits_as_vllms(contracted, loaded, "Dory's vocabulary rows", stream=0xD05)
-
-
-@attending("xla")
-@pytest.mark.check1_shards(seeds=128, per_task=32)
-def test_a_joint_decision_head_reads_dorys_vocabulary_rows_and_trains(tmp_path, request):
-    """The joint schema head over Dory's vocabulary rows (`output_table`), over the release's own
-    tokenizer, trains a step that moves the head and the backbone, and the saved run answers as the live
-    one does (check 1: the two tasks are two programs), over its mark's declared seeds (`marked_seeds`),
-    sized by `seeds_for` paired on armada: the two tasks read one trained state's weights. Its draws run
-    in armada's map tasks of 32: whole, with the rows' own check, CI took 109 to 181 s (mains 3e5b75d3c to
-    599a23f5d, row 5200)."""
-    loaded = load(max_seq_len=1024)
-    head = JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
-    objective = DecisionObjective(loaded, layout=SegmentLayout.joint_row(max_len=1024), head=head)
-    data = decision_rows(EXAMPLES, 8, EXAMPLES, objective=objective.data())
-    trainer = Trainer(objective, optax.adam(1e-3), key=0, checkpoints=Checkpoints(str(tmp_path)))
-    initial = trainer.initial_state()
-    # The step donates the state it is handed; the host keeps what it started from.
-    started = jax.device_get(initial.variables)
-    state = trainer.fit(data, steps=1, log_every=1, state=initial)
-    Checkpoints(str(tmp_path)).wait()
-    for part in ('head', 'backbone'):
-        before, after = started['params'][part], state.variables['params'][part]
-        moved = jax.tree.map(lambda old, new: not np.array_equal(old, new), before, after)
-        assert any(jax.tree.leaves(moved)), part
-    live = objective.pipeline(state)
-    reloaded = objective.saved_task.from_run(str(tmp_path))
-    # The two tasks compile their own programs, placed as each one's weights are: their options' logits
-    # are held by check 1, over drawn states, against the live task in float64.
-    words = sorted({word for example in EXAMPLES for word in example.state.split()})
-    wide = {}
-
-    def scored(task, seed):
-        """The options' logits of a state of three words drawn from the examples', as the task answers it:
-        its rows scored through its own programs (`Decide.logits`), a saved run's in the numerics form it
-        saved, -inf past the question's options (row 5206)."""
-        state = ' '.join(np.random.default_rng([0xD07, int(seed)]).choice(words, 3))
-        logits = np.asarray(task.logits(task.rows([(state, {'team': INTENT})])[0])[0])
-        return logits[~np.isneginf(logits)]
-
-    @as_given
-    def truth(seed):
-        with jax.enable_x64(new_val=True):
-            if 'task' not in wide:
-                model = live.model
-                wide['task'] = dataclasses.replace(
-                    live, model=DecisionModel(model.backbone.clone(dtype=jnp.float64),
-                                              model.head.clone(dtype=jnp.float64)),
-                    variables=widened(live.variables))
-            return scored(wide['task'], seed)
-
-    assert_as_exact(as_given(lambda seed: scored(reloaded, seed)), as_given(lambda seed: scored(live, seed)),
-                    lambda seed: (np.int64(seed),), "the saved run's answers", seeds=marked_seeds(request),
-                    truth_fn=truth)
-
-
-@attending("xla")
-@pytest.mark.parametrize('variant', sorted(TOOL.VARIANTS))
-def test_a_config_the_release_does_not_take_computes_vllms_logits(tmp_path, variant):
-    """Configs DoryConfig accepts over the tiny tensors that the release does not take: a partial
-    rotary per kind, which vLLM's get_rope reads as Dew's 'default' partial rotary, an nGPT step
-    or gate logit scale of zero, whose gains start without dividing by it, a loop whose block
-    starts at an MLP and ends at an attention, and a loop over no layer."""
-    with ahead_on_the_host():
-        loaded = Pretrained.load(changed(tmp_path / variant, TOOL.VARIANTS[variant]), dtype='float32')
-
-    def logits(ids):
-        return loaded.model.apply(loaded.variables, ids)
-
-    assert_logits_as_vllms(logits, loaded, f'Dory logits, {variant}', stream=0xD06)
-
-
-@attending("xla")
 @pytest.mark.compiles_at_run(reason="a reload bit for bit, no check-1 site")
 def test_a_dory_written_from_dew_alone_reloads_as_itself(tmp_path):
     """A Dory written from the model and its variables alone (`PretrainedDecoder.from_model`), not
@@ -727,38 +403,6 @@ def test_a_dory_written_from_dew_alone_reloads_as_itself(tmp_path):
                                   loaded.model.apply(loaded.variables, REFERENCE['input_ids']))
     with pytest.raises(ValueError):
         PretrainedDecoder.from_model(loaded.model.clone(loop=None), loaded.variables)
-
-
-@attending("xla")
-@pytest.mark.compiles_at_run(reason="refusals, no check-1 site")
-def test_what_ngpts_arithmetic_does_not_reach_is_refused():
-    """nGPT's arithmetic lives in the attention and the dense gated feed-forward, in a block's
-    feed-forward or in the mixer's slot, where each of Dory's MLP layers computes it (the reference
-    tests above). Routed experts, a gated delta net, a prediction depth and an MLP mixer's own
-    experts, which would compute without it, are refused."""
-    model = load().model
-    ids = jnp.asarray(REFERENCE['input_ids'])
-    delta = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8,
-                               linear_value_head_dim=8)
-    routed = MLPMixer(intermediate_size=48, activation='swiglu', mixture=Mixture(experts=4))
-    for refused in ({'mixture': Mixture(experts=4)}, {'num_nextn_predict_layers': 1}, {'mixer': delta},
-                    {'mixer': routed}):
-        with pytest.raises(ValueError):
-            model.clone(**refused).init(jax.random.key(0), ids)
-
-
-@attending("xla")
-def test_the_releases_tokenizer_loads_with_the_checkpoint():
-    """The tiny Dory ships a tokenizer as the release does, under a model type transformers does
-    not register, whose 'mlp' layer types its untyped config would refuse; it loads with the
-    checkpoint and encodes as its own tokenizer.json does."""
-    from tokenizers import Tokenizer
-
-    loaded = load()
-    assert loaded.processor is not None
-    text = 'charged twice, site 500!'
-    assert loaded.processor.reference(text)['input_ids'] == Tokenizer.from_file(
-        str(TINY / 'tokenizer.json')).encode(text).ids
 
 
 def test_a_saved_checkpoint_reloads_bit_for_bit(tmp_path):

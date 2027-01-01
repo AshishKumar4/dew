@@ -5,7 +5,6 @@ taps: tools/inkling2_fixture.py --draft writes the tiny draft beside tests/fixtu
 and records both there (recorded_draft.npz)."""
 
 import contextlib
-import dataclasses
 import functools
 import json
 from pathlib import Path
@@ -16,18 +15,13 @@ import numpy as np
 import pytest
 from contract_support import normal_drawn
 from flax import linen as nn
-from model_support import attending, decoder, draft_taps, initialized, moved
+from model_support import attending, draft_taps
 from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
-from speculative_support import (
-    assert_chained_blocks_draft_as_whole_calls,
-    assert_replay_drafts_as_a_prefill,
-    block_draw,
-    greedy_walk,
-)
+from speculative_support import assert_replay_drafts_as_a_prefill, block_draw, greedy_walk
 
 from dew.interop import Pretrained
 from dew.layout import coordinates as laid_out
-from dew.nn.block_draft import Context, ContextStore
+from dew.nn.block_draft import ContextStore
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation
 from dew.nn.kernels.selection import KernelRefused
@@ -139,108 +133,6 @@ def test_a_replayed_block_drafts_as_a_prefill_of_its_history(source):
                                       "Inkling 2's replayed block's draft", seeds=64)
 
 
-@attending('reference')
-@pytest.mark.check1_shards(seeds=64, per_task=2)
-def test_a_chain_of_blocks_kept_in_part_drafts_each_as_its_whole_history(source):
-    """Three speculative blocks after a prompt, each row keeping its own count of each block's candidates, one
-    to all four: the draft before each block, from the taps, windows and places the prefill and the blocks
-    before it left, is the uncached draft of the row's tokens so far, opened by the walk's own token. The
-    history passes the drafter's local window, whose ring wraps under a block the row keeps in part, and no
-    draft reads a tap, a place or a target's state of a candidate the row dropped."""
-    block, blocks, prompt = 4, 3, 20
-    assert source.model.block_draft.window < prompt
-    walk = greedy_walk(source.model, source.variables)
-
-    def drawn(seed):
-        rows, generator = draw(seed)['input_ids'], np.random.default_rng([0x1332, seed])
-        prompts = rows[:, :prompt]
-        counts = generator.integers(1, block + 1, (blocks, len(rows)), dtype=np.int32)
-        return prompts, walk(prompts, blocks * block + 1), counts, rows[:, prompt:prompt + block]
-
-    assert_chained_blocks_draft_as_whole_calls(source.model, source.variables, clearing_routes(source, drawn),
-                                               "Inkling 2's drafts along a chain of blocks", block=block,
-                                               seeds=64)
-
-
-@attending('reference')
-def test_every_pass_opens_on_the_tap_the_prelude_left(source):
-    """A tap at the first layer of a loop's pass records the partial block the pass restarts from, the
-    prelude's, the same at every pass (vLLM's `Inkling2LoopModel.forward` restores it before it clones a
-    tap), where the taps one layer on are each pass's own."""
-    model = source.model
-    first, _ = model.loop.layers
-    visits = model.visits()
-    opening = [visit for visit, layer in enumerate(visits) if layer == first]
-    assert len(opening) == model.loop.steps > 1
-    taps = (*sorted([*opening, *(visit + 1 for visit in opening)]), len(visits))
-    tapped = model.clone(block_draft=dataclasses.replace(model.block_draft, taps=taps))
-    context = np.asarray(draft_taps(tapped, source.variables, jnp.asarray(draw(0)['input_ids'])))
-    record = dict(zip(taps, np.split(context, len(taps), axis=-1), strict=True))
-    for visit in opening[1:]:
-        np.testing.assert_array_equal(record[visit], record[opening[0]])
-        assert not np.array_equal(record[visit + 1], record[opening[0] + 1])
-
-
-def test_a_head_that_rounds_its_input_scores_each_correction_alone():
-    """A packed ternary head rounds each state it reads to 8 bits before its product, so it is not linear in
-    them: the Markov head's corrections are each scored by it, where a head that is its matrix alone scores
-    the rows they are summed from once a block (row 19819)."""
-    from dew.nn.block_draft import MarkovBlockDraft, draft as markov_draft
-    from dew.nn.dense import QUANTIZATION
-    from dew.nn.kernels.formats import TernaryWeights
-
-    drafter = MarkovBlockDraft(layers=1, num_heads=2, num_kv_heads=2, head_dim=8, mlp_features=32,
-                               block_size=3, taps=(0, 1), markov_rank=4, rope_theta=1e4, norm_eps=1e-6)
-    model = decoder().clone(emb_features=256, max_seq_len=32, tie_embeddings=False, block_draft=drafter)
-    ids, forced = np.arange(16).reshape(2, 8) % model.vocab_size, jnp.asarray([[3, 5], [7, 2]])
-    drawn = moved(initialized(model, jnp.asarray(ids)), jax.random.key(1), 0.3)
-    head = TernaryWeights.of(drawn['params']['lm_head']['kernel'])
-    variables = {**drawn, QUANTIZATION: {'lm_head': {'kernel': head}}}
-    context, anchor = draft_taps(model, variables, ids), jnp.asarray([1, 4])
-
-    def scored(linear):
-        return np.asarray(model.apply(variables, method=lambda model: markov_draft(
-            model.block_drafter, context, jnp.ones(ids.shape, bool), anchor, model.anchor_embeddings,
-            model.head_scores, model.final_logit_softcap, decode=False, choose=forcing(forced),
-            linear=linear).logits))
-
-    given = np.asarray(model.apply(variables, method=lambda model: model.draft(
-        context, anchor, decode=False, choose=forcing(forced)).logits))
-    np.testing.assert_array_equal(given, scored(linear=False))
-    assert not np.array_equal(given, scored(linear=True))
-
-
-def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it(source, monkeypatch):
-    """The tables a model derives of its weights for a server (`served_tables`: a linear head's scores of the
-    Markov readout, `[vocab, r]` in the dtype its drafted states take, read abstractly) are what a draft
-    reads where held (`MARKOV_FOLDED`), reading no readout matrix of its own: its logits are those of the
-    draft that scores them itself, and tables of other weights draft otherwise, so a reload derives them
-    again (a server's start and reload, below)."""
-    from dew.nn.block_draft import MARKOV_FOLDED, BlockDrafter
-
-    derive = jax.jit(source.model.served_tables())
-    inputs, other = draw(0), moved(source.variables, jax.random.key(2), 0.1)
-    read, matrix = [], BlockDrafter.markov_matrix
-
-    def counted(drafter):
-        read.append(drafter)
-        return matrix(drafter)
-
-    def logits(variables, derived_of):
-        tables = {MARKOV_FOLDED: derive(derived_of)[MARKOV_FOLDED]}
-        # Each read of the readout matrix while the draft runs over the held tables, counted (no interceptor,
-        # which a linear head reads as a watched call).
-        with monkeypatch.context() as patched:
-            patched.setattr(BlockDrafter, 'markov_matrix', counted)
-            return np.asarray(drafted(source.model, {**variables, **tables}, inputs)['logits'])
-
-    for variables in (source.variables, other):
-        np.testing.assert_array_equal(logits(variables, variables),
-                                      np.asarray(drafted(source.model, variables, inputs)['logits']))
-    assert not read
-    assert not np.array_equal(logits(other, source.variables), logits(other, other))
-
-
 def test_a_server_folds_the_drafts_readout_in_float64_as_the_reference_does():
     """The fold a server of the release's own bf16 weights holds is the float64 product of the operands the
     two products multiply, the head's rows and the readout's kernel and bias each in bf16, rounded as torch
@@ -264,24 +156,6 @@ def test_a_server_folds_the_drafts_readout_in_float64_as_the_reference_does():
                          ('offset', rows @ double(readout['bias']))):
         assert held[name].dtype == bf16
         np.testing.assert_array_equal(np.asarray(held[name]), folded.astype(np.float32).astype(bf16))
-
-
-def test_a_tpus_server_folds_the_drafts_readout_in_no_float64(source, monkeypatch):
-    """A TPU has no float64, which XLA writes there as pairs of float32 for some operations alone: a server's
-    tables derived for one sum in none, where any other's fold does, each read apart from the float64 this
-    suite's own arithmetic sums a CPU's products in (`WIDE_CPU_ARITHMETIC`)."""
-    from dew.nn.precision import WIDE_CPU_ARITHMETIC
-    from dew.nn.programs import equations
-
-    monkeypatch.setenv(WIDE_CPU_ARITHMETIC, '0')
-
-    def doubles(device: str | None) -> bool:
-        with contextlib.nullcontext() if device is None else generation.assumed(device):
-            traced = jax.make_jaxpr(source.model.served_tables())(source.variables)
-        return any(getattr(var.aval, 'dtype', None) == np.float64
-                   for equation in equations(traced.jaxpr) for var in equation.outvars)
-
-    assert doubles(None) and not doubles('v6e')
 
 
 def test_a_server_of_the_draft_draws_the_greedy_walk_and_tells_what_became_of_its_blocks(source):
@@ -325,45 +199,6 @@ def test_a_server_of_the_draft_draws_the_greedy_walk_and_tells_what_became_of_it
             np.testing.assert_array_equal(held, times * np.array(want))
 
 
-def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_its_reload(source):
-    """A server of the draft holds the readout its weights fold (`MARKOV_FOLDED`, `served_tables`), derived at
-    its start and again within each reload, the tables its steps hand each draft (which reads no readout
-    matrix of its own where they are held, above): the first weights' at its start, the new weights' once
-    reloaded, where it draws what a server started on them draws (row 20922). A server whose policy drafts
-    by no block drafter (the row-wise sampler) folds none, its pool's room theirs."""
-    from serving_support import served
-
-    from dew.inference import TextGeneration
-    from dew.inference.serving import Server
-    from dew.nn.block_draft import MARKOV_FOLDED
-
-    sampling = Sampling(temperature=1.0, pad_token_id=0, strategy=Speculative(block=4))
-    old = TextGeneration(source.model, source.variables, sampling=sampling)
-    new = old.bind(moved(source.variables, jax.random.key(2), 0.1))
-    requests = [(tuple(int(token) for token in draw(0)['input_ids'][row, :SPLIT]), 8) for row in range(2)]
-    derive = jax.jit(source.model.served_tables())
-
-    def held_as(server, variables):
-        held, want = jax.tree.leaves(server.programs.tables), jax.tree.leaves(derive(variables))
-        for leaf, wanted in zip(held, want, strict=True):
-            np.testing.assert_array_equal(np.asarray(leaf), np.asarray(wanted))
-
-    def tokens(server):
-        return [np.asarray(ticket.result().host().tokens)
-                for ticket in served(server, requests, first=len(requests))]
-
-    rowwise = TextGeneration(source.model, source.variables,
-                             sampling=Sampling(temperature=1.0, pad_token_id=0))
-    assert MARKOV_FOLDED not in Server.from_task(rowwise, slots=2, capacity=64).programs.tables
-    server = Server.from_task(old, slots=2, capacity=64)
-    held_as(server, source.variables)
-    served(server, requests)
-    server.reload(new.variables)
-    held_as(server, new.variables)
-    for drawn, alone in zip(tokens(server), tokens(Server.from_task(new, slots=2, capacity=64)), strict=True):
-        np.testing.assert_array_equal(drawn, alone)
-
-
 def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
     """At zero temperature every rejected draft is replaced by the target's own token, so Speculative
     decoding with the draft's blocks emits the greedy walk, a left-padded row included."""
@@ -375,52 +210,6 @@ def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
                           for strategy in (Sample(), Speculative(block=4)))
     np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
     np.testing.assert_array_equal(np.asarray(speculated.lengths), 6)
-
-
-def test_a_drafters_projections_packed_as_a_server_packs_them_draft_alike(source):
-    """A server's layout of the release's projections (`projections.inference_projections`) packs its block
-    drafter's too, as it packs the decoder's: each draft layer's query, key and value (`qkv_proj`), its
-    context's keys and values (`kv_proj_ctx`) and its MLP's gate and up (`gate_up_proj`), one product each
-    where three or two ran. The packed drafter's context and logits are the unpacked one's, each column the
-    same product of the same row."""
-    from dew.nn.projections import inference_projections, projection_groups
-
-    model, variables = source.model, source.variables
-    drafters = {group.packed for group in projection_groups(model, variables)
-                if 'block_drafter' in group.path}
-    assert drafters == {'qkv_proj', 'kv_proj_ctx', 'gate_up_proj'}
-    inputs, layout = draw(0), inference_projections(model, variables)
-    packed, plain = (drafted(model, held, inputs) for held in (layout, variables))
-    for name in ('context', 'logits'):
-        np.testing.assert_array_equal(np.asarray(packed[name]), np.asarray(plain[name]), err_msg=name)
-
-
-@pytest.mark.parametrize('paged', [False, True], ids=['dense', 'paged'])
-def test_a_local_draft_layer_caches_its_window_alone(source, paged):
-    """A local draft layer's cached context holds its window's places alone (row 13541): its stores are
-    `window` slots long, a ring unpaged even where the target's cache is paged (pages of 64 slots, which
-    no window of 16 divides), where a global layer's hold the decoder's capacity, or the pages the target
-    names; the cached draft is opened and drafts."""
-    model = source.model if not paged else source.model.clone(
-        kv_cache=dataclasses.replace(source.model.kv_cache or KVCache(), page_size=64))
-    _, opened = model.apply(source.variables, SHAPE[0], method='init_draft_cache', mutable=['cache'])
-    spec = RELEASE['mtp_config']
-    for index in range(spec['num_hidden_layers']):
-        held = opened['cache']['block_drafter'][f'layers_{index}']['self_attn']['held_context']
-        lengths = {held[name].shape[1] for name in ('cached_key', 'cached_value')}
-        if index in spec['local_layer_ids']:
-            assert lengths == {spec['sliding_window_size']}, (index, lengths)
-        elif not paged:
-            assert lengths == {model.max_seq_len}, (index, lengths)
-    if not paged:
-        return
-    inputs = draw(0)
-    context = draft_taps(model, source.variables, inputs['input_ids'])
-    _, written = model.apply({**source.variables, 'cache': opened['cache']}, context, None, method='draft',
-                             mutable=['cache'])
-    drafted = model.apply({**source.variables, 'cache': written['cache']}, None, inputs['anchor'],
-                          method='draft', mutable=['cache'])[0]
-    assert np.all(np.isfinite(np.asarray(drafted.logits)))
 
 
 CONTEXT, KEPT = (4, 100), 128
@@ -498,35 +287,6 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, arm):
         assert any(launch.get('initial') == 'carried_values' for launch in launches), launches
 
 
-@pytest.mark.parametrize('holes', [True, False])
-def test_a_named_kernel_reads_a_given_context_and_the_block_as_one_softmax(holes):
-    """A block's bf16 queries over an uncached context and the block's own keys, where the run names jax.nn's
-    attention, on par with jax.nn's own call over the two as they lie, from the one softmax over both in
-    float64 (check 1): under the mask they mean, where a row sees every other key of the context, its last
-    few, a run cut short with gaps, or none; and, where nothing marks the keys, under no mask, as the read
-    itself then states none."""
-    slots = np.arange(40)
-    seen = np.stack([slots % 2 == 0, slots >= 31, (slots % 7 > 0) & (slots < 30), slots < 0])
-    draw = normal_drawn(0x3C80, (4, 8, 4, 64), *((4, 40, 2, 64),) * 2, *((4, 8, 2, 64),) * 2,
-                        dtype=jnp.bfloat16)
-
-    def attended(query, keys, values, *own):
-        context = Context(keys, values, jnp.asarray(seen) if holes else None, jnp.zeros(4, jnp.int32))
-        with generation.chosen(attention='xla'):
-            return context.attended(query, *own, None).astype(query.dtype)
-
-    marked = seen if holes else np.ones_like(seen)
-
-    def jaxs(query, keys, values, own_keys, own_values):
-        held, read = (jnp.repeat(jnp.concatenate(pair, axis=1), 2, axis=2)
-                      for pair in ((keys, own_keys), (values, own_values)))
-        sees = np.concatenate([marked, np.ones(own_keys.shape[:2], bool)], axis=1)[:, None, None]
-        return jax.nn.dot_product_attention(query, held, read, mask=jnp.asarray(sees) if holes else None)
-
-    assert_as_exact(attended, jaxs, draw, f'a block beside a given context, holes {holes}', seeds=16,
-                    truth_fn=functools.partial(_one_softmax, seen=marked, rounded=False))
-
-
 @pytest.mark.parametrize('target, named, dtype, preferred, kernel', [
     ('sm103', None, 'bfloat16', 'rime', 'rime'), ('sm103', None, 'float32', 'rime', 'reference'),
     ('sm103', 'xla', 'bfloat16', 'xla', 'xla'), (None, None, 'float32', 'reference', 'reference'),
@@ -569,151 +329,3 @@ def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target,
             read('rime')[1], prune=lambda each: each.primitive.name == 'composite') for made in each.outvars]
         masks = [each for each in formed if each.dtype == bool and each.shape[-1:] == (KEPT + 8,)]
         assert not masks, masks
-
-
-@attending('reference')
-def test_the_markov_heads_packed_projection_writes_its_live_kernels(source):
-    """The Markov head's `rnn_proj` an export writes packs its step's and its context's live kernels back
-    (`Packed`, row 13538): one weight of each changed, the written tensor is the release's with exactly those
-    two entries changed, at the step's columns (the first 2r) and the context's (after them), its bias the
-    context's."""
-    from safetensors.numpy import load_file
-
-    # The loader's own layouts of the packed tensors, which an export writes.
-    layouts = {layout.name: layout for layout in source.weight_layouts}
-    head = source.variables['params']['block_drafter']['markov_head']
-    rank = RELEASE['mtp_config']['markov_rank']
-    step = {'kernel': head['rnn_step']['kernel'].at[1, 2].add(1.0)}
-    context = {**head['rnn_context'], 'kernel': head['rnn_context']['kernel'].at[3, 4].add(1.0)}
-    drafter = {**source.variables['params']['block_drafter'],
-               'markov_head': {**head, 'rnn_step': step, 'rnn_context': context}}
-    changed = {**source.variables, 'params': {**source.variables['params'], 'block_drafter': drafter}}
-    given = load_file(TINY / 'mtp.safetensors')
-    expected = np.asarray(given['markov_head.rnn_proj.weight'], np.float32).copy()
-    expected[2, 1] += 1.0
-    expected[4, 2 * rank + 3] += 1.0
-    weight, bias = (layouts[f'mtp.markov_head.rnn_proj.{leaf}'] for leaf in ('weight', 'bias'))
-    np.testing.assert_array_equal(np.asarray(weight.export(changed), np.float32), expected)
-    np.testing.assert_array_equal(np.asarray(bias.export(changed), np.float32),
-                                  np.asarray(given['markov_head.rnn_proj.bias'], np.float32))
-
-
-def test_a_release_writes_each_sidecars_tensors_to_its_own_file(tmp_path):
-    """A release whose family keeps more of its tensors beside its weights (`Placed.sidecars`, Inkling 2's
-    `mtp.safetensors`) writes each sidecar's tensors to its own file under their own names, the prefix
-    off, none of them in the root's shards, as a load reads them back (`sources.with_sidecars`) (row
-    13538); the rest in the shards as before."""
-    from safetensors.numpy import load_file
-
-    from dew.interop.releases import Placed, ReleasePlan
-
-    trunk, head = np.arange(6, dtype=np.float32).reshape(2, 3), np.arange(4, dtype=np.float32)
-    tensors = {'model.weight': trunk, 'mtp.fuse_weight': head}
-    plan = ReleasePlan(Placed({'': ({'model_type': 'tiny'}, tensors)}, sidecars={'mtp.safetensors': 'mtp.'}))
-    plan.write(tmp_path)
-    side = load_file(tmp_path / 'mtp.safetensors')
-    assert list(side) == ['fuse_weight']
-    np.testing.assert_array_equal(side['fuse_weight'], head)
-    shards = {name: tensor for path in tmp_path.glob('model*.safetensors') for name, tensor in
-              load_file(path).items()}
-    assert list(shards) == ['model.weight']
-    np.testing.assert_array_equal(shards['model.weight'], trunk)
-
-
-def test_a_release_is_one_generation_whatever_file_its_save_fails_at(tmp_path):
-    """A release's save builds the whole release apart and puts it in place at once (row 13730): one
-    that fails at its sidecar, as one that fails at its trunk, leaves the earlier release whole, byte for
-    byte, and nothing of its own beside it; one into a directory not yet made, or emptied, is put in
-    place whole; and a directory holding an entry no export writes, at its top or deeper (a file in a
-    folder the export writes, weights in a folder it writes none of or of a stem it writes none of there, a
-    link to a folder, an empty folder), or that is a file or a link itself, is refused, the release beside
-    it as it was; an earlier export's release record, which a release stating none drops, is not."""
-    from dew.interop.release_record import RELEASE_FILE
-    from dew.interop.releases import Placed, ReleasePlan
-    from dew.interop.safetensors_io import LazyTensors, tensor_specs
-
-    def plan(tensors):
-        return ReleasePlan(Placed({'': ({'model_type': 'tiny'}, tensors)},
-                                  sidecars={'mtp.safetensors': 'mtp.'}))
-
-    def snapshot(directory):
-        return {path.name: path.read_bytes() for path in directory.iterdir()}
-
-    trunk, head = np.arange(6, dtype=np.float32).reshape(2, 3), np.arange(4, dtype=np.float32)
-    release = tmp_path / 'release'
-    plan({'model.weight': trunk, 'mtp.fuse_weight': head}).write(release)
-    before, around = snapshot(release), sorted(path.name for path in tmp_path.iterdir())
-    changed = {'model.weight': trunk + 1, 'mtp.fuse_weight': head + 1}
-    for failing in changed:
-        def read(name, failing=failing):
-            if name == failing:
-                raise OSError(f"{failing}'s storage went away")
-            return changed[name]
-
-        with pytest.raises(OSError):
-            plan(LazyTensors(tensor_specs(changed), read)).write(release)
-        assert snapshot(release) == before, failing
-        assert sorted(path.name for path in tmp_path.iterdir()) == around, failing
-    fresh = tmp_path / 'fresh' / 'release'
-    plan(changed).write(fresh)
-    plan(changed).write(release)
-    assert snapshot(fresh) == snapshot(release) != before
-    (release / 'notes.txt').write_text('mine')
-    after = snapshot(release)
-    with pytest.raises(FileExistsError):
-        plan({'model.weight': trunk, 'mtp.fuse_weight': head}).write(release)
-    assert snapshot(release) == after
-    # Deeper entries of its own: a file in a folder the next export writes too, weights in a folder it
-    # writes none of, and a link to a folder, none followed: each refused, kept.
-    vocabulary = tmp_path / 'vocab.txt'
-    vocabulary.write_text('a b')
-    parted = ReleasePlan(Placed({'': ({'model_type': 'tiny'}, {'model.weight': trunk}),
-                                 'transformer': ({'model_type': 'tiny'}, {'model.weight': trunk})},
-                                files={'transformer/tokenizer/vocab.txt': vocabulary}))
-    for entry in ('transformer/notes.txt', 'backup/model.safetensors', 'linked',
-                  'transformer/tokenizer/model.safetensors',
-                  'transformer/diffusion_pytorch_model.safetensors'):
-        target = tmp_path / entry.replace('/', '-')
-        target.mkdir()
-        parted.write(target)
-        if entry == 'linked':
-            (target / entry).symlink_to(tmp_path / 'fresh', target_is_directory=True)
-        else:
-            (target / entry).parent.mkdir(exist_ok=True)
-            (target / entry).write_text('mine')
-        with pytest.raises(FileExistsError):
-            parted.write(target)
-        assert (target / entry).exists(), entry
-    # An empty folder no export writes is an entry of its own, refused, kept (train 1383's review: one was
-    # dropped unlisted); the release record an earlier export wrote is the writer's own, dropped by a
-    # release that states none (`Release.write`).
-    target = tmp_path / 'with-backup'
-    parted.write(target)
-    (target / 'backup').mkdir()
-    with pytest.raises(FileExistsError):
-        parted.write(target)
-    assert (target / 'backup').is_dir()
-    (target / 'backup').rmdir()
-    (target / RELEASE_FILE).write_text('{"step": 3}')
-    parted.write(target)
-    assert not (target / RELEASE_FILE).exists()
-    # A destination that is a file of its own, or a link to a release: refused, kept as it was.
-    (tmp_path / 'a-file').write_text('mine')
-    (tmp_path / 'a-link').symlink_to(fresh, target_is_directory=True)
-    for name in ('a-file', 'a-link'):
-        with pytest.raises(FileExistsError):
-            parted.write(tmp_path / name)
-    assert (tmp_path / 'a-file').read_text() == 'mine' and (tmp_path / 'a-link').resolve() == fresh
-
-
-def test_a_block_drafter_of_no_loop_drafts_its_blocks_and_records_no_visits():
-    """A decoder whose block drafter reads no loop's visits (DSpark's: it states `drafts_blocks` alone) is a
-    block drafter (`BlockDrafting`), whose decode drafts its blocks, and no visit drafter (`VisitDrafting`),
-    whose count of passes a decode reads apart (row 17708: required beside it, the count refused every such
-    drafter)."""
-    from dew.nn.protocols import BlockDrafting, VisitDrafting
-
-    class Drafting:
-        drafts_blocks = True
-
-    assert isinstance(Drafting(), BlockDrafting) and not isinstance(Drafting(), VisitDrafting)

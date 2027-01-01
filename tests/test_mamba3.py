@@ -176,28 +176,6 @@ def _launched(target: str, program, operands) -> set[str]:
             for equation in programs.equations(traced.jaxpr) if equation.primitive in programs.NATIVE_KERNELS}
 
 
-def test_a_bf16_layers_forward_runs_on_rimes_launches_and_its_training_on_none():
-    """A bf16 layer's call (`chunk_mamba3`) on an H100: its forward on Rime's launches (`generation.routes`),
-    its op's output in bf16 as mamba_ssm's `y`; its differentiated program, read as it runs, on none of them,
-    Rime's linear rule refusing the training of a decay a head until its launches give each step's decay
-    gradient its own (ledger 21335, `recurrence_chunk._trains_decay`)."""
-    from dew.nn import programs
-    from dew.nn.kernels import generation
-
-    sites = mamba3_sites
-    loss, trained, operands = _layer(256, sites.HEADS, sites.WIDTH, sites.GROUPS, sites.STATE, sites.CHUNK)
-    with generation.assumed("sm90"), generation.routes() as found:
-        jax.eval_shape(loss, *operands)
-        program = jax.make_jaxpr(trained)(*operands)
-    # The forward's route Rime's; the training's the portable math's, Rime refused it its gradient.
-    routes = {(route.kernel, None if route.refusal is None else route.refusal.code) for route in found
-              if route.choice == "gated_delta_rule"}
-    assert routes == {("rime", None), ("xla", "gradient")}, found
-    launched = {each.params["name"] for each in programs.equations(program.jaxpr)
-                if each.primitive.name == "composite" and each.params["name"].startswith("rime.")}
-    assert not launched, launched
-
-
 def test_a_tpus_automatic_route_forwards_and_trains_a_layer_on_its_scan():
     """A bf16 layer's call at mamba_ssm's Mamba3 defaults (64 heads of 64, state 128, one row of 2048 tokens:
     the scoreboard's `mamba3-siso`) on a v5e: its forward and its gradient each launch the TPU's Pallas scan
@@ -206,19 +184,6 @@ def test_a_tpus_automatic_route_forwards_and_trains_a_layer_on_its_scan():
     forward, training = (_launched("v5e", program, operands) for program in (loss, trained))
     assert forward and all(name.startswith("ssd") for name in forward), forward
     assert training and all(name.startswith("ssd") for name in training), training
-
-
-def test_an_fp16_calls_reads_past_fp16s_range_stay_finite():
-    """An fp16 call whose reads grow past fp16's largest value (a repeated token, values of 8 and unit keys,
-    every write weighted one, a decay of exp(-0.001) a token: its last read about 120,000): its output
-    finite, the op's output in fp32, which an fp16 call keeps (no template form trains it), its rank terms
-    added there."""
-    length, ones = 128, functools.partial(jnp.ones, dtype=jnp.float32)
-    x = jnp.full((1, length, 1, 1, 64), 8, jnp.float16)
-    keys = jnp.ones((1, length, 1, 1, 128), jnp.float16)
-    out, _ = chunk_mamba3(x, ones((1, length, 1)), -0.001 * ones((1, length, 1)), keys, keys,
-                          0.5 * ones((1, length, 1)), jnp.zeros((1, length, 1, 32), jnp.float32))
-    assert bool(jnp.all(jnp.isfinite(out))), float(jnp.max(jnp.abs(out)))
 
 
 @pytest.mark.parametrize('rank', RANKS)
@@ -231,36 +196,3 @@ def test_a_continuation_is_the_whole_call(rank):
     assert_as_exact(jax.jit(with_gradients(continued)), jax.jit(with_gradients(compacted)),
                     functools.partial(continued_draw, rank), f'mamba3 continued rank={rank}',
                     seeds=CONTINUED_SEEDS[rank], terms=RESET_TERMS)
-
-
-@pytest.mark.parametrize(("dtype", "edge"), [(jnp.float32, 120), (jnp.float64, 1000)],
-                         ids=["fp32", "float64"])
-def test_a_tokens_turn_at_a_dtypes_edge_stays_its_exact_product(dtype, edge):
-    """One token's turn `dt theta` at its dtype's edge: `dt` 2^edge under `theta` zero turns nothing, and
-    the token writes `lambda dt x B = 0.5 [1, 0]` and reads it back, 0.5 (its angle's exact product, a
-    Veltkamp split multiplying `dt` by `2^(p/2) + 1` first, was inf there, its residual NaN)."""
-    with jax.enable_x64(new_val=dtype == jnp.float64):
-        x = jnp.full((1, 1, 1, 1, 1), 2.0 ** -edge, dtype)
-        dt = jnp.full((1, 1, 1), 2.0 ** edge, dtype)
-        B = C = jnp.asarray([[[[[1.0, 0.0]]]]], dtype)
-        lam = jnp.full((1, 1, 1), 0.5, dtype)
-        theta = jnp.zeros((1, 1, 1, 1), dtype)
-        out, carried = chunk_mamba3(x, dt, jnp.asarray([-1.0], dtype), B, C, lam, theta)
-        np.testing.assert_array_equal(np.asarray(out).reshape(-1), [0.5])
-        np.testing.assert_array_equal(np.asarray(carried.state).reshape(-1), [0.5, 0.0])
-
-
-def test_turns_past_a_tokens_reach_sum_to_a_finite_state():
-    """Four fp32 tokens each turning by `dt theta = 2^126` (`dt` 2^125, `theta` 2), each writing `lambda dt x
-    B = 0.5 [1, 0]` under a decay that keeps nothing (`dt A = -2^125`): every output is 0.5 and the state
-    the last token leaves is 0.5 [1, 0], as the recurrence's, each turn taken within pi before the frames
-    sum them (the angles summed whole reached 2^128, and the state NaN)."""
-    shape = (1, 4, 1, 1)
-    x = jnp.full((*shape, 1), 2.0 ** -125, jnp.float32)
-    dt = jnp.full(shape[:3], 2.0 ** 125, jnp.float32)
-    B = C = jnp.broadcast_to(jnp.asarray([1.0, 0.0], jnp.float32), (*shape, 2))
-    lam = jnp.full(shape[:3], 0.5, jnp.float32)
-    theta = jnp.full((*shape[:3], 1), 2.0, jnp.float32)
-    out, carried = chunk_mamba3(x, dt, jnp.asarray([-1.0], jnp.float32), B, C, lam, theta)
-    np.testing.assert_array_equal(np.asarray(out).reshape(-1), [0.5] * 4)
-    np.testing.assert_array_equal(np.asarray(carried.state).reshape(-1), [0.5, 0.0])

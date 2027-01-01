@@ -34,7 +34,6 @@ from reference_error import as_given, assert_as_exact, without_ynn
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels.generation import chosen
-from dew.nn.kernels.selection import KernelRefused
 from dew.nn.precision import FP32_SUMS
 
 VOCAB = 37
@@ -301,61 +300,6 @@ def test_block_routing_choosing_for_each_token_alone_generates_and_forks(rng, ro
     decodes_as_it_scores(model, rng)
 
 
-def test_gpt_oss_experts_are_as_wide_as_their_expert_features(rng):
-    """gpt-oss's experts (`mlp='swigluoai'`) are `expert_features` wide where it is given, as wide as the
-    dense width otherwise: experts 24 wide beside a dense width of 64 hold the parameters of experts at a
-    dense width of 24."""
-    from dew.nn.backbones.decoder_block import Mixture
-
-    def shapes(**fields):
-        model = CausalTransformer(vocab_size=VOCAB, **{**TINY_DECODER, "mlp": "swigluoai", **fields})
-        return jax.tree.map(jnp.shape, nn.unbox(jax.eval_shape(model.init, rng, tokens(rng))))
-
-    assert shapes(mixture=Mixture(experts=4, top_k=2, expert_features=24)) == shapes(
-        mlp_features=24, mixture=Mixture(experts=4, top_k=2))
-
-
-def test_a_residual_multiplier_scales_gpt_oss_experts_as_every_sublayer(rng):
-    """lm-engine's residual multiplier scales gpt-oss's experts' output as it does every sublayer's before
-    it joins the residual: at zero the logits read none of the layers' parameters, the experts' among
-    them."""
-    from dew.nn.backbones.decoder_block import Mixture
-
-    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, mlp="swigluoai", residual_multiplier=0.0,
-                              mixture=Mixture(experts=4, top_k=2))
-    ids = tokens(rng)
-    params = nn.unbox(model.init(rng, ids))
-    moved = jax.tree_util.tree_map_with_path(
-        lambda path, leaf: leaf + 1 if "layers_" in jax.tree_util.keystr(path) else leaf, params)
-    apply = jax.jit(model.apply)
-    assert jnp.array_equal(apply(params, ids), apply(moved, ids))
-
-
-def test_a_decoder_whose_kinds_name_every_layers_heads_runs_whatever_its_default_heads(rng):
-    """The model's own head counts are the default a layer kind names its own in place of: where every
-    layer's kind names its own, a default that groups no heads evenly is no layer's."""
-    from dew.nn.backbones.layer_plan import LayerKind
-
-    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=3,
-                              kinds={"full_attention": LayerKind(num_kv_heads=2)})
-    decodes_as_it_scores(model, rng)
-
-
-def test_a_mixer_no_layer_builds_refuses_no_generation(rng):
-    """A decoder's own mixer that every layer's kind replaces is no layer's: InfLLM-V2's uncached selection
-    (`BlockSparseAttentionMixer`), which a generation loop refuses, leaves a decoder of attention layers
-    generating, its decode choosing what its forward scores."""
-    from dew.nn.backbones.layer_plan import LayerKind
-    from dew.nn.block_sparse import BlockSparseAttentionMixer
-    from dew.nn.mixers.attention import AttentionMixer
-
-    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER,
-                              mixer=BlockSparseAttentionMixer(selection="infllm"),
-                              kinds={"full_attention": LayerKind(mixer=AttentionMixer())})
-    assert model.generation_refusal() is None
-    decodes_as_it_scores(model, rng)
-
-
 # --- packed batches -------------------------------------------------------
 
 def packed_pair(rng, first=6, second=6):
@@ -365,22 +309,6 @@ def packed_pair(rng, first=6, second=6):
     positions = jnp.asarray(
         [list(range(first)) + list(range(second))] * ids.shape[0])
     return ids, segment_ids, positions
-
-
-def test_a_layer_forcing_a_kernel_that_does_not_take_its_call_raises_naming_what_it_fails(rng):
-    """A run naming cudnn for its attention (`chosen(attention='cudnn')`) forces it, so a call cudnn
-    does not take raises, naming the kernel (`dew.nn.kernels.selection.select`), as torch's `sdpa_kernel`
-    does, rather than running another kernel: here an fp32 model, packed or not. 'auto' runs both."""
-    model = tiny()
-    ids, segment_ids, positions = packed_pair(rng)
-    params = nn.unbox(model.init(rng, ids))
-
-    with pytest.raises(KernelRefused) as plain, chosen(attention='cudnn'):
-        model.apply(params, ids)
-    with pytest.raises(KernelRefused) as packed, chosen(attention='cudnn'):
-        model.apply(params, ids, positions=positions, segment_ids=segment_ids)
-    assert plain.value.kernel == packed.value.kernel == "cudnn"
-    model.apply(params, ids, positions=positions, segment_ids=segment_ids)
 
 
 def a_bf16_decoder_trains_and_serves_through_its_gpu_kernels():

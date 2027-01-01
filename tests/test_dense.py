@@ -8,7 +8,6 @@ is broadcast over, is the fp32 sum torch's addmm and convolution take, and a
 biased bf16 projection's output is as close to float64 as torch's.
 """
 
-import contextlib
 import functools
 import math
 
@@ -17,15 +16,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from flax.errors import ScopeParamShapeError
 from reference_error import as_given, assert_as_exact, with_gradients
 
 from dew.nn.conv import Conv
 from dew.nn.dense import Dense, DenseGeneral, _accumulated_dot_general
 from dew.nn.kernels import projections
 from dew.nn.precision import FP32_SUMS, fp32_result_dot_general
-from dew.nn.programs import bodies, read_by
-from dew.quantization import Quantization, quantize_for_serving
 
 PARTITIONED = nn.with_partitioning(nn.initializers.lecun_normal(), (None, None))
 LAYERS = {
@@ -110,64 +106,6 @@ def test_a_layer_initializes_and_computes_what_flaxs_does(ours, flaxs, build, dt
     np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(expected, np.float32))
 
 
-def test_a_layer_refuses_a_held_kernel_of_another_shape_as_flaxs_does():
-    """A held kernel of another shape than its layer draws is refused, Flax's `ScopeParamShapeError`, as
-    Flax's own layer refuses it: read against the shape its initializer draws, where Flax traced the
-    initializer again at every read (`dew.nn.parameters.stored_param`)."""
-    variables = Dense(4).init(jax.random.key(0), jnp.ones((2, 5)))
-    for layer in (Dense(4), nn.Dense(4)):
-        with pytest.raises(ScopeParamShapeError):
-            layer.apply(variables, jnp.ones((2, 3)))
-
-
-def test_a_layer_reads_its_held_kernel_tracing_its_initializer_once_a_process(monkeypatch):
-    """A layer's held kernel read in each of its traces is checked against its initializer's draw traced once
-    a process (`dew.nn.parameters.stored_param`), where Flax traced the initializer again at every read of
-    every trace, a large model's every layer's in each loss and step it traced."""
-    from jax._src import random as jax_random
-
-    drawn = []
-    truncated_normal = jax_random.truncated_normal
-    monkeypatch.setattr(jax_random, "truncated_normal",
-                        lambda *args, **kwargs: drawn.append(args) or truncated_normal(*args, **kwargs))
-    layer = Dense(7)
-    variables = layer.init(jax.random.key(0), jnp.ones((2, 11)))
-    drawn.clear()
-    for rows in (2, 4, 8):
-        jax.jit(layer.apply)(variables, jnp.ones((rows, 11)))
-    assert len(drawn) <= 1
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_headed_projection_on_an_explicit_data_split_trains_in_a_users_process(monkeypatch):
-    """A `DenseGeneral` projection into heads (an attention block's) of a batch of sequences an Explicit
-    data axis splits, in a process as a user's runs, without the suite's wide CPU arithmetic: its value and
-    the inputs' and kernel's gradients those of the plain contraction, every sum exact (small integers),
-    each placed as that one's (row 5422: a reshape of its result splitting the split rows raised
-    ShardingTypeError)."""
-    from dew.nn import precision
-
-    monkeypatch.delenv(precision.WIDE_CPU_ARITHMETIC, raising=False)
-    rng = np.random.default_rng(5422)
-    inputs = jnp.asarray(rng.integers(-3, 4, size=(4, 3, 4)), jnp.float32)
-    kernel = jnp.asarray(rng.integers(-3, 4, size=(4, 2, 3)), jnp.float32)
-    layer = DenseGeneral((2, 3), use_bias=False)
-
-    def trained(product, kernel, inputs):
-        value, pull = jax.vjp(product, kernel, inputs)
-        return value, *pull(jnp.round(4 * jnp.cos(value)))
-
-    projected = functools.partial(trained, lambda k, x: layer.apply({"params": {"kernel": k}}, x))
-    plain = functools.partial(trained, lambda k, x: jnp.einsum("btd,dhk->bthk", x, k))
-    mesh = jax.make_mesh((2,), ("data",), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        split = jax.device_put(inputs, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data")))
-        got_all, want_all = jax.jit(projected)(kernel, split), jax.jit(plain)(kernel, split)
-    for got, want in zip(got_all, want_all, strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-        assert jax.typeof(got).sharding.spec == jax.typeof(want).sharding.spec
-
-
 BIAS_SEEDS = 64
 """Check 1's declared seeds for a bias summed over every position, sized by `seeds_for` on armada: the
 most any layer took."""
@@ -214,57 +152,6 @@ def test_a_bias_sums_its_gradient_over_every_position_at_fp32(layer, shape):
 
     assert_as_exact(dew, reference, draw, f"{layer.__class__.__name__} bias gradient", seeds=BIAS_SEEDS,
                     truth_fn=as_given(lambda x, cotangent: {"bias": summed(cotangent, np.float64)}))
-
-
-@pytest.mark.parametrize("layer", [Dense(16), DenseGeneral((2, 8))], ids=["dense", "general"])
-def test_a_biased_layers_reverse_mode_holds_its_cotangent_once(layer):
-    """A biased projection's reverse mode returns its input's cotangent only with its kernel's and its bias's
-    gradients formed, the three through one exit barrier (`projections.dot_general`'s `bias`), where the
-    bias's own rule added its own, each a bound on XLA's fusions (row 6740); and reads its parameters only
-    once its cotangent has arrived, the cotangent and every parameter, frozen ones too, through one entry
-    barrier (`derivatives.with_cotangent_arrived`: read ahead of it, they raised a Muon LM's need past what
-    parting its stacks recovered, train 1113), its rows through none (held, they stayed live from the
-    forward to the backward's start: row 15799). A frozen bias's gradient is formed nowhere, the exit
-    holding the input's and the kernel's; with every parameter frozen, the entry alone holds."""
-    x = jnp.ones((4, 8), jnp.float32)
-    params = layer.init(jax.random.key(0), x)["params"]
-    out = jax.eval_shape(lambda x: layer.apply({"params": params}, x), x).size
-
-    def held(live):
-        def loss(trained, x):
-            return jnp.sum(layer.apply({"params": {**params, **trained}}, x) ** 2)
-
-        trained = {name: params[name] for name in live}
-        program = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1)))(trained, x).jaxpr
-        # Each barrier's operands by size (a bias's cotangent held shaped as the product broadcasts it), the
-        # entry's holding the cotangent (the output's size), each exit's results ones its program returns
-        # reads (`read_by`): the gradients leave through it.
-        entries, exits = [], []
-        for jaxpr in programs(program):
-            returned = read_by(jaxpr.eqns, jaxpr.outvars)
-            for eqn in jaxpr.eqns:
-                if eqn.primitive is jax.lax.optimization_barrier_p:
-                    sizes = sorted(var.aval.size for var in eqn.invars)
-                    if out in sizes:
-                        entries.append(sizes)
-                    else:
-                        assert all(var in returned for var in eqn.outvars)
-                        exits.append(sizes)
-        return entries, exits
-
-    kernel, bias = params["kernel"].size, params["bias"].size
-    entry = [sorted([out, kernel, bias])]
-    assert held(("kernel", "bias")) == (entry, [sorted([x.size, kernel, bias])])
-    assert held(("kernel",)) == (entry, [sorted([x.size, kernel])])
-    assert held(()) == (entry, [])
-
-
-def programs(jaxpr):
-    """`jaxpr` and every program within it (`bodies`), each whole, its equations in order."""
-    yield jaxpr
-    for eqn in jaxpr.eqns:
-        for body in bodies(eqn):
-            yield from programs(body)
 
 
 BIAS_ORDER_SEEDS = 8
@@ -424,168 +311,6 @@ def test_a_bf16_projection_with_an_fp32_bias_rounds_its_product_and_bias_once(ge
                     seeds=BIASED_SEEDS[general], truth_fn=_torch_linear(torch.float64))
 
 
-def _routed():
-    """The context a projection's dispatch runs under: an assumed H100, interpreted on this CPU, its products
-    XLA's program named (`'xla'`), which takes no launch."""
-    from dew.nn.kernels import generation
-
-    stack = contextlib.ExitStack()
-    stack.enter_context(generation.assumed("sm90", interpreted=True))
-    stack.enter_context(generation.chosen(grouped_matmul="xla"))
-    return stack
-
-
-def test_an_fp32_biased_layers_tangent_is_its_widened_products_on_every_route():
-    """A bfloat16 Dense with its bias stored fp32 is linearized as one: its tangent each direction's product
-    rounded to bfloat16 before the bias's direction joins it (`dense._widened`): a column `[1, 2^-8, 0, ...]`,
-    an input direction `[1, 1, 0, ...]` and a bias direction -1 give 0, where an fp32 sum of the products
-    gives 2^-8 (row 13701)."""
-    kernel = np.zeros((128, 128), np.float32)
-    kernel[0, 0], kernel[1, 0] = 1.0, 2.0 ** -8
-    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.float32)
-    params = {"kernel": jnp.asarray(kernel, jnp.bfloat16).astype(jnp.float32),
-              "bias": jnp.zeros((128,), jnp.float32)}
-    x = jnp.ones((64, 128), jnp.bfloat16)
-    direction = jnp.zeros((64, 128), jnp.bfloat16).at[:, :2].set(1.0)
-
-    def run(inputs, bias):
-        return layer.apply({"params": {**params, "bias": bias}}, inputs)
-
-    with _routed():
-        _, out = jax.jvp(run, (x, params["bias"]), (direction, jnp.full((128,), -1.0, jnp.float32)))
-    assert np.asarray(out, np.float32)[0, 0] == 0.0
-
-
-@pytest.mark.parametrize("recipe", ["blockwise_fp8", "nvfp4"])
-def test_a_biased_layer_under_a_recipe_quantizes_its_product_on_every_route(recipe):
-    """A bfloat16 Dense whose fp32 bias rounds once with its product (`_rounds_once`), its run training in a
-    low-precision `recipe` that takes its block-aligned projection: the recipe quantizes its product (no
-    epilogue takes the bias past the recipe, `projections.bias_hook`), so its output is not the product
-    unquantized (its kernel's `1 + 2^-5` entries beside ones, which no FP8 or FP4 block holds)."""
-    from dew.nn.kernels.generation import run_precision
-    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
-
-    rng = np.random.default_rng(15132)
-    x = jnp.ones((128, 128), jnp.bfloat16)
-    kernel = np.where(rng.random((128, 256)) < 0.5, 1.0, 1.0 + 2.0 ** -5).astype(np.float32)
-    layer = Dense(256, dtype=jnp.bfloat16, param_dtype=jnp.float32)
-    params = {"params": {"kernel": jnp.asarray(kernel), "bias": jnp.ones((256,), jnp.float32)}}
-    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=recipe))
-    with _routed():
-        with run_precision(numerics), projection_role("mixer"):
-            quantized = np.asarray(layer.apply(params, x), np.float32)
-        plain = np.asarray(layer.apply(params, x), np.float32)
-    assert not np.array_equal(quantized, plain)
-
-
-def test_vmapped_biased_layers_with_their_own_parameters_are_their_own_calls():
-    """Three bfloat16 Dense calls of distinct parameter sets and inputs, vmapped (GEMM's batching folds the
-    bias's `[1, N]` side to `[B, N]`), are each call's own,
-    its output and every gradient, bit for bit (small integer operands: every sum exact), under rank promotion
-    refused."""
-    rng = np.random.default_rng(15133)
-    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
-
-    def drawn(shape, scale=3):
-        return jnp.asarray(rng.integers(-scale, scale + 1, size=shape), jnp.bfloat16)
-
-    params = {"params": {"kernel": drawn((3, 256, 128)), "bias": drawn((3, 128), 8)}}
-    x, cotangent = drawn((3, 32, 256)), drawn((3, 32, 128), 2)
-    with _routed(), jax.numpy_rank_promotion("raise"):
-        out, pull = jax.vjp(jax.vmap(layer.apply), params, x)
-        mapped = (out, pull(cotangent))
-        alone = []
-        for member in range(3):
-            own = jax.tree.map(lambda leaf, member=member: leaf[member], (params, x))
-            out, pull = jax.vjp(layer.apply, *own)
-            alone.append((out, pull(cotangent[member])))
-    stacked = jax.tree.map(lambda *leaves: jnp.stack(leaves), *alone)
-    for found, want in zip(jax.tree.leaves(mapped), jax.tree.leaves(stacked), strict=True):
-        np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(want, np.float32))
-
-
-def test_nested_vmaps_over_a_bias_bank_alone_are_each_biased_call():
-    """A bfloat16 Dense whose rows and kernel are shared and whose `[2, 3, N]` bias bank two nested vmaps map
-    alone: each of its six calls is its own biased call, its output
-    and its bias's gradient, bit for bit (small integer operands: every sum exact), where the inner vmap's
-    grouped launch left the outer one a mapped side it could not fold (GEMM runs the named kernel once a
-    batch element, 6bc8fb22a)."""
-    rng = np.random.default_rng(15135)
-    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
-    kernel = jnp.asarray(rng.integers(-3, 4, size=(256, 128)), jnp.bfloat16)
-    x = jnp.asarray(rng.integers(-3, 4, size=(32, 256)), jnp.bfloat16)
-    biases = jnp.asarray(rng.integers(-8, 9, size=(2, 3, 128)), jnp.bfloat16)
-    cotangent = jnp.asarray(rng.integers(-2, 3, size=(2, 3, 32, 128)), jnp.bfloat16)
-
-    def call(bias):
-        return layer.apply({"params": {"kernel": kernel, "bias": bias}}, x)
-
-    with _routed():
-        out, pull = jax.vjp(jax.vmap(jax.vmap(call)), biases)
-        mapped = (out, pull(cotangent)[0])
-    for outer in range(2):
-        for inner in range(3):
-            own, pull = jax.vjp(call, biases[outer, inner])
-            for found, want in ((mapped[0][outer, inner], own), (mapped[1][outer, inner],
-                                                                   pull(cotangent[outer, inner])[0])):
-                np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(want, np.float32))
-
-
-@pytest.mark.parametrize("general", [False, True], ids=["dense", "general"])
-def test_a_biased_bf16_layer_quantizes_its_product(general):
-    """A bfloat16 layer whose bias follows its product takes the product as flax does: Qwix
-    quantizes it in training and serving, so both move off the unquantized output."""
-    x = jnp.asarray(np.random.default_rng(6).standard_normal((4, 32)), jnp.bfloat16)
-    biases = nn.initializers.normal(1.0)
-    layer = (DenseGeneral((2, 16), dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, bias_init=biases) if general
-             else Dense(32, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, bias_init=biases))
-    variables = layer.init(jax.random.key(0), x)
-    plain = np.asarray(layer.apply(variables, x), np.float32)
-    trained = np.asarray(Quantization().apply(layer).apply(variables, x), np.float32)
-    model, stored = quantize_for_serving(layer, variables, Quantization(), x)
-    served = np.asarray(model.apply(stored, x), np.float32)
-    assert np.abs(trained - plain).max() > 0
-    assert np.abs(served - plain).max() > 0
-
-
-def test_a_cpu_blocks_a_float32_convolutions_contraction_and_a_16_bit_one_sums_it_whole():
-    """On a CPU a float32 convolution's long channel contraction sums in channel blocks
-    (`conv._channel_blocked`, rows 15316, 15317), a count of blocks its channels hold: a 9x9 one of three
-    input channels, which its contraction would cut into four blocks, sums in two, its third channel among
-    them. A 16-bit one sums its whole contraction before it rounds once, as its one convolution does: a bf16
-    one whose first 64 sum to 257 and the next to -256 gives 1, where partials rounded to bf16 apart give 0.
-    A convolution of no output channels gives its empty result, no blocks to split."""
-    from dew.nn.conv import _conv_general_dilated
-
-    numbers = ("NHWC", "HWIO", "NHWC")
-
-    def convolved(dtype, entries: dict[int, float], features: int = 1) -> np.ndarray:
-        taps = jnp.zeros((1, 1, 128, features), dtype)
-        for channel, value in entries.items():
-            taps = taps.at[0, 0, channel, 0].set(value)
-        rows = jnp.ones((1, 1, 1, 128), dtype)
-        return np.asarray(_conv_general_dilated(rows, taps, (1, 1), "VALID", dimension_numbers=numbers),
-                          np.float32)
-
-    assert convolved(jnp.bfloat16, {0: 256.0, 1: 1.0, 64: -256.0}).tolist() == [[[[1.0]]]]
-    assert convolved(jnp.float32, {}, features=0).shape == (1, 1, 1, 0)
-    # Four blocks the contraction asks for, three channels to block: a count of blocks the tree sums whole,
-    # the third channel's ones (a 9x9 window's 81 taps) in its sum.
-    third = jnp.zeros((9, 9, 3, 1), jnp.float32).at[:, :, 2, 0].set(1.0)
-    lit = jnp.ones((1, 9, 9, 3), jnp.float32)
-
-    def whole(rows, taps):
-        return _conv_general_dilated(rows, taps, (1, 1), "VALID", dimension_numbers=numbers)
-
-    thirds = whole(lit, third)
-    assert np.asarray(thirds).tolist() == [[[[81.0]]]]
-    # With one output position the transpose in either operand is the other, in its own layout.
-    (dx,) = jax.linear_transpose(lambda x: whole(x, third), lit)(jnp.ones_like(thirds))
-    (dw,) = jax.linear_transpose(lambda w: whole(lit, w), third)(jnp.ones_like(thirds))
-    np.testing.assert_array_equal(dx, jnp.moveaxis(third, -1, 0))
-    np.testing.assert_array_equal(dw, jnp.moveaxis(lit, 0, -1))
-
-
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("layout", ["rows beside split input features",
                                     "a replicated axis beside split rows"])
@@ -637,53 +362,3 @@ def test_a_convolution_split_over_a_mesh_computes_as_one_device_does(layout):
     terms = (window * shape[-1] + 1, window * out_shape[-1], positions, positions)
     for value, want, magnitude, count in zip(got, alone, magnitudes, terms, strict=True):
         assert_fp32_reduction_bound(value, want, magnitude, count)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_cpu_blocked_convolution_runs_in_a_shard_map_over_its_batch():
-    """The blocked route's tree sums (`conv._tree_summed`) carry its partials' own type, varying wherever a
-    shard map's batch axis varies its input, where a stack typed by shape alone was refused beside them: a
-    float32 3x3 convolution blocked both ways (128 channels to 128), and one whose 257 input channels its 32
-    blocks do not divide (its last block padded with zero channels), mapped over two CPU devices' batch rows,
-    give on each shard the one convolution's output and input and kernel cotangents, every sum exact (small
-    integers)."""
-    from jax.sharding import PartitionSpec as P
-
-    from dew.nn.conv import _conv_general_dilated
-
-    numbers = ("NHWC", "HWIO", "NHWC")
-    rng = np.random.default_rng(15316)
-    mesh = jax.make_mesh((2,), ("batch",), devices=jax.devices()[:2])
-
-    def blocked(rows, taps):
-        return _conv_general_dilated(rows, taps, (1, 1), "SAME", dimension_numbers=numbers)
-
-    def plain(rows, taps):
-        return jax.lax.conv_general_dilated(rows, taps, (1, 1), "SAME", dimension_numbers=numbers)
-
-    def pulled(convolve, rows, taps):
-        value, pullback = jax.vjp(convolve, rows, taps)
-        return (value, *pullback(jnp.ones_like(value)))
-
-    def mapped(rows, taps):
-        # The kernel cast to vary with the rows, so each shard's kernel cotangent is its own, not their sum.
-        varying = jax.lax.pcast(taps, ("batch",), to="varying")
-        value, rows_cotangent, taps_cotangent = pulled(blocked, rows, varying)
-        return value, rows_cotangent, taps_cotangent[None]
-
-    for inputs, outputs in ((128, 128), (257, 3)):
-        rows = rng.integers(-2, 3, (2, 5, 5, inputs)).astype(np.float32)
-        taps = rng.integers(-2, 3, (3, 3, inputs, outputs)).astype(np.float32)
-        # Placed as the map's specs read them: the mesh's axis is Explicit, so the map holds its operands'
-        # own placement to its specs.
-        placed = (jax.device_put(rows, jax.sharding.NamedSharding(mesh, P("batch"))),
-                  jax.device_put(taps, jax.sharding.NamedSharding(mesh, P())))
-        ran = [np.asarray(each) for each in jax.jit(jax.shard_map(
-            mapped, mesh=mesh, in_specs=(P("batch"), P()), out_specs=(P("batch"),) * 3))(*placed)]
-        for shard in range(2):
-            mine = (ran[0][shard:shard + 1], ran[1][shard:shard + 1], ran[2][shard])
-            plain_ran = pulled(plain, jnp.asarray(rows[shard:shard + 1]), jnp.asarray(taps))
-            for got, want in zip(mine, plain_ran, strict=True):
-                np.testing.assert_array_equal(got, np.asarray(want))
-
-

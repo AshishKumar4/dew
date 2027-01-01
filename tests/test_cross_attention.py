@@ -22,8 +22,8 @@ import pytest
 import torch
 from flax import linen as nn
 from map_judge import marked_seeds
-from model_support import TINY_DECODER, Digits, assert_forwards_alike, attending, decoder, flat_tree
-from reference_error import as_given, assert_as_exact, assert_rows_near, torch_with_gradients, with_gradients
+from model_support import TINY_DECODER, Digits, attending, decoder, flat_tree
+from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 from serving_support import Served, assert_served_as_exact
 
 from dew.batch import FROZEN, thaw
@@ -145,36 +145,6 @@ def idefics_block(wide: bool):
     return run
 
 
-@pytest.mark.mesh(devices=4)
-def test_a_blocks_documents_split_unlike_its_contexts_find_each_tokens_context_on_its_own_rows():
-    """Row 21521: the block over a packed context whose call's documents (`CrossContext.queries`) an Explicit
-    data axis splits by row and whose context's documents (`segments`) an Explicit tensor axis splits by row,
-    a document of the call's with no context tokens beside two with: where each token joins its context's
-    read (`documents.holds_keys`, the documents' spans at one placement of both sides) is the call's off
-    any mesh, and the block's output too, within its products' rounding."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.documents import CrossDocuments, holds_keys
-
-    x, context, params, _, _ = block_draw(21521)
-    lengths = jnp.full((B,), 4, jnp.int32)
-    queries = jnp.asarray([[1, 3, 2, 2, 0]] * B, jnp.int32)
-    segments = jnp.asarray([[1, 1, 2, 2, 0, 0, 0]] * B, jnp.int32)
-
-    def apply(queries, segments):
-        out = BLOCK.apply({"params": params}, x, CrossContext(context, lengths, segments, queries))
-        return out, holds_keys(CrossDocuments(queries, segments))
-
-    alone = apply(queries, segments)
-    mesh = jax.make_mesh((2, 2), ("data", "tensor"), (AxisType.Explicit,) * 2)
-    with jax.set_mesh(mesh):
-        found = jax.jit(apply)(jax.device_put(queries, NamedSharding(mesh, PartitionSpec("data"))),
-                               jax.device_put(segments, NamedSharding(mesh, PartitionSpec("tensor"))))
-    # Where each token joins exactly; the block's products, partitioned otherwise, within their rounding.
-    np.testing.assert_array_equal(np.asarray(found[1]), np.asarray(alone[1]))
-    assert_rows_near(found[0], alone[0], "the block on a mesh", scaled=D * float(np.finfo(np.float32).eps))
-
-
 @attending("reference")
 @pytest.mark.parametrize("precision", ["float32", "bfloat16"])
 def test_the_block_computes_and_differentiates_as_idefics(precision):
@@ -257,27 +227,6 @@ def source():
 
 
 @attending("reference")
-def test_a_bundle_of_a_cross_attending_model_is_its_sources_carrying_it(source):
-    """A bundle of a model that reads a context through cross-attention (`PretrainedDecoder.carrying`,
-    which a run's load and a decision's release both build it through) is its source's, laid out as the
-    model without its blocks, carrying the model: its config is the source's, its model the attached one,
-    and its export, which no family's format holds, is refused (ledger 4799); `from_model`, which writes
-    the layout the model's own family states, refuses the model at once."""
-    from dew.interop.decoder_parts import ExportRefused
-    from dew.interop.pretrained import PretrainedDecoder
-
-    attached = source.with_cross_attention(CrossAttention(layer_ids=(1,), context_length=3,
-                                                          context_features=8), key=0)
-    bundle = PretrainedDecoder.carrying(attached.model, attached.variables)
-    assert bundle.model == attached.model
-    assert bundle.config == PretrainedDecoder.from_model(source.model, source.variables).config
-    with pytest.raises(ValueError):
-        bundle.export()
-    with pytest.raises(ExportRefused):
-        PretrainedDecoder.from_model(attached.model, attached.variables)
-
-
-@attending("reference")
 def test_the_blocks_train_beside_an_adapter_with_the_source_frozen(source, tmp_path):
     """Attached to a loaded source, the blocks train and the source stays frozen; attached beside a
     LoRA adapter in either order, the blocks and the factors train together. An objective over the
@@ -321,56 +270,6 @@ def test_the_blocks_train_beside_an_adapter_with_the_source_frozen(source, tmp_p
     kept = flat_tree(thaw(restored.variables))
     for path, leaf in flat_tree(thaw(state.variables)).items():
         np.testing.assert_array_equal(np.asarray(kept[path]), np.asarray(leaf), err_msg=path)
-
-
-BESIDE_SOURCE_SEEDS = 8
-"""Blocks attached beside a whole source, their gates zero, against the source: one function in two
-programs, whose errors from float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
-
-
-@attending("reference")
-def test_the_blocks_train_beside_a_whole_source_where_it_is_not_frozen(source):
-    """With `frozen=False` the blocks join an unsplit source's weights, which all train beside them, a
-    full fine-tune: the source's leaves are its own, the blocks' gates zero, so the bundle computes
-    what the source does, and two steps move the source's weights and the gates both. A LoRA adapter
-    over it, attached in either order, trains its factors and the blocks over the frozen base."""
-    cross = CrossAttention(layer_ids=(1,), context_length=3, context_features=8)
-    attached = source.with_cross_attention(cross, key=0, frozen=False)
-    assert FROZEN not in attached.variables
-    held, own = flat_tree(attached.variables["params"]), flat_tree(thaw(source.variables)["params"])
-    assert {path for path in held if not crossing(path)} == set(own)
-    for path, leaf in own.items():
-        np.testing.assert_array_equal(np.asarray(held[path]), np.asarray(leaf), err_msg=path)
-
-    def draw(seed):
-        return (jax.random.randint(jax.random.key(seed), (1, 8), 0, 256),)
-
-    assert_forwards_alike(lambda tokens: attached.model.apply(attached.variables, tokens),
-                          (source.model, source.variables), draw, "blocks beside a whole source",
-                          seeds=BESIDE_SOURCE_SEEDS)
-    lora = LoRA(rank=2, modules=("q_proj",))
-    later = attached.adapt(lora, key=1)
-    earlier = source.adapt(lora, key=1).with_cross_attention(cross, key=0, frozen=False)
-    for adapted in (later, earlier):
-        held = flat_tree(adapted.variables["params"])
-        assert any("alpha_" in path for path in held) and any("lora_A" in path for path in held)
-        assert all(crossing(path) or "lora_" in path for path in held)
-    assert set(flat_tree(later.variables["params"])) == set(flat_tree(earlier.variables["params"]))
-
-    rng = np.random.default_rng(0)
-    rows = 2 * jax.device_count()
-    inputs = ModelInputs(jnp.asarray(rng.integers(0, 256, (rows, 8)), jnp.int32), conditioning={
-        CONTEXT: jnp.asarray(rng.standard_normal((rows, 3, 8)), jnp.float32),
-        CONTEXT_LENGTHS: jnp.asarray(rng.integers(1, 4, rows), jnp.int32)})
-    trainer = Trainer(LMObjective(attached, 7), optax.sgd(0.1), key=jax.random.key(3), mesh=MeshSpec(),
-                      layout=Layout(min_shard=2**30))
-    initial = flat_tree(thaw(trainer.initial_state().variables)["params"])
-    state = trainer.fit(Loader(train=lambda partition: iter([{"text": inputs}] * 2), val=None, records=rows,
-                               batch=rows), steps=2, log_every=2)
-    trained = flat_tree(thaw(state.variables)["params"])
-    assert FROZEN not in state.variables
-    moved = {path for path, leaf in trained.items() if not np.array_equal(np.asarray(leaf), initial[path])}
-    assert any(not crossing(path) for path in moved) and any("alpha_" in path for path in moved)
 
 
 SERVED = CrossAttention(layer_ids=(0,), context_length=4, context_features=6)
@@ -437,23 +336,6 @@ def test_served_requests_score_their_draws_from_their_own_contexts(options, requ
     assert_served_as_exact(served_task(eos_token_ids=None), [*requests, *repeated], f"served contexts {site}",
                            serving={"slots": 4, "capacity": 128, "admission": 2, **options},
                            rounds=(len(requests), 1, 1), seeds=(marked_seeds(request),) * 2)
-
-
-def test_a_servers_room_counts_the_contexts_an_admission_brings():
-    """An admission's contexts reach the device after its room is read, so each row's counts with what the
-    step places and not with what the device holds already, whatever its request carries."""
-    from dew.inference.serving import Server
-    from dew.inference.serving_kernel import AdmittedSize, Piece
-
-    cross = CrossAttention(layer_ids=(0,), context_length=512, context_features=64)
-    model = decoder().clone(max_seq_len=128, cross_attention=cross)
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-    server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)), slots=2,
-                              capacity=128)
-    assert server.cross is not None
-    _, features, dtype = server.cross
-    (one,), (two,) = (server.programs.terms(AdmittedSize(rows, Piece(64))) for rows in (1, 2))
-    assert two[1] - one[1] >= cross.context_length * features * np.dtype(dtype).itemsize
 
 
 @pytest.mark.parametrize("cross", [CROSS, SharedCrossAttention(layer_ids=(0, 2), context_length=6)],

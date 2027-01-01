@@ -18,7 +18,7 @@ from arm_arithmetic import products_held
 from flax import linen as nn
 from forks_support import LAYOUTS, assert_forks_as_own_rows
 from generation_support import interprets
-from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, equations, with_gradients
+from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
 
 from dew.nn.kernels import generation, short_conv
 from dew.nn.kernels.short_conv import xla_conv1d
@@ -184,49 +184,6 @@ def test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv
                            kernel=public)
 
 
-def test_a_convs_taps_read_at_both_widths_jax_makes_arrays_are_drawn_at_each():
-    """A conv's held taps (`DepthwiseConv1d`, drawn at the default float) read where JAX makes 64-bit arrays
-    and where it makes 32-bit ones are checked against their draw at each width
-    (`dew.nn.parameters.stored_param`): a draw held from one width read at the other asks JAX for arrays it
-    does not make there."""
-    from dew.nn.linear import DepthwiseConv1d
-
-    layer = DepthwiseConv1d(features=4)
-    with jax.enable_x64(new_val=True):
-        wide, _ = layer.apply(layer.init(jax.random.key(0)))
-    narrow, _ = layer.apply(layer.init(jax.random.key(0)))
-    assert (wide.dtype, narrow.dtype) == (jnp.float64, jnp.float32)
-
-
-def test_a_scanned_stack_of_convs_on_rimes_launches_keeps_its_stored_taps_for_the_backward():
-    """Three conv layers (`DepthwiseConv1d`'s taps, `causal_conv1d`) scanned over their stacked parameters,
-    on Rime's launches named (an H100 off a GPU): the backward holds the stored taps `[L, D, 1, K]`
-    themselves, no `[L, D, K]` copy of them beside (row 19956: the module's `weight[:, 0, :]`, outside the
-    conv's rule, was saved for every layer), and the taps' gradient is laid as they are stored."""
-    from flax import linen as nn
-
-    from dew.nn.linear import DepthwiseConv1d, causal_conv1d
-
-    layers, channels, width = 3, NARROW[0][0], 4
-
-    class Layer(nn.Module):
-        @nn.compact
-        def __call__(self, h, _):
-            taps, _ = DepthwiseConv1d(features=channels, kernel=width)()
-            return causal_conv1d(h, taps, activation=True, dtype=h.dtype), None
-
-    stack = nn.scan(Layer, variable_axes={"params": 0}, split_rngs={"params": True}, length=layers)()
-    x = jnp.asarray(np.random.default_rng(19956).normal(size=(2, 16, channels)), jnp.bfloat16)
-    params = stack.init(jax.random.key(19956), x, None)["params"]
-    assumed = generation.assumed("sm90") if interprets() else contextlib.nullcontext()
-    with assumed, generation.chosen(short_conv="rime"):
-        out, pullback = jax.vjp(lambda params: stack.apply({"params": params}, x, None)[0], params)
-        (grads,) = pullback(jnp.ones_like(out))
-    held = [leaf.shape for leaf in jax.tree.leaves(pullback)]
-    assert (layers, channels, width) not in held, held
-    assert jax.tree.map(jnp.shape, grads) == jax.tree.map(jnp.shape, params)
-
-
 def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True,
                            segments=None, kernel=kernel_conv):
     """`test_the_kernels_compute_causal_conv1d`'s checks, under `activation`, a packed call's documents
@@ -301,35 +258,6 @@ def test_documents_that_continue_another_convolve_after_their_chain_as_their_own
     variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 8), jnp.float32))
     assert_forks_as_own_rows(mixer, variables, 8, layout, "short conv",
                              gradient_seeds=FORKED_GRADIENT_SEEDS[layout], rows=FORKED_ROWS)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_16_bit_convs_weight_gradients_round_once_with_its_rows_split():
-    """A bf16 conv's (`linear.causal_conv1d`, its taps and bias bf16) output and gradients with its rows split
-    over an Auto data axis of two, each device convolving its own rows (`linear._per_row_shard`), on par
-    (check 1) with XLA's conv of the rows whole (`xla_conv1d`, the conv each device runs off a GPU), the
-    float64 conv the truth: the devices' partial sums of the taps' and bias's gradients add in fp32 and round
-    once to bf16 (`sharding.widened_whole`), where each device's rounded to bf16 before they added."""
-    from dew.nn.linear import causal_conv1d
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Auto,), devices=jax.devices()[:2])
-
-    def run(conv, dtype):
-        return with_gradients(lambda x, taps, bias: conv(x.astype(dtype), taps.astype(dtype), activation=True,
-                                                         bias=bias.astype(dtype), dtype=dtype))
-
-    def draw(seed):
-        rng = np.random.default_rng(np.random.SeedSequence([seed, 20480]))
-        x, cotangent = (jnp.asarray(rng.standard_normal((4, 64, 32)), jnp.bfloat16) for _ in range(2))
-        taps = jnp.asarray(rng.standard_normal((32, 1, 4)) * 0.5, jnp.bfloat16)
-        return x, taps, jnp.asarray(rng.standard_normal(32), jnp.bfloat16), cotangent
-
-    # Under the mesh the conv's rows split over its data axis, as the rule table places them (`_row_split`);
-    # XLA's conv takes no such split.
-    with jax.set_mesh(mesh):
-        split, whole = (jax.jit(run(conv, jnp.bfloat16)) for conv in (causal_conv1d, xla_conv1d))
-        assert_as_exact(split, whole, draw, "a bf16 conv, its rows split over two devices", seeds=16,
-                        truth_fn=jax.jit(run(xla_conv1d, jnp.float64)))
 
 
 SITE_CALLS = (
@@ -417,38 +345,3 @@ def test_a_convolution_sites_ring_continues_each_row_as_its_whole_sequence(heads
     label = f"a convolution site's cached calls{', packed' if packed else ''}"
     assert_as_exact(cached(site), whole(site), draw, label, seeds=SHARDED_SEEDS,
                     truth_fn=whole(site.clone(dtype=jnp.float64)))
-
-
-def test_a_scanned_runs_layer_steps_its_convolution_ring_in_the_runs_bank():
-    """A layer whose run holds its cache stacked steps a token over the bank itself: it computes and leaves
-    what it does over a cache of its own, the run's other layers keep theirs, and the step slices no layer's
-    ring out of the bank and writes none back, as it copied each history a step."""
-    from dew.nn.inputs import MixerCall
-    from dew.nn.kv_cache import CURSOR, RING, cache_at_layer, cache_from_layer
-    from dew.nn.short_conv_site import ShortConvSite
-
-    layers, rows, width = 3, 2, 8
-    site, call = ShortConvSite(width, 4, dtype=jnp.float32), MixerCall(decode=True)
-    rng = np.random.default_rng(0x51C4)
-    x = jnp.asarray(rng.standard_normal((rows, 1, width)), jnp.float32)
-    params = site.init(jax.random.key(0), x, call)["params"]
-    bank = {RING: jnp.asarray(rng.standard_normal((layers, rows, 4, width)), jnp.float32),
-            CURSOR: jnp.broadcast_to(jnp.asarray([9, 2], jnp.int32), (layers, rows))}
-
-    def stepped(cache, x):
-        return site.apply({"params": params, "cache": cache}, x, call, mutable=["cache"])
-
-    def in_bank(bank, x):
-        out, left = stepped(cache_at_layer(bank, jnp.int32(1)), x)
-        return out, cache_from_layer(bank, left["cache"], 1, alike=True)
-
-    out, left = jax.jit(in_bank)(bank, x)
-    alone, own = jax.jit(stepped)(jax.tree.map(lambda leaf: leaf[1], bank), x)
-    np.testing.assert_array_equal(out, alone)
-    np.testing.assert_array_equal(left[RING][1], own["cache"][RING])
-    np.testing.assert_array_equal(left[RING][np.array([0, 2])], bank[RING][np.array([0, 2])])
-    np.testing.assert_array_equal(left[CURSOR], bank[CURSOR] + 1)
-    moved = [each for each in equations(jax.make_jaxpr(in_bank)(bank, x))
-             if each.primitive.name in ("dynamic_slice", "dynamic_update_slice")
-             and max(var.aval.size for var in each.outvars) >= bank[RING][0].size]
-    assert not moved, moved

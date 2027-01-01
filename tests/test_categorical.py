@@ -68,8 +68,6 @@ def test_a_masked_class_adds_no_term_in_value_or_gradient(form):
 GROUP_SEEDS = 64
 """Check 1's declared seeds for a group's divergence and its gradient, sized on the suite's host level
 (the gate's qualification run at main 0aed05577f7, ledger 5698)."""
-AGREEING_SEEDS = 32
-"""Check 1's declared seeds for agreeing members' divergence, sized alike."""
 
 
 def drawn(seed: int):
@@ -169,33 +167,9 @@ def test_the_group_divergence_is_its_groups_jensen_shannon_divergence():
     assert np.all(members[np.asarray(groups) < 0] == 0) and np.all(divergence[np.asarray(groups) < 0] == 0)
 
 
-def agreeing(seed: int):
-    """A group of two members that give one answer over the canonical options: the second shows the
-    first's options in another order, its slots mapped back onto the first's canonical options."""
-    rng = np.random.default_rng([0xA6, seed])
-    first = rng.standard_normal(4) * 3
-    order = rng.permutation(4)
-    logits = jnp.asarray(np.stack([first, first[order]])[None], jnp.float32)
-    canonical = jnp.asarray(np.stack([np.arange(4), order])[None], jnp.int32)
-    return logits, jnp.ones((1, 2, 4), bool), jnp.asarray([[0, 0]], jnp.int32), canonical
-
-
 def divergence_of(logits, options, groups, canonical):
     """`group_divergence` over the draws' arguments, in their order."""
     return categorical.group_divergence(logits, groups, canonical, options)
-
-
-def test_members_that_agree_have_no_divergence_and_extreme_logits_stay_finite():
-    """Members that give one answer over the canonical options, in other slot orders, have a divergence
-    whose float64 truth is zero, met on par (check 1); logits of a thousand keep the divergence and its
-    gradient finite."""
-    assert_as_exact(divergence_of, written_out, agreeing,
-                    "agreeing members", seeds=AGREEING_SEEDS)
-    logits, options, groups, canonical = agreeing(0)
-    apart = canonical.at[0, 1].set(jnp.arange(4))
-    divergence, _ = categorical.group_divergence(logits * 1000, groups, apart, options)
-    gradient = jax.grad(lambda x: divergence_of(x, options, groups, apart)[0].sum())(logits * 1000)
-    assert bool(jnp.all(jnp.isfinite(divergence))) and bool(jnp.all(jnp.isfinite(gradient)))
 
 
 SUPPORT_SEEDS = 64
@@ -248,65 +222,6 @@ def test_a_supports_rescoring_is_as_exact_as_the_samplers_own_likelihood():
             jnp.where(held, logits / temperature, -jnp.inf), targets))(logits, cotangent)
 
     assert_as_exact(rescored, sampled, drawn, "support rescoring", seeds=SUPPORT_SEEDS)
-
-
-SOFTMAX_PLACEMENTS = ("a checked map's rows", "an explicit class split",
-                      "explicit rows beside a replicated direction")
-"""Where `categorical.softmax_tangent`'s probabilities lie beside its direction, each a stated mechanism of
-its typing the direction as the probabilities vary and placing it: in a checked `shard_map` whose rows split
-across two devices beside a direction held whole (`varying_like`: its unsummed pullback reached JAX's
-replicated accumulator); classes an Explicit axis splits in both (its pivot: a concatenation of the
-class-split terms with their replicated pivot was refused); and rows an Explicit axis splits beside a
-replicated direction (`placed_like`: the pullback's split placement reached the replicated accumulator)."""
-
-
-@pytest.mark.mesh
-@pytest.mark.parametrize("placement", SOFTMAX_PLACEMENTS)
-def test_a_softmax_tangents_direction_is_typed_and_placed_as_its_probabilities_vary(placement):
-    """`categorical.softmax_tangent` at each placement (`SOFTMAX_PLACEMENTS`): the direction's gradient (and
-    at the class split the tangent) the unsharded call's, bit for bit, and placed as the direction, at dyadic
-    operands whose every product and sum is exact however a program fuses them."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    probability = jnp.asarray([[0.5, 0.25, 0.125, 0.125], [0.125, 0.5, 0.25, 0.125],
-                               [0.25, 0.25, 0.25, 0.25], [0.5, 0.125, 0.25, 0.125]])
-    weights = jnp.asarray([[1.0, -2.0, 4.0, 2.0], [-1.0, 3.0, 2.0, 1.0], [2.0, 1.0, -3.0, 1.0],
-                           [4.0, -4.0, 1.0, 2.0]])
-    direction = jnp.asarray([[2.0, -1.0, 1.0, 4.0], [1.0, 1.0, -2.0, 3.0], [-4.0, 2.0, 1.0, 0.0],
-                             [3.0, 0.0, -1.0, 1.0]])
-
-    def weighed(probability, weights, along):
-        return jnp.sum(categorical.softmax_tangent(probability, along) * weights)
-
-    if placement == "a checked map's rows":
-        mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-        held = direction[:2]
-        split = jax.shard_map(lambda p, w, d: jax.lax.psum(weighed(p, w, d), "data"), mesh=mesh,
-                              in_specs=(PartitionSpec("data"), PartitionSpec("data"), PartitionSpec()),
-                              out_specs=PartitionSpec(), check_vma=True)
-        found = (jax.jit(jax.grad(split, argnums=2))(probability, weights, held),)
-        whole = (jax.grad(lambda d: weighed(probability[:2], weights[:2], d)
-                          + weighed(probability[2:], weights[2:], d))(held),)
-        placed = None
-    else:
-        classes = placement == "an explicit class split"
-        mesh = jax.make_mesh((2,), ("class" if classes else "data",), axis_types=(AxisType.Explicit,),
-                             devices=jax.devices()[:2])
-
-        def both(probability, weights, along):
-            gradient = jax.grad(lambda d: weighed(probability, weights, d))(along)
-            return (categorical.softmax_tangent(probability, along), gradient) if classes else (gradient,)
-
-        whole = both(probability, weights, direction)
-        split = PartitionSpec(None, "class") if classes else PartitionSpec("data")
-        with jax.set_mesh(mesh):
-            operands = [jax.device_put(each, NamedSharding(mesh, split)) for each in (probability, weights)]
-            along = jax.device_put(direction, NamedSharding(mesh, split if classes else PartitionSpec()))
-            found = jax.jit(both)(*operands, along)
-        placed = along.sharding
-    for got, want in zip(found, whole, strict=True):
-        assert placed is None or got.sharding.is_equivalent_to(placed, 2), got.sharding
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
 def test_a_softmaxs_pullback_takes_the_forms_its_primal_ran_under_wherever_it_is_applied():

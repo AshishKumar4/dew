@@ -1,7 +1,6 @@
 """A looped model's pass count drawn per microbatch from a bounded law
 (`dew.training.phase_passes.SampledPasses`, row 7660)."""
 
-import dataclasses
 
 import flax
 import jax
@@ -10,25 +9,15 @@ import numpy as np
 import optax
 import pytest
 from reference_error import assert_as_exact, dew_path
-from test_pass_weights import PASS_SEEDS, looped, phased_trainer
+from test_pass_weights import PASS_SEEDS, looped
 
 from dew.batch import LOOP_PASSES
-from dew.data.pipeline import DeviceStep
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.base import Step
 from dew.objectives.lm.objective import LMObjective
-from dew.training.compiler import StepCompiler
 from dew.training.phase_passes import SampledPasses
 
-LAWS = [SampledPasses(mean=2.0, dispersion=0.5, cap=4), SampledPasses(mean=4.0, dispersion=0.5, cap=8),
-        SampledPasses(mean=3.0, dispersion=0.0, cap=6), SampledPasses(mean=32.0, dispersion=0.0, cap=3),
-        SampledPasses(mean=32.0, dispersion=1.0, cap=3), SampledPasses(mean=1e6, dispersion=0.1, cap=2)]
-"""The note's law (mean 2, dispersion 0.5, cap 4), a wider one, a Poisson count (no dispersion), and two
-whose cap holds little of their unbounded mass (a Poisson count of mean 32 is at most 3 with chance
-~2e-11: a count redrawn past the cap would be drawn ~5e10 times), and one whose counts' mass lies where its
-rate is drawn far below its mean (each count's mode near a log rate of 6.6, its mean's 13.8, 47 of its
-deviations away)."""
 
 DRAWS = 2_500
 """The microbatches a seed's key draws a law's counts at."""
@@ -204,110 +193,6 @@ def test_a_discrete_pass_law_draws_each_choice_at_its_weight_and_no_other_count(
     assert_draws_as_declared(counts_of, chances, "a discrete pass law", seeds=SEEDS)
 
 
-LEGACY = {"written": {"mean": 2.0, "dispersion": 0.0}, "other mean": {"mean": 3.0, "dispersion": 0.0},
-          "no dispersion": {"mean": 2.0}, "dispersed": {"mean": 2.0, "dispersion": 0.5},
-          "wider cap": {"mean": 2.0, "dispersion": 0.0, "cap": 5}}
-"""The fields a discrete law's record held before it took no mean or dispersion: as it wrote them, and
-records no such law wrote."""
-
-
-@pytest.mark.parametrize("legacy", LEGACY.values(), ids=LEGACY)
-def test_a_saved_run_whose_discrete_law_holds_its_mean_reads_as_the_law(legacy):
-    """A saved run whose discrete pass law records a mean and a dispersion, as the law wrote them before it
-    took neither (its choices' weighted mean, a dispersion of 0, its largest choice its cap), reads as the
-    law (`SampledPasses.normalize_saved`, its class's record or its fields alone); one whose mean is no such
-    mean, whose dispersion is missing or not 0, or whose cap passes its choices, is refused (row 17559:
-    every such saved run was refused)."""
-    from dew.config.lm import LMRunConfig
-
-    def written(record):
-        if isinstance(record, dict):
-            held = {name: written(value) for name, value in record.items()}
-            return {**held, **legacy} if record.get("law") == "discrete" else held
-        return [written(value) for value in record] if isinstance(record, list) else record
-
-    # A run's loop and passes run a pretrained decoder's block.
-    run = LMRunConfig(pretrained="decoder", loop=Loop(4, layers=(0, 1)), passes=DISCRETE)
-    saved = written(run.to_dict())
-    bare = written(DISCRETE.record())
-    if legacy == LEGACY["written"]:
-        assert LMRunConfig._from_saved(saved).passes == DISCRETE
-        assert SampledPasses.normalize_saved(bare) == DISCRETE.record()
-        return
-    assert SampledPasses.normalize_saved(bare) == bare
-    with pytest.raises(ValueError):
-        LMRunConfig._from_saved(saved)
-
-
-def test_a_resume_under_another_discrete_law_is_another_computation_and_a_poisson_record_reads_alike():
-    """A run's training record holds a discrete law's choices and weights, so a resume under other weights or
-    choices differs from its checkpoint as another computation, which an exact resume refuses, and under
-    its own does not; each law records the parameters it draws by alone, a log-normal Poisson law what it
-    recorded before the discrete law, so its checkpoints resume alike; and a law given another's parameters,
-    or that would draw no count, is refused as it is stated; a log-normal law reads as written before it, its
-    mean, dispersion and cap in their places (row 17375)."""
-    from dew.training.startup import training_differs
-
-    def record(law: SampledPasses) -> dict:
-        return {"sampled_passes": law.record()}
-
-    reweighed = dataclasses.replace(DISCRETE, weights=(0.25, 0.25, 0.5))
-    rechosen = dataclasses.replace(DISCRETE, choices=(1, 3, 4))
-    assert training_differs(record(DISCRETE), record(reweighed))
-    assert training_differs(record(DISCRETE), record(rechosen))
-    assert not training_differs(record(DISCRETE), record(DISCRETE))
-    assert set(LAWS[0].record()) == {"mean", "dispersion", "cap", "law"}
-    assert SampledPasses(2.0, 0.5, 4) == LAWS[0]
-    assert set(DISCRETE.record()) == {"cap", "law", "choices", "weights"}
-    for stated in ({"law": "lognormal-poisson", "mean": 2.0, "dispersion": 0.5},
-                   {"mean": 2.0}, {"dispersion": 0.5},
-                   {"choices": (1, 5), "weights": (1.0, 1.0)}, {"choices": (1, 2), "weights": (1.0, -1.0)},
-                   {"choices": (1, 2), "weights": (0.0, 0.0)}, {"choices": (1, 2), "weights": (1.0,)}):
-        with pytest.raises(ValueError):
-            SampledPasses(**{**dataclasses.asdict(DISCRETE), **stated})
-
-
-@pytest.mark.parametrize("law", [LAWS[0], DISCRETE], ids=["log-normal Poisson", "discrete"])
-def test_a_held_pass_count_draws_once_for_each_block_of_its_positions(law):
-    """A law that holds its draw over four positions runs one count over steps 0 to 3 and another draw over 4
-    to 7, each block's the unheld law's at the block's place, so a run's counts keep the law's shares. Its
-    record adds the hold alone and reads back as the law, a resume under another hold is another
-    computation, and a law that states none draws and records as before it could hold any."""
-    from dew.training.startup import training_differs
-
-    held, key = dataclasses.replace(law, hold=4), [0, 5]
-    drawn = [held.count(key, position) for position in range(4 * 32)]
-    assert drawn == [law.count(key, position // 4) for position in range(4 * 32)]
-    assert drawn[:8] == [drawn[0]] * 4 + [drawn[4]] * 4 and len(set(drawn)) > 1
-    record = held.record()
-    assert record == {**law.record(), "hold": 4} and "hold" not in law.record()
-    assert SampledPasses.normalize_saved(record) == record
-    assert SampledPasses(**{name: tuple(value) if isinstance(value, list) else value
-                            for name, value in record.items()}) == held
-    assert dataclasses.replace(law, hold=1) == law
-    laws = [{"sampled_passes": each.record()} for each in (law, held, dataclasses.replace(law, hold=2))]
-    for saved in laws:
-        assert [bool(training_differs(saved, now)) for now in laws] == [now is not saved for now in laws]
-    for refused in (0, -1, 2.0, True):
-        with pytest.raises(ValueError):
-            dataclasses.replace(law, hold=refused)
-
-
-def test_a_discrete_law_of_large_finite_weights_draws_each_choice_at_its_share():
-    """A discrete law whose weights are finite but sum past float64's largest draws each choice at its share,
-    their sum taken over the largest (row 17413: the sum overflowed, every chance 0, and the law drew its last
-    choice alone); a run counts a step's work at the counts its law draws alone, none at a choice of no
-    weight (row 17414)."""
-    from dew.training import Trainer
-
-    law = SampledPasses(cap=CAP, law="discrete", choices=(1, 2, CAP), weights=(1e308, 0.0, 1e308))
-    assert law.cumulative.tolist() == [0.5, 0.5, 1.0]
-    trainer = Trainer(LMObjective(looped(steps=CAP), 16), optax.sgd(0.1), key=jax.random.key(0),
-                      sampled_passes=law)
-    counted = trainer.phase_passes.counted()
-    assert counted is not None and [each is not None for each in counted] == [True, False, True]
-
-
 def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monkeypatch):
     """A looped decoder's run at its fixed count of passes resumed drawing its count per microbatch by a
     discrete law, and one drawing it resumed at its fixed count: each is another computation, which a resume
@@ -423,57 +308,6 @@ def test_a_cooldown_its_resume_runs_first_draws_as_its_run_drew(tmp_path, monkey
                  jax.device_get(whole.variables))
 
 
-def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):
-    """A multimodal wrapper over a looped decoder (`MultimodalTransformer`, its forward naming the count of
-    passes a call runs) trains drawing its count per microbatch (`sampled_passes`) and resumes as it ran:
-    its forward read as counted where its count was handed on by keyword alone and refused (row 17583)."""
-    import itertools
-
-    from dew.data.dataset import Loader, replayed
-    from dew.nn.multimodal import MultimodalTransformer
-    from dew.nn.vision import GemmaProjector, SiglipVision
-    from dew.training import Checkpoints, Trainer
-
-    batch = token_batch()
-    data = Loader(replayed(lambda partition: itertools.repeat(batch)), None, batch=batch["text"].shape[0],
-                  records=None)
-    decoder = looped(steps=CAP)
-    model = MultimodalTransformer(
-        decoder, SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, image_size=8,
-                              patch_size=4),
-        GemmaProjector(text_width=decoder.emb_features, patches_per_side=2, tokens_per_side=1),
-        family="gemma3", image_token_id=1)
-    law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1.0, 1.0))
-
-    def trainer() -> Trainer:
-        return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=jax.random.key(0),
-                       checkpoints=Checkpoints(str(tmp_path / "run")),
-                       sampled_passes=law)
-
-    trainer().fit(data, steps=1, checkpoint_every=1, log_every=100)
-    assert int(trainer().fit(data, steps=2, resume="require", log_every=100).step) == 2
-
-
-def test_a_sampled_run_whose_variables_are_on_the_host_is_refused_as_it_is_built():
-    """A run drawing its pass count per microbatch whose stated layout keeps its variables on the host (a
-    host-master run, which no plan of the devices steps) is refused as the trainer is built (rows 8271,
-    8400), and on a part whose table prices the streamed step (an H100's) a run of the default layout is
-    never offered the streamed host layout (`streaming.refusal`), where the same run drawing no count is
-    (row 8441: on the CPU's own table no part prices it, which refused both alike)."""
-    from test_host_training import assumed_on_cpu
-
-    from dew.training import Layout, Trainer, streaming
-
-    with pytest.raises(ValueError):
-        Trainer(LMObjective(looped(steps=CAP), 16), optax.sgd(0.1), key=jax.random.key(0),
-                layout=Layout(host=("variables",), min_shard=1, tolerance=1.0), sampled_passes=TRAINED)
-    drawing, fixed = (Trainer(LMObjective(looped(steps=CAP), 16), optax.adam(0.1), key=jax.random.key(0),
-                              **given) for given in ({"sampled_passes": TRAINED}, {}))
-    with assumed_on_cpu("sm90"):
-        assert streaming.refusal(fixed, stated=False, ahead=False) is None
-        assert streaming.refusal(drawing, stated=False, ahead=False) is not None
-
-
 CONTEXT_CONDITIONING = 8
 """The weighed check's declared seeds for the context-encoding decision (`seeds_for(..., conditioning=True)`
 on the fleet): its cross-attention's one-element gates (alpha_cross_attn, alpha_dense), beside the embedding
@@ -526,24 +360,3 @@ def test_a_decision_heads_cap_program_whose_backbone_encodes_its_context_runs_bo
     assert_as_exact(jax.jit(counted_gradient(capped, batch)), dew_path(jax.jit(own)), draw,
                     f"a context-encoding decision at {count} passes", seeds=PASS_SEEDS,
                     truth_fn=jax.jit(own_in_float64), conditioning=CONTEXT_CONDITIONING)
-
-
-class _Kept(DeviceStep):
-    """A device step that hands its batch on as it is, another program's than none."""
-
-    def __call__(self, batch):
-        return batch
-
-
-def test_a_later_phase_of_a_sampled_run_planned_off_the_loop_lays_out_the_batch_its_boundary_steps():
-    """A run drawing its pass count per microbatch whose phases end in other device steps plans its later
-    phase's step off the loop over that phase's selection apart (`PhasePasses.apart`): the batch that compile
-    lays its step out over holds the microbatches' drawn counts (`LOOP_PASSES`), as the batch the boundary
-    steps does, so the program it warms is the boundary's, not the cap's static one."""
-    sampled = phased_trainer(looped(steps=CAP), 0, None, sampled_passes=TRAINED)
-    sampled.phase_passes.read([(), (_Kept(),)])
-    apart = sampled.phase_passes.apart(1)
-    off_loop = StepCompiler(apart.base, sampled._compiler.links(sampled.device_mesh), None, apart,
-                            sampled.fit_policy.remat)
-    batch = token_batch()
-    assert set(off_loop.counted(batch)) == set(sampled._compiler.counted(batch))

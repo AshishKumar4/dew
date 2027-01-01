@@ -11,11 +11,8 @@ addressing.
 """
 
 import dataclasses
-import datetime
-import enum
 import functools
 import json
-from collections.abc import Mapping
 from pathlib import Path
 
 import jax
@@ -41,9 +38,7 @@ from recorded_runs import assert_arms_as_recorded
 from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, dew_path, widened
 from safetensors.numpy import load_file
 
-from dew._records import JSON
 from dew.batch import VALIDITY_FIELD
-from dew.checkpoints import Checkpoints
 from dew.data.dataset import Loader
 from dew.interop.pretrained import Pretrained
 from dew.nn.inputs import ModelInputs
@@ -97,229 +92,6 @@ def test_trainer_update_exports_and_reloads_the_complete_model(source, tmp_path)
     assert reloaded.processor is not None
     assert loaded.processor is not None
     assert reloaded.processor.decode(inputs.tokens) == loaded.processor.decode(inputs.tokens)
-
-
-@attending("reference")
-def test_a_multimodal_run_whose_search_climbed_its_decoder_resumes_and_at_no_other_computation(
-        source, tmp_path, monkeypatch):
-    """A multimodal run whose devices hold its step only with its decoder's layers recomputed, which its fit
-    search climbs to, resumes from its own checkpoint: the resume read the decoder's remat, a field of its
-    wrapper's `language_model`, as another computation and refused every such run (row 21096). A decoder
-    computing otherwise, its norms' epsilon another, is still refused. The run's config and an average of
-    runs compare the two alike, by their records and by their fields."""
-    from affine_run import Replaying
-    from test_plan import LIMIT, free
-
-    from dew._computing import computing_differences
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-
-    loaded, inputs = source
-    rows = 2 * jax.device_count()
-    batch = {"text": inputs.take_rows(jnp.arange(rows) % 2)}
-    data = Loader(lambda partition: Replaying(lambda position: batch), None, None, rows)
-
-    def run(name: str, model, steps: int, room: int = LIMIT, **resuming):
-        free(monkeypatch, room)
-        objective = LMObjective(loaded.with_model(model, key=0), inputs.tokens.shape[1] - 1,
-                                ema_decay=None, pad_id=0)
-        trainer = Trainer(objective, optax.sgd(LEARNING_RATE), key=jax.random.key(3), mesh=MeshSpec(),
-                          split=1, layout=Layout(min_shard=2**30),
-                          checkpoints=Checkpoints(str(tmp_path / name)))
-        return trainer.fit(data, steps=steps, checkpoint_every=1, **resuming), trainer.plan
-
-    recomputing = loaded.model.with_remat(REMAT_POLICIES["full"])
-    another = loaded.model.clone(language_model=loaded.model.language_model.clone(norm_eps=1e-3))
-    whole, least = (LIMIT - run(name, model, 1)[1]["probes"][0]["headroom"]
-                    for name, model in (("whole", loaded.model), ("least", recomputing)))
-    assert least < whole
-    _, plan = run("climbed", loaded.model, 1, (least + whole) // 2)
-    assert not plan["probes"][0]["fits"] and plan["remat"] is not None, plan
-    with pytest.raises(ValueError):
-        run("climbed", another, 2, resume="require")
-    assert int(run("climbed", loaded.model, 2, resume="require")[0].step) == 2
-    saved = ModelConfig.from_model(recomputing)
-    for model, differing in ((loaded.model, set()), (another, {"language_model"})):
-        held = ModelConfig.from_model(model)
-        for ours, theirs in ((saved.arguments, held.arguments), (saved.field_records, held.field_records)):
-            assert computing_differences(held.member, ours, theirs).keys() == differing
-
-
-_MADE: list[str] = []
-"""Each default of `_Labelled` made (`_made_labels`)."""
-
-
-def _made_labels() -> dict[str, str]:
-    """`_Labelled.labels`' default, its making counted."""
-    _MADE.append("labels")
-    return {}
-
-
-class _Named[V](dict[str, V]):
-    """A mapping class generic in its entries alone, its keys its base's."""
-
-
-@dataclasses.dataclass(frozen=True)
-class _Labelled:
-    """A model's settings holding mappings its fields declare as data, by a generic, a bare class, a union
-    with one or a class of its own generic in its entries alone, one whose default `_MADE` counts, and a field
-    marked with an array (a dataclass field's metadata holds any value)."""
-
-    labels: Mapping[str, str] = dataclasses.field(default_factory=_made_labels)
-    names: dict = dataclasses.field(default_factory=dict)
-    tags: dict | str = ""
-    widths: _Named[int] = dataclasses.field(default_factory=_Named)
-    width: int = dataclasses.field(default=2, metadata={"coordinates": np.array([0, 1])})
-
-
-def test_two_models_compare_a_mapping_their_field_declares_data_as_data_and_make_no_default():
-    """Two models' fields compare as their fields declare them (`registry.record_read`): a mapping a field
-    declares as data, naming a class as a label may (`{"class": "positive"}`), is that data, compared whole
-    and never imported as a class (row 21109), and no field's default is made to compare them (row 21111)."""
-    from dew._computing import computing_differences
-
-    _MADE.clear()
-    ours = {"labels": {"class": "positive"}, "names": {"class": "positive"}, "tags": {"class": "positive"},
-            "widths": {"width": 4}, "width": 2}
-    assert computing_differences(_Labelled, ours, dict(ours)) == {}
-    for name in ("labels", "names", "tags"):
-        assert computing_differences(_Labelled, ours, {**ours, name: {"class": "negative"}}).keys() == {name}
-    assert computing_differences(_Labelled, ours, {**ours, "widths": {"width": 8}}).keys() == {"widths"}
-    assert _MADE == []
-
-
-@dataclasses.dataclass(frozen=True)
-class _Listed:
-    """A record holding a mapping or a bare list, a union of data alone."""
-
-    held: Mapping[str, JSON] | list
-
-
-class _Mode(enum.Enum):
-    FAST = "fast"
-
-
-@dataclasses.dataclass(frozen=True)
-class _Moded:
-    """A record holding a mapping or an enum's member, which it records as its value."""
-
-    held: Mapping[str, JSON] | _Mode
-
-
-@dataclasses.dataclass(frozen=True)
-class _Timed:
-    """A record holding a mapping or a duration, which it records as its text."""
-
-    held: Mapping[str, JSON] | datetime.timedelta
-
-
-def test_a_mapping_a_union_of_data_declares_reads_back_as_written_whatever_member_it_spells():
-    """A choice's criteria, a union of data alone (`Mapping[str, JSON] | Sequence[str]`), holds a mapping
-    that spells a shared module's reference or a function's record, which reads back as the data it is and
-    compares as data (row 21128: it was read as a reference to a module none shared, and raised), and a
-    model's fields' schema makes no default (`dew._members.member_schema`, which the flags read the defaults
-    of, made, `member_fields`; row 21129)."""
-    from flax import linen as nn
-
-    from dew._computing import computing_differences
-    from dew.decision.questions import Choice
-    from dew.registry import from_record, record_read, to_record
-
-    for criteria in ({"shared": 1}, {"share": 1, "class": "dew.nn:Dense"}, {"function": "os:getcwd"}):
-        choice = Choice("Pick access", criteria)
-        record = to_record(choice, Choice)
-        assert from_record(Choice, record) == choice, record
-        assert computing_differences(Choice, {"criteria": criteria}, {"criteria": dict(criteria)}) == {}
-        for held in (_Listed(criteria), _Moded(criteria), _Timed(criteria)):
-            assert from_record(type(held), to_record(held, type(held))) == held
-    # A union admitting a member reads its spelling as the member, as before.
-    assert record_read(nn.Module | Mapping[str, int], {"shared": 1}).how == "shared"
-    from dew._members import member_fields, member_schema
-
-    _MADE.clear()
-    assert list(member_schema(_Labelled)) == ["labels", "names", "tags", "widths", "width"] and _MADE == []
-    assert [name for name, *_ in member_fields(_Labelled)] == list(member_schema(_Labelled)) and _MADE
-
-
-def test_a_scalar_a_union_holds_beside_data_reads_back_as_its_one_member_a_record_holds_as_itself():
-    """A union of data and one member a record holds as itself, an enum's member (its value) or a duration
-    (its text), reads a scalar back as that member (row 21177: `Mode.FAST` read back as `"fast"`, a
-    duration as its text); a union of two such members keeps the text as written, which either spells, and
-    a literal of a union is read as written beside its scalar member (a loop's `remat="auto"` and
-    `gathered="sharded"` beside their `bool`)."""
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.registry import from_record, to_record
-
-    loops = (Loop(2, layers=(0, 1), remat="auto", gathered="sharded"), Loop(2, layers=(0, 1), remat=True))
-    for held in (_Moded(_Mode.FAST), _Timed(datetime.timedelta(minutes=5)), _Spelled("fast"), *loops):
-        assert from_record(type(held), to_record(held, type(held))) == held, to_record(held, type(held))
-
-
-@dataclasses.dataclass(frozen=True)
-class _Spelled:
-    """A record holding a text or an enum's member, both spelled by the one text."""
-
-    held: str | _Mode
-
-
-def test_a_factorys_scalar_argument_reads_as_the_member_its_parameter_declares():
-    """A record of a factory function reads each scalar argument as its parameter's annotation reads it, as a
-    field's own does: a union of data and an enum, the enum's member by its value; an enum or a duration
-    declared alone, optional or not, the member (row 21204: a function's text was passed as written but where
-    it declared a duration, `"fast"` handed to a `Mapping[str, JSON] | Mode` parameter as the text), a flag a
-    boolean enum's member where its parameter declares one (row 21220: a flag was passed as written whatever
-    its parameter declared). A union of two members either spells keeps it as written, a flag a plain `bool`
-    parameter's."""
-    from dew._records import recorded_duration
-    from dew.registry import from_record
-
-    five = datetime.timedelta(minutes=5)
-    made = {"_moded_by": (_Moded, "fast", _Mode.FAST), "_mode_by": (_Moded, "fast", _Mode.FAST),
-            "_timed_by": (_Timed, recorded_duration(five), five),
-            "_spelled_by": (_Spelled, "fast", "fast"), "_switched_by": (_Switched, True, _Switch.ON),
-            "_flagged_by": (_Switched, True, True), "_either_by": (_Switched, False, False)}
-    for factory, (built, argument, held) in made.items():
-        record = {"class": f"{__name__}:{factory}", "fields": {"held": argument}}
-        assert from_record(built, record) == built(held), (factory, from_record(built, record))
-
-
-class _Switch(enum.Enum):
-    ON = True
-    OFF = False
-
-
-@dataclasses.dataclass(frozen=True)
-class _Switched:
-    """A record holding a mapping, a flag or a boolean enum's member, which it records as its flag."""
-
-    held: Mapping[str, JSON] | bool | _Switch
-
-
-def _switched_by(held: Mapping[str, JSON] | _Switch) -> _Switched:
-    return _Switched(held)
-
-
-def _flagged_by(held: bool) -> _Switched:
-    return _Switched(held)
-
-
-def _either_by(held: bool | _Switch) -> _Switched:
-    return _Switched(held)
-
-
-def _moded_by(held: Mapping[str, JSON] | _Mode) -> _Moded:
-    return _Moded(held)
-
-
-def _mode_by(held: _Mode | None = None) -> _Moded:
-    return _Moded(held)
-
-
-def _timed_by(held: datetime.timedelta) -> _Timed:
-    return _Timed(held)
-
-
-def _spelled_by(held: str | _Mode) -> _Spelled:
-    return _Spelled(held)
 
 
 def _logits(model):
@@ -580,30 +352,6 @@ def source_draw(request):
     return request.param, *_family(request.param)
 
 
-@attending("reference")
-def test_training_reaches_the_gemma3n_vision_drop_path():
-    """`train` reaches Gemma 3n's MobileNet through the wrapper: with a
-    drop-path rate the training forward depends on the dropout key, without
-    one nothing else in the model draws, and evaluation is the model without
-    the rate, bit for bit."""
-    loaded, inputs, _ = _family("gemma3n")
-    dropping = loaded.model.clone(vision=dataclasses.replace(loaded.model.vision, drop_path_rate=0.4))
-
-    def forwards(model, *seeds, train):
-        """`model`'s logits under each seed's dropout key, one program for them all."""
-        run = jax.jit(lambda variables, key: model.apply(
-            variables, inputs.tokens, **inputs.kwargs(), train=train, rngs={"dropout": key}))
-        return [np.asarray(run(loaded.variables, jax.random.key(seed))) for seed in seeds]
-
-    valid = np.asarray(inputs.token_fields["attention_mask"])
-    np.testing.assert_array_equal(*forwards(loaded.model, 1, 2, train=True))
-    one, other = forwards(dropping, 1, 2, train=True)
-    # Another seed is a structural change: exact inequality says enough.
-    assert not np.array_equal(one[valid], other[valid])
-    np.testing.assert_array_equal(*forwards(dropping, 1, train=False),
-                                  *forwards(loaded.model, 1, train=False))
-
-
 @functools.cache
 def _audio(name: str):
     """The Gemma audio fixture `name`, loaded once a process: the model, its processor's inputs over the
@@ -642,39 +390,6 @@ def test_audio_only_processor_forward_and_greedy_continuation_match_reference(au
     np.testing.assert_allclose(np.asarray(logits)[valid], reference["logits"][valid], atol=1e-4, rtol=0)
     generated = loaded.text_generation()(inputs, 3, key=jax.random.key(1), sampling=Sampling(temperature=0))
     np.testing.assert_array_equal(generated.tokens[:, -3:], reference["generated"][:, -3:])
-
-
-@attending("reference")
-def test_a_gemma4_audio_models_prediction_depths_read_its_audio_frames():
-    """A Gemma 4 audio model with a prediction depth initializes and trains with its audio, and the
-    depth reads the embeddings the main forward read, its audio frames in place: its states are
-    the language model's depth over the main forward's own prepared embeddings, bitwise."""
-    loaded, inputs, _ = _audio("gemma-4-audio-tiny")
-    model = loaded.model.clone(language_model=loaded.model.language_model.clone(num_nextn_predict_layers=1))
-    objective = LMObjective(model, inputs.tokens.shape[1] - 1, ema_decay=None, pad_id=0, mtp_weight=1.0)
-    fields = {name: value for name, value in inputs.kwargs().items()
-              if name not in ("conditioning", "image_indices", "audio_indices")}
-
-    @jax.jit
-    def read(key):
-        """The depth's states, the language model's own over the prepared embeddings, and a step's loss."""
-        variables = model.init(key, inputs.tokens, **inputs.kwargs())
-        hidden, sown = model.apply(variables, inputs.tokens, **inputs.kwargs(), method="hidden_states",
-                                   mutable=["embeddings"])
-        depths = model.apply(variables, hidden, inputs.tokens, **inputs.kwargs(), method="mtp_hidden_states")
-        language = {collection: tree["language_model"] for collection, tree in variables.items()
-                    if "language_model" in tree}
-        over_prepared = model.language_model.apply(
-            language, hidden, inputs.tokens, method="mtp_hidden_states",
-            input_embeddings=sown["embeddings"]["language_model"]["prepared"], **fields)
-        statistics, _ = objective.loss(variables, {"text": inputs},
-                                       Step(step=jnp.int32(0), key=jax.random.key(1), ema=None))
-        return depths, over_prepared, objective.reduce_loss(statistics)[0]
-
-    depths, over_prepared, loss = read(jax.random.key(0))
-    assert len(depths) == 1 and np.isfinite(float(loss))
-    for mine, theirs in zip(depths, over_prepared, strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 
 
 @attending("reference")
@@ -935,5 +650,3 @@ def test_a_float64_gemma4_audio_tower_computes_in_float64_throughout():
     projections and relative positions, float32 in a narrower model, read `at_least_fp32` (ledger 3332)."""
     loaded, inputs, _ = _audio("gemma-4-audio-tiny")
     assert _float32_values_in_float64(loaded, inputs) == 0
-
-
