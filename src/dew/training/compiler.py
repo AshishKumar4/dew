@@ -80,7 +80,13 @@ from dew.training._candidates import (
 )
 from dew.training._lowering import KernelReport, Lowered, routed
 from dew.training._windows import allocated_window, laid_out, resumed_stepping, window_for, window_shapes
-from dew.training.ahead import handed as handed_ahead, pretrace_key_for, reproducing, stepping_whole
+from dew.training.ahead import (
+    handed as handed_ahead,
+    planned_need,
+    pretrace_key_for,
+    reproducing,
+    stepping_whole,
+)
 from dew.training.distributed import (
     link_axes,
     link_figure,
@@ -1604,9 +1610,11 @@ class StepCompiler[L, E](Ladder[L, E]):
                                       links=links, split=planned.split)
         if name is None or key is None:
             return keep
+        companions = {role: each for role, each in planned.inventory() if role != "step"}
         probes, own = settled_probe(plan, planned)
         taken_ahead = {**record(plan, "plan"), "probes": [probes[own]]}
-        packaged = functools.partial(kept_steps.packaged, planned, as_placed(stepping, state), key=key,
+        need = planned_need(planned, as_placed(stepping, state), own_device(mesh.devices.flat))
+        packaged = functools.partial(kept_steps.packaged, planned.executable, companions, need=need, key=key,
                                      plan=taken_ahead, links=links, copies=dict(planned.candidate.copies),
                                      mesh=mesh)
         first = all(probe["fits"] is True for probe in probes)

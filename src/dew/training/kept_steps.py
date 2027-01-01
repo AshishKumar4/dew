@@ -22,23 +22,13 @@ from dew._facts import Facts
 from dew._records import JSON
 from dew.nn.kernels import generation, refusals, restarts
 from dew.telemetry.instrumentation import compiled_memory
-from dew.training.ahead import (
-    AheadOfTime,
-    AheadProgram,
-    BuildTarget,
-    Executable,
-    filed,
-    programs_need,
-    step_programs,
-)
+from dew.training.ahead import AheadOfTime, AheadProgram, BuildTarget, Executable, filed
 
 if TYPE_CHECKING:
     from jax.sharding import Mesh
     from jax.typing import DTypeLike
 
     from dew.nn.sharding import Link
-    from dew.state import TrainState
-    from dew.training.planning import Planned
 
 _log = logging.getLogger(__name__)
 
@@ -89,19 +79,19 @@ def found(asked: str, mesh: Mesh) -> AheadOfTime | None:
         return None
 
 
-def packaged(planned: Planned, placed: TrainState, *, key: dict[str, JSON], plan: JSON,
-             links: Mapping[str, Link], copies: Mapping[tuple[str, ...], DTypeLike], mesh: Mesh
-             ) -> AheadOfTime | None:
-    """`planned`'s step and its companions by role (`Planned.inventory`), compiled for `mesh` over the run's
-    `placed` state, as a step compiled ahead holds them, found by `key` (`ahead.pretrace_key_for`), with the
-    `plan`, `links` and narrow `copies` its trace took; None where XLA states no memory of it, which its
-    admission reads. Its programs are named by their bytes: no lowering is held to them. None leaves a choice
-    to run time: its devices compiled it."""
-    step = planned.executable
+def packaged(step: jax.stages.Compiled, companions: Mapping[str, jax.stages.Compiled], *, need: int | None,
+             key: dict[str, JSON], plan: JSON, links: Mapping[str, Link],
+             copies: Mapping[tuple[str, ...], DTypeLike], mesh: Mesh) -> AheadOfTime | None:
+    """A plan's `step` and its `companions` by role (`Planned.inventory`), compiled for `mesh`, as a step
+    compiled ahead holds them, found by `key` (`ahead.pretrace_key_for`), with the `plan`, `links` and narrow
+    `copies` its trace took, and the allocator limit its programs `need` of a device (`ahead.planned_need`:
+    each with the bytes held and built beside it), never the pool of the GPU that kept it, which a smaller
+    peer that fits the step loads it in (rows 21836, 21843); None where XLA states no memory of it, which
+    its admission reads. Its programs are named by their bytes: no lowering is held to them. None leaves a
+    choice to run time: its devices compiled it."""
     memory = compiled_memory(step)
     if memory is None:
         return None
-    companions = {role: each for role, each in planned.inventory() if role != "step"}
 
     devices = list(mesh.devices.flat)
 
@@ -111,13 +101,6 @@ def packaged(planned: Planned, placed: TrainState, *, key: dict[str, JSON], plan
 
     whole = program(step)
     beside = {role: program(companion) for role, companion in companions.items()}
-    # What the step and its companions need of a device (`programs_need`), each with the bytes held and built
-    # beside it (`step_programs`: a prepare's resident model, prefetched batches, sibling prepared
-    # microbatches), as a step compiled ahead states it, never this process's allocator limit: a peer's
-    # smaller pool admits a step that fits it (row 21836), and refuses one that does not (row 21843).
-    need = programs_need(generation.own_device(devices), [(compiled_memory(executable), held, built)
-                                                          for executable, held, built
-                                                          in step_programs(planned, {}, placed)])
     built = dataclasses.replace(BuildTarget.of(devices), memory=need)
     return AheadOfTime(
         built.generation, len(devices), {str(axis): int(size) for axis, size in mesh.shape.items()},
