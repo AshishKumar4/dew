@@ -591,3 +591,16 @@ class PoisonedThird(Counting):
         if batch["index"][0] == 2:
             batch = {**batch, "x": np.full_like(batch["x"], np.nan)}
         return batch
+
+
+def test_a_run_that_must_continue_is_refused_with_nothing_to_continue(tmp_path):
+    """`resume='require'` starts nothing afresh: a trainer of no Checkpoints, or of a directory holding none,
+    is refused wherever its first step is chosen, by a fit and by a compile ahead of it alike."""
+    from dew.training.startup import resumed_step
+
+    for trainer in (make_trainer(), make_trainer(tmp_path)):
+        with pytest.raises(ValueError):
+            resumed_step(trainer, "require")
+        with pytest.raises(ValueError):
+            trainer.fit(dataset(), steps=1, resume="require")
+        assert resumed_step(trainer, "auto") is None

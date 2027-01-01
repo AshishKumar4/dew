@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import sys
 import types
 from collections.abc import Sequence
@@ -198,17 +197,17 @@ def run_named(named: str, trust: tuple[str, ...]) -> RunConfig:
     """The run `named` names: a Python file's `run` (a run config or a function returning one), under
     the file's own name where it names none, or a `run.json`. What trains is what the record reads
     back as, so its run.json trains the same run; a chain the record cannot describe trains as Python
-    built it, and its run.json says why it can't be rebuilt (`RunConfig._unrecorded_chains`)."""
-    from dew.config import RunConfig
+    built it, and its run.json says why it can't be rebuilt (`dew.config.unrecorded`)."""
+    from dew.config import RunConfig, unrecorded
     from dew.registry import import_trusted
 
     # What the caller trusts holds before the run is read or its file runs, a source a run loads there
     # included (`dew.registry.trusts_source`), whether or not the run's record holds every part of it.
     import_trusted(None, trust)
     # A record is read where its name says, a bucket's URL whole (`RunConfig.load` opens it as a URI), and the
-    # run lives where it was found beside its steps, moved or copied whole (`RunConfig.found`).
+    # run lives where its record lies beside its steps, moved or copied whole.
     if named.endswith(".json"):
-        return RunConfig.load(named, trust=trust).found(os.path.dirname(named) or ".")
+        return RunConfig.load(named, trust=trust)
     # The file imports as the module its name names, so a record names what it defines by that
     # module, which the run trusts: `dew train run.json --trust <name>`.
     path = Path(named)
@@ -218,7 +217,8 @@ def run_named(named: str, trust: tuple[str, ...]) -> RunConfig:
         raise TypeError(f"{named}'s run is {built!r}, not a run config")
     if built.trainer.name is None:
         built = dataclasses.replace(built, trainer=dataclasses.replace(built.trainer, name=path.stem))
-    return built if built._unrecorded_chains() else RunConfig.read(built.record(), trust=(*trust, path.stem))
+    record = built.record()
+    return built if unrecorded(record) else RunConfig.read(record, trust=(*trust, path.stem))
 
 
 def run_held(named: str, trust: tuple[str, ...]) -> RunConfig:

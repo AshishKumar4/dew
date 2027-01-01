@@ -238,6 +238,19 @@ def test_a_launch_on_a_gpu_host_starts_one_process_that_drives_every_gpu(tmp_pat
         '{"DEW_PROCESS_COUNT": "1", "CUDA_VISIBLE_DEVICES": "0,1,2,3", "JAX_LOCAL_DEVICE_IDS": null}'], said
 
 
+@pytest.mark.parametrize("split, started", [((), 0), (("--devices-per-process", "1"), 0), (None, 1)])
+def test_gpus_nothing_can_count_are_split_only_as_the_launch_states(tmp_path, split, started):
+    """On a GPU host whose GPUs neither the driver nor `nvidia-smi` counts, a launch of one process starts,
+    and one of several with the GPUs each takes; several with no split stated are refused, as each would open
+    every GPU."""
+    uncounted = {name: value for name, value in GPU_HOST.items() if name != "CUDA_VISIBLE_DEVICES"}
+    processes = () if split == () else ("--processes-per-host", "2", *(split or ()))
+    launch = launcher("--dry-run", "--hosts", "uncounted.invalid", *processes, "--", sys.executable, "-c",
+                      "pass", env={**uncounted, "PATH": str(tmp_path)})
+    said = output(launch, timeout=120)
+    assert launch.returncode == started, said
+
+
 def test_a_slurm_allocation_starts_one_task_a_node_with_the_nodes_cpus():
     """A Slurm allocation of four GPUs and 64 CPUs a node, which states no tasks per node, starts one task a
     node, which drives the node's GPUs, with every CPU the allocation gives each node, where srun would give

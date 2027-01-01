@@ -149,7 +149,8 @@ class DecisionInputs:
     @classmethod
     def collate(cls, rows: Sequence[Encoded], pad: int, *, questions: int | None = None,
                 options: int | None = None, context_length: int | None = None, width: int | None = None,
-                attention: tuple[tuple[tuple[int, ...], ...], int] | None = None) -> DecisionInputs:
+                attention: tuple[tuple[tuple[int, ...], ...], int] | None = None,
+                whole_blocks: bool = False) -> DecisionInputs:
         """Right-pad `rows` into one batch (`pad_token_rows`), one row a window, its question
         and option slots to the widest.
 
@@ -159,7 +160,8 @@ class DecisionInputs:
         up to `OPTION_TILE`, where that is fewer than the grid's slots (`compacted`).
         With a `context_length`, each row's context (`Encoded.context`, none
         where it holds none) is padded to that many tokens. Rows in streams are read as their layout's
-        `attention` says (`Layout.attention`).
+        `attention` says (`Layout.attention`), and each row's one block is the whole row where
+        `whole_blocks` (`dew.decision.task.whole_blocks_of`), as a packed window's (`laid_out`).
         """
         positioned = rows[0].positions is not None
         if any((row.positions is not None) != positioned for row in rows):
@@ -230,7 +232,7 @@ class DecisionInputs:
                    documents=documents, parents=parents, fork_depth=depth, joint_forks=joint,
                    reads=None if attention is None else attention[0],
                    fragments=1 if attention is None else attention[1],
-                   spans_in_context=in_context)
+                   spans_in_context=in_context, whole_blocks=whole_blocks and blocked)
 
 
 def labelled_rows(rows: Sequence[Encoded]) -> bool:

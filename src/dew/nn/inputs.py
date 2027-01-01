@@ -1094,7 +1094,8 @@ def filled_validity[TreeT](tree: TreeT, wanted: bool | Sequence[bool] = True) ->
 
     `wanted` is one flag per site of `validity_sites`, or one flag for all of
     them. Nothing is read from a resident array and no site's validity is
-    changed, so this is a schema operation and not a mask.
+    changed, so this is a schema operation and not a mask; of a tree of shapes
+    (`jax.ShapeDtypeStruct`), the validity is a shape too.
     """
     sites = itertools.count()
 
@@ -1108,7 +1109,10 @@ def filled_validity[TreeT](tree: TreeT, wanted: bool | Sequence[bool] = True) ->
         valid = token_validity(node.token_fields)
         if valid is None:
             shape = np.shape(node.tokens)
-            valid = np.ones(shape, bool) if isinstance(node.tokens, np.ndarray) else jnp.ones(shape, bool)
+            valid = (jax.ShapeDtypeStruct(shape, np.dtype(bool))
+                     if isinstance(node.tokens, jax.ShapeDtypeStruct)
+                     else np.ones(shape, bool) if isinstance(node.tokens, np.ndarray)
+                     else jnp.ones(shape, bool))
         return replace(node, token_fields=with_validity(node.token_fields, valid))
 
     return jax.tree.map(fill, tree, is_leaf=lambda node: isinstance(node, ModelInputs))

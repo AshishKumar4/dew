@@ -89,7 +89,14 @@ from dew.state import Accumulation, Count, Open, TrainState, last_commit, local_
 from dew.telemetry.profile import Profiler, region
 from dew.telemetry.records import EvaluationFailed
 from dew.training._lowering import LaunchedStep, launched_step
-from dew.training.budget import Pause, Plateau, every_step, recorded
+from dew.training.budget import (
+    EVAL_AT_CHECKPOINT,
+    Pause,
+    Plateau,
+    every_step,
+    pass_point,
+    recorded,
+)
 from dew.training.cadence import AtSteps, Cadence, Counted
 from dew.training.contest import Contest, branched, kept_of
 from dew.training.cooldown import Branch, Cooldowns
@@ -167,8 +174,6 @@ def declarations(suites: Mapping[str, EvalSuite], metrics: Sequence[Metric],
     return declared
 
 
-EVAL_AT_CHECKPOINT = "checkpoint"
-"""Sentinel `eval_every='checkpoint'` coupling evaluation directly to `run.checkpoint_due` (row 18907)."""
 
 
 class WindowStart(NamedTuple):
@@ -366,22 +371,26 @@ class FitPlan:
         """`fit`'s log, validation and checkpoint cadences, its `checkpoints`' local one
         (`Checkpoints.local_every`), and its suites' (`validation_suites`), each
         written as steps, a list of updates or steps (`AtSteps`, `updates:a,b`, `steps:a,b`; a log's cadence
-        recurs), a duration, `'checkpoint'` (`eval_every`), or a share of the run such as "5%"."""
+        recurs), a duration, `'checkpoint'` (`eval_every`), a pass of the data as `'epoch'` or `'passes'`
+        (validation's and the checkpoints', `pass_point`), or a share of the run such as "5%"."""
         def cadence(value, name: str) -> Cadence:
             return every_step(value, steps, tokens, accumulation, name=name, examples=examples)
+
+        def passing(value, name: str) -> Cadence:
+            return cadence(pass_point(value, loader, accumulation, name=name), name)
 
         def eval_cadence(value, name: str, saved_cadence) -> Cadence | str:
             if value == EVAL_AT_CHECKPOINT:
                 if not saved_cadence:
                     raise ValueError(f"{name}='checkpoint' requires checkpoint_every")
                 return EVAL_AT_CHECKPOINT
-            return cadence(value, name)
+            return passing(value, name)
 
         log_every, eval_every, checkpoint_every = written
         logged = cadence(log_every, "log_every")
         if not logged or isinstance(logged, AtSteps):
             raise ValueError(f"log_every must be a positive cadence, got {log_every!r}")
-        saved = checkpoint_every if isinstance(checkpoint_every, datetime.timedelta) else cadence(
+        saved = checkpoint_every if isinstance(checkpoint_every, datetime.timedelta) else passing(
             checkpoint_every, "checkpoint_every")
         evaluated = eval_cadence(eval_every, "eval_every", saved)
         suites = {

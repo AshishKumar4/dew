@@ -147,7 +147,8 @@ def test_a_kinds_one_step_run_moved_forked_or_left_its_step_trains_where_its_rec
 
     - Moved whole, under another name, it resumes there from its record (`dew train moved/run.json`), nothing
       written where its record names (row 15382: the run started afresh in the directory its record named).
-    - Found where it was moved (`RunConfig.found`) and forked under another name, it trains in that name's
+    - Loaded in Python where it was copied (`RunConfig.load`), it resumes and writes there, the run its record
+      names left as it was; and forked under another name, it trains in that name's
       directory under its root, the found run's left as it was (the review of row 15382: the found directory
       followed the record into the renamed run, which resumed there).
     - Where it lies, its launch handing it a step compiled ahead, it resumes from its saved record once that
@@ -168,9 +169,11 @@ def test_a_kinds_one_step_run_moved_forked_or_left_its_step_trains_where_its_rec
     assert saved(moved)[-1] == 2 and not run.exists()
     shutil.copytree(kept, run)
 
-    found = RunConfig.load(str(found_at / "run.json")).found(str(found_at))
+    found = RunConfig.load(str(found_at))
     found.override({"trainer.name": "fork"}).run()
     assert saved(tmp_path / "runs" / "fork") == [1] and saved(found_at) == [1]
+    found.override({"trainer.steps": 2}).run()
+    assert saved(found_at)[-1] == 2 and saved(run) == [1]
 
     resumed = RunConfig.load(str(run))
     gone = str(tmp_path / "gone.dew-aot")

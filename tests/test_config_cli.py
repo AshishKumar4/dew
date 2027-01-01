@@ -119,3 +119,25 @@ def test_a_mapping_of_class_records_reads_from_one_flag_and_round_trips_its_reco
                                 "delay": Exponential(init_value=10.0, end_value=1.0, every=4)}
     assert _Schedules.from_dict(json.loads(json.dumps(config.to_dict()))) == config
     assert parse(_Schedules, []).schedules == {}
+
+
+def test_a_python_files_run_is_encoded_once_before_it_trains(tmp_path, monkeypatch):
+    """`dew train file.py` reads the file's run back from one record of it: each chain is encoded once, since
+    encoding one prepares its sources, and a chain the record cannot describe trains as Python built it."""
+    from dew._cli.main import run_named
+    from dew.data import Memory, records
+
+    encoded = []
+    encode = records.encode
+    monkeypatch.setattr(records, "encode", lambda chain: encoded.append(chain) or encode(chain))
+    (tmp_path / "recorded_run.py").write_text(
+        "from diffusion_support import images_of\nfrom dew.config import RunConfig\n"
+        "run = RunConfig(data=images_of('tfds://oxford_flowers102', 64))\n")
+    (tmp_path / "unrecorded_run.py").write_text(
+        "from dew.config import RunConfig\nfrom dew.data import Memory\n"
+        "run = RunConfig(data=Memory({'x': [1, 2]}).map(lambda row: row))\n")
+    run = run_named(str(tmp_path / "recorded_run.py"), ())
+    assert run.trainer.name == "recorded_run" and len(encoded) == 1
+    encoded.clear()
+    kept = run_named(str(tmp_path / "unrecorded_run.py"), ())
+    assert len(encoded) == 1 and isinstance(kept.data, type(Memory({"x": [1]}).map(len)))

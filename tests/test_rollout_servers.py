@@ -823,11 +823,11 @@ def fleet():
 
 
 def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_sleeps_between_rollouts(fleet):
-    """A `VLLMGenerateServer` over two replicas sends a session's draws (`session_scope`) to one of them,
-    named in `X-Session-Id`, and releases it on both (`close_session`); switches both to a cohort's count of
-    passes before its first draw, each draw reporting it; puts both to sleep once a rollout is admitted
-    (`after_rollout`) and wakes their weights before the next push and their cache after it. A draw an
-    engine says two versions drew, at another count of passes than it was sent for, or with a lost
+    """A `VLLMGenerateServer` over two replicas sends a session's draws (`submit`'s `session_id`) to one of
+    them, named in `X-Session-Id`, and releases it on both (`close_session`); switches both to a cohort's
+    count of passes before its first draw, each draw reporting it; puts both to sleep once a rollout is
+    admitted (`after_rollout`) and wakes their weights before the next push and their cache after it. A draw
+    an engine says two versions drew, at another count of passes than it was sent for, or with a lost
     log-probability (-9999) is refused."""
     from dew.inference.rollouts import VLLMGenerateServer
     from dew.sampling.text import Sampling
@@ -841,8 +841,8 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
                                 version=1, workers=2, timeout=30.0, require_version=True, loop_passes=True,
                                 colocated_sleep=True)
     try:
-        with server.session_scope("session-7"):
-            drawn = [server.submit((1, 3, 4), 8, key=key, loop_passes=2).result(timeout=30) for key in (1, 2)]
+        drawn = [server.submit((1, 3, 4), 8, key=key, loop_passes=2, session_id="session-7"
+                               ).result(timeout=30) for key in (1, 2)]
         assert [(draw.version, draw.loop_passes, draw.tokens) for draw in drawn] == [(1, 2, (5, 2))] * 2
         server.close_session("session-7")
         fleet[1].state["refuse"] = True
@@ -878,6 +878,70 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
         assert paths.count("/close_session") == paths.count("/sleep?level=1&mode=wait") == 1
         assert (paths.index("/sleep?level=1&mode=wait") < paths.index("/wake_up?tags=weights")
                 < paths.index("/wake_up?tags=kv_cache"))
+
+
+def episodes_over(server, episodes: int, ends=None) -> list:
+    """`episodes` episodes of three turns each, run on `server` by an `EnvironmentSource`, their environment
+    raising `ends` at its last turn where given: each episode's session, or what it raised."""
+    import contextlib
+
+    from dew.objectives.rl import EnvironmentSource, Task
+    from dew.objectives.rl.episodes import EpisodeStatus, Observation
+
+    class Turns:
+        def __init__(self):
+            self.turn = 0
+
+        def reset(self):
+            return Observation((1, 3))
+
+        def step(self, action):
+            self.turn += 1
+            if self.turn < 3:
+                return Observation((*action.prompt, *action.tokens, 3))
+            if ends is not None:
+                raise ends
+            return Observation((), EpisodeStatus.COMPLETED)
+
+    source = EnvironmentSource(server, lambda task, identity: contextlib.nullcontext(Turns()),
+                               lambda task, episode: 1.0, max_prompt_tokens=32, max_new_tokens=8, max_turns=4)
+    try:
+        played = source.submit(Task("episode"), episodes, version=1, key=jax.random.key(0))
+        return [future.exception(timeout=60) or future.result() for future in played]
+    finally:
+        source.close()
+
+
+@pytest.mark.parametrize("case", ["dev routes", "token routes alone", "a failing environment"])
+def test_an_episodes_turns_go_to_one_replica_and_its_session_ends_with_it(fleet, case):
+    """`EnvironmentSource` draws each episode's turns on one session of its own, so one replica of a fleet
+    serves them all, and lets every replica go of it as the episode ends, by its last turn, or by its
+    environment failing. An engine with no `/close_session` is asked once and serves the episodes alike."""
+    from dew.inference.rollouts import InfrastructureError, VLLMGenerateServer
+    from dew.objectives.rl.sessions import Status
+    from dew.sampling.text import Sampling
+
+    for engine in fleet:
+        engine.state.update(version=1, generation_only=case == "token routes alone")
+    server = VLLMGenerateServer(tuple(engine.url for engine in fleet),
+                                Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)), lambda *_: None,
+                                version=1, workers=4, timeout=30.0)
+    try:
+        ends = InfrastructureError("the sandbox is gone") if case == "a failing environment" else None
+        played = [episodes_over(server, 1, ends)[0] for _ in range(4)]
+    finally:
+        server.close()
+    ended = Status.INFRA_ERROR if ends is not None else Status.COMPLETED
+    assert [session.status for session in played] == [ended] * 4, played
+    drawn = [[session for path, _, session in engine.calls if path == "/inference/v1/generate"]
+             for engine in fleet]
+    assert None not in sum(drawn, [])
+    assert all(calls.count(session) == 3 for calls in drawn for session in calls)
+    sessions = set(drawn[0]) | set(drawn[1])
+    assert len(sessions) == 4 and not set(drawn[0]) & set(drawn[1])
+    for engine in fleet:
+        closed = [body["session_id"] for path, body, _ in engine.calls if path == "/close_session"]
+        assert len(closed) == 1 if case == "token routes alone" else sorted(closed) == sorted(sessions)
 
 
 def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):

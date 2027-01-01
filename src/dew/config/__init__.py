@@ -60,9 +60,8 @@ from dew._members import declared_type, member_fields, parameters
 from dew._records import JSON, scoped
 from dew.checkpoints import RUN_FILE, Checkpoints, location
 from dew.config.release import Release
-from dew.config.sweep import RandomSearch, Search, Space, read_ledger, write_ledger
+from dew.config.sweep import Ledger, RandomSearch, Search, Space
 from dew.config.trainer import (
-    PASSES,
     SOURCE_SHAPES,
     Diagnostics as Diagnostics,
     Located,
@@ -104,6 +103,7 @@ from dew.telemetry.profile import CaptureOptions
 from dew.telemetry.records import RunRecord, TrialFinished, packages_installed, tracker_json
 from dew.training._fit import FitArguments, validation_suites
 from dew.training.ahead import AheadOfTime, CompiledAhead, fit_plan
+from dew.training.budget import Horizon, reads_passes
 from dew.training.cadence import AtSteps, parse_step_list
 from dew.training.display import TrainingDisplay
 from dew.training.evaluation import EvalSuite, Split, episodic
@@ -445,7 +445,7 @@ EARLIER_MARKS = ("layout_unsettable", "additive_unsettable", "kernels_split")
 
 def _stepped_timing(directory: str) -> str | None:
     """The timing the newest committed step beside a saved run's record in `directory` stored its memory's
-    tables at (`Checkpoints.memory_timing`), read from the files alone, as `RunConfig.found` reads its
+    tables at (`Checkpoints.memory_timing`), read from the files alone, as `RunConfig.load` reads its
     steps; None where no step lies beside it."""
     checkpoints = Checkpoints(directory)
     steps = checkpoints.committed()
@@ -497,14 +497,20 @@ def _chain_record(value: Dataset | Mapping[str, Dataset] | None) -> JSON:
     return {"unrecorded": encoded.reason} if isinstance(encoded, records.Unrecorded) else encoded
 
 
-def _unrecorded(value: Dataset | Mapping[str, Dataset] | None) -> list[str]:
-    """Why each chain of a chain field is not recorded (`_chain_record`), none where all are."""
-    if value is None:
-        return []
-    if isinstance(value, Mapping):
-        return [reason for split in value.values() for reason in _unrecorded(split)]
-    encoded = records.encode(value)
-    return [encoded.reason] if isinstance(encoded, records.Unrecorded) else []
+def unrecorded(record: Mapping[str, JSON]) -> list[str]:
+    """Why each chain of a run's class `record` (`RunConfig.record`) is not recorded (`_chain_record`), none
+    where the record rebuilds them all: a run built in Python with a step the record cannot describe trains
+    as built, and its run.json, which says why, refuses to rebuild it."""
+    def reasons(chain: JSON) -> list[str]:
+        if not isinstance(chain, Mapping):
+            return []
+        splits = chain.get("splits")
+        if isinstance(splits, list):
+            return [reason for _, split in splits for reason in reasons(split)]
+        return [str(chain["unrecorded"])] if "unrecorded" in chain else []
+
+    fields = _records.record(record["fields"], "a run's fields")
+    return [reason for name in CHAINS for reason in reasons(fields.get(name))]
 
 
 def takes_dtype(model: ModelConfig) -> bool:
@@ -664,6 +670,13 @@ def _within(node: dict[str, JSON], key: str, unset: JSON = None) -> dict[str, JS
     if not isinstance(held, dict):
         raise KeyError(f"{key} holds {held!r}, not a record of fields")
     return held
+
+
+def pinned_step(directory: str, step: int | str | None) -> int:
+    """The step of the saved run in `directory` that `step` selects now (`Checkpoints.pinned`: a step, the
+    latest or the best), which a run that reads that run's weights records."""
+    with Checkpoints(directory) as checkpoints:
+        return checkpoints.pinned(step)
 
 
 def _holds(config: "RunConfig", path: str) -> bool:
@@ -953,12 +966,6 @@ class RunConfig:
         """
         return {**self._fields_record(), **{name: _chain_record(getattr(self, name)) for name in CHAINS}}
 
-    def _unrecorded_chains(self) -> list[str]:
-        """Why each of the run's chains is not recorded, none where its record can rebuild them all:
-        a run built in Python with a step the record cannot describe trains as built, and its
-        run.json, which says why, refuses to rebuild it."""
-        return [reason for name in CHAINS for reason in _unrecorded(getattr(self, name))]
-
     def _fields_record(self) -> dict[str, JSON]:
         """The record of every field but the chains (`to_dict`), which an override of the others
         writes without encoding the chains."""
@@ -1202,7 +1209,8 @@ class RunConfig:
     @classmethod
     def load(cls, directory: str, *, trust: Sequence[str] = ()) -> Self:
         """Read the run a directory's `run.json` records, or the file itself,
-        as the class it names, which must be this one or derive from it.
+        as the class it names, which must be this one or derive from it, a run
+        moved or copied there whole resuming and writing there (`_found`).
         `trust` names the packages outside Dew the record may import."""
         path = epath.Path(directory)
         named_file = str(directory).endswith(".json")
@@ -1216,20 +1224,21 @@ class RunConfig:
         # A timing no committed step said, which its resume reads off the step it selects (`_timed_as`).
         held = _records.json_value({name: value for name, value in fields.items() if name not in CHAINS},
                                    "saved run")
-        return dataclasses.replace(run, _untimed=held) if _records.record_needs_memory_timing(held) else run
+        run = dataclasses.replace(run, _untimed=held) if _records.record_needs_memory_timing(held) else run
+        return run._found(path.parent if named_file else path)
 
-    def found(self, directory: str) -> Self:
-        """This run as `dew train` finds its record in `directory`: where that holds a step the run saved and
-        is not its trainer's own directory (`TrainerConfig.directory`), a run moved or copied there whole,
-        which resumes and writes there (`TrainerConfig.location`, row 15382: it resumed from the directory
-        its record named, or started afresh where that was gone); else as it is, a record saved apart from
-        its run (a recipe's) writing where it names. A run loaded in Python writes where its trainer names,
-        a fork's own destination among them. Its steps are its committed ones (`Checkpoints.committed`), read
-        without opening a checkpoint: a run is read before its pool of processes is joined."""
+    def _found(self, directory: epath.Path) -> Self:
+        """This run as its record is read from `directory`: where that holds a step the run saved and is not
+        its trainer's own directory (`TrainerConfig.directory`), a run moved or copied there whole, which
+        resumes and writes there (`TrainerConfig.location`, row 15382: it resumed from the directory its
+        record named, or started afresh where that was gone); else as it is, a record saved apart from its
+        run (a recipe's) writing where it names. A fork, renamed or rooted elsewhere since, writes where its
+        trainer names. Its steps are its committed ones (`Checkpoints.committed`), read without opening a
+        checkpoint: a run is read before its pool of processes is joined."""
         trainer = self.trainer
-        if trainer.name is None or not epath.Path(directory).is_dir():
+        if trainer.name is None or not directory.is_dir():
             return self
-        here = str(location(directory))
+        here = str(location(str(directory)))
         if here == str(location(trainer.directory(trainer.name))) or not Checkpoints(here).committed():
             return self
         return dataclasses.replace(self, trainer=dataclasses.replace(
@@ -1447,14 +1456,11 @@ class RunConfig:
                       count_passes=self._reads_passes())
 
     def _reads_passes(self) -> bool:
-        """Whether a cadence of the run reads its data's passes (`epoch`, or the default `passes`): its
-        evaluation's, its checkpoints' or a split's (`Suite.every`), which a run bounded otherwise than in
-        epochs or examples counts (`dew.data.compile`'s `count_passes`); a run whose cadences read none
-        compiles its data as it would without them."""
+        """Whether a cadence of the run reads its data's passes (`dew.training.budget.reads_passes`): its
+        evaluation's, its checkpoints' or a split's (`Suite.every`)."""
         trainer = self.trainer
-        return any(value in ("epoch", PASSES) for value in (
-            trainer.eval_every, trainer.checkpoint_every,
-            *(suite.every for suite in self.suites.values())))
+        return reads_passes((trainer.eval_every, trainer.checkpoint_every,
+                             *(suite.every for suite in self.suites.values())))
 
     def run(self) -> TrainState:
         """Prepare the process, build what this run trains (`prepare`) and train it.
@@ -1593,7 +1599,7 @@ class RunConfig:
         name = self.trainer.name or "profile"
         warmup = max(1, -(-warmup // steps)) * steps
         trainer = dataclasses.replace(
-            self.trainer, name=name, resume="never", steps=warmup + steps, stop=None,
+            self.trainer.lasting(Horizon(steps=warmup + steps)), name=name, resume="never", stop=None,
             best=None, restore_best=False, cooldowns=None, log_every=steps, eval_every=None,
             checkpoint_every=None, checkpoint_final=False, local_directory=None, local_every=None, wandb=None,
             ahead=None, location=None)
@@ -1799,13 +1805,16 @@ class RunConfig:
                                profile=trainer.window(checkpoints.directory, name),
                                _lower_for=lower_for, ahead=ahead)
 
+            # Encoded once: what its tracker and its directory hold is one record.
+            record = self.record()
+
             def record_run() -> None:
                 """Name where the run is tracked and track its record, on rank zero."""
                 if jax.process_index() == 0:
                     display = TrainingDisplay()
                     display.note(f"Experiment_Name: {name}")
                     display.note(f"Local tracking: {local.directory}")
-                    tracker.artifact(RunRecord(name, tracker_json(self.to_dict()),
+                    tracker.artifact(RunRecord(name, tracker_json(record["fields"]),
                         tracker_json(summary or {}), steps, packages_installed(),
                         device_kind=jax.devices()[0].device_kind, devices=jax.device_count(),
                         processes=jax.process_count()), 0)
@@ -1815,7 +1824,7 @@ class RunConfig:
             # (row 21680: written here, a directory the run could not write ended it before that check).
             admitted = self._agree_resume(read, built, dataset)
             # The record the resume read, none read afresh outside the fit's recovery (row 21726).
-            checkpoints.hold_run(_launched_apart(self.record()), read.accepted)
+            checkpoints.hold_run(_launched_apart(record), read.accepted)
             agreed("run metadata", record_run)
             with self.traced():
                 finish = None if after is None else lambda state: after(state, checkpoints.directory)
@@ -2097,24 +2106,23 @@ class RunConfig:
         tracking, and the score `train` returns is recorded for it. `tracker` receives
         that score as `sweep/value` at the trial's number, along with the trial's
         `TrialFinished` record. A trial is written to `ledger` before it is reported,
-        so rerunning the same call continues an interrupted sweep.
+        so rerunning the same call continues an interrupted sweep, one over another space or by another
+        search refused.
         """
-        path = Path(ledger)
         if self.trainer.name is None:
             raise ValueError("a sweep needs trainer.name: every trial trains under "
                              "<trainer.name>/trial-<index>, and trials sharing one name would "
                              "resume from each other")
-        finished = read_ledger(path, space)
-        for index in range(len(finished), trials):
-            point = search(space, finished)
+        held = Ledger.opened(Path(ledger), space, search)
+        for index in range(len(held.trials), trials):
+            point = search(held.space, held.trials)
             name = f"{self.trainer.name}/trial-{index}"
             value = train(self.override({**point, "trainer.name": name}))
             trial = TrialFinished(index, name, point, value)
-            finished.append(trial)
-            write_ledger(path, space, finished)
+            held = held.finished(trial)
             tracker.log({"sweep/value": value}, index)
             tracker.artifact(trial, index)
-        return finished
+        return [*held.trials]
 
 
 @dataclasses.dataclass(frozen=True)

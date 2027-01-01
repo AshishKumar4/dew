@@ -24,6 +24,7 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
         OpenAIRolloutServer,
         Publication,
         RolloutServer,
+        SessionServer,
         VLLMGenerateServer,
     )
     from dew.inference.scoring import Scoring, ScoringRequest, ScoringServer
@@ -43,7 +44,7 @@ _EXPORTS = {
     "Draw": "dew.inference.rollouts", "InfrastructureError": "dew.inference.rollouts",
     "NativeRolloutServer": "dew.inference.rollouts", "OpenAIRolloutServer": "dew.inference.rollouts",
     "Publication": "dew.inference.rollouts", "RolloutServer": "dew.inference.rollouts",
-    "VLLMGenerateServer": "dew.inference.rollouts",
+    "SessionServer": "dew.inference.rollouts", "VLLMGenerateServer": "dew.inference.rollouts",
     "Scoring": "dew.inference.scoring", "ScoringRequest": "dew.inference.scoring",
     "ScoringServer": "dew.inference.scoring",
     "DenseKV": "dew.inference.serving_caches", "PagedKV": "dew.inference.serving_caches",
@@ -82,6 +83,7 @@ __all__ = [
     "ScoringRequest",
     "ScoringServer",
     "Server",
+    "SessionServer",
     "TextGeneration",
     "TextToImage",
     "Timed",

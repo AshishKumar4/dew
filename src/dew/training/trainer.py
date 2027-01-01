@@ -141,7 +141,7 @@ from dew.training._fit import (
 )
 from dew.training._windows import resumed_stepping
 from dew.training._written import read_taken, reported_outcome, saved_checkpoint, saved_programs, saves_landed
-from dew.training.budget import Horizon, Pause, Plateau
+from dew.training.budget import Horizon, Pause, Plateau, reads_passes
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
 from dew.training.contest import admitted, challenger_compiled, contested, contests_ended, placing, unproven
@@ -1216,7 +1216,9 @@ class Trainer(Generic[Loss, Effects]):
         so counted, the first reached ending it. `examples` trains on the chain's first source examples,
         each once with all its rows (`Loader.example_steps`).
 
-        Every `eval_every` steps, and at the end, the validation split is scored. The objective's
+        Every `eval_every` steps, or at each pass of the data (`"epoch"`, or `"passes"` where the data may
+        count none, `dew.training.budget.pass_point`), and at the end, the validation split is scored. The
+        objective's
         artifacts go to the tracker and to `metrics`, whose reductions are logged as `val/<name>`.
         `validation` is that split as a Dataset, or names several, each a Dataset, a reader scored as
         `dataset.val` would be or an `EvalSuite` with its own metrics and cadence, logged as
@@ -1230,19 +1232,20 @@ class Trainer(Generic[Loss, Effects]):
         from, which the run's checkpoints are. `cooldowns` branch the run into cooldowns, each scored by
         every suite as `cooldown/<split>/<metric>` and discarded (`dew.training.cooldown.Cooldowns`).
 
-        Every `checkpoint_every` steps (or "5%", or at the steps an `AtSteps` lists, `FitPlan.cadences`), the
-        state and data position are written; `checkpoint_final=True` also writes the final state,
-        independently of that cadence. Whatever `checkpoint_final` says, an evaluation's scores that rank its
-        step among the store's best (`Keep.ranked`) write that step, the final evaluation's among them, so
-        the best model scored is never lost. A duration is checked at each `log_every` step, so they are
-        written at the first log step after that much time, and every `checkpoints.local_every` steps to the
-        local directory. A save, an evaluation, a cooldown or a pause that falls inside an update happens at
-        the step that commits it, and a run with checkpoints whose steps or data end inside one ends at the
-        last step that committed, the state it returns that step's. A preemption notice (a scheduler's
-        SIGTERM; `PreemptionNotice`) stops the run at the next step every process agrees on, or where the
-        update window that step is inside closes. That step's state and data position are written, the final
-        validation is skipped, and fit raises `Preempted`, which ends the program with status 143 unless
-        caught. Run again, fit resumes there. A Ctrl-C in a pool stops every process at one step, unsaved.
+        Every `checkpoint_every` steps (or "5%", "epoch", or the steps an `AtSteps` lists,
+        `FitPlan.cadences`), the state and data position are written; `checkpoint_final=True` also writes the
+        final state, independently of that cadence. Whatever `checkpoint_final` says, an evaluation's scores
+        that rank its step among the store's best (`Keep.ranked`) write that step, the final evaluation's
+        among them, so the best model scored is never lost. A duration is checked at each `log_every` step, so
+        they are written at the first log step after that much time, and every `checkpoints.local_every` steps
+        to the local directory. A save, an evaluation, a cooldown or a pause that falls inside an update
+        happens at the step that commits it, and a run with checkpoints whose steps or data end inside one
+        ends at the last step that committed, the state it returns that step's. A preemption notice (a
+        scheduler's SIGTERM; `PreemptionNotice`) stops the run at the next step every process agrees on, or
+        where the update window that step is inside closes. That step's state and data position are written,
+        the final validation is skipped, and fit raises `Preempted`, which ends the program with status 143
+        unless caught. Run again, fit resumes there. A Ctrl-C in a pool stops every process at one step,
+        unsaved.
 
         Previews are generated only when `preview=True` and a tracker receives them; scalar reporting never
         triggers preview work. `scored_to`, a directory, takes every validation batch's scoring artifacts at
@@ -1267,8 +1270,8 @@ class Trainer(Generic[Loss, Effects]):
         self._ready()
         cache = _cache.kept_compilations()  # As the fit finds it, before any of its traces or compiles.
         def fitting(scope: contextlib.ExitStack, admitted: Resumed | None) -> TrainState:
-            if resume == "require" and (self.checkpoints is None or state is not None):
-                raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
+            if resume == "require" and state is not None:
+                raise ValueError("resume='require' continues a checkpoint, not an initial state handed it")
             preflighted(self)
             plan = None
             if admitted is None:
@@ -1365,12 +1368,16 @@ class Trainer(Generic[Loss, Effects]):
         startup = Startup() if startup is None else startup
         with startup.phase("target", "verifying the saved target", when=self._ahead_handed is not None):
             self._handed_ahead()
+        splits = handed_splits(validation)
         loader, held, tokens, steps, examples, self.accumulation = run_data(
-            self.objective, dataset, handed_splits(validation),
+            self.objective, dataset, splits,
             horizon=Horizon(steps=steps, epochs=epochs, tokens=tokens, examples=examples,
                             max_tokens=max_tokens),
             update=self.update,
-            startup=startup, resume=self.data_resume)
+            startup=startup, resume=self.data_resume, count_passes=reads_passes((
+                eval_every, checkpoint_every,
+                *(split.every for split in (splits.values() if isinstance(splits, Mapping) else ())
+                  if isinstance(split, EvalSuite)))))
         self._reading(loader, device_prefetch, examples=examples, steps=steps)
         self._horizon(None if steps is None else steps // self.accumulation)
         # Its cadences resolved against the run's length, its scores declared, its best and stop policies,
@@ -2197,8 +2204,9 @@ class Trainer(Generic[Loss, Effects]):
                            declared=plan.declared, objective=self.objective, implicit=ranked)
         if plan.held_best and evaluation_due:
             run.best.offer(ranking, dataclasses.replace(state, compute=None))
+        # A winner is written whatever cadence the periodic saves have, or none (`Keep.ranked`).
         winners = ranked_candidates(checkpoints, ranking) if (
-            evaluation_due and checkpoints is not None and (plan.checkpoint_every or plan.best)) else ()
+            evaluation_due and checkpoints is not None) else ()
         if not run.stopped and scores and scoring.stops and plan.plateaued(run, scores):
             self._take(plan, run, interval, state, unlogged=True)
             run.stopped = True

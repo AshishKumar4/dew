@@ -248,15 +248,17 @@ class DataObjective(Protocol):
 def run_data(objective: DataObjective, dataset: Dataset | Loader | Handed,
              validation: Dataset | Mapping[str, Dataset | Split | EvalSuite] | None, *,
              horizon: Horizon, update: UpdateBatch, startup: Startup, resume: DataResume = "relaxed",
+             count_passes: bool = False
              ) -> tuple[Loader, Mapping[str, Split | EvalSuite] | None, int | None, int | None, int | None,
                         int]:
     """Prepare the training and validation reads. Resolve the run's bounds and the update window
-    using the batch size, token count and epoch length the loader supplies."""
+    using the batch size, token count and epoch length the loader supplies. `count_passes`, of a run whose
+    cadences read its data's passes, is the compile's (`dew.data.compile`)."""
     examples = horizon.examples
     with startup.phase("data", "preparing the data"):
         loader, validation = fitted(dataset, validation, objective=objective.data(), examples=examples,
                                     epochs=horizon.epochs, steps=horizon.steps, tokens=horizon.tokens,
-                                    resume=resume)
+                                    resume=resume, count_passes=count_passes)
     # The widths the data bound: what a saved run of the objective records.
     objective.bind_widths(loader.widths)
     # A schedule whose last stage ends its data bounds the run as tokens= does (`run_tokens`).
@@ -296,6 +298,9 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
     beside which a fresh run would write (row 9019). The one check of it, every site's (row 9632)."""
     checkpoints = trainer.checkpoints
     if checkpoints is None:
+        if resume == "require":
+            raise ValueError("resume='require' continues a run, and this trainer holds no Checkpoints to "
+                             "continue one from")
         return None
 
     def continued() -> int | None:

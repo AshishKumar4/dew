@@ -16,7 +16,7 @@ import dataclasses
 import functools
 import itertools
 from collections.abc import Mapping
-from typing import Annotated, Any, ClassVar, Self
+from typing import Annotated, Any, ClassVar, NoReturn, Self
 
 import jax
 import numpy as np
@@ -25,7 +25,15 @@ import tyro
 from dew._members import declared_type, parameters
 from dew.batch import Variables
 from dew.checkpoints import Checkpoints
-from dew.config import ObjectiveConfig, Prepared, RunConfig, SourceOptions, TrainerConfig
+from dew.config import (
+    LowerTarget,
+    ObjectiveConfig,
+    Prepared,
+    RunConfig,
+    SourceOptions,
+    TrainerConfig,
+    pinned_step,
+)
 from dew.data.dataset import Loader, replayed
 from dew.nn.sharding import abstract
 from dew.objectives.base import Shown
@@ -57,6 +65,7 @@ from dew.registry import (
 )
 from dew.training.evaluation import Episodes
 from dew.training.rollout import Rollout
+from dew.training.targets import ROLLOUT_AHEAD, AheadTarget
 
 _BUILT = ("objective", "env", "replay", "teacher", "demonstrator")
 """A rollout's arguments the run builds, or no record holds (a replay), which its settings leave out."""
@@ -328,26 +337,27 @@ class EnvRunConfig(RunConfig):
             variables = checkpoints.variables(step=held.step, ema=False)
         return taught(saved.agent(env, variables), variables, labels=labels, demonstrates=held.demonstrates)
 
+    def lower(self, target: LowerTarget) -> NoReturn:
+        """`RunConfig.lower`, an ahead compile refused before the run reads its teacher or the run it starts
+        from: every step here reads its rollout's batches."""
+        if isinstance(target, AheadTarget):
+            raise ValueError(ROLLOUT_AHEAD)
+        super().lower(target)
+
     def pinned(self) -> Self:
         """This run with its sources pinned (`RunConfig.pinned`), and its teacher's step and the step of the
-        run it starts from named as each resolves now (`Checkpoints.pinned`: the latest, or the best), so
+        run it starts from named as each resolves now (`pinned_step`), so
         its record names the steps it read and a resume reads them again: a resumed run that leaves its
         teacher's step to this takes the saved run's first (`BUILT`, `RunConfig.resumed`, row 3931)."""
         run = super().pinned()
         teacher = run.teacher
         if teacher is not None and not isinstance(teacher.step, int):
             run = dataclasses.replace(run, teacher=dataclasses.replace(
-                teacher, step=_pinned(teacher.run, teacher.step)))
+                teacher, step=pinned_step(teacher.run, teacher.step)))
         if run.pretrained is not None and not isinstance(run.source.step, int):
             run = dataclasses.replace(run, source=dataclasses.replace(
-                run.source, step=_pinned(run.pretrained, run.source.step)))
+                run.source, step=pinned_step(run.pretrained, run.source.step)))
         return run
-
-
-def _pinned(directory: str, step: int | str | None) -> int:
-    """The step of the saved run in `directory` that `step` selects now (`Checkpoints.pinned`)."""
-    with Checkpoints(directory) as checkpoints:
-        return checkpoints.pinned(step)
 
 
 def idle() -> Loader:

@@ -1,5 +1,6 @@
 """Public native profiling lifecycle and retained capture artifacts."""
 
+import dataclasses
 import gzip
 import json
 import logging
@@ -119,6 +120,22 @@ def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path, monk
         state = make_trainer(profile=requested).fit(dataset(), steps=4)
     assert len(starts) == 1 and active_profile() is None and int(state.updates) == 4
     assert any(row.name == profiling.__name__ and row.levelno == logging.WARNING for row in caplog.records)
+
+
+@pytest.mark.parametrize("length", [{"epochs": 1}, {"steps": 3, "max_tokens": 1}])
+def test_a_run_of_any_length_is_profiled_over_the_profiles_own_steps(tmp_path, length):
+    """`RunConfig.profile` runs its warmup and captured steps whatever the run's own length is stated in: its
+    epochs, or its steps capped at tokens one step would pass."""
+    from run_kinds import decision
+
+    from dew.config import TrainerConfig
+    from dew.training import MeshSpec
+
+    run = dataclasses.replace(decision(tmp_path, drawn=False), trainer=TrainerConfig(
+        **length, name="long", checkpoint_dir=str(tmp_path / "runs"), multi_host=False, mesh=MeshSpec()))
+    report = run.profile(steps=1, warmup=2, directory=str(tmp_path / "profile"))
+    assert report is not None and report.step_ms > 0
+    assert (report.warmup, report.steps) == (2, 1) and not (tmp_path / "runs").exists()
 
 
 def test_a_profiled_runs_cleanup_removes_its_raw_traces_whole_and_chunked(tmp_path):

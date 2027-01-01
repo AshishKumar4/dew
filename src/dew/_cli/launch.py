@@ -367,8 +367,9 @@ class Launch:
         machine does. A pool that names more GPUs than the host shows is refused before any rank starts.
         GPUs are named only where several processes split a host's, and prepare_process keeps a cluster's
         detection from narrowing a pool the launcher placed. A pool on GPUs takes at least one a process:
-        several processes on fewer GPUs than they are would each open every one (row 15384); a rehearsal
-        of programs that use none keeps the pool off them (JAX_PLATFORMS=cpu)."""
+        several processes on fewer GPUs than they are, or on GPUs nothing could count, would each open every
+        one (row 15384), so GPUs that cannot be counted are split only as --devices-per-process states; a
+        rehearsal of programs that use none keeps the pool off them (JAX_PLATFORMS=cpu)."""
         processes, devices = self.processes_per_host, self.devices_per_process
         if processes in (None, 1) and devices is None:
             return 1, None
@@ -387,11 +388,17 @@ class Launch:
             return processes, devices
         each = 1 if devices is None else devices
         if gpus is None:
+            uncounted = f"could not count {first_host}'s GPUs (nvidia-smi is missing there or failed)"
             if devices is not None:
                 sys.stderr.write(
-                    f"could not count {first_host}'s GPUs (nvidia-smi is missing there or failed); "
-                    f"starting {processes} process{'es' if processes > 1 else ''} with {devices} "
+                    f"{uncounted}; starting {processes} process{'es' if processes > 1 else ''} with "
+                    f"{devices} "
                     f"GPU{'s' if devices > 1 else ''} each without checking that they exist\n")
+            elif processes > 1:
+                raise ValueError(
+                    f"{uncounted}, so {processes} processes cannot split them, and each would open every "
+                    f"one; state the split with --devices-per-process, or keep the pool off GPUs with "
+                    f"--env JAX_PLATFORMS=cpu")
         elif processes * each > gpus:
             raise ValueError(
                 f"a pool of {processes} process{'es' if processes > 1 else ''} with {each} "

@@ -1209,9 +1209,12 @@ class Decide(SavedRunTask, InItsForm):
         shape = planned.shape
         encoded = [row.encoded for row in planned.rows]
         seen = [(row.encoded, row.media) for row in planned.rows if row.media is not None]
-        inputs = DecisionInputs.collate(encoded, self.specials.pad, questions=shape.questions,
-                                        options=planned.options, context_length=self.context_length,
-                                        width=shape.length, attention=self.layout.attention)
+        # Laid out on the host, outside the weights' mesh a compile enters, as a text pass's windows are.
+        with jax.set_mesh(None):
+            inputs = jax.device_get(DecisionInputs.collate(
+                encoded, self.specials.pad, questions=shape.questions, options=planned.options,
+                context_length=self.context_length, width=shape.length, attention=self.layout.attention,
+                whole_blocks=whole_blocks_of(self.layout)))
         held = self.variables if variables is None else variables
         media = Images.joined(self.processor, seen)
         return encoded, self._forward(held, staged(inputs), media=staged(media),

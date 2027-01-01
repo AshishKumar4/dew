@@ -7,6 +7,8 @@ import dataclasses
 import functools
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import jax
@@ -165,6 +167,49 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
                                                         SavedRun.at(second, 1).variables(ema=None)["params"]))
 
 
+LOAD_RELEASE = """
+import sys
+import jax
+import numpy as np
+from dew.interop import Pretrained
+
+shapes = Pretrained.load("local/native", weights=False).variables["params"]
+assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(shapes))
+held = jax.tree.leaves(jax.tree.map(lambda leaf: np.empty(leaf.shape, leaf.dtype), shapes))
+if sys.argv[2] == "weights":
+    held = jax.tree.leaves(Pretrained.load("local/native").variables["params"])
+np.savez(sys.argv[1], *map(np.asarray, held))
+"""
+"""A process that loads the Hub repository `local/native`, its shapes, then its weights where asked, and
+writes its parameters' leaves in order, an unread one's values none."""
+
+
+def _loads_from_the_hub(tmp_path, trained) -> None:
+    """The native release `tmp_path`'s cache holds, served as a Hub repository, loads by its ID
+    (`Pretrained.load`) as it does from its directory: its shapes with no weight file downloaded, its weights
+    the run's `trained` ones."""
+    from local_hub import LocalHub, hub_environment
+
+    (record,) = (tmp_path / "cache").rglob("dew_release.json")
+    files = {path.relative_to(record.parent).as_posix(): path
+             for path in record.parent.rglob("*") if path.is_file()}
+    client = tmp_path / "client"
+    expected = [np.asarray(leaf) for leaf in jax.tree.leaves(trained)]
+    with LocalHub({"local/native": files}) as hub:
+        for asked in ("shapes", "weights"):
+            done = subprocess.run([sys.executable, "-c", LOAD_RELEASE, str(tmp_path / f"{asked}.npz"), asked],
+                                  env=hub_environment(hub, client), capture_output=True, text=True,
+                                  check=False)
+            assert done.returncode == 0, done.stderr
+            with np.load(tmp_path / f"{asked}.npz") as loaded:
+                held = [loaded[name] for name in loaded.files]
+            assert [(leaf.shape, leaf.dtype) for leaf in held] == [
+                (leaf.shape, leaf.dtype) for leaf in expected]
+            assert bool([*(client / "hub").rglob("*.safetensors")]) == (asked == "weights")
+    for leaf, own in zip(held, expected, strict=True):
+        np.testing.assert_array_equal(leaf, own)
+
+
 @attending("xla")
 @pytest.mark.mesh(devices=8)
 def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(tmp_path, monkeypatch):
@@ -219,6 +264,7 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
         host = Pretrained.load(str(source), on_host=True)
     assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(host.variables))
     leaves_alike(host.variables["params"], state.variables["params"])
+    _loads_from_the_hub(tmp_path, state.variables["params"])
     run = dataclasses.replace(first, pretrained=str(source), source=SourceOptions(step="latest"),
                               model=ModelConfig(
                                   functools.partial(CausalTransformer, dtype="float32")))

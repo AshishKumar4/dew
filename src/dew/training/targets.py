@@ -17,6 +17,10 @@ if TYPE_CHECKING:
     from dew.training.ahead import CompiledAhead
     from dew.training.trainer import Trainer
 
+ROLLOUT_AHEAD = ("an ahead compile lowers the step over the loader's batches; this run's step reads its "
+                 "rollout's, which it makes only as it trains")
+"""Why no step of a run that collects a rollout compiles ahead (`AheadTarget`)."""
+
 
 @dataclasses.dataclass(frozen=True)
 class LowerFor:

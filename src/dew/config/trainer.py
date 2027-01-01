@@ -14,7 +14,7 @@ import operator
 import os
 import re
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, overload
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, Self, overload
 
 import tyro
 from etils import epath
@@ -44,7 +44,17 @@ from dew.nn.numerics import DTYPE_PRESETS, NUMERICS_PRESETS, Numerics, numerics_
 from dew.nn.sharding import Link
 from dew.quantization import Quantization
 from dew.registry import record_argument
-from dew.training.budget import Horizon, Pause, Plateau, budget_tokens, run_steps
+from dew.training.budget import (
+    EPOCH,
+    EVAL_AT_CHECKPOINT,
+    PASSES,
+    Horizon,
+    Pause,
+    Plateau,
+    budget_tokens,
+    pass_point,
+    run_steps,
+)
 from dew.training.cadence import AtSteps, Counted, parse_step_list
 from dew.training.cooldown import Cooldowns
 from dew.training.diloco import DiLoCo
@@ -67,20 +77,8 @@ else:
 
 _log = logging.getLogger(__name__)
 
-PASSES = "passes"
-"""The default validation and checkpoint cadence: at each pass's end where the run counts its data's passes
-(as `epoch`), otherwise once, at the run's end (`100%`), as `TrainerConfig.interval` resolves it at the
-start, which records and logs what it became (docs/design/training.md, cadences). `epoch`, written, is
-strict: a run whose data counts no pass refuses it."""
-
-CHECKPOINT_CADENCE = "checkpoint"
-"""Evaluation-only cadence coupling validation directly to each checkpoint tick."""
-
-_BASE_CADENCES = ("epoch", PASSES)
-_EVAL_CADENCES = ("epoch", PASSES, CHECKPOINT_CADENCE)
-
-_AT_END = "100%"
-"""What `PASSES` resolves to where the data counts no pass: the run's end, a share of its planned length."""
+_BASE_CADENCES = (EPOCH, PASSES)
+_EVAL_CADENCES = (EPOCH, PASSES, EVAL_AT_CHECKPOINT)
 
 
 type CadenceKind = Literal["log", "eval", "checkpoint"]
@@ -180,7 +178,7 @@ class Diagnostics:
 @dataclasses.dataclass(frozen=True)
 class Located:
     """Where `dew train` found the run `name` under `checkpoint_dir` as its record names them: `directory`,
-    which its record was read from (`RunConfig.found`). A trainer renamed or rooted elsewhere since, a fork,
+    which its record was read from (`RunConfig.load`). A trainer renamed or rooted elsewhere since, a fork,
     is not there (`TrainerConfig.directory`)."""
 
     name: str
@@ -275,9 +273,9 @@ class TrainerConfig:
     checkpoint_dir: str = "./checkpoints"
     location: Annotated[Located | None, tyro.conf.Suppress] = None
     """Where the run lives, its checkpoints and record, in place of `name` under `checkpoint_dir` (`Located`):
-    `dew train`'s the directory its record was read from where that holds a step of the run
-    (`RunConfig.found`), so a run moved or copied whole resumes there (row 15382). Where its launch found
-    it, never its saved record's (`LAUNCHED`)."""
+    the directory its record was read from where that holds a step of the run (`RunConfig.load`), so a run
+    moved or copied whole resumes there (row 15382). Where its launch found it, never its saved
+    record's (`LAUNCHED`)."""
     keep: Keep = dataclasses.field(default_factory=Keep)
     """Which checkpoints the run keeps besides its best (`Keep`): its latest, `--trainer.keep.latest 2`, every
     so many steps, `--trainer.keep.every 1000`, or at a wall-time spacing, `--trainer.keep.interval 1h`."""
@@ -506,6 +504,11 @@ class TrainerConfig:
         return Horizon(steps=self.steps, epochs=self.epochs, tokens=self.tokens, examples=self.examples,
                        max_tokens=self.max_tokens)
 
+    def lasting(self, horizon: Horizon) -> Self:
+        """This config with a run of `horizon`'s length in place of its own, whichever way each is stated."""
+        return dataclasses.replace(self, **{field.name: getattr(horizon, field.name)
+                                            for field in dataclasses.fields(horizon)})
+
     @property
     def update_batch(self) -> UpdateBatch:
         """One optimizer update's size (`accumulation`, `update_tokens`), as the trainer reads it."""
@@ -679,30 +682,11 @@ class TrainerConfig:
 
     def interval(self, value, dataset: Loader, option: str) -> int | str | Counted | AtSteps | None:
         """A cadence (`eval_every`, `checkpoint_every`, a split's `Suite.every`) the command
-        line's `option` (`--trainer.eval-every`) sets, resolved against `dataset`: steps for `epoch`, or
-        the source examples a pass holds where the run reads its epochs as passes over them
-        (`Loader.epochs`, `Loader.pass_examples`); for `passes`, the same where the run counts its data's
-        passes, and the run's end (`_AT_END`) where it counts none, which it logs; steps, a share of the
-        run (which `fit` resolves) or None as given; any other value refused (`cadence`)."""
+        line's `option` (`--trainer.eval-every`) sets (`cadence`), a pass of `dataset` as the run counts it
+        (`dew.training.budget.pass_point`, a direct `fit`'s rule too); a share of the run is `fit`'s to
+        resolve."""
         value = cadence(value, option, "eval")
-        if (value is None or isinstance(value, int | AtSteps)
-                or value == CHECKPOINT_CADENCE or is_share(value)):
-            return value
-        # A pass of a read with no record count, as a run of its epochs or one counting its passes reads it
-        # (`dew.data.compile`'s `count_passes`).
-        passed = dataset.pass_examples
-        if value == PASSES and dataset.steps_per_epoch is None and not passed:
-            _log.info("%s passes: the run counts none of its data's passes (its read has no record count "
-                      "and states no pass of its source examples), so it runs at the run's end (%s)", option,
-                      _AT_END)
-            return _AT_END
-        if dataset.steps_per_epoch is None and passed:
-            return Counted(passed, "examples")
-        if dataset.steps_per_epoch is None:
-            raise ValueError(
-                f"{option} epoch needs a dataset with a record count; this "
-                f"one streams without one, so give the interval in steps or None")
-        return dataset.epoch_steps(window=self.update_batches(dataset))
+        return pass_point(value, dataset, self.update_batches(dataset), name=option)
 
 
 def local_records(directory: str, name: str, kind: str) -> str:

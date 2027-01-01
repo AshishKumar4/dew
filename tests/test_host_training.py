@@ -637,3 +637,35 @@ def test_a_streamed_step_one_process_cannot_compile_leaves_every_process_on_the_
     assert [report["priced"] for report in reports] == [1, 1], reports
     assert [report["streams"] for report in reports] == [False, False], reports
     assert [report["choice"]["fits"] for report in reports] == [False, False], reports
+
+
+@pytest.mark.parametrize("gated", [False, True], ids=["host-counted", "device-gated"])
+def test_a_layouts_price_counts_its_commit_as_often_as_the_step_runs_it(gated):
+    """A device plan is priced a loader batch at a time: its microbatch's program each of its two splits, and
+    its commit's once an update of four batches where the host counts the window, as the run calls them, or
+    once a split where the devices gate it; the fields its commit moves over the host link go as often."""
+    import types
+
+    from dew.telemetry.instrumentation import step_flops
+    from dew.training import streaming
+    from dew.training.transaction import Committed
+
+    def squared(width: int, last=None) -> jax.stages.Compiled:
+        def run(x):
+            return x @ x, x, x, x, x, last if last is None else Committed(
+                **{field.name: x[0, 0] > 0 if field.name == "admitted" else None
+                   for field in dataclasses.fields(Committed)})
+        return jax.jit(run).lower(jnp.ones((width, width), jnp.float32)).compile()
+
+    micro, commit = squared(8, last=True if gated else None), squared(16)
+    plan = types.SimpleNamespace(executable=micro, split=2, prepare=None,
+                                 commit=types.SimpleNamespace(executable=commit))
+    step, update = step_flops(micro).hardware, step_flops(commit).hardware
+    assert update == 8 * step > 0
+    commits = 2 if gated else 1 / 4
+    price, alone = (streaming.priced(plan, jnp.float32, 4, moved) for moved in (1 << 20, 0))
+    assert price.compute == pytest.approx(alone.compute)
+    whole = streaming.priced(types.SimpleNamespace(executable=micro, split=1, prepare=None, commit=None),
+                             jnp.float32, 1, 1 << 20)
+    assert price.compute == pytest.approx((2 * step + commits * update) / step * whole.compute)
+    assert price.host == pytest.approx(commits * whole.host) and alone.host == 0

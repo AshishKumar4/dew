@@ -6,14 +6,17 @@ import functools
 from pathlib import Path
 from typing import Any
 
+import jax
 import numpy as np
 
 from dew import registry
+from dew._records import scoped
 from dew.config import ObjectiveConfig, TrainerConfig
 from dew.config.world_model import TokenizerConfig, WorldModelRunConfig
 from dew.data import Files, Memory
 from dew.data.pipeline import Pipeline
 from dew.data.sinks import export
+from dew.inputs.condition import SOURCE_SHAPES
 from dew.optim import Adam, OptimConfig
 from dew.registry import ModelConfig
 
@@ -74,3 +77,31 @@ def test_a_dynamics_stage_over_labeled_clips_derives_its_action_width_from_them(
     tokenizer_run(tmp_path, clips).prepare().train("tokenizer")
     state = dynamics_run(tmp_path, clips, tmp_path / "tokenizer").prepare().train("labeled")
     assert state.variables["params"]["action_projection"]["kernel"].shape == (2, DYNAMICS["width"])
+
+
+def test_a_dynamics_run_resumes_over_the_tokenizer_step_it_started_over(tmp_path):
+    """The same dynamics command run again, its tokenizer's run trained on since, resumes over the step it
+    recorded, and a build ahead of it reads that step's shapes and none of its weights."""
+    clips = stored(tmp_path / "clips")
+
+    def tokenizer(steps):
+        run = tokenizer_run(tmp_path, clips)
+        return dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, steps=steps))
+
+    def dynamics(steps):
+        return dynamics_run(tmp_path, clips, tmp_path / "tokenizer", trainer=dataclasses.replace(
+            trainer(tmp_path, steps, 1), name="dynamics"))
+
+    tokenizer(TOKENIZER_STEPS).prepare().train("tokenizer")
+    dynamics(1).prepare().train("dynamics")
+    tokenizer(TOKENIZER_STEPS + 2).prepare().train("tokenizer")
+    resumed = dynamics(2).prepare()
+    assert resumed.run.tokenizer == TokenizerConfig(str(tmp_path / "tokenizer"), TOKENIZER_STEPS)
+    assert int(resumed.train("dynamics").step) == 2
+
+    with scoped(SOURCE_SHAPES, value=True):
+        ahead = dynamics(2).prepare().objective.held_variables()
+    assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(ahead))
+    read = resumed.objective.held_variables()
+    assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), ahead) == jax.tree.map(
+        lambda leaf: (leaf.shape, leaf.dtype), read)

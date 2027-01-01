@@ -567,21 +567,31 @@ def native_release(source: str | Path) -> bool:
     return Path(source).is_dir() and released_model(epath.Path(source))
 
 
+def release_snapshot(repo: str, metadata: Path, *, weights: bool = True) -> Path:
+    """The run or native release the Hub repository `repo` holds, whole at the commit of its snapshot
+    `metadata` (`sources.snapshot(weights=False)`), or without `weights` every file but its tensors', whose
+    headers a load of their shapes reads on the Hub (`ReleasedRun.hub`)."""
+    from huggingface_hub import constants, snapshot_download
+
+    return Path(snapshot_download(repo, revision=metadata.name, local_files_only=constants.HF_HUB_OFFLINE,
+                                  ignore_patterns=None if weights else ["*.safetensors"]))
+
+
 def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *, mesh: MeshSpec | Mesh | None,
                                       layout: Layout | None, dtype: DTypeLike | None,
                                       param_dtype: DTypeLike | Literal["auto"] | None, on_host: bool,
                                       weights: bool, max_seq_len: int | None,
-                                      building: Mapping[str, object]) -> Loaded:
-    """The native release in `source` as the `kind` of source a run starts from: its run's step
-    (`dew.inference.models.ReleasedRun`) as the bundle its record names (`saved_source`; a model in its native
-    layout where no family's writes it, row 4785), placed on
-    `mesh` under `layout`, or on the host (`on_host`), every tree of it, computing in `dtype` and stored in
-    `param_dtype` ("auto": as the release stores it), its weights read where `weights` asks, else their
-    shapes alone from the files' headers (`ReleasedRun.shapes`). The load's `max_seq_len` is the cache the
-    model is reloaded at, as every task sizes it (`dew.inference.tasks.cache_sized`: a learned position
-    table keeps its rows). A load option that builds a family's model another way (`building`, set where
-    neither None nor False, a 0 among them) is refused, as the release builds the model its run recorded,
-    and so is a bundle of another kind than `kind`."""
+                                      building: Mapping[str, object], hub: str = "") -> Loaded:
+    """The native release in `source`, of the Hub repository `hub` where it is one's snapshot, as the `kind`
+    of source a run starts from: its run's step (`dew.inference.models.ReleasedRun`) as the
+    bundle its record names (`saved_source`; a model in its native layout where no family's writes it, row
+    4785), placed on `mesh` under `layout`, or on the host (`on_host`), every tree of it, computing in `dtype`
+    and stored in `param_dtype` ("auto": as the release stores it), its weights read where `weights` asks,
+    else their shapes alone from the files' headers (`ReleasedRun.shapes`). The load's `max_seq_len` is the
+    cache the model is reloaded at, as every task sizes it (`dew.inference.tasks.cache_sized`: a learned
+    position table keeps its rows). A load option that builds a family's model another way (`building`, set
+    where neither None nor False, a 0 among them) is refused, as the release builds the model its run
+    recorded, and so is a bundle of another kind than `kind`."""
     from dataclasses import replace
 
     from dew.inference.models import ReleasedRun
@@ -590,7 +600,7 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
     if given:
         raise ValueError(f"{source} is a run's native release, which builds the model its run recorded; "
                          f"load it without {', '.join(given)}")
-    run = replace(ReleasedRun.of(str(source)), shapes=not weights)
+    run = replace(ReleasedRun.of(str(source)), shapes=not weights, hub=hub)
     # On the host, read into host arrays from storage, so no accelerator holds the weights on the way.
     return saved_source(run, kind, source, "load", dtype=dtype, max_seq_len=max_seq_len).loaded(
         run, ema=None, mesh=mesh, layout=layout, dtype=dtype,

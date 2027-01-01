@@ -1,13 +1,15 @@
 """How long a run trains and what ends it early: its one budget, in steps, epochs, examples or tokens
 (`Horizon`, `run_steps`), the stop policies `Trainer.fit` takes beside it (`Plateau`, `Pause`), and
-its cadences resolved against it (`every_step`)."""
+its cadences resolved against it (`pass_point`, `every_step`)."""
 
 from __future__ import annotations
 
 import dataclasses
 import datetime
+import logging
 import math
 import types
+from collections.abc import Iterable
 from typing import Annotated, Literal
 
 import tyro
@@ -17,6 +19,22 @@ from dew.data.dataset import Loader
 from dew.objectives.base import Metric, TrainingScalar
 from dew.scores import Summary
 from dew.training.cadence import AtSteps, Cadence, Counted, parse_step_list
+
+_log = logging.getLogger(__name__)
+
+EPOCH = "epoch"
+"""A validation or checkpoint cadence at each pass's end, which a run whose data counts no pass refuses."""
+
+PASSES = "passes"
+"""The default validation and checkpoint cadence of a configured run: at each pass's end where the run counts
+its data's passes (as `epoch`), otherwise once, at the run's end (`pass_point`), which records and logs what
+it became (docs/design/training.md, cadences)."""
+
+EVAL_AT_CHECKPOINT = "checkpoint"
+"""The validation cadence that scores at each checkpoint (`run.checkpoint_due`, row 18907)."""
+
+_AT_END = "100%"
+"""What `PASSES` resolves to where the data counts no pass: the run's end, a share of its planned length."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -116,6 +134,34 @@ class Plateau:
     def __post_init__(self):
         if self.evals < 1 or self.min_delta < 0 or not math.isfinite(self.min_delta):
             raise ValueError("Plateau needs evals >= 1 and min_delta >= 0")
+
+
+def reads_passes(cadences: Iterable[object]) -> bool:
+    """Whether one of a run's `cadences`, its evaluations', its checkpoints' or a split's, falls at a pass of
+    its data (`EPOCH`, `PASSES`), which a run bounded otherwise than in epochs or examples then counts
+    (`dew.data.compile`'s `count_passes`); a run whose cadences read none compiles its data without them."""
+    return any(isinstance(every, str) and every in (EPOCH, PASSES) for every in cadences)
+
+
+def pass_point[Every](value: Every, loader: Loader, accumulation: int, *,
+                      name: str) -> Every | int | str | Counted:
+    """`value`, a cadence, with a pass of `loader` as the run counts it: the steps of one, whole updates of
+    `accumulation` each, or the source examples one holds where its read has no record count and states them
+    (`Loader.pass_examples`). Where the run counts none, `PASSES` is the run's end, which is logged, and
+    `EPOCH` is refused by `name`. Any other cadence is as given."""
+    if not reads_passes((value,)):
+        return value
+    if loader.steps_per_epoch is not None:
+        return loader.epoch_steps(window=accumulation)
+    if loader.pass_examples:
+        return Counted(loader.pass_examples, "examples")
+    if value == PASSES:
+        _log.info("%s passes: the run counts none of its data's passes (its read has no record count "
+                  "and states no pass of its source examples), so it runs at the run's end (%s)", name,
+                  _AT_END)
+        return _AT_END
+    raise ValueError(f"{name} epoch needs a dataset with a record count; this one streams without one, so "
+                     "give the interval in steps or None")
 
 
 def every_step(value: Cadence | str, steps: int | None, tokens: int | None, accumulation: int, *,

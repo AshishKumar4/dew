@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import itertools
 import logging
-from collections.abc import Iterator, Mapping
+import operator
+from collections.abc import Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
@@ -35,7 +37,7 @@ from dew.distributed.placement import Layout, Overfull, device_bytes, placed_sha
 from dew.mesh import LayoutRefused
 from dew.nn.kernels.generation import gpu_target
 from dew.nn.protocols import ComputesIn, computes_in
-from dew.telemetry.instrumentation import step_flops
+from dew.telemetry.instrumentation import StepFlops, step_flops
 from dew.training._fit import Start, handed, staged
 from dew.training.diloco import DILOCO_ON_HOST
 from dew.training.distributed import marked, microbatch_shapes
@@ -52,7 +54,8 @@ from dew.training.memory import (
     streamed_price,
 )
 from dew.training.model_flops import model_batch
-from dew.training.planning import PlanRefused, Rung
+from dew.training.planning import Planned, PlanRefused, Rung
+from dew.training.repricing import scheduled
 from dew.training.transaction import COMMIT_FIELDS, loss_arguments
 
 _log = logging.getLogger(__name__)
@@ -164,32 +167,32 @@ def frozen_loops(trainer, variables) -> str | None:
     return next((reason for reason in reasons if reason is not None), None)
 
 
-def _inventory_flops(inventory, split: int):
-    """Total logical-step FLOPs across a plan's role inventory (`step` x `split`, `prepare`/`commit` once;
-    rows 19022, 19026); None if any role's FLOPs are unknown."""
-    total = None
-    for role, executable in inventory:
-        role_flops = step_flops(executable)
-        if role_flops is None:
-            return None
-        weighted = split * role_flops if role == "step" else role_flops
-        total = weighted if total is None else total + weighted
-    return total
+def _batch_flops(calls: Sequence[tuple[jax.stages.Compiled, float]]) -> StepFlops | None:
+    """The FLOPs a step's loader batch runs: each of its programs' at the calls the batch makes of it
+    (`repricing.scheduled`; rows 19022, 19026); None where any program's are unknown."""
+    each = [(step_flops(program), count) for program, count in calls]
+    if any(flops is None for flops, _ in each):
+        return None
+    return functools.reduce(operator.add, [count * flops for flops, count in each if flops is not None])
 
 
-def priced(plan, dtype, moved: int = 0) -> StepPrice:
-    """The step of the device plan `plan` (`StepCompiler.planned_unplaced`'s), priced (`device_price`)
-    across its role inventory (`step` x `split`, `prepare`/`commit` once; row 19026); where its layout keeps
-    some of the commit's fields in the host's memory (`_spilled_taken`), their `moved` bytes fetched and
-    written back over the host link once a step, as it commits, past its backward (`StepPrice.host`)."""
-    flops = _inventory_flops(plan.inventory(sampled=False), plan.split)
+def priced(plan: Planned, dtype, accumulation: int, moved: int = 0) -> StepPrice:
+    """The step of the device plan `plan` (`StepCompiler.planned_unplaced`'s), a loader batch's, priced
+    (`device_price`) at the calls its dispatch makes of its programs, its commit's once an update of
+    `accumulation` batches (`repricing.scheduled`; row 19026); where its layout keeps some of the commit's
+    fields in the host's memory (`_spilled_taken`), their `moved` bytes fetched and written back over the
+    host link as often as the step commits, past its backward (`StepPrice.host`)."""
+    prepare, commit = (None if companion is None else companion.executable
+                       for companion in (plan.prepare, plan.commit))
+    calls = scheduled(plan.executable, plan.split, accumulation, prepare, commit)
     target = gpu_target()
-    price = device_price(flops, target, dtype)
+    price = device_price(_batch_flops(calls), target, dtype)
     if not moved:
         return price
     rate = target.host_link_rate
     assert rate is not None, "a plan is priced against the streamed step where its part states its links"
-    return dataclasses.replace(price, host=2 * moved / rate)
+    commits = next((count for program, count in calls if program is commit), 1.0)
+    return dataclasses.replace(price, host=commits * 2 * moved / rate)
 
 
 def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: float
@@ -273,11 +276,8 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     banks = device_bytes(banked, devices, memory="pinned_host")
     averaged = max(ema[device] + banks[device] for device in devices)
     try:
-        role_inventory = (
-            (("step", compiled), ("prepare", prepare_exe))
-            if prepare_exe is not None else (("step", compiled),)
-        )
-        flops = _inventory_flops(role_inventory, split)
+        flops = _batch_flops([(compiled, float(split)),
+                              *([(prepare_exe, 1.0)] if prepare_exe is not None else [])])
         price = streamed_price(flops, gpu_target(), dtype,
                                split * parameters, update, read_once=split * averaged)
     except Unpriced:
@@ -559,7 +559,7 @@ def _streamed_taken(trainer, run, known, start: Start | None, active, rung: Rung
         # would: a plan priced not at all (its dtype rated by no datasheet) is the run's whatever the
         # streamed step would compile to, so no streamed start is made, traced or measured for it.
         try:
-            device = priced(plan, compute_dtype(trainer, start), spill.moved)
+            device = priced(plan, compute_dtype(trainer, start), trainer.accumulation, spill.moved)
         except Unpriced as rated:
             unpriced = str(rated)
         kept = broadcast_from_process_zero(
@@ -589,8 +589,9 @@ def _streamed_taken(trainer, run, known, start: Start | None, active, rung: Rung
         # priced no dearer than that update is the run's whatever the streamed step compiles to, so it
         # compiles nothing, not the whole host program for a device plan priced under the update. Every
         # process decides as the first does, as each takes the plan it chooses.
+        # The host updates once an update's batches, as the devices' plan commits (`priced`).
         update = host_update_seconds(host_updated(laid, companion_mesh(trainer.device_mesh)),
-                                     host_memory_rate())
+                                     host_memory_rate()) / trainer.accumulation
         kept = None if device is None or device.seconds > update else (
             f"the device plan's step is priced no dearer than the streamed step's update on the host alone "
             f"({update:.3g} s)")

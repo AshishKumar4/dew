@@ -173,13 +173,15 @@ def placed_abstract(mesh: Mesh, batch: Batch, *, whole: bool = False) -> Batch:
     device, host = split_fields(batch)
     if host:
         return with_host(placed_abstract(mesh, device, whole=whole), host)
-    batch = filled_validity(batch) if jax.process_count() > 1 and not whole else batch
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), jnp.result_type(leaf)), batch)
+    # The validity a pool's share is placed with (`shard_batch`), its shape alone.
+    shapes = filled_validity(shapes) if jax.process_count() > 1 and not whole else shapes
     placed = (lambda shape: shape) if whole else _placed_rows(mesh)
 
-    def shape(leaf, sharding: NamedSharding) -> jax.ShapeDtypeStruct:
-        return jax.ShapeDtypeStruct(placed(np.shape(leaf)), jnp.result_type(leaf), sharding=sharding)
+    def shape(leaf: jax.ShapeDtypeStruct, sharding: NamedSharding) -> jax.ShapeDtypeStruct:
+        return jax.ShapeDtypeStruct(placed(leaf.shape), leaf.dtype, sharding=sharding)
 
-    return jax.tree.map(shape, batch, batch_shardings(mesh, batch))
+    return jax.tree.map(shape, shapes, batch_shardings(mesh, shapes))
 
 
 type Reads = Callable[[Batch, Signature], tuple[bool, ...] | None]

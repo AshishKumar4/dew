@@ -660,3 +660,50 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
             held_split({plane: getattr(flatten_dict(hosted.variables)[table], plane)}, (plane,), 170,
                        np.asarray(getattr(codes, plane)))
             np.testing.assert_array_equal(getattr(trimmed, plane), getattr(codes, plane))
+
+
+def test_a_source_loads_with_its_token_table_in_host_memory():
+    """`Layout.host_parameters` names a source's token table, which its layers read by its rows: the load
+    places it in pinned host memory and every other weight where a layout naming none does, and the task
+    draws the same. A layer's own weights, which nothing in a loaded model fetches, are refused before any
+    weight moves."""
+    from dew.inference.loading import pipeline
+
+    source = Path(__file__).parent / "fixtures" / "hf" / "llama-tiny"
+    prompt = [[1, 2, 3, 4]]
+
+    def served(*hosted: str):
+        task = pipeline(str(source), mesh=MeshSpec(), dtype="float32",
+                        layout=dataclasses.replace(DEVICE, host_parameters=hosted))
+        kinds = {jax.tree_util.keystr(path): leaf.sharding.memory_kind
+                 for path, leaf in jax.tree_util.tree_leaves_with_path(task.variables)}
+        return kinds, np.asarray(task(prompt, max_new_tokens=4, key=0).tokens)
+
+    resident, drawn = served()
+    (table,) = [path for path in resident if "embed" in path]
+    name = "/".join(part.strip("[]'") for part in table.split("']['"))
+    hosted, mine = served(name)
+    assert hosted == {**resident, table: "pinned_host"} and set(resident.values()) == {"device"}
+    np.testing.assert_array_equal(mine, drawn)
+    with pytest.raises(ValueError):
+        served("params/layers_*")
+
+
+def test_a_sources_options_state_the_dtype_its_task_stores_it_in():
+    """`pipeline(source, options=SourceOptions(param_dtype=...))` stores the source's parameters in the dtype
+    its options state, as a run's `--source.param-dtype` does and as `param_dtype` itself; the two stated
+    apart are refused."""
+    from dew.config import SourceOptions
+    from dew.inference.loading import pipeline
+
+    source = str(Path(__file__).parent / "fixtures" / "hf" / "llama-tiny")
+    options = SourceOptions(param_dtype="bfloat16")
+
+    def stored(**asked) -> set:
+        return {leaf.dtype for leaf in jax.tree.leaves(pipeline(source, dtype="float32", **asked).variables[
+            "params"])}
+
+    assert stored(options=options) == stored(param_dtype=jnp.bfloat16) == {jnp.dtype(jnp.bfloat16)}
+    assert stored() != stored(options=options)
+    with pytest.raises(ValueError):
+        stored(options=options, param_dtype="float32")

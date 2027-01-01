@@ -109,7 +109,7 @@ from dew.telemetry.hlo import modules_held
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory
 from dew.training.memory import unlimited
 from dew.training.profiling import pgle_runs
-from dew.training.targets import AheadTarget
+from dew.training.targets import ROLLOUT_AHEAD, AheadTarget
 
 if TYPE_CHECKING:
     from jaxlib._jax import Traceback
@@ -1470,8 +1470,7 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
     persistent cache its run's startup reads (`prepare_host_step`): many programs, saved to no file
     (row 8380: the configured run reached none of them)."""
     if trainer.rollout is not None:
-        raise ValueError("compile_ahead lowers the step over the loader's batches; this run's step reads "
-                         "its rollout's, which it makes only as it trains")
+        raise ValueError(ROLLOUT_AHEAD)
     if (target.path is None or target.phases) and target.topology is None and ":" not in target.generation:
         # A canonical target keys another entry than a host's run (`host_gpus`): no run reads it.
         raise ValueError(f"steps compiled ahead for {target.generation} GPUs into the persistent cache are "

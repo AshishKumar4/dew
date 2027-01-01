@@ -23,9 +23,10 @@ from test_decision_packing import LABELS, SEVERITY, SPECIALS, TEAM, TOKENIZER, U
 from dew.checkpoints import Checkpoints
 from dew.decision import Choice, ConfidenceExit, Decide, Example
 from dew.decision.head import LabelReadout
+from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import AnswerCue, Instructions, OptionLines, SegmentLayout, State, Text, Values
 from dew.decision.objective import DecisionObjective
-from dew.decision.task import Budget
+from dew.decision.task import Budget, whole_blocks_of
 from dew.inference import ScoringServer
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
@@ -250,6 +251,19 @@ def _mover(**fields):
 def _drawn(seed: int, **fields):
     """`_hybrid`'s weights moved off their initialization, where its reads of earlier passes add nothing."""
     return _mover(**fields)(jax.random.key(seed))
+
+
+def test_an_image_rows_grid_states_its_whole_row_block_as_a_packed_window_does():
+    """A row collated alone, as a request with images is scored, states that its one block is the whole row
+    where its layout splits it so, which its backbone reads by the non-causal attention a packed window
+    takes; a layout of two blocks a row states none."""
+    whole = dataclasses.replace(ASKED, split="whole")
+    for layout in (whole, ASKED):
+        rows = layout.rows(TOKENIZER, SPECIALS, TICKET, {"team": TEAM})
+        inputs = DecisionInputs.collate(rows, SPECIALS.pad, whole_blocks=whole_blocks_of(layout))
+        assert inputs.blocks is not None and inputs.whole_blocks == (layout is whole)
+        real = np.asarray(inputs.blocks)[np.asarray(inputs.valid)]
+        assert (len(np.unique(real)) == 1) == (layout is whole)
 
 
 def _numbers(responses) -> list[list[float]]:

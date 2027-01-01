@@ -14,13 +14,15 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import types
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, Self
 
 import numpy as np
 
 from dew._files import write_atomically
+from dew._records import JSON
 from dew.telemetry.records import TrialFinished, tracker_json
 
 type Choice = None | bool | int | float | str
@@ -101,23 +103,52 @@ def _recorded(space: Space) -> dict[str, list[Choice]]:
     return {field: list(values) for field, values in space.items()}
 
 
-def read_ledger(path: Path, space: Space) -> list[TrialFinished]:
-    """Read the ledger's finished trials, refusing a ledger of another space."""
-    if not path.exists():
-        return []
-    ledger = json.loads(path.read_text())
-    if ledger['space'] != _recorded(space):
-        raise ValueError(f'{path} holds a sweep over {sorted(ledger["space"])}, not this space; '
-                         f'a resumed sweep continues the space it started')
-    return [TrialFinished.read(row) for row in ledger['trials']]
+def _searched(search: Search) -> dict[str, JSON]:
+    """The search as the ledger names it: its class, or the function it is, and what it was given where it is
+    a dataclass (`RandomSearch`'s seed)."""
+    kind = search if isinstance(search, types.FunctionType) else type(search)
+    given = tracker_json(search) if dataclasses.is_dataclass(search) else {}
+    return {"class": f"{kind.__module__}:{kind.__qualname__}", "fields": given}
 
 
-def write_ledger(path: Path, space: Space, trials: Sequence[TrialFinished]) -> None:
-    """Replace the ledger with `trials`, whole, so an interrupt cannot leave
-    half a ledger behind."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_atomically(path, json.dumps({'space': _recorded(space),
-                                       'trials': [tracker_json(trial) for trial in trials]}, indent=2))
+@dataclasses.dataclass(frozen=True)
+class Ledger:
+    """A sweep's record at `path`: the `space` it searches, its fields in the order its trials were drawn in,
+    how it searches it, and the trials finished."""
+
+    path: Path
+    space: Space
+    search: dict[str, JSON]
+    trials: tuple[TrialFinished, ...] = ()
+
+    @classmethod
+    def opened(cls, path: Path, space: Space, search: Search) -> Self:
+        """The sweep `path` holds, or a new one over `space` by `search`. A held sweep goes on over the space
+        as it started it, in its own order of fields: a grid's point is its place in that order, so another
+        order would train one point twice and miss another. One of another space or another search is
+        refused; a ledger written before ledgers named their search goes on by the one given, which its next
+        trial records."""
+        held = cls(path, _recorded(space), _searched(search))
+        if not path.exists():
+            return held
+        ledger = json.loads(path.read_text())
+        if ledger["space"] != held.space:
+            raise ValueError(f"{path} holds a sweep over {sorted(ledger['space'])}, not this space; "
+                             "a resumed sweep continues the space it started")
+        if ledger.get("search", held.search) != held.search:
+            raise ValueError(f"{path} holds a sweep drawn by {ledger['search']}, not by {held.search}; a "
+                             "resumed sweep continues the search it started")
+        return dataclasses.replace(held, space=ledger["space"],
+                                   trials=tuple(TrialFinished.read(row) for row in ledger["trials"]))
+
+    def finished(self, trial: TrialFinished) -> Self:
+        """This ledger with `trial`, written whole, so an interrupt cannot leave half of it behind."""
+        ledger = dataclasses.replace(self, trials=(*self.trials, trial))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomically(self.path, json.dumps({
+            "space": ledger.space, "search": self.search,
+            "trials": [tracker_json(each) for each in ledger.trials]}, indent=2))
+        return ledger
 
 
 __all__ = ["Choice", "GridSearch", "OptunaSearch", "Point", "RandomSearch", "Search", "Space"]

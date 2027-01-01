@@ -210,3 +210,38 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
         assert loaded.trainer.eval_every == AtSteps((2, 4), None), (earlier, accumulation)
         loaded.save(str(tmp_path / f"again-{index}"))
         assert RunConfig.load(str(tmp_path / f"again-{index}")).trainer.eval_every == AtSteps((2, 4), None)
+
+
+def test_a_resumed_sweep_goes_on_by_the_search_and_the_order_it_started(tmp_path):
+    """A sweep run again with its space's fields in another order trains each of the grid's points once, as
+    the sweep nobody stopped does; another search, or the same one from another seed, is refused. A ledger
+    written before ledgers named their search goes on."""
+    import json
+
+    from recording import RecordingTracker
+
+    from dew.config import TrainerConfig
+    from dew.config.sweep import GridSearch, RandomSearch
+
+    run = RunConfig(trainer=TrainerConfig(name="swept", checkpoint_dir=str(tmp_path)))
+    space = {"optim.lr": [0.01, 0.003], "trainer.steps": [1, 2, 3]}
+    other = dict(reversed(space.items()))
+
+    def swept(name, space, trials, search):
+        return [trial.overrides for trial in run.sweep(
+            space, train=lambda config: config.optim.lr * config.trainer.steps, trials=trials,
+            ledger=tmp_path / name, tracker=RecordingTracker(), search=search)]
+
+    whole = swept("whole.json", space, 6, GridSearch())
+    assert len({tuple(sorted(point.items())) for point in whole}) == 6
+    assert swept("stopped.json", space, 2, GridSearch()) == whole[:2]
+    assert swept("stopped.json", other, 6, GridSearch()) == whole
+
+    swept("drawn.json", space, 1, RandomSearch(1))
+    for search in (GridSearch(), RandomSearch(2)):
+        with pytest.raises(ValueError):
+            swept("drawn.json", space, 2, search)
+    older = json.loads((tmp_path / "drawn.json").read_text())
+    del older["search"]
+    (tmp_path / "older.json").write_text(json.dumps(older))
+    assert swept("older.json", space, 3, RandomSearch(1)) == swept("drawn.json", space, 3, RandomSearch(1))

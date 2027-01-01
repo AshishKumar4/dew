@@ -1479,9 +1479,9 @@ class StepPrice:
     the link's rate (`GpuTarget.host_link_rate`); `host`, its update's bytes over the host's memory, the
     optimizer's on the host. The overlap rule: a streamed step fetches each layer's rows while it computes
     the last, forward and backward alike, so its link costs only what it runs past the compute; the update
-    runs after the backward, beside nothing (`seconds`); `bounded`, the work its data decides, at the most it
-    may take (`device_price`), which no rank reads. Datasheet peaks, both sides alike: what ranks the two
-    plans, not what either takes."""
+    runs after the backward, beside nothing, once an update, each loader batch its share (`seconds`);
+    `bounded`, the work its data decides, at the most it may take (`device_price`), which no rank reads.
+    Datasheet peaks, both sides alike: what ranks the two plans, not what either takes."""
 
     compute: float
     link: float = 0.0

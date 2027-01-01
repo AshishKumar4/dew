@@ -96,6 +96,7 @@ from dew.interop.saved_sources import (
     of_kind,
     pinned_run,
     pipeline_of_run,
+    release_snapshot,
     released_source,
     saved_source,
 )
@@ -599,15 +600,16 @@ class Pretrained(decoders.ReleaseRecord):
         name_or_dir, trust_remote_code = released_source(
             name_or_dir, trust_remote_code, step=step, ema=ema, mesh=mesh, layout=layout,
             kind=cls if fallback is None else None)  # The transformers forward runs it as another kind.
+        native = functools.partial(
+            native_source, cls, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype,
+            on_host=on_host, weights=weights, max_seq_len=max_seq_len)
+        building = {"subfolder": subfolder, "gguf_file": gguf_file, "single_file": single_file,
+                    "dduf_file": dduf_file, "fallback": fallback, "text_only": text_only,
+                    "modeling_overrides": modeling_overrides or None, "prediction_depths": prediction_depths,
+                    "dex": dex, "precision": precision, "packed_weights": packed_weights,
+                    "unrounded_inputs": unrounded_inputs}
         if native_release(name_or_dir):
-            return native_source(cls, name_or_dir, mesh=mesh, layout=layout, dtype=dtype,
-                                 param_dtype=param_dtype, on_host=on_host, weights=weights,
-                                 max_seq_len=max_seq_len, building={
-                "revision": revision, "subfolder": subfolder, "gguf_file": gguf_file,
-                "single_file": single_file, "dduf_file": dduf_file, "fallback": fallback,
-                "text_only": text_only, "modeling_overrides": modeling_overrides or None,
-                "prediction_depths": prediction_depths, "dex": dex, "precision": precision,
-                "packed_weights": packed_weights, "unrounded_inputs": unrounded_inputs})
+            return native(name_or_dir, building={"revision": revision, **building})
         selected = _selected_payload(fallback, gguf_file=gguf_file, single_file=single_file,
                                      dduf_file=dduf_file)
         streaming, placed = _placement(mesh, layout, on_host=on_host, weights=weights)
@@ -616,6 +618,10 @@ class Pretrained(decoders.ReleaseRecord):
         directory, reference, composite = _source_metadata(
             sources.SourceReference(str(name_or_dir), revision, subfolder, remote_code=trust_remote_code),
             selected, fallback, modeling_overrides)
+        if native_release(directory):
+            # A run's native release on the Hub, at the commit its metadata resolved.
+            return native(release_snapshot(str(name_or_dir), directory, weights=weights), building=building,
+                          hub=str(name_or_dir))
         loading = load_settings(reference.directory(directory), numerics, dtype, param_dtype, max_seq_len)
         options = _Options(loading.dtype, loading.param_dtype, placed, streaming=streaming or not weights,
                            weights=weights, max_seq_len=loading.max_seq_len, overrides=modeling_overrides,
