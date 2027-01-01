@@ -435,19 +435,18 @@ def fresh_confirmed(checkpoints: Checkpoints) -> None:
 
 
 def held_already(checkpoints: Checkpoints, store: ocp.CheckpointManager, step: int, save: str | None,
-                 items: Collection[str]) -> bool:
+                 payloads: Collection[str]) -> bool:
     """Whether a save of `step` under generation `save` (`Checkpoints.save`'s) has landed already: its store
-    lists the step, as Orbax's refusal of a step it holds reads it, under that generation, every one of
-    `items` among the step's, as every process agrees, the read its storage's (`Checkpoints._storage`). So a
-    resume's local copy, chosen as the persistent tier's listing failed, is one save with the persistent
-    write the store lists once it recovers, which the run's end, rolled back to the step, saves again (row
-    21840: written again, Orbax refused it, `force` or not)."""
+    lists the step, as Orbax's refusal of a step it holds reads it, under that generation, every one of the
+    `payloads` it writes among the step's, as every process agrees, the read its storage's
+    (`Checkpoints._storage`). So a resume's local copy, chosen as the persistent tier's listing failed, is one
+    save with the persistent write the store lists once it recovers, which the run's end, rolled back to the
+    step, saves again (row 21840: written again, Orbax refused it, `force` or not)."""
     if save is None or step not in store.all_steps():
         return False
     with checkpoints._storage(seam=True):
-        held = agreed_same("a save's generation held", lambda: (
-            checkpoints._custom(step).get("save") == save and set(items) <= checkpoints._roles_held(step)))
-    return held
+        return agreed_same("a save's generation held", lambda: (
+            checkpoints._custom(step).get("save") == save and set(payloads) <= checkpoints._roles_held(step)))
 
 
 def reopened(checkpoints: Checkpoints) -> None:
