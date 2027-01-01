@@ -388,15 +388,15 @@ def shapes(module: types.CodeType) -> list[list]:
 
 HOLDING = frozenset({
     "functools.partial", "functools.cache", "functools.lru_cache", "functools.wraps", "functools.cached_property",
-    "functools.partialmethod", "functools.total_ordering", "operator.itemgetter", "operator.attrgetter",
-    "operator.methodcaller", "builtins.staticmethod", "builtins.classmethod", "builtins.property", "typing.TypeVar",
-    "typing.ParamSpec", "typing.TypeVarTuple", "typing.NewType", "typing.cast", "typing.overload", "typing.final",
-    "typing.runtime_checkable", "dataclasses.field", "enum.auto", "contextlib.contextmanager",
-    "contextlib.asynccontextmanager", "abc.abstractmethod", "types.SimpleNamespace", "jax.jit", "jax.custom_vjp",
-    "jax.custom_jvp", "jax.named_call",
+    "functools.partialmethod", "operator.itemgetter", "operator.attrgetter", "operator.methodcaller",
+    "builtins.staticmethod", "builtins.classmethod", "builtins.property", "typing.TypeVar", "typing.ParamSpec",
+    "typing.TypeVarTuple", "typing.NewType", "typing.cast", "typing.overload", "typing.final", "dataclasses.field",
+    "enum.auto", "contextlib.contextmanager", "contextlib.asynccontextmanager", "abc.abstractmethod",
+    "types.SimpleNamespace", "jax.jit", "jax.custom_vjp", "jax.custom_jvp", "jax.named_call",
 })
-"""The callables whose call as a module is imported holds what it is given and runs none of it: makers, wrappers
-and decorators, whose operands may be any value (`_Purity.pure`)."""
+"""The callables whose call as a module is imported holds what it is given and runs none of it, nor changes it
+(a class decorator that gives its class methods, `total_ordering`, is not one): makers, wrappers and function
+decorators, whose operands may be any value (`_Purity.pure`)."""
 TAKING = frozenset({
     *(f"builtins.{name}" for name in (
         "abs", "all", "any", "bool", "bytes", "chr", "dict", "divmod", "enumerate", "float", "format", "frozenset",
@@ -410,10 +410,6 @@ TAKING = frozenset({
 """The callables whose call as a module is imported makes a value of its operands, iterating, hashing, comparing
 or converting them, which runs the operands' own methods: pure only on inert operands (`_Purity.inert`), built of
 literals, builtins and the module's own inert values alone."""
-PURE_CALLS = HOLDING | TAKING
-"""The callables a binding of a module's top level may call and still bind its name alone (`bindings`); a call to
-any other, a function of the checkout's among them, may register or change what other code reads, and is the top
-level's."""
 
 
 def _loads(node: ast.AST, annotations: bool) -> set[str]:
@@ -668,8 +664,7 @@ def bindings(hollow: ast.Module, held: list[list]) -> tuple[bytes, dict[str, byt
     as format 4 keys it: what importing it does beyond binding names (`followed.TOP`), each name it binds
     (`followed.BIND`) and all of them at once (`followed.BOUND`), and each name its `from` imports take
     (`Digested.imports`). A name is bound alone by an import of it, by a function whose decorators, defaults and
-    evaluated annotations are pure (`PURE_CALLS`), or by an assignment or an alias of a value made of pure calls
-    alone: its unit is the statements binding it and, at every depth, those binding each name they read, in their
+    evaluated annotations are pure (`_Purity`), or by an assignment or an alias of a pure value: its unit is the statements binding it and, at every depth, those binding each name they read, in their
     order in the module (no cycle hashed twice: the set of them, placed), so a name read by no run is no run's
     input, and a name bound again before or after a statement that read it is another unit. The top level holds,
     in their order, the modules each import loads (the first import of each), every other statement (a class, a
