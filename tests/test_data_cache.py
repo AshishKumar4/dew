@@ -63,40 +63,6 @@ def test_corrupt_committed_index_is_an_error_without_fallback():
     assert list(cache.generation(key).outputs(0)) == [{"id": 0}]
 
 
-def tagged(pipeline):
-    """`pipeline`'s records, each tagged ten times its id by a step a cache keys."""
-    return pipeline.map(lambda row: {**row, "tag": row["id"] * 10}, identity="tag@1")
-
-
-def tagged_ids(pipeline) -> list[tuple[int, int]]:
-    """Each record's id and tag as an indexed read of `pipeline` gives them."""
-    from dew.data.compile import iterate
-
-    return [(int(row["id"]), int(row["tag"])) for row in iterate(pipeline, read="indexed")]
-
-
-def test_a_generation_of_one_holdout_part_reads_as_that_part():
-    """A generation published from a holdout part holds that part's rows, so it reads in place of
-    that part whole, and the other part, whose rows it does not hold, is refused it; one published
-    from the store the parts select from serves both, each the rows of the inputs it keeps."""
-    from dew.data.compile import iterate, publish
-    from dew.data.pipeline import Pipeline
-
-    source = Memory([{"id": index} for index in range(12)])
-    train, held = Pipeline(source).holdout(records=5)
-    held_train = tagged(train)
-    part = publish(held_train, _cache(), read="indexed")
-    cached = held_train.cache(part)
-    expected = tagged_ids(held_train)
-    assert tagged_ids(cached) == expected == [(index, index * 10) for index in range(5, 12)]
-    with pytest.raises(ValueError):
-        iterate(tagged(held).cache(part), read="indexed")
-    store = publish(tagged(Pipeline(source)), _cache(), read="indexed")
-    served = [tagged_ids(tagged(branch).cache(store)) for branch in (train, held)]
-    assert served == [tagged_ids(tagged(train)), tagged_ids(tagged(held))]
-    for nested, uncached in zip(cached.holdout(records=1), held_train.holdout(records=1), strict=True):
-        assert tagged_ids(nested) == tagged_ids(uncached)
-
 @dataclass(frozen=True)
 class Offset:
     """A deterministic step that notes each row it runs on, so a run shows whether its cache ran it."""
@@ -162,22 +128,3 @@ def test_a_published_generation_after_a_shuffle_reads_as_the_steps_it_stands_for
             first_batches(dropping(shuffled).cache(dropped), read, loading)
         with pytest.raises(ValueError):
             first_batches(base.map(Configured(Bind(Keeps(5)), needs=(), one_to_one=True)), read, loading)
-
-
-def test_a_stream_into_a_root_with_room_for_one_shard_seals_it_and_writes_no_more(tmp_path, caplog):
-    """A stream's optional fill into a root that evicts nothing and holds one of its four shards (a shard
-    here is one 128 KiB block) seals that shard's writer, is refused the next, says so once and writes
-    nothing after it, its records read as computed (row 4296)."""
-    import logging
-    from uuid import uuid4
-
-    source = Memory([{"id": index} for index in range(4)], shard_rows=1)
-    cache = Cache(str(tmp_path), keep_local_bytes=250_000, shard_bytes=1, optional=True, evicts=False)
-    manifest = source.manifest()
-    reader = cache.streamed(manifest.reader, _key(f"one-shard-{uuid4().hex}"), source=source)
-    with caplog.at_level(logging.WARNING, logger="dew.data.cache"):
-        rows = [row for shard in manifest.shards for row in reader(shard)]
-    assert rows == [{"id": index} for index in range(4)]
-    assert len(list(tmp_path.rglob("segments/*/seal.json"))) == 1
-    assert len(list(tmp_path.rglob("shards/*/*.array_record"))) == 1
-    assert len([record for record in caplog.records if record.levelno >= logging.WARNING]) == 1

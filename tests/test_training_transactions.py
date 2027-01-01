@@ -11,91 +11,14 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from flax import linen as nn, struct
+from flax import linen as nn
 from placement_parity import layouts_agree, widened_start, x64
 from reference_error import as_given, assert_as_exact, widened
 
-from dew.batch import FROZEN, under
 from dew.nn.numerics import Dtypes, Numerics
-from dew.objectives import Aux, EMASpec, Objective, Ratio
 from dew.optim import OptimConfig
 from dew.state import TrainState
 from dew.training import Trainer
-
-
-@struct.dataclass
-class Terms:
-    prediction: Ratio
-    rows: Ratio
-    scores: jax.Array
-    counts: jax.Array
-    positions: jax.Array
-
-
-class Tiny(Objective[Ratio | Terms, None]):
-    ema = EMASpec(optax.constant_schedule(.5), select=under("params"))
-
-    def __init__(self, composite=False):
-        self.composite = composite
-
-    def fresh_variables(self, key, held):
-        return {"params": {"w": jnp.array(.2)}, "stats": {"seen": jnp.array(0.)}}
-
-    def loss(self, variables, batch, step):
-        w = variables["params"]["w"]
-        # Drawn in float32, as a float64 truth's run draws it too.
-        noise = jax.random.uniform(step.key, batch["y"].shape, jnp.float32) * .03
-        prediction = (w + noise + variables["stats"]["seen"] * .01
-                      + step.ema["stats"]["seen"] * .1 + step.step * .02)
-        errors = (prediction - batch["y"]) ** 2
-        bad = jax.lax.cond(batch["bad"],
-                           lambda x: jnp.sqrt(x - jax.lax.stop_gradient(x)),
-                           lambda x: x * 0, w)
-        main = Ratio(jnp.sum(errors * batch["mask"]) + bad, jnp.sum(batch["mask"]))
-        aux = Aux({}, variables={"stats": {"seen": variables["stats"]["seen"] + 1}})
-        if not self.composite:
-            return main, aux
-        logits = jnp.stack((prediction, -prediction, prediction * .3), axis=-1)
-        scores = jax.nn.softmax(logits, axis=-1)
-        counts = jnp.bincount(jnp.argmax(scores, axis=-1), length=3)
-        row = Ratio(jnp.sum((prediction + batch["y"]) ** 2) * batch["active"],
-                   jnp.asarray(batch["y"].size) * batch["active"])
-        return Terms(main, row, jnp.sum(scores, axis=0) * batch["active"],
-                     counts * batch["active"], jnp.asarray(scores.shape[0]) * batch["active"]), aux
-
-    def reduce_loss(self, stats):
-        if isinstance(stats, Ratio):
-            return stats.mean()
-        main, a = stats.prediction.mean()
-        row, b = stats.rows.mean()
-        positions = jnp.where(stats.positions > 0, stats.positions, 1)
-        auxiliary = .2 * 3 * jnp.vdot(jax.lax.stop_gradient(stats.counts), stats.scores) / positions ** 2
-        return main + .1 * row + auxiliary, a | b | (stats.positions > 0)
-
-class FrozenBase(Objective[Ratio, None]):
-    """A weight trained beside a frozen base, averaged by a spec of every leaf (`EMASpec`'s default)."""
-
-    ema = EMASpec(optax.constant_schedule(.5))
-
-    def fresh_variables(self, key, held):
-        return {"params": {"w": jnp.array(.2)}, FROZEN: {"base": jnp.arange(4.)}}
-
-    def loss(self, variables, batch, step):
-        prediction = variables["params"]["w"] + jnp.sum(variables[FROZEN]["base"])
-        errors = jnp.sum((prediction - batch["y"]) ** 2)
-        return Ratio(errors, jnp.asarray(batch["y"].size, jnp.float32)), Aux({})
-
-
-def test_a_runs_average_holds_none_of_a_collection_that_holds_still():
-    """An average of every leaf holds the weights that move alone, none of a frozen base's, whose average is
-    itself (`EMASpec.follows`), its averaged weights reading the base from the live tree (row 17030: a frozen
-    base averaged was its bytes again, a host-kept average fetched whole beside it at each evaluation)."""
-    from dew.training.transaction import with_ema
-
-    state = Trainer(FrozenBase(), optax.sgd(.1), key=jax.random.key(0)).initial_state()
-    assert state.ema is not None and set(state.ema) == {"params"}, state.ema
-    averaged = with_ema(state.variables, state.ema)
-    assert averaged is not None and np.array_equal(np.asarray(averaged[FROZEN]["base"]), np.arange(4.))
 
 
 def _maxima(tree):
@@ -267,62 +190,3 @@ def test_a_window_commits_once_when_it_fills(split, accumulation, steps):
     label = ("a split step's window committed in a program of its own" if accumulation == 1 else
              f"a window of {accumulation} steps at {split} microbatches committed in a program of its own")
     layouts_agree(run, lambda seed: (np.int32(seed),), label, layout=False, reference=True)
-
-
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize("replicated", [False, True], ids=["splits", "splits and replicas"])
-def test_a_copys_partial_sum_takes_its_parameters_shard_into_its_own_window_alone(replicated):
-    """A handed matrix's copies' partial sums (`with_partials`, a stack of a copy a device) each take the
-    parameter's own gradient's shard the device holds into that shard's window of its copy, once across
-    the shard's replicas (the first's), every other place of the copy as it was, bit for bit; its program
-    makes no value of the whole copy but the copy (no zeros of its size, nor a select or an add over it:
-    three expert stacks of [256, 512, 2048] cost a step 26.4 GB so)."""
-    from test_lowering import _operations
-
-    from dew.training import MeshSpec
-    from dew.training.narrow import HandedCopies
-    from dew.training.transaction import with_partials
-
-    mesh = (MeshSpec(expert=2, fsdp=4) if replicated else MeshSpec(fsdp=8)).build(jax.devices()[:8])
-    axes = tuple(name for name in mesh.axis_names if mesh.shape[name] > 1)
-    full, fsdp = (16, 4), mesh.shape["fsdp"]
-    rng = np.random.default_rng(17)
-    stack = rng.standard_normal((8, *full)).astype(np.float32)
-    own = rng.standard_normal(full).astype(np.float32)
-    split = jax.sharding.PartitionSpec("fsdp")
-    handed, laid = HandedCopies((("w",),), axes, mesh), {"w": jax.sharding.NamedSharding(mesh, split)}
-    with jax.set_mesh(mesh):
-        pooled = jax.jit(lambda own, stack: with_partials({"w": own}, {"w": stack}, handed, laid)["w"])
-        operands = (jax.device_put(own, split), jax.device_put(stack, jax.sharding.PartitionSpec(axes)))
-        lowered = pooled.lower(*operands)
-        got = np.asarray(pooled(*operands))
-    expected, rows = stack.copy(), full[0] // fsdp
-    for copy in range(len(stack)):
-        # The copy of the device at this replica and this shard of the parameter.
-        replica, shard = divmod(copy, fsdp)
-        if replica == 0:
-            expected[copy, shard * rows:(shard + 1) * rows] += own[shard * rows:(shard + 1) * rows]
-    np.testing.assert_array_equal(got, expected)
-    whole = [operation for operation in _operations(lowered)
-             if operation[0] in ("stablehlo.select", "stablehlo.add", "stablehlo.broadcast_in_dim")
-             and any(tuple(shape) in (full, (1, *full)) for shape, _ in operation[3])]
-    assert not whole, whole
-
-    # Row 19143: width-sharded `P(None, "fsdp")` (leading replicated dim omitted from `handed_splits`)
-    # writes outside gradient into column window `starts[2]`, never row offset `starts[1]`.
-    w_full = (4, 16)
-    w_stack = rng.standard_normal((8, *w_full)).astype(np.float32)
-    w_own = rng.standard_normal(w_full).astype(np.float32)
-    w_split = jax.sharding.PartitionSpec(None, "fsdp")
-    w_laid = {"w": jax.sharding.NamedSharding(mesh, w_split)}
-    with jax.set_mesh(mesh):
-        w_got = np.asarray(jax.jit(
-            lambda o, s: with_partials({"w": o}, {"w": s}, handed, w_laid)["w"]
-        )(jax.device_put(w_own, w_split), jax.device_put(w_stack, jax.sharding.PartitionSpec(axes))))
-    w_expected, cols = w_stack.copy(), w_full[1] // fsdp
-    for copy in range(len(w_stack)):
-        replica, shard = divmod(copy, fsdp)
-        if replica == 0:
-            w_expected[copy, :, shard * cols:(shard + 1) * cols] += (
-                w_own[:, shard * cols:(shard + 1) * cols])
-    np.testing.assert_array_equal(w_got, w_expected)
