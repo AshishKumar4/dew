@@ -68,11 +68,11 @@ from dew.checkpoints._payloads import RESUME
 from dew.checkpoints._run_record import RUN_FILE, ForeignRun, identified, record_text, run_record
 from dew.checkpoints._step_files import FROZEN_STORE
 from dew.checkpoints._step_records import (
-    DELETED,
+    SET_APART,
     UnsharedDirectory,
     _check_shared,
-    absent,
-    recorded,
+    named_steps,
+    place,
     stands,
     unfinished,
 )
@@ -289,25 +289,23 @@ def agreed_fault(checkpoints: Checkpoints, error: BaseException | None, size: in
 def cleared(directory: str) -> None:
     """The partial writes in `directory` of saves that failed, or whose process was killed, and the steps a
     deletion set aside and did not finish (`set_aside`), removed while no save is in flight, by the process
-    that writes the directory (`unfinished`): each step's, and each frozen collection's a save stores beside
-    them (`FROZEN_STORE`). A directory whose whole name is a step's, a bucket's partial write among them, is
-    Orbax's only where it holds Orbax's record (`recorded`)."""
+    that writes the directory: each step's, and each frozen collection's a save stores beside them
+    (`FROZEN_STORE`)."""
     root = epath.Path(directory)
     if not root.exists():
         # A first local save that found no room to make its directory wrote nothing.
         return
     store = root / FROZEN_STORE
-    # A step is named by its number, a temporary one by its number and Orbax's suffix, one being deleted as
-    # `DELETED` says; no other entry is.
-    steps = [entry for entry in root.iterdir() if DELETED.fullmatch(entry.name)
-             or (entry.name.partition(".")[0].isdigit() and (not entry.name.isdigit() or recorded(entry)))]
-    for entry in [*steps, *(store.iterdir() if store.exists() else ())]:
-        if unfinished(entry):
-            entry.rmtree()
+    # No other entry is the run's to remove.
+    doomed = [entry for entry in root.iterdir() if SET_APART.fullmatch(entry.name)
+              or (entry.name.isdecimal() and place(entry) == "unfinished")]
+    doomed += [entry for entry in (store.iterdir() if store.exists() else ()) if unfinished(entry)]
+    for entry in doomed:
+        entry.rmtree()
 
 
 def set_aside(step: epath.Path) -> epath.Path:
-    """The directory of a committed `step` its owner deletes, renamed in one call (`DELETED`), and where it
+    """The directory of a committed `step` its owner deletes, renamed in one call (`SET_APART`), and where it
     then lies, so what a deletion cut short leaves is never a directory named as a step, and `cleared`
     removes it. A bucket, which renames nothing, has its step deleted where it lies."""
     if is_uri(str(step)):
@@ -482,8 +480,7 @@ def fresh_confirmed(checkpoints: Checkpoints) -> None:
     if not checkpoints._unconfirmed:
         return
     with checkpoints._storage(seam=True):
-        held = agreed_from_process_zero("a fresh run's directory listed",
-                                        lambda: max(checkpoints._named(), default=None))
+        held = agreed_from_process_zero("a fresh run's directory listed", checkpoints._taken)
     if held is not None:
         raise ValueError(f"resume='never' starts a run afresh here, and {checkpoints.directory} holds a step "
                          f"at {held}; give the new run a directory of its own")
@@ -507,10 +504,11 @@ def landed_held(checkpoints: Checkpoints, step: int, save: str | None, payloads:
     path = epath.Path(checkpoints.path(step))
 
     def read() -> str:
-        if stands(path):
-            return "held" if (save is not None and checkpoints._custom(step).get("save") == save
-                              and set(payloads) <= set(checkpoints._payloads(step))) else "taken"
-        return "free" if absent(path) or (recorded(path) and unfinished(path)) else "taken"
+        if (found := place(path)) in ("absent", "unfinished"):
+            return "free"
+        held = (found == "stands" and save is not None and checkpoints._custom(step).get("save") == save
+                and set(payloads) <= set(checkpoints._payloads(step)))
+        return "held" if held else "taken"
 
     with checkpoints._storage(seam=True):
         found = agreed_same("a save's destination read", read)
@@ -823,8 +821,7 @@ def _claimed(checkpoints: Checkpoints, directory: str) -> str | None:
     empty directory as theirs, and wrote their steps into it)."""
     root = epath.Path(directory)
     path = root / RUN_FILE
-    steps = sorted(int(entry.name) for entry in (root.iterdir() if root.exists() else ())
-                   if entry.name.isdigit() and not unfinished(entry))
+    steps = [step for step in named_steps(directory) if place(root / str(step)) != "unfinished"]
     if steps and not path.exists():
         return f"holds the checkpoints of steps {steps}, which no run's record owns"
     root.mkdir(parents=True, exist_ok=True)

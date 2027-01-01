@@ -205,6 +205,8 @@ from dew.checkpoints._step_records import (
     any_step,
     counted_processes,
     gather_positions,
+    named_steps,
+    place,
     position_table,
     read_position,
     saved_metrics,
@@ -832,8 +834,7 @@ class Checkpoints:
         that trains (an evaluation worker) reads as the run saves, a save in flight listed once it
         commits. `kept` is this process's own view, its retained steps and their metadata."""
         # Nothing here opens the store or reads what this process cached of it.
-        return sorted(found.step for found in ocp.step.standard_name_format().find_all(self.directory)
-                      if stands(epath.Path(self.path(found.step))))
+        return [step for step in named_steps(self.directory) if stands(epath.Path(self.path(step)))]
 
     def kept(self, *, opened: bool = True) -> list[Kept]:
         """Return the committed retained steps, oldest first; their immutable metadata is cached. The steps
@@ -1193,10 +1194,15 @@ class Checkpoints:
         return self._newest(RESUME, self._local_latest())
 
     def _named(self) -> Sequence[int]:
-        """The steps the persistent directory's entries are named for, as Orbax lists them, whatever they
-        hold."""
-        return (self._manager.all_steps() if self._manager is not None
-                else [found.step for found in ocp.step.standard_name_format().find_all(self.directory)])
+        """The steps the persistent directory's entries are named for, whatever they hold: as the open store
+        lists them, else as the directory does, which raises where its storage fails."""
+        return self._manager.all_steps() if self._manager is not None else named_steps(self.directory)
+
+    def _taken(self) -> int | None:
+        """The newest step a directory there is named for, whatever it holds but a write Orbax never
+        committed: what a run started afresh never writes beside."""
+        return next((step for step in sorted(self._named(), reverse=True)
+                     if place(epath.Path(self.path(step))) != "unfinished"), None)
 
     def _newest(self, reads: str | None, local: int | None) -> int | None:
         """Newest step holding `reads` among committed persistent saves and the local whole state."""

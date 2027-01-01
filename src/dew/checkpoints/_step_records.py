@@ -12,8 +12,9 @@ import errno
 import json
 import logging
 import re
+import sys
 from collections.abc import Callable, Iterator, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import jax
 import jax.numpy as jnp
@@ -61,52 +62,76 @@ PROGRESS_FIELDS = frozenset((COMMITTED_TOKENS, CONSUMED_COMMITTED, CONSUMED_EXAM
                              DISPATCHED_MICROBATCHES, *EARLIER_WINDOW))
 
 
-def _held(path: epath.Path) -> frozenset[str]:
-    """What the directory at `path` holds, by name; nothing where none is there. Its storage's failure is
-    raised: `exists`, which Orbax judges a checkpoint by (`is_checkpoint_finalized`), reads an I/O error as
-    absence, and a step read as absent or unfinished is one its reader deletes or writes over."""
+def entries(path: epath.Path) -> frozenset[str] | None:
+    """What the directory at `path` holds, by name, one listing; None where nothing is there. Its storage's
+    failure is raised: `exists` and `is_dir`, which Orbax judges a checkpoint by (`is_checkpoint_finalized`),
+    read an I/O error as absence, and a step read as absent or unfinished is one its reader deletes or writes
+    over."""
     try:
         return frozenset(entry.name for entry in path.iterdir())
-    except (FileNotFoundError, NotADirectoryError):
-        return frozenset()
-
-
-def absent(path: epath.Path) -> bool:
-    """Whether nothing is at `path`: a directory that holds nothing is there, and Orbax lists it as a step."""
-    try:
-        next(iter(path.iterdir()), None)
-    except FileNotFoundError:
-        return True
     except NotADirectoryError:
-        return False
-    return False
+        return frozenset()
+    except Exception as failed:
+        if _nothing_there(path, failed):
+            return None
+        raise
 
 
-def recorded(path: epath.Path) -> bool:
-    """Whether the directory at `path` holds the record Orbax writes as it begins a checkpoint there."""
-    return "_CHECKPOINT_METADATA" in _held(path)
+def _nothing_there(path: epath.Path, failed: Exception) -> bool:
+    """Whether a listing of `path` `failed` for want of anything there. TensorFlow, which etils lists a bucket
+    through where it is installed, raises an error of its own for that, and the same one where it could not
+    tell (its `is_directory` reads any failure as no directory), so its `exists`, which raises then, is
+    asked."""
+    tensorflow = sys.modules.get("tensorflow")
+    return isinstance(failed, FileNotFoundError) or (
+        tensorflow is not None and isinstance(failed, tensorflow.errors.NotFoundError) and not path.exists())
 
 
-DELETED = re.compile(r"dew-deleted-\d+-[0-9a-f]{8}")
-"""The whole name of a step's directory its owner was deleting (`dew.checkpoints._room.set_aside`), its step
-and a token: one no listing of Orbax's reads, as a step or as one's temporary, and no other entry has."""
+def named_steps(directory: str) -> list[int]:
+    """The steps the entries of a run's `directory` are named for, oldest first, whatever they hold."""
+    return sorted(int(name) for name in entries(epath.Path(directory)) or () if name.isdecimal())
+
+
+UNCOMMITTED = ocp.path.atomicity_types.TMP_DIR_SUFFIX
+"""What Orbax names a write with, past its checkpoint's name, until it commits it by a rename."""
+
+SET_APART = re.compile(rf"\d+{re.escape(UNCOMMITTED)}.*|dew-deleted-\d+-[0-9a-f]{{8}}")
+"""The whole name of a step's directory that is none: a write Orbax has not committed, or a step its owner was
+deleting (`dew.checkpoints._room.set_aside`), named so no listing of Orbax's reads it."""
+
+
+def _unmarked(path: epath.Path, held: Callable[[], frozenset[str] | None]) -> bool:
+    """Whether Orbax commits a checkpoint at `path` by a marker, as in a bucket, which renames nothing, and
+    what it `held` lacks one."""
+    commits = atomicity_defaults.get_default_temporary_path_class(path)
+    return (commits is ocp.path.atomicity.CommitFileTemporaryPath
+            and ocp.path.atomicity_types.COMMIT_SUCCESS_FILE not in (held() or ()))
 
 
 def unfinished(path: epath.Path) -> bool:
-    """Whether `path` is where a write Orbax never committed lies, or a step its owner was deleting
-    (`DELETED`): by its name, or where Orbax commits by a marker, a bucket that renames nothing, by the want
-    of one."""
-    if ocp.path.atomicity_types.TMP_DIR_SUFFIX in path.name or DELETED.fullmatch(path.name):
-        return True
-    commits = atomicity_defaults.get_default_temporary_path_class(path)
-    return (commits is ocp.path.atomicity.CommitFileTemporaryPath
-            and ocp.path.atomicity_types.COMMIT_SUCCESS_FILE not in _held(path))
+    """Whether the checkpoint at `path`, in a directory that holds Orbax's alone, is one it never
+    committed."""
+    return UNCOMMITTED in path.name or _unmarked(path, lambda: entries(path))
 
 
-def stands(path: epath.Path) -> bool:
-    """Whether a committed step stands at `path`: a directory named as one that holds no record of Orbax's is
-    none, whoever made it, read by no run and deleted by none."""
-    return recorded(path) and not unfinished(path)
+Place = Literal["absent", "unfinished", "stands", "other"]
+
+
+def place(step: epath.Path) -> Place:
+    """What is at the directory named for a `step`, off its one listing (`entries`): nothing; a write Orbax
+    began, its record there, and never committed; a committed step; or something else, a directory that holds
+    nothing among them, whoever made it, read by no run and deleted by none."""
+    held = entries(step)
+    if held is None:
+        return "absent"
+    if "_CHECKPOINT_METADATA" not in held:
+        return "other"
+    return "unfinished" if _unmarked(step, lambda: held) else "stands"
+
+
+def stands(step: epath.Path) -> bool:
+    """Whether a committed step stands at the directory named for it (`place`)."""
+    return place(step) == "stands"
 
 
 def step_header(path: epath.Path):
@@ -192,7 +217,7 @@ def saved_metrics(step: str) -> Mapping[str, float] | None:
 
 def any_step(checkpoints: Checkpoints) -> tuple[int | None, bool]:
     """The newest step `checkpoints` hold of either tier, whatever it holds, a directory only named as one
-    among them (`Checkpoints._named`), which a run started afresh
+    among them (`Checkpoints._taken`), which a run started afresh
     (`resume="never"`) never writes beside (`Checkpoints.resumed`), and whether its storage failed the
     persistent tier's listing, said, the local tier's step kept, which the run's first save checks again
     (`dew.checkpoints._room.fresh_confirmed`; row 21711: an unreadable directory ended a run that resumes
@@ -202,7 +227,7 @@ def any_step(checkpoints: Checkpoints) -> tuple[int | None, bool]:
 
     local = checkpoints._local_latest()
     try:
-        return max((step for step in (*checkpoints._named(), local) if step is not None), default=None), False
+        return max((step for step in (checkpoints._taken(), local) if step is not None), default=None), False
     except Exception as unread:
         if not storage_failed(unread):
             raise

@@ -25,6 +25,7 @@ from dew.checkpoints._state_trees import (
     _with,
     _with_averages,
 )
+from dew.checkpoints._step_records import entries
 
 MODEL, PROFILES, RESUME = "model", "profiles", "resume"
 
@@ -52,9 +53,10 @@ def _held_payloads(step_directory: str) -> tuple[str, ...]:
     """The items the step at `step_directory` holds for its readers (`ROLES`, or `ONE_ITEM`): those its
     projection record keeps (`PROJECTED`), or else the items it has."""
     path = epath.Path(step_directory)
-    if (path / PROJECTED).exists():
+    held = entries(path) or ()
+    if PROJECTED in held:
         return tuple(_records.strings(json.loads((path / PROJECTED).read_text()), PROJECTED))
-    return tuple(name for name in (*ROLES, ONE_ITEM) if (path / name).is_dir())
+    return tuple(name for name in (*ROLES, ONE_ITEM) if name in held)
 
 
 def roles_held(payloads: Sequence[str],

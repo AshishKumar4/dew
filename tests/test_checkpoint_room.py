@@ -9,9 +9,11 @@ import hashlib
 import os
 import shutil
 import signal
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -21,6 +23,8 @@ import orbax.checkpoint as ocp
 import pytest
 from affine_run import BATCH, Counting, Regression
 from etils import epath
+from etils.epath import backend
+from orbax.checkpoint._src.path import atomicity_defaults
 from process_support import run_pool, run_pools
 from recording import RecordingTracker
 from room_support import (
@@ -316,12 +320,13 @@ def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1
 
 
 def kept_run(directory: Path, steps: int, source=Counting, *, keep: Keep | None = None,
-             room: Room | None = None, **asked):
+             room: Room | None = None, tracker: RecordingTracker | None = None, **asked):
     """The affine run to `steps` with one persistent tier in `directory`, its newest step kept alone where
     `keep` says no more, saving its last step alone where `asked` names no cadence, on a filesystem of `room`
     where one is given."""
     checkpoints = Roomed(str(directory), room=room, keep=keep or Keep(latest=1, ranked=False), wait=60.0)
-    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
+                      tracker=tracker)
     return trainer.fit(Loader(lambda partition: source(), None, None, BATCH), steps=steps,
                        **{"checkpoint_every": 100, **asked})
 
@@ -424,40 +429,73 @@ def test_a_full_disks_failed_deletion_past_a_commit_costs_no_step_the_run_keeps(
     assert named_steps(directory) == [2, 3, 5] and stood == {"5": digest(directory / "5")}
 
 
-@pytest.mark.parametrize("until", ["planned", "ended"])
-def test_a_step_its_storage_fails_to_stat_as_the_run_saves_is_kept_whole(tmp_path, monkeypatch, until):
-    """A run keeping every step, resumed for one more while each stat of its first step's directory fails with
-    an I/O error, from its store's opening `until` that save's retention is `planned` or the run has `ended`:
-    every step stands, the first as it was (the failed stat read as a step Orbax never finished, which
-    retention, or the clearing of what a killed save left, deleted)."""
-    directory, failing = tmp_path / "run", threading.Event()
-    first, every = directory / "1", Keep(latest=1, every=1, ranked=False)
-    stat, opened, planned = os.stat, Checkpoints._opened, RankedSteps.should_preserve
+@contextlib.contextmanager
+def unstattable(monkeypatch, path: Path) -> Iterator[threading.Event]:
+    """Within the block, each stat of `path` fails with an I/O error while the event it yields is set, its
+    directory's listing reading as ever."""
+    failing, stat = threading.Event(), os.stat
 
-    def read(path, *given, **asked):
-        if failing.is_set() and not isinstance(path, int) and Path(os.fsdecode(path)) == first:
+    def read(asked_of, *given, **asked):
+        if failing.is_set() and not isinstance(asked_of, int) and Path(os.fsdecode(asked_of)) == path:
             raise OSError(errno.EIO, f"Input/output error reading {path}")
-        return stat(path, *given, **asked)
+        return stat(asked_of, *given, **asked)
 
-    def opening(checkpoints):
-        store = opened(checkpoints)
-        failing.set()
-        return store
-
-    def planning(policy, *given, **asked):
-        kept = planned(policy, *given, **asked)
-        if until == "planned":
-            failing.clear()
-        return kept
-
-    kept_run(directory, 2, keep=every, checkpoint_every=1)
-    held = digest(first)
     with monkeypatch.context() as patched:
         patched.setattr(os, "stat", read)
+        yield failing
+
+
+@pytest.mark.parametrize(("item", "until"), [("", "planned"), ("", "ended"), ("model", "planned")])
+def test_a_step_its_storage_fails_to_stat_as_the_run_saves_is_kept_whole(tmp_path, monkeypatch, item, until):
+    """A run keeping every step, resumed for one more while each stat of its first step's directory, or of
+    that step's `item`, fails with an I/O error, from its store's opening `until` that save's retention is
+    `planned` or the run has `ended`: every step stands, the first as it was (the failed stat read as a step
+    Orbax never finished, or as an item the step did not hold, which retention, or the clearing of what a
+    killed save left, deleted)."""
+    directory, every = tmp_path / "run", Keep(latest=1, every=1, ranked=False)
+    first, opened, planned = directory / "1", Checkpoints._opened, RankedSteps.should_preserve
+    kept_run(directory, 2, keep=every, checkpoint_every=1)
+    held = digest(first)
+    with unstattable(monkeypatch, first / item) as failing, monkeypatch.context() as patched:
+        def opening(checkpoints):
+            store = opened(checkpoints)
+            failing.set()
+            return store
+
+        def planning(policy, *given, **asked):
+            kept = planned(policy, *given, **asked)
+            if until == "planned":
+                failing.clear()
+            return kept
+
         patched.setattr(Checkpoints, "_opened", opening)
         patched.setattr(RankedSteps, "should_preserve", planning)
         kept_run(directory, 3, keep=every, checkpoint_every=1)
     assert named_steps(directory) == [1, 2, 3] and digest(first) == held
+
+
+@pytest.mark.parametrize("resume", ["auto", "never"])
+def test_a_step_its_storage_fails_to_stat_as_a_run_starts_is_resumed_or_refused(
+        tmp_path, monkeypatch, resume):
+    """A run started where each stat of its one step's directory fails with an I/O error until its store
+    opens: it resumes that step, and one started afresh is refused (the step read as none, and the run trained
+    from its first beside it)."""
+    opened, tracker = Checkpoints._opened, RecordingTracker()
+    kept_run(tmp_path, 1)
+    with unstattable(monkeypatch, tmp_path / "1") as failing, monkeypatch.context() as patched:
+        def opening(checkpoints):
+            failing.clear()
+            return opened(checkpoints)
+
+        patched.setattr(Checkpoints, "_opened", opening)
+        failing.set()
+        if resume == "never":
+            with pytest.raises(ValueError):
+                kept_run(tmp_path, 2, resume=resume)
+            return
+        kept_run(tmp_path, 2, tracker=tracker)
+    started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
+    assert (started.start_step, named_steps(tmp_path)) == (1, [2])
 
 
 def another_run(directory: Path) -> dict[str, str]:
@@ -499,6 +537,41 @@ def test_a_directory_only_named_as_a_step_stays_as_it_is_beside_a_run(tmp_path, 
     assert digest(tmp_path / "dew-deleted-backups") == kept
 
 
+class NotFoundError(Exception):
+    """TensorFlow's own error of a path it does not find, no `OSError`."""
+
+
+@pytest.mark.parametrize("lists", ["gcsfs", "tensorflow"])
+def test_a_run_saves_in_a_bucket_beside_what_is_not_its_own(tmp_path, monkeypatch, lists):
+    """A run started afresh in a directory that commits as a bucket does, by a marker in each step and not a
+    rename, and `lists` a directory that is not there as gcsfs or TensorFlow does for etils: over what a
+    killed first save left, each of its saves lands, retention keeps the newest, a longer run resumes it, and
+    the directories beside its steps named much as they are stay as they were (every save failed on
+    TensorFlow's error, and the clearing deleted each name that began with a number and a dot)."""
+    marked = ocp.path.atomicity.CommitFileTemporaryPath
+    for chosen in ("get_default_temporary_path_class", "get_item_default_temporary_path_class"):
+        monkeypatch.setattr(atomicity_defaults, chosen, lambda *given, **asked: marked)
+    if lists == "tensorflow":
+        def listdir(path):
+            if not os.path.isdir(path):
+                raise NotFoundError(f"Could not find directory {path}")
+            return os.listdir(path)
+
+        monkeypatch.setattr(backend.os_backend, "listdir", listdir)
+        monkeypatch.setitem(sys.modules, "tensorflow",
+                            SimpleNamespace(errors=SimpleNamespace(NotFoundError=NotFoundError)))
+    beside = {name: another_run(tmp_path / name) for name in ("0.001", "42.backup")}
+    (tmp_path / "1").mkdir()
+    (tmp_path / "1" / "_CHECKPOINT_METADATA").write_text("{}")
+    kept_run(tmp_path, 3, checkpoint_every=1, resume="never")
+    assert named_steps(tmp_path) == [3]
+    tracker = RecordingTracker()
+    kept_run(tmp_path, 4, tracker=tracker)
+    started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
+    assert (started.start_step, named_steps(tmp_path)) == (3, [4])
+    assert {name: digest(tmp_path / name) for name in beside} == beside
+
+
 @pytest.mark.parametrize("failure", ["io", "transport"])
 @pytest.mark.parametrize("resume", ["auto", "never", "never_beside"])
 def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_step_or_starts_afresh(
@@ -533,16 +606,15 @@ def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_ste
     data = Loader(lambda partition: Counting(), None, None, BATCH)
     if resume != "never":
         trainer().fit(data, steps=2, checkpoint_every=2)
-    names, failed = type(ocp.step.standard_name_format()), []
-    find_all = names.find_all
+    listdir, failed = os.listdir, []
 
-    def listed(name_format, root):
-        if failing and Path(str(root)) == Path(directory):
-            failed.append(str(root))
+    def listed(path="."):
+        if failing and not isinstance(path, int) and Path(os.fsdecode(path)) == Path(directory):
+            failed.append(path)
             if failure == "transport":
-                raise TransportError(f"the transport ended listing {root}")
-            raise OSError(errno.EIO, f"Input/output error listing {root}")
-        return find_all(name_format, root)
+                raise TransportError(f"the transport ended listing {path}")
+            raise OSError(errno.EIO, f"Input/output error listing {path}")
+        return listdir(path)
 
     paths = type(epath.Path(directory))
     read = paths.read_text
@@ -555,7 +627,7 @@ def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_ste
     tracker = RecordingTracker()
     failing.append(True)
     with monkeypatch.context() as patched:
-        patched.setattr(names, "find_all", listed)
+        patched.setattr(os, "listdir", listed)
         patched.setattr(paths, "read_text", reading)
         if resume == "never_beside":
             with pytest.raises(ValueError):
