@@ -2386,13 +2386,13 @@ def stored_names(names: Suffix, at: Suffix) -> Suffix:
 
 def _on_layers(run: Suffix, first: int, period: int, rest: Suffix) -> Iterator[Suffix]:
     """The scope `rest` below a scanned run at `run` (first stored layer `first`, its iterations each a
-    repeat of `period` layers) at each stored layer it runs as, lazily, its first repeat's first: a periodic
-    body's position (`layers_1`) at that position of each repeat (row 21830: at its first repeat's alone),
-    a flat scan's at each of its layers."""
+    repeat of `period` layers) at each stored layer it runs as, lazily, its first repeat's first: a body's
+    position (`layers_1`, a periodic run's or a sub-block's of one layer) at that position of each repeat
+    (row 21830: at its first repeat's alone), a flat scan's at each of its layers."""
     from dew.nn.backbones.layer_names import LAYERS, group_layers
 
     layers = group_layers(run[-1]) or range(1)
-    if period > 1 and rest and (position := group_layers(rest[0])) is not None:
+    if rest and (position := group_layers(rest[0])) is not None:
         start, rest = first + position.start, rest[1:]
     else:
         start, period = first, 1
