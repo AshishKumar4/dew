@@ -208,20 +208,27 @@ def _owners(path: Path, candidates: tuple[str, ...]) -> tuple[str, ...]:
 
 @functools.cache
 def dependencies() -> frozenset[str]:
-    """The packages Dew's metadata declares it runs on, and each one's own, by their normalized names."""
+    """The packages Dew's metadata declares it runs on, its extras' among them (Qwix for `dew.quantization`,
+    which no required package brings once tokamax left), and each one's own, by their normalized names: a
+    library Dew declares is stated by its release, never walked as an installed plugin's code."""
     import importlib.metadata
+    import itertools
     import tomllib
 
     from packaging.requirements import Requirement
 
     try:
         declared = importlib.metadata.requires("dewml") or []
+        offered = frozenset(importlib.metadata.metadata("dewml").get_all("Provides-Extra") or ())
     except importlib.metadata.PackageNotFoundError:
         project = Path(__file__).resolve().parents[2] / "pyproject.toml"
         if not project.is_file():
             raise Unestablished("Dew's dependencies, which neither its metadata nor a source tree's "
                                 "pyproject.toml declares") from None
-        declared = list(tomllib.loads(project.read_text())["project"].get("dependencies", []))
+        table = tomllib.loads(project.read_text())["project"]
+        declared = [*table.get("dependencies", []),
+                    *itertools.chain.from_iterable(table.get("optional-dependencies", {}).values())]
+        offered = frozenset()
 
     def applicable(texts: list[str], extras: frozenset[str]) -> list[Requirement]:
         held = [Requirement(text) for text in texts]
@@ -229,7 +236,7 @@ def dependencies() -> frozenset[str]:
                 or any(requirement.marker.evaluate({"extra": extra}) for extra in extras or {""})]
 
     pending = [(requirement, frozenset(requirement.extras))
-               for requirement in applicable(declared, frozenset())]
+               for requirement in applicable(declared, offered)]
     found: set[str] = set()
     seen: set[tuple[str, frozenset[str]]] = set()
     while pending:
