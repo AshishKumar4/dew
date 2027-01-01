@@ -79,8 +79,8 @@ def identified(checkpoints: Checkpoints) -> None:
     if held and not written_once(str(path), text) and (standing := path.read_text()) != text:
         # The record the run admitted, or, a run started afresh, one no step stands beside (row 21726: the
         # run read it outside every recovery as it started).
-        fresh = checkpoints._admitted is None and checkpoints._newest(None, None) is None
-        if standing != checkpoints._admitted and not fresh:
+        fresh = not checkpoints._admitted and checkpoints._newest(None, None) is None
+        if standing not in checkpoints._admitted and not fresh:
             raise ForeignRun(errno.EEXIST, f"{root} holds another run's record, which this run did not admit "
                                            f"({RUN_FILE})")
         write_atomically(path, text)

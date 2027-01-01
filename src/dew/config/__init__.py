@@ -1820,7 +1820,7 @@ class RunConfig:
             # (row 21680: written here, a directory the run could not write ended it before that check).
             admitted = self._agree_resume(read, built, dataset)
             # The record the resume read, none read afresh outside the fit's recovery (row 21726).
-            checkpoints.hold_run(_launched_apart(self.record()), read.admitted)
+            checkpoints.hold_run(_launched_apart(self.record()), read.accepted)
             agreed("run metadata", record_run)
             with self.traced():
                 finish = None if after is None else lambda state: after(state, checkpoints.directory)

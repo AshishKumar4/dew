@@ -402,15 +402,34 @@ def recovered(checkpoints: Checkpoints, fault: Fault) -> None:
     """What a save its storage failed (`fault`) left in the checkpoints' directory cleared by its owner
     (`cleared`, `by_owner`), best-effort (`maintained`), the steps committed before the save untouched; none
     where another run's record stood there, which the save never wrote into, every process alike (row 21728:
-    the clearing deleted the other run's partial writes). A fault other than room lets the store's manager go
+    the clearing deleted the other run's partial writes), or where a run started afresh has not yet read the
+    directory it saves to (`fresh_confirmed`). A fault other than room lets the store's manager go
     (`reopened`)."""
-    if not fault.foreign:
+    if not fault.foreign and not checkpoints._unconfirmed:
         try:
             by_owner("a failed save's partial writes cleared", lambda: cleared(checkpoints.directory))
         except Exception as clearing:
             maintained(checkpoints, "a failed save's clearing", clearing)
     if not fault.room:
         reopened(checkpoints)
+
+
+def fresh_confirmed(checkpoints: Checkpoints) -> None:
+    """A run started afresh whose persistent tier its storage failed to list as it started
+    (`Checkpoints._unconfirmed`, `_step_records.any_step`), refused as a save begins, before anything is
+    written or deleted there, where that tier holds a step, as its start would have refused it: listed by
+    process 0 within the save's storage seam, one its storage fails a fault of the save, which is skipped,
+    the check kept for the next (row 21814: the first save wrote into the directory, and its retention cut
+    the steps there)."""
+    if not checkpoints._unconfirmed:
+        return
+    with checkpoints._storage(seam=True):
+        held = listed(agreed_from_process_zero("a fresh run's directory listed", checkpoints.committed),
+                      "the steps a fresh run's directory holds", read=integer, what="a list of steps")
+    if held:
+        raise ValueError(f"resume='never' starts a run afresh here, and {checkpoints.directory} holds steps "
+                         f"{held}; give the new run a directory of its own")
+    checkpoints._unconfirmed = False
 
 
 def reopened(checkpoints: Checkpoints) -> None:

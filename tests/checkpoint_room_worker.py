@@ -458,6 +458,84 @@ def planned_save(args) -> dict:
     return report
 
 
+def _one_step(args):
+    """A fit's state after one step, and the run's directory beside `args.out`."""
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    return state, str(args.out.parent / "run")
+
+
+def stale_plan(args) -> dict:
+    """Two processes saving step 1 of a fit's state, scoring it late by a ranking that keeps its one best,
+    then saving steps 2 and 3, keeping the newest alone beside it, process 1's view of the published scores
+    stale throughout, missing step 1's: reports the steps its store holds."""
+    import dataclasses
+    from unittest import mock
+
+    import jax
+    from etils import epath
+
+    from dew.checkpoints import Checkpoints, Keep, Ranking
+    from dew.checkpoints._published import SCORES
+
+    state, run = _one_step(args)
+    paths = type(epath.Path(run))
+    glob = paths.glob
+
+    def globbing(path, *given):
+        return iter(()) if jax.process_index() == 1 and path.name == SCORES else glob(path, *given)
+
+    checkpoints = Checkpoints(run, keep=Keep(latest=1))
+    with mock.patch.object(paths, "glob", globbing):
+        checkpoints.save(1, state)
+        checkpoints.wait()
+        checkpoints.scored(1, {"val/loss": 0.1}, [Ranking("val/loss", 0.1)])
+        for step in (2, 3):
+            checkpoints.save(step, dataclasses.replace(state, step=state.step + step - 1))
+            checkpoints.wait()
+        steps = sorted(checkpoints._open().all_steps())
+    checkpoints.close()
+    return {"steps": steps}
+
+
+def unread_metrics(args) -> dict:
+    """Two processes saving step 1 of a fit's state, then scoring it late through a fresh handle on the run,
+    process 1's first read of a step's scores (`CheckpointManager.metrics`) failing with an I/O error as the
+    handle's store opens: reports the steps its store holds."""
+    from unittest import mock
+
+    import jax
+    import orbax.checkpoint as ocp
+
+    from dew.checkpoints import Checkpoints
+
+    state, run = _one_step(args)
+    with Checkpoints(run, keep=10) as saves:
+        saves.save(1, state)
+        saves.wait()
+    metrics, failing = ocp.CheckpointManager.metrics, [jax.process_index() == 1]
+
+    def metric(manager, step):
+        if failing[0]:
+            failing[0] = False
+            raise OSError(errno.EIO, "Input/output error reading a step's scores")
+        return metrics(manager, step)
+
+    reopened = Checkpoints(run, keep=10)
+    with mock.patch.object(ocp.CheckpointManager, "metrics", metric):
+        reopened.scored(1, {"val/loss": 1.0})
+        steps = sorted(reopened._open().all_steps())
+    reopened.close()
+    return {"steps": steps}
+
+
 def named_resume(args) -> dict:
     """Two processes training a configured run named "run" for two steps, then again for four, resuming it,
     process 1's every read of the run's record (`RUN_FILE`) failing with an I/O error in the second: reports
@@ -1530,7 +1608,8 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank,
          "blind_record": blind_rank, "signalled_wait": signalled_wait,
-         "unopened_inventory": unopened_inventory, "named_resume": named_resume, "planned_save": planned_save}
+         "unopened_inventory": unopened_inventory, "named_resume": named_resume, "planned_save": planned_save,
+         "stale_plan": stale_plan, "unread_metrics": unread_metrics}
 
 
 def main(argv=None) -> None:

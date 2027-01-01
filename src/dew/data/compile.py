@@ -178,6 +178,7 @@ from dew.data.sources.base import (
     View,
     _consumed,
     asked,
+    committed_facts,
     beneath,
     materialized,
     record_count,
@@ -310,11 +311,12 @@ class _Facts(View[Source]):
         return self._metadata
 
     def stated(self) -> Mapping[str, object]:
-        """What its store states of its records (`stated`), its rows the store's as read; none of a member a
-        stream draws lazily (`drawn`), which it opens only as it draws it (row 9009; row 21739: a compiled
-        read's steps were given no fact of its stores, a join's added rows among them; row 21788: a stream's
-        join of stores stating their rows was given none)."""
-        return {} if self.read == "streamed" and self.drawn else stated(self.source)
+        """What its store states of its records (`stated`), its rows the store's as read; of a member a
+        stream draws lazily (`drawn`), which it opens only as it draws it, what its commitment states alone
+        (`committed_facts`; row 9009; row 21739: a compiled read's steps were given no fact of its stores, a
+        join's added rows among them; row 21788: a stream's join of stores stating their rows was given none;
+        row 21818: a stream's mix of committed stores, none of their fields' shapes)."""
+        return committed_facts(self.source) if self.read == "streamed" and self.drawn else stated(self.source)
 
     def asked(self, keys: frozenset[str]) -> Mapping[str, object]:
         """Those of its facts named by `keys`: as pinning read them, or, where it read none, asked of its

@@ -140,23 +140,24 @@ def saved_metrics(step: str) -> Mapping[str, float] | None:
     return json.loads(path.read_text()) if path.exists() else None
 
 
-def any_step(checkpoints: Checkpoints) -> int | None:
+def any_step(checkpoints: Checkpoints) -> tuple[int | None, bool]:
     """The newest step `checkpoints` hold of either tier, whatever it holds, which a run started afresh
-    (`resume="never"`) never writes beside (`Checkpoints.resumed`); None where none does, or where its storage
-    fails the persistent tier's listing, said, the directory's check as the fit starts saying what fails it
-    (`dew.checkpoints._room.preflight`; row 21711: an unreadable directory ended a run that resumes none),
-    whatever the local tier holds kept (its review: a local step a failed listing hid was written beside)."""
+    (`resume="never"`) never writes beside (`Checkpoints.resumed`), and whether its storage failed the
+    persistent tier's listing, said, the local tier's step kept, which the run's first save checks again
+    (`dew.checkpoints._room.fresh_confirmed`; row 21711: an unreadable directory ended a run that resumes
+    none; its review: a local step a failed listing hid was written beside; row 21814: the directory's steps
+    were never read again before its first save wrote beside them)."""
     from dew.checkpoints._room import storage_failed
 
     local = checkpoints._local_latest()
     try:
-        return checkpoints._newest(None, local)
+        return checkpoints._newest(None, local), False
     except Exception as unread:
         if not storage_failed(unread):
             raise
         _log.warning("resume='never' starts the run afresh, and the persistent checkpoints in %s could not "
-                     "be listed (%s)", checkpoints.directory, repr(unread))
-        return local
+                     "be listed (%s); its first save lists them again", checkpoints.directory, repr(unread))
+        return local, True
 
 
 def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) -> tuple[int | None, bool]:

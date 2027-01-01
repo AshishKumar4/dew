@@ -57,7 +57,7 @@ import datetime
 import functools
 import json
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Set
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
@@ -138,7 +138,17 @@ from dew.checkpoints._replicas import (
     _written,
     _zeros,
 )
-from dew.checkpoints._room import Deletion, Room, cleared, deletion_settled, landed, maintained, need, written
+from dew.checkpoints._room import (
+    Deletion,
+    Room,
+    cleared,
+    deletion_settled,
+    fresh_confirmed,
+    landed,
+    maintained,
+    need,
+    written,
+)
 from dew.checkpoints._run_record import (
     PYTHON_RUN as PYTHON_RUN,
     RUN_FILE as RUN_FILE,
@@ -240,6 +250,8 @@ COOLDOWN_FILE = "cooldown.json"
 the step's checkpoint, which it outlives: a resume from that step runs it first."""
 COOLING = "cooldown"
 """Where a local step's record holds that branch as it stood at the step (`Checkpoints.cooldown`)."""
+COOLED_FILE = "cooled.json"
+"""In a process's local directory, the local saves whose recorded branch a run ended since (`COOLING`)."""
 
 
 def location(directory: str) -> epath.Path:
@@ -726,7 +738,7 @@ class Checkpoints:
         # where process 0 last wrote it (`hold_run`) and where it claimed a rescue (`_room.rescued`).
         self._reasons: tuple[str, ...] = ()
         self._run_record: dict[str, JSON] | None = None
-        self._admitted: str | None = None
+        self._admitted: frozenset[str] = frozenset()
         self._recorded: str | None = None
         self._claimed: str | None = None
         self._manager = None
@@ -738,6 +750,8 @@ class Checkpoints:
         self._metadata: tuple[bool, int, str, _StepFacts, dict] | None = None
         self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
         self._cooling: Mapping[str, object] | None = None  # The cooldown branch begun, not ended (`cooling`)
+        self._cooling_saves: set[str] = set()  # The local saves that recorded it, or a resume read it from
+        self._unconfirmed = False  # A fresh run's directory left unlisted (`_room.fresh_confirmed`)
         # The local save this process wrote last, its step and save id, and the one in flight.
         self._local_written: tuple[int, str] | None = None
         self._local_unlanded: _local.Unlanded | None = None
@@ -829,7 +843,7 @@ class Checkpoints:
             if self._complete(step):
                 self._cache_step(step, persistent)
         # Each committed record with its save's published scores; `_kept` copies the rules callers change.
-        records = published_records(self, active, opened=opened)
+        records = published_records(self, active, persistent)
         return [_kept(step, *records[step], self._committed[step].payloads)
                 for step in sorted(active) if step in records]
 
@@ -839,11 +853,12 @@ class Checkpoints:
         names them from its own fields) and `RunConfig.read` shows."""
         self._reasons = tuple(reasons)
 
-    def hold_run(self, record: Mapping[str, JSON], admitted: str | None = None) -> None:
+    def hold_run(self, record: Mapping[str, JSON], admitted: Collection[str] = ()) -> None:
         """Hold `record`, a configured run's (`dew.config.RunConfig.record`), as its root's record
-        (`RUN_FILE`) in place of the one its resume `admitted` (its file's text), written past its directory's
+        (`RUN_FILE`) in place of any its resume `admitted` (the texts it reads), written past its directory's
         check as its fit starts (`_room.preflight`), else at its first save in each directory (row 21680)."""
-        self._run_record, self._admitted, self._recorded = json.loads(json.dumps(record)), admitted, None
+        self._run_record, self._recorded = json.loads(json.dumps(record)), None
+        self._admitted = frozenset(admitted)
 
     def cooldown(self, step: int) -> Mapping[str, object] | None:
         """The cooldown branch the run began at `step` and has not finished, as it was resolved there
@@ -852,8 +867,10 @@ class Checkpoints:
         one failing, read it there), else as its file beside the persistent steps (`COOLDOWN_FILE`)."""
         chosen = None if self._reading_resume is None else self._reading_resume[0]
         if chosen is not None and chosen.step == step == chosen.local and COOLING in chosen.custom:
-            held = chosen.custom[COOLING]
-            pending = None if held is None else record(held, COOLING)
+            # Its branch as the copy recorded it, none where a run ended it since (`COOLED_FILE`; row 21813).
+            save, held = chosen.custom.get("save"), chosen.custom[COOLING]
+            pending = None if held is None or save in self._cooled() else record(held, COOLING)
+            self._cooling_saves.update([str(save)] if pending is not None else [])
         else:
             path = epath.Path(self.directory) / COOLDOWN_FILE
             pending = record(json.loads(path.read_text()), COOLDOWN_FILE) if path.exists() else None
@@ -861,16 +878,33 @@ class Checkpoints:
 
     def cooling(self, pending: Mapping[str, object] | None) -> None:
         """Keep `pending` as the cooldown branch the run has begun, or with None that it has none
-        unfinished; process zero writes it, beside the steps (`cooldown`), and each local save records it."""
+        unfinished; process zero writes it, beside the steps (`cooldown`), and each local save records it,
+        process zero naming the local saves that recorded a branch it ends (`COOLED_FILE`)."""
         self._cooling = None if pending is None else dict(pending)
         if jax.process_index() != 0:
             return
         path = epath.Path(self.directory) / COOLDOWN_FILE
         if pending is None:
+            if self.local_directory is not None and self._cooling_saves:
+                cooled = epath.Path(self.local_path) / COOLED_FILE
+                cooled.parent.mkdir(parents=True, exist_ok=True)
+                write_atomically(cooled, json.dumps(sorted(self._cooled() | self._cooling_saves)))
+            self._cooling_saves.clear()
             path.unlink(missing_ok=True)
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         write_atomically(path, json.dumps(dict(pending), sort_keys=True))
+
+    def apart(self, step: int) -> bool:
+        """Whether the standing resume chose `step` from the local tier as some process failed to list the
+        persistent one (`Selected.apart`), which the run reads nothing of until it saves there again."""
+        chosen = None if self._reading_resume is None else self._reading_resume[0]
+        return chosen is not None and chosen.apart and chosen.step == step
+
+    def _cooled(self) -> frozenset[str]:
+        """The local saves whose recorded cooldown branch ended (`COOLED_FILE`), process zero's list."""
+        path = epath.Path(self.local_path) / COOLED_FILE
+        return frozenset(strings(json.loads(path.read_text()), COOLED_FILE)) if path.exists() else frozenset()
 
     def memory_timing(self, step: int) -> str:
         """The timing step `step`'s looped memory ran at: as its inference declaration states it, a step this
@@ -981,10 +1015,36 @@ class Checkpoints:
         return best
 
     def _open(self) -> ocp.CheckpointManager:
-        """The persistent store's manager, opened by every process of the pool at once."""
+        """The persistent store's manager, opened by every process of the pool at once with the run's
+        inventory of its steps read through it (their rankings' limits and directions, the published scores
+        among them, and their post-hoc snapshots), both held once every process has both, a manager an open
+        failed anywhere closed on every process that made one (row 21815: a failed inventory left the manager
+        held without its rankings' directions; row 21817: one process's failed read left its peers at Orbax's
+        meeting past it, which `_opened` asks no longer)."""
         if self._manager is None:
+            made: list[ocp.CheckpointManager] = []
+
+            def opened() -> tuple[ocp.CheckpointManager, tuple[dict, dict, set]]:
+                made.append(manager := self._opened())
+                limits, modes, profiles = {}, {}, set()
+                for step, (_, custom) in published_records(self, manager.all_steps(), manager).items():
+                    profiles.update([step] if custom.get('profiles') is not None else [])
+                    for name, rule in (custom.get('rankings') or {}).items():
+                        limits[name], modes[name] = rule['top'], rule['mode']
+                return manager, (limits, modes, profiles)
+
             with _coordination.within(_coordination.every_process()):
-                return _coordination.together("the checkpoint store's opening", self._opened)
+                try:
+                    manager, (limits, modes, profiles) = _coordination.together(
+                        "the checkpoint store's opening", opened)
+                except BaseException as failure:
+                    attempted([("Checkpoint store close", held.close) for held in made], primary=failure)
+                    raise
+            self._manager = manager
+            self._commits.over(_commits.writer_of(manager))
+            self._rank_limits.update(limits)
+            self._rank_modes.update(modes)
+            self._profile_snapshots.update(profiles)
         return self._manager
 
     def _read_step[T](self, phase: str, step: int | str | None, reads: str,
@@ -1015,25 +1075,16 @@ class Checkpoints:
         return _coordination.together(phase, read)
 
     def _opened(self) -> ocp.CheckpointManager:
+        """A new manager of the persistent store (`_open`): Orbax's root metadata, which no save of Dew's
+        writes, unsynced, so no meeting of Orbax's follows its reads of the steps it finds (row 21817)."""
         _check_shared(self.directory)
         options = ocp.CheckpointManagerOptions(
             preservation_policy=RankedSteps(self), best_fn=_recorded_rank, best_mode='min',
             create=True, enable_async_checkpointing=True, async_options=_commits.untimed(),
-            file_options=_commits.FILES)
+            file_options=_commits.FILES, save_root_metadata=False)
         # A step's items (`ROLES`), or the one item of a step an earlier Dew wrote or a mapping's.
-        self._manager = ocp.CheckpointManager(
-            self.directory, options=options,
-            item_handlers={name: _handler(self.codec) for name in (*ROLES, ONE_ITEM)})
-        self._commits.over(_commits.writer_of(self._manager))
-        # Each ranking's limit and direction as the run's steps record them, the scores published for their
-        # saves among them.
-        for step, (_, custom) in published_records(self, self._manager.all_steps()).items():
-            if custom.get('profiles') is not None:
-                self._profile_snapshots.add(step)
-            for name, rule in (custom.get('rankings') or {}).items():
-                self._rank_limits[name] = rule['top']
-                self._rank_modes[name] = rule['mode']
-        return self._manager
+        handlers = {name: _handler(self.codec) for name in (*ROLES, ONE_ITEM)}
+        return ocp.CheckpointManager(self.directory, options=options, item_handlers=handlers)
 
     def _step_metadata(self, step: int, *, local: bool = False) -> _StepFacts:
         """Share Orbax's array metadata and each plane item's one descriptor, validated as it opens (rows
@@ -1151,7 +1202,10 @@ class Checkpoints:
         if resume == "require" and latest is None:
             raise ValueError(f"resume='require' continues a run, and {self.directory} holds no checkpoint "
                              "to continue")
-        held = None if resume != "never" else any_step(self)
+        held, unread = (None, False) if resume != "never" else any_step(self)
+        if resume == "never":
+            # Every process's listing agreed: a fresh run its storage failed to list is checked as it saves.
+            self._unconfirmed = any(_coordination.by_rank(from_every_process(unread)).values())
         if held is not None:
             raise ValueError(f"resume={resume!r} starts a run afresh here, and {self.directory} holds a step "
                              f"at {held}{'' if latest is not None else ' that no run resumes'}; give the new "
@@ -1254,9 +1308,9 @@ class Checkpoints:
         until the write lands: 12 bytes a parameter for fp32 Adam moments and EMA, 84 GB at 7B parameters, on
         hosts that keep the state there because device memory is short.
         """
-        # The bytes it writes, counted before its first write (`_frozen`; `_room.written` sizes room by them),
-        # and whether a failure came from a write to storage (`_storage`).
+        # The bytes it writes (`_frozen`, sized by `_room.written`), whether it fails at storage (`_storage`).
         self._writing, self._storing, self._seam, self._program = 0, False, False, False
+        fresh_confirmed(self)
         if isinstance(state, Mapping):
             if (saved is not None or share is not None or weights_only or _laid != NOT_LAID
                     or artifact is not None or rollout is not None or tokenizer is not None):
@@ -1734,6 +1788,7 @@ class Checkpoints:
             if (order := _local.made_room(self, step)) is None:
                 return  # Skipped, its storage failing its room (`_local.made_room`).
             self._local_written = step, identity
+            self._cooling_saves.update([identity] if self._cooling is not None else [])
             self._metadata = None
             profiles = _profiles_at(snapshot.tree)
             profile_metadata = _profile_metadata(snapshot.tree, profiles)

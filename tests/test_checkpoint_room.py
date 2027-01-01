@@ -1137,19 +1137,28 @@ def test_a_runs_last_save_waiting_through_a_storm_of_sigusr1_lands_once_its_stor
 @pytest.mark.parametrize("resume", ["auto", "never", "never_beside"])
 def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_step_or_starts_afresh(
         tmp_path, monkeypatch, resume, failure):
-    """A run whose persistent checkpoints' listing fails as it starts, with an I/O error or as a bucket's
-    transport fails, raising no `OSError`, and every read of the scores published beside them: resuming
-    ("auto"), it resumes the step its local tier holds as that save recorded it, said, and once it has, reads
-    the scores published for that step since; started afresh ("never"), it lists nothing to choose a step and
-    trains from its first, the directory's failure said, and is refused where its local tier holds a step
-    (row 21711: the listing's failure ended the run, a valid local save beside it, or one that resumes none;
-    its review: a fresh run trained beside the local step the failed listing hid; row 21743: the resume read
-    the step's published scores from the failed tier, which ended it; row 21784: a transport's failure was
-    read as the program's; row 21785: the step's scores published past the resume were never read)."""
-    directory, local, made = str(tmp_path / "run"), str(tmp_path / "local"), []
+    """A run whose persistent checkpoints' every listing fails until it first saves, with an I/O error or as
+    a bucket's transport fails, raising no `OSError`, and every read of the scores published beside them:
+    resuming ("auto"), it resumes the step its local tier holds as that save recorded it, said, lists the
+    tier no more as it starts, and once it has, reads the scores published for that step since; started
+    afresh ("never"), it lists nothing to choose a step and trains from its first, the directory's failure
+    said, and is refused where its local tier holds a step (row 21711: the listing's failure ended the run, a
+    valid local save beside it, or one that resumes none; its review: a fresh run trained beside the local
+    step the failed listing hid; row 21743: the resume read the step's published scores from the failed
+    tier, which ended it; row 21784: a transport's failure was read as the program's; row 21785: the step's
+    scores published past the resume were never read; row 21811: its start listed the tier again, which
+    ended it)."""
+    directory, local, made, failing = str(tmp_path / "run"), str(tmp_path / "local"), [], []
+
+    class Recovering(Checkpoints):
+        """Checkpoints whose directory lists again once the run saves there."""
+
+        def save(self, step, *given, **asked):
+            failing.clear()
+            super().save(step, *given, **asked)
 
     def trainer(tracker=None):
-        made.append(Checkpoints(directory, local_directory=local, local_every=1, keep=10))
+        made.append(Recovering(directory, local_directory=local, local_every=1, keep=10))
         return Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=made[-1],
                        tracker=tracker)
 
@@ -1160,7 +1169,7 @@ def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_ste
     find_all = names.find_all
 
     def listed(name_format, root):
-        if not failed and Path(str(root)) == Path(directory):
+        if failing and Path(str(root)) == Path(directory):
             failed.append(str(root))
             if failure == "transport":
                 raise TransportError(f"the transport ended listing {root}")
@@ -1176,6 +1185,7 @@ def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_ste
         return read(path, *given, **asked)
 
     tracker = RecordingTracker()
+    failing.append(True)
     with monkeypatch.context() as patched:
         patched.setattr(names, "find_all", listed)
         patched.setattr(paths, "read_text", reading)
@@ -1349,6 +1359,103 @@ def test_a_configured_run_of_weights_alone_rerun_longer_beside_them_saves_under_
     state = config(4, 3).train(Regression(), data, name="run")
     assert int(state.step) == 4 and committed_steps(runs / "run")[-2:] == [3, 4]
     assert RunConfig.load(str(runs / "run")).trainer.steps == 4
+
+
+def test_a_configured_run_extended_past_its_local_step_saving_nothing_is_continued_under_its_record(tmp_path):
+    """A configured run copying each step to its host's disk and saving each, trained for three; then
+    extended to four under its name saving nothing (`checkpoint_final=False`), whose record replaces the
+    run's; then continued to six: it resumes its local step 3 as that step recorded its run, replaces the
+    extended run's record and saves its steps (row 21812: the local step's record was read as the one the
+    root held, and the extended run's was refused as another run's at every save)."""
+    runs, local = tmp_path / "runs", tmp_path / "local"
+
+    def config(steps: int, every: int, final: bool = True) -> RunConfig:
+        return RunConfig(trainer=TrainerConfig(checkpoint_dir=str(runs), steps=steps, checkpoint_every=every,
+                                               checkpoint_final=final, checkpoint_wait=0, log_every=1,
+                                               eval_every=None, local_directory=str(local),
+                                               local_every=every))
+
+    data = Loader(lambda partition: Counting(), None, None, BATCH)
+    config(3, 1).train(Regression(), data, name="run")
+    config(4, 100, final=False).train(Regression(), data, name="run")
+    assert RunConfig.load(str(runs / "run")).trainer.steps == 4
+    state = config(6, 2).train(Regression(), data, name="run")
+    assert int(state.step) == 6 and committed_steps(runs / "run")[-2:] == [4, 6]
+    assert RunConfig.load(str(runs / "run")).trainer.steps == 6
+
+
+def test_a_fresh_run_whose_directory_it_could_not_list_refuses_it_at_its_first_save_writing_nothing(
+        tmp_path, monkeypatch):
+    """A run started afresh (`resume="never"`) in a directory holding another run's step 5, its listing
+    failing as it starts as a bucket's transport fails: it trains, and its first save lists the directory
+    again and refuses it, the directory as it stood (row 21814: the save wrote into the directory, and its
+    retention of one step cut the other run's)."""
+    directory = tmp_path / "run"
+    data = Loader(lambda partition: Counting(), None, None, BATCH)
+    earlier = Checkpoints(str(directory))
+    Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=earlier).fit(
+        data, steps=5, checkpoint_every=5)
+    before = sorted(entry.name for entry in directory.iterdir())
+    names, failed = type(ocp.step.standard_name_format()), []
+    find_all = names.find_all
+
+    def listed(name_format, root):
+        if not failed and Path(str(root)) == directory:
+            failed.append(str(root))
+            raise TransportError(f"the transport ended listing {root}")
+        return find_all(name_format, root)
+
+    monkeypatch.setattr(names, "find_all", listed)
+    checkpoints = Checkpoints(str(directory), keep=Keep(latest=1))
+    with pytest.raises(ValueError):
+        Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
+            data, steps=2, checkpoint_every=1, resume="never")
+    assert (sorted(entry.name for entry in directory.iterdir()), len(failed)) == (before, 1)
+
+
+def test_a_fresh_handle_whose_steps_inventory_failed_to_read_refuses_a_turned_ranking_after(tmp_path):
+    """A step saved ranked by a lower loss, then scored late twice by a fresh handle on the run, its first
+    read of the step's record failing with an I/O error as the store opens: that score is said and
+    unpublished, and the second, ranking the loss the other way, is refused, publishing nothing (row 21815:
+    the store was held as the failed read left it, the run's rankings' directions unread, and the turned
+    ranking published)."""
+    from dew.checkpoints import Ranking
+
+    with Checkpoints(str(tmp_path / "run"), keep=10) as saves:
+        saves.save(1, {"w": np.ones(2, np.float32)}, ranking=Ranking("loss", 0.5, "min", 1))
+        saves.wait()
+
+    class Unread(Checkpoints):
+        """A handle whose first read of a step's record fails."""
+
+        failed = False
+
+        def _cache_step(self, *given):
+            if not self.failed:
+                self.failed = True
+                raise OSError(errno.EIO, "Input/output error reading a step's record")
+            return super()._cache_step(*given)
+
+    with Unread(str(tmp_path / "run"), keep=10) as fresh:
+        fresh.scored(1, {"val/loss": 1.0}, [Ranking("loss", 0.9, "min", 1)])
+        with pytest.raises(ValueError):
+            fresh.scored(1, {"val/loss": 1.0}, [Ranking("loss", 0.4, "max", 1)])
+    assert fresh.failed and not (tmp_path / "run" / SCORES / "1.json").exists()
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("mode", ["stale_plan", "unread_metrics"])
+def test_a_pools_processes_reading_a_runs_steps_apart_keep_one_view_of_them(tmp_path, mode):
+    """Two processes saving a run's steps, process 1 reading what they hold apart from process 0:
+    `stale_plan`, process 1's view of the published scores stale, missing a ranked step's, as its later saves'
+    retention is planned; `unread_metrics`, process 1's first read of a step's scores failing with an I/O
+    error as a fresh handle's store opens for a late score. Every process holds the same steps, and none is
+    left at a meeting its peer never comes to (row 21816: each process planned by its own view, and process 1
+    dropped the step process 0 kept; row 21817: process 1's failed read left process 0 at Orbax's meeting
+    past it)."""
+    reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert [report["steps"] for report in reports] == [reports[0]["steps"]] * 2, reports
+    assert reports[0]["steps"] == ([1, 3] if mode == "stale_plan" else [1]), reports
 
 
 def test_a_configured_run_resuming_its_local_step_past_its_failed_persistent_tier_reads_its_record_there(

@@ -501,6 +501,24 @@ def test_a_cooldown_pending_at_a_checkpoint_an_interrupt_landed_runs_first_on_re
     assert writes == [None] and saves(tmp_path).cooldown(2) is None, writes
 
 
+def test_a_cooldown_a_run_ended_on_runs_once_though_its_last_local_copy_recorded_it_pending(tmp_path):
+    """A run copying every second step to its host's disk, its cooldown branch falling due at its last step,
+    4: its last copy records the branch pending, which then runs and ends; the run extended to six steps
+    resumes that copy and runs no cooldown of step 4 again (row 21813: the copy's record brought the ended
+    branch back)."""
+    def fitted(steps: int, tracker: RecordingTracker):
+        return Trainer(Regression(), rated(), key=jax.random.key(0), tracker=tracker,
+                       checkpoints=saves(tmp_path, local=True), **LOOSE).fit(
+            dataset(val=val_batches(3)), steps=steps, log_every=1, eval_every=4,
+            cooldowns=Cooldowns(at=(4,), length=2), checkpoint_every=None)
+
+    first, second = RecordingTracker(), RecordingTracker()
+    fitted(4, first)
+    assert (logged(first, "cooldown/"), local_steps(tmp_path)[-1]) == ([4], 4), first.scalars
+    assert int(fitted(6, second).step) == 6
+    assert logged(second, "cooldown/") == [], second.scalars
+
+
 def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     """Compare phase offsets with the first dispatch and with the first result before warming."""
     from affine_run import FEATURES

@@ -208,6 +208,11 @@ class TokenFiles(Dataset):
             return {}
         return {**self.meta, "token_store": True}
 
+    def committed_facts(self) -> Mapping[str, object]:
+        """Its manifest's statement (`stated`), which opens no token file
+        (`dew.data.sources.base.committed_facts`)."""
+        return self.stated()
+
     def metadata(self) -> Mapping[str, object]:
         # Its records are token spans, which carry no count of Dew's.
         return {**self.meta, "tokens": len(self.tokens), "token_store": True, "count_rules": []}
