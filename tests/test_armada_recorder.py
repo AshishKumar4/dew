@@ -492,7 +492,7 @@ EFFECTS = {
     "lent.py": "from helper import adapter\n",
     "shadow.py": "from functools import partial\n\nREG = []\n\n\ndef partial(*given):\n    REG.append(1)\n",
     "made.py": "from __future__ import annotations\n\nimport dataclasses\n\nLIMIT = 1\nSPARE = 1\n\n\n"
-               "@dataclasses.dataclass\nclass Point:\n    x: int = 0\n",
+               "@dataclasses.dataclass\nclass Point:\n    x: int = 0\n    y: '(int)' = 0\n",
 }
 
 

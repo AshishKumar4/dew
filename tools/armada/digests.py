@@ -432,8 +432,9 @@ def _loads(node: ast.AST, annotations: bool) -> set[str]:
             if field in ("annotation", "returns"):
                 if not annotations:
                     continue
-                if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                    found.update(name for name in ANNOTATION_NAMES.match(value.value).groups() if name)
+                if (isinstance(value, ast.Constant) and isinstance(value.value, str)
+                        and (named := ANNOTATION_NAMES.match(value.value)) is not None):
+                    found.update(name for name in named.groups() if name)
             pending.extend(item for item in (value if isinstance(value, list) else [value])
                            if isinstance(item, ast.AST))
     return found
@@ -621,7 +622,7 @@ class _TopLevel:
             node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else "")
         # A class's annotations are read as it is made (a dataclass's fields), whether evaluated then or not.
         read = _loads(node, not self.future or isinstance(node, ast.ClassDef))
-        if importing and alone:
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and alone:
             # Each name its own import: another taken beside it from the same module changes none of it.
             for place, alias in enumerate(node.names):
                 single = (ast.Import(names=[alias]) if isinstance(node, ast.Import) else
