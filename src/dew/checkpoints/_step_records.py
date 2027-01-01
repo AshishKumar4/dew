@@ -59,6 +59,18 @@ PROGRESS_FIELDS = frozenset((COMMITTED_TOKENS, CONSUMED_COMMITTED, CONSUMED_EXAM
                              DISPATCHED_MICROBATCHES, *EARLIER_WINDOW))
 
 
+def stands(path: epath.Path) -> bool:
+    """Whether the step at `path` is a committed one: it holds its record, and Orbax finalized it (a bucket's,
+    by its commit marker). What a deletion cut short leaves of a step keeps its finalized name without its
+    record, and is none. The record's absence is read off the step's listing, which raises where its storage
+    fails: `exists` reads an I/O error as absence, and a step that holds none is one retention deletes."""
+    try:
+        held = {entry.name for entry in path.iterdir()}
+    except FileNotFoundError:
+        return False
+    return "_CHECKPOINT_METADATA" in held and ocp.utils.is_checkpoint_finalized(path)
+
+
 def step_header(path: epath.Path):
     """Read a step without opening its array stores. A missing step differs from a damaged one."""
     if not (path / "_CHECKPOINT_METADATA").exists():

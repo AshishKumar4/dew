@@ -153,8 +153,13 @@ class RankedSteps(preservation.PreservationPolicy):
         def custom(step: int) -> dict:
             return records[step][1] if step in records else owner._custom(step)
 
+        # What a deletion cut short left of a step (`stands`) serves no reader: planned no items, it goes with
+        # the steps this save's retention deletes.
+        left: dict[int, frozenset[str]] = {checkpoint.step: frozenset() for checkpoint in checkpoints
+                                           if owner._known(checkpoint.step) is None}
         checkpoints = [Retained(checkpoint.step, records[checkpoint.step][0], checkpoint.time)
-                       if checkpoint.step in records else checkpoint for checkpoint in checkpoints]
+                       if checkpoint.step in records else checkpoint for checkpoint in checkpoints
+                       if checkpoint.step not in left]
         ordered = sorted(checkpoints, key=lambda checkpoint: checkpoint.step)
         roles: dict[int, set[str]] = {checkpoint.step: set() for checkpoint in ordered}
 
@@ -212,8 +217,8 @@ class RankedSteps(preservation.PreservationPolicy):
                 roles[checkpoint.step].add(PROFILES)
             if checkpoint.step == owner._provisional:
                 roles[checkpoint.step].add(RESUME)
-        return {step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
-                for step, held in roles.items()}
+        return {**left, **{step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
+                           for step, held in roles.items()}}
 
 
 def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, float],

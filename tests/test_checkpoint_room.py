@@ -314,23 +314,36 @@ def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1
     assert checkpoints.committed() == [2, 4] and checkpoints.skipped == []
 
 
+@pytest.mark.parametrize("left", ["whole", "stripped"])
 @pytest.mark.parametrize("ending", ["budget", "preempted"])
-def test_a_run_ends_on_its_last_save_where_deleting_the_step_before_it_fails_past_its_commit(
-        tmp_path, monkeypatch, ending):
-    """A run keeping its newest step alone in one persistent tier, whose last save commits and then fails once
-    with an I/O error deleting the step before it: a save held at the run's budget, or a preemption's in
-    flight as the run winds down. The run takes the committed step as its last save and ends as it would have,
-    and a longer run resumes from it onto the parameters of a run nothing failed, its own save leaving no
-    older step (tried again under an id of its own, Orbax refused the step it held, which ended the run)."""
+def test_a_run_ends_on_its_last_save_where_its_storage_deletes_no_older_step(
+        tmp_path, monkeypatch, ending, left):
+    """A run keeping its newest step alone in one persistent tier, whose last save commits and whose every
+    deletion of the step before it then fails with an I/O error: a save held at the run's budget, or a
+    preemption's in flight as the run winds down; the older step left `whole`, or `stripped` of its files, its
+    directories standing, as Orbax's deletion leaves a step it does not finish. The run takes the committed
+    step as its last save and ends as it would have, and a longer run resumes from it, its storage deleting
+    again, onto the parameters of a run nothing failed, its own save leaving no older step (tried again under
+    an id of its own, Orbax refused the step it held; a stripped step failed every opening of the store)."""
     directory, failed = tmp_path / "run", []
-    paths = type(epath.Path(directory))
-    rmtree = paths.rmtree
+    older, paths = directory / "1", type(epath.Path(directory))
+    rmtree, unlink = paths.rmtree, os.unlink
 
-    def deleted(path, *given, **asked):
-        if Path(str(path)) == directory / "1" and not failed:
-            failed.append(str(path))
-            raise OSError(errno.EIO, f"Input/output error deleting {path}")
-        return rmtree(path, *given, **asked)
+    def refused(path) -> None:
+        failed.append(str(path))
+        raise OSError(errno.EIO, f"Input/output error deleting {path}")
+
+    def unlinked(path, *given, **asked):
+        if left == "whole" and older in Path(os.fsdecode(path)).parents:
+            refused(path)
+        return unlink(path, *given, **asked)
+
+    def removed(path, *given, **asked):
+        if Path(str(path)) != older:
+            return rmtree(path, *given, **asked)
+        for file in [held for held in older.rglob("*") if left == "stripped" and held.is_file()]:
+            file.unlink()
+        refused(path)
 
     def run(steps: int, source=Counting, *, at: Path = directory, **asked):
         checkpoints = Checkpoints(str(at), keep=Keep(latest=1, ranked=False), wait=60.0)
@@ -340,16 +353,18 @@ def test_a_run_ends_on_its_last_save_where_deleting_the_step_before_it_fails_pas
 
     run(1)
     with monkeypatch.context() as patched, lifted(lambda: bool(failed), lambda: None, threading.Event()):
-        patched.setattr(paths, "rmtree", deleted)
+        patched.setattr(paths, "rmtree", removed)
+        patched.setattr(os, "unlink", unlinked)
         if ending == "budget":
             ended = int(run(2).step)
         else:
             with pytest.raises(Preempted) as stopped:
                 run(8, Terminated, checkpoint_final=False)
             ended = stopped.value.step
-    assert failed and committed_steps(directory)[-1] == ended, (failed, ended)
+    assert failed and older.exists() and committed_steps(directory)[-1] == ended, (failed, ended)
+    assert Checkpoints(str(directory)).committed() == ([1, ended] if left == "whole" else [ended])
     resumed, whole = run(8), run(8, at=tmp_path / "whole")
-    assert committed_steps(directory) == [8]
+    assert [entry.name for entry in directory.iterdir() if entry.name.isdigit()] == ["8"]
     jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
 
 

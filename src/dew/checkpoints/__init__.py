@@ -208,6 +208,7 @@ from dew.checkpoints._step_records import (
     read_position,
     saved_metrics,
     saved_under,
+    stands,
     step_header,
     step_record,
 )
@@ -828,9 +829,9 @@ class Checkpoints:
         without opening it or writing to it, as `latest` reads it: what a process beside the one
         that trains (an evaluation worker) reads as the run saves, a save in flight listed once it
         commits. `kept` is this process's own view, its retained steps and their metadata."""
-        # The name format lists finalized steps alone (a GCS step once its commit marker is written), so
-        # nothing here opens the store or reads what this process cached of it.
-        return sorted(found.step for found in ocp.step.standard_name_format().find_all(self.directory))
+        # Nothing here opens the store or reads what this process cached of it.
+        return sorted(found.step for found in ocp.step.standard_name_format().find_all(self.directory)
+                      if stands(epath.Path(self.path(found.step))))
 
     def kept(self, *, opened: bool = True) -> list[Kept]:
         """Return the committed retained steps, oldest first; their immutable metadata is cached. The steps
@@ -1175,12 +1176,11 @@ class Checkpoints:
 
     def _complete(self, step: int) -> bool:
         """Whether `step` committed: as the open store lists it where it caches the step, else as its
-        directory holds it finalized, no store opened, whose opening meets every process (row 21745: a step
+        directory holds it (`stands`), no store opened, whose opening meets every process (row 21745: a step
         process 0 alone cached unopened, `kept`'s `opened`, opened it on process 0 alone)."""
         if step in self._committed and self._manager is not None:
             return step in self._manager.all_steps()
-        path = epath.Path(self.path(step))
-        return path.exists() and ocp.utils.is_checkpoint_finalized(path)
+        return stands(epath.Path(self.path(step)))
 
     @property
     def latest(self) -> int | None:
@@ -1663,9 +1663,7 @@ class Checkpoints:
         """Return the complete checkpoints that hold post-hoc EMA snapshots, oldest first."""
         persistent = self._open()
         return sorted(step for step in self._profile_snapshots if step in persistent.all_steps()
-                      and epath.Path(self.path(step)).exists()
-                      and ocp.utils.is_checkpoint_finalized(self.path(step))
-                      and PROFILES in self._roles_held(step))
+                      and stands(epath.Path(self.path(step))) and PROFILES in self._roles_held(step))
 
     def profile_metadata(self, step: int) -> tuple[int, tuple[float, ...]]:
         """Return a snapshot's recorded updates and relative standard deviations, without its averages: the
