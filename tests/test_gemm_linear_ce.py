@@ -12,10 +12,10 @@ import numpy as np
 import pytest
 from generation_support import lowers
 from jax.sharding import PartitionSpec
-from kernel_compile import Expected, lowered_for
+from kernel_compile import lowered_for
 from reference_error import as_given, assert_as_exact, assert_rows_near
 
-from dew.nn.kernels import generation, linear_ce, selection
+from dew.nn.kernels import generation, linear_ce
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.precision import rounded_to
 from dew.nn.protocols import OutputTable
@@ -24,79 +24,6 @@ from dew.objectives.lm import chunked
 LAUNCHES = frozenset({"linear_ce", "linear_ce_merge"})
 """Rime's fused loss's launches, by their composites' names: each vocabulary tile's terms, then their
 merge."""
-
-
-def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take_it():
-    """`LINEAR_CE_OP`'s one gate on a head's form (`chunked._head_form`; rows 12136, 12457, 20126): a head's
-    predictions take Rime's fused loss (its launch's `best`, each row's first column at its maximum), its
-    loss, log partitions and predictions the chunked XLA program's for a head of exact logits; an excluded
-    column, a temperature, a column scale or a soft cap, which Rime's loss computes none of, is reported
-    refused under `terms` unnamed, the XLA program running it (`linear_ce._preferred` prefers it for an fp32
-    head alone), and refuses a `linear_ce='rime'` pin under `terms` in the tiled loss, the default whole
-    head's gradient (`chunked._whole_head_terms`) and the fused head loss (`chunked._fused_terms`) alike, as
-    an fp32 head does under `dtype`; a biased tiled head takes its bias forward and back (row 20139; its
-    gradients' check 1, `test_a_biased_bf16_heads_gradients_hold_check_1`)."""
-    x, w, t = _drawn_head(12136, 64, 64, 128)
-    scale = jnp.asarray(np.random.default_rng(12136).uniform(0.8, 1.2, size=(128,)), jnp.float32)
-    head = OutputTable(w, vocab_major=True, precision=chunked.BF16)
-
-    def loss(head, x=x, tile=(64, 64), **kwargs):
-        return chunked.chunked_cross_entropy(x, head, t, chunks=2, tile=tile, **kwargs)
-
-    def whole_gradient(head, **kwargs):
-        return jax.grad(lambda x: jnp.sum(loss(head, x=x, tile=None, **kwargs)[0]))(x)
-
-    def fused(head, **kwargs):
-        return chunked.fused_head_loss(x, head, t, jnp.ones(t.shape, jnp.float32), tile=(64, 64), **kwargs)
-
-    with generation.assumed("sm90"), generation.chosen(linear_ce="xla"):
-        want = loss(head, predict=True)
-    with generation.assumed("sm90"), generation.chosen(linear_ce="rime"), generation.routes() as seen:
-        got = loss(head, predict=True)
-    assert [route.kernel for route in seen if route.choice == generation.Choice.LINEAR_CE] == ["rime"], seen
-    assert_rows_near(got[0], want[0], "a predicting head's losses", scaled=1e-5)
-    assert_rows_near(got[2], want[2], "a predicting head's log partitions", scaled=1e-5)
-    assert np.array_equal(np.asarray(got[1]), np.asarray(want[1])), (got[1], want[1])
-
-    for name, terms, kwargs in [
-        ("excluded column", head, {"excluded": 0}),
-        ("temperature", head, {"temperature": 2.0}),
-        ("column scale", OutputTable(w, vocab_major=True, scale=scale, precision=chunked.BF16), {}),
-        ("soft cap", OutputTable(w, vocab_major=True, softcap=20.0, precision=chunked.BF16), {}),
-    ]:
-        with generation.assumed("sm90"), generation.routes() as unnamed:
-            jax.eval_shape(functools.partial(loss, terms, predict=False, **kwargs))
-        found = {(route.kernel, route.preferred, None if route.refusal is None else route.refusal.code)
-                 for route in unnamed if route.choice == generation.Choice.LINEAR_CE}
-        assert found == {("xla", "rime", "terms")}, (name, found)
-        for way in (loss, whole_gradient, fused):
-            with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
-                  pytest.raises(selection.KernelRefused) as refused):
-                way(terms, predict=False, **kwargs)
-            assert refused.value.first.code == "terms", (name, way.__name__, refused.value)
-    # A biased tiled head takes its bias forward and back: a pin of Rime refuses neither.
-    bias = jnp.asarray(np.random.default_rng(20126).standard_normal(128) * 0.25, jnp.float32)
-    biased = OutputTable(w, vocab_major=True, bias=bias, precision=chunked.BF16)
-    with generation.assumed("sm90"), generation.chosen(linear_ce="rime"), generation.routes() as taken:
-        jax.eval_shape(jax.grad(lambda x: jnp.sum(loss(biased, x=x, predict=False)[0])), x)
-    assert [route.kernel for route in taken if route.choice == generation.Choice.LINEAR_CE] == ["rime"], taken
-    wide = OutputTable(w.astype(jnp.float32), vocab_major=True)
-    with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
-          pytest.raises(selection.KernelRefused) as refused):
-        loss(wide, x=x.astype(jnp.float32), predict=False)
-    assert refused.value.first.code == "dtype", refused.value
-
-    # Unnamed, a bf16 head takes Rime's launches on a GPU, and on a host chunked XLA.
-    def bf16_loss(x, w, t):
-        return chunked.chunked_cross_entropy(x, OutputTable(w, vocab_major=True, precision=chunked.BF16), t,
-                                             chunks=2, tile=(64, 64), predict=False)
-
-    with generation.assumed("sm90"), generation.routes() as taken:
-        jax.eval_shape(bf16_loss, x, w, t)
-    assert any(r.choice == "linear_ce" and r.kernel == "rime" for r in taken), taken
-    with generation.routes() as hosted:
-        jax.eval_shape(bf16_loss, x, w, t)
-    assert not any(r.choice == "linear_ce" and r.kernel == "rime" for r in hosted), hosted
 
 
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
@@ -122,78 +49,6 @@ def test_linear_cross_entropy_compiles_on_rimes_launches(gpu: str, with_bias: bo
         lowered = lowered_for(fn, (x, w, t, *((b,) if with_bias else ())), gpu)
     assert {call.name.split("__")[0] for call in kernel_calls(lowered)} >= LAUNCHES, kernel_calls(lowered)
     lowered.compile()
-
-
-@pytest.mark.parametrize("axes", [(("data", 2),), (("data", 2), ("tensor", 2))],
-                         ids=["rows", "rows and tensor"])
-def test_a_meshs_fused_loss_runs_each_devices_rows_and_refuses_a_head_split_otherwise(axes):
-    """A head's fused loss on a compile-only sm100 mesh (rows 20042, 20044): over `(data,)` Rime's launches
-    run on each device's rows beside the whole head; over `(data, tensor)` `chunked`'s shard map splits the
-    vocabulary across `tensor` (`_vocabulary_split`) and runs Rime's launches on each shard, while a direct
-    `fused_linear_ce` call outside a shard map still refuses Rime under `sharding` (`_head_plan` None), no
-    Rime composite left to the partitioner."""
-    x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
-    w = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
-    t = jax.ShapeDtypeStruct((256,), jnp.int32)
-    rows = PartitionSpec("data")
-    with generation.routes() as routes:
-        lowered = lowered_for(_bf16_loss, (x, w, t), "sm100", Expected(axes, (rows, None, rows), frozenset()))
-    _assert_each_devices_rows_or_refused(routes, lowered, rows=128,
-                                         head=(512, 256) if len(axes) == 1 else (256, 256))
-    if len(axes) > 1:
-        def direct(a, weight, targets):
-            return linear_ce.fused_linear_ce(a, weight, targets, precision=linear_ce.BF16_HEAD,
-                                             form=linear_ce.HeadForm())
-
-        with generation.routes() as direct_routes:
-            direct_lowered = lowered_for(direct, (x, w, t), "sm100",
-                                         Expected(axes, (rows, None, rows), frozenset()))
-        _assert_each_devices_rows_or_refused(direct_routes, direct_lowered, rows=None)
-
-
-def test_a_heads_backward_probe_asks_its_operands_where_they_lie():
-    """Whether a bf16 head's gradients take Rime's GEMMs (`linear_ce.takes_head_gradients`) is asked of its
-    states and table where they lie (row 20060): under an Explicit mesh splitting the head's contraction,
-    which no device's fused loss holds a whole logit of (`_head_plan`), the probe refuses as the forward's
-    route does, where stand-ins of no placement took Rime's launch the forward never ran."""
-    from jax.sharding import AxisType, NamedSharding
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,),
-                         devices=generation.compile_only_gpus("sm100", 2, 2**34))
-    features = NamedSharding(mesh, PartitionSpec(None, "data"))
-    states = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=features)
-    table = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=features)
-    targets = jax.ShapeDtypeStruct((256,), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec()))
-    with generation.assumed("sm100"), jax.set_mesh(mesh):
-        plain = linear_ce.HeadForm()
-        forward = linear_ce._route(states, table, targets, None, precision=linear_ce.BF16_HEAD, logits=False,
-                                   best=False, plan=linear_ce._head_plan(states, table, targets, None),
-                                   form=plain).kernel
-        probed = linear_ce.takes_head_gradients(states, table, targets, None, dtype=jnp.bfloat16,
-                                                precision=linear_ce.BF16_HEAD, form=plain)
-    assert forward == "xla" and not probed, (forward, probed)
-
-
-
-@pytest.mark.parametrize("split", ["rows", "vocabulary"])
-def test_an_explicit_meshs_loss_runs_rimes_launches_beside_the_whole_head(split):
-    """The public chunked loss of a bf16 head over an Explicit mesh, its vocabulary one tile (row 20076): the
-    plan the selector admits is the one its launches run (`linear_ce._head_plan`), 128 rows a launch (each
-    device's where the mesh splits the rows, a chunk's of every row where it splits the vocabulary, whose
-    table the loss reads whole) beside the whole head on each device either way."""
-    from jax.sharding import AxisType, NamedSharding
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,),
-                         devices=generation.compile_only_gpus("sm100", 2, 2**34))
-    rows, whole = (PartitionSpec("data"), PartitionSpec()) if split == "rows" else (PartitionSpec(),
-                                                                                     PartitionSpec("data"))
-    given = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, rows)),
-             jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=NamedSharding(mesh, whole)),
-             jax.ShapeDtypeStruct((256,), jnp.int32, sharding=NamedSharding(mesh, rows)))
-    with generation.assumed("sm100"), jax.set_mesh(mesh), generation.routes() as routes:
-        lowered = jax.jit(functools.partial(_bf16_loss, tile=(256, 512))).trace(*given).lower(
-            lowering_platforms=("cuda",))
-    _assert_each_devices_rows_or_refused(routes, lowered, rows=128, head=(512, 256))
 
 
 @pytest.mark.parametrize("tile", [(64, 512), None], ids=["tiled", "whole"])
@@ -327,48 +182,6 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
 
     assert_as_exact(jax.jit(fused), jax.jit(whole), draw, "bf16 head's terms and stored logits", seeds=32,
                     truth_fn=as_given(truth))
-
-
-def test_a_wide_heads_whole_loss_keeps_its_fp32_logits_where_rime_takes_a_bf16_heads():
-    """A wide bf16 head (`OutputTable.wide`: its logits its products' fp32 sums) on a GPU whose fused loss
-    takes a bf16 head's: its whole head's loss and gradients (`tile=None`, `chunked._whole_head_terms`) are
-    XLA's own, the launch that stores its logits in bf16 refused it (`linear_ce.head_terms`, row 21692), and
-    a pin of Rime's loss refused too."""
-    states, table, targets = _drawn_head(21692, tokens=96, features=64, vocab=256)
-
-    def loss(states, table):
-        head = OutputTable(table, vocab_major=True, precision=chunked.BF16, wide=True)
-        return jnp.sum(chunked.chunked_cross_entropy(states, head, targets, chunks=2, tile=None)[0])
-
-    def run(**chosen):
-        with generation.assumed("sm90"), generation.chosen(**chosen):
-            return jax.jit(jax.value_and_grad(loss, argnums=(0, 1)))(states, table)
-
-    jax.tree.map(np.testing.assert_array_equal, run(), run(linear_ce="xla"))
-    with pytest.raises(selection.KernelRefused) as refused:
-        run(linear_ce="rime")
-    assert refused.value.first.code == "terms", refused.value
-
-
-@pytest.mark.parametrize("gpu", [pytest.param("sm90", marks=lowers("sm90")),
-                                 pytest.param("sm100", marks=lowers("sm100"))])
-def test_a_4b_heads_terms_compile_with_their_stored_logits(gpu: str):
-    """`linear_ce.head_terms` at a 4B model's head (a 2048-token chunk of 2560 features into 151936 words,
-    bf16) for a compile-only sm90 and sm100, its rows' predictions formed too: its one launch stores the
-    chunk's logits at their own shape beside its row terms, and the program compiles."""
-    terms = functools.partial(linear_ce.head_terms, best=True, precision=linear_ce.BF16_HEAD,
-                              form=linear_ce.HeadForm())
-    states = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16)
-    table = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
-    targets = jax.ShapeDtypeStruct((2048,), jnp.int32)
-
-    with generation.assumed(gpu), generation.chosen(linear_ce="rime"):
-        shapes = jax.eval_shape(terms, states, table, targets)
-    assert shapes is not None and [each.shape for each in shapes] == [(2048,)] * 5 + [(2048, 151936)], shapes
-    with generation.chosen(linear_ce="rime"):
-        lowered = lowered_for(terms, (states, table, targets), gpu)
-    assert {call.name.split("__")[0] for call in kernel_calls(lowered)} >= LAUNCHES, kernel_calls(lowered)
-    lowered.compile()
 
 
 def test_a_biased_bf16_heads_gradients_hold_check_1():

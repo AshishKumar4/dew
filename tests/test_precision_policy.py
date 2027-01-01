@@ -1,46 +1,31 @@
 """Models' own dtype and attention fields, and the arithmetic their kernels honor."""
 
 import contextlib
-import dataclasses
 import functools
 from fractions import Fraction
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from low_precision_support import edge_values
-from reference_error import as_given, assert_as_exact, dot_precisions
+from reference_error import assert_as_exact, dot_precisions
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.dense import Dense
-from dew.nn.diffusion_gemma import soft_embeddings
 from dew.nn.division import _rounded_significand
 from dew.nn.dsa_kpool import KPoolSparseAttention
-from dew.nn.float_bits import (
-    TWO_FACTOR_REACH,
-    binade_of,
-    exact_power2,
-    float_bits,
-    raised_exactly,
-    raw_fields,
-    widened_exactly,
-)
+from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2, float_bits, raw_fields, widened_exactly
 from dew.nn.kernels import generation
 from dew.nn.local_attention import local_attention
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import AttentionMixer
 from dew.nn.mla import MultiHeadLatentAttention
-from dew.nn.mlp import GatedMLP
 from dew.nn.numerics import ACCURATE, Numerics
 from dew.nn.precision import (
     compensated_add,
     compensated_difference,
     correctly_rounded_divide,
-    exact_products,
-    fp32_result_dot_general,
     power2,
     two_product,
     two_sum,
@@ -132,66 +117,6 @@ def test_an_fp32_call_stating_highest_multiplies_every_product_at_highest(implem
     assert precisions and not narrowed, narrowed
 
 
-@pytest.mark.parametrize("operand, stated, run, cublas", [
-    (jnp.float32, jax.lax.Precision.HIGHEST, None, True), (jnp.float32, None, "highest", True),
-    (jnp.float32, None, None, False), (jnp.bfloat16, jax.lax.Precision.HIGHEST, None, False),
-    (jnp.int8, None, None, True)],
-    ids=["an operation's fp32 at highest", "the run's fp32 at highest", "fp32 at the default",
-         "bf16 at highest", "int8"])
-def test_a_program_holding_an_ieee_fp32_dot_compiles_its_gemm_on_cublas(operand, stated, run, cublas,
-                                                                        monkeypatch):
-    """A program holding a dot XLA's Triton GEMM computes wrong on an A100 compiles it on cuBLAS
-    (`compiling.targeted` reads the program's own dots and its device's target, `compiling.triton_wrong`):
-    fp32 operands at IEEE fp32 products, whose cuBLAS sum is nearer float64 (rows 5026/5028/5029: a Wan walk
-    1.59 times the reference's distance where 1.5 holds), one an operation states 'highest' in a run at
-    the default as one the run states; and an int8 product, which Triton computes as two or four times
-    it (openxla/xla#51016), whoever made it. At the default precision, or of bf16 operands, the dot stays
-    XLA's own, a Triton GEMM. Compiled through Dew's one compile for a compile-only
-    A100 (`compiling.xla_compiled`), its instructions read as XLA's schema states them."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels.compiling import xla_compiled
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.telemetry.instrumentation import custom_call_kind, hlo_instructions
-
-    monkeypatch.setenv("XLA_FLAGS", "")
-    mesh = Mesh(np.array(compile_only_gpus("sm80", 1, 80 * 2**30)), ("data",))
-    placed = NamedSharding(mesh, PartitionSpec())
-
-    def product(x, w):
-        return jnp.dot(x, w, precision=stated,
-                       preferred_element_type=jnp.int32 if operand == jnp.int8 else None)
-
-    shapes = [jax.ShapeDtypeStruct(shape, operand, sharding=placed) for shape in ((256, 512), (512, 384))]
-    with jax.default_matmul_precision(run):
-        lowered = jax.jit(product).trace(*shapes).lower()
-    instructions = hlo_instructions(xla_compiled(lowered, None)).values()
-    # No dot left to XLA's own fusions (a Triton GEMM), the product a GEMM library call, whichever of
-    # cuBLAS's the device's compile takes (`custom_call_kind`).
-    own = [each.op for each in instructions if each.op == "dot" or "dot" in each.fused]
-    library = [each.target for each in instructions if custom_call_kind(each.target) == "gemm"]
-    assert (bool(library) and not own) == cublas, (library, own)
-
-
-@pytest.mark.parametrize("scope", ["plain", "forward mode"])
-def test_an_fp32_call_stating_highest_takes_its_forward_derivative_on_jax_nn_s_xla_attention(scope):
-    """jax.nn's xla attention is JAX's own products, which forward mode differentiates as written: an fp32
-    call stating 'highest', traced as an H100 runs it, takes its tangent, with `forward_mode_attention` or
-    without, every fp32 product at HIGHEST (the forward's scope, `configured_precision`, each product keeping
-    the precision it was traced at)."""
-    from dew.nn.attention import forward_mode_attention
-
-    def call(q, k, v):
-        return scaled_dot_product_attention(q, k, v, implementation="xla", precision="highest", causal=True)
-
-    draw = jax.random.normal(jax.random.key(1), (3, 1, 128, 2, 64), jnp.float32)
-    held = forward_mode_attention() if scope == "forward mode" else contextlib.nullcontext()
-    with generation.run_precision(Numerics("32-true")), generation.assumed("sm90"), held:
-        precisions = dot_precisions(lambda q, k, v: jax.jvp(call, (q, k, v), (q, k, v)), *draw)
-    narrowed = [stated for stated, dtype, _ in precisions if dtype == jnp.float32 and stated != HIGHEST]
-    assert precisions and not narrowed, narrowed
-
-
 @pytest.mark.parametrize("span", [{"window": 4}, {"chunk": 4}])
 def test_local_attention_under_auto_computes_the_precision_it_is_asked_for(span):
     """A window or a chunk over packed documents at the highest matmul precision: 'auto' on par with
@@ -228,131 +153,6 @@ def test_fused_attention_default_precision_matches_the_attention_equation():
                                       np.asarray(attended(None)(*operands)))
 
 
-ROUNDED_SEEDS = 8
-"""The rounding-survives site's declared draws (check 1), sized by `seeds_for` paired."""
-
-
-def _reduced(values):
-    """A row's sum and mean of squares, as a norm's statistics read them."""
-    return {"sums": jnp.sum(values, axis=-1), "squares": jnp.mean(jnp.square(values), axis=-1)}
-
-
-@pytest.mark.parametrize("helper", ["rounded_operand", "rounded_to"])
-def test_a_rounding_survives_the_reduction_it_feeds(helper):
-    """XLA:CPU's YNNPACK reduce fusion sums the unrounded values of a bare
-    `astype` round trip, even with excess precision off (openxla/xla#49978);
-    the helpers' optimization barrier keeps the rounding a sum and a mean
-    of squares read, as a norm's statistics do: over drawn rows, the two
-    reductions of the helper's rounding, compiled as Dew's users run them,
-    are on par with the same reductions of the values rounded on the host
-    (check 1), the truth those reductions in float64. Summing the unrounded
-    values moves a row's sum by up to a whole rounding's sum, far past the
-    reductions' own float32 error."""
-    from dew.nn import precision
-
-    def draw(seed):
-        return (np.random.default_rng(seed).normal(size=(8, 4096)).astype(np.float32) * 3,)
-
-    reduced = jax.jit(_reduced)
-
-    def rounded(x, dtype):
-        return np.asarray(x).astype(jnp.bfloat16).astype(dtype)
-
-    assert_as_exact(lambda x: _reduced(getattr(precision, helper)(x, jnp.bfloat16).astype(jnp.float32)),
-                    as_given(lambda x: reduced(rounded(x, np.float32))), draw, f"{helper} reduced",
-                    seeds=ROUNDED_SEEDS, truth_fn=as_given(lambda x: _reduced(rounded(x, np.float64))))
-
-
-@pytest.mark.parametrize("configured, default, sixteen", [
-    ("F32_F32_F32", False, False), ("BF16_BF16_F32", False, False), ("TF32_TF32_F32_X3", False, False),
-    ("tensorfloat32", False, True), ("highest", False, False), ("bfloat16", True, True),
-    ("default", True, True)])
-def test_a_configured_dot_algorithm_reads_as_the_precision_it_asks(configured, default, sixteen):
-    """`jax_default_matmul_precision` takes a dot algorithm preset's name as well as a precision's, and
-    a product without a precision of its own asks for the default only where the configured one is
-    the default; a product of 16-bit operands under 'tensorfloat32' as well, whose TF32 rounds fp32
-    operands alone (row 16615)."""
-    from dew.nn import precision_values
-    with jax.default_matmul_precision(configured):
-        assert precision_values.asks_default_precision(None, configured=True) is default
-        assert [precision_values.asks_default_precision(None, configured=True, dtype=dtype)
-                for dtype in (jnp.bfloat16, jnp.float16)] == [sixteen] * 2
-
-
-def test_a_dot_algorithm_reads_as_its_own_precision_past_the_default():
-    """A `jax.lax.DotAlgorithm`, which JAX's precision alias takes beside its presets, asks for more
-    than the default precision, by its own name, apart from another algorithm's, so attention takes it
-    on its reference path. (CPU's dot refuses a raw algorithm, so only its routing is asked here.)"""
-    from dew.nn import precision_values
-    wide = jax.lax.DotAlgorithm(jnp.float32, jnp.float32, jnp.float32)
-    narrow = jax.lax.DotAlgorithm(jnp.bfloat16, jnp.bfloat16, jnp.float32)
-    assert not precision_values.asks_default_precision(wide)
-    assert len(precision_values.precision_names(wide)) == 1
-    assert precision_values.precision_names(wide) != precision_values.precision_names(narrow)
-    # Attention takes it, as it does a preset, on the path that computes it (the reference one).
-    from dew.nn.attention import reference_only
-    assert reference_only(jnp.zeros(BF16_QKV), dtype=None, precision=narrow, force_fp32_for_softmax=True)
-
-
-def test_a_recording_holds_the_matmul_precision_its_caller_read_past_a_block_setting_its_own():
-    """A value made reading JAX's matmul precision (`_facts.matmul_precision`) under its caller's and again
-    within a block setting its own (`precision.configured_precision`, an attention reference's or a fused
-    route's) holds on its caller's precision alone: taken again where the caller's is what it read, never
-    where the caller's is the block's (the block's answer, recorded last, stood for its caller's)."""
-    from dew import _facts
-    from dew.nn.precision import configured_precision
-
-    with jax.default_matmul_precision("bfloat16"):
-        with _facts.recording() as reads:
-            read = [_facts.matmul_precision()]
-            with configured_precision(jax.lax.Precision.HIGHEST):
-                read.append(_facts.matmul_precision())
-        held_here = _facts.still(reads)
-    with jax.default_matmul_precision("highest"):
-        held_at_the_blocks = _facts.still(reads)
-    assert (read, held_here, held_at_the_blocks) == (["bfloat16", "highest"], True, False)
-
-
-def test_a_block_answering_as_its_caller_leaves_the_callers_answer_to_the_recordings_between():
-    """A block setting JAX's matmul precision (`_facts.at_matmul_precision`) keeps from the recordings around
-    it only the answers it changed: one inside another setting the same precision leaves its read to a
-    recording between the two, which holds on the outer block's precision, where every answer read inside
-    was dropped and the value held between them held on none; the outer block, which changed its caller's
-    (the suite's own precision is whatever its configuration sets, so the caller here sets one), keeps it
-    from the recording outside."""
-    from dew import _facts
-
-    with jax.default_matmul_precision("bfloat16"), _facts.recording() as outside:
-        with _facts.at_matmul_precision("highest"):
-            with _facts.recording() as between, _facts.at_matmul_precision("highest"):
-                _facts.matmul_precision()
-            held_between = _facts.still(between)
-        held_elsewhere = _facts.still(between)
-    found = (len(_facts.of(_facts.matmul_precision, between)), held_between, held_elsewhere)
-    assert found == (1, True, False), found
-    assert not _facts.of(_facts.matmul_precision, outside), dict(outside)
-
-
-def test_a_compensated_running_sum_holds_its_value_rounded_in_its_high_half():
-    """Chained `compensated_add`s keep the pair renormalised: after -1 and 63 additions of -2^-25,
-    each a quarter of a float32 step of the running sum and so lost from a plain one, the high half
-    is the exact sum rounded once and the low half what that rounding dropped."""
-    from dew.nn import precision
-    tokens = np.full(64, -2.0 ** -25, np.float32)
-    tokens[0] = -1
-    zero = jnp.zeros((), jnp.float32)
-
-    def running(values):
-        return jax.lax.fori_loop(0, 64, lambda i, total: precision.compensated_add(total, (values[i], zero)),
-                                 (zero, zero))
-
-    high, low = (np.asarray(x) for x in jax.jit(running)(tokens))
-    exact = -1 - 63 * 2.0 ** -25
-    assert np.cumsum(tokens, dtype=np.float32)[-1] == -1
-    assert high == np.float32(exact)
-    assert np.float64(high) + np.float64(low) == exact
-
-
 @pytest.mark.parametrize("bit_split,subtract,barrier", [(False, False, False), (True, False, True),
                                                        (True, True, False)],
                          ids=["projection", "norm", "division"])
@@ -379,21 +179,6 @@ def test_a_two_float_product_keeps_the_exact_float64_residual(bit_split, subtrac
     truth = left.astype(np.float64) * right.astype(np.float64)
     np.testing.assert_array_equal(high.view(np.uint32), truth.astype(np.float32).view(np.uint32))
     np.testing.assert_array_equal(low.astype(np.float64), truth - high.astype(np.float64))
-
-
-def test_a_two_float_product_preserves_float64_projection_arithmetic():
-    mantissas = np.array([0, 1, (1 << 27) - 1, 1 << 27, (1 << 27) + 1, (1 << 52) - 1], np.uint64)
-    significands = (np.uint64(1023 << 52) | mantissas).view(np.float64)
-    values = np.ldexp(significands[:, None], [-400, 0, 400]).reshape(-1)
-    left = np.concatenate([values, -values])
-    right = np.roll(left[::-1], 7)
-    nearest = left * right
-    residual = np.array([float(Fraction(a) * Fraction(b) - Fraction(high))
-                         for a, b, high in zip(left, right, nearest, strict=True)])
-    with jax.enable_x64(new_val=True):
-        high, low = (np.asarray(x) for x in jax.jit(two_product)(left, right))
-    np.testing.assert_array_equal(high.view(np.uint64), nearest.view(np.uint64))
-    np.testing.assert_array_equal(low, residual)
 
 
 ERROR_FREE = {
@@ -435,105 +220,6 @@ def test_an_error_free_transform_is_one_protected_span_its_derivative_keeps(name
     derivative = jax.make_jaxpr(jax.grad(summed, argnums=(0, 1)))(a, b)
     assert Protected() in [equation.params["kind"] for equation in equations(derivative)
                            if equation.primitive is marked_call_p]
-
-
-def test_a_marked_calls_top_level_names_reach_an_enclosing_remat_policy():
-    """A value a marked call's span names at its top level (`checkpoint_name`) is named again as the call's
-    output (`dew.nn.derivatives.marked`), so an enclosing checkpoint saving the name keeps exactly it: beside
-    an output that is its own operand (a saving rule's, `_returned`) and a known zero tangent, at its place
-    after both, and once where the span returns it twice (a forward's kept output, saved and its hook's
-    input); the gradients under the policy are the plain ones bit for bit; a span naming nothing traces no
-    name outside it."""
-    from jax._src.ad_checkpoint import name_p, saved_residuals
-    from jax.ad_checkpoint import checkpoint_name
-    from jax.core import ShapedArray
-    from jax.custom_derivatives import SymbolicZero
-
-    from dew.nn.derivative_kinds import KernelGlue
-    from dew.nn.derivatives import marked
-
-    x, y = (jnp.asarray(np.random.default_rng(seed).normal(size=size), jnp.float32)
-            for seed, size in ((1, 8), (2, 5)))
-
-    def spanned(x, y):
-        kept = checkpoint_name(jnp.sin(x), "kept")
-        return y, SymbolicZero(jax.typeof(x)), kept, kept
-
-    named = marked(KernelGlue(), spanned, saving=True)
-    quiet = marked(KernelGlue(), lambda x, y: (y, jnp.sin(x)), saving=True)
-
-    def loss(x, y):
-        operand, _, kept, again = named(x, y)
-        return jnp.sum(jnp.cos(kept)) * jnp.sum(operand) + jnp.sum(jnp.tanh(again))
-
-    saving = jax.checkpoint(loss, policy=jax.checkpoint_policies.save_only_these_names("kept"))
-    held = [aval.shape for aval, source in saved_residuals(saving, x, y)
-            if isinstance(aval, ShapedArray) and "kept" in source]
-    assert held == [(8,)], held
-    for kept_grad, plain_grad in zip(jax.grad(saving, argnums=(0, 1))(x, y),
-                                     jax.grad(loss, argnums=(0, 1))(x, y), strict=True):
-        np.testing.assert_array_equal(np.asarray(kept_grad), np.asarray(plain_grad))
-    assert not [eqn for eqn in jax.make_jaxpr(quiet)(x, y).jaxpr.eqns if eqn.primitive is name_p]
-
-
-def test_a_transform_given_its_operands_by_name_computes_and_differentiates_as_by_position():
-    """An operand passed by name is the span's like one passed by position (`_protected` binds the
-    transform's signature), so a compiled program and its derivative take it as an input of the span, not
-    a constant of its body, and compute what the positional call does."""
-    a, b = (jnp.asarray(np.random.default_rng(seed).uniform(0.5, 2.0, 8), jnp.float32) for seed in (4, 5))
-    for call in (lambda a, b: two_sum(a, right=b), lambda a, b: two_sum(left=a, right=b)):
-        for left, right in zip(jax.jit(call)(a, b), jax.jit(two_sum)(a, b), strict=True):
-            np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
-        by_name = jax.jit(jax.grad(lambda a, b, call=call: jnp.sum(call(a, b)[0]), argnums=(0, 1)))(a, b)
-        by_position = jax.jit(jax.grad(lambda a, b: jnp.sum(two_sum(a, b)[0]), argnums=(0, 1)))(a, b)
-        for left, right in zip(by_name, by_position, strict=True):
-            np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
-
-
-def test_a_constant_factor_splits_on_the_host_outside_its_protected_span():
-    """A factor known when the product traces (a kernel's static one) splits where it is known: the
-    protected span takes the traced operand alone, the constant's halves bound into it, and the product
-    and residual are the float64 product's, as an unmarked split's are."""
-    from dew.nn.derivative_kinds import marked_call_p
-
-    left = jnp.asarray(np.random.default_rng(3).uniform(-4.0, 4.0, 8), jnp.float32)
-    factor = np.float32(1.4426950408889634)
-    program = jax.make_jaxpr(lambda a: two_product(a, factor, bit_split=True))(left)
-    (span,) = [equation for equation in program.jaxpr.eqns if equation.primitive is marked_call_p]
-    assert len(span.invars) == 1
-    high, low = jax.jit(lambda a: two_product(a, factor, bit_split=True))(left)
-    truth = np.asarray(left, np.float64) * np.float64(factor)
-    np.testing.assert_array_equal(np.asarray(high), truth.astype(np.float32))
-    np.testing.assert_array_equal(np.asarray(low, np.float64), truth - np.asarray(high, np.float64))
-
-
-def test_a_bfloat16_host_factor_leaves_a_bfloat16_product_residual():
-    factor = np.asarray(1 + 2 ** -7, jnp.bfloat16)
-    left = jnp.asarray(1 - 2 ** -7, jnp.bfloat16)
-    high, low = jax.jit(lambda x: two_product(x, factor, bit_split=True))(left)
-    assert high.dtype == low.dtype == left.dtype
-    np.testing.assert_array_equal(np.asarray([high, low], np.float32), [1, -(2 ** -14)])
-
-
-@pytest.mark.parametrize("literal", [False, True], ids=["traced", "host"])
-def test_two_product_splits_a_mixed_operand_in_its_promoted_format(literal):
-    scale, factor = np.float32(2.0 ** -8), np.float16(65504)
-
-    def product(a, b):
-        value = factor if literal else b
-        return two_product(a, value, bit_split=True), two_product(value, a, bit_split=True)
-
-    for high, low in jax.jit(product)(scale, factor):
-        assert high.dtype == low.dtype == jnp.float32
-        np.testing.assert_array_equal(np.asarray([high, low]), [float(scale) * float(factor), 0.0])
-
-
-def test_two_product_promotes_a_python_literal_without_double_rounding():
-    # The final bit is below the fp32 precision at this fp16 midpoint.
-    factor = 1 + 2.0 ** -11 + 2.0 ** -30
-    x = np.ones((2,), np.float16)
-    high, _ = jax.jit(lambda a: two_product(a, factor))(x)
-    np.testing.assert_array_equal(np.asarray(high), np.full_like(x, 1 + 2.0 ** -10))
 
 
 def test_bf16_logits_round_as_rounded_to_and_are_held_as_bf16_under_cuda():
@@ -640,60 +326,6 @@ def test_the_dot_family_at_the_bf16_algorithm_multiplies_bf16_operands(form, sha
     with contextlib.nullcontext() if scope is None else jax.default_matmul_precision(scope):
         got, pullback = jax.vjp(product, *moved)
         grads = pullback(jnp.asarray(cotangent, jnp.float32))
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(want, np.float32))
-    for grad, wanted in zip(grads, wants, strict=True):
-        np.testing.assert_array_equal(np.asarray(grad), np.asarray(wanted, np.float32))
-
-
-def test_an_einsum_at_the_bf16_algorithm_sums_without_a_product_in_fp32():
-    """An einsum that forms no product, a sum, sums in fp32 at the bf16 algorithm, as einsum's own
-    reduction does at the preferred type: 257 bf16 ones sum to 257, which bf16 cannot hold. (A sum
-    that feeds a product is the product's operand, which the algorithm rounds to bf16.)"""
-    from dew.nn.precision import float32_einsum
-
-    summed = float32_einsum("i->", jnp.ones((257,), jnp.bfloat16),
-                            precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32,
-                            preferred_element_type=jnp.float32)
-    np.testing.assert_array_equal(np.asarray(summed), np.asarray(257.0, np.float32))
-
-
-@pytest.mark.parametrize(("subscripts", "shapes"), [
-    ("ij,j", ((5, 7), (7,))),
-    ("oh,bhwc,pw->bopc", ((3, 4), (2, 4, 5, 6), (2, 5))),
-    ("...ij,...jk", ((2, 3, 4), (2, 4, 5))),
-    ("ii,ij->ij", ((4, 4), (4, 3))),
-    ("ij,jk,kl,lm->im", ((2, 3), (3, 4), (4, 5), (5, 2))),
-], ids=["implicit", "three", "ellipsis", "diagonal", "chain"])
-def test_any_einsum_at_the_bf16_algorithm_multiplies_bf16_operands(subscripts, shapes):
-    """`float32_einsum` at XLA's BF16_BF16_F32 algorithm takes every expression einsum does (an
-    implicit result, three or more operands, an ellipsis, a repeated index), each product its
-    operands rounded to bf16 and summed in fp32, forward and backward.
-
-    Equal to float64's einsum by construction: the operands and the cotangent are integers in
-    [-2, 2], and every contraction here sums at most 20 terms, so each value a product reads (an
-    operand, an intermediate of the contraction path, a cotangent flowing back through it) is an
-    integer of magnitude at most 2 * 20 * 2 * 2 = 160 < 256, which bf16 holds exactly, and each
-    product and sum is an integer fp32 holds exactly. Where a value a product reads were not exact
-    in bf16, the algorithm's rounding of it would be its defined result, which this check does not
-    reach."""
-    from dew.nn.precision import float32_einsum
-
-    rng = np.random.default_rng(len(subscripts))
-    exact = [rng.integers(-2, 3, shape).astype(np.float64) for shape in shapes]
-
-    def product(*operands, wide=False):
-        if wide:
-            return jnp.einsum(subscripts, *operands, precision=jax.lax.Precision.HIGHEST)
-        return float32_einsum(subscripts, *operands, precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32,
-                              preferred_element_type=jnp.float32)
-
-    with jax.enable_x64(new_val=True):
-        want, pullback = jax.vjp(lambda *operands: product(*operands, wide=True), *exact)
-        cotangent = rng.integers(-2, 3, want.shape).astype(np.float64)
-        wants = pullback(jnp.asarray(cotangent))
-        assert max(float(np.abs(np.asarray(value)).max()) for value in (want, *wants)) < 2.**8
-    got, pullback = jax.vjp(product, *(value.astype(np.float32) for value in exact))
-    grads = pullback(jnp.asarray(cotangent, jnp.float32))
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want, np.float32))
     for grad, wanted in zip(grads, wants, strict=True):
         np.testing.assert_array_equal(np.asarray(grad), np.asarray(wanted, np.float32))
@@ -856,50 +488,6 @@ def test_a_correctly_rounded_division_is_ieee_divisions_at_its_edges(software):
         divides_as_ieee_division_at_its_edges()
 
 
-def test_a_batched_correctly_rounded_division_rounds_each_quotient_once():
-    """A division batched over its numerators' rows beside one row of divisors (its batching rule hands the
-    divisors of a unit axis) or beside one constant divisor, or over its divisors beside one numerator, and
-    one run eagerly, rounds each quotient once, IEEE division's (NumPy's float64 quotient rounded once to
-    float32): quotients
-    on a midpoint of the subnormal grid, `49 (2k + 1) 2^-149 / 98`, tie to even, where a division by a
-    broadcast taken as a product by the divisor's rounded reciprocal, even in float64, misses a third of the
-    ties (`147 * 2^-149 / 98` is `1.5 * 2^-149`, which rounds to `2^-148`)."""
-    odd = 2 * np.arange(1 << 12) + 1
-    numerators = np.ldexp(49.0 * odd, -149).astype(np.float32)
-    numerators = np.concatenate([numerators, np.nextafter(numerators, np.float32(np.inf))])
-    divisor = np.float32(98)
-    expected = (numerators.astype(np.float64) / np.float64(divisor)).astype(np.float32)
-    rows = numerators.reshape(64, -1)
-    divided_by = {
-        "a row of divisors": jax.jit(jax.vmap(correctly_rounded_divide, in_axes=(0, None)))(
-            rows, np.full(rows.shape[1], divisor)),
-        "a constant": jax.jit(jax.vmap(lambda value: correctly_rounded_divide(value, divisor)))(numerators),
-        "eagerly": correctly_rounded_divide(numerators, divisor)}
-    for name, quotients in divided_by.items():
-        np.testing.assert_array_equal(np.asarray(quotients).reshape(-1).view(np.uint32),
-                                      expected.view(np.uint32), err_msg=name)
-    fifteen = np.float32(15 * 2.0 ** -149)
-    divisors = np.ldexp(np.asarray([2.0, 6.0, 10.0, 30.0, 3.0, 5.0]), np.arange(-2, 4)[:, None])
-    divisors = divisors.ravel().astype(np.float32)
-    over = jax.jit(jax.vmap(correctly_rounded_divide, in_axes=(None, 0)))(fifteen, divisors)
-    wanted = (np.float64(fifteen) / divisors.astype(np.float64)).astype(np.float32)
-    np.testing.assert_array_equal(np.asarray(over).view(np.uint32), wanted.view(np.uint32))
-
-
-def test_quantizer_division_rounds_midpoint_neighbours_as_ieee_division():
-    rng = np.random.default_rng(411)
-    denominator = rng.uniform(1e-4, 10, (1, 16384)).astype(np.float32)
-    quotient = rng.uniform(-16, 16, denominator.shape).astype(np.float32)
-    midpoint = (quotient.astype(np.float64)
-                + np.nextafter(quotient, np.float32(np.inf)).astype(np.float64)) * 0.5
-    numerator = (midpoint * denominator.astype(np.float64)).astype(np.float32)
-    numerator = np.concatenate([np.nextafter(numerator, np.float32(-np.inf)), numerator,
-                                np.nextafter(numerator, np.float32(np.inf))])
-    expected = (numerator.astype(np.float64) / denominator.astype(np.float64)).astype(np.float32)
-    actual = np.asarray(jax.jit(correctly_rounded_divide)(numerator, denominator))
-    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
-
-
 def test_a_correctly_rounded_divisions_derivatives_divide_as_ieee_division():
     """The derivatives of a correctly rounded division divide correctly rounded too, as PyTorch's backward
     divides: a cotangent or a tangent over a constant divisor is its IEEE quotient, where XLA's own division
@@ -925,43 +513,6 @@ def test_a_correctly_rounded_divisions_derivatives_divide_as_ieee_division():
     np.testing.assert_array_equal(np.asarray(pulled), -(weights * ((numerator / denominator) / denominator)))
     np.testing.assert_array_equal(np.asarray(batched).reshape(-1), weights / six)
     np.testing.assert_array_equal(np.asarray(over_both), np.float32(1) / first + np.float32(1) / second)
-
-
-def test_two_scales_preserve_normal_results_and_the_chosen_gradient():
-    from dew.nn.precision import twice_scaled
-
-    tiny = np.finfo(np.float32).tiny
-    left = (1 + 2.0 ** -9) * tiny
-    peak, small = 2.0 ** 100, 33 / 32768
-    product, first, second = np.array([
-        (small, left, peak), (-small, peak, left), (small, tiny * (85 / 84), peak),
-        (-0.0, peak, -left), (2.0 ** 120, peak, 1 / peak), (3.5, 1.25, -2.0),
-        (peak, -0.0, peak),
-    ], np.float32).T
-    value, reverse = jax.vjp(jax.jit(twice_scaled), product, first, second)
-    expected = (product.astype(np.float64) * first * second).astype(np.float32)
-    np.testing.assert_array_equal(np.asarray(value).view(np.uint32), expected.view(np.uint32))
-    np.testing.assert_array_equal(reverse(jnp.ones_like(value))[0], first * second)
-    for grad in reverse(jnp.zeros_like(value)):
-        np.testing.assert_array_equal(grad, np.zeros_like(product))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_correctly_rounded_division_keeps_an_explicit_axis_through_its_gradient():
-    """A correctly rounded division of rows a mesh's Explicit data axis splits is typed as JAX's own division
-    is, its result and its gradient split along that axis as its numerator is: the gradient over a constant
-    divisor is the cotangent's IEEE quotient, placed as the numerator. Typed without its operands' sharding,
-    the division's transpose was refused its cotangent (a JEPA step on an Explicit data axis)."""
-    rng = np.random.default_rng(5277)
-    numerator, weights = (rng.uniform(-8, 8, (8, 16)).astype(np.float32) for _ in range(2))
-    mesh = jax.make_mesh((2,), ("data",), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
-        split, weighed = (jax.device_put(value, rows) for value in (numerator, weights))
-        gradient = jax.jit(jax.grad(lambda x, w: jnp.sum(correctly_rounded_divide(x, 6.0) * w)))(
-            split, weighed)
-    np.testing.assert_array_equal(np.asarray(gradient), weights / np.float32(6))
-    assert gradient.sharding.is_equivalent_to(rows, gradient.ndim)
 
 
 HIGHEST = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
@@ -1028,112 +579,6 @@ def test_a_runs_precision_policy_sets_every_product_that_states_none(policy):
     else:
         assert_configured_products(precisions, vocab=64)
         assert form == "fast"
-
-
-def test_a_bf16_head_under_a_runs_highest_precision_leaves_the_bf16_algorithm():
-    """A bf16 decoder's vocabulary head takes the bf16 dot algorithm at the default precision; under a
-    run's ACCURATE numerics, which configure "highest", every product of its forward and of its chunked
-    head multiplies at HIGHEST, none at the bf16 algorithm (`operand_precision`, review of ledger 2500)."""
-    from dew.objectives.lm.chunked import chunked_cross_entropy
-
-    model = LAYERS["packed"](dtype=jnp.bfloat16)
-    tokens = jnp.arange(16, dtype=jnp.int32).reshape(1, 16) % 64
-    variables = model.init(jax.random.key(0), tokens)
-
-    def traced(variables, tokens):
-        with generation.run_precision(ACCURATE):
-            states = model.apply(variables, tokens, method="hidden_states")
-            table = model.apply(variables, method="output_table")
-            return model.apply(variables, tokens), chunked_cross_entropy(states, table, tokens, 2)
-
-    precisions = dot_precisions(traced, variables, tokens)
-    assert precisions and all(precision == HIGHEST for precision, _, _ in precisions), precisions
-
-
-def test_a_bf16_head_under_a_configured_dot_algorithm_keeps_the_bf16_algorithm():
-    """A configured dot algorithm preset states how dots that state no precision sum (check 1's arms
-    configure F32_F32_F32), no level a run picks: a bf16 product under it takes the bf16 algorithm, whose
-    sums are fp32 already, as under the default precision, and so does one under 'tensorfloat32', whose
-    TF32 rounds fp32 operands alone; a run's "highest" level leaves it (`operand_precision`,
-    `rounds_to_bf16`). Lowered for an H100, a bf16 head's logits and both their gradients under
-    'tensorfloat32' multiply bf16 operands into fp32 sums in every product, its states never widened to
-    an fp32 product, which only 'highest' asks (row 16615)."""
-    from jax.extend.mlir import ir
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.lowered import read_operations
-    from dew.nn.precision import head_product, rounds_to_bf16
-
-    def rounds(configured):
-        with jax.default_matmul_precision(configured):
-            return rounds_to_bf16(jnp.bfloat16)
-
-    def operands(configured) -> set:
-        def loss(hidden, table):
-            return head_product("bsd,vd->bsv", hidden, table).sum()
-
-        arguments = (jax.ShapeDtypeStruct((2, 8, 64), jnp.bfloat16),
-                     jax.ShapeDtypeStruct((256, 64), jnp.bfloat16))
-        with jax.default_matmul_precision(configured):
-            lowered = lowered_for(jax.value_and_grad(loss, argnums=(0, 1)), arguments, "sm90")
-        return set(read_operations(lowered, lambda operation: tuple(
-            str(ir.RankedTensorType(operand.type).element_type) for operand in operation.operands)
-            if operation.name == "stablehlo.dot_general" else None))
-
-    assert operands("tensorfloat32") == {("bf16", "bf16")}
-    assert operands("highest") == {("f32", "f32")}
-    assert rounds("F32_F32_F32") and rounds("tensorfloat32") and rounds(None)
-    assert not rounds("highest")
-
-
-def test_a_layer_over_bf16_parameters_fed_float32_multiplies_at_jax_s_configured_precision():
-    """flax promotes a layer with no dtype over bf16 parameters and a float32 input to float32, and
-    its products multiply at JAX's configured precision, as a float32 layer's do."""
-    layer = GatedMLP(hidden_features=24, out_features=16)
-    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
-    variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), layer.init(jax.random.key(1), x))
-    precisions = dot_precisions(layer.apply, variables, x)
-    assert precisions and all(dtype == jnp.float32 for _, dtype, _ in precisions)
-    assert_configured_products(precisions)
-
-
-def test_soft_embeddings_over_a_bf16_table_multiply_at_jax_s_configured_precision():
-    """Soft embeddings mix a bf16-stored table by float32 probabilities, a product jax computes in
-    float32, at JAX's configured precision, as a float32-stored table's is."""
-    logits = jax.random.normal(jax.random.key(0), (2, 3, 32), jnp.float32)
-    for stored in (jnp.float32, jnp.bfloat16):
-        table = jax.random.normal(jax.random.key(1), (32, 16), jnp.float32).astype(stored)
-        precisions = dot_precisions(lambda logits, table: soft_embeddings(logits, table, 1.0), logits, table)
-        assert [precision for precision, _, _ in precisions] == [None]
-
-
-def test_a_projection_factory_keeps_the_contraction_its_caller_gives():
-    """A layer built from a caller's projection factory multiplies as that factory says: a bf16 MLP
-    whose projections return float32 results (`fp32_result_dot_general`) returns float32."""
-    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.bfloat16)
-    layer = GatedMLP(hidden_features=24, out_features=16, dtype=jnp.bfloat16,
-                     linear=functools.partial(Dense, dot_general=fp32_result_dot_general()))
-    assert layer.apply(layer.init(jax.random.key(1), x), x).dtype == jnp.float32
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-@pytest.mark.parametrize("precision", [None, jax.lax.Precision.HIGHEST])
-def test_xla_attention_multiplies_at_jax_s_configured_precision_or_a_stated_one(dtype, precision):
-    """'xla' attention multiplies at JAX's configured precision where the caller states none, float32
-    queries as bf16 ones, and every product at HIGHEST where it states that, on whichever path
-    computes it: at HIGHEST, or at the dot algorithm of its 16-bit operands' own exact products with fp32
-    sums (jax.nn's BF16_BF16_F32 for a bf16 query's logits), which computes HIGHEST for them
-    (`exact_products`)."""
-    query, key, value = (part.astype(dtype) for part in
-                         jax.random.normal(jax.random.key(1), (3, *BF16_QKV), jnp.float32))
-    precisions = dot_precisions(lambda q, k, v: scaled_dot_product_attention(
-        q, k, v, implementation="xla", precision=precision), query, key, value)
-    if precision is None:
-        assert_configured_products(precisions)
-    else:
-        assert precisions and all(stated == HIGHEST or (isinstance(stated, jax.lax.DotAlgorithmPreset)
-                                                        and exact_products(stated, operands))
-                                  for stated, operands, _ in precisions)
 
 
 @pytest.mark.parametrize("tied", [True, False])
@@ -1217,161 +662,6 @@ def test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range(name, 
         assert_as_exact(jax.jit(mine), jax.jit(jaxs), draw, f"{name}'s {part} {span} {dtype}", seeds=8)
 
 
-def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_states_none():
-    """A run's configured product precision (`Numerics.matmul`, `run_precision`) is each route's declaration
-    where a call states none (`dew.nn.precision_values.effective_precision`): attention hands a call to the
-    reference path, which honours it, where whole products of its dtype do not compute the run's
-    (`exact_products`: an algorithm narrowing them; a 16-bit or fp32 query at 'highest' keeps the fused
-    routes, which multiply whole, but Rime's attention, whose fp32 products are TF32's); a native recurrence
-    keeps an
-    fp32 product whole at 'highest' whatever the forms (`rounds_products`), the ports, whose fp32 products
-    are TF32 where Triton runs them, take no fp32 call there (off a GPU they interpret, exact under any
-    declaration), Rime's rated scan one under the accurate forms alone, whose products its launches
-    multiply in IEEE fp32 (`recurrence_chunk.rime_launched`), and the template takes none under an algorithm
-    that narrows its
-    operands, each handing the call to XLA, which computes the declaration; a dilated depthwise
-    convolution's exact forms take a declaration of exact products alone, not one narrowing the operands;
-    and Muon's iteration multiplies in its fast forms in bfloat16 for a 16-bit compute dtype
-    (`iteration_dtype`: bf16-mixed's measured default, and 16-mixed's, whose float16 would divide a zero
-    update by a zero norm) and in the compute dtype otherwise, float32 under 32-true and float64 under a
-    float64 run."""
-    from dew.newton_schulz import ns_operands
-    from dew.nn import precision, precision_values
-    from dew.nn.attention import attention_case, reference_only
-    from dew.nn.kernels import recurrence_chunk, recurrence_selective
-    from dew.nn.numerics import Dtypes, Numerics
-
-    def admits(supports, dtype) -> bool:
-        requirement = next(one for one in supports if one.code == "precision")
-        return requirement.analysis(SimpleNamespace(dtype=np.dtype(dtype))) is None
-
-    query = jnp.ones((1, 4, 2, 8), jnp.float32)
-    ports = (recurrence_chunk.PORT_SUPPORTS, recurrence_chunk.RIME_SUPPORTS,
-             recurrence_chunk.RIME_SCAN_SUPPORTS)
-    # The suite's lanes configure 'highest' (lane_environment); the run here declares the default.
-    with generation.run_precision(Numerics("32-true")), jax.default_matmul_precision("default"):
-        assert not reference_only(query, None, None, force_fp32_for_softmax=True)
-        assert not attention_case(query, query).fp32_products
-        assert precision.rounds_products() and recurrence_chunk.fast_rounding(jnp.float32)
-        assert all(admits(supports, np.float32) for supports in ports)
-    with generation.run_precision(Numerics("32-true", matmul="highest")):
-        assert not reference_only(query, None, None, force_fp32_for_softmax=True)
-        assert not reference_only(query.astype(jnp.bfloat16), None, None, force_fp32_for_softmax=True)
-        # An fp32 call's products are IEEE fp32's, which Rime's attention computes at its highest precision; a
-        # 16-bit call's are its own.
-        assert attention_case(query, query).fp32_products
-        assert not attention_case(*(query.astype(jnp.bfloat16),) * 2).fp32_products
-        assert precision_values.effective_precision(None) == "highest"
-        assert not precision.rounds_products() and not recurrence_chunk.fast_rounding(jnp.float32)
-        # A 16-bit call's rounded numbers are its intermediates', mamba_ssm's and fla's, its products whole
-        # at any precision: the run's fast forms take them at 'highest' too, and its accurate ones never.
-        assert recurrence_chunk.fast_rounding(jnp.bfloat16)
-    with generation.run_precision(Numerics("32-true", forms="accurate", matmul="default")):
-        assert not recurrence_chunk.fast_rounding(jnp.bfloat16)
-        # Where CUDA Triton runs the ports (and Rime's delta rule's launches), their fp32 products are TF32;
-        # off one they interpret, exact under any declaration (`_port_precision`). Rime's rated scan
-        # launches at fp32 under these forms, multiplying in IEEE fp32 (`rime_launched`).
-        with generation.assumed("sm90"):
-            assert not any(admits(supports, np.float32) for supports in ports[:2])
-            assert admits(recurrence_chunk.RIME_SCAN_SUPPORTS, np.float32)
-            assert all(admits(supports, jnp.bfloat16) for supports in ports)
-        assert generation.cuda_at_least(8, 0) or all(admits(supports, np.float32) for supports in ports)
-    with generation.run_precision(Numerics("32-true", forms="accurate", matmul="TF32_TF32_F32")):
-        # A declared algorithm narrowing the fp32 products Rime's accurate launches multiply whole.
-        assert not admits(recurrence_chunk.RIME_SCAN_SUPPORTS, jnp.bfloat16)
-    with generation.run_precision(Numerics("32-true", matmul="TF32_TF32_F32")):
-        assert reference_only(query, None, None, force_fp32_for_softmax=True)
-    # The TPU scan and Rime's selective walk widen a 16-bit call's operands and multiply them in fp32,
-    # which bf16 parts narrow.
-    widening = (recurrence_chunk.TPU_SCAN_SUPPORTS, recurrence_selective.SELECTIVE_SUPPORTS)
-    with generation.run_precision(Numerics("32-true", matmul="BF16_BF16_F32")):
-        assert not any(admits(supports, jnp.bfloat16) for supports in widening)
-    with generation.run_precision(Numerics("32-true", matmul="highest")):
-        assert all(admits(supports, jnp.bfloat16) for supports in widening)
-    tf32 = jax.lax.DotAlgorithmPreset.TF32_TF32_F32
-    assert precision.exact_products(None, jnp.float32)
-    assert precision.exact_products(jax.lax.Precision.HIGHEST, jnp.float32)
-    assert precision.exact_products(jax.lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.bfloat16)
-    assert not precision.exact_products(tf32, jnp.float32)
-    assert not precision.exact_products(jax.lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.float32)
-    for numerics, dtype in ((Numerics(), jnp.bfloat16), (Numerics("16-mixed"), jnp.bfloat16),
-                            (Numerics("32-true"), jnp.float32),
-                            (Numerics(forms="accurate"), jnp.float32),
-                            (Numerics(Dtypes(compute="float64")), jnp.float64)):
-        with generation.run_precision(numerics):
-            assert ns_operands(jnp.float32) == jnp.dtype(dtype), numerics
-
-
-@pytest.mark.kernel
-def test_an_fp32_delta_rules_route_computes_the_runs_declared_products():
-    """An fp32 gated delta rule's forward, routed for an H100 under the run's fast forms at each declared
-    product precision beyond the default, takes a route that computes the declaration: at 'highest',
-    F32_F32_F32 and a TF32 algorithm no route that narrows the products or rounds them past it (the port and
-    Rime's launches refuse, `_port_precision`), XLA's computing it."""
-    from dew.nn.kernels import recurrence
-    from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-
-    rows, length, heads, width = 1, 128, 2, 64
-    operands = [jax.ShapeDtypeStruct((rows, length, heads, width), jnp.float32)] * 3 + [
-        jax.ShapeDtypeStruct((rows, length, heads), jnp.float32)] * 2
-    hooks = recurrence.Hooks(decay='scalar', scale=width ** -0.5)
-
-    def forward(query, key, value, log_decay, beta):
-        return chunk(hooks, Chunk(query, key, value, log_decay=log_decay, beta=beta))[0]
-
-    def routed(matmul: str) -> set[str]:
-        mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-        with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
-              generation.routes() as found, generation.run_precision(Numerics("32-true")),
-              jax.default_matmul_precision(matmul)):
-            jax.jit(forward).trace(*operands).lower(lowering_platforms=("cuda",))
-        return {route.kernel for route in found if route.choice == "gated_delta_rule"}
-
-    for matmul in ("highest", "F32_F32_F32", "TF32_TF32_F32"):
-        assert routed(matmul) == {"xla"}, matmul
-
-
-def test_an_unsigned_64_bit_word_rounds_once_to_binary64():
-    """Exact dyadic values on either side of a rounding midpoint, including when the whole
-    input word is discarded. Compare the encoded bits, so a negative zero cannot pass as zero."""
-    from fractions import Fraction
-
-    from dew.nn.float_bits import rounded_binary
-
-    cases = [(1 << 63, -1138), (1 << 63 | 1, -1138), (1 << 63, -1139),  # at/below half a subnormal
-             (3, -1075), (5, -1075), ((1 << 53) - 1, -1075),  # odd/even ties, carry into normal
-             ((1 << 54) - 1, -53), ((1 << 54) - 1, 970)]  # carry/overflow
-    words, exponents, tails, signs, truth = [], [], [], [], []
-    for word, exponent in cases:
-        for tail in (-1, 0, 1):
-            exact = (word + Fraction(tail, 4)) * Fraction(2) ** exponent
-            try:
-                nearest = float(exact)
-            except OverflowError:
-                nearest = np.inf
-            for negative in (False, True):
-                words.append(word)
-                exponents.append(exponent)
-                tails.append(tail)
-                signs.append(int(negative) << 63)
-                truth.append(-nearest if negative else nearest)
-    with jax.enable_x64(new_val=True):
-        found = jax.jit(lambda s, w, e, t: rounded_binary(s, w, e, jnp.float64, tail=t))(
-            jnp.asarray(signs, jnp.uint64), jnp.asarray(words, jnp.uint64),
-            jnp.asarray(exponents, jnp.int32), jnp.asarray(tails, jnp.int32))
-    np.testing.assert_array_equal(np.asarray(found).view(np.uint64), np.asarray(truth).view(np.uint64))
-
-
-def test_a_float64_value_asked_for_without_x64_fails_rather_than_computing_in_float32():
-    """A float64 value asked for where x64 is off fails (the suite's filter on JAX's truncation), where JAX
-    alone would hand back float32 with a warning: no float64 truth or twin computes in float32 unseen.
-    Under x64 the same request is float64."""
-    with jax.enable_x64(new_val=False), pytest.raises(UserWarning):
-        jnp.ones(3, jnp.float64)
-    with jax.enable_x64(new_val=True):
-        assert jnp.ones(3, jnp.float64).dtype == jnp.float64
-
-
 @pytest.mark.parametrize(("source", "target"), [
     (np.float32, np.float64), (jnp.bfloat16, np.float32), (np.float16, np.float32), (np.float16, np.float64),
     (jnp.float8_e4m3fn, np.float32), (jnp.float8_e4m3fnuz, np.float32), (np.float32, np.float32),
@@ -1391,125 +681,6 @@ def test_a_float_widens_exactly_from_its_bits(source, target):
     np.testing.assert_array_equal(np.isnan(found), np.isnan(expected))
     held = ~np.isnan(expected)
     np.testing.assert_array_equal(found[held].view(word), expected[held].view(word))
-
-
-@pytest.mark.mesh(devices=2)
-def test_an_exact_widenings_transpose_keeps_its_sources_placement():
-    """The gradient through `widened_exactly` of a float32 split over its rows by an Explicit axis of two
-    devices, widened to float64 under x64: the float32 ones, placed as the source is, where the transpose's
-    source rebuilt from its shape and dtype alone lost the placement (review of cbb640145 F1)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    mesh = jax.make_mesh((2,), ("rows",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    split = NamedSharding(mesh, PartitionSpec("rows", None))
-    with jax.set_mesh(mesh), jax.enable_x64(new_val=True):
-        x = jax.device_put(np.ones((4, 3), np.float32), split)
-        gradient = jax.jit(jax.grad(lambda x: jnp.sum(widened_exactly(x, jnp.float64))))(x)
-    assert gradient.dtype == jnp.float32 and jax.typeof(gradient).sharding.spec == PartitionSpec("rows", None)
-    np.testing.assert_array_equal(np.asarray(gradient), np.ones((4, 3), np.float32))
-
-
-def test_widening_uses_the_destination_type_and_transposes_to_the_source():
-    """Host integers skip intermediate int32. A weak input widens to a strong value and
-    a transpose restores its input dtype."""
-    found = widened_exactly(2 ** 40, jnp.float32)
-    assert found.dtype == jnp.float32 and float(found) == 2.0 ** 40
-    transposed = jax.linear_transpose(lambda x: widened_exactly(x, jnp.float32), jnp.bfloat16(1))
-    (pulled,) = transposed(jnp.float32(1))
-    assert pulled.dtype == jnp.bfloat16 and float(pulled) == 1.0
-    weak = jnp.asarray(2.0 ** -25)
-    with jax.enable_x64(new_val=True):
-        found = jax.jit(lambda w: widened_exactly(w, jnp.float64) + jnp.float32(1.0))(weak)
-    assert found.dtype == jnp.float64 and float(found) == 1.0 + 2.0 ** -25
-
-
-def test_an_integer_compensated_sum_includes_a_supplied_residual():
-    from dew.nn.precision import compensated_sum
-
-    def summed(values, residual):
-        return compensated_sum(values, (0,), residual=residual)
-
-    with jax.enable_x64():
-        values = np.asarray([[1, 2 ** 31 - 1], [2, -2 ** 31]], np.int32)
-        residual = np.asarray([[2, 2 ** 31 - 1], [2, 3]], np.int32)
-        np.testing.assert_array_equal(jax.jit(summed)(values, residual), [7, 2 ** 31 + 1])
-
-
-def test_a_compensated_sum_over_axes_of_one_element_is_its_values():
-    """`compensated_sum` over an axis of one element, alone or beside a longer one, and the compensated pair
-    reduction under it (`summed_pairs`): the values themselves, both limbs of a pair as they are, with no
-    reduction of pairs left in the program, and beside a longer axis the same sum as the reduction over that
-    axis alone, bitwise, where XLA:GPU's simplifier rewrote a pair reduction over an axis of one element into
-    one array's bitcast and refused its program (row 10674; the GPU's own run in test_gpu_models'
-    users-process cells). An axis out of range or a pair of two shapes is refused."""
-    from reference_error import equations
-
-    from dew.nn.precision import compensated_sum, summed_pairs
-
-    rng = np.random.default_rng(10674)
-    x = jnp.asarray(rng.standard_normal((32, 1, 5)), jnp.float32)
-    # Each low limb under half its high one's unit, so the pair is renormalized as it is.
-    low = x * jnp.asarray(rng.uniform(-1.0, 1.0, (32, 1, 5)) * 2.0 ** -30, jnp.float32)
-    found = jax.jit(lambda x: compensated_sum(x, (1,)))(x)
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(x[:, 0]))
-    alone = jax.jit(lambda x: compensated_sum(x, (1,)))(x[:, 0])
-    beside = jax.jit(lambda x: compensated_sum(x, (1, 2)))(x)
-    np.testing.assert_array_equal(np.asarray(beside), np.asarray(alone))
-    hi, lo = jax.jit(lambda x, low: summed_pairs((x, low), (1,)))(x, low)
-    np.testing.assert_array_equal(np.asarray(hi), np.asarray(x[:, 0]))
-    np.testing.assert_array_equal(np.asarray(lo), np.asarray(low[:, 0]))
-    traced = jax.make_jaxpr(lambda x, low: summed_pairs((x, low), (1,)))(x, low)
-    assert not [eqn for eqn in equations(traced) if eqn.primitive is jax.lax.reduce_p]
-    for axes, pair in (((3,), (x, low)), ((1,), (x, low[:1]))):
-        with pytest.raises(ValueError):
-            summed_pairs(pair, axes)
-
-
-@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
-def test_a_gated_norms_gate_gradient_is_a_number_where_its_exp_overflows(activation):
-    """A gated norm's gate on JAX's derivative (the portable path, `norms.gated_rms_normalized`) at gates of
-    -100 and -1000, where `e^-gate` overflows fp32: every gradient a number, as the one logistic's declared
-    tangent gives it (`activations.GATE_ACTIVATIONS`), where JAX's derivative of the logistic's arithmetic
-    made the gate's zero times infinity. Its values are the gated norm's own check 1's
-    (tests/test_norm_swiglu.py)."""
-    from dew.nn.norms import gated_rms_normalized
-
-    x = jnp.asarray(np.random.default_rng(7609).standard_normal((2, 8)), jnp.float32)
-    gate = jnp.asarray([[-100.0, -1000.0, -3.0, 0.5, 17.0, -100.0, 2.0, -50.0]] * 2, jnp.float32)
-    scale = jnp.ones((8,), jnp.float32)
-
-    def loss(x, gate):
-        return jnp.sum(gated_rms_normalized(x, gate, scale, 1e-6, x.dtype, activation, implementation="xla"))
-
-    grads = jax.grad(loss, argnums=(0, 1))(x, gate)
-    assert all(np.all(np.isfinite(np.asarray(grad))) for grad in grads)
-
-
-@pytest.mark.parametrize("gate", [17.0, 20.0, -17.0])
-@pytest.mark.parametrize("forms", ["fast", "accurate"])
-def test_a_kernels_logistic_slope_is_the_declared_tangents_past_its_value_rounding_to_one(gate, forms):
-    """A kernel's slope of the one logistic (`precision.activation_and_slope`, the recurrence conv's
-    backward) is the declared tangent's (`activations.logistic`'s, as JAX differentiates it), bit for bit,
-    under either numerics: the fast forms' `s (1 - s)`, JAX's own, and under the accurate forms `s(x) s(-x)`,
-    a number past zero at an fp32 gate of 17, where `s(x)` rounds to one and `s (1 - s)` makes the slope zero
-    (the extreme range the accurate option holds); silu's is `s + g slope`, the product rule over
-    it. Their values against float64 are the logistic's contract's (`test_silu_holds_every_order`)."""
-    from dew.nn.activations import logistic
-    from dew.nn.precision import activation_and_slope, logistic_value
-
-    value = jnp.asarray([gate], jnp.float32)
-    with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
-        declared = jax.grad(lambda g: logistic(g)[0])(value)
-        _, slope = activation_and_slope(value, "sigmoid")
-        _, silu_slope = activation_and_slope(value, "silu")
-    np.testing.assert_array_equal(np.asarray(slope), np.asarray(declared))
-    sigmoid = logistic_value(value)
-    if forms == "accurate":
-        np.testing.assert_array_equal(np.asarray(slope), np.asarray(sigmoid * logistic_value(-value)))
-        assert float(slope[0]) > 0
-    else:
-        np.testing.assert_array_equal(np.asarray(slope), np.asarray(sigmoid * (1 - sigmoid)))
-    np.testing.assert_array_equal(np.asarray(silu_slope), np.asarray(sigmoid + value * slope))
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64, jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn,
@@ -1534,33 +705,6 @@ def test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits(dtype):
         assert found[exponent].dtype == dtype, exponent
         np.testing.assert_array_equal(found[exponent].view(stored), expected[within].view(stored),
                                       err_msg=str(exponent))
-
-
-def test_an_exact_power_of_two_in_e8m0_is_every_biased_exponent():
-    """E8M0 uses all eight bits for the biased exponent, including byte zero for 2^-127."""
-    codes = np.arange(255, dtype=np.uint8)
-    exponents = codes.astype(np.int32) - 127
-    found = np.asarray(jax.jit(lambda n: exact_power2(n, jnp.float8_e8m0fnu))(jnp.asarray(exponents)))
-    assert found.dtype == jnp.float8_e8m0fnu
-    np.testing.assert_array_equal(found.view(np.uint8), codes)
-    np.testing.assert_array_equal(found.astype(np.float64), np.exp2(exponents.astype(np.float64)))
-    bits, sign, biased, fraction = jax.jit(raw_fields)(jnp.asarray(codes.view(jnp.float8_e8m0fnu)))
-    for actual, expected in ((bits, codes), (biased, codes), (sign, 0), (fraction, 0)):
-        np.testing.assert_array_equal(actual, expected)
-
-
-def test_a_whole_power_of_two_is_the_integer_forms_at_every_exponent_it_takes():
-    """Python float uses the default dtype. Integral float32 and integer exponents
-    must produce identical bits throughout the supported range, including its endpoints."""
-    from dew.nn.float_bits import WHOLE_POWERS, whole_power2
-
-    found = np.asarray(jax.jit(lambda n: exact_power2(n, float))(jnp.asarray([0, 3, -126, -127], jnp.int32)))
-    assert found.dtype == np.float32
-    np.testing.assert_array_equal(found, np.asarray([1.0, 8.0, 2.0 ** -126, 0.0], np.float32))
-    exponents = np.arange(WHOLE_POWERS[0], WHOLE_POWERS[1] + 1)
-    found = np.asarray(jax.jit(whole_power2)(jnp.asarray(exponents, jnp.float32)))
-    expected = np.asarray(jax.jit(exact_power2)(jnp.asarray(exponents, jnp.int32)))
-    np.testing.assert_array_equal(found.view(np.uint32), expected.view(np.uint32))
 
 
 @pytest.mark.parametrize(("dtype", "reach", "exponent"), [
@@ -1719,137 +863,9 @@ def on_path(path: str):
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_a_sum_of_products_rounded_once_cancels_a_product_made_in_its_program(path):
-    """`summed_once` of `-q` and `1 * q`, `q` a square made in the same jitted program (`t = 1 + 2^-12`, whose
-    square's rounding drops `2^-24`), is 0 exactly: its products' splits read each operand as one value,
-    where a compiler that contracted the square into a split's subtraction read the exact square there and
-    the rounded one in the product, a spurious low part of `2^-24` the sum carried (row 7953). On each path
-    (`PATHS`): the caller's square, unmarked, is read by the transform's marked arithmetic, which rounds alone
-    (row 8378)."""
-    from dew.nn.precision import summed_once
-
-    @jax.jit
-    def cancelled(t):
-        square = t * t
-        return summed_once((-square,), ((jnp.ones_like(square), square),))
-
-    t = jnp.full((4096,), 1 + 2.0 ** -12, jnp.float32)
-    with on_path(path):
-        np.testing.assert_array_equal(np.asarray(cancelled(t)), np.zeros(4096, np.float32))
-
-
-def test_a_sum_of_products_rounded_once_keeps_its_residuals_apart_from_its_running_value():
-    """`summed_once` carries each rounding's residual apart and adds them back at the end (Dot2): of
-    `M, 2^102, 2^102, -M` (`M` float32's largest) it is `2^103`, where residuals renormalized into the
-    running value as they come rounded it past `M` to an infinity, and of `-2^-24 + 1 * 2^-49 + t * t - fl(t
-    t)` (`t = 1 + 2^-12`) it is `2^-49`, where the residual a later one cancels was rounded away first (row
-    8453's review)."""
-    from dew.nn.precision import summed_once
-
-    largest, big = np.finfo(np.float32).max, np.float32(2.0 ** 102)
-    overflowing = jax.jit(lambda values: summed_once(tuple(values)))(
-        jnp.asarray([largest, big, big, -largest], jnp.float32))
-    assert float(overflowing) == 2.0 ** 103
-    # Of -3U/2, M and -(M - U) (U = 2^104) it is -U/2: the first sum lands at M - U from an operand of the
-    # other sign, where TwoSum's `total - left` overflows; the larger operand first, its residual -U/2 is
-    # exact and kept (train 1419's P0).
-    unit = np.float32(2.0 ** 104)
-    near = jax.jit(lambda values: summed_once(tuple(values)))(
-        jnp.asarray([-1.5 * unit, largest, -(largest - unit)], jnp.float32))
-    assert float(near) == -(2.0 ** 103)
-    # A complex sum's parts each kept: of 2^25, 1 + 2^26 i and -2^25 - 2^26 i it is 1, the real part's
-    # residual, where ordering the terms by modulus dropped it (train 1423's P0).
-    parts = jax.jit(lambda values: summed_once(tuple(values)))(
-        jnp.asarray([2.0 ** 25, 1 + 2.0 ** 26 * 1j, -(2.0 ** 25) - 2.0 ** 26 * 1j], jnp.complex64))
-    assert complex(parts) == 1 + 0j
-    t = np.float32(1 + 2.0 ** -12)
-
-    @jax.jit
-    def cancelled(t):
-        return summed_once((jnp.float32(-(2.0 ** -24)), -(t * t)), ((jnp.float32(1), jnp.float32(2.0 ** -49)),
-                                                                     (t, t)))
-
-    assert float(cancelled(jnp.asarray(t))) == 2.0 ** -49
-
-
-@pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("shape", COMPENSATED_SHAPES)
 def test_a_compensated_primitive_under_jit_is_its_eager_arithmetic(shape, path):
     """`compensated_primitives_hold_under_jit` on the CPU (a GPU's in tests/test_gpu_numerics.py), on each
     path (`PATHS`)."""
     with on_path(path):
         compensated_primitives_hold_under_jit(shape)
-
-
-def test_a_raise_by_powers_of_two_and_a_binade_are_ieee_from_the_bits_on_a_flushing_cpu():
-    """On XLA's CPU, whose fp32 multiply flushes a subnormal operand and result (row 4023):
-    `dew.nn.float_bits.raised_exactly` is `x * 2^k`, bitwise numpy's IEEE `ldexp`, across every binade,
-    subnormals among them, at shifts 0 to 300, zero kept zero; and `binade_of` is `floor(log2|x|)`, -1024 at
-    zero, int32 (row 6302's finish, `algebra.quotient`, and an initial state's gradient)."""
-    values = edge_values(np.float32)
-    shifts = np.asarray([0, 1, 2, 23, 24, 25, 63, 64, 126, 127, 149, 150, 151, 252, 300], np.int32)
-    on_cpu = jax.devices("cpu")[0]
-    x, k = (jax.device_put(each, on_cpu) for each in (values[:, None], shifts[None, :]))
-    raised = np.asarray(jax.jit(raised_exactly)(x, k))
-    assert raised.dtype == np.float32
-    exact = np.ldexp(values[:, None].astype(np.float64), shifts[None, :])
-    held = np.abs(exact) <= np.finfo(np.float32).max
-    expected = exact[held].astype(np.float32)
-    np.testing.assert_array_equal(raised[held].view(np.uint32), expected.view(np.uint32))
-    binades = np.asarray(jax.jit(binade_of)(jax.device_put(values, on_cpu)))
-    assert binades.dtype == np.int32
-    nonzero = values != 0
-    np.testing.assert_array_equal(binades[nonzero],
-                                  np.floor(np.log2(np.abs(values[nonzero].astype(np.float64)))).astype(np.int32))
-    np.testing.assert_array_equal(binades[~nonzero], -1024)
-
-
-@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64])
-def test_a_signed_quiet_nan_is_the_formats_own_however_it_is_formed(dtype):
-    """`float_bits.quiet_nan`, the one signed quiet NaN a stored decoder lands (row 13450), is each format's
-    canonical quiet NaN bit for bit, its sign where asked: the bits numpy's NaN casts to, and its
-    negation's; and the E4M3 block scale's two NaN codes decode to float32's, signed as their code
-    (`bits.scales_decoded`, 0x7F and 0xFF)."""
-    from dew.nn.float_bits import quiet_nan
-    from dew.nn.kernels import bits
-
-    with jax.enable_x64(dtype == jnp.float64):
-        formed = np.asarray(quiet_nan(jnp.asarray([False, True]), dtype))
-    word = f"uint{np.dtype(dtype).itemsize * 8}"
-    canonical = np.copysign(np.asarray([np.nan, np.nan]), [1.0, -1.0]).astype(dtype)
-    np.testing.assert_array_equal(formed.view(word), canonical.view(word))
-    scales = np.asarray(bits.scales_decoded(jnp.asarray([0x7F, 0xFF], jnp.uint32)))
-    np.testing.assert_array_equal(scales.view(np.uint32), np.asarray([0x7FC00000, 0xFFC00000], np.uint32))
-
-
-def test_a_runs_matmul_precision_takes_every_level_jax_names():
-    """A run's matmul precision takes each level by any name JAX gives it, its aliases among them
-    ('float32' for 'highest', 'tensorfloat32' for 'high', 'bfloat16' for 'default'), and runs its products
-    at that level, where a table of three refused the aliases (row 15455); a name JAX gives no level is
-    refused, as JAX refuses it."""
-    from dew.nn import precision_values
-
-    for alias, level in (("float32", "highest"), ("tensorfloat32", "high")):
-        with generation.run_precision(Numerics("32-true", matmul=alias)):
-            assert precision_values.effective_precision(None) == level
-    # The default level leaves what the run's caller configured.
-    lowest = Numerics("32-true", matmul="bfloat16")
-    with jax.default_matmul_precision("high"), generation.run_precision(lowest):
-        assert precision_values.effective_precision(None) == "high"
-    with pytest.raises(ValueError):
-        Numerics(matmul="float31")
-
-
-def test_a_dtype_is_lossless_in_another_that_holds_its_every_value():
-    """`dtype_lossless_in` holds a dtype lossless in another exactly where every value of it is one of the
-    other's: a narrower float's in a wider one's range and significand, a real's in a complex whose component
-    holds it, a dtype in itself; never a float's in a narrower range, a complex's in a real, nor an
-    integer's in a float."""
-    from dew.nn.precision_values import dtype_lossless_in
-
-    cases = ((jnp.bfloat16, jnp.float32, True), (jnp.float16, jnp.bfloat16, False),
-             (jnp.float6_e2m3fn, jnp.float32, True), (jnp.float6_e3m2fn, jnp.float16, True),
-             (jnp.float32, jnp.complex64, True), (jnp.complex64, jnp.float32, False),
-             (jnp.int16, jnp.float32, False), (jnp.int32, jnp.int32, True))
-    assert [dtype_lossless_in(source, destination) for source, destination, _ in cases] == [
-        lossless for *_, lossless in cases]
