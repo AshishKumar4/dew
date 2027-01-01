@@ -687,8 +687,24 @@ def decoded_frozen_fp8(variables: Variables) -> Variables:
     kernels = {(*site, "kernel"): frozen_fp8_kernel({leaf: jnp.asarray(held[(*site, leaf)])
                                                      for leaf in FROZEN_FP8}) for site in sites}
     rest = {path: leaf for path, leaf in held.items() if not (path[:-1] in sites and path[-1] in FROZEN_FP8)}
+    return _decoded_among(variables, kernels, rest)
+
+
+def _packed_beside(variables: Variables, packed: Mapping[tuple[str, ...], object]) -> Variables:
+    """`variables` with each of `packed`, a leaf by its path, in `QUANTIZATION` in place of the parameter
+    there."""
+    params = flatten_dict(dict(variables.get("params", {})))
+    held = {**flatten_dict(dict(variables.get(QUANTIZATION, {}))), **packed}
+    rest = {path: leaf for path, leaf in params.items() if path not in packed}
+    return {**variables, "params": unflatten_dict(rest), QUANTIZATION: unflatten_dict(held)}
+
+
+def _decoded_among(variables: Variables, dense: Mapping[tuple[str, ...], object],
+                   rest: Mapping[tuple[str, ...], object]) -> Variables:
+    """`variables` with the `dense` leaves, by their paths, among its parameters, and `rest` alone left in
+    `QUANTIZATION`, which goes where none is."""
     decoded = {name: tree for name, tree in variables.items() if name != QUANTIZATION}
-    decoded["params"] = unflatten_dict({**flatten_dict(dict(variables.get("params", {}))), **kernels})
+    decoded["params"] = unflatten_dict({**flatten_dict(dict(variables.get("params", {}))), **dense})
     return {**decoded, QUANTIZATION: unflatten_dict(rest)} if rest else decoded
 
 
@@ -780,10 +796,8 @@ def bf16_windows(variables: Variables, *, sites: Sequence[str]) -> Variables:
     named = {tuple(part for part in site.split("/") if part) for site in sites}
     if missing := named - set(kernels):
         raise ValueError(f"no two-axis bfloat16 kernel at {sorted('/'.join(site) for site in missing)}")
-    windows = {(*site, "kernel"): _window(kernels[site], "/".join(site)) for site in sorted(named)}
-    held = {**flatten_dict(dict(variables.get(QUANTIZATION, {}))), **windows}
-    rest = {path: leaf for path, leaf in params.items() if path not in windows}
-    return {**variables, "params": unflatten_dict(rest), QUANTIZATION: unflatten_dict(held)}
+    return _packed_beside(variables, {(*site, "kernel"): _window(kernels[site], "/".join(site))
+                                      for site in sorted(named)})
 
 
 def _window(kernel: jax.Array | np.ndarray, site: str):
@@ -903,11 +917,7 @@ def mxfp8_experts(variables: Variables, *, min_experts: int = 2) -> Variables:
         if experts < min_experts or depth % MXFP8.depth != 0:
             continue
         packed[path] = MxFp8Bank.of(raw)
-    if not packed:
-        return variables
-    held = {**flatten_dict(dict(variables.get(QUANTIZATION, {}))), **packed}
-    rest = {path: leaf for path, leaf in params.items() if path not in packed}
-    return {**variables, "params": unflatten_dict(rest), QUANTIZATION: unflatten_dict(held)}
+    return _packed_beside(variables, packed) if packed else variables
 
 
 def packed_values(matrix: PackedBank) -> jax.Array:
@@ -957,9 +967,7 @@ def _decoded_matrices(variables: Variables, formats: tuple[type, ...], decode) -
     if not leaves:
         return variables
     rest = {path: leaf for path, leaf in held.items() if path not in leaves}
-    decoded = {name: tree for name, tree in variables.items() if name != QUANTIZATION}
-    decoded["params"] = unflatten_dict({**flatten_dict(dict(variables.get("params", {}))), **leaves})
-    return {**decoded, QUANTIZATION: unflatten_dict(rest)} if rest else decoded
+    return _decoded_among(variables, leaves, rest)
 
 
 def _integer(index) -> bool:

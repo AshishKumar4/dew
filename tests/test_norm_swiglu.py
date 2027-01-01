@@ -1017,12 +1017,7 @@ def _check_mhc_stream_mix_tp_layout(rng) -> None:
     from dew.nn.kernels import refusals
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.norm_swiglu import (
-        MixPlan,
-        blend_kernel,
-        memory_blend,
-        stream_mix_kernel,
-    )
+    from dew.nn.kernels.norm_swiglu import MixPlan, blend_kernel, memory_blend, stream_mix_kernel
     from dew.nn.sharding import RESIDUAL
     from dew.telemetry.instrumentation import declined_launches
     from dew.training import MeshSpec

@@ -1254,6 +1254,17 @@ def _owned_alike(anchor: _ShardedArray, companion: _ShardedArray, axes: int) -> 
                for process, boxes in _owned_boxes(anchor, axes).items() for box in boxes)
 
 
+def _overlap(target: tuple[tuple[int, int], ...], box: tuple[tuple[int, int], ...]
+             ) -> tuple[tuple[slice, ...], tuple[slice, ...]] | None:
+    """Where two global boxes meet, as slices of `target` and of `box`; None where they do not."""
+    met = [(max(t0, b0), min(t1, b1)) for (t0, t1), (b0, b1) in zip(target, box, strict=True)]
+    if any(lo >= hi for lo, hi in met):
+        return None
+    within = [tuple(slice(lo - start, hi - start) for (lo, hi), (start, _) in zip(met, own, strict=True))
+              for own in (target, box)]
+    return within[0], within[1]
+
+
 def _boxes_cover(target: tuple[tuple[int, int], ...],
                  shard_bounds: Sequence[tuple[tuple[int, int], ...]]) -> bool:
     """Whether `shard_bounds` completely cover `target` (exact per-box coverage without flattening)."""
@@ -1262,11 +1273,8 @@ def _boxes_cover(target: tuple[tuple[int, int], ...],
         return True
     covered = np.zeros(shape, dtype=np.bool_)
     for box in shard_bounds:
-        overlaps = [(max(t0, b0), min(t1, b1)) for (t0, t1), (b0, b1) in zip(target, box, strict=True)]
-        if any(lo >= hi for lo, hi in overlaps):
-            continue
-        dst = tuple(slice(lo - t0, hi - t0) for (lo, hi), (t0, _) in zip(overlaps, target, strict=True))
-        covered[dst] = True
+        if (met := _overlap(target, box)) is not None:
+            covered[met[0]] = True
     return bool(covered.all())
 
 
@@ -1277,12 +1285,8 @@ def _extract_box(target: tuple[tuple[int, int], ...], leaf_shape: tuple[int, ...
     dtype = shard_entries[0][1].dtype
     out = np.empty((*shape, *leaf_shape[len(target):]), dtype=dtype)
     for box, shard_values in shard_entries:
-        overlaps = [(max(t0, b0), min(t1, b1)) for (t0, t1), (b0, b1) in zip(target, box, strict=True)]
-        if any(lo >= hi for lo, hi in overlaps):
-            continue
-        dst = tuple(slice(lo - t0, hi - t0) for (lo, hi), (t0, _) in zip(overlaps, target, strict=True))
-        src = tuple(slice(lo - b0, hi - b0) for (lo, hi), (b0, _) in zip(overlaps, box, strict=True))
-        out[dst] = shard_values[src]
+        if (met := _overlap(target, box)) is not None:
+            out[met[0]] = shard_values[met[1]]
     return out
 
 

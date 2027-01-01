@@ -271,12 +271,12 @@ class KernelOp[C: Hashable]:
         The settle can ask after the trace that supplied the operands has ended."""
         return False
 
-    def pinned(self) -> C | None:
+    def pinned(self) -> Hashable | None:
         """The pin a block holds for this launch's kind (`pinned`), None where none is held."""
         config = dict(_cache.KERNEL_PINS.value).get(type(self))
         return None if config is None else self._checked(config)
 
-    def _checked(self, config: Hashable) -> C:
+    def _checked(self, config: Hashable) -> Hashable:
         if not isinstance(config, self.config_cls):
             raise Unpinnable(type(self).__name__, config, f"it is no {self.config_cls.__name__}")
         return config

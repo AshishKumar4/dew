@@ -55,6 +55,7 @@ from dew.nn.protocols import ProjectionGroup
 from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice
 from .kernels.projections import (
+    _bias_added,
     bias_epilogue,
     device_rows,
     held_whole,

@@ -39,7 +39,7 @@ from dew._coordination import agreed, agreed_outcome, agreed_same
 from dew._files import Entries, local_directory, swapped
 from dew._interrupts import interrupts_held, interrupts_let
 from dew._records import JSON, listed, record as read_record
-from dew.nn.kernels import generation, refusals, targets
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.lowered import KernelCall, compiled_launches, kernel_launches
 from dew.telemetry.instrumentation import Launched, launching, sizes
@@ -63,7 +63,7 @@ class KernelReport:
     XLA's Rime pass may still leave to XLA after partitioning (a cuBLAS GEMM in its place); a compiled
     program's are its launches (`launched`, `realized`), each tagged with the composite it was planned as.
     The run log, the run record (`StepCompiled.plan`'s candidates, `StepLaunched`'s launches) and the
-    lowering tool (`Lowered.kernels`, tools/kernel_picks.py) read this one report, and the FLOP count sizes
+    lowering tool (`Lowered.kernels`) read this one report, and the FLOP count sizes
     each call as its `unsized` does (`instrumentation.sizes`)."""
 
     routes: tuple[Route, ...]
@@ -76,32 +76,24 @@ class KernelReport:
     def record(self) -> KernelRecord:
         """Its JSON: each distinct route with its count, and its calls (`launches` where `launched`, else
         `candidates`), each kernel's by the composite it was planned as (`planned`), with its calls, configs,
-        stated FLOPs (None where any of its calls states none) and `padded`, the share of its launches' tile
-        grids their tails pad, over its calls (`refusals.Launch.padded`; None where any states none), and
-        `unsized`, the calls whose work the FLOP count cannot size (`instrumentation.sizes`); a count a loop
-        of no static trip count leaves unknown is None, as the FLOP count's is."""
+        stated FLOPs (None where any of its calls states none), and `unsized`, the calls whose work the FLOP
+        count cannot size (`instrumentation.sizes`); a count a loop of no static trip count leaves unknown is
+        None, as the FLOP count's is."""
         routes = Counter(self.routes)
         launches: dict[tuple[str, str, str], dict] = {}
         for call, runs in self.calls:
             entry = launches.setdefault((call.kind or "", call.name, call.planned or ""), {
                 "kind": call.kind, "name": call.name, "planned": call.planned, "calls": 0.0, "configs": [],
-                "flops": 0.0, "padded": 0.0})
+                "flops": 0.0})
             entry["calls"] += runs
             if call.config not in entry["configs"]:
                 entry["configs"].append(call.config)
             stated, flops = entry["flops"], call.flops
             entry["flops"] = stated + flops * runs if stated is not None and flops is not None else None
-            traced = refusals.called(call)
-            share = None if traced is None else traced.padded
-            held = entry["padded"]
-            entry["padded"] = None if held is None or share is None else held + share * runs
         for entry in launches.values():
             entry["calls"] = int(entry["calls"]) if math.isfinite(entry["calls"]) else None
             if entry["flops"] is not None and not math.isfinite(entry["flops"]):
                 entry["flops"] = None
-            # The padded share over the kernel's calls, each by its runs.
-            padded, calls = entry["padded"], entry["calls"]
-            entry["padded"] = padded / calls if padded is not None and calls else None
 
         def order(counted) -> tuple:
             route, _ = counted

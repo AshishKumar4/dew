@@ -1177,7 +1177,7 @@ def memory_blend(lanes, mixing, rate, total, portable, *, plan: MixPlan | None):
         if plan is None:
             return local(lanes, mixing, rate, total)
         blended = _mixed_on_shards(local, plan, (lanes, mixing, rate, total), 3)
-    placed, joint_total, result = explicit_spec(lanes), plan.placed, plan.specs[0]
+    placed, joint_total, mapped = explicit_spec(lanes), plan.placed, plan.specs[0]
     anchor = joint_total if joint_total is not None else placed
     if anchor is None:
         return blended
@@ -1187,8 +1187,8 @@ def memory_blend(lanes, mixing, rate, total, portable, *, plan: MixPlan | None):
     lanes_lead = None if placed is None else spec_partitions(placed.spec, lanes.ndim)[0]
     used_joint = spec_axes(jax.sharding.PartitionSpec(*joint_parts))
     stream_axis = None if set(mesh_axes(lanes_lead)) & used_joint else lanes_lead
-    target_spec = jax.sharding.PartitionSpec(stream_axis, *joint_parts, reduced=result.reduced)
-    return blended if target_spec == result else jax.sharding.reshard(
+    target_spec = jax.sharding.PartitionSpec(stream_axis, *joint_parts, reduced=mapped.reduced)
+    return blended if target_spec == mapped else jax.sharding.reshard(
         blended, jax.sharding.NamedSharding(mesh, target_spec))
 
 

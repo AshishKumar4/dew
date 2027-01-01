@@ -32,6 +32,7 @@ from typing_extensions import TypeVar as DefaultTypeVar
 from dew import _cache, _coordination, _faults, _position
 from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
+from dew._interrupts import interrupts_let_within
 from dew._process import pooled, ready_process
 from dew._records import JSON
 from dew.batch import TOKENS, TRAINING_FLOPS, Batch, Variables, at_path, owned_dicts, placed_at, unboxed
