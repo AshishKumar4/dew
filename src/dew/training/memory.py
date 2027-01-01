@@ -50,10 +50,8 @@ from dew.data.dataset import rows_of
 from dew.distributed.placement import UNSPLIT_AXES, parameter_axes
 from dew.mesh import DILOCO_AXIS, STATE_AXES, axis_rules, logical_spec, mesh_axes, spec_axes
 from dew.nn.backbones.decoder_recompute import rung_of
-from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
+from dew.nn.backbones.layer_names import group_layers, stored_layers
 from dew.nn.backbones.loop_gathering import stream_axes
-from dew.nn.expert_parameters import over_experts
-from dew.nn.expert_routes import exchange_axes, expert_axes
 from dew.nn.kernels import compiling
 from dew.nn.kernels.generation import backend, device_generation, gpu_target, xla_lowers
 from dew.nn.kernels.options import Option, compiler_options, merged
@@ -65,7 +63,7 @@ from dew.nn.protocols import (
     RematChoosing,
     TritonGemm,
 )
-from dew.nn.sharding import RESIDUAL, declared_axes, declared_dispatch, looked_up, spec_partitions
+from dew.nn.sharding import RESIDUAL, looked_up, spec_partitions
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
 from dew.telemetry.instrumentation import compiled_memory
@@ -179,7 +177,13 @@ def gathered_layer_bytes(objective, variables: Variables, *,
         return jnp.dtype(leaf.dtype)
 
     rules = axis_rules()
-    flat_entries, treedef = jax.tree_util.tree_flatten_with_path(variables)
+    typed = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: jax.ShapeDtypeStruct(
+            leaf.shape, leaf_dtype(path, leaf),
+            sharding=sh if isinstance(sh := getattr(leaf, "sharding", None), NamedSharding) else None),
+        variables)
+    unfolded = stored_layers(objective, typed, banks=True, lazily=True)
+    flat_entries = jax.tree_util.tree_flatten_with_path(unfolded)[0]
     with objective.boxes():
         by_mesh: dict[Mesh | AbstractMesh, list[int]] = {}
         for index, (path, leaf) in enumerate(flat_entries):
@@ -194,42 +198,22 @@ def gathered_layer_bytes(objective, variables: Variables, *,
                  for i in idxs],
                 mesh, ())
             retained_map.update(zip(idxs, resolved, strict=True))
-        sized_leaves = []
-        mark_leaves = []
-        div_by_id: dict[int, int] = {}
+        layers: dict[tuple[str, ...], int] = {}
         unsplit = frozenset(UNSPLIT_AXES)
         for index, (path, leaf) in enumerate(flat_entries):
-            dt = leaf_dtype(path, leaf)
-            sized_leaves.append(jax.ShapeDtypeStruct(leaf.shape, dt))
             if not splits_parameter(leaf) or looked_up(path, leaf.ndim):
-                mark_leaves.append(jax.ShapeDtypeStruct(leaf.shape, jnp.uint8))
                 continue
-            if declared_axes(path, leaf.ndim) is None:
-                mark_leaves.append(jax.ShapeDtypeStruct(leaf.shape, jnp.int32))
+            names = dict_keys(path[1:])
+            found = [pos for pos, name in enumerate(names) if group_layers(name) is not None]
+            if not found:
                 continue
-            owned = retained_map.get(index, NO_RETAINED).owned
             spec, mesh = leaf.sharding.spec, leaf.sharding.mesh
+            owned = retained_map.get(index, NO_RETAINED).owned
             active_released = spec_axes(spec) & (released_by_mesh[mesh] - owned)
             if not active_released:
-                mark_leaves.append(jax.ShapeDtypeStruct(leaf.shape, jnp.int16))
-            else:
-                kept_in_layer = (spec_axes(spec) - active_released) - unsplit
-                mark = jax.ShapeDtypeStruct(leaf.shape, jnp.int8)
-                div_by_id[id(mark)] = math.prod(mesh.shape[a] for a in kept_in_layer)
-                mark_leaves.append(mark)
-    sized, marks = (stored_layers(objective, treedef.unflatten(leaves), banks=True, lazily=True)
-                    for leaves in (sized_leaves, mark_leaves))
-    meshes = set(by_mesh)
-    exchanged = frozenset().union(*(exchanged_banks(objective, sized, mesh) for mesh in meshes))
-    layers: dict[tuple[str, ...], int] = {}
-    for (path, leaf), mark in zip(jax.tree_util.tree_flatten_with_path(sized)[0], jax.tree.leaves(marks),
-                                  strict=True):
-        names = dict_keys(path[1:])
-        found = [index for index, name in enumerate(names) if group_layers(name) is not None]
-        if found and (mark.dtype == jnp.int8
-                      or (mark.dtype == jnp.int32 and dict_keys(path) not in exchanged)):
-            source = mark.bank if isinstance(mark, StoredRow) else mark
-            div = div_by_id.get(id(source), 1)
+                continue
+            kept_in_layer = (spec_axes(spec) - active_released) - unsplit
+            div = math.prod(mesh.shape[a] for a in kept_in_layer)
             layer = tuple(names[:found[-1] + 1])
             layers[layer] = layers.get(layer, 0) + (math.prod(leaf.shape) * leaf.dtype.itemsize) // div
     return max(layers.values(), default=None)
@@ -242,22 +226,6 @@ def splits_parameter(leaf) -> bool:
     return isinstance(sharding, NamedSharding) and any(
         sharding.mesh.shape[axis] > 1 for assignment in spec_partitions(sharding.spec)
         for axis in parameter_axes(mesh_axes(assignment)))
-
-
-def exchanged_banks(objective, layers: Variables, mesh: Mesh | AbstractMesh) -> frozenset[tuple[str, ...]]:
-    """The paths (`_keys`) of `layers`' banks, a tree as its networks read each layer (`stored_layers`), whose
-    experts' rows a step exchanges on `mesh`: a parameter its modules declare an entry of each expert leads
-    (`expert_parameters.over_experts`; a router's per-expert bias, which the router reads whole, none),
-    whose experts the rules split over axes of more than one device (`expert_routes.expert_axes`), which its
-    mixture's dispatch exchanges them over (`expert_routes.exchange_axes`, its stated dispatch read as
-    `declared_dispatch` reads it, row 19577): each device reads its own experts where they lie, no step
-    gathers them (rows 16442, 16509). Read per layer, as a run stacked or banked holds a layer's experts past
-    its stack's dimensions."""
-    with objective.boxes():
-        return frozenset(
-            dict_keys(path) for path, leaf in jax.tree_util.tree_flatten_with_path(layers)[0]
-            if leaf.ndim > 1 and over_experts(declared_axes(path, leaf.ndim) or ())
-            and exchange_axes(declared_dispatch(path), leaf.shape[0], expert_axes(leaf.shape[0], mesh), mesh))
 
 
 def layer_gathers(objective, variables: Variables, devices: int, *,

@@ -541,8 +541,17 @@ class StageLocal(HeldForm):
 
     def supplied_shapes(self, state: TrainState) -> tuple[TrainState, TrainState]:
         """Shapes at the destination's vocabulary extents, before and after stacking the runs, carrying the
-        form the state takes (`carried`)."""
-        whole = jax.eval_shape(lambda given: given, dataclasses.replace(state, form=self.carried))
+        form the state takes (`carried`) and preserving each array's existing `NamedSharding` so stacked
+        per-leaf placements survive supplied-state validation."""
+        def _shaped(leaf):
+            if isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct)):
+                sharding = getattr(leaf, "sharding", None)
+                return jax.ShapeDtypeStruct(
+                    leaf.shape, leaf.dtype,
+                    sharding=sharding if isinstance(sharding, NamedSharding) else None)
+            return jax.eval_shape(lambda given: given, leaf)
+
+        whole = jax.tree.map(_shaped, dataclasses.replace(state, form=self.carried))
         if self.tables.entries:
             whole = self.tables.padded(whole)
         return whole, self.state(whole, self.staged_shapes) if self.sites else whole

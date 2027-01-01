@@ -158,8 +158,9 @@ class DecisionModel(HeadedModel):
             case BackboneEncoder() as backbone:
                 tokens = ContextTokens(inputs.context, inputs.context_lengths, inputs.context_segments,
                                        inputs.max_segments)
-                return encode_conditions((("context", backbone),), {}, {"context": tokens},
-                                         path="DecisionModel", backbone=live)["context"]
+                with component("backbone"), stored_at("backbone"):
+                    return encode_conditions((("context", backbone),), {}, {"context": tokens},
+                                             path="DecisionModel", backbone=live)["context"]
             case encoder:
                 weights = {"context": thaw(part(variables, "context"))["params"]}
 

@@ -1172,24 +1172,26 @@ class HandedLayout:
 
 
 def handed_layout(spec: jax.sharding.PartitionSpec, ndim: int,
-                  stacked: tuple[str, ...]) -> HandedLayout:
+                  stacked: tuple[str, ...], released: Collection[str] = ()) -> HandedLayout:
     """Derive the canonical aligned placement, stacked copy spec, split axes, and replica axes once."""
-    aligned = handed_aligned_spec(spec, stacked)
+    gathered = set(stacked) | set(released)
+    aligned = handed_aligned_spec(spec, gathered)
     assert aligned is not None
     splits = tuple((dim, tuple(mesh_axes(entry)))
                    for dim, entry in enumerate(spec_partitions(aligned, ndim)) if entry is not None)
-    handed_splits = tuple((dim, tuple(axis for axis in axes if axis in stacked)) for dim, axes in splits)
+    handed_splits = tuple((dim, tuple(axis for axis in axes if axis in gathered)) for dim, axes in splits)
     used = {axis for _, axes in splits for axis in axes}
     replicas = tuple(axis for axis in stacked if axis not in used)
-    return HandedLayout(aligned, handed_spec(spec, ndim, stacked), splits, handed_splits, replicas)
+    return HandedLayout(aligned, handed_spec(spec, ndim, stacked, released), splits, handed_splits, replicas)
 
 
 def handed_spec(spec: jax.sharding.PartitionSpec | None, ndim: int,
-                stacked: tuple[str, ...]) -> jax.sharding.PartitionSpec:
-    """Placement of a handed copy `[|stacked|, *leaf]` retaining every non-`stacked` axis (row 17651)."""
+                stacked: tuple[str, ...], released: Collection[str] = ()) -> jax.sharding.PartitionSpec:
+    """Placement of a handed copy `[|stacked|, *leaf]` retaining every non-`stacked`/`released` axis."""
     if spec is None:
         return jax.sharding.PartitionSpec(stacked)
-    kept = kept_axes(spec, lambda axis: axis not in set(stacked))
+    drop = set(stacked) | set(released)
+    kept = kept_axes(spec, lambda axis: axis not in drop)
     return jax.sharding.PartitionSpec(stacked, *spec_partitions(kept, ndim))
 
 

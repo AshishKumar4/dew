@@ -44,14 +44,13 @@ from dew.mesh import (
     spec_axes,
     vocabulary_held,
 )
-from dew.nn.expert_routes import exchange_axes
+from dew.nn.expert_parameters import NO_RETAINED, retained_expert_axes
 from dew.nn.host_memory import looked_up
 from dew.nn.sharding import (
     also_boxed,
     boxed_axes,
     boxed_dispatches,
     declared_axes,
-    declared_dispatch,
     parameter_path,
     ruled,
     spec_partitions,
@@ -877,7 +876,7 @@ class Layout:
         # dimensions no declaration names (a DiLoCo outer copy, a loop's gathered layers). None where its
         # module declares none. The parameters placed by shape are those placement reads no axes of
         # (`leaf_spec`).
-        with also_boxed(boxed_axes(state), boxed_dispatches(state)):
+        with bound_rules(self.axis_rules), also_boxed(boxed_axes(state), boxed_dispatches(state)):
             stated = [self._axes(path, leaf.ndim) if _within_variables(path) is not None else None
                       for path, leaf in flat]
             # Each named once, whichever trees hold it (the variables, their EMA).
@@ -886,17 +885,18 @@ class Layout:
                         if (inner := _within_variables(path)) is not None
                         and _variable_path(inner.path[:1]) == "params"
                         and self._axes(path, leaf.ndim, self.axis_rules) is None}
-            banks = {index: (axes.index(EXPERTS), declared_dispatch(path))
-                     for index, ((path, _), axes) in enumerate(zip(flat, stated, strict=True))
-                     if axes and EXPERTS in axes}
+            var_idxs = [index for index, (path, leaf) in enumerate(flat)
+                        if leaf.sharding.mesh == mesh and _within_variables(path) is not None]
+            retained = dict(zip(
+                var_idxs,
+                retained_expert_axes(
+                    [(flat[i][0], flat[i][1].shape, flat[i][1].sharding.spec, False) for i in var_idxs],
+                    mesh, ()),
+                strict=True))
         for index, (path, leaf) in enumerate(flat):
             sharding = leaf.sharding
             if sharding.mesh == mesh and _within_variables(path) is not None:
-                entries = spec_partitions(sharding.spec, leaf.ndim)
-                apart: set[str] = set()
-                if index in banks:
-                    bank, dispatch = banks[index]
-                    apart = set(exchange_axes(dispatch, leaf.shape[bank], mesh_axes(entries[bank]), mesh))
+                apart = retained.get(index, NO_RETAINED).owned
                 split |= {axis for axis in spec_axes(sharding.spec) if axis not in apart}
             # A sharding that names no memory places in its devices' default, their own.
             kind = sharding.memory_kind or "device"

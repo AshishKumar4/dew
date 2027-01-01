@@ -235,7 +235,7 @@ def held_beside(candidate: Candidate, current: TrainState, window: int,
     # Each program plans its copies (`at_base_rung`), and a step reads the state with its own: a state
     # another program's step left holds that program's (a phase of other passes, row 5560), which are made
     # again from its variables, a pure function of them.
-    handed = handed_in(candidate.shardings.compute)
+    handed = handed_in(candidate.shardings.compute, candidate.shardings.variables["params"])
     if not candidate.copies and handed is None:
         # Copies the step reads none of, let go with their buffers: the state the run holds would keep them
         # through the step's first call.
@@ -294,7 +294,7 @@ class Building:
         """Whether `planned` fits the devices, its narrow copies built where it reads any, every program it
         runs, and each's headroom (`Planned.fits`)."""
         candidate, mesh, state = planned.candidate, self.stepping.settings.device_mesh, self.trials.state
-        handed = handed_in(candidate.shardings.compute)
+        handed = handed_in(candidate.shardings.compute, candidate.shardings.variables["params"])
         if not candidate.copies and handed is None:
             self.charged = (candidate.held, candidate.built)
             return planned.fits(mesh, *self.charged)

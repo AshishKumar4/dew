@@ -369,30 +369,43 @@ def _check_packed_and_engram_gathered(layout) -> None:
     mx_vars = quantization.mxfp8_experts(mx_raw)
     _assert_no_mxfp8_expert_gathers(LMObjective(mx_model, 16, variables=mx_vars), fsdp2, batch, layout)
 
-    # 21760: coded Engram lookup table planes stay sharded in place on fsdp=2 (0 gathers, 0 planned extra).
+    # 21760 / 21807: coded Engram lookup table planes stay sharded in place on fsdp=2 (0 planned extra,
+    # 0 compiled all-gathers on shape 168, and no traced reshard assembling a 168-row plane replicated).
+    from sharded import between_devices
+
     from dew.nn.pass_rules import ResidualReads, TimeReads
+    from dew.telemetry.trace import collective
 
     eg_loop = Loop(2, layers=(1, 3), gathered=True, step_norm=False, rule=ResidualReads(1, TimeReads(3)))
     eg_model, eg_raw, _, eg_tables = looked_up_model("engram", loop=eg_loop)
     eg_site = "/".join(eg_tables[0][:-1])
     eg_vars = quantization.coded_tables(eg_raw, sites=(eg_site,))
-    eg_obj = LMObjective(eg_model, 16, variables=eg_vars)
+    eg_obj = LMObjective(eg_model, 8, variables=eg_vars)
     eg_run = Trainer(eg_obj, optax.adam(1e-3), key=0, mesh=fsdp2, checkpoints=None, tracker=None,
                      layout=layout)
     eg_state = eg_run.place()[0]
-    eg_batch = shard_batch(fsdp2, next(repeated_token_batch(eg_model.vocab_size, 4, 17)))
+    eg_batch = shard_batch(fsdp2, next(repeated_token_batch(eg_model.vocab_size, 2, 9)))
     eg_planned_loop = Loop(2, layers=(1, 3), gathered=False, step_norm=False,
                            rule=ResidualReads(1, TimeReads(3)))
-    eg_planned_obj = LMObjective(eg_model.clone(loop=eg_planned_loop), 16, variables=eg_vars)
+    eg_planned_obj = LMObjective(eg_model.clone(loop=eg_planned_loop), 8, variables=eg_vars)
     eg_plan = gathering_planned(eg_planned_obj, eg_state.variables, fsdp2, layout=layout)
     assert eg_plan is not None and not any("engram" in r.path and "embedding" in r.path
                                            for r in eg_plan.leaves), eg_plan
     eg_run.compile(eg_state, eg_batch)
     assert eg_run._compiled is not None and eg_run._compiled.planned.candidate.traced is not None
-    eg_gathers = [eq for eq in equations(eg_run._compiled.planned.candidate.traced)
-                  if eq.primitive.name == "all_gather"
-                  and isinstance(out := eq.outvars[0].aval, ShapedArray) and out.shape[0] == 168]
-    assert not eg_gathers, eg_gathers
+    eg_compiled_gathers = [op for op in between_devices(eg_run.executable)
+                           if collective(op.op) == "all-gather" and not op.op.endswith("-start")
+                           and any(s and s[0] == 168 for s in op.shapes)]
+    assert not eg_compiled_gathers, eg_compiled_gathers
+    eg_plane_reshards = [
+        out for eq in equations(eg_run._compiled.planned.candidate.traced)
+        if eq.primitive.name == "reshard"
+        and isinstance(out := eq.outvars[0].aval, ShapedArray) and out.shape and out.shape[0] == 168
+        and isinstance(out.sharding, jax.sharding.NamedSharding)
+    ]
+    assert len({aval.shape for aval in eg_plane_reshards}) >= 2, eg_plane_reshards
+    assert all(aval.sharding.spec and aval.sharding.spec[0] == "fsdp" for aval in eg_plane_reshards), (
+        eg_plane_reshards)
 
     # 21765: gathered Bf16Window quantization planes are priced by gathering_planned with summed=False.
     win_model = tiny(num_layers=3, emb_features=128, mlp_features=256,
@@ -411,6 +424,35 @@ def _check_packed_and_engram_gathered(layout) -> None:
     assert win_leaves and all(r.extra > 0 and not r.summed for r in win_leaves), win_leaves
 
 
+def _assert_handed_accum(run, state, batch, *, dense_lead: int | None = None,
+                         commit_op: str = "reduce-scatter") -> None:
+    """Compile and step a split-accumulated exchange run, asserting handed expert copies avoid microbatch
+    gathers/reductions (0 in step, 3 `commit_op` at commit) and optionally checking dense handed leads."""
+    from sharded import between_devices
+
+    from dew.nn.protocols import GATHERED_COPY
+    from dew.telemetry.trace import collective
+
+    def expert_ops(executable, kind: str, lead: int = 4) -> int:
+        return sum(op.runs for op in between_devices(executable)
+                   if collective(op.op) == kind and not op.op.endswith("-start")
+                   for s in op.shapes if len(s) == 3 and s[0] == lead)
+
+    step = run.compile(state, batch)
+    assert run._compiled is not None and run._compiled.planned.commit is not None
+    handed = (run._compiled.planned.candidate.prepared.compute or {}).get(GATHERED_COPY, {})
+    exp = [leaf for p, leaf in jax.tree_util.tree_leaves_with_path(handed) if "experts" in str(p)]
+    assert len(exp) == 3 and all(leaf.shape[0] == 2 for leaf in exp), exp
+    if dense_lead is not None:
+        dense = [leaf for p, leaf in jax.tree_util.tree_leaves_with_path(handed) if "experts" not in str(p)]
+        assert dense and all(leaf.shape[0] == dense_lead for leaf in dense), dense
+    step_ops = expert_ops(run.executable, commit_op) + expert_ops(run.executable, "all-gather", lead=8)
+    commit_ops = expert_ops(run._compiled.planned.commit.executable, commit_op)
+    assert step_ops == 0 and commit_ops == 3, (step_ops, commit_ops)
+    _, loss, *_ = step(state, batch)
+    assert all(np.isfinite(np.asarray(v)).all() for v in jax.tree.leaves(loss)), loss
+
+
 def _check_seq_odd_decision_handed_and_memory(layout) -> None:
     """Rows 21761, 21762, 21763, 21764: indivisible seq_len=15 releases storage-only sequence, DecisionModel
     honors stored_at('backbone'), sequence+fsdp split=4 hands sequence-only copies reducing once at commit,
@@ -420,7 +462,6 @@ def _check_seq_odd_decision_handed_and_memory(layout) -> None:
     import optax
     from decision_support import brief_joint_row, decision_rows, fitted
     from jax.core import ShapedArray
-    from sharded import between_devices
     from test_decision_consistency import NEGATED
     from test_decision_objective import EXAMPLES, SPECIALS, TOKENIZER
     from test_loop import VOCAB, tiny
@@ -432,9 +473,7 @@ def _check_seq_odd_decision_handed_and_memory(layout) -> None:
     from dew.nn.backbones.decoder_block import Mixture
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.programs import equations
-    from dew.nn.protocols import GATHERED_COPY
     from dew.objectives.lm import LMObjective
-    from dew.telemetry.trace import collective
     from dew.training import MeshSpec, Trainer
     from dew.training.memory import gathered_layer_bytes
     from dew.training.stages import gathering_planned
@@ -478,20 +517,7 @@ def _check_seq_odd_decision_handed_and_memory(layout) -> None:
                       mesh=seq_mesh, checkpoints=None, tracker=None, layout=layout)
     acc_state = acc_run.place()[0]
     acc_batch = shard_batch(seq_mesh, next(repeated_token_batch(VOCAB, 16, 17)))
-    acc_step = acc_run.compile(acc_state, acc_batch)
-    assert acc_run._compiled is not None and acc_run._compiled.planned.commit is not None
-    acc_handed = (acc_run._compiled.planned.candidate.prepared.compute or {}).get(GATHERED_COPY, {})
-    acc_exp = [leaf for p, leaf in jax.tree_util.tree_leaves_with_path(acc_handed) if "experts" in str(p)]
-    assert len(acc_exp) == 3 and all(leaf.shape[0] == 2 for leaf in acc_exp), acc_exp
-    step_rs = sum(op.runs for op in between_devices(acc_run.executable)
-                  if collective(op.op) == "reduce-scatter" and not op.op.endswith("-start")
-                  for s in op.shapes if len(s) == 3 and s[0] == 4)
-    commit_rs = sum(op.runs for op in between_devices(acc_run._compiled.planned.commit.executable)
-                    if collective(op.op) == "reduce-scatter" and not op.op.endswith("-start")
-                    for s in op.shapes if len(s) == 3 and s[0] == 4)
-    assert step_rs == 0 and commit_rs == 3, (step_rs, commit_rs)
-    _, acc_loss, *_ = acc_step(acc_state, acc_batch)
-    assert all(np.isfinite(np.asarray(v)).all() for v in jax.tree.leaves(acc_loss)), acc_loss
+    _assert_handed_accum(acc_run, acc_state, acc_batch)
 
     # 21762: DecisionObjective applies backbone under stored_at('backbone') with 0 expert bank gathers.
     from test_decision_objective import tiny_backbone
@@ -571,21 +597,28 @@ def _check_minshard_aux_and_ppo(layout) -> None:
     gl_bytes = gathered_layer_bytes(mx_glob, mx_glob_state.variables)
     assert gl_bytes is not None and (ex_bytes is None or gl_bytes > ex_bytes), (ex_bytes, gl_bytes)
 
-    # 21794: DecisionObjective auxiliary input_lm binds stored_at('backbone') for packed MXFP8 experts.
+    # 21794 / 21806: DecisionObjective auxiliary input_lm binds stored_at('backbone') for packed MXFP8
+    # experts (joined variables + mlp_features=64 so mxfp8_experts actually packs backbone banks).
+    from dew.nn.dense import QUANTIZATION
+    from dew.objectives.base import joined
+
     dec_layout = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [NEGATED, *EXAMPLES])
     dec_bb = tiny_backbone().clone(
-        num_layers=3, max_seq_len=dec_layout.max_len, dtype="bfloat16",
+        num_layers=3, mlp_features=64, max_seq_len=dec_layout.max_len, dtype="bfloat16",
         loop=Loop(2, layers=(1, 3), gathered=True),
         mixture=Mixture(experts=16, top_k=4, layers=(1,), dispatch="exchange"))
     dec_head = JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=32)
     dec_init = nn.unbox(jax.jit(dec_bb.init)(jax.random.key(0),
                                              jnp.zeros((2, dec_layout.max_len), jnp.int32)))
+    dec_packed = quantization.mxfp8_experts(dec_init)
+    assert QUANTIZATION in dec_packed, dec_packed.keys()
     dec_obj = DecisionObjective(dec_bb, tokenizer=TOKENIZER, specials=SPECIALS, layout=dec_layout,
-                                head=dec_head, input_lm=0.5,
-                                variables={"backbone": quantization.mxfp8_experts(dec_init)})
+                                head=dec_head, input_lm=0.5, variables=joined({"backbone": dec_packed}))
     [dec_raw] = list(itertools.islice(
         decision_rows([NEGATED] * 4, 2, objective=dec_obj.data()).train(DataPartition()), 1))
-    _assert_no_mxfp8_expert_gathers(dec_obj, fsdp2, dec_raw, layout)
+    dec_state = _assert_no_mxfp8_expert_gathers(dec_obj, fsdp2, dec_raw, layout)
+    assert QUANTIZATION in dec_state.variables and "backbone" in dec_state.variables[QUANTIZATION], (
+        dec_state.variables.keys())
 
     # 21795: PPOObjective binds stored_at('policy'/'critic') for gathered MXFP8 expert actor.
     ppo_actor = tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=True), dtype="bfloat16",
@@ -675,12 +708,158 @@ def _check_stage_adapt_and_native(layout) -> None:
         assert nat_opts.get(GATHER_THRESHOLD) == -(-nat_bytes // 2 ** 20) * 2 ** 20, nat_opts
 
 
+def _check_supplied_context_and_distill(layout) -> None:
+    """Rows 21799, 21800, 21801: supplied accumulation state on fsdp=4 split=2, DecisionObjective
+    live-backbone context encoder with MXFP8 exchange experts, and DistillationObjective gathered MXFP8
+    teacher forward."""
+    import itertools
+
+    import optax
+    from decision_support import decision_rows
+    from flax import linen as nn
+    from test_decision_context import SPECIALS as CTX_SPECIALS, examples as ctx_examples
+    from test_decision_objective import tiny_backbone
+    from test_loop import VOCAB, tiny
+    from token_support import repeated_token_batch
+
+    from dew import quantization
+    from dew.data.dataset import DataPartition, Loader
+    from dew.data.text import ByteTokenizer
+    from dew.decision import DecisionObjective, SegmentLayout
+    from dew.distributed.batches import shard_batch
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.cross_attention import CrossAttention
+    from dew.nn.dense import QUANTIZATION
+    from dew.objectives.base import joined
+    from dew.objectives.distillation import DistillationObjective
+    from dew.objectives.lm import LMObjective
+    from dew.training import MeshSpec, Trainer
+
+    # 21799: supplying a returned 16-expert gathered LM state on 8 devices (fsdp=4, split=2) to a second
+    # Trainer.fit preserves per-leaf stacking placements across supplied_shapes.
+    fsdp4 = MeshSpec(fsdp=4).build(jax.devices()[:8])
+    sup_model = tiny(num_layers=3, max_seq_len=32, loop=Loop(2, layers=(1, 3), gathered=True),
+                     dtype="bfloat16", mixture=Mixture(experts=16, top_k=4, layers=(1,), dispatch="exchange"))
+    sup_obj = LMObjective(sup_model, 16)
+    sup_data = Loader(train=lambda _part: repeated_token_batch(VOCAB, 16, 17), val=None,
+                      records=None, batch=16)
+    sup_fit1 = Trainer(sup_obj, optax.adam(1e-3), split=2, key=0, mesh=fsdp4, checkpoints=None,
+                       tracker=None, layout=layout)
+    first_state = sup_fit1.fit(sup_data, steps=1)
+    assert first_state.compute is None and first_state.accumulation is not None
+    sup_fit2 = Trainer(sup_obj, optax.adam(1e-3), split=2, key=0, mesh=fsdp4, checkpoints=None,
+                       tracker=None, layout=layout)
+    second_state = sup_fit2.fit(sup_data, steps=2, state=first_state)
+    assert int(second_state.step) == 2
+
+    # 21800: DecisionObjective(context_encoder='backbone', CrossAttention, Loop(gathered=True), MXFP8
+    # exchange experts) binds stored_at('backbone') around _conditioned (context + schema-in-context).
+    fsdp2 = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    ctx_bb = tiny_backbone().clone(
+        num_layers=3, vocab_size=256, mlp_features=64, max_seq_len=64, dtype="bfloat16",
+        cross_attention=CrossAttention((0,), 32),
+        loop=Loop(2, layers=(1, 3), gathered=True),
+        mixture=Mixture(experts=16, top_k=4, layers=(1,), dispatch="exchange"))
+    ctx_init = nn.unbox(jax.jit(ctx_bb.init)(jax.random.key(0), jnp.zeros((2, 32), jnp.int32)))
+    ctx_packed = quantization.mxfp8_experts(ctx_init)
+    assert QUANTIZATION in ctx_packed, ctx_packed.keys()
+    ctx_obj = DecisionObjective(
+        ctx_bb, tokenizer=ByteTokenizer(), specials=CTX_SPECIALS, context_encoder="backbone",
+        layout=SegmentLayout.state_first_row(option_text="described", max_len=64),
+        variables=joined({"backbone": ctx_packed}))
+    [ctx_raw] = list(itertools.islice(
+        decision_rows(ctx_examples()[:4], 2, objective=ctx_obj.data()).train(DataPartition()), 1))
+    ctx_state = _assert_no_mxfp8_expert_gathers(ctx_obj, fsdp2, ctx_raw, layout)
+    assert QUANTIZATION in ctx_state.variables and "backbone" in ctx_state.variables[QUANTIZATION]
+
+    # 21801: DistillationObjective with gathered heterogeneous MXFP8 teacher on fsdp=2 rebinds teacher boxes
+    # for both selected (teacher.predict) and full (teacher.final_states) distillation paths.
+    dist_batch = next(repeated_token_batch(VOCAB, 4, 17))
+    dist_student = LMObjective(tiny(num_layers=2, emb_features=32, mlp_features=64, dtype="bfloat16"), 16)
+    dist_teacher_bb = tiny(num_layers=3, emb_features=32, mlp_features=64, dtype="bfloat16",
+                           loop=Loop(2, layers=(1, 3), gathered=True),
+                           mixture=Mixture(experts=16, top_k=4, layers=(1,), dispatch="exchange"))
+    dist_t_raw = nn.unbox(jax.jit(dist_teacher_bb.init)(jax.random.key(0), dist_batch["text"][:, :-1]))
+    dist_t_mx = quantization.mxfp8_experts(dist_t_raw)
+    assert QUANTIZATION in dist_t_mx
+    for divergence in ("selected", "full"):
+        dist_obj = DistillationObjective(
+            dist_student, LMObjective(dist_teacher_bb, 16, variables=dist_t_mx),
+            alpha=0.5, divergence=divergence)
+        dist_run = Trainer(dist_obj, optax.adam(1e-3), key=0, mesh=fsdp2, checkpoints=None, tracker=None,
+                           layout=layout)
+        dist_state = dist_run.place()[0]
+        dist_sharded = shard_batch(fsdp2, dist_batch)
+        dist_step = dist_run.compile(dist_state, dist_sharded)
+        _, dist_loss, *_ = dist_step(dist_state, dist_sharded)
+        assert all(np.isfinite(np.asarray(v)).all() for v in jax.tree.leaves(dist_loss)), (
+            divergence, dist_loss)
+
+
+def _check_odd_accum_and_banked_accounting(layout) -> None:
+    """Rows 21802, 21808: odd-length seq_len=15 + accumulation handing sequence-split matrices once per
+    update, and banked distillation teacher gathered_layer_bytes + Layout.validate exchange accounting."""
+    import optax
+    from test_loop import VOCAB, tiny
+    from token_support import repeated_token_batch
+
+    from dew.distributed.batches import shard_batch
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.distillation import DistillationObjective
+    from dew.objectives.lm import LMObjective
+    from dew.training import Layout, MeshSpec, Trainer
+    from dew.training.memory import gathered_layer_bytes
+
+    # 21802: odd seq_len=15 + accumulation (split=4) on 8 devices (data=2, fsdp=2, sequence=2) hands
+    # sequence-split dense (lead=4) and exchange-expert (lead=2) matrices once per update, with 0 microbatch
+    # reduce-scatter on handed expert banks and 3 at commit.
+    odd_mesh = MeshSpec(fsdp=2, sequence=2).build(jax.devices()[:8])
+    odd_model = tiny(num_layers=3, max_seq_len=32, loop=Loop(2, layers=(1, 3), gathered=True),
+                     dtype="bfloat16", mixture=Mixture(experts=16, top_k=4, layers=(1,), dispatch="exchange"))
+    odd_acc_run = Trainer(LMObjective(odd_model, 15), optax.adam(1e-3), split=4, key=0, mesh=odd_mesh,
+                          checkpoints=None, tracker=None, layout=layout)
+    odd_acc_state = odd_acc_run.place()[0]
+    odd_acc_batch = shard_batch(odd_mesh, next(repeated_token_batch(VOCAB, 16, 16)))
+    _assert_handed_accum(odd_acc_run, odd_acc_state, odd_acc_batch, dense_lead=4, commit_op="all-reduce")
+
+    # 21808: banked distillation teacher (layers_0_1 repeated 16-expert layers on fsdp=2, sequence=2) sizes
+    # its 8-expert sequence gather consistently with unbanked layers (both with a plain student and a
+    # stage-local student), and Layout.validate reports sequence (not fsdp) for the exchange-owned bank.
+    seq_mesh = MeshSpec(fsdp=2, sequence=2).build(jax.devices()[:4])
+    rep_teacher = tiny(num_layers=2, emb_features=32, mlp_features=64, loop=None, dtype="bfloat16",
+                       mixture=Mixture(experts=16, top_k=4, layers=(0, 1), dispatch="exchange"))
+    t_only_obj = LMObjective(rep_teacher, 16)
+    t_state = Trainer(t_only_obj, optax.adam(1e-3), key=0, mesh=seq_mesh, checkpoints=None, tracker=None,
+                      layout=Layout(min_shard=1, stage_local=False)).place()[0]
+    unbanked_teacher_bytes = gathered_layer_bytes(t_only_obj, t_state.variables)
+    assert unbanked_teacher_bytes is not None
+    for student_layers in (1, 2):
+        rep_obj = DistillationObjective(
+            LMObjective(tiny(num_layers=student_layers, emb_features=32, mlp_features=64, loop=None,
+                             dtype="bfloat16"), 16),
+            LMObjective(rep_teacher, 16))
+        rep_state = Trainer(rep_obj, optax.adam(1e-3), key=0, mesh=seq_mesh, checkpoints=None, tracker=None,
+                            layout=layout).place()[0]
+        assert "layers_0_1" in rep_state.variables["teacher"]["params"], (
+            rep_state.variables["teacher"]["params"].keys())
+        banked_bytes = gathered_layer_bytes(rep_obj, rep_state.variables)
+        assert banked_bytes == unbanked_teacher_bytes, (student_layers, banked_bytes, unbanked_teacher_bytes)
+    experts_tree = t_state.variables["params"]["layers_0"]["mlp"]["experts"]
+    exp_only = {"params": {"layers_0": {"mlp": {"experts": experts_tree}}}}
+    with t_only_obj.boxes():
+        val = layout.validate(seq_mesh, exp_only)
+    assert "all-gather" in val.collectives.get("sequence", ()) and "all-gather" not in val.collectives.get(
+        "fsdp", ()), val.collectives
+
+
 @pytest.mark.mesh(devices=8)
 def test_gathered_loop_expert_and_quantized_placement_invariants():
-    """Rows 21759-21765, 21792-21797: packed MXFP8 experts (min_shard=1 and 65536), coded Engram tables,
-    indivisible seq_len=15, DecisionModel + auxiliary input_lm and PPO stored_at, per-bank non-exchange
-    handoff + ChunkAdaptation geometry, stage-local and native-mesh gathered_layer_bytes, and gathered
-    QUANTIZATION window pricing."""
+    """Rows 21759-21765, 21792-21797, 21806, 21807: packed MXFP8 experts (min_shard=1 and 65536), coded
+    Engram tables, indivisible seq_len=15, DecisionModel + auxiliary input_lm and PPO stored_at, per-bank
+    non-exchange handoff + ChunkAdaptation geometry, stage-local and native-mesh gathered_layer_bytes, and
+    gathered QUANTIZATION window pricing."""
     from dew.training import Layout
 
     layout = Layout(min_shard=1)
@@ -688,3 +867,15 @@ def test_gathered_loop_expert_and_quantized_placement_invariants():
     _check_seq_odd_decision_handed_and_memory(layout)
     _check_minshard_aux_and_ppo(layout)
     _check_stage_adapt_and_native(layout)
+
+
+@pytest.mark.mesh(devices=8)
+def test_gathered_loop_handoff_context_distill_and_accounting():
+    """Rows 21799-21802, 21808: supplied accumulation state handoff, DecisionObjective live-backbone context
+    encoder with MXFP8 exchange experts, DistillationObjective gathered MXFP8 teacher, odd-length seq_len=15
+    accumulation with storage-only released axes, and banked teacher sizing + Layout.validate."""
+    from dew.training import Layout
+
+    layout = Layout(min_shard=1)
+    _check_supplied_context_and_distill(layout)
+    _check_odd_accum_and_banked_accounting(layout)
