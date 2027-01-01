@@ -2,7 +2,9 @@
 among its pool's processes (`dew._pool.share_host`), and a worker's own memory as a worker of this process
 holds it (`dew.data.workers.worker_start`)."""
 
+import contextlib
 import dataclasses
+import os
 import subprocess
 import sys
 import time
@@ -138,6 +140,39 @@ def test_automatic_loading_sizes_its_workers_for_the_bytes_a_worker_holds():
     assert 1 <= sized.workers <= 4
     roomier = dataclasses.replace(host, worker_bytes=1)
     assert Loading(workers="auto", host=roomier).resolved(records, reads=1, batches=10**9).workers > 4
+
+
+def noted(row, readers):
+    """`row`, its reading process named in the file `readers`."""
+    with open(readers, "a") as names:
+        names.write(f"{os.getpid()}\n")
+    return row
+
+
+@pytest.mark.parametrize(("corpora", "worked"), [(1, False), (16, True)], ids=["too large", "held"])
+def test_a_corpus_in_memory_starts_a_loading_worker_only_where_one_has_room_for_it(tmp_path, corpora, worked):
+    """A read of a corpus held in memory, whose workers are each sent the corpus and hold it again: where the
+    memory left beside what a worker imports holds the corpus once, no worker reads a record, its first
+    measured among them, and the run reads in its process; where it holds many, a worker does (row 19943: the
+    first worker, admitted by its imports alone, took a host out of memory as it unpickled the corpus)."""
+    import functools
+
+    import numpy as np
+
+    from dew.data import DataPartition, Loading, Memory
+    from dew.data.compile import compile
+
+    rows = [{"x": np.full(2**20, index, np.uint8)} for index in range(64)]
+    # Half a host's memory is its workers' budget (`Loading.resolved`).
+    host = Host(2, 2 * (workers.worker_start()[1] + corpora * 64 * 2**20), worker_start=1e-6)
+    readers = tmp_path / "readers"
+    chain = Memory(rows).map(functools.partial(noted, readers=str(readers))).repeat().batch(4)
+    loading = Loading(workers="auto", read_buffer=1, worker_buffer=1, host=host)
+    with contextlib.closing(compile(chain, read="memory", loading=loading, steps=8).train(DataPartition())
+                            ) as batches:
+        read = [int(row) for _ in range(4) for row in next(batches)["x"][:, 0]]
+    assert read == list(range(16))
+    assert bool({*readers.read_text().split()} - {str(os.getpid())}) is worked
 
 
 def slowed(row):

@@ -13,10 +13,12 @@ import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+import cloudpickle
 import grain.python as pygrain
 import numpy as np
 
 if TYPE_CHECKING:
+    from dew.data.dataset import Loading
     from dew.data.storage import Mirrored
 
 _log = logging.getLogger(__name__)
@@ -90,6 +92,30 @@ def worker_start() -> tuple[float, int]:
         _log.warning("a loading worker cannot start here (%s): the run reads in its process",
                      said[-1] if said else str(failed))
     return math.inf, WORKER_PROCESS_BYTES
+
+
+class _Counted:
+    """A file that holds nothing and counts the bytes `written` to it."""
+
+    written = 0
+
+    def write(self, part: bytes) -> None:
+        self.written += memoryview(part).nbytes
+
+
+def fitted(loading: "Loading", records: pygrain.IterDataset) -> "tuple[Loading, dict[str, float]]":
+    """`loading`'s automatic workers kept to as many as its memory holds of `records`' first, measured once it
+    has read, and what its mirrors did in that read (`first_worker_bytes`). None starts where the memory holds
+    no worker with the read it is sent: Grain pickles `records` to it whole, a corpus in memory among them,
+    and it keeps those bytes beside what it unpickles from them (row 19943)."""
+    assert loading.sized is not None, "automatic workers are sized before one starts"
+    sent = _Counted()
+    cloudpickle.dump(records, sent)
+    admitted = loading.fitted(loading.sized.worker_bytes + 2 * sent.written)
+    if not admitted.worker_count:
+        return admitted, {}
+    held, mirrored = first_worker_bytes(records)
+    return loading.fitted(held), mirrored
 
 
 def first_worker_bytes(records: pygrain.IterDataset) -> tuple[int, dict[str, float]]:
