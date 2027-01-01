@@ -39,10 +39,12 @@ r2 = _loaded("r2")
 row_place = _loaded("rows").row_place
 
 
-RECORD_FORMAT = 3
+RECORD_FORMAT = 4
 """A generation of row evidence. Before format 3, child Python could import the editable install's
 builder checkout or run outside the recorded source root. A successful row could omit code it used;
-never reuse that row as proof for a different revision. Compiler and derivation caches are separate."""
+never reuse that row as proof for a different revision. Format 4 keys a module's top level by what importing it
+does beyond binding names, and each name it binds apart, by the runs that read it (digests.py's `bindings`):
+a format 3 record names no such part. Compiler and derivation caches are separate."""
 
 
 CACHE_PREFIX = f"testcache/format-{RECORD_FORMAT}"

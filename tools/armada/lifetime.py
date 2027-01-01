@@ -129,8 +129,10 @@ def started(code, offset):
     if not followed.checkout(name, root):
         return sys.monitoring.DISABLE
     # A conftest's fixtures and hooks as any module's functions: each file's run that ran one keys it, so no
-    # event of it is turned off after its first owner's (`followed.code_unit`).
-    write(owner(), followed.code_unit(code, root))
+    # event of it is turned off after its first owner's (`followed.code_unit`); with the names of its module a
+    # function reads (`followed.code_units`).
+    for unit in followed.code_units(code, root):
+        write(owner(), unit)
     if code.co_name == "<module>":
         # Each module body sees every reader it calls, however many bodies called it before.
         sys.monitoring.restart_events()
@@ -237,6 +239,7 @@ def boot() -> None:
             own = file[len(root):]
             write(SHARED, own + (followed.CODE + followed.WHOLE if own.startswith(followed.HARNESS) else ""))
     importer = followed.imports(lambda item: write(owner(), item))
+    sys.meta_path.insert(0, followed.watching(lambda item: write(owner(), item), root))
     sys.meta_path.insert(0, importer)
     sys.meta_path.append(followed.missed(lambda item: write(owner(), item), root))
     followed.opening(kept, root, owner)

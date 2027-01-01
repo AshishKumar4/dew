@@ -276,11 +276,12 @@ class Shape:
 
 def test_an_edit_reruns_the_files_whose_run_executed_what_it_changed(ci, tmp_path, monkeypatch,
                                                                        cache_worker):
-    """A file's key covers the code its run executed, each function it ran and the top level of each module
-    it imported (all but function bodies: its imports, constants, classes' attributes and methods'
-    signatures, defaults and decorators), not a module's whole text: an edit to a function no run executed,
-    or one that only moves lines or rewords a docstring, reruns no file, and an edit to what a run executed
-    reruns it alone, each file of a task run in a process of its own (ci.py's `task`)."""
+    """A file's key covers the code its run executed, each function it ran, each name of a module it read, and
+    the top level of each module it imported (what importing it does beyond binding names: the modules it
+    loads, its classes' attributes and methods' signatures, defaults and decorators), not a module's whole text:
+    an edit to a function no run executed, a constant or a default no run read, or one that only moves lines or
+    rewords a docstring, reruns no file, and an edit to what a run executed or read reruns it alone, each file of
+    a task run in a process of its own (ci.py's `task`)."""
     edits = [
         ("a function no test ran",
          ("    return x - 1", "    return x - 2"), [False, False]),
@@ -291,8 +292,8 @@ def test_an_edit_reruns_the_files_whose_run_executed_what_it_changed(ci, tmp_pat
          ("        return side * side", "        return side ** 2"), [False, True]),
         ("a method no test ran",
          ("        return self.sides * side", "        return side * self.sides"), [False, False]),
-        ("a default", ("def scaled(x, by=2):", "def scaled(x, by=3):"), [True, True]),
-        ("a module's constant", ("LIMIT = 3", "LIMIT = 4"), [True, True]),
+        ("a default", ("def scaled(x, by=2):", "def scaled(x, by=3):"), [True, False]),
+        ("a module's constant no run read", ("LIMIT = 3", "LIMIT = 4"), [False, False]),
         ("a class's attribute", ("    sides = 4", "    sides = 5"), [True, True]),
         ("lines moved", ("import functools\n", "import functools\n\n\n# a note above\n\n"), [False, False]),
     ]
@@ -306,6 +307,79 @@ def test_an_edit_reruns_the_files_whose_run_executed_what_it_changed(ci, tmp_pat
         assert reused() == [not each for each in rerun], label
     (tmp_path / "src/m.py").write_text(MODULE)
     assert reused() == [True, True]
+
+
+HELPER = """def one():
+    return 1
+
+
+def two():
+    return 2
+
+
+def register(function):
+    registered.append(function)
+    return function
+
+
+registered = []
+"""
+
+BOUND = """from helper import one
+LIMIT = 3
+
+
+def scaled(x):
+    return x * LIMIT + one()
+
+
+def named(x):
+    return globals()["LIMIT"] + x
+
+
+def unused(x):
+    return x - 1
+"""
+
+
+def test_a_name_a_module_binds_is_the_input_of_the_runs_that_read_it_alone(ci, tmp_path, monkeypatch,
+                                                                              cache_worker):
+    """A module's names are each the input of the runs that read one, by a function of the module's, as an
+    attribute, by `getattr`, or all at once through its globals (the last file's): an unused name imported beside
+    one or an unused function added reruns no file but the one that read them all, a name an unedited function
+    reads changed or removed reruns that function's runs alone, and what importing it does beyond binding names (a
+    module more imported, a call, a decorator that registers) reruns every file that imported it."""
+    edits = [
+        ("an unused name imported beside one", ("from helper import one", "from helper import one, two"),
+         [False, False, False, True]),
+        ("an unused function added", ("def unused(x):", "def added():\n    return 0\n\n\ndef unused(x):"),
+         [False, False, False, True]),
+        ("a constant an unedited function reads", ("LIMIT = 3", "LIMIT = 4"), [True, False, True, True]),
+        ("a name an unedited function reads, no longer imported", ("from helper import one",
+                                                                   "from helper import two"),
+         [True, False, False, True]),
+        ("a module more imported", ("from helper import one", "import json\nfrom helper import one"),
+         [True, True, True, True]),
+        ("a call as it is imported", ("LIMIT = 3", "LIMIT = 3\nprint('imported')"), [True, True, True, True]),
+        ("a function a decorator registers", ("def unused(x):", "from helper import register\n\n\n"
+                                              "@register\ndef added():\n    return 0\n\n\ndef unused(x):"),
+         [True, True, True, True]),
+    ]
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        "test_a.py": ON_SRC + "import m\ndef test_a():\n    assert m.scaled(2) == 7\n",
+        "test_b.py": ON_SRC + "import m\ndef test_b():\n    assert m.unused(2) == 1\n",
+        "test_c.py": ON_SRC + "import m\ndef test_c():\n    assert getattr(m, 'LIM' + 'IT') == 3\n",
+        "test_d.py": ON_SRC + "import m\ndef test_d():\n    assert m.named(1) == 4\n"},
+        {"m.py": BOUND, "helper.py": HELPER})
+    assert reused() == [True] * 4
+    for label, (old, changed), rerun in edits:
+        (tmp_path / "src/m.py").write_text(BOUND.replace(old, changed))
+        assert reused() == [not each for each in rerun], label
+    (tmp_path / "src/m.py").write_text(BOUND)
+    (tmp_path / "src/helper.py").write_text(HELPER.replace("    return 1", "    return 5"))
+    assert reused() == [False, True, True, True], "a function only the first file's run called"
+    (tmp_path / "src/helper.py").write_text(HELPER)
+    assert reused() == [True] * 4
 
 
 def test_what_a_run_sees_of_code_it_never_entered_is_its_input(ci, tmp_path, monkeypatch, cache_worker):

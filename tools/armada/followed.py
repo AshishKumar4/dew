@@ -145,6 +145,87 @@ def checkout(name: str, root: str) -> bool:
     return name.startswith(root) and name.endswith(".py") and "site-packages" not in name
 
 
+GLOBAL_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS", "STORE_GLOBAL", "DELETE_GLOBAL"})
+"""The instructions by which code reads or sets a name of its module (`globals_read`): a function's, a class
+body's inside one, and an annotation scope's."""
+
+
+@functools.cache
+def globals_read(code: types.CodeType) -> tuple[str, ...]:
+    """The names of its module that code object `code` and the code nested in it (a closure, a comprehension, a
+    lambda, a class body) load or set by name (`GLOBAL_LOADS`; `dis`, which reads 3.11's and later's LOAD_GLOBAL
+    argument as its name): every one, bound in the module or not, so a builtin the module binds later keys
+    again; `BOUND`'s `*` as well where it reads them by a name no instruction gives (`DYNAMIC`)."""
+    names, pending = set(), [code]
+    while pending:
+        each = pending.pop()
+        names.update(instruction.argval for instruction in dis.get_instructions(each)
+                     if instruction.opname in GLOBAL_LOADS)
+        pending.extend(const for const in each.co_consts if isinstance(const, types.CodeType))
+    if names & DYNAMIC:
+        names.add(BOUND.removeprefix(BIND))
+    return tuple(sorted(names))
+
+
+def code_units(code: types.CodeType, root: str) -> list[str]:
+    """What a run of code object `code` of a checkout file holds (`code_unit`): its unit, and, where it is a
+    function's of a module (or a lambda's or a generator expression's at its top level), the unit of each name of
+    the module it reads by name (`globals_read`). A test file is its code whole, and a module's or a class's body
+    its top level, which hold every name they read."""
+    unit = code_unit(code, root)
+    if unit.endswith(WHOLE) or not code.co_flags & OPTIMIZED:
+        return [unit]
+    path = unit.partition(CODE)[0]
+    return [unit, *(f"{path}{CODE}{BIND}{name}" for name in globals_read(code))]
+
+
+def watching(write: Callable[[str], None], root: str):
+    """The import system's finder of the checkout's modules (a test file and a conftest aside, which are read
+    whole) whose loader, once it has run one, gives it a class that passes each name taken of it to `write` as
+    that name's unit (`BIND`): `from` imports, attributes, `getattr` of any name, a pickle's, however the run
+    reaches it; and its whole namespace (`BOUND`) where it reads `WHOLE_NAMESPACE` or lists it. Names the
+    import system and the interpreter keep (`__name__`, `__spec__`) say nothing of what it binds."""
+
+    def watched(path: str) -> type:
+        class Watched(types.ModuleType):
+            def __getattribute__(self, name):
+                if not name.startswith("__"):
+                    write(f"{path}{CODE}{BIND}{name}")
+                elif name in WHOLE_NAMESPACE:
+                    write(f"{path}{CODE}{BOUND}")
+                return super().__getattribute__(name)
+
+            def __dir__(self):
+                write(f"{path}{CODE}{BOUND}")
+                return super().__dir__()
+
+        return Watched
+
+    class Watching:
+        @staticmethod
+        def find_spec(name, path=None, target=None):
+            spec = importlib.machinery.PathFinder.find_spec(name, path)
+            origin = getattr(spec, "origin", None) or ""
+            file = os.path.basename(origin)
+            if (spec is None or spec.loader is None or not origin.endswith(".py") or not checkout(origin, root)
+                    or file.startswith("test_") or file == "conftest.py"
+                    or not hasattr(spec.loader, "exec_module")):
+                return None
+            loader, own = spec.loader, origin[len(root):]
+            run = loader.exec_module
+
+            def executed(module):
+                del loader.exec_module
+                run(module)
+                if type(module) is types.ModuleType:
+                    module.__class__ = watched(own)
+
+            loader.exec_module = executed
+            return spec
+
+    return Watching
+
+
 def code_unit(code: types.CodeType, root: str) -> str:
     """How a record names code object `code` of a checkout file run under `root`: a test file whole, as its
     text is the run's; else, a conftest among them, the file, CODE, and the unit holding the code (ci.py's
@@ -179,7 +260,12 @@ def coded(event: str, args: tuple, root: str) -> str | None:
     # The frame that took it, beneath this and the audit hook that called it.
     taker = sys._getframe(2).f_code
     if taker.co_filename == INSPECT and taker.co_name in SIGNED and not unit.endswith(WHOLE):
-        return f"{code.co_filename[len(root):]}{CODE}{TOP}"
+        # A function outside any: its `def` line is its name's binding (`BIND`); a method's, its class's, which
+        # the top level holds; a nested function's, the body it lies in.
+        if ".<locals>" in code.co_qualname:
+            return unit
+        own = f"{code.co_filename[len(root):]}{CODE}"
+        return f"{own}{TOP}" if "." in code.co_qualname else f"{own}{BIND}{code.co_qualname}"
     return unit
 
 
@@ -355,7 +441,20 @@ OPTIMIZED = 0x1
 """A code object's flag that marks a function's body (inspect.CO_OPTIMIZED), which a module's or a class's
 body lacks: the child imports no more of the standard library than it must."""
 TOP = "<module>"
-"""The unit of a module's top level: all its text but its functions' bodies (ci.py's `units`)."""
+"""The unit of a module's top level: what importing it does beyond binding a name, the modules it loads in
+their order among it (digests.py's `bindings`)."""
+BIND = "bind:"
+"""The unit of one name a module's top level binds (digests.py's `bindings`): a run holds it where it read the
+name, a function of the module's loading it by name (`globals_read`) or any code taking it of the module
+(`watching`), and no other name the module binds."""
+BOUND = f"{BIND}*"
+"""Every name a module binds at once: what a run holds that read the module's namespace whole (its `__dict__`,
+`__all__` or listing, `watching`), or whose function reads its globals by a name no instruction gives
+(`DYNAMIC`)."""
+DYNAMIC = frozenset({"globals", "vars", "eval", "exec"})
+"""The builtins a function reads its module's names by at run time, whichever it reads."""
+WHOLE_NAMESPACE = frozenset({"__dict__", "__all__"})
+"""A module's attributes that give every name it binds (`watching`)."""
 WHOLE = "<file>"
 """The unit of a test file a run executed: its code whole, no comment, docstring or position of it (ci.py's
 `code_of`), as the run's tests are all of it; a read of its text, an `inspect` or a traceback's, is its
@@ -906,7 +1005,8 @@ def follow() -> None:
             return None
         name = code.co_filename
         if checkout(name, root):
-            recorded(code_unit(code, root))
+            for unit in code_units(code, root):
+                recorded(unit)
             if reads_backend(code):
                 write("read", f"{name[len(root):]}:{code.co_qualname}")
         return sys.monitoring.DISABLE
@@ -955,6 +1055,7 @@ def follow() -> None:
         held_by = f"its recorder's monitoring tool {FOLLOWER_TOOL} held by {holder}"
         noted(lambda: write("why", one_line(held_by)))
         return
+    sys.meta_path.insert(0, watching(recorded, root))
     sys.meta_path.insert(0, imports(lambda item: write("file", item)))
     sys.meta_path.append(missed(lambda item: write("file", item), root))
     opening(lambda item: write("file", item), root)
