@@ -167,12 +167,13 @@ def test_a_corpus_in_memory_starts_a_loading_worker_only_where_one_has_room_for_
     # Half a host's memory is its workers' budget (`Loading.resolved`).
     host = Host(2, 2 * (workers.worker_start()[1] + corpora * 64 * 2**20), worker_start=1e-6)
     readers = tmp_path / "readers"
-    chain = Memory(rows).map(functools.partial(noted, readers=str(readers))).repeat().batch(4)
+    # Past the shuffle, so each record's reader runs it, where the compile holds what a step before it made.
+    chain = Memory(rows).shuffle(0).map(functools.partial(noted, readers=str(readers))).repeat().batch(4)
     loading = Loading(workers="auto", read_buffer=1, worker_buffer=1, host=host)
-    with contextlib.closing(compile(chain, read="memory", loading=loading, steps=8).train(DataPartition())
+    with contextlib.closing(compile(chain, read="memory", loading=loading, steps=16).train(DataPartition())
                             ) as batches:
-        read = [int(row) for _ in range(4) for row in next(batches)["x"][:, 0]]
-    assert read == list(range(16))
+        read = [int(row) for _ in range(16) for row in next(batches)["x"][:, 0]]
+    assert sorted(read) == list(range(64))
     assert bool({*readers.read_text().split()} - {str(os.getpid())}) is worked
 
 
