@@ -1564,7 +1564,8 @@ class Trainer(Generic[Loss, Effects]):
         if checkpoints is not None and self._continued(run, checkpoints) is not None:
             saved = durable = current
             # A step resumed from the local tier alone is not yet the persistent store's: its end saves it
-            # there (a state handed to the run is saved by no such rule), one chosen apart unlisted (21811).
+            # there (a state handed to the run is saved by no such rule), one chosen apart unlisted (21811),
+            # whose save there the store, listing again, may hold already (`Checkpoints.save`; 21840).
             if run.resumed is not None and (checkpoints.apart(saved) or not agreed_same(
                     "persisted checkpoint", lambda: saved in checkpoints.committed())):
                 durable = None

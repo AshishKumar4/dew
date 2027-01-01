@@ -17,6 +17,10 @@ from dew.checkpoints import Checkpoints
 from dew.checkpoints._room import MARGIN, Room
 
 
+class TransportError(Exception):
+    """A bucket's transport failing past its retries, which no backend raises as an `OSError`."""
+
+
 def uncommitted(path: Path) -> Path:
     """Where Orbax writes `path`, a step or a frozen collection, until it commits: a temporary name beside it,
     or on a store that renames nothing its own."""

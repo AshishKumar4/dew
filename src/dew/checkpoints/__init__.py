@@ -70,7 +70,7 @@ from orbax.checkpoint.checkpoint_managers import preservation_policy as preserva
 
 from dew import _coordination, _records
 from dew._cleanup import attempted
-from dew._coordination import Admitted, agreed, agreed_values, from_every_process
+from dew._coordination import Admitted, agreed, agreed_same, agreed_values, from_every_process
 from dew._files import is_uri, write_atomically
 from dew._interrupts import interrupts_held, interrupts_let, interrupts_let_within
 from dew._records import JSON, duration, json_value, record, share, strings
@@ -1070,13 +1070,21 @@ class Checkpoints:
         return _coordination.together(phase, read)
 
     def _opened(self) -> ocp.CheckpointManager:
-        """A new manager of the persistent store (`_open`), its saves joined over the pool (`_commits`):
-        Orbax's root metadata, which no save of Dew's writes, unsynced, so no meeting of Orbax's follows its
-        reads of the steps it finds (row 21817)."""
+        """A new manager of the persistent store (`_open`), its saves joined over the pool (`_commits`): its
+        root made first, where absent, by process 0 alone, in an agreement of the pool's, and not by Orbax
+        (`create`), whose every process looks for it ahead of a meeting of Orbax's own that a peer whose look
+        failed never comes to (row 21841); Orbax's root metadata, which no save of Dew's writes, unsynced, so
+        no meeting of Orbax's follows its reads of the steps it finds (row 21817)."""
+        def rooted() -> None:
+            root = epath.Path(self.directory)
+            if jax.process_index() == 0 and not root.exists():
+                root.mkdir(parents=True, exist_ok=True)
+
+        agreed("the checkpoint store's root", rooted)
         _check_shared(self.directory)
         options = ocp.CheckpointManagerOptions(
             preservation_policy=RankedSteps(self), best_fn=_recorded_rank, best_mode='min',
-            create=True, enable_async_checkpointing=True, async_options=_commits.untimed(),
+            create=False, enable_async_checkpointing=True, async_options=_commits.untimed(),
             file_options=_commits.FILES, save_root_metadata=False)
         # A step's items (`ROLES`), or the one item of a step an earlier Dew wrote or a mapping's.
         handlers = {name: _handler(self.codec) for name in (*ROLES, ONE_ITEM)}
@@ -1355,6 +1363,18 @@ class Checkpoints:
                   "primary": primary or (rankings[0].metric if rankings else None),
                   "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping),
                   **({"frozen_paths": paths} if paths else {})}
+        if _save is not None and step in persistent.all_steps():
+            # A save of a generation the store holds at the step, every item it writes among that step's, is
+            # that save landed: a resume's local copy, chosen as the persistent listing failed, whose
+            # persistent write the store lists once it recovers, saved again as the run's end rolls back to
+            # it (row 21840: Orbax refuses a step it holds, `force` or not). Agreed, its read storage's.
+            with self._storage(seam=True):
+                held_already = agreed_same("a save's generation held", lambda: (
+                    self._custom(step).get("save") == _save and set(payloads) <= self._roles_held(step)))
+            if held_already:
+                self._provisional = step if provisional else None
+                self._lacking.pop(step, None)
+                return
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
         self._staged[step] = _Save(scores, copy.deepcopy(custom),

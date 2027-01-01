@@ -304,19 +304,22 @@ def test_a_seeded_streamed_mix_of_raw_parquet_stores_reads_no_schema_to_compile(
 
 
 def test_a_seeded_streamed_mix_of_committed_stores_states_the_fields_their_manifests_state(tmp_path):
-    """A seeded mix of two committed stores, each manifest stating its records' field `x` three wide, read as
-    a stream: the compiled read states `x` as their manifests state it (`Loader.fields`), which a run's
-    batches are held to, opening none of their records' files to say so (row 21818: a stream's lazily drawn
-    members stated nothing, and no field was held to its shape)."""
+    """A seeded mix of committed stores, each manifest stating its records' field `x` three wide, read as a
+    stream, one member two of them joined as one store (`concat`): the compiled read states `x` as their
+    manifests state it (`Loader.fields`), which a run's batches are held to, opening none of their records'
+    files to say so (row 21818: a stream's lazily drawn members stated nothing, and no field was held to its
+    shape; row 21842: a drawn join of committed stores stated none)."""
     import numpy as np
 
+    from dew.data import concat
     from dew.data.sinks import export
 
-    members = []
-    for name in ("a", "b"):
+    stores = []
+    for name in ("a", "b", "c"):
         export(Memory([{"x": np.full(3, index, np.int32)} for index in range(4)]), str(tmp_path / name),
                metadata={"fields": {"x": [3]}})
-        members.append(Pipeline(Files(str(tmp_path / name)), name=name))
+        stores.append(Files(str(tmp_path / name)))
+    members = [concat(stores[:2]).named("ab"), Pipeline(stores[2], name="c")]
     loader = compile(mix(members, seed=3).batch(2), read="streamed", loading=Loading(workers=0))
     assert loader.fields == {"x": (3,)}
 
