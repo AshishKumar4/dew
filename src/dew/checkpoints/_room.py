@@ -60,7 +60,7 @@ from dew._coordination import (
 )
 from dew._files import written_once
 from dew._interrupts import HEARD, interrupts_firm, interrupts_held, interrupts_let
-from dew._records import JSON, integer, listed
+from dew._records import JSON, integer, json_value, listed
 from dew._waits import Notice, condition_waited
 from dew.checkpoints._payloads import RESUME
 from dew.checkpoints._run_record import RUN_FILE, ForeignRun, identified, record_text, run_record
@@ -424,7 +424,8 @@ def fresh_confirmed(checkpoints: Checkpoints) -> None:
     if not checkpoints._unconfirmed:
         return
     with checkpoints._storage(seam=True):
-        held = listed(agreed_from_process_zero("a fresh run's directory listed", checkpoints.committed),
+        held = listed(agreed_from_process_zero("a fresh run's directory listed",
+                                               lambda: json_value(checkpoints.committed(), "the steps")),
                       "the steps a fresh run's directory holds", read=integer, what="a list of steps")
     if held:
         raise ValueError(f"resume='never' starts a run afresh here, and {checkpoints.directory} holds steps "

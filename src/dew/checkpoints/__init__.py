@@ -1021,23 +1021,23 @@ class Checkpoints:
             made: list[ocp.CheckpointManager] = []
 
             def opened() -> tuple[ocp.CheckpointManager, tuple[dict, dict, set]]:
-                made.append(manager := self._opened())
+                made.append(store := self._opened())
                 limits, modes, profiles = {}, {}, set()
-                for step, (_, custom) in published_records(self, manager.all_steps(), manager).items():
+                for step, (_, custom) in published_records(self, store.all_steps(), store).items():
                     profiles.update([step] if custom.get('profiles') is not None else [])
                     for name, rule in (custom.get('rankings') or {}).items():
                         limits[name], modes[name] = rule['top'], rule['mode']
-                return manager, (limits, modes, profiles)
+                return store, (limits, modes, profiles)
 
             with _coordination.within(_coordination.every_process()):
                 try:
-                    manager, (limits, modes, profiles) = _coordination.together(
+                    store, (limits, modes, profiles) = _coordination.together(
                         "the checkpoint store's opening", opened)
                 except BaseException as failure:
                     attempted([("Checkpoint store close", held.close) for held in made], primary=failure)
                     raise
-            self._manager = manager
-            self._commits.over(_commits.writer_of(manager))
+            self._manager = store
+            self._commits.over(_commits.writer_of(store))
             self._rank_limits.update(limits)
             self._rank_modes.update(modes)
             self._profile_snapshots.update(profiles)

@@ -1436,7 +1436,8 @@ def test_a_fresh_handle_whose_steps_inventory_failed_to_read_refuses_a_turned_ra
                 raise OSError(errno.EIO, "Input/output error reading a step's record")
             return super()._cache_step(*given)
 
-    with Unread(str(tmp_path / "run"), keep=10) as fresh:
+    fresh = Unread(str(tmp_path / "run"), keep=10)
+    with fresh:
         fresh.scored(1, {"val/loss": 1.0}, [Ranking("loss", 0.9, "min", 1)])
         with pytest.raises(ValueError):
             fresh.scored(1, {"val/loss": 1.0}, [Ranking("loss", 0.4, "max", 1)])

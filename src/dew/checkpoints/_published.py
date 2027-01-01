@@ -23,7 +23,7 @@ from orbax.checkpoint.checkpoint_managers import preservation_policy as preserva
 from dew._coordination import agreed, agreed_from_process_zero
 from dew._files import write_atomically
 from dew._interrupts import interrupts_let
-from dew._records import JSON, duration, integer, record, strings
+from dew._records import JSON, duration, integer, json_value, record, strings
 from dew.checkpoints._payloads import _NEEDS, MODEL, PROFILES, RESUME
 from dew.checkpoints._room import landed, maintained
 from dew.checkpoints._step_records import PROGRESS_FIELDS
@@ -316,20 +316,21 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         checkpoints._planned = inventories[0] if inventories else checkpoints._planned
         planned_at = None if told is None else record(told, "a late score's retention plan")
         checkpoints._plan = None if planned_at is None else (
-            integer(planned_at["newest"], "a plan's newest step"), _plan_read(planned_at["plan"]))
+            integer(planned_at["newest"], "a plan's newest step"),
+            _plan_read(json_value(planned_at["plan"], "a late score's retention plan")))
     checkpoints._metadata = None
     checkpoints.wait()
 
 
-def _plan_written(plan: Mapping[int, frozenset[str]]) -> JSON:
+def _plan_written(plan: Mapping[int, frozenset[str]]) -> dict[str, JSON]:
     """A retention plan (`RankedSteps.plan`: each step's items kept) as one process tells it the others."""
-    return {str(step): sorted(items) for step, items in plan.items()}
+    return {str(step): [*sorted(kept)] for step, kept in plan.items()}
 
 
 def _plan_read(told: JSON) -> dict[int, frozenset[str]]:
     """A retention plan as told (`_plan_written`)."""
-    return {int(step): frozenset(strings(items, "a step's kept items"))
-            for step, items in record(told, "a retention plan").items()}
+    return {int(step): frozenset(strings(kept, "a step's kept items"))
+            for step, kept in record(told, "a retention plan").items()}
 
 
 def swept(checkpoints: Checkpoints, steps: set[int]) -> None:
