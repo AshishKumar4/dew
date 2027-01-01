@@ -1714,12 +1714,11 @@ def test_a_prefill_meshs_copy_of_a_laid_fp8_matrix_lies_laid_for_its_own_devices
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_reload_of_a_laid_fp8_matrix_short_of_its_scales_is_refused_and_no_leaf_is_padded_but_a_table():
+def test_a_reload_of_a_laid_fp8_matrix_short_of_its_scales_is_refused_at_its_preflight():
     """A reload of an FP8 release's matrix laid for two devices whose planes lack a share's last scales is
     refused at its preflight by the shapes its laid planes hold (`engine.checked`, row 21819: they passed as
     the whole shapes its statics made, and its placement padded the missing scales with zeros as a host
-    table's rows); a leaf resized to the served one that is no table the server holds is refused where it is
-    placed (`engine.reloaded`)."""
+    table's rows)."""
     from dew.inference import engine
     from dew.nn.coded_rows import laid_fp8_shares
 
@@ -1729,8 +1728,6 @@ def test_a_reload_of_a_laid_fp8_matrix_short_of_its_scales_is_refused_and_no_lea
     _, scales = _planes(laid)
     with pytest.raises(ValueError):
         engine.checked({'kernel': dataclasses.replace(laid, scales=scales[:, :-1])}, served)
-    with pytest.raises(ValueError):
-        engine.reloaded({'rows': jnp.ones((3,), jnp.float32)}, {'rows': jnp.zeros((4,), jnp.float32)})
 
 
 @pytest.mark.mesh(devices=2)

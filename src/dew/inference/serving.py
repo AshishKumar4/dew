@@ -1214,8 +1214,7 @@ class Server:
         packed = incoming if packed_already else pack_projections(incoming, self._weight_groups, Members)
 
         def placed() -> tuple[Variables, Variables, Variables | None]:
-            held = reloaded(packed, self.variables, borrowed=borrowed, pooled=self.programs.pooled,
-                            tables=self._held_tables)
+            held = reloaded(packed, self.variables, borrowed=borrowed, pooled=self.programs.pooled)
             # The tables of the weights, derived where they are placed: a reload that fails deriving them
             # leaves every process on the weights and tables it served.
             derived = self.programs.derived(held)

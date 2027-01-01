@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, overload
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 from flax import linen as nn, struct
 from flax.core import meta
@@ -814,17 +815,18 @@ def resharded_as(spec: jax.sharding.PartitionSpec | None, operands):
     """`operands` (a map's operand's leaves under one spec, `manual_map`'s and `dew.nn.moe`'s dispatch's),
     each placed at `spec`, its partitions padded to the operand's rank and its reductions kept: an Explicit
     placement resharded where its type places it otherwise, and an array its type places on no mesh (a
-    value the call closes over) placed there under a mesh in context with Explicit axes, whose map refuses
-    an operand off it. With no `spec`, each as it is."""
+    value the call closes over, a host array among them: an FP8 release's planes laid on the host, row
+    21822) placed there under a mesh in context with Explicit axes, whose map refuses an operand off it.
+    With no `spec`, each as it is."""
     def placed(x):
-        if spec is None or not isinstance(x, jax.Array):
+        if spec is None or not isinstance(x, (jax.Array, np.ndarray)):
             return x
-        held = explicit_placement(jax.typeof(x))
+        held = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
         wanted = spec.update(partitions=(*spec.partitions, *(None,) * (x.ndim - len(spec.partitions))))
         if held is None:
-            meshless = not jax.typeof(x).sharding.mesh.axis_names
+            meshless = not isinstance(x, jax.Array) or not jax.typeof(x).sharding.mesh.axis_names
             explicit = bool(jax.sharding.get_abstract_mesh().explicit_axes)
-            return jax.sharding.reshard(x, wanted) if meshless and explicit else x
+            return jax.sharding.reshard(jnp.asarray(x), wanted) if meshless and explicit else x
         given = held.spec.update(partitions=(*held.spec.partitions,
                                              *(None,) * (x.ndim - len(held.spec.partitions))))
         alike = (tuple(map(mesh_axes, given.partitions)) == tuple(map(mesh_axes, wanted.partitions))
