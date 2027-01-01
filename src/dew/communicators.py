@@ -635,8 +635,8 @@ def held() -> Sizing | None:
 
 def joined(barrier: Callable[[], None]) -> None:
     """Meet the pool's other processes on the backend every process names for it (`_join_backend`), agreed
-    on the coordination service before any enters a collective (row 21790): CUDA's, where each opens XLA's
-    CUDA backend, by the process group's first collective on CUDA's devices (`_across_processes`), whose
+    on the coordination service before any enters a collective (row 21790): CUDA's, where each opened XLA's
+    CUDA client, by the process group's first collective on CUDA's devices (`_across_processes`), whose
     communicators a sized process (`held`) measures, allocator growth excluded, and holds; another that every
     process names, by `barrier` there (the default backend's, whose first collective, Gloo's on a CPU,
     rendezvouses while the processes are together); none common to them all, by the agreement's own round,
@@ -660,9 +660,13 @@ def joined(barrier: Callable[[], None]) -> None:
 
 
 def _join_backend() -> str:
-    """The backend this process meets its pool on (`joined`): CUDA's where it opens XLA's CUDA backend
-    (`opens_xla_gpu`), whatever it opens first, else JAX's default, which `barrier` runs on."""
-    return "cuda" if opens_xla_gpu() else jax.default_backend()
+    """The backend this process meets its pool on (`joined`), of the clients it opened, as a pool joins
+    after its process opens them: CUDA's where XLA's CUDA client is among them, whatever it opened first, else
+    its default, which `barrier` runs on. Never `opens_xla_gpu`'s prediction, which a CPU host's CUDA plugin
+    meets with no device to open (`jax_platforms` unset: JAX opens the CPU alone)."""
+    from jax.extend.backend import backends
+
+    return "cuda" if "cuda" in backends() else jax.default_backend()
 
 
 def _across_processes(devices: Sequence) -> None:
