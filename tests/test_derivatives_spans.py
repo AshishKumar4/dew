@@ -2146,3 +2146,63 @@ def _check_partial_span_cache_and_order(activations):
 
         out = jax.jit(spanned)(jnp.ones((2,), jnp.float32))
         assert float(out[0]) == scale, (scale, out)
+
+    _check_wrapped_and_custom_jvp_guards()
+
+
+def _check_wrapped_and_custom_jvp_guards() -> None:
+    """Wrapped library initializers (`nn.with_logical_partitioning`) and library `custom_jvp` rules hit
+    `cached_statement` / `_cached_span_statement`, while live `.defjvp` updates invalidate immediately
+    and user-defined frozen dataclasses are excluded from the immutable guard."""
+    import dataclasses
+    import sys
+
+    from flax import linen as nn
+
+    from dew._stated import library_function, library_module, live_function_module
+    from dew.nn import derivatives
+    from dew.nn.sharding import declared
+
+    wrapped_init = declared(nn.initializers.normal(0.02), ("emb", "mlp"))
+    hits_init = derivatives._cached_span_statement.cache_info().hits
+    hit1, st1 = derivatives.cached_statement(wrapped_init, "a parameter's initializer")
+    hit2, st2 = derivatives.cached_statement(
+        declared(nn.initializers.normal(0.02), ("emb", "mlp")), "a parameter's initializer")
+    assert hit1 and hit2 and st1 is not None and st1 == st2
+    assert derivatives._cached_span_statement.cache_info().hits > hits_init
+
+    @dataclasses.dataclass(frozen=True)
+    class _LocalFrozen:
+        scale: float
+
+    ok_local, _ = derivatives._immutable_guard(
+        _LocalFrozen(2.0), library_function, library_module, live_function_module)
+    assert not ok_local
+
+    jvp_mods = ("_dew_test_cjvp_base", "_dew_test_cjvp_v1", "_dew_test_cjvp_v2")
+    try:
+        def _base_jvp_fn(z):
+            return z * 2.0
+
+        def _jvp_v1(primals, tangents):
+            (z,), (t,) = primals, tangents
+            return z * 2.0, t * 3.0
+
+        def _jvp_v2(primals, tangents):
+            (z,), (t,) = primals, tangents
+            return z * 2.0, t * 7.0
+
+        _, base_fn = _frozen_lib_function(jvp_mods[0], "base_jvp_fn", _base_jvp_fn)
+        _, jvp1 = _frozen_lib_function(jvp_mods[1], "jvp_v1", _jvp_v1)
+        _, jvp2 = _frozen_lib_function(jvp_mods[2], "jvp_v2", _jvp_v2)
+        rule = jax.custom_jvp(base_fn)
+        rule.defjvp(jvp1)
+        ok_r1, k_r1 = derivatives._immutable_guard(
+            rule, library_function, library_module, live_function_module)
+        rule.defjvp(jvp2)
+        ok_r2, k_r2 = derivatives._immutable_guard(
+            rule, library_function, library_module, live_function_module)
+        assert ok_r1 and ok_r2 and k_r1 != k_r2
+    finally:
+        for mod_name in jvp_mods:
+            sys.modules.pop(mod_name, None)

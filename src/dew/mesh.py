@@ -564,14 +564,15 @@ def over_arrays[Result](operation: Callable[..., Result], args: tuple, kwargs: d
     """`operation` of `args` and `kwargs` as a function of their arrays alone, in order, and those arrays:
     every other leaf held as given, as a map or a marked call takes a call's arrays alone."""
     leaves, structure = jax.tree.flatten((args, kwargs))
-    at = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array)]
+    at = tuple(index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array))
     arrays = [leaves[index] for index in at]
     # A marked call holds this closure between traces. Its array inputs belong to the call alone.
     for index in at:
         leaves[index] = None
+    template = tuple(leaves)
 
     def call(*arrays):
-        held = list(leaves)
+        held = list(template)
         for index, array in zip(at, arrays, strict=True):
             held[index] = array
         given, keywords = jax.tree.unflatten(structure, held)
