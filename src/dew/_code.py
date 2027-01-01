@@ -130,7 +130,8 @@ REVIEWED = {
         "dew.data.pipeline:_main_importable:sys.modules",
         "dew.nn.programs:_primitive_places:sys.modules",
         "dew.nn.kernels.kept_lowerings:_stated_code:sys.modules",
-        "dew.data.sources.memory:_table_records:sys.modules", "dew.data.storage:is_filesystem:sys.modules"),
+        "dew.data.sources.memory:_table_records:sys.modules", "dew.data.storage:is_filesystem:sys.modules",
+        "dew.checkpoints._step_records:_nothing_there:sys.modules"),
         "a module this process already imported, a library's, the user's or the one defining a value it "
         "holds, read by its variables or the name that value states: it imports none of Dew's"),
 }
