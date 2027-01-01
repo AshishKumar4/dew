@@ -109,6 +109,11 @@ def kept(read: str | None) -> None:
         write(owner(), read)
 
 
+def taken(item: str) -> None:
+    """A name taken of a checkout module (followed.py's `watch`), its owner's as it is taken."""
+    write(owner(), item)
+
+
 def started(code, offset):
     """sys.monitoring's PY_START: the checkout's code a run executes, once an owner, and where it reads the
     backend; a multiprocessing child's start, which one it spawns follows (`followed.child_kind`)."""
@@ -136,6 +141,7 @@ def started(code, offset):
     if code.co_name == "<module>":
         # Each module body sees every reader it calls, however many bodies called it before.
         sys.monitoring.restart_events()
+        followed.watch(code, sys._getframe(1), root, taken)
     if followed.reads_backend(code):
         site = f"{READ}{name[len(root):]}:{code.co_qualname}"
         if readers:
@@ -239,7 +245,6 @@ def boot() -> None:
             own = file[len(root):]
             write(SHARED, own + (followed.CODE + followed.WHOLE if own.startswith(followed.HARNESS) else ""))
     importer = followed.imports(lambda item: write(owner(), item))
-    sys.meta_path.insert(0, followed.watching(lambda item: write(owner(), item), root))
     sys.meta_path.insert(0, importer)
     sys.meta_path.append(followed.missed(lambda item: write(owner(), item), root))
     followed.opening(kept, root, owner)

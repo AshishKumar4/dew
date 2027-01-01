@@ -383,6 +383,73 @@ def test_a_name_a_module_binds_is_the_input_of_the_runs_that_read_it_alone(ci, t
     assert reused() == [True] * 4
 
 
+ORDERED = """LIMIT = 1
+
+
+def limit(x=LIMIT):
+    return x
+
+
+LIMIT = 2
+"""
+
+
+def test_the_order_of_a_modules_bindings_and_a_name_its_package_lends_are_the_runs_inputs(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A name bound again after a default read it, moved before that default, changes what a run calls, though
+    no statement's text changes: the run that called it runs again, and an unrelated statement added reruns
+    none. A dunder a module binds, read through its package's `__getattr__` (a release's `__version__`), is
+    the input of the run that read it."""
+    (tmp_path / "src/pkg").mkdir(parents=True)
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        "test_order.py": ON_SRC + "import m\ndef test_order():\n    assert m.limit() == 1\n",
+        "test_version.py": ON_SRC + "import pkg\ndef test_version():\n    assert pkg.__version__ == '1.0'\n"},
+        {"m.py": ORDERED, "pkg/__init__.py": "def __getattr__(name):\n    from pkg import _version\n"
+                                             "    return getattr(_version, name)\n",
+         "pkg/_version.py": "__version__ = '1.0'\n"})
+    assert reused() == [True, True]
+    (tmp_path / "src/m.py").write_text(ORDERED + "\n\nSPARE = 3\n")
+    assert reused() == [True, True], "an unrelated statement added"
+    (tmp_path / "src/m.py").write_text("LIMIT = 1\nLIMIT = 2\n\n\ndef limit(x=LIMIT):\n    return x\n")
+    assert reused() == [False, True], "a name bound again moved before the default that read it"
+    (tmp_path / "src/m.py").write_text(ORDERED)
+    (tmp_path / "src/pkg/_version.py").write_text("__version__ = '1.1'\n")
+    assert reused() == [True, False], "a release's version"
+
+
+REGISTERING = """registry = []
+
+
+class Adapter:
+    def __iter__(self):
+        registry.append(1)
+        return iter(())
+
+
+adapter = Adapter()
+"""
+
+
+def test_a_value_the_checkouts_code_makes_and_a_module_pytest_rewrites_are_their_runs_inputs(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A builtin's call on a value the checkout's code made runs that code (an `__iter__` that registers):
+    added, it reruns the run that reads what it changed. A module pytest rewrites (`register_assert_rewrite`),
+    loaded by pytest's own loader, records each name taken of it as any other does."""
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        "conftest.py": ON_SRC + "import pytest\npytest.register_assert_rewrite('rewritten')\n",
+        "test_registry.py": ON_SRC + "import registering\ndef test_registry():\n"
+                                     "    assert registering.registry == []\n",
+        "test_rewritten.py": ON_SRC + "import rewritten\ndef test_rewritten():\n"
+                                     "    assert rewritten.LIMIT == 3\n"},
+        {"registering.py": REGISTERING, "rewritten.py": "LIMIT = 3\n"})
+    assert reused() == [True, True]
+    (tmp_path / "src/registering.py").write_text(REGISTERING + "unused = list(adapter)\n")
+    assert reused() == [False, True], "a builtin's call that runs the checkout's code"
+    (tmp_path / "src/registering.py").write_text(REGISTERING)
+    (tmp_path / "src/rewritten.py").write_text("LIMIT = 4\n")
+    assert reused() == [True, False], "a name of a module pytest rewrote"
+
+
 def test_what_a_run_sees_of_code_it_never_entered_is_its_input(ci, tmp_path, monkeypatch, cache_worker):
     """What a run sees of a function it never entered is its input as the code it ran is: the function
     value's kind (a generator's), its code object (`__code__`), the module's text it compiled itself, and

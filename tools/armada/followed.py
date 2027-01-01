@@ -179,51 +179,55 @@ def code_units(code: types.CodeType, root: str) -> list[str]:
     return [unit, *(f"{path}{CODE}{BIND}{name}" for name in globals_read(code))]
 
 
-def watching(write: Callable[[str], None], root: str):
-    """The import system's finder of the checkout's modules (a test file and a conftest aside, which are read
-    whole) whose loader, once it has run one, gives it a class that passes each name taken of it to `write` as
-    that name's unit (`BIND`): `from` imports, attributes, `getattr` of any name, a pickle's, however the run
-    reaches it; and its whole namespace (`BOUND`) where it reads `WHOLE_NAMESPACE` or lists it. Names the
-    import system and the interpreter keep (`__name__`, `__spec__`) say nothing of what it binds."""
+@functools.cache
+def _watched(path: str, write: Callable[[str], None]) -> type:
+    """The module class that passes each name taken of checkout module `path` to `write` (`watch`)."""
+    own = frozenset(dir(types.ModuleType)) - WHOLE_NAMESPACE
 
-    def watched(path: str) -> type:
-        class Watched(types.ModuleType):
-            def __getattribute__(self, name):
-                if not name.startswith("__"):
-                    write(f"{path}{CODE}{BIND}{name}")
-                elif name in WHOLE_NAMESPACE:
-                    write(f"{path}{CODE}{BOUND}")
-                return super().__getattribute__(name)
+    def whole(module: types.ModuleType) -> None:
+        # Not while its own body runs: what reads its namespace then (a dataclass's annotations) runs as its top
+        # level does, which that top level's own unit holds.
+        namespace, frame = types.ModuleType.__getattribute__(module, "__dict__"), sys._getframe(2)
+        while frame is not None:
+            if frame.f_code.co_name == TOP and frame.f_globals is namespace:
+                return
+            frame = frame.f_back
+        write(f"{path}{CODE}{BOUND}")
 
-            def __dir__(self):
-                write(f"{path}{CODE}{BOUND}")
-                return super().__dir__()
+    class Watched(types.ModuleType):
+        def __getattribute__(self, name):
+            if name in WHOLE_NAMESPACE:
+                whole(self)
+            elif name not in KEPT_BY_IMPORT and name not in own:
+                write(f"{path}{CODE}{BIND}{name}")
+            return super().__getattribute__(name)
 
-        return Watched
+        def __dir__(self):
+            whole(self)
+            return super().__dir__()
 
-    class Watching:
-        @staticmethod
-        def find_spec(name, path=None, target=None):
-            spec = importlib.machinery.PathFinder.find_spec(name, path)
-            origin = getattr(spec, "origin", None) or ""
-            file = os.path.basename(origin)
-            if (spec is None or spec.loader is None or not origin.endswith(".py") or not checkout(origin, root)
-                    or file.startswith("test_") or file == "conftest.py"
-                    or not hasattr(spec.loader, "exec_module")):
-                return None
-            loader, own = spec.loader, origin[len(root):]
-            run = loader.exec_module
+    return Watched
 
-            def executed(module):
-                del loader.exec_module
-                run(module)
-                if type(module) is types.ModuleType:
-                    module.__class__ = watched(own)
 
-            loader.exec_module = executed
-            return spec
-
-    return Watching
+def watch(code: types.CodeType, frame: types.FrameType, root: str, write: Callable[[str], None]) -> None:
+    """As checkout module `code`'s body begins to run in `frame` (a test file and a conftest aside, which are read
+    whole), whatever loaded it (a finder's loader, pytest's rewriting, a file's spec run by hand): its module given a
+    class that passes each name taken of it to `write` as that name's unit (`BIND`), `from` imports, attributes,
+    `getattr` of any name, a pickle's, however a run reaches it, and its whole namespace (`BOUND`) where the run
+    reads `WHOLE_NAMESPACE` or lists it; where the import system holds no module of that namespace (a body run
+    into a namespace of its own) or it is of another class, every name it binds at once (`BOUND`), which a read of
+    any of them needs. A module type's own methods and what the import system keeps (`KEPT_BY_IMPORT`) say
+    nothing of what it binds."""
+    name = os.path.basename(code.co_filename)
+    if name.startswith("test_") or name == "conftest.py":
+        return
+    path = code.co_filename[len(root):]
+    module = sys.modules.get(frame.f_globals.get("__name__", ""))
+    held = module is not None and types.ModuleType.__getattribute__(module, "__dict__") is frame.f_globals
+    if held and type(module) is types.ModuleType:
+        module.__class__ = _watched(path, write)
+    elif not held or type(module) is not _watched(path, write):
+        write(f"{path}{CODE}{BOUND}")
 
 
 def code_unit(code: types.CodeType, root: str) -> str:
@@ -446,15 +450,20 @@ their order among it (digests.py's `bindings`)."""
 BIND = "bind:"
 """The unit of one name a module's top level binds (digests.py's `bindings`): a run holds it where it read the
 name, a function of the module's loading it by name (`globals_read`) or any code taking it of the module
-(`watching`), and no other name the module binds."""
+(`watch`), and no other name the module binds."""
 BOUND = f"{BIND}*"
 """Every name a module binds at once: what a run holds that read the module's namespace whole (its `__dict__`,
-`__all__` or listing, `watching`), or whose function reads its globals by a name no instruction gives
+`__all__` or listing, `watch`), or whose function reads its globals by a name no instruction gives
 (`DYNAMIC`)."""
 DYNAMIC = frozenset({"globals", "vars", "eval", "exec"})
 """The builtins a function reads its module's names by at run time, whichever it reads."""
-WHOLE_NAMESPACE = frozenset({"__dict__", "__all__"})
-"""A module's attributes that give every name it binds (`watching`)."""
+WHOLE_NAMESPACE = frozenset({"__dict__", "__all__", "__annotations__"})
+"""A module's attributes that give every name it binds (`watch`)."""
+KEPT_BY_IMPORT = frozenset({"__name__", "__qualname__", "__spec__", "__loader__", "__package__", "__path__",
+                            "__file__", "__cached__", "__builtins__", "__class__", "__doc__", "__warningregistry__"})
+"""A module's attributes the import system and the interpreter keep, which say nothing of what its code binds: a
+docstring's wording is no input (digests.py's `_without_wording`). Every other name taken of a module, a dunder
+its code binds among them (`__version__`), is that name's binding (`watch`)."""
 WHOLE = "<file>"
 """The unit of a test file a run executed: its code whole, no comment, docstring or position of it (ci.py's
 `code_of`), as the run's tests are all of it; a read of its text, an `inspect` or a traceback's, is its
@@ -1007,6 +1016,8 @@ def follow() -> None:
         if checkout(name, root):
             for unit in code_units(code, root):
                 recorded(unit)
+            if code.co_name == TOP:
+                watch(code, sys._getframe(1), root, recorded)
             if reads_backend(code):
                 write("read", f"{name[len(root):]}:{code.co_qualname}")
         return sys.monitoring.DISABLE
@@ -1055,7 +1066,6 @@ def follow() -> None:
         held_by = f"its recorder's monitoring tool {FOLLOWER_TOOL} held by {holder}"
         noted(lambda: write("why", one_line(held_by)))
         return
-    sys.meta_path.insert(0, watching(recorded, root))
     sys.meta_path.insert(0, imports(lambda item: write("file", item)))
     sys.meta_path.append(missed(lambda item: write("file", item), root))
     opening(lambda item: write("file", item), root)
