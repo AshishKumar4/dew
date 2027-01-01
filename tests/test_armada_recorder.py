@@ -276,12 +276,12 @@ class Shape:
 
 def test_an_edit_reruns_the_files_whose_run_executed_what_it_changed(ci, tmp_path, monkeypatch,
                                                                        cache_worker):
-    """A file's key covers the code its run executed, each function it ran, each name of a module it read, and
-    the top level of each module it imported (what importing it does beyond binding names: the modules it
-    loads, its classes' attributes and methods' signatures, defaults and decorators), not a module's whole text:
-    an edit to a function no run executed, a constant or a default no run read, or one that only moves lines or
-    rewords a docstring, reruns no file, and an edit to what a run executed or read reruns it alone, each file of
-    a task run in a process of its own (ci.py's `task`)."""
+    """A file's key covers the code its run executed, each function it ran, each name of a module it read,
+    and the top level of each module it imported (what importing it does beyond binding names: the modules
+    it loads, its classes' attributes and methods' signatures, defaults and decorators), not a module's
+    whole text: an edit to a function no run executed, a constant or a default no run read, or one that
+    only moves lines or rewords a docstring, reruns no file, and an edit to what a run executed or read
+    reruns it alone, each file of a task run in a process of its own (ci.py's `task`)."""
     edits = [
         ("a function no test ran",
          ("    return x - 1", "    return x - 2"), [False, False]),
@@ -345,10 +345,11 @@ def unused(x):
 def test_a_name_a_module_binds_is_the_input_of_the_runs_that_read_it_alone(ci, tmp_path, monkeypatch,
                                                                               cache_worker):
     """A module's names are each the input of the runs that read one, by a function of the module's, as an
-    attribute, by `getattr`, or all at once through its globals (the last file's): an unused name imported beside
-    one or an unused function added reruns no file but the one that read them all, a name an unedited function
-    reads changed or removed reruns that function's runs alone, and what importing it does beyond binding names (a
-    module more imported, a call, a decorator that registers) reruns every file that imported it."""
+    attribute, by `getattr`, or all at once through its globals (the last file's): an unused name imported
+    beside one or an unused function added reruns no file but the one that read them all, a name an unedited
+    function reads changed or removed reruns that function's runs alone, and what importing it does beyond
+    binding names (a module more imported, a call, a decorator that registers) reruns every file that
+    imported it."""
     edits = [
         ("an unused name imported beside one", ("from helper import one", "from helper import one, two"),
          [False, False, False, True]),
