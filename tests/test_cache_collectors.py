@@ -208,12 +208,14 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
     value of another type, then each again (or tuples holding them): one executable for each type, each
     computing with its own fact's (an int32 and a bool; row 21717), and a fact answering as it did again
     reusing the one it made, tracing none: collected (`options.collecting`), called, under an eager
-    transformation, or warmed for both in one `options.compiled_together` block and again in another."""
+    transformation, or warmed for both in one `options.compiled_together` block and again in another, and a
+    block asking a cold answer, then a warm one, lowering the cold alone (row 21770)."""
     import jax
     import jax.numpy as jnp
 
     from dew import _facts
     from dew.nn.kernels import options
+    from dew.telemetry import compiles
 
     first, other = answers
     state: list[object] = [first]
@@ -237,7 +239,7 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
             state[0] = value
             answered.append(str(call(x_in)[1].dtype))
             traced.append(len(traces))
-        assert answered == ["int32", "bool", "int32", "bool"][:len(values)], (answered, traced)
+        assert answered == ["int32" if value is first else "bool" for value in values], (answered, traced)
         return traced
 
     x_in = jnp.ones((2,), jnp.float32)
@@ -256,11 +258,16 @@ def test_a_programs_fact_reading_an_equal_value_of_another_type_compiles_it_agai
     assert called[2] is called[0] and called[3] is called[1] and called[1] is not called[0], called
     traced = answered_by(jax.vmap(read))
     assert traced[1] == traced[3], traced
-    warmed = program()
+    warmed, late = program(), program()
     with options.compiled_together():
         answered_by(warmed, (first, other))
-    before = len(traces)
-    with options.compiled_together():
-        answered_by(warmed, (first,))
-    # Both warmed in one block are kept: a call or another block answering as either did traces neither.
-    assert answered_by(warmed)[-1] == before, traces
+    answered_by(late, (first,))
+    with compiles.Ledger(None) as heard:
+        with options.compiled_together():
+            answered_by(warmed, (first,))
+        answered_by(warmed)
+        with options.compiled_together():
+            answered_by(late, (other, first))
+    # Both warmed in one block are kept: another block or a call answering as either did lowers neither, and
+    # of a block's cold answer and warm one the cold alone is lowered.
+    assert [program.kind for program in heard.programs].count("lowered") == 1, heard.programs

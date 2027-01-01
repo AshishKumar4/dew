@@ -1560,8 +1560,9 @@ class OuterProgram:
         made = None
         with interrupts_held():
             try:
-                if not variants:
-                    found = _holding(seen := self._kept.get(key[0], ()), key[1])
+                # A settled variant answering as this call does is taken before another is staged (row 21770).
+                found = _holding(seen := self._kept.get(key[0], ()), key[1])
+                if found is not None or not variants:
                     pending, owner = (self._reserved(key, seen) if found is None
                                       else (Produced.settled(found), False))
                     if not owner:

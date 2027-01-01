@@ -348,7 +348,9 @@ def _check_explicit_tp_joined_backward(step, counts, sizes, rows, groups, depth,
                      if c.kind == "rime" and c.name == "grouped_gmm"]
         assert len(gmm_calls) == 1, (x_sharding, gmm_calls)
         assert 'epilogue = "plain"' in gmm_calls[0].config, gmm_calls[0]
-        assert any(shape[-1] == hidden for shape, _ in gmm_calls[0].signature[0]), gmm_calls[0]
+        k_parted = ('k_parts = 2' in gmm_calls[0].config
+                    and sum(shape[-1] == hidden // 2 for shape, _ in gmm_calls[0].signature[0]) == 4)
+        assert k_parted or any(shape[-1] == hidden for shape, _ in gmm_calls[0].signature[0]), gmm_calls[0]
         psums = [e for e in programs.equations(traced.jaxpr) if e.primitive.name == "psum"]
         if want_unreduced:
             assert not psums, psums

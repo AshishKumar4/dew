@@ -300,16 +300,24 @@ def refuse_rule(what: str, op: str) -> None:
 
 def trained_rule(op: str) -> bool:
     """Whether a Qwix rule that quantizes training matches `op` at the module calling (`_ruled`), whose
-    provider then forms the product: a serving one's forms only the products it names, and none of a mixture's
-    (`ragged_dot`)."""
+    provider then forms the product and its derivative, its statistics of the rows among them."""
     if not QWIX:
         return False
     from qwix import QtRule
 
+    return isinstance(weight_rule(op), QtRule)
+
+
+def weight_rule(op: str):
+    """Qwix's rule that quantizes weights matching `op` at the module calling (`_ruled`), whose provider then
+    forms the product, None where none does: a training one's (`trained_rule`), or a serving one's, a
+    mixture's grouped product (`ragged_dot`) among them from Qwix 0.1.8.post13 (row 21493)."""
+    if not QWIX:
+        return None
     from dew.nn.qwix_rules import qwix_rule
 
     rule = qwix_rule(op)
-    return isinstance(rule, QtRule) and rule.weight_qtype is not None
+    return rule if rule is not None and rule.weight_qtype is not None else None
 
 
 def _ruled(op: str = "dot_general") -> bool:

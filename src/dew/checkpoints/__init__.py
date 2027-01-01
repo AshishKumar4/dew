@@ -958,9 +958,7 @@ class Checkpoints:
         Dew saved (`stated_memory_timing`, its declaration as written: no read of it asks this back), else as
         its tables' names say (`stored_memory_timing`), read off its persistent directory, or off the local
         replica a process holding it read where a process lost its own (`_from_holder`)."""
-        from dew.inference.tasks import stated_memory_timing
-
-        if (stated := stated_memory_timing(saved_under(self, step, "artifact"))) is not None:
+        if (stated := _records.stated_memory_timing(saved_under(self, step, "artifact"))) is not None:
             return stated
         local = step == self._local_latest()
         recovery = self._recovering(step) if local else None
@@ -973,13 +971,11 @@ class Checkpoints:
 
     def artifact(self, step: int | str | None = None) -> JSON:
         """Return the selected step's inference declaration from its custom metadata (`_custom`)."""
-        from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
-
         pinned = self.pinned(step)
         held = saved_under(self, pinned, "artifact")
-        if held is None or not record_needs_memory_timing(held):
+        if held is None or not _records.record_needs_memory_timing(held):
             return held
-        return with_record_memory_timing(held, self.memory_timing(pinned))
+        return _records.with_record_memory_timing(held, self.memory_timing(pinned))
 
     def training(self, step: int) -> JSON:
         """Return `step`'s training record, as it was written."""

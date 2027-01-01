@@ -17,23 +17,27 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable, Iterable, Sequence
-from typing import ClassVar, NamedTuple, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, Self, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.typing import Dtype, PrecisionLike
 
-from dew import _cache
+from dew import _cache, quantization
 from dew.mesh import LogicalAxes
 
 from .copies import WideCopy
 from .expert_low_rank import Factor, LowRank, LowRankSite
 from .expert_parameters import Layered, recipe_takes_experts
 from .expert_routes import Gathered, Groups, RowRun, Variants, _rows_at, _scattered
+from .expert_rules import served_bank
 from .kernels import formats, projections
 from .kernels.combined import Combined
 from .numerics import recipe_role
+
+if TYPE_CHECKING:
+    from qwix._src.core.qarray import HowToQuantize
 
 
 class Kept(NamedTuple):
@@ -70,7 +74,8 @@ class ExpertBank(StackedLeaf, Protocol):
     `kernel_axes`, as an adapter binds to it (`dew.lora`) and its layer's dispatch reads what the adapter adds
     (`BankReads`): its update (`low_rank`), each row's own adapter's over a set (`variants`), None where none
     does, and the experts it trains whole (`StackedLeaf`); `dispatch` its mixture's, which every leaf
-    declared of its experts names (`sharding.ExpertBox`)."""
+    declared of its experts names (`sharding.ExpertBox`); its kernel stored quantized where it is declared, as
+    a serving rule over its layer's products stores it (`served`, `expert_rules.served_bank`)."""
 
     num_experts: int
     in_features: int
@@ -82,14 +87,41 @@ class ExpertBank(StackedLeaf, Protocol):
 
     def variants(self) -> Variants | None: ...
 
+    def served(self, kernel: jax.Array, how: HowToQuantize) -> quantization.Annotated: ...
 
-def with_slices(stack: Factor, rows, values: Factor) -> jax.Array:
+
+@overload
+def with_slices(stack: Factor, rows, values: Factor) -> jax.Array: ...
+
+
+@overload
+def with_slices(stack: quantization.Annotated, rows, values: Factor) -> quantization.Annotated: ...
+
+
+def with_slices(stack, rows, values):
     """`stack` with `values` its slices at `rows`, in its dtype, a row past its last set nowhere: a frozen
     leaf composed with the slices an adapter trains of it, as a layer multiplies by it and a merge writes
-    it."""
-    base = stack.read_wide() if isinstance(stack, WideCopy) else stack
+    it. A bank stored quantized (a served one, `quantization.Annotated`) takes them as it holds its own
+    (`held_like`), its codes and scales set at `rows`: the composed bank quantized whole, each expert's matrix
+    by its own columns (row 21803: its slices were set into its annotation as into an array)."""
     updates = values.read_wide() if isinstance(values, WideCopy) else values
-    return jnp.asarray(base).at[jnp.asarray(rows)].set(jnp.asarray(updates, base.dtype), mode='drop')
+    at = jnp.asarray(rows)
+    if isinstance(stack, quantization.Annotated):
+        return jax.tree.map(lambda base, new: base.at[at].set(new, mode='drop'), stack,
+                            held_like(updates, stack))
+    base = stack.read_wide() if isinstance(stack, WideCopy) else stack
+    return jnp.asarray(base).at[at].set(jnp.asarray(updates, base.dtype), mode='drop')
+
+
+def held_like(values: Factor, bank) -> jax.Array | quantization.Annotated:
+    """`values`, matrices of some of `bank`'s experts, as `bank` holds its own (a read of a stack at its
+    layer, `Layered`, as its stack does): quantized by its own recipe where it is stored quantized
+    (`quantization.quantized_like`), else in its dtype."""
+    held = bank.stack if isinstance(bank, Layered) else bank
+    wide = jnp.asarray(values.read_wide() if isinstance(values, WideCopy) else values)
+    if isinstance(held, quantization.Annotated):
+        return quantization.quantized_like(wide, held)
+    return wide.astype(held.dtype)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -150,7 +182,7 @@ class KeptSite:
         its bank's (of the caller's `own` groups' experts) where the adapter trains none."""
         def alone(bank, trained: tuple[int, ...], values: Factor | None):
             if values is not None and trained == self.experts:
-                return values.astype(bank.dtype)
+                return held_like(values, bank)
             frozen = self.selected(bank, own)
             return frozen if values is None else with_slices(
                 frozen, np.asarray([*map(self.experts.index, trained)]), values)
@@ -297,11 +329,13 @@ def _kept_apart(kernels: tuple, kept: tuple[Kept | None, ...], updates: Iterable
     (`beside_kept`): in a draw, whose bits are the composed bank's where no recipe scales a bank
     and its rows as one tensor (`_scaled_whole`; a block's scales are its own expert's) and no update drops
     its rows; and an adapter set's (`variants`), whose adapters' own experts no one bank holds. Anywhere else
-    none does, the banks holding them (`KeptSite.composed`)."""
-    kept = tuple(None if own is None else own._replace(values=own.values.astype(kernel.dtype))
-                 for own, kernel in zip(kept, kernels, strict=True))
-    site = KeptSite.of(kept, count, variants)
+    none does, the banks holding them (`KeptSite.composed`). A bank stored quantized takes them as it holds
+    its own where it reads them (`held_like`), their values kept as the adapter stores them until then."""
     banks = [kernel.stack if isinstance(kernel, Layered) else kernel for kernel in kernels]
+    kept = tuple(own if own is None or isinstance(bank, quantization.Annotated)
+                 else own._replace(values=own.values.astype(bank.dtype))
+                 for own, bank in zip(kept, banks, strict=True))
+    site = KeptSite.of(kept, count, variants)
     if site is None or variants > 1 or (_cache.EXPERT_WIRE.value and not any(map(_scaled_whole, banks))
                                         and all(update is None or update.key is None for update in updates)):
         return kernels, kept
@@ -344,7 +378,10 @@ class BankReads:
 
     @classmethod
     def of(cls, banks: Sequence[ExpertBank], kernels: tuple, count: int) -> Self:
-        """The reads of `banks`, `kernels` their kernels as the layer hands them to its dispatch."""
+        """The reads of `banks`, `kernels` their kernels as the layer hands them to its dispatch, each stored
+        quantized where a serving rule over the layer's products quantizes them (`expert_rules.served_bank`,
+        row 21493), read here, in the layer calling them."""
+        kernels = tuple(served_bank(kernel, bank.served) for bank, kernel in zip(banks, kernels, strict=True))
         updates = tuple(bank.low_rank() for bank in banks)
         variants = bank_variants(banks)
         kernels, kept = _kept_apart(kernels, tuple(bank.kept() for bank in banks), updates, count,

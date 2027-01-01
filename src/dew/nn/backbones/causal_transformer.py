@@ -51,7 +51,7 @@ from dew.nn.continuum import (
     with_level_parameters,
 )
 from dew.nn.dense import Dense, intercepted, pre_call_capture, uncached_flax_hooks
-from dew.quantization import LinearProducts
+from dew.quantization import LinearProducts, applied_at
 
 from ..activations import GatedActivation
 from ..attention_residuals import AttentionResiduals, shifted_input
@@ -1893,12 +1893,14 @@ class CausalTransformer(LinearProducts):
         per_layer_slice = None if per_layer_input is None else per_layer_input.layer(first)
 
         def made() -> jnp.dtype:
-            output = jax.eval_shape(lambda held_vars: layer.apply(
-                held_vars, x, mutable=opened, rngs={'params': jax.random.key(0)},
-                train=train, decode=decode,
-                kv_store=None if kv_in is None else dict(kv_in),
-                per_layer_input=per_layer_slice,
-                attention_metadata=attention_metadata), held)
+            # Applied afresh, the layer reads its quantization's rules where the decoder holds it (row 21804).
+            with applied_at((*self.path, f'layers_{first}')):
+                output = jax.eval_shape(lambda held_vars: layer.apply(
+                    held_vars, x, mutable=opened, rngs={'params': jax.random.key(0)},
+                    train=train, decode=decode,
+                    kv_store=None if kv_in is None else dict(kv_in),
+                    per_layer_input=per_layer_slice,
+                    attention_metadata=attention_metadata), held)
             output = output if opened is False else output[0]
             output = output.streams if isinstance(output, Carried) else output
             return jnp.result_type(streams.dtype, output.dtype)

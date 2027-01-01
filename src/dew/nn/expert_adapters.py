@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 
+from dew import quantization
 from dew.collective import read_home
 from dew.mesh import LogicalAxes
 
@@ -69,11 +70,18 @@ def declared_slices(module: nn.Module, leaf: StackedLeaf, slices: tuple[int, ...
     stacked = leaf.stacked()
 
     def drawn(_key, *_):
-        # Drawn by a model's init alone, whose bank is its float parameter: a packed bank is a load's, whose
-        # slices an adapter refuses where it binds (`dew.lora`).
-        stack = jnp.asarray(stacked.stack if isinstance(stacked, Layered) else stacked)
-        whole = stack[stacked.layer] if isinstance(stacked, Layered) else stack
-        return whole[np.asarray(slices) // variants]
+        # Drawn by a model's init alone, whose bank is its float parameter, or one a serving rule stored
+        # quantized there, its rows' values as stored (row 21803): a packed bank is a load's, whose slices an
+        # adapter refuses where it binds (`dew.lora`).
+        stack, layer = (stacked.stack, stacked.layer) if isinstance(stacked, Layered) else (stacked, None)
+        rows = np.asarray(slices) // variants
+
+        def taken(leaf) -> jax.Array:
+            whole = jnp.asarray(leaf)
+            return (whole if layer is None else whole[layer])[rows]
+
+        held = jax.tree.map(taken, stack)
+        return quantization.dequantized(held) if isinstance(held, quantization.Annotated) else held
 
     module.param(KEPT_EXPERTS, declared(drawn, leaf.slice_axes(len(slices))))
 

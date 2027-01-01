@@ -34,7 +34,7 @@ from dew.distributed.placement import Validation, allocation, link_topology, pla
 from dew.mesh import SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.backbones.loop_gathering import stream_axes
 from dew.nn.kernels import compiling, restarts
-from dew.nn.kernels.generation import assumed, device_target, gpu_mesh, gpu_target
+from dew.nn.kernels.generation import assumed, device_target, gpu_mesh, gpu_target, own_device
 from dew.nn.kernels.options import (
     OuterProgram,
     abstract_signature,
@@ -1600,7 +1600,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         mesh, taken = stepping.settings.device_mesh, self.plan_of(batch)
         assert taken is not None, "a plan made is held (`keep_plan`)"
         name = self._kept_name(stepping, state, batch, [planned.split], taken.rung)
-        key = self._last_pretrace.key(target=device_target(next(iter(mesh.devices.flat))), mesh=mesh,
+        key = self._last_pretrace.key(target=device_target(own_device(mesh.devices.flat)), mesh=mesh,
                                       links=links, split=planned.split)
         if name is None or key is None:
             return keep

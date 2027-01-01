@@ -238,7 +238,7 @@ class DPOObjective(TokenScorer):
         return shape[0] * (2 if self.halved else 1), shape[-1]
 
     def loop_input_shape(self, batch) -> tuple[int, int] | None:
-        if self.adaptation is not None:
+        if self.adaptation is not None and self.adaptation.layers:
             return None
         return self._input_shape(self._window_shape(batch), self.finals if DOCUMENTS_KEY in batch else 1)
 

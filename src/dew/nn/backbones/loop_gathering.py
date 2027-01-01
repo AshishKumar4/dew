@@ -25,7 +25,17 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _cache
 from dew.batch import FROZEN, merge, part, thaw, unboxed
-from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, kept_axes, logical_spec, mesh_axes, spec_axes
+from dew.mesh import (
+    FSDP_AXIS,
+    STATE_AXES,
+    LogicalAxisRules,
+    axis_rules,
+    kept_axes,
+    logical_spec,
+    mesh_axes,
+    spec_axes,
+    spec_partitions,
+)
 
 from .. import programs
 from ..cross_pass import MERGE_PREFIX
@@ -44,6 +54,7 @@ from ..sharding import (
     constrained,
     device_copies,
     explicit_over,
+    explicit_placement,
     gathered_over_many,
     handed_aligned_spec,
     handed_over_many,
@@ -55,6 +66,7 @@ from ..sharding import (
     stacked_axes,
     stored_at,
     stored_on,
+    stored_path,
     typed_on,
 )
 from .decoder_block import forward_module_key
@@ -367,13 +379,17 @@ def _named_leaves(tree):
     return ((parameter_path(path), value) for path, value in jax.tree_util.tree_leaves_with_path(tree))
 
 
-def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], bool], *, scope=()) -> dict:
-    """Stack the selected matrices at their paths beneath params, skipping exchange-owned expert banks."""
-    from ..expert_parameters import retained_expert_axes
+def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], bool], *, scope=(),
+                  per_path: Callable[[tuple[str, ...]], tuple[str, ...]] | None = None) -> dict:
+    """Stack the selected matrices at their paths beneath params, retaining exchange-owned expert axes in
+    place and stacking over any remaining non-exchange axes (`per_path` or `retained_expert_axes`)."""
+    from ..expert_parameters import NO_RETAINED, retained_expert_axes
 
     layout, copies = placed_layout() if scope else None, {}
     stored = None if layout is None else stored_on(mesh)
     axes_set = frozenset(axes)
+    ordered_axes = stacked_axes(mesh, axes)
+    state_only = frozenset(a for a in STATE_AXES if mesh.shape.get(a, 1) > 1 and a not in axes_set)
     nested = params
     for key in reversed(scope):
         nested = {key: nested}
@@ -384,16 +400,26 @@ def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], boo
         specs: Sequence[jax.sharding.PartitionSpec | None]
         if layout is not None and stored is not None:
             specs = [layout.leaf_spec(stored, scope_keys + tuple(where), leaf) for where, leaf in entries]
-            retained = retained_expert_axes(
+            retained = (retained_expert_axes(
                 [(scope_keys + tuple(where), leaf.shape, spec, keep(parameter_path(where), leaf.ndim))
                  for (where, leaf), spec in zip(entries, specs, strict=True) if spec is not None],
-                stored, axes_set)
+                stored, axes_set) if per_path is None else [NO_RETAINED] * len(entries))
         else:
-            specs, retained = (None,) * len(entries), [frozenset()] * len(entries)
+            specs, retained = (None,) * len(entries), [NO_RETAINED] * len(entries)
         for (where, leaf), spec, owned in zip(entries, specs, retained, strict=True):
             path = parameter_path(where)
-            if keep(path, leaf.ndim) and not (owned & axes_set):
-                copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
+            if not keep(path, leaf.ndim):
+                continue
+            if per_path is not None:
+                leaf_axes: Collection[str] = per_path(path)
+            elif layout is not None and stored is not None:
+                if spec is not None and (spec_axes(spec) & (state_only - owned.owned)):
+                    continue
+                leaf_axes = tuple(a for a in ordered_axes if a not in owned.owned)
+            else:
+                leaf_axes = axes
+            if leaf_axes:
+                copies[path] = handed_copy(leaf, leaf_axes, mesh, spec=spec)
     return unflatten_dict(copies)
 
 
@@ -551,93 +577,70 @@ def _with_replicas(passes: Callable):
                             trans_in_fn=_read_replicas)
 
 
-def _classify_gathered(entries, gathering: _Gathering, reads: PassReads, handed: Mapping,
-                       has_handed: bool, axes_set: frozenset[str]):
-    """Classify each param leaf and compute complete-layer retained expert exchange axes once."""
-    from ..expert_parameters import retained_expert_axes
+def _stored_leaf_path(collection: str, scope: tuple[str, ...], where: tuple) -> tuple:
+    """Stored pytree path of a leaf under `collection`, honoring `stored_at` and preserving trailing
+    `GetAttrKey` plane fields of packed matrices (`QUANTIZATION`)."""
+    raw = (jax.tree_util.DictKey(collection), *(jax.tree_util.DictKey(k) for k in scope[1:]), *where)
+    if not parameter_path(raw):
+        return raw
+    resolved = stored_path(raw)
+    tail = 0
+    while tail < len(where) and isinstance(where[-1 - tail], jax.tree_util.GetAttrKey):
+        tail += 1
+    return (*resolved[:-tail], *where[-tail:]) if tail else resolved
+
+
+def _classify_gathered(entries, variables: Mapping[str, Mapping], gathering: _Gathering, reads: PassReads,
+                       handed: Mapping, axes_set: frozenset[str]):
+    """Classify param and carried collection leaves and compute complete-layer retained expert exchange
+    axes once across both dense `params` and packed `QUANTIZATION` planes."""
+    from ..expert_parameters import RetainedAxes, retained_expert_axes
 
     layout, mesh, scope, decoder, span = gathering
-    loop = decoder.loop
-    scope_keys, whole = tuple(jax.tree_util.DictKey(k) for k in scope), jax.sharding.PartitionSpec()
+    loop, has_handed, whole = decoder.loop, GATHERED_COPY in variables, jax.sharding.PartitionSpec()
     classified = []
     for where, value in entries:
-        keys, raw, path = scope_keys + tuple(where), unboxed(value), parameter_path(where)
+        keys = _stored_leaf_path('params', scope, tuple(where))
+        raw, path = unboxed(value), parameter_path(where)
         in_place = decoder.reads_in_place(path, raw.ndim)
         summed = summed_reads(loop, span, path, raw.ndim) or path in reads.vectors
         is_handed = not in_place and path in handed and summed
         replicated = not in_place and not is_handed and has_handed and _read_leaf(loop, path[0])
         active = not in_place and not is_handed and not replicated and gathered_reads(loop, span, path)
-        spec = layout.leaf_spec(mesh, keys, raw) if (in_place or active) else whole
+        spec = layout.leaf_spec(mesh, keys, raw) if (in_place or is_handed or active) else whole
         classified.append((keys, raw, path, in_place, summed, is_handed, replicated, active, spec))
     active_idx = [i for i, e in enumerate(classified) if e[5] or e[7]]
-    active_owned = retained_expert_axes(
-        [(classified[i][0], classified[i][1].shape, classified[i][8],
-          classified[i][4] and (classified[i][5] or classified[i][2] not in reads.mixed))
-         for i in active_idx],
-        mesh, axes_set)
-    return classified, dict(zip(active_idx, active_owned, strict=True))
+    leaf_inputs = [
+        (classified[i][0], classified[i][1].shape, classified[i][8],
+         classified[i][4] and (classified[i][5] or classified[i][2] not in reads.mixed))
+        for i in active_idx
+    ]
+    carried_keys: list[tuple[str, tuple]] = []
+    for name, tree in variables.items():
+        if name in (GATHERED_COPY, 'params', COPIES):
+            continue
+        for where, value in jax.tree_util.tree_leaves_with_path(
+                tree, is_leaf=lambda v: isinstance(v, meta.AxisMetadata)):
+            raw = unboxed(value)
+            if not isinstance(raw, jax.Array):
+                continue
+            full_path = _stored_leaf_path(name, scope, tuple(where))
+            spec = layout.leaf_spec(mesh, full_path, raw)
+            carried_keys.append((name, tuple(where)))
+            leaf_inputs.append((full_path, raw.shape, spec, False))
+    all_owned = retained_expert_axes(leaf_inputs, mesh, axes_set)
+    param_owned: dict[int, RetainedAxes] = dict(zip(active_idx, all_owned[:len(active_idx)], strict=True))
+    carried_owned: dict[tuple[str, tuple], RetainedAxes] = dict(
+        zip(carried_keys, all_owned[len(active_idx):], strict=True))
+    return classified, param_owned, carried_owned
 
 
-def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering, reads: PassReads,
-                     axes: Collection[str]) -> dict:
-    """Place looped parameters on the Explicit region mesh: reuse `GATHERED_COPY` where handed, keep
-    `reads_in_place` tables and exchange-owned expert axes in place (avoiding all-gather and slice/DUS
-    round-trips), and gather remaining matrices once over `axes` (narrowing when `reads` allows)."""
-    layout, mesh, _, _, _ = gathering
-    axes_set, whole_spec = frozenset(axes), jax.sharding.PartitionSpec()
-    handed = dict(_named_leaves(variables.get(GATHERED_COPY, {})))
-    copies = dict(_named_leaves(variables.get(COPIES, {})))
-    entries, treedef = jax.tree_util.tree_flatten_with_path(
-        variables.get('params', {}), is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
-    classified, retained = _classify_gathered(entries, gathering, reads, handed, GATHERED_COPY in variables,
-                                              axes_set)
-    out_leaves: list[Any] = [None] * len(entries)
-    handed_reqs: list[tuple[jax.Array, jax.sharding.PartitionSpec | None]] = []
-    handed_targets: list[tuple[str, int | tuple[str, ...]]] = []
-    gather_by_axes: dict[frozenset[str], tuple[list, list]] = {}
-
-    for index, (keys, raw, path, in_place, summed, is_handed, replicated, active, spec) in enumerate(
-            classified):
-        if in_place:
-            out_leaves[index] = jax.sharding.reshard(raw, spec)
-            continue
-        if is_handed:
-            stored_spec = layout.leaf_spec(stored_on(mesh), keys, raw)
-            if path in copies:
-                handed_reqs.append((unboxed(copies[path]), stored_spec))
-                handed_targets.append(('copy', path))
-            handed_reqs.append((handed.pop(path), stored_spec))
-            handed_targets.append(('param', index))
-            continue
-        if not (replicated or active):
-            out_leaves[index] = raw
-            continue
-        copy = copies.pop(path, None)
-        if replicated:
-            out_leaves[index] = jax.sharding.reshard(raw, whole_spec)
-            continue
-        owned = retained.get(index, frozenset()) & axes_set
-        leaf_axes = axes_set - owned
-        if owned and not leaf_axes:
-            out_leaves[index] = jax.sharding.reshard(raw, spec)
-            if copy is not None:
-                copies[path] = jax.sharding.reshard(unboxed(copy), spec)
-            continue
-        reduced = summed and path not in reads.mixed
-        dtype = reads.dtypes.get(path) if reduced else None
-        reqs, targets = gather_by_axes.setdefault(leaf_axes, ([], []))
-        if reduced and copy is not None:
-            narrowed_matrix = unboxed(copy)
-            narrow_pair = (dtype, narrowed_matrix) if dtype == narrowed_matrix.dtype else (None, None)
-            reqs.append((raw, spec, True, narrow_pair[0], narrow_pair[1]))
-            targets.append((index, path, narrowed_matrix.dtype))
-            continue
-        reqs.append((raw, spec, reduced, dtype, None))
-        targets.append((index, None, None))
-
-    if handed_reqs:
-        for (kind, target), placed_leaf in zip(
-                handed_targets, handed_over_many(handed_reqs, axes), strict=True):
+def _resolve_batched_params(out_leaves: list, copies: dict, handed_by_axes: Mapping,
+                            gather_by_axes: Mapping) -> None:
+    """Run batched `handed_over_many` and `gathered_over_many` groups and write results into `out_leaves`
+    and `copies`."""
+    for h_axes, (h_reqs, h_targets) in handed_by_axes.items():
+        for (kind, target), placed_leaf in zip(h_targets, handed_over_many(h_reqs, h_axes), strict=True):
             if kind == 'copy':
                 assert isinstance(target, tuple)
                 copies[target] = placed_leaf
@@ -651,32 +654,121 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
             if copy_path is not None:
                 assert copy_dtype is not None
                 copies[copy_path] = master.astype(copy_dtype)
+
+
+def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering, reads: PassReads,
+                     axes: Collection[str]) -> dict:
+    """Place looped parameters on the Explicit region mesh: reuse `GATHERED_COPY` where handed, keep
+    `reads_in_place` tables and exchange-owned expert axes in place (avoiding all-gather and slice/DUS
+    round-trips), release non-exchange storage axes on indivisible lengths, and gather remaining matrices
+    once over `axes` (narrowing when `reads` allows)."""
+    from ..expert_parameters import NO_RETAINED
+
+    layout, mesh, _, _, _ = gathering
+    axes_set, whole_spec = frozenset(axes), jax.sharding.PartitionSpec()
+    ordered_axes = stacked_axes(mesh, axes)
+    state_only = frozenset(a for a in STATE_AXES if mesh.shape.get(a, 1) > 1 and a not in axes_set)
+    handed = dict(_named_leaves(variables.get(GATHERED_COPY, {})))
+    copies = dict(_named_leaves(variables.get(COPIES, {})))
+    entries, treedef = jax.tree_util.tree_flatten_with_path(
+        variables.get('params', {}), is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
+    classified, retained, carried_retained = _classify_gathered(
+        entries, variables, gathering, reads, handed, axes_set)
+    out_leaves: list[Any] = [None] * len(entries)
+    handed_by_axes: dict[tuple[str, ...], tuple[list, list]] = {}
+    gather_by_axes: dict[frozenset[str], tuple[list, list]] = {}
+
+    for index, (keys, raw, path, in_place, summed, is_handed, replicated, active, spec) in enumerate(
+            classified):
+        if in_place:
+            out_leaves[index] = jax.sharding.reshard(raw, spec)
+            continue
+        entry = retained.get(index, NO_RETAINED)
+        if is_handed:
+            stored_spec, handed_leaf = layout.leaf_spec(stored_on(mesh), keys, raw), handed.pop(path)
+            placed = explicit_placement(jax.typeof(handed_leaf))
+            lead = mesh_axes(spec_partitions(placed.spec, handed_leaf.ndim)[0]) if placed is not None else ()
+            if lead and math.prod(mesh.shape[a] for a in lead) == handed_leaf.shape[0]:
+                h_axes = lead
+            else:
+                h_axes = tuple(a for a in ordered_axes if a not in entry.owned)
+                if not h_axes or math.prod(mesh.shape[a] for a in h_axes) != handed_leaf.shape[0]:
+                    h_axes = ordered_axes
+            h_reqs, h_targets = handed_by_axes.setdefault(h_axes, ([], []))
+            if path in copies:
+                h_reqs.append((unboxed(copies[path]), stored_spec))
+                h_targets.append(('copy', path))
+            h_reqs.append((handed_leaf, stored_spec))
+            h_targets.append(('param', index))
+            continue
+        if not (replicated or active):
+            out_leaves[index] = raw
+            continue
+        copy = copies.pop(path, None)
+        if replicated:
+            out_leaves[index] = jax.sharding.reshard(raw, whole_spec)
+            continue
+        owned = entry.owned & axes_set
+        release = (spec_axes(spec) & (state_only - entry.owned)) | entry.release
+        leaf_axes = axes_set - owned
+        target_spec = kept_axes(spec, lambda a, _r=release: a not in _r) if release else spec
+        if (owned or release) and not leaf_axes:
+            out_leaves[index] = jax.sharding.reshard(raw, target_spec)
+            if copy is not None:
+                copies[path] = jax.sharding.reshard(unboxed(copy), target_spec)
+            continue
+        if release:
+            raw = jax.sharding.reshard(raw, target_spec)
+            if copy is not None:
+                copy = jax.sharding.reshard(unboxed(copy), target_spec)
+        reduced = summed and path not in reads.mixed
+        dtype = reads.dtypes.get(path) if reduced else None
+        reqs, targets = gather_by_axes.setdefault(leaf_axes, ([], []))
+        if reduced and copy is not None:
+            narrowed_matrix = unboxed(copy)
+            narrow_pair = (dtype, narrowed_matrix) if dtype == narrowed_matrix.dtype else (None, None)
+            reqs.append((raw, target_spec, True, narrow_pair[0], narrow_pair[1]))
+            targets.append((index, path, narrowed_matrix.dtype))
+            continue
+        reqs.append((raw, target_spec, reduced, dtype, None))
+        targets.append((index, None, None))
+
+    _resolve_batched_params(out_leaves, copies, handed_by_axes, gather_by_axes)
     params = treedef.unflatten(out_leaves)
     if unread := sorted(handed):
         raise ValueError(f"a handed copy is a matrix's the gathered passes sum (`summed_reads`), not "
                          f"{'/'.join(unread[0])}'s")
-    # The handed copies read into the parameters, the region holds none of them: a scan of the passes'
-    # layers stacks every collection they are handed (`decoder_stages.scanned`), the copies typed on the mesh
-    # outside the region among them, which no stack of the region's joins. Every other collection it carries
-    # (a loop bridge's calibration among `constants`, a resident window's planes among `QUANTIZATION`) is
-    # placed on the region's mesh once, so an operation inside never mixes Auto and Explicit avals.
-    carried = {name: _region_placed(tree, (name, *gathering.scope[1:]), layout, mesh, axes)
-               for name, tree in variables.items() if name not in (GATHERED_COPY, 'params', COPIES)}
+    carried = {
+        name: _region_placed(tree, name, gathering, axes_set, carried_retained)
+        for name, tree in variables.items() if name not in (GATHERED_COPY, 'params', COPIES)
+    }
     return {**carried, 'params': params, **({COPIES: unflatten_dict(copies)} if COPIES in variables else {})}
 
 
-def _region_placed(tree, prefix: tuple[str, ...], layout, mesh, axes: Collection[str]):
-    """`tree`'s arrays, a collection's at `prefix` (its name, then the scope's path), typed on the gathered
-    region's `mesh` where the layout places each, whole over the region's own `axes` (`kept_axes`) as the
-    region reads its parameters (`sharding.gathered_over`), each other split kept: a packed matrix's planes
-    each its own leaf, placed as its plane is."""
+def _region_placed(tree, collection: str, gathering: _Gathering, axes_set: frozenset[str],
+                   carried_retained: Mapping):
+    """Place a carried collection (`constants`, `QUANTIZATION`) on the Explicit region mesh: retain
+    original layout splits for packed lookup tables (`reads_in_place`) and exchange-owned expert planes
+    (`retained_expert_axes`), releasing non-exchange gathered and storage axes elsewhere."""
+    from ..expert_parameters import NO_RETAINED
+
+    layout, mesh, scope, decoder, _ = gathering
+    state_only = frozenset(a for a in STATE_AXES if mesh.shape.get(a, 1) > 1 and a not in axes_set)
+
     def placed(where, value):
         raw = unboxed(value)
         if not isinstance(raw, jax.Array):
             return value
-        keys = tuple(map(jax.tree_util.DictKey, prefix)) + tuple(where)
-        whole = kept_axes(layout.leaf_spec(mesh, keys, raw), lambda axis: axis not in axes)
-        return jax.sharding.reshard(raw, whole)
+        where_tuple = tuple(where)
+        full_path = _stored_leaf_path(collection, scope, where_tuple)
+        spec = layout.leaf_spec(mesh, full_path, raw)
+        names = parameter_path(where_tuple)
+        packed_plane = bool(where_tuple and isinstance(where_tuple[-1], jax.tree_util.GetAttrKey))
+        if decoder.reads_in_place(names[:-1] if packed_plane else names, raw.ndim):
+            return jax.sharding.reshard(raw, spec)
+        entry = carried_retained.get((collection, where_tuple), NO_RETAINED)
+        drop_axes = (axes_set - entry.owned) | (state_only - entry.owned) | entry.release
+        return jax.sharding.reshard(raw, kept_axes(spec, lambda axis, _d=drop_axes: axis not in _d))
 
     return jax.tree_util.tree_map_with_path(placed, tree,
                                             is_leaf=lambda value: isinstance(value, meta.AxisMetadata))

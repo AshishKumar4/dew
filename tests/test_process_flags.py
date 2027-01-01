@@ -339,3 +339,89 @@ def test_a_list_flags_occurrences_hold_only_where_the_process_applied_them_in_tu
     ran = subprocess.run([sys.executable, "-c", ORDERED], env=env, capture_output=True, text=True, check=True,
                          timeout=120)
     assert ran.stdout.split() == ["False", "True"], ran.stderr
+
+
+SIZED = """
+import json
+from dew import communicators
+one = {0: (80 << 30, 80 << 30)}
+sized = communicators.sized_pool(measure=lambda: None, memories=lambda: one, opened=False, processes=2)
+print(json.dumps(sized is not None))
+"""
+
+
+@pytest.mark.parametrize(("platforms", "sized"), [("cpu", False), ("rime_cuda", False), ("cuda", True)])
+def test_a_pool_is_sized_for_nccl_where_its_process_opens_xla_cuda_alone(platforms, sized, tmp_path):
+    """A process of a pool of two, one GPU its own, JAX's CUDA plugin installed: its pool sized for the first
+    cross-process collective's communicators (`communicators.sized_pool`) where its live platform selection
+    opens XLA's CUDA backend, and none where it selects the CPU or Rime's plugin alone, whose join barrier
+    runs on its own backend (`joined`; row 21766)."""
+    from dew._devices import cuda_plugin
+
+    py_paths = [str(ROOT / "src")]
+    if not cuda_plugin():
+        stub = tmp_path / "jax_plugins" / "xla_cuda12"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text("")
+        py_paths.append(str(tmp_path))
+    env = {**os.environ, "JAX_PLATFORMS": platforms, "PYTHONPATH": os.pathsep.join(py_paths)}
+    assert _printed(SIZED, env) is sized
+
+
+
+JOINED = """
+import json, os
+from dew import _coordination, communicators
+needs = communicators.Needs({}, {}, {}, {}, {}, 0.)
+communicators.hold(communicators.Sizing(needs, 0.95, 0.9, {}, {}))
+met = []
+with _coordination.round_through(lambda phase, word: [word, os.environ["DEW_TEST_PEER"] or word]):
+    communicators.joined(lambda: met.append("barrier"))
+print(json.dumps(met))
+"""
+
+
+@pytest.mark.parametrize(("platforms", "peer", "met"), [
+    ("cpu", "cpu", ["barrier"]), ("cpu", "cuda", []), (None, None, ["barrier"])])
+def test_a_sized_process_meets_its_pool_on_the_backend_every_process_names(platforms, peer, met, tmp_path):
+    """A pool's join route is agreed before any process enters a collective (`communicators.joined`), each
+    process naming a backend it opened: a process holding a sizing, selecting the CPU, meets a peer (its word
+    stated) naming the CPU at the CPU's barrier, and one that opened XLA's CUDA client, no backend common to
+    them, by the agreement's round alone, entering no CUDA collective and no barrier on its own backend the
+    peer would never meet; a pool of processes whose CUDA plugin found no GPU to open (no platform selected;
+    its peer this process's like) at the CPU's barrier, never CUDA's collective (row 21790)."""
+    from dew._devices import cuda_plugin
+
+    py_paths = [str(ROOT / "src")]
+    if not cuda_plugin():
+        stub = tmp_path / "jax_plugins" / "xla_cuda12"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text("")
+        py_paths.append(str(tmp_path))
+    env = {name: value for name, value in os.environ.items() if name != "JAX_PLATFORMS"}
+    env |= {"PYTHONPATH": os.pathsep.join(py_paths),
+            "DEW_TEST_PEER": "" if peer is None else f"= {json.dumps(peer)}",
+            **({} if platforms is None else {"JAX_PLATFORMS": platforms})}
+    assert _printed(JOINED, env) == met
+
+def test_a_shared_keys_target_is_read_of_this_processs_own_device():
+    """A key every process of a pool shares (a restart's, a kept step's, a rung's) resolves its target from
+    the device this process holds among a mesh's (`generation.own_device`), whichever is first: over two
+    hosts' compile-only H100s laid the second host's first, this process's (row 21791)."""
+    from dew.nn.kernels import generation
+
+    first, second = generation.compile_only_gpus("sm90", 2, hosts=2)
+    assert (first.process_index, second.process_index) == (0, 1)
+    assert generation.own_device((second, first)) is first
+
+
+def test_a_host_whose_driver_answers_no_gpus_memory_sizes_no_pool(monkeypatch):
+    """A host whose driver answers none of its GPUs' memory (`gpu_memory` None for each, so `gpu_memories`
+    holds none) while its communicators' needs are measured sizes no pool (`communicators.sized_pool`), never
+    reading a share of no GPU's free bytes (row 21825)."""
+    from dew import communicators
+
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_ALLOCATOR", raising=False)
+    needs = communicators.Needs({}, {}, {}, {}, {}, 0.)
+    assert communicators.sized_pool(measure=lambda: needs, memories=dict, cuda=True, opened=False,
+                                    processes=2) is None
