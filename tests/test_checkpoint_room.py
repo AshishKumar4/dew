@@ -28,6 +28,7 @@ from room_support import (
     LocalFull,
     Quota,
     Quoted,
+    Roomed,
     Stated,
     TransportError,
     nospace,
@@ -45,8 +46,8 @@ from test_multiprocess import (
 
 from dew.checkpoints import Checkpoints, Keep, _step_records
 from dew.checkpoints._published import SCORES, RankedSteps
-from dew.checkpoints._room import MARGIN
-from dew.checkpoints._step_records import step_header
+from dew.checkpoints._room import MARGIN, Room
+from dew.checkpoints._step_records import DELETED, step_header
 from dew.data.dataset import Loader
 from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitStarted
 from dew.training import Layout, Trainer
@@ -314,10 +315,12 @@ def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1
     assert checkpoints.committed() == [2, 4] and checkpoints.skipped == []
 
 
-def kept_run(directory: Path, steps: int, source=Counting, *, keep: Keep | None = None, **asked):
+def kept_run(directory: Path, steps: int, source=Counting, *, keep: Keep | None = None,
+             room: Room | None = None, **asked):
     """The affine run to `steps` with one persistent tier in `directory`, its newest step kept alone where
-    `keep` says no more, saving its last step alone where `asked` names no cadence."""
-    checkpoints = Checkpoints(str(directory), keep=keep or Keep(latest=1, ranked=False), wait=60.0)
+    `keep` says no more, saving its last step alone where `asked` names no cadence, on a filesystem of `room`
+    where one is given."""
+    checkpoints = Roomed(str(directory), room=room, keep=keep or Keep(latest=1, ranked=False), wait=60.0)
     trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
     return trainer.fit(Loader(lambda partition: source(), None, None, BATCH), steps=steps,
                        **{"checkpoint_every": 100, **asked})
@@ -328,61 +331,82 @@ def named_steps(directory: Path) -> list[int]:
     return sorted(int(entry.name) for entry in directory.iterdir() if entry.name.isdigit())
 
 
-@pytest.mark.parametrize(("ending", "code", "partway"), [
-    ("budget", errno.EIO, False), ("budget", errno.ENOSPC, False), ("budget", errno.EIO, True),
-    ("preempted", errno.EIO, False), ("preempted", errno.EDQUOT, False)])
-def test_a_run_ends_on_its_last_save_where_its_storage_deletes_no_older_step(
-        tmp_path, monkeypatch, ending, code, partway):
-    """A run keeping its newest step alone in one persistent tier, whose last save commits and whose every
-    deletion of the step before it then fails, for an I/O error or as a full disk does, before it takes
-    anything of the step or `partway`, past its files: a save held at the run's budget, or a preemption's in
-    flight as the run winds down. The run takes the committed step as its last save, never written again, and
-    ends as it would have, and a longer run resumes from it, its storage deleting again, onto the parameters
-    of a run nothing failed, leaving nothing of an older step (tried again under an id of its own, Orbax
-    refused the step it held; through a store listed before the commit, it deleted the step to write it
-    again; a step stripped of its files failed every opening of the store)."""
-    directory, failed, stood = tmp_path / "run", [], {}
-    older, paths = directory / "1", type(epath.Path(directory))
+@contextlib.contextmanager
+def undeletable(monkeypatch, step: Path, code: int, *, partway: bool = False) -> Iterator[dict[str, dict]]:
+    """Within the block, each deletion of `step`'s directory fails with the errno `code`, before it takes
+    anything of it or `partway`, past its files, a wait for storage ending at once. Holds the newest step
+    beside it and that step's digest as the first deletion failed."""
+    stood, paths = {}, type(epath.Path(step))
     rmtree, rename, unlink = paths.rmtree, paths.rename, os.unlink
 
     def refused(path) -> None:
-        failed.append(str(path))
-        newest = str(named_steps(directory)[-1])
-        stood.setdefault(newest, digest(directory / newest))
+        if not stood:
+            newest = str(named_steps(step.parent)[-1])
+            stood[newest] = digest(step.parent / newest)
         raise OSError(code, f"{os.strerror(code)} deleting {path}")
 
     def unlinked(path, *given, **asked):
-        if not partway and older in Path(os.fsdecode(path)).parents:
+        if not partway and step in Path(os.fsdecode(path)).parents:
             refused(path)
         return unlink(path, *given, **asked)
 
     def removed(path, *given, **asked):
-        if Path(str(path)).name.partition(".")[0] == older.name:
+        if Path(str(path)) == step or Path(str(path)).name.startswith(f"{DELETED}{step.name}-"):
             for file in [held for held in Path(str(path)).rglob("*") if partway and held.is_file()]:
                 file.unlink()
             refused(path)
         return rmtree(path, *given, **asked)
 
     def renamed(path, *given, **asked):
-        if not partway and Path(str(path)) == older:
+        if not partway and Path(str(path)) == step:
             refused(path)
         return rename(path, *given, **asked)
 
-    kept_run(directory, 1)
-    with monkeypatch.context() as patched, lifted(lambda: bool(failed), lambda: None, threading.Event()):
+    with monkeypatch.context() as patched, lifted(lambda: bool(stood), lambda: None, threading.Event()):
         patched.setattr(paths, "rmtree", removed)
         patched.setattr(paths, "rename", renamed)
         patched.setattr(os, "unlink", unlinked)
+        yield stood
+
+
+@pytest.mark.parametrize(("ending", "code", "partway"), [
+    ("budget", errno.EIO, False), ("budget", errno.ENOSPC, False), ("budget", errno.EIO, True),
+    ("preempted", errno.EIO, False), ("preempted", errno.EDQUOT, False)])
+def test_a_run_ends_on_its_last_save_where_its_storage_deletes_no_older_step(
+        tmp_path, monkeypatch, ending, code, partway):
+    """A run keeping its newest step alone in one persistent tier, whose last save commits and whose every
+    deletion of the step before it then fails, for an I/O error or as a full disk does (`undeletable`): a save
+    held at the run's budget, or a preemption's in flight as the run winds down. The run takes the committed
+    step as its last save, never written again, and ends as it would have, and a longer run resumes from it,
+    its storage deleting again, onto the parameters of a run nothing failed, leaving nothing of an older step
+    (tried again under an id of its own, Orbax refused the step it held; through a store listed before the
+    commit, it deleted the step to write it again; a step stripped of its files failed every opening of the
+    store)."""
+    directory = tmp_path / "run"
+    kept_run(directory, 1)
+    with undeletable(monkeypatch, directory / "1", code, partway=partway) as stood:
         if ending == "budget":
             ended = int(kept_run(directory, 2).step)
         else:
             with pytest.raises(Preempted) as stopped:
                 kept_run(directory, 8, Terminated, checkpoint_final=False)
             ended = stopped.value.step
-    assert stood == {str(ended): digest(directory / str(ended))}, (failed, ended)
+    assert stood == {str(ended): digest(directory / str(ended))}, ended
     resumed, whole = kept_run(directory, 8), kept_run(tmp_path / "whole", 8)
-    assert [entry.name for entry in directory.iterdir() if entry.name[0].isdigit()] == ["8"]
+    assert named_steps(directory) == [8] and not list(directory.glob(f"{DELETED}*"))
     jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
+
+
+def test_a_full_disks_failed_deletion_past_a_commit_costs_no_step_the_run_keeps(tmp_path, monkeypatch):
+    """A run keeping every second step beside its newest, whose last save commits on a disk with room for no
+    other and whose deletion of the step before it then fails for room: the save has landed, and the step kept
+    beside it stands (it went to make room to write the committed step again)."""
+    directory, keep = tmp_path / "run", Keep(latest=1, every=2, ranked=False)
+    kept_run(directory, 3, keep=keep, checkpoint_every=1)
+    assert named_steps(directory) == [2, 3]
+    with undeletable(monkeypatch, directory / "3", errno.ENOSPC) as stood:
+        kept_run(directory, 5, keep=keep, room=Stated(0))
+    assert named_steps(directory) == [2, 3, 5] and stood == {"5": digest(directory / "5")}
 
 
 @pytest.mark.parametrize("until", ["planned", "ended"])
@@ -429,24 +453,31 @@ def another_run(directory: Path) -> dict[str, str]:
     return digest(directory)
 
 
-@pytest.mark.parametrize("resume", ["never", "auto"])
-def test_a_run_starting_where_a_directory_is_only_named_as_a_step_is_refused(tmp_path, resume):
-    """A run started afresh, or resuming what it finds, in a directory that holds another run's named for its
-    seed: refused before it writes anything there, as it would come to save a step of that name."""
+def test_a_run_started_afresh_where_a_directory_is_only_named_as_a_step_is_refused(tmp_path):
+    """A run started afresh in a directory that holds another run's named for its seed: refused before it
+    writes anything there, as where a step stands (it trained on, and its retention deleted the other run)."""
     held = another_run(tmp_path / "42")
     with pytest.raises(ValueError):
-        kept_run(tmp_path, 2, resume=resume)
+        kept_run(tmp_path, 2, resume="never")
     assert named_steps(tmp_path) == [42] and digest(tmp_path / "42") == held
 
 
-def test_a_directory_only_named_as_a_step_is_left_by_a_runs_retention(tmp_path):
-    """A run keeping its newest step alone, resumed with another run's directory named for a step before that
-    one beside its own: the run trains on, its older step goes, and the directory stays as it was (it went
+@pytest.mark.parametrize("named", [2, 4, 9])
+def test_a_directory_only_named_as_a_step_stays_as_it_is_beside_a_run(tmp_path, named):
+    """A run keeping its newest step alone, resumed from step 3 with another run's directory `named` for a
+    step before it, one it comes to save, or one past its end: it resumes its own step, skips the save whose
+    place is taken, ends on its last, and the other run's directory stays as it was (retention deleted it
     whole, as what a deletion had left of a step)."""
     kept_run(tmp_path, 3)
-    held = another_run(tmp_path / "2")
-    kept_run(tmp_path, 5)
-    assert named_steps(tmp_path) == [2, 5] and digest(tmp_path / "2") == held
+    held = another_run(tmp_path / str(named))
+    tracker = RecordingTracker()
+    checkpoints = Checkpoints(str(tmp_path), keep=Keep(latest=1, ranked=False))
+    Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
+            tracker=tracker).fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=5,
+                                 checkpoint_every=1)
+    started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
+    assert (started.start_step, checkpoints.skipped) == (3, [4] if named == 4 else [])
+    assert named_steps(tmp_path) == sorted([named, 5]) and digest(tmp_path / str(named)) == held
 
 
 @pytest.mark.parametrize("failure", ["io", "transport"])
@@ -560,13 +591,13 @@ def test_a_pool_keeps_the_newest_local_step_it_can_read_where_one_disk_skipped_i
                                     dumped_params(tmp_path / "whole" / f"process{index}.json"))
 
 
-def test_a_save_skipped_as_it_landed_then_written_again_under_its_generation_publishes_its_scores(
+def test_a_save_whose_wait_fails_past_its_commit_has_landed_and_publishes_its_scores(
         tmp_path, monkeypatch):
     """A fit's state saved as step 1 under one generation, its write committed and its wait then failing with
-    an I/O error, as a bucket's transport fails past a commit it made: the save is skipped and the step lost;
-    saved again under that generation, as a run's last save of a step its local copy names is, it lands as the
-    step the store holds, and a late score published for it is read back (row 21852: the step stayed lost, and
-    its scores were never published)."""
+    an I/O error, as a bucket's transport fails past a commit it made: the step stands, skipped by no one and
+    lost to no one; saved again under that generation, as a run's last save of a step its local copy names is,
+    it is the step the store holds, and a late score published for it is read back (row 21852: the step stayed
+    lost, and its scores were never published)."""
     waited, armed = ocp.CheckpointManager.wait_until_finished, []
 
     def wait(manager):
@@ -584,17 +615,18 @@ def test_a_save_skipped_as_it_landed_then_written_again_under_its_generation_pub
         lost = checkpoints.lost(1)
         checkpoints.save(1, state, _save="generation-1")
         checkpoints.scored(1, {"val/loss": 1.0}, control={"late": 1})
-        outcome = (lost, checkpoints.lost(1), checkpoints.control(1).get("late"))
-    assert outcome == (True, False, 1), outcome
+        outcome = (lost, checkpoints.lost(1), checkpoints.skipped, checkpoints.control(1).get("late"))
+    assert outcome == (False, False, [], 1), outcome
 
 
 @pytest.mark.distributed
 def test_a_pools_save_one_process_reads_apart_ends_alike_on_every_process(tmp_path):
     """Two processes saving a run's steps, process 1 reading what the store holds apart from process 0:
     step 1 saved under one generation, then again under it through a fresh handle whose listing on process 1
-    misses the step, as a bucket's listing may lag its writes, then step 2: the second save of step 1 is the
-    one that stands on both, which each reads off the step itself, and step 2 lands on both (row 21851:
-    process 1 went on to the save's write as process 0 asked whether the store held its generation)."""
+    misses the step, as a bucket's listing may lag its writes, then under another, then step 2: the second
+    save of step 1 is the one that stands on both, which each reads off the step itself, the third is skipped
+    on both, its place taken, and step 2 lands on both (row 21851: process 1 went on to the save's write as
+    process 0 asked whether the store held its generation, or was refused by its own list)."""
     reports = run_pool("unlisted_generation", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
     outcomes = [(report["taken"], report["committed"]) for report in reports]
-    assert outcomes == [([True, True], [1, 2])] * 2, reports
+    assert outcomes == [([True, False, True], [1, 2])] * 2, reports

@@ -714,9 +714,10 @@ class Checkpoints:
         # wait, recovery and published score reads (`_room.landed`, `lost`), a step leaving it as a save of
         # it is made again, where `skips` is the history a run reports.
         self._lacking: dict[int, bool] = {}
-        # The persistent save in flight, its step and bytes, until a wait settles it (`_room.settled`), and
-        # the bytes the save being made still writes: its payloads' and the frozen collections it stores anew.
-        self._unlanded: tuple[int, int] | None = None
+        # The persistent save in flight, its step, bytes and id, until a wait settles it (`_room.settled`),
+        # and the bytes the save being made still writes: its payloads' and the frozen collections' it stores
+        # anew.
+        self._unlanded: tuple[int, int, str] | None = None
         self._writing, self._storing, self._seam, self._program = 0, False, False, False
         # The step an owner's attempt saves (`_room.attempted`), which meets each failure of the save's and
         # recovers from it itself: a save of none, a direct one, settles its own as every wait does (`save`).
@@ -948,8 +949,7 @@ class Checkpoints:
                 else epath.Path(self.path(step)))
         header = step_header(path)
         if header is None:
-            raise ValueError(f"{path} holds no checkpoint: step {step} is no longer there, or the directory "
-                             "is none of the run's, which then needs a directory of its own")
+            raise ValueError(f"checkpoint {step} in {self.directory} is no longer available")
         return header
 
     def _custom_of(self, step: int) -> Mapping[str, object]:
@@ -1192,20 +1192,17 @@ class Checkpoints:
             return self._reading_resume[0].step
         return self._newest(RESUME, self._local_latest())
 
-    def _newest(self, reads: str | None, local: int | None, *, taken: bool = False) -> int | None:
-        """Newest step holding `reads` among committed persistent saves and the local whole state; `taken`, as
-        a run chooses where it starts, a directory named as a step newer than any that stands among them: the
-        run would come to write through it, and reading it as its step refuses it (`_header`)."""
-        steps = (self._manager.all_steps() if self._manager is not None
-                 else [found.step for found in ocp.step.standard_name_format().find_all(self.directory)])
-        persistent, stood = None, False
-        for step in sorted(steps, reverse=True):
-            standing = self._complete(step)
-            if (standing and (reads is None or reads in self._roles_held(step))) or (
-                    taken and not standing and not stood):
-                persistent = step
-                break
-            stood = stood or standing
+    def _named(self) -> Sequence[int]:
+        """The steps the persistent directory's entries are named for, as Orbax lists them, whatever they
+        hold."""
+        return (self._manager.all_steps() if self._manager is not None
+                else [found.step for found in ocp.step.standard_name_format().find_all(self.directory)])
+
+    def _newest(self, reads: str | None, local: int | None) -> int | None:
+        """Newest step holding `reads` among committed persistent saves and the local whole state."""
+        found = (step for step in sorted(self._named(), reverse=True)
+                 if self._complete(step) and (reads is None or reads in self._roles_held(step)))
+        persistent = next(found, None)
         return max((s for s in (persistent, local) if s is not None), default=None)
 
     def resumed(self, resume: Resume = "auto") -> int | None:
@@ -1387,7 +1384,7 @@ class Checkpoints:
             self._provisional = held
             raise
         self._committed.pop(step, None)
-        self._pending, self._unlanded = step, (step, self._writing)
+        self._pending, self._unlanded = step, (step, self._writing, identity)
         self._lacking.pop(step, None)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         if _in_place(state_tree):

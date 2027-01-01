@@ -195,9 +195,9 @@ def reread_local(args) -> dict:
 
 def unlisted_generation(args) -> dict:
     """Two processes saving step 1 of a fit's state under one generation, then, through a fresh handle on the
-    run whose listing on process 1 misses the step, that step again under its generation and then step 2,
-    each as a run's save mid-run is taken (`Checkpoints.written`): reports whether each save was taken and the
-    steps committed."""
+    run whose listing on process 1 misses the step, that step again under its generation, then under another,
+    and then step 2, each as a run's save mid-run is taken (`Checkpoints.written`): reports whether each save
+    was taken and the steps committed."""
     import dataclasses
     import functools
     from unittest import mock
@@ -220,7 +220,7 @@ def unlisted_generation(args) -> dict:
 
     checkpoints, taken = Checkpoints(run, keep=10), []
     with mock.patch.object(names, "find_all", listed):
-        for step, save in ((1, "generation-1"), (2, None)):
+        for step, save in ((1, "generation-1"), (1, "generation-2"), (2, None)):
             saved = dataclasses.replace(state, step=state.step + step - 1)
             write = functools.partial(checkpoints.save, step, saved, _save=save)
             taken.append(checkpoints.written(step, write, final=False, say=print))
