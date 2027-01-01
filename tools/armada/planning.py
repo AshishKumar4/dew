@@ -218,6 +218,10 @@ def prepared() -> "Reading":
         digests.DIGESTS.update({text: digests.Digested(*made) for text, *made in each})
     for text in digests.DIGESTS.keys() - texts.values():
         del digests.DIGESTS[text]
+    # What a module's `from` imports find of the others (`digests.found`) is this checkout's.
+    digests.TEXTS.clear()
+    digests.TEXTS.update({os.path.abspath(path): text for path, text in texts.items()})
+    digests.finished.cache_clear()
     if writes:
         keep()
     for path, text in texts.items():

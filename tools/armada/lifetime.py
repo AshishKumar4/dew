@@ -16,7 +16,6 @@ on the path."""
 
 import atexit
 import contextlib
-import importlib
 import os
 import runpy
 import subprocess
@@ -116,7 +115,7 @@ module_reads: dict = {}
 
 def settled(code, found: list[str]) -> None:
     """`code`'s reads of the checkout's modules read again as it returned, the imports it made found now
-    (`followed.module_taken`): kept for its later starts, its owner's now."""
+    (`followed.watch_takes`): kept for its later starts, its owner's now."""
     module_reads[code] = tuple(found)
     for item in found:
         write(owner(), item)
@@ -279,10 +278,7 @@ def boot() -> None:
     sys.monitoring.use_tool_id(TOOL, "dew-test-cache")
     sys.monitoring.register_callback(TOOL, sys.monitoring.events.PY_START, started)
     sys.monitoring.set_events(TOOL, sys.monitoring.events.PY_START)
-    taken = followed.module_taken(root, TOOL, lambda item: write(owner(), item), settled)
-    sys.monitoring.register_callback(TOOL, sys.monitoring.events.PY_RETURN, taken)
-    sys.monitoring.register_callback(TOOL, sys.monitoring.events.CALL, taken)
-    sys.monitoring.set_local_events(TOOL, importlib.import_module.__code__, sys.monitoring.events.PY_RETURN)
+    followed.watch_takes(root, TOOL, lambda item: write(owner(), item), settled)
     sys.addaudithook(audited)
     run(followed_children)
 
