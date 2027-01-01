@@ -548,17 +548,20 @@ def layer_structures(variables: Mapping[str, Mapping], layers: int, *, prefix: s
 def structure_scopes(structure: tuple) -> frozenset[tuple[str, ...]]:
     """The module scopes beneath a layer at which its `layer_structures` entry holds parameters: each
     parameter's module and every module above it, as the layer's own suffixes."""
-    def paths(node: jax.tree_util.PyTreeDef) -> Iterator[tuple[str, ...]]:
-        held = node.node_data()
+    # A tree's structure in a one-element tuple: JAX declares `PyTreeDef` as a value, which a type admits only
+    # inside another (`dew.nn.host_memory._Structure`).
+    def paths(node: tuple[jax.tree_util.PyTreeDef]) -> Iterator[tuple[str, ...]]:
+        (tree,) = node
+        held = tree.node_data()
         if held is None or not issubclass(held[0], Mapping):
             yield ()
             return
-        for key, child in zip(held[1], node.children(), strict=True):
-            yield from ((str(key), *rest) for rest in paths(child))
+        for key, child in zip(held[1], tree.children(), strict=True):
+            yield from ((str(key), *rest) for rest in paths((child,)))
 
     _, layered = structure
     return frozenset(path[:end] for collection, tree, *_ in layered if collection == 'params'
-                     for path in paths(tree) for end in range(1, len(path)))
+                     for path in paths((tree,)) for end in range(1, len(path)))
 
 
 def placements(tree) -> tuple[jax.sharding.Sharding | None, ...]:

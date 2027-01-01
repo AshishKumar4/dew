@@ -17,7 +17,7 @@ from flax import linen as nn
 from dew import _cache, _facts, _records
 from dew.mesh import LayoutRefused
 from dew.nn.protocols import StagedStacks
-from dew.nn.qwix_rules import drawn_alike
+from dew.nn.stored_rules import drawn_alike
 
 from ..attention_residuals import ReadBank, SpanReads
 from ..dense import QUANTIZATION, captures_any_method

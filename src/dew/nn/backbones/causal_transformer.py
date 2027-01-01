@@ -51,7 +51,7 @@ from dew.nn.continuum import (
     with_level_parameters,
 )
 from dew.nn.dense import Dense, intercepted, pre_call_capture, uncached_flax_hooks
-from dew.nn.qwix_rules import applied_at, selected_at
+from dew.nn.stored_rules import applied_at, selected_at
 from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation

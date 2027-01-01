@@ -146,6 +146,7 @@ from .precision import (
     widened,
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
+from .served_weights import expert_leaf_axes
 from .sharding import (
     constrained,
     declared,
@@ -788,7 +789,6 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
         with _named(implementation):
             owned = ruled((kernel,)) if owned is None else owned
         if owned:
-            # A served bank as stored (`served_bank`), a decode's stack of them held whole too (`Layered`).
             matrices = (held,) if (held := stored_bank(kernel)) is not None else _recipe_matrices((kernel,))
             assert matrices is not None
             return _scattered(ruled_product(_whole_rows(x, compute), matrices[0], group_sizes, compute,
@@ -2314,9 +2314,9 @@ class ExpertMLP(nn.Module):
         scales = delayed_scales(histories)
         joined = (initial if initial is not None and not self.scale_inputs
                   and initial.dtype == jnp.dtype(compute) else None)
-        # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
+        # Each leaf's axes: a packed bank's four its own (`served_weights.expert_leaf_axes`), a scale's none.
         axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
-                  for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales),
+                  for leaf in expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales),
                 *reads.axes(tuple(EXPERT_AXES[name] for name in names)))
         slots, observed = expert_dispatch(
             project, x, indices, (*kernels, *scales, *reads.leaves()), axes, num_experts=self.num_experts,

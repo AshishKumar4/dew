@@ -19,6 +19,7 @@ from dew.nn.copies import WideCopy, compute_read
 
 from .kernels import formats, projections
 from .numerics import projection_role
+from .served_weights import Annotated, expert_leaf_axes
 from .sharding import explicit_placement, gathered_whole, mapped_part
 
 
@@ -139,20 +140,18 @@ def _parameter_specs(parameters, parameter_axes: Sequence[LogicalAxes], manual: 
         placed = explicit_placement(jax.typeof(leaf)) if explicit and isinstance(leaf, jax.Array) else None
         return mapped_part(logical_spec(axes, leaf.shape) if placed is None else placed.spec, manual)
 
-    from dew import quantization
-
     stored, experts = [], []
     for parameter, axes in zip(jax.tree.leaves(parameters, is_leaf=_layered), parameter_axes, strict=True):
         if _layered(parameter):
             # Each leaf of the stack (a packed one's planes, a served one's codes and scales,
-            # `quantization.expert_leaf_axes`), then its layer; its experts' those of its first, its codes.
+            # `served_weights.expert_leaf_axes`), then its layer; its experts' those of its first, its codes.
             stack, held = parameter.stack, (None, *axes)
             if isinstance(stack, formats.PACKED_BANKS):
                 leaf_specs = [spec(getattr(stack, name), leaf_ax)
                               for name, leaf_ax in stack.leaf_axes(held).items()]
-            elif isinstance(stack, quantization.Annotated):
+            elif isinstance(stack, Annotated):
                 leaf_specs = [spec(leaf, leaf_ax) for leaf, leaf_ax in zip(
-                    jax.tree.leaves(stack), quantization.expert_leaf_axes(stack, held), strict=True)]
+                    jax.tree.leaves(stack), expert_leaf_axes(stack, held), strict=True)]
             else:
                 leaf_specs = [spec(stack, held)]
             stored += [*leaf_specs, P()]
@@ -297,12 +296,8 @@ def _read_wide[Parameters](parameters: Parameters, *, deferred: bool = False,
     exchanges. A bank read in place (`Layered`), a packed one, a served one (stored quantized, its scales as
     it stores them, which a bank set from an adapter's rows quantizes by, row 21833) and any other leaf are
     read as they are."""
-    from dew import quantization
-
     leaves, tree = jax.tree.flatten(
-        parameters,
-        is_leaf=lambda value: isinstance(value, (Layered, quantization.Annotated, *formats.PACKED_BANKS)),
-    )
+        parameters, is_leaf=lambda value: isinstance(value, (Layered, Annotated, *formats.PACKED_BANKS)))
     wide = [leaf.astype(jnp.float32) if isinstance(leaf, jax.Array) and leaf.dtype.itemsize == 2
             and jnp.issubdtype(leaf.dtype, jnp.floating) else None for leaf in leaves]
 

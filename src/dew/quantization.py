@@ -61,7 +61,7 @@ import inspect
 import itertools
 import math
 import re
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
@@ -115,8 +115,9 @@ from dew.nn.precision import (
 )
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
-from dew.nn.qwix_rules import stored_rule
+from dew.nn.served_weights import Annotated
 from dew.nn.sharding import abstract, leading_row
+from dew.nn.stored_rules import stored_rule
 
 if TYPE_CHECKING:
     from qwix import QArray, QtProvider, QuantizationProvider, QuantizationRule
@@ -878,23 +879,6 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
         for name, axes in bank.leaf_axes(dense).items():
             held[(*path, name)] = axes
     return held
-
-
-def expert_leaf_axes(
-    matrix: jax.Array | PackedBank | Annotated, axes: Sequence[str | None],
-) -> list[tuple[str | None, ...]]:
-    """The logical axes of each leaf of an expert bank's `matrix` (`dew.nn.dense.packed_matrix`), its own
-    `[experts, in, out]` being `axes`: one leaf, the matrix; a packed bank's as its format lays them out
-    (`formats.PACKED_BANKS`' `leaf_axes`); a served one's (stored quantized, `expert_rules.served_bank`, row
-    21493) its codes the matrix's, and each scale's dimension the matrix's where it holds more than one entry
-    along it (a column's, an expert's, a tile's), none where one."""
-    if isinstance(matrix, PACKED_BANKS):
-        return list(matrix.leaf_axes(axes).values())
-    if isinstance(matrix, Annotated):
-        _, *scales = jax.tree.leaves(matrix.array)
-        return [tuple(axes), *(tuple(name if extent != 1 else None for name, extent in zip(
-            axes, np.shape(scale), strict=True)) for scale in scales)]
-    return [tuple(axes)]
 
 
 def mxfp8_experts(variables: Variables, *, min_experts: int = 2) -> Variables:
@@ -2213,15 +2197,6 @@ def _providers() -> tuple[type, type]:
             return ()
 
     return QtProvider, _serving_provider()
-
-
-@runtime_checkable
-class Annotated(Protocol):
-    """A serving tree's quantized kernel as Qwix's post-training quantization annotates it: the QArray
-    (`array`) with the recipe it was quantized by (`how`), a dataclass of those fields."""
-
-    array: QArray
-    how: HowToQuantize
 
 
 def stored_quantized(module: nn.Module, name: str, value: jax.Array, how: HowToQuantize) -> Annotated:

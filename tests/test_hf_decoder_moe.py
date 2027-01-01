@@ -286,7 +286,7 @@ def test_an_mxfp4_bank_under_the_zero_byte_loads_packed_as_it_loads_dense(tmp_pa
 def test_an_mxfp4_gpt_oss_packed_on_a_mesh_places_each_bank_by_its_experts_axis(tmp_path):
     """An MXFP4 GPT-OSS loaded packed onto a mesh whose expert axis takes two devices (`packed_weights`
     with `mesh`): each bank's three leaves placed by its dense matrix's axes as the bank lays them out
-    (`quantization.expert_leaf_axes`), its words, block scales and tensor scales sharded on the expert
+    (`served_weights.expert_leaf_axes`), its words, block scales and tensor scales sharded on the expert
     axis as the dense matrix's experts are, and its logits on par with the unplaced packed load's
     (check 1)."""
     from dew.distributed.placement import Layout, MeshSpec

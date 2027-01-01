@@ -45,6 +45,7 @@ from dew.nn.numerics import projection_role
 from dew.nn.parameters import stored_param
 from dew.nn.precision import exact_float32, float32_dot_general, widened
 from dew.nn.residuals import Residual, gate_up_apart
+from dew.nn.served_weights import expert_leaf_axes
 from dew.nn.sharding import declared
 
 FUSED_EXPERT_AXES: Mapping[str, LogicalAxes] = {
@@ -167,9 +168,9 @@ class GptOssExperts(nn.Module):
                                   ("gate_up_proj", gate_up, (self.hidden_size, 2 * self.intermediate_size)),
                                   ("down_proj", down, (self.intermediate_size, self.hidden_size))))
         scales = delayed_scales(histories)
-        # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
+        # Each leaf's axes: a packed bank's four its own (`served_weights.expert_leaf_axes`), a scale's none.
         axes = (*(leaf for parameter, named in zip(parameters, FUSED_EXPERT_AXES.values(), strict=True)
-                  for leaf in quantization.expert_leaf_axes(parameter, named)), *((),) * len(scales))
+                  for leaf in expert_leaf_axes(parameter, named)), *((),) * len(scales))
         project = GptOssProjection(self.implementation, self.precision, compute_dtype,
                                    (histories[0] is not None, histories[1] is not None))
         slots, observed = expert_dispatch(
