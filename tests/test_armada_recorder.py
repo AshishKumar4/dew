@@ -394,6 +394,14 @@ LIMIT = 2
 """
 
 
+LENDING = """import importlib
+
+
+def __getattr__(name):
+    return getattr(importlib.import_module("pkg._version"), name)
+"""
+
+
 def test_the_order_of_a_modules_bindings_and_a_name_its_package_lends_are_the_runs_inputs(
         ci, tmp_path, monkeypatch, cache_worker):
     """A name bound again after a default read it, moved before that default, changes what a run calls, though
@@ -404,9 +412,7 @@ def test_the_order_of_a_modules_bindings_and_a_name_its_package_lends_are_the_ru
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_order.py": ON_SRC + "import m\ndef test_order():\n    assert m.limit() == 1\n",
         "test_version.py": ON_SRC + "import pkg\ndef test_version():\n    assert pkg.__version__ == '1.0'\n"},
-        {"m.py": ORDERED, "pkg/__init__.py": "import importlib\n\n\ndef __getattr__(name):\n"
-                                             "    return getattr(importlib.import_module('pkg._version'), name)\n",
-         "pkg/_version.py": "__version__ = '1.0'\n"})
+        {"m.py": ORDERED, "pkg/__init__.py": LENDING, "pkg/_version.py": "__version__ = '1.0'\n"})
     assert reused() == [True, True]
     (tmp_path / "src/m.py").write_text(ORDERED + "\n\nSPARE = 3\n")
     assert reused() == [True, True], "an unrelated statement added"
