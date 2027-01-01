@@ -434,19 +434,28 @@ def fresh_confirmed(checkpoints: Checkpoints) -> None:
     checkpoints._unconfirmed = False
 
 
-def held_already(checkpoints: Checkpoints, store: ocp.CheckpointManager, step: int, save: str | None,
-                 payloads: Collection[str]) -> bool:
-    """Whether a save of `step` under generation `save` (`Checkpoints.save`'s) has landed already: its store
-    lists the step, as Orbax's refusal of a step it holds reads it, under that generation, every one of the
-    `payloads` it writes among the step's, as every process agrees, the read its storage's
-    (`Checkpoints._storage`). So a resume's local copy, chosen as the persistent tier's listing failed, is one
-    save with the persistent write the store lists once it recovers, which the run's end, rolled back to the
-    step, saves again (row 21840: written again, Orbax refused it, `force` or not)."""
-    if save is None or step not in store.all_steps():
+def landed_held(checkpoints: Checkpoints, store: ocp.CheckpointManager, step: int, save: str | None,
+                payloads: Collection[str], provisional: bool) -> bool:
+    """Whether a save of `step` under generation `save` (`Checkpoints.save`'s, one the pool agrees) has landed
+    already, taken as landed where it has: its store lists the step, as Orbax's refusal of a step it holds
+    reads it, under that generation, every one of the `payloads` it writes among the step's, one verdict every
+    process reaches together, its read its storage's (`Checkpoints._storage`); a pool whose stores list the
+    step apart refused on every process alike (`PoolDiffers`), a fault of its storage, the store reopened for
+    the next save (row 21851: a process whose store missed the step went on to the write its peer never came
+    to). So a resume's local copy, chosen as the persistent tier's listing failed, is one save with the
+    persistent write the store lists once it recovers, which the run's end, rolled back to the step, saves
+    again (row 21840: written again, Orbax refused it, `force` or not), the step held whole for its scores
+    where `provisional`, as a save's write holds it, and lacking no longer, so they publish (row 21852)."""
+    if save is None:
         return False
     with checkpoints._storage(seam=True):
-        return agreed_same("a save's generation held", lambda: (
-            checkpoints._custom(step).get("save") == save and set(payloads) <= checkpoints._roles_held(step)))
+        held = agreed_same("a save's generation held", lambda: step in store.all_steps() and (
+            checkpoints._custom(step).get("save") == save
+            and set(payloads) <= set(checkpoints._payloads(step))))
+    if held:
+        checkpoints._provisional = step if provisional else None
+        checkpoints._lacking.pop(step, None)
+    return held
 
 
 def reopened(checkpoints: Checkpoints) -> None:

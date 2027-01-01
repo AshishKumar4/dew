@@ -1444,6 +1444,34 @@ def test_a_fresh_handle_whose_steps_inventory_failed_to_read_refuses_a_turned_ra
     assert fresh.failed and not (tmp_path / "run" / SCORES / "1.json").exists()
 
 
+def test_a_save_skipped_as_it_landed_then_written_again_under_its_generation_publishes_its_scores(
+        tmp_path, monkeypatch):
+    """A fit's state saved as step 1 under one generation, its write committed and its wait then failing with
+    an I/O error, as a bucket's transport fails past a commit it made: the save is skipped and the step lost;
+    saved again under that generation, as a run's last save of a step its local copy names is, it lands as the
+    step the store holds, and a late score published for it is read back (row 21852: the step stayed lost, and
+    its scores were never published)."""
+    waited, armed = ocp.CheckpointManager.wait_until_finished, []
+
+    def wait(manager):
+        waited(manager)
+        if armed:
+            armed.clear()
+            raise OSError(errno.EIO, "Input/output error as the save's commit was acknowledged")
+
+    monkeypatch.setattr(ocp.CheckpointManager, "wait_until_finished", wait)
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).initial_state()
+    with Checkpoints(str(tmp_path / "run"), keep=10) as checkpoints:
+        checkpoints.save(1, state, _save="generation-1")
+        armed.append(True)
+        checkpoints.wait()
+        lost = checkpoints.lost(1)
+        checkpoints.save(1, state, _save="generation-1")
+        checkpoints.scored(1, {"val/loss": 1.0}, control={"late": 1})
+        outcome = (lost, checkpoints.lost(1), checkpoints.control(1).get("late"))
+    assert outcome == (True, False, 1), outcome
+
+
 @pytest.mark.distributed
 @pytest.mark.parametrize("mode", ["stale_plan", "unread_metrics", "unlooked_root"])
 def test_a_pools_processes_reading_a_runs_steps_apart_keep_one_view_of_them(tmp_path, mode):
@@ -1613,14 +1641,20 @@ def test_a_save_whose_buckets_transport_fails_reading_what_it_keeps_is_skipped_a
 
 
 @pytest.mark.distributed
-def test_a_pools_save_whose_retention_read_one_process_fails_is_skipped_on_every_process(tmp_path):
-    """Two processes saving three steps, a late score published for the first, process 1's read of the
-    published scores the second save's retention plans by failing with an I/O error, the save's write under
-    way: said on both, every step kept, and every save lands on both (row 21781: process 1 left the save as
-    its peer went on to Orbax's meeting past the plan, which it never came to)."""
-    reports = run_pool("planned_save", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    outcomes = [(report["taken"], report["committed"]) for report in reports]
-    assert outcomes == [([True, True, True], [1, 2, 3])] * 2, reports
+@pytest.mark.parametrize(("mode", "outcome"), [("planned_save", ([True, True, True], [1, 2, 3])),
+                                               ("unlisted_generation", ([False, True], [1, 2]))])
+def test_a_pools_save_one_process_reads_apart_ends_alike_on_every_process(tmp_path, mode, outcome):
+    """Two processes saving a run's steps, process 1 reading what the store holds apart from process 0:
+    `planned_save`, three steps, a late score published for the first, process 1's read of the published
+    scores the second save's retention plans by failing with an I/O error, the save's write under way: said
+    on both, every step kept, and every save lands on both; `unlisted_generation`, step 1 saved under one
+    generation, then again under it through a fresh handle whose listing on process 1 misses the step, as a
+    bucket's listing may lag its writes, then step 2: the second save of step 1 skipped on both, a fault of
+    the store, and step 2 landing on both (row 21781: process 1 left the save as its peer went on to Orbax's
+    meeting past the plan, which it never came to; row 21851: process 1 went on to the save's write as
+    process 0 asked whether the store held its generation)."""
+    reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert [(report["taken"], report["committed"]) for report in reports] == [outcome] * 2, reports
 
 
 @pytest.mark.distributed
