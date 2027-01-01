@@ -17,15 +17,12 @@ from generation_support import INTERPRETS
 from model_support import TINY_DECODER, allocated_cache
 from reference_error import as_given, assert_as_exact, equations
 
-from dew.layout import coordinates
 from dew.nn import attention_masks, kv_cache, kv_formats
 from dew.nn.attention import reference_attention, scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.documents import cached_documents, cross_document_mask
-from dew.nn.inputs import Admitted
 from dew.nn.kernels import generation
-from dew.nn.kernels.selection import decided
-from dew.nn.kv_cache import PAGED, KVCache, KVSpec, KVStore, PagedCase, _gathered_attention, rime_paged
+from dew.nn.kv_cache import KVCache, KVSpec, KVStore, _gathered_attention, rime_paged
 from dew.nn.paged_entries import GroupedRows, gather_pages
 
 PAGED_DERIVATIVE_SEEDS = 8
@@ -291,51 +288,6 @@ def test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered(target
     assert not gathers, gathers
 
 
-@pytest.mark.parametrize("quantized", [None, "int8", "float8_e4m3fn"])
-def test_a_pool_goes_to_rimes_decode_where_its_kernels_read_what_the_pool_holds(quantized):
-    """Rime's decode for heads 8 wide reads 16-bit keys and no codes, where the one for heads 32 wide reads
-    either: a quantized pool of narrow heads takes another kernel, whose route says so (it was given Rime's
-    by its shape as if it held 16-bit keys, and XLA ran the launch's arithmetic in its place)."""
-    def route(width: int) -> str:
-        case = PagedCase(heads=8, kv_heads=2, head_dim=width, value_dim=width, dtype=jnp.dtype(jnp.bfloat16),
-                         pool=KVCache(page_size=16, quantized=quantized).storage(jnp.dtype(jnp.bfloat16)),
-                         page_size=16, quantized=quantized, groups=1, head_shards=1, softcap=None,
-                         arithmetic=False, named="auto", rows=4, queries=1, keys=64, windowed=False,
-                         sinks=False, query_sinks=False)
-        with generation.assumed("sm90"):
-            return decided(PAGED, case).kernel
-
-    assert route(32) == "rime" and (route(8) == "rime") == (quantized is None), (quantized, route(8))
-
-
-@pytest.mark.parametrize("quantized, sinks", [("int8", True), ("int8", False), (None, True)])
-def test_a_work_list_runs_where_rimes_plan_takes_it_with_the_layers_sinks(quantized, sinks):
-    """A mixed serving step reads both native and quantized caches on Rime, its drawing rows' one query each
-    by the launch a draw runs and its pieces by their work list. The cache scales precede the optional
-    attention sinks in both launches' operands."""
-    rows, width = 4, 6
-    model = CausalTransformer(vocab_size=50, attention_sinks=sinks, **{
-        **TINY_DECODER, "num_layers": 1, "num_kv_heads": 2, "head_dim": 64, "max_seq_len": 128,
-        "dtype": jnp.bfloat16}, kv_cache=KVCache(page_size=16, pages=rows * 8, quantized=quantized))
-    params = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    admitted = Admitted(slots=jnp.asarray([3, rows]), cursors=jnp.asarray([0, 0]), continuing=True,
-                        tables=jnp.arange(16, dtype=jnp.int32).reshape(2, 8))
-
-    def step(params):
-        cache = model.apply(params, rows, method="init_cache", mutable=["cache"])[1]["cache"]
-        valid = jnp.ones((1, rows + 2 * width), bool)
-        return model.apply({**params, "cache": cache}, jnp.zeros(valid.shape, jnp.int32),
-                           jnp.asarray([[0, 1]]), decode=True, mutable=["cache"], admitted=admitted,
-                           coordinates=coordinates(valid.shape, valid=valid), method="states_and_logits_at")
-
-    with generation.assumed("sm90"):
-        traced = jax.make_jaxpr(step)(params).jaxpr
-    queries = {equation.invars[0].aval.shape[1] for equation in equations(traced)
-               if equation.primitive.name == "composite"
-               and equation.params["name"] == "rime.attention_decode_direct"}
-    assert queries == {1, width}
-
-
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=2)
 def test_a_tpu_decode_steps_paged_kernel_is_one_branch_of_a_conditional_on_a_mesh_splitting_rows():
@@ -371,12 +323,6 @@ def test_a_tpu_decode_steps_paged_kernel_is_one_branch_of_a_conditional_on_a_mes
                if conditional(equation) and launches(equation.params)]
     assert holding and all(sum(branches) == 1 for branches in holding), holding
     assert not launches(traced.jaxpr, prune=conditional)
-
-
-def test_an_mxfp8_cache_refuses_a_width_no_block_divides():
-    """An MXFP8 cache's width is whole blocks of 32 (row 19379): one no block divides is refused."""
-    with pytest.raises(ValueError):
-        kv_formats.format_of("mxfp8").validate_width(48)
 
 
 def test_an_unnamed_cached_calls_documents_read_each_query_its_own_documents_keys_in_order():

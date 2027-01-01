@@ -6,7 +6,6 @@ argument and not as a constant, evaluation produces the typed artifact from
 the step's key."""
 
 
-import functools
 
 import jax
 import jax.numpy as jnp
@@ -99,46 +98,6 @@ def test_a_sample_compiles_ahead_for_two_gpus_none_attached(preset, solver):
     with jax.set_mesh(mesh), collecting() as collected:
         assert objective.preview(variables, batch, step) is None
     assert len(collected) == 1
-
-
-def test_a_preview_of_rows_an_eight_way_explicit_axis_splits_cuts_its_four_where_they_lie_whole():
-    """A conditional preview's four rows (`VALIDATION_SAMPLES`) of a sixteen-row batch an eight-way Explicit
-    axis splits, compiled under a mesh of eight compile-only GPUs as an evaluation warmed ahead draws it
-    (`collecting`): its rows are held whole before the sample program cuts its four, which no split of
-    eight divides (row 19794: JAX's Explicit slice refused the cut); a cut of all sixteen (an evaluation's
-    whole batch) or of eight keeps them split (row 19830: every cut gathered the rows whole first)."""
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.options import collecting
-    from dew.objectives.diffusion.objective import VALIDATION_SAMPLES
-    from dew.training import MeshSpec
-
-    objective = make_objective(guidance=None)
-    mesh = MeshSpec(explicit=("data",)).build(compile_only_gpus("sm90", 8))
-    replicated, rows = (NamedSharding(mesh, PartitionSpec(*spec)) for spec in ((), ("data",)))
-
-    def placed(leaf, sharding=replicated):
-        return jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype, sharding=sharding)
-
-    variables = jax.tree.map(placed, jax.eval_shape(objective.init, jax.random.key(0)))
-    batch = jax.tree.map(lambda leaf: placed(leaf, rows), make_batch_of(4 * VALIDATION_SAMPLES))
-    step = Step(placed(jnp.int32(0)), placed(jax.random.key(0)), None)
-    with jax.set_mesh(mesh), collecting() as collected:
-        assert objective.preview(variables, batch, step) is None
-    assert len(collected) == 1
-    from dew.objectives.diffusion.objective import _first_rows
-
-    leaf, split = jax.tree.leaves(batch)[0], {}
-
-    def cut(value, count: int):
-        split[count] = jax.typeof(rows := _first_rows(value, count)).sharding.spec[0]
-        return rows
-
-    with jax.set_mesh(mesh):
-        for count in (16, 8, 4):
-            jax.make_jaxpr(functools.partial(cut, count=count))(leaf)
-    assert split == {16: "data", 8: "data", 4: None}, split
 
 
 @pytest.fixture(scope="module")

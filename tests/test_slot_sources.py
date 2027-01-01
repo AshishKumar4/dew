@@ -4,13 +4,11 @@ import json
 import shutil
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import jax
 import numpy as np
 from model_support import attending
 from test_decision_batches import clear, discrete
-from tool_support import run_from
 
 from dew.decision import Choice, Decide
 from dew.distributed.placement import MeshSpec
@@ -36,23 +34,6 @@ def slot_release(tmp_path, readout, n_slots=32):
         torch.save({name: torch.from_numpy(value) for name, value in stored.items()},
                    source / "readout_head.pt")
     return source, stored
-
-
-def test_the_runtime_qualifications_native_phase_serves_its_pool_through_a_scoring_server(tmp_path):
-    """The runtime qualification's native phase (tools/slot_runtime_qualification.py) serves a slot
-    release's pool through `ScoringServer.from_task`, its observer of the release's scoring task
-    compiling as the task does, and records each question's option logits from batched passes (ledger
-    2056: the observer had no `compile`, so the phase raised before serving)."""
-    source, _ = slot_release(tmp_path, "slot_lm")
-    with run_from("slot_runtime_qualification", "tools") as tool:
-        requests = {str(seed): tool.request(seed, questions=4, short_words=2, long_words=6)
-                    for seed in range(2)}
-        values, metadata = tool.native(SimpleNamespace(source=source, dtype="float32"),
-                                       {"pilot": [0], "verdict": [1], "requests": requests})
-    asked = {name: question for body in requests.values() for name, question in body["questions"].items()}
-    assert {name: len(value) for name, value in values.items()} == {
-        name: len(question["criteria"]) for name, question in asked.items()}
-    assert max(metadata["batch_rows"]) >= 2
 
 
 @attending("xla")

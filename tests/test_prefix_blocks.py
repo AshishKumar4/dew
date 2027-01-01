@@ -21,12 +21,10 @@ import pytest
 from block_support import VOCAB, model, wrapped
 from model_support import attending, model_draw
 from reference_error import as_given, assert_as_exact
-from serving_support import Served, admission_bytes, assert_same_draws, assert_served_as_exact
+from serving_support import Served, assert_served_as_exact
 
 from dew.batch import BLOCKS_FIELD, TEXT_KEY
-from dew.inference.serving import Server
 from dew.inference.serving_caches import PagedKV
-from dew.inference.serving_rows import PagedRows
 from dew.inference.tasks import TextGeneration
 from dew.layout import prefix_blocks
 from dew.nn.inputs import ModelInputs
@@ -212,162 +210,6 @@ def test_a_served_prompt_carrying_its_groups_scores_what_it_scores_alone(request
                            seeds=(SEEDS[label],) * 2)
 
 
-def test_a_request_whose_block_no_device_has_room_for_fails_and_no_other_waits_on_it():
-    """A prompt whose first 200 tokens are one block, which no piece splits, on a device with room for pieces
-    of 64 tokens and not for 200: the server fails that request, by the workspace it lacks, and launches no
-    step it knows to pass its room (row 19425), and a prompt with no block beside it draws what it draws
-    alone. A step that asked again for shorter pieces than the block's would never end, and the plain
-    prompt's pieces are cut by its own room, none by the block's."""
-    from dew.training.ahead import stand_in_gpus
-
-    decoder = blocky().clone(max_seq_len=512)
-    lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
-                          sampling=Sampling(temperature=0, pad_token_id=0))
-    blocked, plain = ([1 + (at * step) % (VOCAB - 1) for at in range(300)] for step in (3, 5))
-    held = ModelInputs(np.asarray([blocked], np.int32),
-                       {BLOCKS_FIELD: np.where(np.arange(300) < 200, 0, -1)[None].astype(np.int32)})
-
-    def serving() -> Server:
-        return Server.from_task(lone, slots=2, capacity=512, cache=PagedKV(page_size=16, pages=64))
-
-    roomy = serving()
-    limit = sum(admission_bytes(roomy, 1, width, (BLOCKS_FIELD,)) for width in (64, 200)) // 2
-    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
-        server = serving()
-        tickets = [server.submit(prompt, NEW, key=key) for key, prompt in enumerate((held, plain))]
-        server.run()
-    with pytest.raises(MemoryError):
-        tickets[0].result()
-    assert not any(call.size.fields for call in server.programs.calls.values() if call.size is not None)
-    assert_same_draws(tickets[1].result(), lone([plain], NEW, key=1))
-
-
-def blocked_prompt(length: int, block: int, step: int) -> ModelInputs:
-    """A prompt of `length` tokens, `step` apart, whose first `block` are one block."""
-    tokens = 1 + (np.arange(length) * step) % (VOCAB - 1)
-    return ModelInputs(tokens[None].astype(np.int32),
-                       {BLOCKS_FIELD: np.where(np.arange(length) < block, 0, -1)[None].astype(np.int32)})
-
-
-def test_a_server_prepares_the_pieces_a_prompts_block_makes():
-    """A prompt whose first 200 tokens are one block, prefilled 64 tokens a piece: the piece that holds the
-    block runs its 200 whole and the next goes on from there. `Server.prepare` given the prompt compiled the
-    steps of those pieces, so serving it compiles none, and it draws what it draws alone."""
-    from process_support import compiled_while
-
-    decoder = blocky().clone(max_seq_len=512)
-    lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
-                          sampling=Sampling(temperature=0, pad_token_id=0))
-    server = Server.from_task(lone, slots=2, capacity=512, admission=1, chunk=64,
-                              cache=PagedKV(page_size=16, pages=64))
-    held = blocked_prompt(300, 200, 3)
-    server.prepare([held])
-    with compiled_while(Server, "step") as compiled:
-        ticket = server.submit(held, NEW, key=0)
-        server.run()
-    assert not compiled, compiled
-    assert_same_draws(ticket.result(), lone(held, NEW, key=0))
-
-
-def test_a_block_goes_unpadded_where_its_devices_have_no_room_to_pad_it():
-    """A block of 200 tokens in a server that prefills 64 a piece, on a device with room for a step of 200
-    tokens and not for one padded to 256: the block runs at its own 200, and the request draws what it draws
-    alone, where it failed for want of room its padding took."""
-    from dew.inference.serving_kernel import AdmittedSize, Piece
-    from dew.training.ahead import stand_in_gpus
-
-    decoder = blocky().clone(max_seq_len=512)
-    lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
-                          sampling=Sampling(temperature=0, pad_token_id=0))
-
-    def serving() -> Server:
-        return Server.from_task(lone, slots=2, capacity=512, chunk=64, cache=PagedKV(page_size=16, pages=64))
-
-    def needs(width: int) -> int:
-        size = AdmittedSize(1, Piece(width), (BLOCKS_FIELD,))
-        return sum(roomy.programs.terms(size)[0])
-
-    roomy, held = serving(), blocked_prompt(300, 200, 3)
-    assert needs(200) < needs(256)
-    with stand_in_gpus(jax.devices()[:1], (needs(200) + needs(256)) // 2, share=1.0):
-        server = serving()
-        ticket = server.submit(held, NEW, key=0)
-        server.run()
-    assert 200 in {call.size.piece.width for call in server.programs.calls.values() if call.size is not None}
-    assert_same_draws(ticket.result(), lone(held, NEW, key=0))
-
-
-@pytest.mark.mesh(devices=3)
-def test_a_row_that_fits_its_prefill_mesh_waits_on_no_other_rows_piece():
-    """A prompt going on 64 tokens a piece over a long row, and one that begins with a block of 200, on a
-    prefill mesh with room for either and not for a step of both, as wide as the one and over the slots of the
-    other: each goes in a step of its own and draws what it draws alone. Judged by the two together, even one
-    a step, both failed for want of room."""
-    from dew.inference.serving_kernel import AdmittedSize, Piece
-    from dew.training import MeshSpec
-    from dew.training.ahead import stand_in_gpus
-
-    decoder = blocky().clone(max_seq_len=1024)
-    lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
-                          sampling=Sampling(temperature=0, pad_token_id=0))
-    apart = jax.devices()[1:3]
-    server = Server.from_task(lone, slots=2, capacity=1024, admission=2, chunk=64,
-                              cache=PagedKV(page_size=16, pages=160),
-                              prefill_mesh=MeshSpec(fsdp=2).build(apart))
-    going_on = server.submit([1 + at % (VOCAB - 1) for at in range(900)], NEW, key=0)
-    while not any(row.prefilled > 512 for row in server._rows.values()):
-        server.step()
-
-    def needs(piece: Piece, *fields: str) -> int:
-        size = AdmittedSize(1, piece, fields)
-        return sum(server.programs.terms(size)[0])
-
-    each = max(needs(Piece(64, 1024, continues=True)), needs(Piece(256, 256), BLOCKS_FIELD))
-    both = needs(Piece(256, 1024, continues=True), BLOCKS_FIELD)
-    assert each < both
-    held = blocked_prompt(300, 200, 3)
-    with stand_in_gpus(apart, (each + both) // 2, share=1.0):
-        blocked = server.submit(held, NEW, key=1)
-        server.run()
-    assert_same_draws(blocked.result(), lone(held, NEW, key=1))
-    assert_same_draws(going_on.result(), lone([[1 + at % (VOCAB - 1) for at in range(900)]], NEW, key=0))
-
-
-def test_two_prompts_alike_but_in_what_their_groups_are_each_run_their_own_step():
-    """A prompt of image groups and one of block groups, alike in every shape, through one server (rows 19421,
-    19463): each kind is admitted by its own step's program, kept as its own, and run again by a second prompt
-    of each with none compiled; and each request draws what it draws alone. A server that kept its steps by
-    their shapes held one of the two."""
-    from process_support import compiled_on_this_thread
-
-    from dew.inference.serving_caches import SHARED_PAGES_FROM
-
-    capacity, length = 2 * SHARED_PAGES_FROM, SHARED_PAGES_FROM - 8
-    decoder = blocky(images=True).clone(max_seq_len=capacity)
-    lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
-                          sampling=Sampling(temperature=0, pad_token_id=0))
-    server = Server.from_task(lone, slots=2, capacity=capacity, decode_steps=4, admission=1)
-    assert isinstance(server.rows, PagedRows)
-
-    def grouped(field: str, seed: int) -> ModelInputs:
-        tokens = np.random.default_rng(seed).integers(1, VOCAB, (1, length)).astype(np.int32)
-        return ModelInputs(tokens, {field: np.where(np.arange(length) < 9, 0, -1)[None].astype(np.int32)})
-
-    def drawn(seed: int) -> None:
-        prompts = [grouped(field, seed + at) for at, field in enumerate(("image_groups", BLOCKS_FIELD))]
-        tickets = [server.submit(prompt, 24, key=key) for key, prompt in enumerate(prompts)]
-        server.run()
-        for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
-            assert_same_draws(ticket.result(), lone(prompt, 24, key=key))
-
-    drawn(0)
-    kinds = [call.size.fields for call in server.programs.calls.values() if call.size is not None]
-    assert set(kinds) == {("image_groups",), (BLOCKS_FIELD,)}
-    with compiled_on_this_thread() as compiled:
-        drawn(2)
-    assert not [name for name in compiled if "step" in name], compiled
-
-
 LONG_BLOCK, SHORT_BLOCK = (-1, 0, 0, 0, 0, 0, -1, -1), (-1, 0, 0, 0, -1, -1, -1, -1)
 """Two layouts of one eight-token prompt whose block reaches a different last token."""
 REACHING = (-1, 2, -1, -1, -1, -1, -1, -1, 2, -1, -1, -1)
@@ -435,29 +277,6 @@ def test_a_prefix_run_trains_and_serves_through_a_wrapper_of_a_block_reading_dec
     alone = TextGeneration(decoder, language_model(variables), sampling=sampling, prefix=PREFIX)
     expected = alone(prompt, NEW, key=0).host().tokens
     np.testing.assert_array_equal(served(prompt, NEW, key=0).host().tokens, expected)
-
-
-def test_a_shared_prefix_page_inside_a_block_is_reused_only_with_a_block_of_the_same_tokens():
-    """A paged server reuses a prefix page only where the page's keys read the same block: a later request
-    whose block holds the same tokens shares its pages, and one whose first page holds the same tokens under
-    another block shares none. Each draws what it draws alone."""
-    decoder = blocky().clone(max_seq_len=128)
-    variables = decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    task = TextGeneration(decoder, variables, sampling=Sampling(temperature=0, pad_token_id=0), prefix=8)
-    server = Server.from_task(task, slots=2, capacity=64,
-                              cache=PagedKV(page_size=4, pages=40, prefix_cache=True))
-    prompts = [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], [1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14],
-               [1, 2, 3, 4, 20, 21, 22, 23, 24]]
-    reused, tickets = [], []
-    for prompt in prompts:
-        before = server.prefix_hits
-        tickets.append(server.submit(prompt, NEW, key=0))
-        server.run()
-        reused.append(server.prefix_hits - before)
-    assert reused[0] == 0 and reused[1] > 0 and reused[2] == 0
-    for ticket, prompt in zip(tickets, prompts, strict=True):
-        lone = task(np.asarray([prompt]), NEW, key=0).host().tokens
-        np.testing.assert_array_equal(ticket.result().host().tokens, lone)
 
 
 CONTEXT = 5

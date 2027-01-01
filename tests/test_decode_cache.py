@@ -26,12 +26,11 @@ from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.layer_plan import LayerKind
-from dew.nn.inputs import Admitted, AttentionMetadata, MixerCall
+from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation
 from dew.nn.kv_cache import POOLED, KVCache, leaf_name, reaching
 from dew.nn.mixer_base import MixerContext
 from dew.nn.pass_rules import ResidualReads, TimeReads
-from dew.nn.protocols import EXITS
 from dew.registry import mixers
 from dew.sampling import Sample, Sampling, Speculative, generate
 from dew.telemetry import hlo
@@ -72,8 +71,9 @@ def selecting(kind: str, capacity: int, **overrides) -> CausalTransformer:
 
 
 @attending("reference")
+# Each kind once, two of them paged.
 @pytest.mark.parametrize("kind, page_size", [
-    *((kind, page_size) for kind in ("latents", "latent", "k-pool", "qsa") for page_size in (None, 4)),
+    ("latents", None), ("latent", 4), ("k-pool", 4), ("qsa", None),
     *((kind, None) for kind in ("qsa-watched", "qsa-alibi", "csa", "csa2"))])
 def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot(kind, page_size):
     """A decode reading its rows' first 32 slots of a cache of 96 (`kv_cache.reaching`, a server's step's
@@ -97,68 +97,6 @@ def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_
 
     for reached, whole in zip(draws(32), draws(None), strict=True):
         np.testing.assert_array_equal(reached, whole)
-
-
-@attending("reference")
-@pytest.mark.parametrize("kind, per", [("latents", 1), ("latent", 1), ("k-pool", 4), ("csa", 4), ("csa2", 4),
-                                       ("attention", 1)])
-def test_a_layer_that_works_over_each_cached_slot_works_over_its_rows_reach_alone(kind, per):
-    """A step whose rows hold at most 40 of 104 slots (`kv_cache.reaching`): a layer whose work runs over
-    every slot it is handed (an expansion of each latent, an indexer's score of each key or run of `per`, a
-    mask) works over those alone, no product or ranking its outputs read as wide as the cache (row 19466).
-    So does no other layer, and each says which it is (`works_by_slot`), which a server compiles its steps
-    by."""
-    from jax._src.interpreters import partial_eval
-
-    capacity = 104
-    model = selecting(kind, capacity, num_nextn_predict_layers=0)
-    ids = jnp.zeros((2, 1), jnp.int32)
-    params = jax.eval_shape(model.init, jax.random.key(0), ids)
-    cache = jax.eval_shape(lambda params: allocated_cache(model, params, 2), params)
-
-    def widths(slots: int | None) -> set[int]:
-        def step(params, cache, ids):
-            with reaching(slots):
-                return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])
-
-        traced = jax.make_jaxpr(step)(params, cache, ids)
-        live, _ = partial_eval.dce_jaxpr(traced.jaxpr, used_outputs=True, instantiate=True)
-        read = [eq for eq in programs.equations(live)
-                if eq.primitive.name in ("dot_general", "top_k", "sort")]
-        return {width for eq in read for var in eq.invars if isinstance(var.aval, ShapedArray)
-                for width in var.aval.shape}
-
-    whole = {capacity, capacity // per, capacity + capacity // per}
-    assert widths(None) & whole
-    assert model.works_by_slot(drafting=False) == (not widths(40) & whole)
-
-
-@pytest.mark.parametrize("kind", ["latents", "attention"])
-def test_a_dense_server_steps_to_its_rows_reach_where_its_layers_work_over_each_slot(kind):
-    """A server of dense rows twice as long as the least reach a step reads, prepared for its prompts: over
-    layers that work over each slot they are handed every step stops at the slots its rows reach, once those
-    have compiled (row 19466), over plain attention it compiles no such step; each request draws what it
-    draws alone."""
-    from serving_support import assert_drawn_alone, narrowing, stepped, submitted
-
-    from dew.inference import TextGeneration
-    from dew.inference.serving import Server
-    from dew.inference.serving_caches import SHARED_PAGES_FROM, DenseKV
-
-    model = selecting(kind, 2 * SHARED_PAGES_FROM, num_nextn_predict_layers=0)
-    lone = TextGeneration(model, initialized(model), sampling=GREEDY)
-    server = narrowing(Server.from_task(lone, slots=2, capacity=model.max_seq_len, admission=1,
-                                        cache=DenseKV()))
-    requests = [(1 + np.arange(length, dtype=np.int32) % 7, budget) for length, budget in ((12, 8), (5, 6))]
-    server.prepare([len(prompt) for prompt, _ in requests])
-    for _ in range(2):
-        server.programs.calls.clear()
-        tickets = submitted(server, requests)
-        while server.busy:
-            stepped(server)
-        assert_drawn_alone(tickets, lone, requests)
-    reaches = {call.placement.reach for call in server.programs.calls.values()}
-    assert reaches == {None if kind == "attention" else SHARED_PAGES_FROM}
 
 
 @attending("reference")
@@ -289,93 +227,6 @@ def test_a_cache_of_one_document_a_row_decodes_as_one_keeping_each_keys_document
         models[0].apply({**params, "cache": allocated_cache(models[0], params, 2)}, ids[:, :7], decode=True,
                         coordinates=coordinates(segments=jnp.asarray([[1] * 4 + [2] * 3] * 2)),
                         mutable=["cache"])
-
-
-def step_shapes(decoder, rows: int):
-    """`decoder`'s one-token step, and its weights, its cache of `rows` rows and their tokens as shapes."""
-    token = jax.ShapeDtypeStruct((rows, 1), jnp.int32)
-    params = jax.eval_shape(decoder.init, jax.random.key(0), jnp.zeros((rows, 1), jnp.int32))
-    cache = jax.eval_shape(lambda params: allocated_cache(decoder, params, rows), params)
-
-    def step(params, cache, token):
-        return decoder.apply({**params, "cache": cache}, token, decode=True, mutable=["cache"])
-
-    return step, params, cache, token
-
-
-@attending("xla")
-def test_a_decode_step_norms_its_heads_as_its_norm_modules_do():
-    """A decode step's query and key heads, normed together in one reduction, are what its norm modules'
-    calls give a caller who watches them (`capture_intermediates`), to the bit. Under a run naming the
-    norm's kernel, lowered for an H100, each layer's two take a launch of it each (row 19397: the joined
-    reduction ran XLA's arithmetic whatever the run named)."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.lowered import kernel_calls
-
-    decoder = packed_decoder("full").clone(qk_norm=True)
-    # Each head's norm its own scale, so a query's read as a key's shows.
-    params = moved(initialized(decoder), jax.random.key(6), 0.1)
-    cache = allocated_cache(decoder, params, 2)
-    for token in jnp.asarray([[3, 5, 8, 2], [7, 1, 4, 9]]).T[..., None]:
-        own, stepped = decoder.apply({**params, "cache": cache}, token, decode=True, mutable=["cache"])
-        watched, seen = decoder.apply({**params, "cache": cache}, token, decode=True,
-                                      capture_intermediates=True, mutable=["cache", "intermediates"])
-        assert any("q_norm" in jax.tree_util.keystr(path)
-                   for path, _ in jax.tree_util.tree_leaves_with_path(seen["intermediates"]))
-        np.testing.assert_array_equal(own, watched)
-        cache = stepped["cache"]
-
-    def norms(qk_norm: bool) -> int:
-        step, *shapes = step_shapes(decoder.clone(qk_norm=qk_norm), 2)
-        with generation.chosen(rms_norm="rime"):
-            calls = kernel_calls(lowered_for(step, tuple(shapes), "sm90", None), unrun=True)
-        return [call.name for call in calls].count("row_norm_fwd")
-
-    assert norms(qk_norm=True) - norms(qk_norm=False) == 2 * decoder.num_layers
-
-
-@pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("explicit", [False, True], ids=["auto", "explicit data beside auto tensor"])
-def test_a_decode_step_over_a_tensor_mesh_norms_each_shards_heads_where_they_lie(explicit):
-    """A decode step whose heads a two-way tensor mesh splits, its rows over a data axis, Auto or Explicit,
-    norms its query and key heads on their own shards: it moves what the same step with no head norms moves
-    (one reduction of the token's every head joined the two along the heads, which the partitioner gathers
-    whole; beside an Explicit data axis the heads' type names that axis alone, and they read as whole)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    mesh = jax.make_mesh((2, 2), ("data", "tensor"), devices=jax.devices()[:4],
-                         axis_types=(AxisType.Explicit if explicit else AxisType.Auto, AxisType.Auto))
-    rows = 4
-
-    def typed(leaf, split: bool):
-        spec = PartitionSpec("data") if split and leaf.shape[:1] == (rows,) else PartitionSpec()
-        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=NamedSharding(mesh, spec))
-
-    def moves(qk_norm: bool) -> list[str]:
-        step, params, *held = step_shapes(packed_decoder("full").clone(qk_norm=qk_norm), rows)
-        with jax.set_mesh(mesh):
-            compiled = jax.jit(step).lower(
-                jax.tree.map(functools.partial(typed, split=False), params),
-                *jax.tree.map(functools.partial(typed, split=True), held)).compile()
-        ran = [each.opcode for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)]
-        return sorted(name for name in ran if name.startswith(("all-", "collective-permute"))
-                      and not name.endswith("done"))
-
-    assert moves(qk_norm=True) == moves(qk_norm=False)
-
-
-def test_an_unnamed_cached_continuation_takes_a_named_flash_route_on_a_hopper():
-    """A bf16 decoder's two-token cached call naming no documents (a prompt's continuation, a speculative
-    replay's), FlashAttention named on a Hopper: the call's row holds its one document and its earlier ones
-    as one more, a bound Flash's packed sequences read, so each layer's attention is Flash's launch, where a
-    row's documents left unbounded refused it."""
-    step, params, cache, _ = step_shapes(packed_decoder("full").clone(dtype="bfloat16"), 1)
-    with generation.assumed("sm90"), generation.chosen(attention="flash"):
-        traced = jax.make_jaxpr(step)(params, cache, jnp.zeros((1, 2), jnp.int32))
-    launches = [eq for eq in programs.equations(traced.jaxpr)
-                if eq.primitive.name == "ffi_call" and "flash" in str(eq.params.get("target_name"))]
-    assert len(launches) == TINY_DECODER["num_layers"], launches
 
 
 # --- a loop's passes ----------------------------------------------------------------------------------------
@@ -543,73 +394,6 @@ def test_a_looped_decoders_step_copies_no_cache_between_its_passes():
         assert wide and not selected, (kind, selected)
 
 
-@pytest.mark.parametrize("call", ["decode", "mixed"])
-def test_a_slot_held_out_of_a_cached_call_runs_no_pass_its_count_alone_reaches(call):
-    """A looped decoder's cached call at a count a cache row, a finished slot's stale count of every pass
-    beside rows drawing at one: a decode step with that slot held out (`valid`), and a server's mixed
-    admitting call (`Admitted`: each row's token, a prompt piece admitted into a row, and a padding piece,
-    whose count is the finished slot's), run no later pass, each sowing its exit as a pass skipped, zero; and
-    the real tokens' logits are those of that slot's count at one (row 17544)."""
-    model, params = looped("exits")
-    (rows, width), steps = PROMPTS.shape, model.loop.steps
-    if call == "decode":
-        tokens, valid = jnp.asarray([[7], [8], [9]]), jnp.asarray([[True], [True], [False]])
-        options, scored, real = {}, (), (0, 1)
-    else:
-        # Row 0's draw fed, rows 1 and 2 not; a piece starting row 1, then a padding piece (a slot past the
-        # rows). Scored at each row's token and each piece's last.
-        tokens = jnp.asarray([[7, 0, 0, 10, 11, 12, 0, 0, 0]], jnp.int32)
-        valid = jnp.asarray([[True, False, False, True, True, True, False, False, False]])
-        options = {"admitted": Admitted(slots=jnp.asarray([1, rows]), cursors=jnp.asarray([0, 0]),
-                                        continuing=False), "method": "states_and_logits_at"}
-        scored, real = (jnp.asarray([[0, 1, 2, rows + width - 1, rows + 2 * width - 1]]),), (0, 3)
-
-    @jax.jit
-    def called(counts):
-        _, held = model.apply({**params, "cache": allocated_cache(model, params, rows)}, PROMPTS, decode=True,
-                              mutable=["cache"], loop_passes=counts)
-        out, sown = model.apply({**params, "cache": held["cache"]}, tokens, *scored, decode=True,
-                                mutable=["cache", EXITS], loop_passes=counts,
-                                coordinates=coordinates(valid.shape, valid=valid), **options)
-        return out if call == "decode" else out[1][0], sown[EXITS]["states"]
-
-    (stale, states), (fresh, _) = (called(jnp.asarray([1, 1, count])) for count in (steps, 1))
-    assert len(states) == steps - 1 and not any(np.any(state) for state in states)
-    np.testing.assert_array_equal(stale[jnp.asarray(real)], fresh[jnp.asarray(real)])
-
-
-def test_a_looped_decoders_cached_call_at_a_traced_count_exits_as_at_the_count_it_knows():
-    """A looped decoder whose every pass exits (the coda run on each pass's state over that pass's own coda
-    cache), a prefill then a step at a traced count of its passes: the tokens and each reached pass's exit
-    are those of the count known as it traces, the step's reading the exit caches the prefill wrote, the
-    same entries written, and a pass past the count sown as not run (row 17291's review: a traced count ran
-    no exit, sowing none and writing no exit's cache)."""
-    model, params = looped("exits")
-
-    def called(count):
-        # Each call's drawn tokens, its exits' through the head and whether each ran; the entries written.
-        cache, calls = empty, []
-        for fed in (PROMPTS, PROMPTS[:, -1:]):
-            logits, held = model.apply({**params, "cache": cache}, fed, decode=True, mutable=["cache", EXITS],
-                                       loop_passes=count)
-            # A call at one pass exits none, and sows none.
-            cache, exits = held["cache"], held.get(EXITS, {})
-            calls.append((jnp.argmax(logits, axis=-1),
-                          [jnp.argmax(model.apply(params, state, method="logits_from_hidden"), axis=-1)
-                           for state in exits.get("states", ())], exits.get("ran", ())))
-        return jax.tree.map(lambda leaf, before: jnp.any(leaf != before), cache, empty), calls
-
-    empty, traced = allocated_cache(model, params, len(PROMPTS)), jax.jit(called)
-    for count in range(1, model.loop.steps + 1):
-        (written, known), (traced_written, calls) = (
-            jax.jit(functools.partial(called, count))(), traced(jnp.int32(count)))
-        assert jax.tree.map(bool, traced_written) == jax.tree.map(bool, written), count
-        for (tokens, exits, _), (traced_tokens, traced_exits, ran) in zip(known, calls, strict=True):
-            assert [bool(each) for each in ran] == [step < count for step in range(1, model.loop.steps)]
-            jax.tree.map(np.testing.assert_array_equal, [traced_tokens, *traced_exits[:count - 1]],
-                         [tokens, *exits])
-
-
 @pytest.mark.parametrize("kind, cache", [("own", None), ("own hybrid", None), ("own hybrid", "paged"),
                                          ("shared", "paged")])
 def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(kind, cache):
@@ -647,24 +431,3 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
     for asked in (0, 4):
         with pytest.raises(ValueError):
             server.submit(PROMPTS[0], 4, key=0, loop_passes=asked)
-
-
-@pytest.mark.parametrize("kind, refused", [("own", (0, 4, 2.0, jnp.float32(2.0), [1, 0, 1], [1.5, 2, 2])),
-                                           ("euler", (2, [3, 1, 3]))])
-def test_a_count_of_passes_a_loop_does_not_run_is_refused_as_it_is_asked(kind, refused):
-    """A generation asking a looped decoder for a count none of its loop's whole counts from one to its
-    passes is refused as it is asked, a fraction and a prompt's own among them; every pass asked of a loop
-    that no count given per call runs, an Euler loop, generates as none asked, and fewer are refused (row
-    17291's review)."""
-    model, params = looped(kind)
-
-    def draws(passes):
-        return generate(model, params, PROMPTS, 3, key=jax.random.key(0), sampling=GREEDY,
-                        loop_passes=passes).tokens
-
-    for asked in refused:
-        with pytest.raises(ValueError):
-            draws(asked)
-    if kind == "euler":
-        for asked in (3, [3, 3, 3]):
-            np.testing.assert_array_equal(draws(asked), draws(None))

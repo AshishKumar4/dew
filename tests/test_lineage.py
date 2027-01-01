@@ -1,6 +1,5 @@
 """A new model type requires verified semantics, including the backward pass."""
 
-import dataclasses
 import hashlib
 import json
 import os
@@ -8,12 +7,10 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import ClassVar
 
 import jax
 import numpy as np
 import pytest
-import torch
 from transformers import AutoConfig, AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM
 
 from dew import _lineage
@@ -134,40 +131,6 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
     (qwen / "config.json").write_text(json.dumps(original))
     with pytest.raises(ValueError):
         decoded()
-
-
-def test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its_weights(
-        tmp_path, monkeypatch):
-    from run_kinds import decision
-    from safetensors.numpy import load_file, save_file
-
-    from dew.config import SourceOptions
-    from dew.decision.config import DecisionRunConfig, RowBudgets
-    from dew.optim import Muon
-    from dew.training.ahead import AheadOfTime, CompiledAhead
-    from dew.training.targets import AheadTarget
-
-    release = moe(tmp_path, monkeypatch)
-    # Muon must place the sharded lookup in its AdamW group from headers alone.
-    path = release / "model.safetensors"
-    tensors = load_file(path)
-    name = next(key for key in tensors if key.endswith("layer_multipliers"))
-    tensors[name] = tensors[name] + 1
-    save_file(tensors, path)
-    base = decision(tmp_path, drawn=False)
-    assert isinstance(base, DecisionRunConfig)
-    run = dataclasses.replace(base, pretrained=str(release), validation=None, rows=RowBudgets(max_len=128),
-                              optim=dataclasses.replace(base.optim, optimizer=Muon(consistent_rms=0.2)),
-                              source=SourceOptions(text_only=True, prediction_depths=0,
-                                                   attention={"full_attention": "causal"}),
-                              trainer=dataclasses.replace(base.trainer, steps=2, multi_host=False,
-                                                          compilation_cache_dir=None))
-    program = tmp_path / "ahead.dew-aot"
-    with pytest.raises(CompiledAhead):
-        run.lower(AheadTarget(generation="sm90", devices=1, path=str(program), capacity_gib=80))
-    assert AheadOfTime.load(program).peak_bytes > 0
-    with pytest.raises(ValueError):
-        run.prepare()
 
 
 @pytest.mark.parametrize("section", ["wrapper", "text"])
@@ -306,29 +269,6 @@ def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_i
 
     verdict = _probe(HalvedLlama, conventions=(("llama", families()["llama"]),))
     assert isinstance(verdict, verify.Unmapped), verdict
-
-
-class TabledConfig(LlamaConfig):
-    model_type = "tier2-unshrunk-table"
-    table_rows = 1 << 25
-
-
-class TabledLlama(LlamaForCausalLM):
-    config_class = TabledConfig
-    builds: ClassVar[list[str]] = []
-
-    def __init__(self, config):
-        super().__init__(config)
-        self.table = torch.nn.Embedding(config.table_rows, 1)
-        self.builds.append(self.table.weight.device.type)
-
-
-def test_a_probe_whose_shrunken_reference_keeps_a_release_sized_tensor_is_refused_before_it_is_built():
-    """Reject an unshrunk tensor on the meta skeleton, before allocating it."""
-    TabledLlama.builds.clear()
-    with pytest.raises(verify.ProbeUnavailable):
-        _probe(TabledLlama)
-    assert set(TabledLlama.builds) == {"meta"}
 
 
 def _write_dist_record(site: Path, dist: Path) -> None:

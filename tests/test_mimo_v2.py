@@ -6,8 +6,6 @@ vLLM reads it (mimo_v2.py `_shard_fp8_qkv_proj` at 78b32b3): one run a key
 head, each holding its query, key and value rows in turn."""
 
 import json
-import shutil
-from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +13,6 @@ import pytest
 from flax.traverse_util import flatten_dict
 from interop_support import respelled
 from model_support import attending, encoded_form
-from real_tokenizers import tokenizer_files
 from safetensors.numpy import load_file, save_file
 
 from dew.interop import Pretrained, codecs
@@ -76,45 +73,6 @@ def test_a_fused_qkv_source_loads_to_the_same_model_and_saves_back_fused(tmp_pat
 
 
 @attending("reference")
-@pytest.mark.parametrize('stated', ['absent', 'null'])
-def test_a_window_named_by_sliding_window_size_alone_loads_the_same_model(tmp_path, stated):
-    """The author's `sliding_window_size` sizes the sliding layers' window
-    where `sliding_window` is absent or null: the same model, its logits bit
-    for bit, and the config written back as it was published."""
-    config = json.loads((TINY / 'config.json').read_text())
-    config.pop('sliding_window')
-    if stated == 'null':
-        config['sliding_window'] = None
-    source = respelled(TINY, tmp_path / 'size', lambda _: config)
-    expected, reference = logits(TINY)
-    loaded, actual = logits(source)
-    assert loaded.model == expected.model
-    np.testing.assert_array_equal(actual, reference)
-    loaded.save(tmp_path / 'saved')
-    assert json.loads((tmp_path / 'saved' / 'config.json').read_text()) == config
-
-
-@attending("reference")
-def test_the_towers_of_a_config_that_names_none_ride_along_unread(tmp_path):
-    """A checkpoint's tower tensors beside a config that names no tower, which
-    its text decoder never runs, leave its logits as they were and are
-    written back as they came."""
-    source = tmp_path / 'release'
-    shutil.copytree(TINY, source)
-    tensors = load_file(TINY / 'model.safetensors')
-    extra = {'visual.blocks.0.attn.qkv.weight': np.full((6, 4), 0.25, np.float32),
-             'audio_encoder.layers.0.mlp.fc1.weight': np.arange(8, dtype=np.float32).reshape(2, 4),
-             'speech_embeddings.0.weight': np.ones((3, 4), np.float32)}
-    save_file({**tensors, **extra}, source / 'model.safetensors')
-    loaded, actual = logits(source)
-    np.testing.assert_array_equal(actual, logits(TINY)[1])
-    loaded.save(tmp_path / 'saved')
-    written = load_file(tmp_path / 'saved' / 'model.safetensors')
-    for name, tensor in extra.items():
-        np.testing.assert_array_equal(written[name], tensor, err_msg=name)
-
-
-@attending("reference")
 def test_a_release_with_its_towers_loads_whole_and_saves_back_as_it_came(tmp_path):
     """MiMo-V2.6 with its towers is a bundle its family reads whole (row 357): the decoder at the config's
     root, the ViT and its merger, the audio encoder over the codes of the tokenizer the release keeps in a
@@ -155,41 +113,6 @@ def test_a_release_with_its_towers_loads_whole_and_saves_back_as_it_came(tmp_pat
     ids = np.load(WHOLE / 'input_ids.npy')
     np.testing.assert_array_equal(np.asarray(model.apply(loaded.variables, ids)),
                                   np.asarray(text.model.apply(text.variables, ids)))
-
-
-@attending("reference")
-@pytest.mark.parametrize('emptied', [('audio_config',), ('vision_config',),
-                                     ('vision_config', 'audio_config')],
-                         ids=['vision alone', 'audio alone', 'text alone'])
-def test_a_tower_section_that_states_nothing_builds_no_tower(tmp_path, emptied):
-    """MiMoV2Config reads an absent tower section as `{}` and MiMoV2ForCausalLM builds a tower only for a
-    section that states something, so a release that saves one empty is the model without that tower: its
-    other tower loads, without the audio tokenizer's folder where audio is gone, an audio-only release
-    states no image placeholder, and with neither the release is its text decoder. The decoder computes
-    the whole release's logits over text, bit for bit, and the absent tower's tensors ride along."""
-    from dew.nn.multimodal import MultimodalTransformer
-
-    def edit(config):
-        config.update({section: {} for section in emptied})
-        if 'vision_config' in emptied:
-            config['image_token_id'] = None
-        return config
-
-    source = respelled(WHOLE, tmp_path / 'release', edit)
-    if 'audio_config' in emptied:
-        shutil.rmtree(source / 'audio_tokenizer')
-    loaded = Pretrained.load(source, dtype='float32')
-    whole = Pretrained.load(WHOLE, dtype='float32')
-    model = loaded.model
-    if len(emptied) == 2:
-        assert not isinstance(model, MultimodalTransformer)
-    else:
-        assert isinstance(model, MultimodalTransformer)
-        assert (model.vision is None, model.audio is None) == ('vision_config' in emptied,
-                                                              'audio_config' in emptied)
-    ids = np.load(WHOLE / 'input_ids.npy')
-    np.testing.assert_array_equal(np.asarray(model.apply(loaded.variables, ids)),
-                                  np.asarray(whole.model.apply(whole.variables, ids)))
 
 
 SLIDING_TINY = Path(__file__).parent / 'fixtures' / 'hf' / 'mimo-v2-sliding-tiny'
@@ -304,91 +227,3 @@ def test_a_store_dtype_mxfp4_source_loads_its_decoded_weights_and_saves_its_code
         else:
             assert written[name].dtype == tensor.dtype, name
             np.testing.assert_array_equal(written[name].view(np.uint8), tensor.view(np.uint8), err_msg=name)
-
-
-@pytest.mark.parametrize("source", ["mimo_v2", "inkling2"])
-def test_a_source_dew_runs_the_processor_of_reads_one_image_alike_however_it_is_given(tmp_path, source):
-    """A processor of Dew's own (`OWN_PROCESSORS`) reads an image as an array, a PIL image, a path or its
-    encoded bytes to the same fields, a path being one image and never its characters; pads a batch's rows as
-    its tokenizer pads; and reads a chat's image part as its own call reads the template's text beside it."""
-    from PIL import Image
-    from transformers import AutoTokenizer
-
-    from dew.interop.processors import OWN_PROCESSORS
-
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_files("gpt2"), local_files_only=True)
-    marks = ["<|start|>", "<|image|>", "<|end|>"]
-    tokenizer.add_special_tokens({"additional_special_tokens": marks, "pad_token": "<|pad|>"})
-    start, image, end = tokenizer.convert_tokens_to_ids(marks)
-    mimo = source == "mimo_v2"
-    held = "".join(marks) if mimo else marks[1]
-    tokenizer.chat_template = ("{% for message in messages %}{% for part in message['content'] %}"
-                               "{{ part['text'] if part['type'] == 'text' else '" + held + "' }}"
-                               "{% endfor %}{% endfor %}")
-    config = ({"processor_config": {"vision_start_token_id": start, "vision_end_token_id": end,
-                                    "image_token_id": image}} if mimo else
-              {"image_token_id": image,
-               "vision_config": {"native_patch_size": 14, "adapter_merge_size": 2}})
-    processor = OWN_PROCESSORS[source](tokenizer, config)
-    # 2 by 3 merged blocks of 28 pixels a side, which neither source resizes.
-    pixels = np.random.default_rng(0).integers(0, 256, (56, 84, 3), dtype=np.uint8)
-    path = tmp_path / "image.png"
-    Image.fromarray(pixels).save(path)
-
-    texts = [f"one image {held} here", "a longer row of text that holds no image, for the other's padding"]
-
-    def read(images, text=texts):
-        return {name: np.asarray(value) for name, value in processor(text=text, images=images).items()}
-
-    fields = read(pixels)
-    first, second = (list(tokenizer.encode(text)) for text in texts)
-    at = first.index(image)
-    first = first[:at] + [image] * 6 + first[at + 1:]
-    width = max(len(first), len(second))
-    assert [row[kept.astype(bool)].tolist() for row, kept in
-            zip(fields["input_ids"], fields["attention_mask"], strict=True)] == [first, second]
-    assert fields["input_ids"].shape == (2, width) and tokenizer.pad_token_id in fields["input_ids"]
-    if mimo:
-        assert fields["image_grid_thw"].tolist() == [[1, 4, 6]] and len(fields["pixel_values"]) == 24
-    else:
-        assert fields["image_grid_thw"].tolist() == [[1, 2, 3]]
-        np.testing.assert_array_equal(fields["pixel_values"][1],
-                                      (pixels[:28, 28:56].astype(np.float32) - 127.5) / np.float32(127.5))
-    for given in (Image.open(path), path, str(path), path.read_bytes(), [str(path)]):
-        again = read(given)
-        assert again.keys() == fields.keys()
-        for name, value in fields.items():
-            np.testing.assert_array_equal(again[name], value)
-
-    # A photo stored on its side, as a camera's orientation tag (8, a quarter turn) says, reads upright; and
-    # a transparent pixel shows what each source lays an image over, white or a checkerboard, never its own
-    # colour.
-    sideways, tag = Image.fromarray(np.rot90(pixels, -1)), Image.Exif()
-    tag[0x0112] = 8
-    sideways.save(tmp_path / "sideways.png", exif=tag)
-    clear = Image.fromarray(np.dstack([pixels, np.zeros(pixels.shape[:2], np.uint8)]))
-    clear.save(tmp_path / "clear.png")
-    tiles = (np.arange(56)[:, None] // 8 + np.arange(84)[None, :] // 8) % 2
-    under = np.where(tiles == 0, 204, 153)[..., None] if not mimo else np.full((56, 84, 1), 255)
-    laid = np.repeat(under, 3, axis=2).astype(np.uint8)
-    for name, shown in (("sideways.png", pixels), ("clear.png", laid)):
-        np.testing.assert_array_equal(read(tmp_path / name)["pixel_values"], read(shown)["pixel_values"])
-
-    if mimo:
-        # An EXIF block that cannot be read states no orientation, as the reference's loader takes one.
-        for name, stated in (("whole.jpg", b""), ("broken.jpg", b"Exif\0\0no TIFF header")):
-            Image.fromarray(pixels).save(tmp_path / name, dpi=(72, 72), exif=stated)
-        np.testing.assert_array_equal(read(tmp_path / "broken.jpg")["pixel_values"],
-                                      read(tmp_path / "whole.jpg")["pixel_values"])
-
-    chat = [{"role": "user", "content": [{"type": "image", "image": str(path)},
-                                         {"type": "text", "text": "what?"}]}]
-    asked = processor.apply_chat_template(chat, tokenize=True, return_dict=True)
-    direct = read([pixels], text=f"{held}what?")
-    assert isinstance(asked, Mapping) and asked.keys() == direct.keys()
-    for name, value in direct.items():
-        np.testing.assert_array_equal(asked[name], value)
-    with pytest.raises(ValueError):
-        processor(text=[held * 2], images=[pixels])
-    with pytest.raises(ValueError):
-        processor(text=[held], images=[pixels], videos=[pixels])

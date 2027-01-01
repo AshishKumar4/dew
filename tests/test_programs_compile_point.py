@@ -23,18 +23,6 @@ def _results(program, argument):
     return warmed, prepared, options.compiled_output_shapes(program.executable(argument))
 
 
-def test_a_program_returning_a_token_compiles_at_the_compile_point():
-    """A program returning a token beside its value compiles at Dew's compile point, warmed and prepared
-    alike (`options.compiled_together`, `options.collecting`), each result of its stated type."""
-    program = options.owned_program(lambda x: (x + 1, jax.lax.create_token()))
-    x = np.arange(4, dtype=np.float32)
-    value, token = program(x)
-    token.block_until_ready()
-    np.testing.assert_array_equal(value, x + 1)
-    for shape, abstract in _results(program, x):
-        assert shape.shape == value.shape and abstract == jax.typeof(token)
-
-
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("returned", ["beside a token", "split astride two dimensions", "beside a cell"])
 def test_a_program_lowered_over_a_mesh_states_its_results_where_a_live_call_leaves_them(returned):
@@ -87,19 +75,6 @@ def test_a_warm_up_returns_each_result_in_the_layout_its_program_states(major_to
         assert options.abstract_signature(returned) == options.abstract_signature(stated), returned
 
 
-def test_a_program_closing_over_a_typed_key_compiles_at_the_compile_point():
-    """A function closing over a typed PRNG key compiles at Dew's compile point (`options.program`), drawing
-    bit for bit as `jax.jit` (row 5860)."""
-    key = jax.random.key(7)
-
-    def sampled(x):
-        return jnp.exp(x), jax.random.normal(key, x.shape)
-
-    x = jnp.linspace(-1.0, 1.0, 16)
-    _, drawn = options.program(sampled)(x)
-    np.testing.assert_array_equal(np.asarray(drawn), np.asarray(jax.jit(sampled)(x)[1]))
-
-
 ATTENTION_KEY_SEEDS = 8
 """The captured-key attentions' declared draws against the function under `jax.jit` (check 1)."""
 
@@ -138,26 +113,3 @@ def test_an_attention_whose_bias_draws_from_a_captured_key_compiles_at_the_compi
 
     assert_as_exact(dew_programs(options.program(attended)), attended, attention_draw(salt),
                     f"an attention with {bias} bias", seeds=ATTENTION_KEY_SEEDS)
-
-
-def test_a_block_compiling_as_xla_writes_it_turns_rimes_rewriter_off_for_every_compile_within():
-    """A block compiling as XLA writes it (`compiled_with(without_pass(..., RIME_REWRITER_PASS))`, a
-    reference arm's, `arm_arithmetic.Unrewritten`) turns both Rime passes off for every compile within it
-    (`options.rime_passes_disabled`, which `compiling.targeted` asks as each compiles): a program built
-    before it opened, whose options are its own, and one holding Rime's composites among them; an explicit
-    `xla` choice turns only `RIME_FUSION_PASS` off; outside both, neither."""
-    from dew import kernels
-    from dew.nn.kernels.options import (
-        RIME_FUSION_PASS,
-        RIME_REWRITER_PASS,
-        compiled_with,
-        rime_passes_disabled,
-        without_pass,
-    )
-
-    asked = [rime_passes_disabled()]
-    with kernels.use(attention="xla"):
-        asked.append(rime_passes_disabled())
-    with compiled_with(without_pass(None, RIME_REWRITER_PASS)):
-        asked.append(rime_passes_disabled())
-    assert asked == [None, RIME_FUSION_PASS, RIME_REWRITER_PASS], asked

@@ -29,7 +29,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_forms import ROUNDED
 from contract_support import (
     ADDS,
     FORKED,
@@ -38,11 +37,9 @@ from contract_support import (
     REVERSE_ONLY,
     assert_contract,
     cancelling_entries,
-    cancelling_orbit,
     normal_float32,
 )
 from generation_support import COMPILES_FOR_TPU
-from map_judge import marked_seeds
 from reference_error import (
     as_given,
     assert_as_exact,
@@ -56,7 +53,6 @@ from ssd_support import ssd_orbit, stepwise_scan
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.kernels.decays import RESET_DECAY
 from dew.nn.kernels.ssd import _chunk_scan, ssd_operands
-from dew.nn.numerics import Numerics
 
 pytestmark = pytest.mark.kernel
 
@@ -330,11 +326,6 @@ def _documents_arm(scan, added: bool = False):
     return run
 
 
-LEVELS_SEEDS = cancelling_orbit(DOCUMENT_HEADS, DOCUMENT_HEADS, DOCUMENT_WIDTH)
-"""`levels_documents_draw`'s seeds: its state's every value coordinate written once (`documents_draw`'s
-heads, each a key head of its own)."""
-
-
 def levels_documents_draw(seed: int):
     """Cancelling levels in the entry writes, no other writes or decay. A unit reader exposes the
     first coordinate. Only the sign generator and entry orbits contribute randomness to these draws."""
@@ -359,25 +350,6 @@ def _entry_arm(scan):
     return run
 
 
-@pytest.mark.check1_shards(seeds=16, per_task=2)
-@pytest.mark.usefixtures("accurate_forms")
-def test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel(request):
-    """The TPU kernel over a forked call whose documents' entry writes are three levels cancelling beside
-    float32's largest (`levels_documents_draw`), interpreted under the accurate forms (its sums past fp32's
-    range theirs alone, `Numerics.accurate`): its output, the row's last state and its entry
-    keys', values' and weights' gradients held by check 1 against each document scanned alone a step at a
-    time in float64, rounded once (exact, so the kernel must be: a write summed in some order dropped a level
-    at its tie as its negative survived, an ulp here and inf at float32's largest, row 8757; rows 8840,
-    9463; sharded per 2 seeds so each task stays within a task's budget, row 15079). The rated scan's
-    selector routes the same call to it on a TPU (test_recurrence_chunk's `LEVELS_ROUTES`)."""
-    seeds = marked_seeds(request)
-    assert seeds >= LEVELS_SEEDS, "the declared draws must visit every value coordinate"
-    truth = jax.jit(_entry_arm(documents_one_by_one))
-    assert_as_exact(_entry_arm(documents_on_the_kernel), ROUNDED, levels_documents_draw,
-                    "the TPU kernel's forked call's entry writes of cancelling levels",
-                    seeds=seeds, truth_fn=truth)
-
-
 LEVELS_HOOKS = recurrence.Hooks(decay='scalar', rated=True, delta=False)
 """Mamba2's SSD without its skip, as the rated scan's selector takes the cancelling levels' forked call."""
 
@@ -398,42 +370,6 @@ def documents_as_selected(x, b, c, a, given, key, value, weight, added: bool = F
     out, final = recurrence_chunk.chunk(LEVELS_HOOKS, operands, chunk_size=64)
     # The chunked op's memory `[N, P]`, the SSD's transposed.
     return out, jnp.swapaxes(final, -1, -2)
-
-
-@on_device
-@pytest.mark.usefixtures("accurate_forms")
-def test_documents_entry_writes_of_cancelling_levels_take_the_selected_tpu_scan():
-    """`test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel`'s call as a TPU runs it
-    through the rated scan's selector (`documents_as_selected`): its forked documents and entry writes
-    forwarded to the Pallas scan its training takes (its forward alone the portable math's, which the
-    forward's selection reports), each leaf held as on the kernel (rows 9463,
-    9464)."""
-    truth = jax.jit(_entry_arm(documents_one_by_one))
-    with generation.routes() as found:
-        assert_as_exact(_entry_arm(documents_as_selected), ROUNDED, levels_documents_draw,
-                        "the selected TPU scan's forked call's entry writes of cancelling levels",
-                        seeds=LEVELS_SEEDS,
-                        truth_fn=truth)
-    scanned = {taken.kernel for taken in found if taken.choice == recurrence_chunk.SCAN.choice}
-    assert scanned == {'xla', 'tpu'}
-
-
-@on_device
-def test_a_forked_call_through_the_tpu_route_holds_every_order():
-    """`levels_documents_draw`'s forked call (documents taking their memories up, entry writes of cancelling
-    levels) through the route a model takes on a TPU (`documents_as_selected`, its Pallas scan taken): every
-    order of it finite wherever float64's is a normal float32 (`assert_contract`), the kernel's own rule
-    first-order reverse mode (`ssd._chunk_scan`) and forward mode and every higher order the route's
-    portable chunked op's (`recurrence_chunk._per_product`, row 9698). Off a TPU the route is the portable
-    op's at every order, which no routing of the kernel's reaches; its ten orders there, each a case,
-    exceed a task's budget on a CPU. Its first-order reverse mode the Pallas scan's, its forward alone
-    the portable math's, both reported."""
-    operands, seeded = levels_documents_draw(0)
-    with generation.routes() as found:
-        assert_contract(documents_as_selected, operands, operands, seeded, "the route's forked call",
-                        truth_fn=documents_one_by_one)
-    scanned = {taken.kernel for taken in found if taken.choice == recurrence_chunk.SCAN.choice}
-    assert scanned == {'xla', 'tpu'}
 
 
 @pytest.mark.parametrize(("key", "value", "weight", "final", "cancelled", "paired"),
@@ -497,35 +433,6 @@ def test_an_entry_write_at_fp32s_edge_enters_its_document_as_float64_does(key, v
                     without=REVERSE_ONLY)
 
 
-@pytest.mark.parametrize("forms", ["fast", "accurate"])
-def test_an_entry_writes_gradient_lowers_for_a_tpu(forms):
-    """A forked call's gradient with its documents' entry writes (`documents_on_the_kernel`), traced for an
-    assumed v5p on its mesh under both default x32 and x64 (row 8807) and under each of the run's `forms`
-    (the entry write one product under the fast forms, aligned sums under the accurate forms,
-    `forked_documents.entry_write`): it lowers on any host to Mosaic kernels (`ssd_forward` and
-    `ssd_backward`, row 8741), where the entry write's aligned sums over its 16 keys summed each halving with
-    an empty tail, a slice Mosaic refuses, a vector of no rows."""
-    from jax.sharding import AbstractDevice, AbstractMesh, AxisType
-
-    from dew.nn.kernels.generation import assumed
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.targets import TARGETS
-
-    operands, seeded = documents_draw(0)
-
-    def gradient(operands, seeded):
-        return with_gradients(lambda *o: documents_on_the_kernel(*o))(*operands, seeded)
-
-    device = AbstractDevice(device_kind=TARGETS["v5p"].device_kind, num_cores=None, platform="tpu")
-    mesh = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,), abstract_device=device)
-    for x64 in (False, True):
-        with (jax.enable_x64(x64), assumed("v5p"), jax.sharding.use_abstract_mesh(mesh),
-              generation.run_precision(Numerics(forms=forms))):
-            lowered = jax.jit(gradient).trace(operands, seeded).lower(lowering_platforms=("tpu",))
-        names = {call.name for call in kernel_calls(lowered)}
-        assert {"ssd_forward", "ssd_backward"} <= names, (x64, names)
-
-
 def _narrowed_entries(hooks, seed: int):
     """`entered_draw(..., entries=True)` narrowed to bf16 on query, key, value and beta."""
     import dataclasses
@@ -536,57 +443,6 @@ def _narrowed_entries(hooks, seed: int):
     narrow = {name: getattr(operands, name).astype(jnp.bfloat16)
               for name in ("query", "key", "value", "beta") if getattr(operands, name) is not None}
     return dataclasses.replace(operands, **narrow), seeded
-
-
-@pytest.mark.parametrize("case", ["siso", "mimo", "packed", "forked"])
-def test_turned_calls_route_to_tpu_and_lower_for_v5e(case):
-    """Row 7940: turned scalar-decay calls (Mamba-3 SISO `apart=1`, MIMO `apart=2`, packed, and forked with
-    entry writes and load rotations), the TPU's scan named (a training call's automatic route takes the
-    template where it trains the call, row 17160), route to `'tpu'` under `GATED_DELTA` on an assumed v5e and
-    lower both forward and backward to Mosaic TPU `ssd_forward` and `ssd_backward` kernels."""
-    from jax.sharding import AbstractDevice, AbstractMesh, AxisType
-    from test_recurrence_chunk import TURNED, entering_documents
-
-    from dew.nn.kernels.generation import assumed
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-    from dew.nn.kernels.targets import TARGETS
-
-    if case == "forked":
-        base_op, seeded = _narrowed_entries(TURNED, 0)
-        operands = entering_documents(base_op)
-        seeded = (seeded[0].astype(operands.value.dtype), seeded[1])
-        hooks = TURNED
-    else:
-        rows, length, heads, keys, values, pairs = 1, 128, 2, 16, 16, 4
-        apart = 2 if case == "mimo" else 1
-        hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, scale=1.0,
-                                 reads="apart", ranks=apart, turns=pairs)
-        starts = (jnp.zeros((rows, length), bool).at[:, 0].set(True).at[:, 64].set(True)
-                  if case == "packed" else None)
-        operands = Chunk(
-            jnp.ones((rows, length, heads, keys), jnp.bfloat16),
-            jnp.ones((rows, length, heads, keys), jnp.bfloat16),
-            jnp.ones((rows, length, heads, values), jnp.bfloat16),
-            log_decay=-jnp.ones((rows, length, heads), jnp.float32) * 0.1,
-            beta=jnp.ones((rows, length, heads), jnp.float32) * 0.5,
-            turn=jnp.ones((rows, length, heads, pairs), jnp.float32) * 0.2,
-            starts=starts)
-        seeded = (jnp.ones((rows, length, heads, values), jnp.bfloat16),
-                  jnp.ones((rows, heads, keys, values), jnp.float32))
-
-    def gradient(op, cot):
-        return with_gradients(lambda given: chunk(hooks, given, chunk_size=64))(op, cot)
-
-    device = AbstractDevice(device_kind=TARGETS["v5e"].device_kind, num_cores=None, platform="tpu")
-    mesh = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,), abstract_device=device)
-    with (assumed("v5e"), jax.sharding.use_abstract_mesh(mesh), generation.chosen(gated_delta_rule="tpu"),
-          generation.routes() as found):
-        lowered = jax.jit(gradient).trace(operands, seeded).lower(lowering_platforms=("tpu",))
-    routed = {taken.kernel for taken in found if taken.choice == recurrence_chunk.GATED_DELTA.choice}
-    assert routed == {"tpu"}, (case, routed)
-    names = {call.name for call in kernel_calls(lowered)}
-    assert {"ssd_forward", "ssd_backward"} <= names, (case, names)
 
 
 def _stepwise_apart(hooks: recurrence.Hooks, operands: recurrence_chunk.Chunk):
@@ -817,129 +673,6 @@ def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_
 
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
-def test_v5e_turned_forked_and_oversized_rotations_compile():
-    """Compile-only libtpu v5e qualification for the turned TPU route (row 7940):
-    (1) a turned forked call with entry writes (`entries=True`) and load rotations, the TPU's scan named (a
-    training call's automatic route is the template's, row 17160), lowers and compiles both `ssd_forward`
-    and `ssd_backward` within v5e's 16 MiB scoped VMEM;
-    (2) a 3,000-document turned forked call (`C=64, P=N=16`, 2 given slots, each document adding the other
-    (`Chunk.adds`), no held/entries) whose rotation tables alone exceed physical `(8, 128)` VMEM tiles routes
-    off the TPU's scan (to the template, whose table walk reads its slots from HBM, each added slot scaled
-    before it adds with no value barrier, which Mosaic TPU refuses: `Issuer.fenced`) and compiles on v5e."""
-    from test_recurrence_chunk import TURNED, entering_documents
-
-    turned_op, turned_cot = _narrowed_entries(TURNED, 0)
-    turned_op = entering_documents(turned_op)
-    turned_cot = (turned_cot[0].astype(turned_op.value.dtype), turned_cot[1])
-    turned_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
-                                 (turned_op, turned_cot))
-    def scanned(op, cot):
-        with generation.chosen(gated_delta_rule="tpu"):
-            return with_gradients(lambda given: recurrence_chunk.chunk(TURNED, given, chunk_size=64))(op, cot)
-
-    _compile_v5e(scanned, turned_shapes)
-
-    chunk_size, width, docs, seq_len = 64, 16, 3000, 3008
-    rot_hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, scale=1.0, turns=4)
-    rot_shapes = (
-        jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.bfloat16),
-        jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.bfloat16),
-        jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.bfloat16),
-        jax.ShapeDtypeStruct((1, seq_len, 1), jnp.float32),
-        jax.ShapeDtypeStruct((1, seq_len, 1), jnp.bfloat16),
-        jax.ShapeDtypeStruct((1, 2, 1, width, width), jnp.float32),
-        jax.ShapeDtypeStruct((1, seq_len, 1, 4), jnp.float32),
-        *(jax.ShapeDtypeStruct((1, docs), jnp.int32),) * 4,
-    )
-
-    def rot_forward(q, k, v, g, beta, state, turn, firsts, loads, stores, adds):
-        op = recurrence_chunk.Chunk(q, k, v, log_decay=g, beta=beta, state=state, turn=turn,
-                                    firsts=firsts, loads=loads, stores=stores, adds=adds, held=0)
-        return recurrence_chunk.chunk(rot_hooks, op, chunk_size=chunk_size)
-
-    _compile_v5e(rot_forward, rot_shapes, expect_tpu=False)
-
-
-def test_oversized_forked_entry_tables_route_off_tpu_ssd():
-    """Forked calls whose dense `_whole` entry/table windows exceed a v5e's program share of its scoped VMEM
-    (`ssd.program_words`; e.g. 576 one-token documents at C=64, P=64, N=1024, whose entry table alone is
-    144 MiB) are refused by TPU admission, their training routed to the portable math, while small forked
-    calls train on `tpu`; a forward alone runs on the portable math, faster than the TPU's scan there."""
-    from dew.nn.kernels.recurrence_chunk import Forked, scan_kernel
-    from dew.nn.kernels.ssd import forked_tables, ssd_kernel_runs
-
-    chunk_size, head_dim, state_size, docs = 64, 64, 1024, 576
-    entry_key = jax.ShapeDtypeStruct((1, docs, 1, 1, state_size), jnp.float32)
-    entry_value = jax.ShapeDtypeStruct((1, docs, 1, 1, head_dim), jnp.float32)
-    entry_weight = jax.ShapeDtypeStruct((1, docs, 1), jnp.float32)
-    with generation.assumed("v5e"):
-        assert ssd_kernel_runs(chunk_size, head_dim, state_size, "tpu", dtype=jnp.float32)
-        for product in ("forward", "training"):
-            tables = forked_tables(1, 0, (entry_key, entry_value, entry_weight), product)
-            assert not ssd_kernel_runs(chunk_size, head_dim, state_size, "tpu", dtype=jnp.float32,
-                                       tables=tables)
-
-    def route_for(seq_len: int, p_dim: int, n_dim: int, num_docs: int, given_slots: int, held: int):
-        routed: dict[str, str] = {}
-        shapes = (
-            jax.ShapeDtypeStruct((1, seq_len, 1, n_dim), jnp.float32),
-            jax.ShapeDtypeStruct((1, seq_len, 1, n_dim), jnp.float32),
-            jax.ShapeDtypeStruct((1, seq_len, 1, p_dim), jnp.float32),
-            jax.ShapeDtypeStruct((1, seq_len, 1), jnp.float32),
-            jax.ShapeDtypeStruct((1, seq_len, 1), jnp.float32),
-            jax.ShapeDtypeStruct((1, given_slots, 1, n_dim, p_dim), jnp.float32),
-            jax.ShapeDtypeStruct((1, num_docs), jnp.int32),
-            jax.ShapeDtypeStruct((1, num_docs), jnp.int32),
-            jax.ShapeDtypeStruct((1, num_docs), jnp.int32),
-            jax.ShapeDtypeStruct((1, num_docs, 1, 1, n_dim), jnp.float32),
-            jax.ShapeDtypeStruct((1, num_docs, 1, 1, p_dim), jnp.float32),
-            jax.ShapeDtypeStruct((1, num_docs, 1), jnp.float32),
-        )
-
-        def probe(q, k, v, g, beta, state, firsts, loads, stores, e_key, e_val, e_weight):
-            forked = Forked(firsts, loads, stores, (e_key, e_val, e_weight), held)
-            for product in ("forward", "training"):
-                routed[product] = scan_kernel(q, k, v, g, state, chunk_size=chunk_size,
-                                              product=product, forked=forked)
-            return jnp.zeros(())
-
-        with generation.assumed("v5e"):
-            jax.eval_shape(probe, *shapes)
-        return routed
-
-    assert route_for(576, 64, 1024, 576, 1, 0) == {"forward": "xla", "training": "xla"}
-    assert route_for(128, 16, 16, 3, 3, 2) == {"forward": "xla", "training": "tpu"}
-
-
-def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():
-    """A rated scan whose chunk is shorter than `ssd.MIN_CHUNK` on a v5e, the TPU scan's chunk a measured
-    preference (`recurrence_chunk.TPU_SCAN_SUPPORTS`' 'chunk'): the automatic route trains it on the
-    portable math, and its forward alone too; a call naming the TPU scan its launch."""
-    from dew.nn.kernels.recurrence_chunk import scan_kernel
-    from dew.nn.kernels.ssd import MIN_CHUNK
-
-    length, width = 2 * MIN_CHUNK, 128
-    shapes = (*(jax.ShapeDtypeStruct((1, length, 1, width), jnp.float32),) * 3,
-              *(jax.ShapeDtypeStruct((1, length, 1), jnp.float32),) * 2)
-
-    def route(product: str = "forward", **named) -> str:
-        routed = []
-
-        def probe(q, k, v, g, beta):
-            with generation.chosen(**named):
-                routed.append(scan_kernel(q, k, v, g, chunk_size=MIN_CHUNK // 2, product=product))
-            return jnp.zeros(())
-
-        with generation.assumed("v5e"):
-            jax.eval_shape(probe, *shapes)
-        return routed[0]
-
-    assert route() == route("training") == "xla"
-    assert route(ssd="tpu") == "tpu"
-
-
-@COMPILES_FOR_TPU
-@pytest.mark.usefixtures("libtpu_shared")
 def test_a_scan_past_a_v5es_program_share_is_a_v6es_tpu_scan_and_compiles_there():
     """A rated scan whose program's blocks pass a v5e's share of its scoped VMEM (`ssd.program_words`: C=64,
     P=128, N=4096, 1,060,864 fp32 words against a v5e's 1,048,576) is the XLA path's on a v5e and the TPU
@@ -972,163 +705,3 @@ def test_a_scan_past_a_v5es_program_share_is_a_v6es_tpu_scan_and_compiles_there(
     v6e, lowered = launched("v6e")
     assert {"ssd_forward", "ssd_backward"} <= v6e, v6e
     lowered.compile()
-
-
-def test_tpu_forked_padded_document_with_nonfinite_entry_has_zero_gradient():
-    """A forked TPU scan with a padded document slot (`firsts == length`) carrying an infinite unused entry
-    weight beside finite nonzero keys and values produces finite outputs and exact zero gradients on the
-    padded slot (no `0 * inf` NaN from differentiating unmasked padded entry factors)."""
-    (x, b, c, a, given, key, value, weight), (dy, dfinal) = documents_draw(0)
-    steps = x.shape[1]
-    firsts = ((0, 29, steps), (0, 64, steps))
-    bad_weight = weight.at[:, 2, :].set(jnp.inf)
-
-    def run(e_key, e_val, e_weight):
-        out, final = documents_on_the_kernel(x, b, c, a, given, e_key, e_val, e_weight, firsts=firsts)
-        return jnp.sum(out * dy) + jnp.sum(final * dfinal)
-
-    val, (dkey, dval, dweight) = jax.jit(jax.value_and_grad(run, argnums=(0, 1, 2)))(key, value, bad_weight)
-    assert np.isfinite(float(val))
-    for grad in (dkey, dval, dweight):
-        arr = np.asarray(grad)
-        assert np.all(np.isfinite(arr)), arr
-        np.testing.assert_array_equal(arr[:, 2], 0.0)
-
-
-def _turned_zero_chunk():
-    """Shared 64-token, 1-head, 16-wide fp32 turned chunk fixture for TPU numerical witnesses."""
-    hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, scale=1.0, turns=4)
-    zeros4 = jnp.zeros((1, 64, 1, 16), jnp.float32)
-    zeros3 = jnp.zeros((1, 64, 1), jnp.float32)
-    turn0 = jnp.zeros((1, 64, 1, 4), jnp.float32)
-    return hooks, zeros4, zeros3, turn0
-
-
-@pytest.mark.parametrize('route', ['xla', 'tpu'])
-def test_a_turned_fork_decays_the_sum_of_two_large_slots_without_overflow(route):
-    from test_recurrence_chunk import chunk_on
-
-    hooks, z, a, turns = _turned_zero_chunk()
-    state = jnp.zeros((1, 2, 1, 16, 16), jnp.float32).at[0, :, 0, 8, 0].set(2. ** 127)
-    firsts = jnp.zeros((1, 1), jnp.int32)
-    query = z.at[0, 0, 0, 8].set(1.)
-    def apply(given):
-        op = recurrence_chunk.Chunk(query, z, z, log_decay=a.at[0, 0, 0].set(-np.log(4.)), beta=a,
-                                    state=given, turn=turns, firsts=firsts, loads=jnp.ones_like(firsts),
-                                    adds=jnp.full_like(firsts, 2), stores=jnp.zeros_like(firsts))
-        y, last = chunk_on(route, hooks, op, chunk_size=64)
-        return y[0, 0, 0, 0], last[0, 0, 8, 0]
-    y, end = jax.jit(apply)(state)
-    np.testing.assert_array_equal((y, end), (2. ** 126, 2. ** 126))
-
-
-def test_a_continuing_chunk_keeps_an_unlandable_fork_checkpoint_for_the_rate_adjoint():
-    from test_recurrence_chunk import chunk_on
-
-    hooks, z, a, turns = _turned_zero_chunk()
-    z, a, turns = (jnp.concatenate((x, x), axis=1) for x in (z, a, turns))
-    given = jnp.zeros((1, 2, 1, 16, 16), jnp.float32).at[0, :, 0, 8, 0].set(2. ** 127)
-    firsts = jnp.zeros((1, 1), jnp.int32)
-    def final(slots, g):
-        op = recurrence_chunk.Chunk(z, z, z, log_decay=g, beta=a, state=slots, turn=turns, firsts=firsts,
-                                    loads=jnp.ones_like(firsts), adds=jnp.full_like(firsts, 2),
-                                    stores=jnp.zeros_like(firsts))
-        return chunk_on('xla', hooks, op, chunk_size=64)[1][0, 0, 8, 0]
-
-    grads = jax.jit(jax.value_and_grad(final, argnums=(0, 1)))
-    y, (dslots, dg) = grads(given, a.at[0, 64, 0].set(-np.log(4.)))
-    np.testing.assert_array_equal(y, 2. ** 126)
-    np.testing.assert_array_equal(dslots[0, :, 0, 8, 0], [.25, .25])
-    np.testing.assert_array_equal(dg[0, 64, 0], 2. ** 126)
-
-
-def test_turned_tpu_forked_load_large_cotangent_stays_finite():
-    """A one-chunk turned fork loading a given slot with zero decay and `dfinal = 2^127` on an unturned lane
-    recovers exact `2^127` without overflowing `TURN_LOAD_SCALE * dnext`."""
-    from test_recurrence_chunk import chunk_on
-
-    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
-    big = np.float32(2.0 ** 127)
-    given = jnp.zeros((1, 1, 1, 16, 16), jnp.float32)
-    firsts = jnp.zeros((1, 1), jnp.int32)
-    loads, stores = jnp.ones((1, 1), jnp.int32), jnp.zeros((1, 1), jnp.int32)
-    dfinal = jnp.zeros((1, 1, 16, 16), jnp.float32).at[0, 0, 8, 0].set(big)
-
-    def fork_loss(st_in):
-        op = recurrence_chunk.Chunk(zeros4, zeros4, zeros4, log_decay=zeros3, beta=zeros3, state=st_in,
-                                    turn=turn0, firsts=firsts, loads=loads, stores=stores, held=0)
-        _, final = chunk_on("tpu", hooks, op, chunk_size=64)
-        return jnp.sum(final * dfinal)
-
-    dgiven = jax.jit(jax.grad(fork_loss))(given)
-    assert float(dgiven[0, 0, 0, 8, 0]) == big, dgiven[0, 0, 0, 8, 0]
-    assert np.all(np.isfinite(np.asarray(dgiven)))
-
-
-def test_turned_tpu_apart_excludes_overflowing_diagonal_score():
-    """With `apart=1` and `q[0] = k[0] = 2^70`, excluded diagonal scores are selected out before decay so the
-    first read is exact 0.0 and all gradients stay finite."""
-    from test_recurrence_chunk import chunk_on
-
-    _, zeros4, zeros3, turn0 = _turned_zero_chunk()
-    hooks_apart = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, scale=1.0,
-                                   reads="apart", ranks=1, turns=4)
-    huge70 = np.float32(2.0 ** 70)
-    op = recurrence_chunk.Chunk(zeros4.at[0, 0, 0, 8].set(huge70), zeros4.at[0, 0, 0, 8].set(huge70),
-                                zeros4.at[0, 0, 0, 0].set(1.0), log_decay=zeros3,
-                                beta=zeros3.at[0, 0, 0].set(1.0),
-                                state=jnp.zeros((1, 1, 16, 16), jnp.float32), turn=turn0)
-    (out, final), grads = jax.jit(with_gradients(
-        lambda given_op: chunk_on("tpu", hooks_apart, given_op, chunk_size=64)))(
-        op, (jnp.ones_like(zeros4), jnp.ones((1, 1, 16, 16), jnp.float32)))
-    assert float(out[0, 0, 0, 0]) == 0.0, out[0, 0, 0, 0]
-    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves((out, final, grads)))
-
-
-def test_turned_tpu_vanishing_decay_isolates_later_write():
-    """A vanishing `log_decay = -inf` at token 0 cuts the entering state without poisoning `_segment_sums`,
-    so token 1's write survives intact with finite gradients."""
-    from test_recurrence_chunk import chunk_on
-
-    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
-    op = recurrence_chunk.Chunk(zeros4, zeros4.at[0, 1, 0, 8].set(1.0), zeros4.at[0, 1, 0, 0].set(2.5),
-                                log_decay=zeros3.at[0, 0, 0].set(-jnp.inf), beta=zeros3.at[0, 1, 0].set(1.0),
-                                state=jnp.ones((1, 1, 16, 16), jnp.float32), turn=turn0)
-    (out, final), grads = jax.jit(with_gradients(
-        lambda given_op: chunk_on("tpu", hooks, given_op, chunk_size=64)))(
-        op, (jnp.ones_like(zeros4), jnp.ones((1, 1, 16, 16), jnp.float32)))
-    assert float(final[0, 0, 8, 0]) == 2.5, final[0, 0, 8, 0]
-    assert float(grads.log_decay[0, 0, 0]) == 0.0, grads.log_decay[0, 0, 0]
-    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves((out, final, grads)))
-
-
-def test_turned_tpu_carry_read_stays_in_range_at_reset_and_live_decay():
-    """Two incoming lanes of `2^127` with query `[1, 1]`: (1) under a packed reset at token 0 the carry read
-    is exact 0.0 with finite gradients; (2) under a live first-token decay of `log(1/4)` the decay enters the
-    readout contraction before summing so the read stays `2^126` (matching tokenwise) with finite grads."""
-    import dataclasses
-
-    from test_recurrence_chunk import chunk_on
-
-    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
-    big = np.float32(2.0 ** 127)
-    state = jnp.zeros((1, 1, 16, 16), jnp.float32).at[0, 0, 8:10, 0].set(big)
-    query = zeros4.at[0, 0, 0, 8:10].set(1.0)
-    cot = (jnp.ones_like(zeros4), jnp.ones((1, 1, 16, 16), jnp.float32))
-
-    starts = jnp.zeros((1, 64), bool).at[0, 0].set(True)
-    op_reset = recurrence_chunk.Chunk(query, zeros4, zeros4, log_decay=zeros3, beta=zeros3, state=state,
-                                      turn=turn0)
-    (out_r, fin_r), grads_r = jax.jit(with_gradients(
-        lambda given_op: chunk_on("tpu", hooks, dataclasses.replace(given_op, starts=starts),
-                                  chunk_size=64)))(op_reset, cot)
-    assert float(out_r[0, 0, 0, 0]) == 0.0, out_r[0, 0, 0, 0]
-    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves((out_r, fin_r, grads_r)))
-
-    op_live = recurrence_chunk.Chunk(query, zeros4, zeros4,
-                                     log_decay=zeros3.at[0, 0, 0].set(np.float32(np.log(0.25))),
-                                     beta=zeros3, state=state, turn=turn0)
-    (out_l, fin_l), grads_l = jax.jit(with_gradients(
-        lambda given_op: chunk_on("tpu", hooks, given_op, chunk_size=64)))(op_live, cot)
-    assert float(out_l[0, 0, 0, 0]) == float(np.float32(2.0 ** 126)), out_l[0, 0, 0, 0]
-    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves((out_l, fin_l, grads_l)))

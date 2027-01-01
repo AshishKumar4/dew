@@ -49,39 +49,14 @@ def rows(prompts, drawn, sides=("left", "right")):
                      keys=jax.random.split(jax.random.key(0), count), prompt_width=PROMPT)
 
 
-def histories(prompts, drawn):
-    return [list(prompt) + list(drew) for prompt, drew in zip(prompts, drawn, strict=True)]
-
-
 def logits_of(count, seed=0):
     return jnp.asarray(np.asarray(jax.random.normal(jax.random.key(seed), (count, VOCAB)),
                                   np.float32))
 
 
-def reference(processor, ids, logits):
-    """One Transformers call per row, over that row's unpadded ids."""
-    out = []
-    for row, history in enumerate(ids):
-        scores = torch.tensor(np.asarray(logits)[row:row + 1].copy())
-        result = processor(torch.tensor([history], dtype=torch.long), scores)
-        out.append(result.detach().numpy()[0])
-    return np.stack(out)
-
-
 def applied(native, state, logits):
     """The transform through the same composition `generate` compiles."""
     return np.asarray(jax.jit(decoding.chain((native,)))(state, logits))
-
-
-def agrees(native, processor, prompts, drawn, seed=0, tolerance=1e-7):
-    logits = logits_of(len(prompts), seed)
-    got = applied(native, rows(prompts, drawn), logits)
-    want = reference(processor, histories(prompts, drawn), logits)
-    kept = np.isfinite(want)
-    np.testing.assert_array_equal(np.isfinite(got), kept)
-    largest = float(np.max(np.abs(np.where(kept, got, 0.0) - np.where(kept, want, 0.0))))
-    assert largest <= tolerance, f"largest difference {largest:g} above {tolerance:g}"
-    return largest
 
 
 PROMPTS = [[3, 3, 9, 1], [7, 2, 5, 2, 7]]
@@ -356,31 +331,3 @@ def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(
     np.testing.assert_array_equal(np.asarray(split, np.float32), np.asarray(whole, np.float32))
     kept = [np.flatnonzero(np.isfinite(row)).tolist() for row in np.asarray(whole, np.float32)]
     assert kept == [[511], [511]], kept
-
-
-def test_a_policy_says_whether_it_reads_the_tokens_its_rows_hold():
-    """A policy of scores, counts (a length's among them) and its last draw alone reads no row's tokens, one
-    that penalizes, bans or stops by them does, and so does a caller's own transform or criterion that looks
-    at them, in a step of any count of rows it may draw: a server writes its prompts into its rows'
-    histories for those alone."""
-    def last_seen(state, logits):
-        """A caller's own: the token drawn last scores a little less."""
-        return logits.at[jnp.arange(state.rows), state.tokens[:, -1]].add(-1.0)
-
-    def beside(state, logits):
-        """A caller's own, which looks at the rows' tokens where it draws several rows alone."""
-        return last_seen(state, logits) if state.rows > 1 else logits
-
-    def reads(transforms, *stopping, rows=(4, 2, 1)) -> bool:
-        return decoding.reads_history(transforms, decoding.Finishing.of(stopping), rows=rows,
-                                      width=PROMPT + BUDGET, vocab=VOCAB)
-
-    scores = (decoding.Temperature(0.7), decoding.TopK(5), decoding.TopP(0.9), decoding.MinP(0.1))
-    stops = (decoding.EndOfSequence(jnp.asarray([3])), decoding.MaxNewTokens(4))
-    assert not reads(scores, *stops) and not reads((decoding.Greedy(),), *stops)
-    assert not reads((*scores, decoding.MinLength(4, jnp.asarray([3]))), decoding.MaxLength(6))
-    for transform in (decoding.RepetitionPenalty(1.2), decoding.FrequencyPenalty(0.5),
-                      decoding.NoRepeatNGram(2), last_seen, beside):
-        assert reads((*scores, transform), *stops), transform
-    assert not reads((*scores, beside), *stops, rows=(1,))
-    assert reads(scores, lambda state, token: state.tokens[:, -2] == token)

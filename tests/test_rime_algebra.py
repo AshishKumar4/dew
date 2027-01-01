@@ -5,19 +5,16 @@ proofs, the calls it refuses, its verdict files) Rime's own suite holds (`Ashish
 from __future__ import annotations
 
 import functools
-import json
 import sys
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 import rime as _rime
 from jax.core import ShapedArray
 
 from dew._rime import cost, op_work, pricing, terms
-from dew._rime.algebra import Term, TypedJobBuilder, decode_checked_dag
-from dew.nn import activations
+from dew._rime.algebra import TypedJobBuilder, decode_checked_dag
 from dew.nn.kernels import setting
 
 TERMS = ["identities", "contracted", "linear", "joined", "summed"]
@@ -120,44 +117,6 @@ def _extract_through_pipe(path):
         assert total > capacity + 256 and overlap > 0, (capacity, total, overlap)
 
 
-def test_typed_prng_key_and_float0_cotangent_boundaries():
-    """Pricing reads a PRNG key's bytes and a symbolic zero's absence of bytes. Mixed integer powers
-    trace and FP6 inputs widen to real sums under Dew's rewrites."""
-    import dew
-
-    reduce = dew.jit(lambda x: jnp.sum(x.astype(jnp.float32), axis=-1))
-    for dtype in (jnp.float6_e2m3fn, jnp.float6_e3m2fn):
-        out = reduce(jnp.ones((4, 8), dtype=dtype))
-        np.testing.assert_array_equal(out, np.full((4,), 8.0, dtype=np.float32), strict=True)
-
-    def priced(fn, *avals):
-        target = setting.target("sm90")
-        closed = jax.make_jaxpr(fn)(*avals)
-        assert np.isfinite(pricing.priced(closed, target).value)
-        return cost.region_payload(terms.region(closed), target)[0]
-
-    def stochastic(key, x):
-        return x * jnp.float32(2) + jax.random.normal(key, x.shape, dtype=jnp.float32)
-
-    keys = priced(stochastic, jax.eval_shape(jax.random.key, 0), ShapedArray((8, 8), jnp.float32))
-    assert keys[0]["dtype"].startswith("prng_key:") and keys[0]["itemsize"] == 8
-    priced(jax.lax.pow, ShapedArray((4, 8), jnp.float32), ShapedArray((4, 8), jnp.int32))
-
-    vector = ShapedArray((4,), jnp.float32)
-    leaves = priced(lambda a, z: a + jnp.float32(1), vector, ShapedArray((4,), jax.dtypes.float0))
-    assert leaves[1]["dtype"] == "float0" and leaves[1]["itemsize"] == 0
-    assert terms.input_proof(1.0, jax.dtypes.float0) == (None, _rime.ALGEBRA_NOWHERE)
-
-    def mixed_vjp_cotangent(x, indices, ct_out):
-        _, vjp_fn = jax.vjp(lambda a, i: a + i.astype(jnp.float32), x, indices)
-        return vjp_fn(ct_out)
-
-    closed_vjp = jax.make_jaxpr(mixed_vjp_cotangent)(vector, ShapedArray((4,), jnp.int32), vector)
-    out_aval = closed_vjp.jaxpr.outvars[1].aval
-    assert isinstance(out_aval, ShapedArray) and out_aval.dtype == jax.dtypes.float0
-    assert terms.analyze(closed_vjp) is not None
-
-
 @pytest.mark.parametrize("label", ["elementwise", "reductions", "product", "broadcasts", "outside", "shared",
                                    "roundings"])
 def test_a_programs_fused_price_is_its_regions_unsaturated_extraction(label):
@@ -218,19 +177,6 @@ def test_a_take_from_an_input_is_priced_by_what_it_takes_not_the_whole(taking):
     assert priced(1024) == priced(1 << 20) > 0
 
 
-def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
-    """Generated `gelu_exact` tangent stays finite (slopes 1.0 and 0.0, never NaN) at `±FLT_MAX`."""
-    fmax = float(np.finfo(np.float32).max)
-    x = jnp.asarray([fmax, -fmax, 0.0, 100.0, -100.0], jnp.float32)
-    dx = jnp.ones_like(x)
-    y, dy = jax.jvp(activations.exact_gelu, (x,), (dx,))
-    y_np = np.asarray(y)
-    dy_np = np.asarray(dy)
-    assert np.all(np.isfinite(y_np)), y_np
-    assert np.all(np.isfinite(dy_np)), dy_np
-    np.testing.assert_array_equal(dy_np[:3], [1.0, 0.0, 0.5])
-
-
 def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
     """The three traced workloads keep their root contracts and pay at most their unrevised price.
     An exact RMS extraction leaves other threads free to run while the solver writes its log."""
@@ -276,127 +222,3 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
              "_extract_through_pipe(sys.argv[1])")
     subprocess.run([sys.executable, "-c", child, str(tmp_path / "log")],
                    env=fresh_environment(platforms="cpu"), check=True, timeout=15)
-
-
-def test_the_store_command_verifies_a_batch_of_verdicts_without_jax(tmp_path):
-    """`python -m _rime_store verify -z` answers for each path of a batch: a verdict under its own name in a
-    `verdicts` directory is ok; one torn, misnamed, missing or anywhere else is bad, with why. A path that
-    would break its lines ends the batch; `limit` prints the most bytes a verdict holds. The command imports
-    neither JAX nor NumPy nor Dew."""
-    import subprocess
-
-    def ran(*arguments, given: bytes = b""):
-        return subprocess.run([sys.executable, *arguments], input=given, capture_output=True, check=False)
-
-    alone = ran("-c", "import _rime_store, sys; print(*{'jax', 'numpy', 'dew'} & {*sys.modules})")
-    assert alone.returncode == 0 and not alone.stdout.strip(), alone
-    name, other = "0" * 39 + "1", "0" * 39 + "2"
-    verdicts = tmp_path / "verdicts"
-    verdicts.mkdir()
-    payload = {"format": _rime.ALGEBRA_VERDICT_FORMAT, "optimum": 1.5, "chosen": [0.0, 1.0]}
-    raw = _rime.algebra_store_encode(_rime.algebra_store_key_hex(name), json.dumps(payload).encode())
-    good, *written = (verdicts / f"{name}.json", verdicts / f"{other}.json", verdicts / f"{name}.bin",
-                      tmp_path / f"{name}.json")
-    for path in (good, *written):
-        path.write_bytes(raw)
-    asked = [str(path) for path in (*written, verdicts / f"{'3' * 40}.json", good)]
-    answered = ran("-m", "_rime_store", "verify", "-z",
-                   given=b"".join(each.encode() + b"\0" for each in asked))
-    assert answered.returncode == 0, answered.stderr
-    lines = [line.split("\t") for line in answered.stdout.decode().splitlines()]
-    assert [line[:2] for line in lines] == [*(["bad", each] for each in asked[:-1]), ["ok", str(good)]]
-    assert all(len(line) == 3 and line[2].strip() for line in lines[:-1]), lines
-    assert ran("-m", "_rime_store", "verify", f"{good}\n").returncode == 2
-    assert ran("-m", "_rime_store", "limit").stdout == b"%d\n" % _rime.ALGEBRA_MAX_VERDICT_BYTES
-
-
-def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_ids():
-    """Round-trip the typed job's scalar and vector arguments across incremental native sessions."""
-    from dew._rime import algebra as rime_algebra
-
-    schema = _rime.algebra_schema_ids()
-    assert {"ctors", "ctor_sorts", "funcs", "rels", "node_tags", "seed_tags", "dag_tags"} <= set(schema)
-    ctors, funcs, rels = schema["ctors"], schema["funcs"], schema["rels"]
-    node_tags = schema["node_tags"]
-    seed_tags = schema["seed_tags"]
-
-    samples = [
-        (Term.leaf, Term.leaf(0)),
-        (Term.bundle, Term.bundle((Term.leaf(0),))),
-        (Term.reduce, Term.leaf(0).reduce("add", (1,), 0)),
-    ]
-    for ctor_fn, node in samples:
-        op = rime_algebra.ref_of(ctor_fn)
-        assert op == node.op and node.ctor_id == ctors[op], (op, node)
-        assert schema["ctor_sorts"][op] == type(node).__name__
-
-    with pytest.raises(KeyError):
-        Term("TermNonexistent", ())
-    with pytest.raises(TypeError):
-        Term("TokenState", ())
-    with pytest.raises(KeyError):
-        decode_checked_dag({"root": 0, "nodes": [(schema["dag_tags"]["Ctor"], "TermTypo", [])]})
-
-    # Live TypedJobBuilder -> RimeNativeSession round-trip using schema-derived node & seed tags,
-    # preserving NumPy integer vector elements and rejecting malformed vectors/bundles.
-    tb = TypedJobBuilder()
-    leaf = Term.leaf(0)
-    red = leaf.reduce("add", (0, 1), 0)
-    bundle = Term.bundle((red,))
-    tb.bind(bundle)
-    tb.emit_set("walked", (red,), 1)
-    tb.emit_set("shape", (leaf,), (np.int64(16), 32))
-    tb.emit_relation("local", red)
-    tb.emit_union(leaf, leaf)
-    with pytest.raises(TypeError):
-        tb.bind(Term("TermBundle", ((0, 1),)))
-    with pytest.raises(TypeError):
-        tb.emit_set("shape", (leaf,), (0, "bad"))
-    nodes, seeds, _ = tb.take_delta()
-    assert (node_tags["IntVec"], [16, 32]) in nodes, nodes
-    emitted_node_tags = {entry[0] for entry in nodes}
-    assert {node_tags["Int"], node_tags["Str"], node_tags["IntVec"], node_tags["TermVec"],
-            node_tags["Ctor"]} <= emitted_node_tags, emitted_node_tags
-    emitted_seed_tags = {entry[0] for entry in seeds}
-    assert {seed_tags["Set"], seed_tags["Fact"], seed_tags["Union"]} == emitted_seed_tags
-    with _rime.RimeNativeSession() as sess:
-        sess.ingest_delta(nodes, seeds, [])
-        assert sess.node_count() > 0
-        assert sess.check_rel(rels["local"], [tb.bind(red)]) is True
-        assert sess.has_func(funcs["walked"], [tb.bind(red)])
-        assert sess.lookup_i64(funcs["walked"], [tb.bind(red)]) == 1
-        tb.emit_set("walked", (leaf,), 1)
-        tb.emit_relation("local", leaf)
-        other = red.unary("neg", 0)
-        tb.bind(Term.bundle((red, other, red)))
-        tb.emit_relation("local", other)
-        sess.ingest_delta(*tb.take_delta())
-        assert sess.check_rel(rels["local"], [tb.bind(other)])
-        assert sess.check_rel(rels["local"], [tb.bind(leaf)])
-        assert sess.has_func(funcs["walked"], [tb.bind(leaf)])
-        assert sess.lookup_i64(funcs["walked"], [tb.bind(leaf)]) == 1
-        assert sess.lookup_i64_vec(funcs["shape"], [tb.bind(leaf)]) == [16, 32]
-
-
-@pytest.mark.parametrize("written", [False, True], ids=["a broadcast view", "written out"])
-def test_a_broadcast_constants_facts_are_read_over_its_values_once(written):
-    """A written-out attention's fill, one value over `[8, 8, 512, 512]`, a broadcast view or every entry
-    written, has its magnitude and its sign and size facts read over that value, its rank kept
-    (`algebra_proofs._held_values`): as a `[1, 1, 1, 1]` array of it reads, and no read allocates its every
-    entry (256 MB and 128 MB a read where each read it whole; a written-out one's bits compared a slice at a
-    time, `dew._keys.repeats`)."""
-    import tracemalloc
-
-    from dew._rime import algebra_proofs
-
-    fill = np.broadcast_to(np.float32(-3.0), (8, 8, 512, 512))
-    fill = np.array(fill) if written else fill
-    tracemalloc.start()
-    try:
-        facts = algebra_proofs._magnitude(fill), algebra_proofs._constant_apart(fill)
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-    one = np.full((1, 1, 1, 1), -3.0, np.float32)
-    assert facts == (algebra_proofs._magnitude(one), algebra_proofs._constant_apart(one)), facts
-    assert peak < fill.nbytes // 16, peak

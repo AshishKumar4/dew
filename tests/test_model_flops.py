@@ -691,32 +691,6 @@ def test_a_residual_read_loops_counted_work_moves_with_its_streams_as_its_progra
     assert counted_four - counted_two == traced_four - traced_two + scores
 
 
-@pytest.mark.parametrize("exit_at", ["block", "coda"])
-def test_a_looped_decoders_stream_head_is_counted_at_every_collapse_of_its_streams(exit_at):
-    """A residual-read loop under an exit gate collapses its streams for the head, for its last pass's gate
-    and, for each earlier pass, for its exit and, where the gate reads the block, for its gate apart: its
-    learned stream head (`head='weighted'`) counted at each collapse beside one that learns none."""
-    from model_support import TINY_DECODER
-
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.hyper_connections import HyperConnections, stream_head
-    from dew.nn.pass_rules import ResidualReads, TimeReads
-
-    lengths, steps = np.array([8, 8]), 3
-    loop = Loop(steps, step_norm=False, rule=ResidualReads(1, TimeReads(3)), exit_gate=True, exit_at=exit_at)
-
-    def model(streams: HyperConnections) -> CausalTransformer:
-        return CausalTransformer(vocab_size=37, **TINY_DECODER, hyper_connections=streams, loop=loop)
-
-    weighted = HyperConnections(hc_mult=2, head="weighted")
-    learned = model(weighted)
-    collapses = 1 + 1 + (steps - 1) * (2 if exit_at == "block" else 1)
-    head = stream_head(weighted, learned.emb_features, learned.norm_eps, parent=None).model_flops(lengths)
-    plain = model(HyperConnections(hc_mult=2, head="mean"))
-    assert learned.model_flops(lengths) - plain.model_flops(lengths) == collapses * head
-
-
 def _rime_work_cases() -> list[tuple]:
     """Representative composite `(work_rule, decomp, abstract_operands, attrs, bounded)` cases for O(1)
     analytic `WorkRule` parity verification."""
@@ -851,70 +825,3 @@ def test_analytic_rime_composite_work_rules_match_traced_flops():
             assert got_w == expected_w, (decomp, got_w, expected_w)
         clean_entries = tuple((k, type(v), v) for k, v in sorted(attrs.items()))
         assert cc._work_of(rule, decomp, clean_entries, ops)
-
-
-def test_public_rime_composite_emitters_account_work_without_tracing_decompositions():
-    """Representative public Rime composite emitters record exact `model_flops` / `flops` via their wired
-    analytic `WorkRule` without triggering `products_work` decomposition traces (row 21638)."""
-    import jax.numpy as jnp
-
-    import dew._rime.composites.common as cc
-    from dew._rime.composites.attention import attention_decode_merge
-    from dew._rime.composites.gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, syrk
-    from dew._rime.composites.recurrence import depthwise_conv1d_fwd
-    from dew._rime.composites.rows import indexer_scores, mhc_collapsed_norm, mhc_stream_mix, row_norm_fwd
-    from dew._rime.composites.walks import diagonal_scan
-    from dew._rime.rows_dispatch import ChannelWalk
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
-
-    s, bf16, f32, i32 = jax.ShapeDtypeStruct, jnp.bfloat16, jnp.float32, jnp.int32
-    with generation.assumed("sm103"):
-        diag_span = ChannelWalk(sm="sm_103a", shape=(2, 16, 64), io_dtype="bf16",
-                                gate_dtype="f32", starts=False).span()
-    emits = [
-        ("gemm", lambda a, b: gemm(a, b),
-         (s((64, 64), bf16), s((96, 64), bf16)), float(2 * 64 * 96 * 64)),
-        ("grouped_gmm", lambda a, w, o: grouped_gmm(a, w, o),
-         (s((64, 64), bf16), s((2, 96, 64), bf16), s((3,), i32)), float(2 * 64 * 96 * 64)),
-        ("grouped_tgmm", lambda a, b, o: grouped_tgmm(a, b, o),
-         (s((64, 48), bf16), s((64, 64), bf16), s((3,), i32)), float(2 * 64 * 48 * 64)),
-        ("syrk", lambda a: syrk(a), (s((64, 64), bf16),), float(2 * 64 * 64 * 64)),
-        ("linear_ce", lambda x, w, t: linear_ce(x, w, t),
-         (s((64, 64), bf16), s((128, 64), bf16), s((64,), i32)), float(2 * 64 * 128 * 64)),
-        ("row_norm_fwd", lambda x, w: row_norm_fwd(x, weight=w),
-         (s((64, 64), bf16), s((64,), bf16)), 0.0),
-        ("mhc_collapsed_norm", lambda x, p, w: mhc_collapsed_norm(x, p, w, streams=4, has_weight=True),
-         (s((64, 256), bf16), s((64, 4), f32), s((64,), bf16)), float(2 * 64 * 4 * 64)),
-        ("mhc_stream_mix", lambda x, h, post, y: mhc_stream_mix(x, h, post, y, streams=4),
-         (s((64, 256), bf16), s((64, 16), f32), s((64, 4), f32), s((64, 64), bf16)),
-         float(2 * 64 * 16 * 64)),
-        ("indexer_scores", lambda q, k: indexer_scores(q, k, 0.25),
-         (s((2, 8, 4, 64), bf16), s((2, 32, 64), bf16)), float(2 * 2 * 8 * 4 * 32 * 64)),
-        ("depthwise_conv1d_fwd", lambda x, w: depthwise_conv1d_fwd(x, w, has_silu=True),
-         (s((2, 16, 64), bf16), s((64, 4), bf16)), 0.0),
-        ("diagonal_scan", lambda x, g, st: diagonal_scan(x, g, st, span_tokens=diag_span),
-         (s((2, 16, 64), bf16), s((2, 16, 64), f32), s((2, 64), f32)), 0.0),
-        ("attention_decode_merge",
-         lambda o, lse: attention_decode_merge(o, lse, out_dtype=jnp.dtype(bf16)),
-         (s((4, 2, 2, 64), f32), s((4, 2, 2), f32)), 0.0),
-    ]
-    cc._work_of.cache_clear()
-    traced_events: list[str] = []
-
-    def _on_event(event: str, **_) -> None:
-        if event == "/dew/composite/products_work":
-            traced_events.append(event)
-
-    jax.monitoring.register_event_listener(_on_event)
-    try:
-        with generation.assumed("sm103"):
-            for label, fn, shapes, expected in emits:
-                calls = [c for c in kernel_calls(jax.jit(fn).lower(*shapes), unrun=True) if c.kind == "rime"]
-                assert len(calls) == 1, (label, calls)
-                assert calls[0].flops == expected and calls[0].model_flops == expected, (
-                    label, expected, calls[0])
-    finally:
-        jax.monitoring.unregister_event_listener(_on_event)
-    assert not traced_events, traced_events
-

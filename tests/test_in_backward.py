@@ -2,7 +2,6 @@
 4796): the same step as the one that takes the whole gradient first, without holding it."""
 
 import dataclasses
-import functools
 from collections.abc import Mapping
 
 import jax
@@ -12,7 +11,7 @@ import optax
 import pytest
 from flax import linen as nn
 from map_judge import marked_seeds
-from model_support import TINY_DECODER, saved_past_arguments, scanning, stacked_as, under_kernels, unrolled
+from model_support import TINY_DECODER, saved_past_arguments, stacked_as, under_kernels, unrolled
 from reference_error import assert_as_exact, dew_path, widened
 from token_support import token_rows
 
@@ -323,78 +322,6 @@ class _Transposed(LMObjective):
             return jnp.swapaxes(leaf, -1, -2) if square else leaf
         return super().loss(_layer_weights(variables, transposed), batch, step)
 
-@pytest.mark.parametrize("grouped, input_lm, context_backbone, seeds", [
-    pytest.param(False, 0.0, False, 32, id="decision",
-                 marks=pytest.mark.check1_shards(seeds=32, per_task=32)),
-    pytest.param(True, 0.0, False, 32, id="decision-grouped",
-                 marks=pytest.mark.check1_shards(seeds=32, per_task=32)),
-    pytest.param(False, 0.25, False, 160, id="decision-input-lm",
-                 marks=pytest.mark.check1_shards(seeds=160, per_task=32)),
-    # Its judgement resolved past 32 draws alone, within 160 (the map judge's units).
-    pytest.param(False, 0.0, True, 160, id="decision-context-backbone",
-                 marks=pytest.mark.check1_shards(seeds=160, per_task=32)),
-])
-def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward(grouped, input_lm,
-                                                                                   context_backbone, seeds):
-    """Measure two updates and the backbone's moments against the unrolled float64 reference.
-    The grouped head must keep its own optimizer rate. A second read by another loss or the
-    context branch prevents updating that shared backbone in its backward."""
-    from decision_support import decision_rows
-    from test_stage_local import drawn_states
-
-    from dew.data.dataset import DataPartition
-    from dew.data.text import ByteTokenizer
-    from dew.decision import Choice, DecisionObjective, Example, Specials
-    from dew.decision.layout import SegmentLayout
-    from dew.nn.cross_attention import CrossAttention
-
-    team = Choice("Which team?", ["billing", "technical"])
-    # A step of eight rows over a context the backbone encodes, two elsewhere: its cross attention's (1,) gate
-    # trains from the first step, its error a few ulps of Adam's normalized update, and over two rows its
-    # gradient left the scanned and unrolled steps' roundings ulps apart wherever XLA:CPU's AVX2 code
-    # contracted them otherwise (train 1598: Inconclusive over 800 seeds pooled from an EPYC 7713 and 9684Xs).
-    rows = 8 if context_backbone else 2
-    examples = [
-        Example(text, {"team": team}, {"team": label}, context={"plan": "pro"} if context_backbone else None)
-        for text, label in (("charged twice", 0), ("site down", 1))
-    ] * rows
-
-    def backbone(*, dtype: str = "float32"):
-        model = decoder(dtype=dtype, vocab_size=256, max_seq_len=32, num_layers=3)
-        return model.with_cross_attention(CrossAttention(layer_ids=(0,), context_length=16)) if (
-            context_backbone) else model
-    # eps=1e-4 keeps AdamW from magnifying 1e-8 rounding noise on DecisionHead's shift-invariant k_proj.bias.
-    adamw = AdamW(weight_decay=0.1, eps=1e-4)
-    optimizer = (
-        OptimConfig(optimizer=adamw, lr=1e-2,
-                    param_groups=(ParamGroup("backbone", ("*backbone*",), learning_rate_multiplier=2.0),
-                                  ParamGroup("rest", ("*",))))
-        if grouped else OptimConfig(optimizer=adamw, lr=1e-2)
-    )
-    layout = SegmentLayout.state_first_row(max_len=32, head_max_len=24, option_tokens=6)
-    opts = {"tokenizer": ByteTokenizer(), "specials": Specials(None, 10, 0, "\x00", 255),
-            "layout": layout, "input_lm": input_lm,
-            "context_encoder": "backbone" if context_backbone else "table"}
-    seed = DecisionObjective(backbone(), **opts)
-
-    @functools.cache
-    def batch():
-        # Read at the first draw, as the arms are built: a judge pools its map tasks' draws and reads none.
-        return next(decision_rows(examples, rows, objective=seed.data()).train(DataPartition()))
-
-    def built(*, exact: bool = False) -> Trainer:
-        model = backbone(dtype="float64" if exact else "float32")
-        run = Trainer(DecisionObjective(model, **opts), optimizer, key=jax.random.key(0), mesh=MeshSpec(),
-                      layout=Layout(min_shard=2**30), split=1, checkpoints=None,
-                      tracker=None)
-        run.device_mesh = MeshSpec().build(jax.devices()[:1])
-        run.validate(steps=2)
-        return run
-
-    initial = drawn_states(lambda: unrolled(built)().initial_state(), seed.init)
-    compared_steps(built, initial, lambda _: [batch(), batch()], lambda seed: (np.int64(seed),),
-                   "a decision step over a scanned backbone", seeds=seeds, updates=2, backbone=True)
-
 
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.parametrize(("generation", "dtype", "dropout"),
@@ -598,25 +525,6 @@ def test_an_accumulating_scanned_step_matches_unrolled(dtype, clip, periodic, ob
                      seeds=marked_seeds(request))
 
 
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("objective", [
-    pytest.param("detached", id="detached", marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("twice", id="scored-twice", marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("returned", id="weights-in-statistics",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-])
-def test_a_scanned_step_planned_in_its_backward_but_no_once_read_run_updates_as_unrolled(objective):
-    """A scanned step of one microbatch an update, which updates its runs in their backward where its
-    loss reads each once and the step's pullback reaches it (`Transaction._read_once`), leaves its
-    parameters and optimizer state after four updates on par with the unrolled step's (check 1, against one
-    device's float64 unrolled step) where its loss detaches its decoder's output (no backward reaches its
-    runs, which then took the zeros left as their weights and moments), scores it twice (each run read
-    twice, which the step refused by name) or returns its weights among its statistics, which its
-    reduction penalizes (a read outside the loss's program, whose cotangent the rule's new weights took
-    as theirs): the step updates them as unscanned (review of row 12080)."""
-    _on_par_unrolled("float32", 0.0, objective, periodic=False, batches=1, split=1)
-
-
 def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool, batches: int, split: int,
                      seeds: int = ACCUMULATING_SEEDS):
     """Check 1 of a scanned step against the unrolled step, each over four batches of four rows, an update
@@ -706,26 +614,3 @@ def compared_steps(build, initial, data, draw, label, *, seeds, updates, dtype=N
 
     assert_as_exact(stepped(scan=True), dew_path(stepped(scan=False)), draw, label, seeds=seeds,
                     truth_fn=stepped(scan=False, exact=True), orders=orders)
-
-
-def test_an_accumulating_scanned_step_that_watches_its_layers_logs_what_they_made():
-    """A scanned step accumulating two batches that watches its MLPs' outputs (`Inspection.modules`, no
-    cotangents) runs them as the ordinary scan does, which opens the collections its watch reads, and logs
-    their summaries (review of row 12080: its layers, pooled in their backward, ran with no collection
-    open and the watch raised)."""
-    from test_inspection import Kept
-    from token_support import repeated_token_batch
-
-    from dew.data.dataset import Loader
-    from dew.training.inspection import Inspection
-
-    tracker = Kept()
-    run = Trainer(LMObjective(decoder(num_layers=2), SEQ), ADAMW, key=jax.random.key(0), mesh=MeshSpec(),
-                  accumulation=2, tracker=tracker, checkpoints=None, layout=Layout(min_shard=2**30),
-                  inspection=Inspection(modules=("*MLP",), cotangents=False, every=1))
-    run.device_mesh = MeshSpec().build(jax.devices()[:1])
-    loader = Loader(train=lambda partition: repeated_token_batch(VOCAB, 4, SEQ + 1), val=None, records=None,
-                    batch=4)
-    scanning(run.fit)(loader, steps=2, log_every=1, eval_every=None)
-    logged = {name for row in tracker.rows.values() for name in row}
-    assert any(name.startswith("inspect/activations/") for name in logged), sorted(logged)

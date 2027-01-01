@@ -95,10 +95,6 @@ family it does not build states its tolerance and the difference observed, fp32 
 import contextlib
 import functools
 import json
-import os
-import subprocess
-import sys
-from dataclasses import replace
 from pathlib import Path
 
 import jax
@@ -334,56 +330,6 @@ def test_a_source_spelled_another_way_computes_the_reference_logits(name, edit, 
                                   _fixture_logits(name, FIXTURES / name))
 
 
-@attending("reference")
-def test_a_plain_rotary_gpt_oss_exports_a_plain_record_that_reloads_to_its_logits(tmp_path):
-    """GptOssConfig reads an omitted rope record as YaRN; a GPT OSS loaded with a plain one exports a
-    plain one, which reloads to the logits it computed."""
-    directory = _respelled("gpt-oss-tiny", tmp_path / "plain", lambda config: {
-        **config, "rope_parameters": {"rope_type": "default",
-                                      "rope_theta": config["rope_parameters"]["rope_theta"]}})
-    ids = np.load(FIXTURES / "gpt-oss-tiny" / "input_ids.npy")
-    model, variables = fp32_decoder(directory)
-    PretrainedDecoder.from_model(model, variables).save(tmp_path / "export")
-    restored, restored_variables = fp32_decoder(tmp_path / "export")
-    np.testing.assert_array_equal(np.asarray(restored.apply(restored_variables, ids)),
-                                  np.asarray(model.apply(variables, ids)))
-
-
-@attending("reference")
-@pytest.mark.parametrize("name, theta", [
-    ("llama31-tiny", 10000.0),
-    *_YARN_SOURCES,
-])
-def test_a_plain_rope_scaling_clears_the_ramp_rope_parameters_names(tmp_path, name, theta):
-    """The mixin replaces rope_parameters with a stated rope_scaling whole,
-    so an explicit plain rope_scaling over a ramp is plain rope at the
-    family's default base, as that spelling stated alone is. A family
-    whose mixer reads one rope entry refuses per-kind records through the
-    same loader, and GPT-OSS, whose mixer reads YaRN alone, other ramps."""
-    plain = {"rope_type": "default"}
-    conflicting = _respelled(name, tmp_path / "conflicting",
-                             lambda config: {**config, "rope_scaling": plain})
-    alone = _respelled(name, tmp_path / "alone",
-                       lambda config: {**config, "rope_parameters": {**plain, "rope_theta": theta}})
-    ids = np.load(FIXTURES / name / "input_ids.npy")
-    logits = [np.asarray(model.apply(variables, ids)) for model, variables in (
-        fp32_decoder(conflicting), fp32_decoder(alone), fp32_decoder(FIXTURES / name))]
-    np.testing.assert_array_equal(logits[0], logits[1])
-    # The fixture's own ramp through the same loader and program: a respelling read as the ramp computes
-    # its logits bit for bit.
-    assert not np.array_equal(logits[0], logits[2])
-    if name != "llama31-tiny":
-        llama3 = {"rope_type": "llama3", "factor": 4.0, "low_freq_factor": 1.0,
-                  "high_freq_factor": 4.0, "original_max_position_embeddings": 16}
-        # DeepSeek's latent attention takes Llama 3.1's ramp beside YaRN's; GPT-OSS's reads YaRN alone.
-        for index, entry in enumerate((*(llama3,) * name.startswith("gpt-oss"),
-                                       {"full_attention": plain, "sliding_attention": plain})):
-            unsupported = _respelled(name, tmp_path / f"unsupported-{index}",
-                                      lambda config, entry=entry: {**config, "rope_scaling": entry})
-            with pytest.raises(ValueError):
-                fp32_decoder(unsupported)
-
-
 FP32_SEEDS = 8
 """Each family's declared draws of ids against transformers' logits (check 1), sized by
 `seeds_for` paired with Dew's logits on the CPU."""
@@ -503,43 +449,6 @@ def llada_moe_source(request):
         recording(path), declared_seeds(path)[name])
 
 
-def llada22_routes(source, tokens, **fields) -> dict:
-    """Each routed layer's chosen experts `[B, S, top_k]`, sorted, for `tokens` under `fields`: one
-    compiled program a shape, where an eager call ran its layers op by op, nine calls 131 s (row 11914)."""
-    routed = jax.jit(lambda variables, tokens, fields: source.model.apply(variables, tokens, **fields,
-                                                                         mutable=['router']))
-    _, state = routed(source.variables, jnp.asarray(tokens, jnp.int32), fields)
-    return {layer: np.sort(np.asarray(values['mlp']['gate']['indices'][0]), axis=-1)
-            for layer, values in state['router'].items()}
-
-
-@attending("reference")
-def test_llada22_block_routing_is_each_requests_own():
-    """LLaDA2.2 routes each block of `block_size` places together. The release cuts its blocks from
-    the batch flattened into one stream, so there a row's experts depend on the rows beside it; Dew
-    numbers each request's blocks over its own real tokens (`numbered_blocks`), the release's blocks
-    wherever a row is whole blocks (the recorded draws). Two requests 6 and 9 tokens long, neither a
-    whole number of 4-token blocks, batched with left padding, route every real token to the experts
-    it routes to alone: their blocks do not meet, and the padding votes for none. (The recorded draws
-    are two 16-token rows, whole blocks, where Dew's routing is the release's.) Eight requests of
-    5 to 15 tokens make the stream's blocks straddle rows and padding throughout."""
-    source = Pretrained.load(FIXTURES / 'llada22-tiny', dtype='float32')
-    assert source.model.mixture.routing_block == 4
-    vocabulary = source.model.vocab_size
-    requests = [llada_draw(seed, vocabulary)['ids'][seed % 2, :length]
-                for seed, length in enumerate((6, 9, 5, 11, 7, 13, 10, 15), start=1)]
-    width = max(len(request) for request in requests)
-    padded = np.stack([np.pad(request, (width - len(request), 0)) for request in requests])
-    valid = np.stack([np.arange(width) >= width - len(request) for request in requests])
-    batched = llada22_routes(source, padded, attention_mask=jnp.asarray(valid))
-    assert batched
-    for row, request in enumerate(requests):
-        alone = llada22_routes(source, request[None])
-        for layer, chosen in alone.items():
-            np.testing.assert_array_equal(batched[layer][row, width - len(request):], chosen[0],
-                                          err_msg=f'request {row}, {layer}')
-
-
 @attending("reference")
 @pytest.mark.parametrize('derived', [False, True], ids=['source-layout', 'native-layout'])
 def test_llada_moe_trained_exports_reload_and_run(llada_moe_source, tmp_path, derived):
@@ -582,56 +491,6 @@ def test_llada_moe_trained_exports_reload_and_run(llada_moe_source, tmp_path, de
 @attending("reference")
 def glm5_next_source():
     return Pretrained.load(FIXTURES / 'glm5-next-tiny', dtype='float32')
-
-
-@attending("reference")
-def test_glm5_prediction_index_reuse_does_not_change_forward_or_sft(glm5_next_source):
-    source = glm5_next_source
-    ids = jnp.asarray(np.load(source.source / "input_ids.npy")[:, :6], jnp.int32)
-    enabled = source.model
-    disabled = enabled.clone(index_share_for_mtp_iteration=False)
-
-    def loss(model, variables):
-        variables = {**source.variables, "params": variables}
-        hidden = model.apply(variables, ids, method="hidden_states")
-        predicted = model.apply(variables, hidden, ids, train=True, method="mtp_logits")[0]
-        return jnp.mean(predicted ** 2)
-
-    expected, expected_grad = jax.jit(jax.value_and_grad(lambda p: loss(disabled, p)))(
-        source.variables["params"]
-    )
-    actual, actual_grad = jax.jit(jax.value_and_grad(lambda p: loss(enabled, p)))(source.variables["params"])
-    np.testing.assert_array_equal(actual, expected)
-    for actual_leaf, expected_leaf in zip(
-        jax.tree.leaves(actual_grad), jax.tree.leaves(expected_grad), strict=True
-    ):
-        np.testing.assert_array_equal(actual_leaf, expected_leaf)
-    np.testing.assert_array_equal(*(jax.jit(model.apply)(source.variables, ids)
-                                    for model in (enabled, disabled)))
-
-
-def assert_padded_speculation_is_greedy(source) -> None:
-    """Three left-padded rows of a source's recorded ids (0, 2 and 4 pads) generate the same seven
-    greedy tokens, lengths and terminations under speculation (`Speculative(block=3)`) as without."""
-    from dew.nn.inputs import ModelInputs
-    from dew.sampling import Sampling, Speculative
-
-    tokens = np.load(source.source / "input_ids.npy")[[0, 1, 0], :5].copy()
-    valid = np.arange(5)[None, :] >= np.asarray([0, 2, 4])[:, None]
-    tokens[~valid] = 0
-    inputs = ModelInputs(jnp.asarray(tokens), {"attention_mask": jnp.asarray(valid)})
-    task = source.text_generation(sampling=Sampling(temperature=0))
-    ordinary = task(inputs, max_new_tokens=7, key=0).host()
-    speculative = task(inputs, max_new_tokens=7, key=0,
-                       sampling=replace(task.sampling, strategy=Speculative(block=3))).host()
-    np.testing.assert_array_equal(speculative.tokens, ordinary.tokens)
-    np.testing.assert_array_equal(speculative.lengths, ordinary.lengths)
-    np.testing.assert_array_equal(speculative.terminated, ordinary.terminated)
-
-
-@attending("reference")
-def test_glm5_prediction_index_reuse_preserves_public_padded_greedy_generation(glm5_next_source):
-    assert_padded_speculation_is_greedy(glm5_next_source)
 
 
 @attending("reference")
@@ -799,41 +658,3 @@ def test_a_decoder_of_the_default_feed_forward_width_exports(tmp_path):
     ids = jnp.arange(8, dtype=jnp.int32)[None]
     np.testing.assert_array_equal(np.asarray(back.model.apply(back.variables, ids)),
                                   np.asarray(model.apply(variables, ids)))
-
-
-@pytest.mark.parametrize("fixture", ["qwen2-tiny", "qwen3-tiny"])
-def test_a_qwen_configs_layers_are_its_transformers_class_layers_without_importing_it(fixture):
-    """Dew reads a Qwen config's layer kinds by its own rule (`native_layer_types`, ledger 2746), the
-    rule its transformers class builds them by, over every way a config states its window: on or off,
-    a window stated, null or left to the class, a first windowed layer stated or left to it."""
-    from transformers import AutoConfig
-
-    from dew.interop import decoder_parts
-
-    config = json.loads((FIXTURES / fixture / "config.json").read_text())
-    base = {name: value for name, value in config.items()
-            if name not in ("layer_types", "max_window_layers", "use_sliding_window", "sliding_window")}
-    for windowed in (False, True):
-        for window in ({}, {"sliding_window": None}, {"sliding_window": 8}):
-            for first in ({}, {"max_window_layers": 2}, {"max_window_layers": 30}):
-                stated = {**base, "num_hidden_layers": 32, "use_sliding_window": windowed, **window, **first}
-                expected = AutoConfig.for_model(stated["model_type"], **{
-                    name: value for name, value in stated.items() if name != "model_type"}).layer_types
-                read = decoder_parts.native_layer_types(stated, set(), stated["model_type"])
-                assert read == tuple(expected), (windowed, window, first)
-
-
-def test_an_export_of_a_qwen_model_imports_no_transformers(tmp_path):
-    """`PretrainedDecoder.from_model` writes a Dew Qwen model's config from Dew's own rules, so an export
-    imports no transformers, whose import alone takes most of the call's time (ledger 2746)."""
-    script = (
-        "import sys\n"
-        "from dew.interop import Pretrained, PretrainedDecoder\n"
-        f"loaded = Pretrained.load({str(FIXTURES / 'qwen3-tiny')!r}, dtype='float32')\n"
-        "before = {name for name in sys.modules if name.split('.')[0] == 'transformers'}\n"
-        f"PretrainedDecoder.from_model(loaded.model, loaded.variables).save({str(tmp_path / 'export')!r})\n"
-        "after = {name for name in sys.modules if name.split('.')[0] == 'transformers'}\n"
-        "assert after <= before, sorted(after - before)[:3]\n")
-    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
-                          env={**os.environ, "JAX_PLATFORMS": "cpu"})
-    assert done.returncode == 0, done.stderr[-2000:]

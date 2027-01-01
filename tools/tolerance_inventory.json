@@ -37,10 +37,6 @@
    "comparisons": 1,
    "lane": "Training"
   },
-  "tests/test_decoding_components.py": {
-   "comparisons": 1,
-   "lane": "Training"
-  },
   "tests/test_device_image_augmentation.py": {
    "comparisons": 4,
    "lane": "Training"

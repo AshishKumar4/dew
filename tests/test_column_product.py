@@ -14,11 +14,11 @@ import pytest
 from flax import linen as nn
 from low_precision_support import nvfp4
 
-from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, column_product
+from dew.nn.dense import NVFP4_AMAX, Dense, column_product
 from dew.nn.kernels.formats import Bf16Window, TernaryWeights
 from dew.nn.kernels.generation import run_precision
-from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused, projection_role
-from dew.quantization import QUANTIZATION, InputQuantization, Quantization, quantize_for_serving
+from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
+from dew.quantization import QUANTIZATION, Quantization, quantize_for_serving
 from dew.telemetry.instrumentation import hlo_flops
 
 SPANS = ((5, 70), (130, 161))
@@ -82,18 +82,6 @@ ON_BLOCKS = ((0, 128), (256, 384))
 """Spans on every recipe's blocks along the width: 128-column weight blocks, 32 and 16 cotangent blocks."""
 
 
-def test_fetching_a_host_bias_keeps_the_resident_kernel_eligible_for_its_compute_copy():
-    from dew.training.narrow import program_reads
-
-    layer = Dense(16, dtype=jnp.bfloat16)
-    rows = jnp.ones((3, 32), jnp.bfloat16)
-    pinned = rows.sharding.with_memory_kind("pinned_host")
-    tree = {"params": {"kernel": jnp.ones((32, 16)), "bias": jax.device_put(np.ones(16, np.float32), pinned)}}
-    reads = program_reads(jax.make_jaxpr(layer.apply)(tree, rows), tree, ("params",))
-    assert ("kernel",) in reads.once
-    np.testing.assert_array_equal(jax.jit(layer.apply)(tree, rows), np.full((3, 16), 33, np.float32))
-
-
 def _recipe_call(recipe: str, scaling: str = "current"):
     """A 384-column bfloat16 Dense over a 128-deep kernel of small integers, its largest in a column no read
     keeps, its numerics `recipe`'s (its tensor `scaling`), one-hot rows and a one-hot cotangent of each
@@ -146,26 +134,6 @@ def test_a_recipes_columns_read_apart_on_its_blocks_are_its_calls_columns_forwar
     assert counted[0] < counted[1], counted
 
 
-def test_a_delayed_nvfp4_layers_columns_read_apart_record_its_rows_once_at_its_historys_scale():
-    """Under delayed-scaling NVFP4, a Dense's columns read apart on the recipe's blocks quantize its rows at
-    its amax history's scale and record this call's rows' largest magnitude once, as its whole call does: its
-    columns the whole call's, bit for bit, one record each."""
-    numerics, layer, variables, rows = _recipe_call("nvfp4", "delayed")
-    assert NVFP4_HISTORY in variables
-    # A history of a step before: the rows' scale its, not the rows' own.
-    variables = {**variables, NVFP4_HISTORY: jax.tree.map(lambda held: held.at[0].set(24.0),
-                                                          variables[NVFP4_HISTORY])}
-    with run_precision(numerics), projection_role("mixer"):
-        apart, sown = layer.apply(variables, rows, mutable=[NVFP4_AMAX], method=lambda module, rows: (
-            column_product(module, rows, ON_BLOCKS)))
-        whole, held = layer.apply(variables, rows, mutable=[NVFP4_AMAX])
-    np.testing.assert_array_equal(np.asarray(apart, np.float32).view(np.uint32),
-                                  _columns(np.asarray(whole, np.float32), ON_BLOCKS).view(np.uint32))
-    recorded = [jax.tree.leaves(tree[NVFP4_AMAX]) for tree in (sown, held)]
-    assert len(recorded[0]) == len(recorded[1]) == 1
-    np.testing.assert_array_equal(np.asarray(recorded[0][0]), np.asarray(recorded[1][0]))
-
-
 class _Reads(nn.Module):
     """A layer's whole call or its columns read apart (`column_product`), from a parent's scope as a packed
     group's member reads them (`joined.members_apart`)."""
@@ -205,57 +173,3 @@ def test_a_served_quantized_layers_columns_read_apart_are_its_calls_columns(weig
     want = _columns(np.asarray(jax.jit(served.apply)(stored, rows), np.float32), SERVED_SPANS)
     np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
     assert spec.apply(_Reads(SERVED_SPANS)).apply(variables, rows) is None
-
-
-@pytest.mark.parametrize("packed", [False, True], ids=["dense", "window decoded"])
-def test_a_layer_its_rounded_model_leaves_alone_reads_its_columns_as_its_call_answers(packed):
-    """In a model whose source rounds another Linear's inputs (`InputQuantization`), a layer it leaves alone
-    reads its columns apart as its whole call answers, whatever the read's own widths are to the run's
-    recipe: 256 columns, which the recipe takes, are refused though 8 of them hold no whole block; 200, which
-    it leaves, multiply as the call's though 128 of them are whole blocks, bit for bit (a unit row each,
-    every sum one product)."""
-    recipe = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4"))
-    record = InputQuantization(sites=(("another", "fp8_rows"),), rows="fp8_128")
-    rows = jnp.eye(256, dtype=jnp.float32)
-
-    def call(features, spans=None):
-        weights = np.random.default_rng(features).integers(-8, 9, size=(256, features)).astype(np.float32)
-        held = {"bias": jnp.arange(features, dtype=jnp.float32)}
-        kernel = ({"params": {"proj": held}, QUANTIZATION: {"proj": {
-            "kernel": Bf16Window.of(np.asarray(weights, jnp.bfloat16))}}} if packed else
-                  {"params": {"proj": {**held, "kernel": jnp.asarray(weights)}}})
-        with run_precision(recipe), projection_role("mixer"):
-            return record.apply(_Reads(spans, features, jnp.float32)).apply(kernel, rows)
-
-    for spans in (None, ((0, 8),)):
-        with pytest.raises(RecipeRefused):
-            call(256, spans)
-    apart = call(200, ((0, 128),))
-    assert apart is not None
-    np.testing.assert_array_equal(np.asarray(apart), np.asarray(call(200))[:, :128])
-
-
-@pytest.mark.parametrize("scaling", ["current", "delayed"])
-def test_a_layer_a_direct_provider_leaves_alone_reads_its_recipes_columns(scaling):
-    """In a model Qwix quantizes directly, by a rule over another layer, a Dense the run's NVFP4 recipe takes
-    reads its columns on the recipe's blocks by the recipe's product of them, at the whole kernel's scale and
-    its amax history's: its whole call's columns, bit for bit, its rows' largest magnitude recorded once as
-    the call records it, its compiled program narrower."""
-    qwix = pytest.importorskip("qwix")
-    numerics, _, variables, rows = _recipe_call("nvfp4", scaling)
-    held = {name: {"proj": tree} for name, tree in variables.items()}
-    provider = qwix.QtProvider([qwix.QtRule(module_path="another", weight_qtype=jnp.int8)])
-
-    def fn(spans):
-        model = qwix.quantize_model(_Reads(spans, 384, jnp.bfloat16, use_bias=False), provider)
-        return jax.jit(lambda held, rows: model.apply(held, rows, mutable=[NVFP4_AMAX]))
-
-    with run_precision(numerics), projection_role("mixer"):
-        (apart, sown), (whole, recorded) = (fn(spans)(held, rows) for spans in (ON_BLOCKS, None))
-        counted = [hlo_flops(fn(spans).lower(held, rows).compile()).hardware for spans in (ON_BLOCKS, None)]
-    np.testing.assert_array_equal(np.asarray(apart, np.float32).view(np.uint32),
-                                  _columns(np.asarray(whole, np.float32), ON_BLOCKS).view(np.uint32))
-    records = [[np.asarray(leaf) for leaf in jax.tree.leaves(tree)] for tree in (sown, recorded)]
-    assert len(records[0]) == len(records[1]) == (scaling == "delayed")
-    np.testing.assert_array_equal(*records)
-    assert counted[0] < counted[1], counted

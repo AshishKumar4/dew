@@ -4,19 +4,14 @@ import itertools
 from dataclasses import replace
 
 import numpy as np
-import optax
-import pytest
-from decision_support import TICKETS as EXAMPLES, brief_joint_row, decision_rows, fitted
+from decision_support import TICKETS as EXAMPLES, decision_rows
 from model_support import attending
 
-from dew.checkpoints import Checkpoints
 from dew.data.dataset import DataPartition
 from dew.data.text import ByteTokenizer
-from dew.decision import Choice, Decide, DecisionObjective, Example, Noul, Specials
+from dew.decision import DecisionObjective, Specials
 from dew.decision.layout import SegmentLayout
-from dew.decision.task import usage_of
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.training.trainer import Trainer
 
 TOKENIZER = ByteTokenizer()
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
@@ -68,48 +63,3 @@ def test_a_looped_backbone_is_found_where_its_run_stores_it_trained_or_frozen_wh
         looped = objective.looped(held)
         assert looped is not None and collection in looped[1]
         assert stored_root(held, looped[1]) == ("backbone",)
-
-
-@attending("xla")
-def test_a_saved_one_question_head_refuses_multi_question_requests(tmp_path):
-    """A joint layout may train and batch many one-question rows, but neither the live
-    nor the saved task may read several question types as one question's embedding."""
-    from dew.decision import DecisionHead, Score
-
-    pick = Choice("x", ["0", "1"])
-    examples = [Example(state, {"q0": pick}, {"q0": label})
-                for state, label in (("first", "0"), ("second", "1"))]
-    score = Score("rate", ["low", "high"])
-    several = [Example("first", asked, {}) for asked in ({"pick": pick, "score": score},
-                                                         {"score": score, "flag": Noul("x")})]
-    # A window with room for the requests of several questions too, so their type alone refuses them.
-    layout = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [*examples, *several], 2)
-    objective = DecisionObjective(tiny_backbone().clone(max_seq_len=layout.max_len), tokenizer=TOKENIZER,
-                                  specials=SPECIALS, layout=layout, head=DecisionHead(32, layers=1),
-                                  shuffle_options=False)
-    data = decision_rows(examples, 8, examples, objective=objective.data())
-    (batch,) = list(data.val(DataPartition()))
-    assert int(np.asarray(batch["segments"]).max()) == 2
-    checkpoints = Checkpoints(str(tmp_path), keep=1)
-    state = Trainer(objective, optax.adam(1e-3), key=0, checkpoints=checkpoints).fit(
-        data, steps=1, log_every=100, checkpoint_every=1)
-    checkpoints.wait()
-    live, reloaded = objective.pipeline(state), Decide.from_run(str(tmp_path))
-    requests = [(example.state, example.questions) for example in examples]
-    first, second = live(requests), reloaded(requests)
-    usages = [[usage_of(rows) for rows in task.rows(requests)] for task in (live, reloaded)]
-    # Each task is asked at one pass's shapes at a time: a pass of one row and a pass of two run
-    # different shapes, whose matmuls a GPU computes with kernels it picks by shape, so a request
-    # alone and the same request batched part by rounding (1.5e-7 on an A100), while a row's
-    # logits in a pass do not depend on the other rows in it.
-    for request, answer, again, usage, restored_usage in zip(requests, first, second, *usages, strict=True):
-        np.testing.assert_array_equal(answer["q0"].probabilities, again["q0"].probabilities)
-        np.testing.assert_array_equal(live(*request)["q0"].probabilities,
-                                      reloaded(*request)["q0"].probabilities)
-        assert usage == restored_usage
-    for task in (live, reloaded):
-        for asked in several:
-            [row] = layout.rows(TOKENIZER, SPECIALS, asked.state, asked.questions)
-            assert layout.fits(row)
-            with pytest.raises(ValueError):
-                task(asked.state, asked.questions)

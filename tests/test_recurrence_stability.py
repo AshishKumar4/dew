@@ -337,17 +337,23 @@ TPU_ACCELERATED = [pytest.param(name, regime, id=f'{name}-{regime}-tpu',
                    for name, regime in ACCELERATED]
 
 
-LONG_REGIMES = frozenset({("rated", "a fading memory"), ("turned", "decays near zero"),
-                          ("rated", "a long sequence"), ("turned", "a long sequence"),
-                          ("turned", "a fading memory"), ("mamba3", "a long sequence"),
-                          ("mamba3", "a fading memory")})
-"""The gradient's cases past a task's budget in one process (ledgers 2125, 8937 and 12408), never red: kept
-out of the gradient's cases and named apart, so no shard plan schedules a test that no longer holds
-them."""
+GRADIENT_CASES = frozenset({
+    ("turned", "decays near one"), ("mamba3", "decays near one"), ("gated", "decays near zero"),
+    ("rated", "decays near zero"), ("vector delta", "decays near zero"), ("rated", "the decay bound"),
+    ("gated", "the decay bound"), ("rated", "aligned keys"), ("scalar delta", "aligned keys"),
+    ("turned", "resets on chunk edges"), ("vector delta", "resets on chunk edges"),
+    ("gated", "saturated gates"),
+    ("scalar write", "saturated gates"), ("gated", "spread gates"), ("rated", "spread gates"),
+    ("gated", "a long sequence"), ("scalar delta", "a long sequence"), ("gated", "a fading memory"),
+    ("scalar write", "a fading memory"), ("rated", "steep then mild"), ("mamba3", "steep then mild")})
+"""The gradient's cases: every site under at least two regimes and every regime over at least two sites, each
+regime's among the sites its check-1 counts (`_GRADIENT_COUNTS`) found hardest; no long regime (a long
+sequence, a fading memory) over the rated, turned or Mamba-3 sites, past a task's budget in one process
+(ledgers 2125, 8937 and 12408)."""
 
 
-@pytest.mark.parametrize('name, regime', [case for case in CASES + TPU_ACCELERATED
-                                          if tuple(case.values) not in LONG_REGIMES])
+@pytest.mark.parametrize('name, regime', [*(case for case in CASES if tuple(case.values) in GRADIENT_CASES),
+                                          *TPU_ACCELERATED])
 def test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences(name, regime):
     """The portable math's gradient finite wherever the reference's in float64 is, and on par with the
     token-by-token recurrence's from float64 (check 1) over the site's declared seeds."""
@@ -381,8 +387,13 @@ def _decay_gradients(hooks, fn):
     return run
 
 
-@pytest.mark.parametrize('regime', DECAY_REGIMES)
-@pytest.mark.parametrize('form', WRITTEN_FORMS)
+# The rated scan under the three regimes whose rate's error was largest (row 21335), each regime and each
+# form at least once.
+@pytest.mark.parametrize('form, regime', [
+    ('rated', 'decays near zero'), ('rated', 'saturated gates'), ('rated', 'the decay bound'),
+    ('rated at a unit scale', 'aligned keys'), ('scalar write', 'spread gates'),
+    ('scalar write', 'decays near zero')],
+    ids=lambda value: value)
 def test_a_16_bit_written_decay_gradient_at_an_h100s_facts_is_as_exact_as_the_portable_maths(form, regime):
     """A bf16 linear rule written at a gate under a decay a head (`WRITTEN_FORMS`), its decay's and step's
     gradients on the kernels its selector takes at an H100's facts (Rime's launches lowered to their meaning

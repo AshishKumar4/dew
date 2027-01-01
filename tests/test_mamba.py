@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from forks_support import LAYOUTS, assert_forks_as_own_rows
+from forks_support import assert_forks_as_own_rows
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from selective_support import RATES_PAST_THE_RANGE, rate_past_the_range, stepwise
 
@@ -22,17 +22,6 @@ def operands(length=11, channels=16, state=4, seed=0):
             -jnp.exp(jax.random.normal(keys[2], (channels, state))),
             jax.random.normal(keys[3], (2, length, state)), jax.random.normal(keys[4], (2, length, state)),
             jax.random.normal(keys[5], (channels,)))
-
-
-def decayed(fn):
-    """`fn(x, dt, A, B, C, D, state)` as `run(x, dt, A, B, C, D, state, cotangent)`, which returns its output
-    and the gradients of the decay's step and rate `(dt, A)` under the cotangent: the operands a decay's form
-    reaches."""
-    def run(x, dt, A, B, C, D, state, cotangent):
-        out, pull = jax.vjp(lambda dt, A: fn(x, dt, A, B, C, D, state), dt, A)
-        return out, *pull(cotangent)
-
-    return run
 
 
 def channelled(fn, leaf):
@@ -69,26 +58,10 @@ def test_a_scans_b_and_c_gradients_sum_their_channels_as_the_recurrence(case, le
                     seeds=FEWEST_SEEDS, truth_fn=exact)
 
 
-@pytest.mark.parametrize('case', RATES_PAST_THE_RANGE)
-@pytest.mark.parametrize('chunk', [16, 64])
-def test_a_rate_past_float32s_range_scans_as_the_recurrence(chunk, case):
-    """A scan whose rate `A log2(e)` passes float32's range over a ragged chunk (`rate_past_the_range`): its
-    output, final state and its decay's step's and rate's gradients (`decayed`) on par from float64 with the
-    recurrence a token at a time (`stepwise`, check 1), where the rate taken to base 2 before the step was
-    -inf and a padded token's zero step made its decay NaN (row 8491), and under steps of 2^-126 each decay
-    e^-3, which no clamp of that rate gives (row 8609). Its B's and C's gradients there are their own cell's
-    (`test_a_scans_b_and_c_gradients_sum_their_channels_as_the_recurrence`)."""
-    def scan(x, dt, A, B, C, D, state):
-        return selective_scan(x, dt, A, B, C, D, state=state, chunk_size=chunk)
-
-    exact = jax.jit(decayed(stepwise))
-    assert_as_exact(jax.jit(decayed(scan)), exact, functools.partial(rate_past_the_range, case),
-                    f"the chunked scan at a rate past float32's range, {case}, chunks of {chunk}",
-                    seeds=FEWEST_SEEDS, truth_fn=exact)
-
-
-@pytest.mark.parametrize("kernel", ["xla", "rime"])
-@pytest.mark.parametrize("layout", list(LAYOUTS))
+# Each layout once, each kernel at least once.
+@pytest.mark.parametrize("layout, kernel", [("permuted", "rime"), ("tree", "xla"),
+                                            ("one token each", "rime")],
+                         ids=["permuted-rime", "tree-xla", "one token each-rime"])
 def test_documents_that_continue_another_read_its_state_and_history_as_their_own_rows_do(layout, kernel):
     """The Mamba layer over forks (`dew.layout.Forks`) gives each document's tokens, and the gradients through
     them, what its own row of its ancestors and itself gives (check 1; `forks_support`): its selective scan

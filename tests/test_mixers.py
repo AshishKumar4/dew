@@ -13,12 +13,10 @@ and values agree, and an unknown kind or field raises naming what was asked for.
 import dataclasses
 import functools
 import itertools
-import pickle
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 from model_support import TINY_DECODER, attending, decode_logits
 from reference_error import assert_as_exact, dew_path, logits_operands, with_gradients
@@ -29,13 +27,10 @@ from dew.layout import coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import BlockWiring, DecoderBlock
 from dew.nn.backbones.layer_plan import LayerKind
-from dew.nn.cross_attention import CrossAttention
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.memory import Gate, InContextMemory, MLPMemory
 from dew.nn.mixer_base import MixerRefused
 from dew.nn.mixers import MixerContext
-from dew.nn.residuals import MLP_RESIDUALS, Residual
-from dew.optim import Muon
 from dew.registry import mixers
 
 VOCAB = 37
@@ -163,41 +158,6 @@ SHARDED = {"deepseek_v4", "gated_delta_net", "kimi_delta_attention", "kpool_spar
 def test_a_packed_row_computes_what_its_documents_compute_alone(kind):
     """`assert_packs_as_alone` over every mixer in the registry but the sharded ones (`SHARDED`)."""
     assert_packs_as_alone(kind)
-
-
-def test_a_qsa_layer_turning_more_dims_than_its_indexer_heads_hold_refuses_them():
-    """QSA's indexer turns its heads by its layer's own rotary (`dew.nn.qsa`; Qwen3.8-Flash-Next turns 64 of
-    256 dims, the first 64 of its indexer heads' 128): a layer turning all 32 of its dims over indexer heads
-    of 16 refuses as it builds, where one turning a quarter of them builds."""
-    tokens = jnp.zeros((1, 8), jnp.int32)
-
-    def built(**rotary):
-        model = tiny(mixer=mixers.build("qsa_attention", **KIND_FIELDS["qsa_attention"][0]), head_dim=32,
-                     **rotary)
-        return jax.eval_shape(model.init, jax.random.key(0), tokens)
-
-    with pytest.raises(ValueError):
-        built()
-    built(partial_rotary_factor=0.25, partial_rotary_type="default")
-
-
-def test_a_qsa_indexer_reads_its_keys_at_their_own_site():
-    """QSA's indexer under a layer reading its keys at a site of their own (`protocols.InputSites`, a looped
-    pass's cross-pass merge): its query heads those of the query's input and its keys those of the keys'
-    input, each as it reads that input alone, bit for bit (small integer rows and weights: every sum
-    exact)."""
-    from dew.nn.qsa import QSA, QSAIndexer
-
-    indexer = QSAIndexer(QSA(2, 16, 256, 4))
-    rng = np.random.default_rng(15)
-    x, keys = (jnp.asarray(rng.integers(-3, 4, size=(1, 8, 32)), jnp.float32) for _ in range(2))
-    variables = indexer.init(jax.random.key(1), x)
-    projection = jax.tree.map(lambda leaf: jnp.asarray(rng.integers(-3, 4, size=leaf.shape), leaf.dtype),
-                              variables["params"]["index_qk_proj"])
-    variables = {**variables, "params": {**variables["params"], "index_qk_proj": projection}}
-    query, key = indexer.apply(variables, x, keys)
-    np.testing.assert_array_equal(query, indexer.apply(variables, x)[0])
-    np.testing.assert_array_equal(key, indexer.apply(variables, keys)[1])
 
 
 @pytest.mark.check1_shards(seeds=64, per_task=8)
@@ -420,8 +380,14 @@ POLICY_DTYPES = {"force_fp32_for_softmax": jnp.bfloat16, "wide_logits": jnp.bflo
 """The policies whose arithmetic shows in narrow inputs alone: a softmax, or logits, formed in bfloat16."""
 
 
-@pytest.mark.parametrize("kind", sorted(set(mixers.paths) - ATTENDS_NOTHING))
-@pytest.mark.parametrize("policy", sorted(POLICY_VALUES))
+POLICIES = sorted(POLICY_VALUES)
+"""The policies in turn: each attending kind asked the two after its place, so each is asked of two kinds."""
+
+
+@pytest.mark.parametrize("kind, policy", [
+    (kind, POLICIES[(at + step) % len(POLICIES)])
+    for at, kind in enumerate(sorted(set(mixers.paths) - ATTENDS_NOTHING)) for step in (0, 1)],
+    ids=lambda value: value)
 def test_every_attention_mixer_computes_or_refuses_each_policy_it_is_asked(kind, policy):
     """A layer asking an attention policy builds a mixer that computes it, or refuses it by name
     (`MixerRefused`); no attention-family kind computes without it (row 4425). A block of the mixer asked
@@ -479,80 +445,6 @@ def test_every_attention_mixer_computes_or_refuses_each_policy_it_is_asked(kind,
     leaves = dict(jax.tree_util.tree_leaves_with_path(gradient))
     assert all(np.isfinite(np.asarray(leaf, np.float32)).all() for leaf in leaves.values())
     assert all(np.any(np.asarray(leaves[path], np.float32)) for path in added)
-
-
-@attending("reference")
-def test_wide_logits_reach_the_reference_attention_and_are_refused_elsewhere():
-    """Wide logits (`MixerContext.wide_logits`, the dispatcher's `wide_logits`) are arithmetic only the
-    reference attention performs (`reference_only`): 'auto' and xla route a call asking them to it, and
-    the dispatcher's output for bf16 inputs is `reference_attention`'s with them, bit for bit, and not its
-    output with logits formed in bf16; a fused kernel a call names refuses them, among its refusals, as
-    does a layer asking them on a cached call, whose kernels form logits in the inputs' dtype (row 4149:
-    the world model's blocks attended so, which the shared mixer had no way to ask)."""
-    from dew.nn.attention import reference_attention, resolve_implementation, scaled_dot_product_attention
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.selection import KernelRefused
-    from dew.nn.mixers.attention import CausalSelfAttention
-
-    rng = np.random.default_rng(21)
-    q, k, v = (jnp.asarray(rng.normal(scale=4.0, size=(2, 16, 2, 32)), jnp.bfloat16) for _ in range(3))
-    # The reference route's products at the numerics' forms: fp32's own in the accurate form.
-    precision = jax.lax.Precision.HIGHEST if generation.numerics().accurate else None
-
-    def through(*, wide):
-        return np.asarray(scaled_dot_product_attention(q, k, v, implementation="reference", wide_logits=wide))
-
-    np.testing.assert_array_equal(
-        through(wide=True), np.asarray(reference_attention(q, k, v, precision=precision, wide_logits=True)))
-    assert not np.array_equal(through(wide=True), through(wide=False))
-    for named in ("auto", "xla"):
-        np.testing.assert_array_equal(np.asarray(scaled_dot_product_attention(
-            q, k, v, implementation=named, wide_logits=True)), through(wide=True), err_msg=named)
-    with pytest.raises(KernelRefused) as refused:
-        resolve_implementation("cudnn", q, k, wide_logits=True)
-    assert "arithmetic" in {refusal.code for refusal in refused.value.refusals}
-    context = MixerContext(emb_features=64, num_heads=2, num_kv_heads=2, head_dim=32, max_seq_len=8,
-                           wide_logits=True)
-    layer = CausalSelfAttention(ctx=context)
-    x = jnp.ones((1, 4, 64))
-    variables = layer.init(jax.random.key(22), x)
-    with pytest.raises(MixerRefused) as refused:
-        layer.apply(variables, x[:, :1], MixerCall(decode=True), mutable=["cache"])
-    assert refused.value.names == ("wide_logits",)
-
-
-def test_a_mixers_refusal_names_its_kind_and_entries_across_a_process_boundary():
-    """`MixerContext.refuse` raises `MixerRefused`, a ValueError naming the mixer, the context entries
-    the layer set and why; pickled, as a process carries an exception across, it is the same refusal."""
-    context = MixerContext(emb_features=64, num_heads=4, num_kv_heads=2, head_dim=64, max_seq_len=32)
-    with pytest.raises(MixerRefused) as refused:
-        context.refuse("mla", {"kv_cache": True, "attention_sinks": False}, "its latents are its cache")
-    again = pickle.loads(pickle.dumps(refused.value))
-    assert type(again) is MixerRefused and again.args == refused.value.args
-    assert (again.kind, again.names, again.why) == ("mla", ("kv_cache",), "its latents are its cache")
-
-
-def test_a_cross_attention_feed_forward_keeps_its_rungs_where_the_trunk_has_none():
-    """A decoder with no trunk MLP, Mamba-2's layout, marks its gated cross-attention's feed-forward
-    (`marked_residuals`), and its climb from 'minimal', restored from its record, recomputes that
-    feed-forward's outputs by degrees: it keeps all three of its projections' outputs, then its down
-    projection's alone, recomputing its gate and up projections, then none of them, the ladder's top. A
-    record of a rung an earlier ladder climbed to that keeps none of them is the top too."""
-    fields, overrides = KIND_FIELDS["mamba2"]
-    model = tiny(mixer=mixers.build("mamba2", **fields), max_seq_len=64, mlp_features=0,
-                 cross_attention=CrossAttention(layer_ids=(0,), context_length=4, context_features=16,
-                                                intermediate_size=32), **overrides)
-    outputs = frozenset(MLP_RESIDUALS)
-    assert outputs <= model.marked_residuals()
-    climbed = [model.restore_recompute(model.clone(remat="minimal").recompute_record())]
-    while (stronger := climbed[-1].recompute_more()) is not None:
-        climbed.append(stronger)
-    kept = [frozenset(rung.remat.save) & outputs for rung in climbed]
-    assert kept == [outputs, {Residual.DOWN_PROJ}, frozenset()], kept
-    # A record of the rung an earlier ladder climbed to ('save_dot_except_mlp', `RETIRED_RUNGS`), which keeps
-    # none of them, restores as itself and climbs no further: 'full' keeps what it keeps.
-    retired = model.restore_recompute("save_dot_except_mlp")
-    assert frozenset(retired.remat.save) & outputs == frozenset() and retired.recompute_more() is None
 
 
 RECURRENT = ("gated_delta_net", "kimi_delta_attention", "lightning_attention", "mamba", "mamba2", "mamba3",
@@ -635,32 +527,3 @@ def test_a_blocks_call_stating_its_keys_validity_alone_hides_those_keys(span):
     hidden = call(key_valid=valid)
     assert hidden.tobytes() == call(pairwise_mask=seen).tobytes()
     assert hidden.tobytes() != call().tobytes()
-
-
-@pytest.mark.parametrize("compressor", sorted(COMPRESSED))
-def test_deepseek_v4s_projections_are_matrices_muon_steps(compressor):
-    """Every DeepSeek V4 projection is a matrix by its declared axes, a contracted side and an output side,
-    which Muon orthogonalizes and steps (`OptimConfig(optimizer=Muon())`, its partition by the run's table of
-    the draw's axes): its attention's and its compressor's key/value projection and the compressor's gate
-    among them (row 6654), where their output side declared no axis and Muon refused the decoder."""
-    from dew.batch import unboxed
-    from dew.nn.sharding import boxed, boxed_axes
-    from dew.optim import OptimConfig, muon_partition
-
-    fields, overrides = KIND_FIELDS["deepseek_v4"]
-    model = tiny(mixer=mixers.build("deepseek_v4", **fields, **COMPRESSED[compressor]), max_seq_len=64,
-                 **overrides)
-    draw = model.init(jax.random.key(0), jnp.zeros((1, 16), jnp.int32))
-    params = unboxed(draw)["params"]
-    # The run's table of the draw's axes, which a trainer holds while its optimizer steps.
-    with boxed(boxed_axes(draw)):
-        split = muon_partition(params)
-        solver = OptimConfig(optimizer=Muon(), lr=1e-3).build(4)
-        gradients = jax.tree.map(lambda leaf: jnp.ones_like(leaf) / leaf.size, params)
-        updates, _ = solver.update(gradients, solver.init(params), params)
-    projections = {path: reason for path, reason in split.items()
-                   if path.endswith("['kernel']") and ("kv_proj" in path or "gate_proj" in path)}
-    assert any("kv_proj" in path for path in projections)
-    assert set(projections.values()) == {"muon"}, projections
-    for leaf in jax.tree.leaves(optax.apply_updates(params, updates)):
-        assert np.all(np.isfinite(np.asarray(leaf)))

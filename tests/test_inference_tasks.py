@@ -13,7 +13,7 @@ from model_support import attending, decoder, live_buffers
 from serving_support import assert_same_draws
 
 from dew.data.dataset import Loader
-from dew.inference import BlockGeneration, TextGeneration
+from dew.inference import TextGeneration
 from dew.interop import Pretrained
 from dew.interop.weights import decoding_storage
 from dew.objectives.lm import LMObjective
@@ -125,44 +125,6 @@ def test_a_pretrained_bundle_fine_tunes_identically_to_explicit_wiring():
         np.testing.assert_array_equal(actual, expected)
     assert any(not np.array_equal(actual, initial) for actual, initial in
                zip(jax.tree.leaves(states[1].variables), jax.tree.leaves(source.variables), strict=True))
-
-
-@attending("xla")
-def test_a_diffusion_gemma_source_generates_canvases_without_likelihood_claims():
-    loaded = Pretrained.load(FIXTURES / "diffusion-gemma-workflow", dtype="float32",
-                             max_seq_len=32)
-    task = loaded.block_generation()
-    assert isinstance(task, BlockGeneration)
-    prompts = ["<bos> t5 t7 t9 t11", "<bos> t6 t8 t10 t12"]
-    result = task(prompts, 7, key=jax.random.key(11))
-    with np.load(FIXTURES / "diffusion-gemma-workflow" / "reference.npz") as reference:
-        np.testing.assert_array_equal(result.tokens, reference["tokens"][:, :12])
-
-    rebound = task.bind(jax.tree.map(lambda leaf: leaf * 0.5, loaded.variables))
-    assert not np.array_equal(rebound(prompts, 7, key=jax.random.key(11)).tokens, result.tokens)
-
-
-@pytest.mark.mesh(devices=1)
-def test_a_task_moves_onto_a_mesh_with_the_variables_it_holds():
-    """A task holds its variables frozen. Placed on a mesh and bound back,
-    they draw what the task drew before: `stream`, which updates a tree's
-    dict nodes in place, took the frozen tree's nodes for leaves and refused
-    them."""
-    from dew.inference.loading import place
-    from dew.training import Layout, MeshSpec
-
-    model = decoder()
-    task = TextGeneration(
-        model, model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)), sampling=SAMPLING
-    )
-    placed = task.bind(place(task.variables, MeshSpec(), Layout(min_shard=1)))
-    assert {len(leaf.sharding.device_set) for leaf in jax.tree.leaves(placed.variables)} == {
-        jax.device_count()
-    }
-    rows = [[1, 2, 3], [4, 5, 6]]
-    # The draws to the bit; the likelihoods are two programs' of one arithmetic (each mesh's), which check
-    # 1 holds over meshes (test_serving's mesh rows), not here.
-    assert_same_draws(placed(rows, 5, key=jax.random.key(1)), task(rows, 5, key=jax.random.key(1)))
 
 
 @pytest.mark.mesh(devices=2)

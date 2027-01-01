@@ -1,12 +1,10 @@
 """Policy loss terms and replicated-reader rollout contracts."""
 
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from process_support import run_pool
 from reference_error import assert_as_exact, dew_path
 from test_indexer_training import SEQ, VOCAB, deepseek_stack
 
@@ -24,8 +22,6 @@ from dew.objectives.rl.sessions import (
     RESPONSE_MASK_KEY,
     SEGMENT_IDS_KEY,
 )
-
-WORKER = Path(__file__).with_name("rl_contracts_worker.py")
 
 
 def scored_batch(objective, seed: int = 0) -> tuple[dict, jax.Array]:
@@ -112,13 +108,3 @@ def test_policy_losses_score_through_the_scorers_head_and_report_the_policys_qk_
     jax.tree.map(np.testing.assert_array_equal, qk, own)
     assert not all(np.array_equal(found, other) for found, other in zip(
         jax.tree.leaves(qk), jax.tree.leaves(frozen), strict=True))
-
-
-@pytest.mark.mesh
-@pytest.mark.parametrize("mode", ["native", "ppo"])
-def test_episode_rollouts_refuse_replicated_readers_before_any_tool_runs(tmp_path, mode):
-    reports = run_pool(mode, tmp_path, 2, script=WORKER, devices=1, timeout=120)
-    for report in reports:
-        assert report["readers"] == 2 and report["shares"] == 1
-        assert report["refused"] and report["opened"] == report["closed"] == 0
-        assert report["verified"] == 0

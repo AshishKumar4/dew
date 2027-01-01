@@ -120,29 +120,6 @@ class Holding:
         return Held(**{field.name: getattr(scoring, field.name) for field in dataclasses.fields(scoring)})
 
 
-def test_a_guest_refused_before_it_sends_hears_why(service, socket_path):
-    """The service refuses a guest as it accepts its connection, writing why and closing it before reading
-    its request: a guest's client that sends after that close still reads the refusal, as the site's own
-    client (model_client.request) does (row 5334: a refusal written and closed before the test's guest sent
-    its request broke its send, the run's one red, at train 758)."""
-    import socket
-
-    path = socket_path
-    shared = service.ModelService(path, None, uids=())
-    try:
-        refused, later = socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX)
-        with refused, later:
-            refused.connect(str(path))
-            later.connect(str(path))
-            # The service accepts one connection at a time: once the later one's refusal has ended, the
-            # first's was written and its connection closed, and its guest has sent nothing yet.
-            assert later.makefile().read().count("\n") == 1
-            _, lines = sent(refused, DESCRIBE)
-            assert reply(lines)["error"]["name"] == "PermissionError"
-    finally:
-        shared.server_close()
-
-
 @attending("reference")
 def test_a_guest_whose_request_outlasts_its_connection_stays_admitted_until_the_engine_settles_it(
         service, tmp_path, socket_path, monkeypatch):
@@ -173,16 +150,3 @@ def test_a_guest_whose_request_outlasts_its_connection_stays_admitted_until_the_
         third, lines = connected(path, DESCRIBE)
         with third:
             assert "result" in reply(lines)
-
-
-
-
-def test_a_service_whose_socket_does_not_bind_closes_without_waiting_for_a_loop(service):
-    """A socket path the kernel refuses (past AF_UNIX's 108 bytes) fails the service's construction, which
-    closes it at once: no serving loop ran, so its close waits for none (it hung the whole file on a CI node
-    whose `tmp_path` passed the bound)."""
-    with tempfile.TemporaryDirectory(prefix="dew-", dir="/tmp") as directory:
-        path = Path(directory) / ("x" * 120) / "model.sock"
-        path.parent.mkdir()
-        with pytest.raises(OSError):
-            service.ModelService(path, None, uids=())

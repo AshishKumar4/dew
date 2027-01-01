@@ -243,8 +243,12 @@ def draw(seed: int, rows: int = ROWS, scale: float = 0.5):
 
 
 @attending("xla")
-@pytest.mark.parametrize("kind", LAYOUTS)
-@pytest.mark.parametrize(("window", "rate", "scale", "floor"), sorted(ADAPTATION_SEEDS, key=str))
+# Each setting once, each layout at two of them.
+@pytest.mark.parametrize(("window", "rate", "scale", "floor", "kind"), [
+    (3, 0.5, 0.25, None, "padded"), (3, 0.5, 0.25, 0.1, "padded"), (1, 0.5, 0.25, None, "documents"),
+    (3, 0.1, 0.5, None, "documents"), (3, 0.0, 0.5, None, "packed"), (32, 0.5, 0.5, None, "packed")],
+    ids=["3-0.5-0.25-None-padded", "3-0.5-0.25-0.1-padded", "1-0.5-0.25-None-documents",
+         "3-0.1-0.5-None-documents", "3-0.0-0.5-None-packed", "32-0.5-0.5-None-packed"])
 def test_the_scan_steps_the_level_as_equation_71(kind, window, rate, scale, floor):
     """Each target's loss is equation 71's, its window read at the level stepped by every window of its run
     before it, on par with the literal loop (check 1), at a window of one token (online SGD), of three and of

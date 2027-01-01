@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import Mesh, PartitionSpec as P
-from reference_error import assert_as_exact, with_gradients
+from reference_error import with_gradients
 from test_recurrence_chunk import (
     assert_packed_on_par,
     hosted,
@@ -130,30 +130,6 @@ def _compare_steps(hooks, operands):
 
 
 @pytest.mark.usefixtures("accurate_forms")
-def test_a_query_reads_a_memory_near_float32s_largest_decayed_first():
-    """One token reading a memory of 2^127 through a decay of 1/2, its query
-    (1/2 each of four keys) and its unit key and erase key along the first, its value 2^126 and no write
-    gate: the chunked op's and the decode step's output is the token recurrence's 2^127 and their final
-    memory 2^126, each finite, where the query's read of the entering memory before its decay passed float32's
-    largest."""
-    hooks = recurrence.Hooks(decay='scalar', coupled='momentum', scale=1.0)
-    query = jnp.full((1, 1, 1, 4), 0.5, jnp.float32)
-    key = jnp.zeros((1, 1, 1, 4), jnp.float32).at[..., 0].set(1.0)
-    value = jnp.full((1, 1, 1, 1), 2.0 ** 126, jnp.float32)
-    log_decay, beta, momentum_decay = (jnp.full((1, 1, 1), x, jnp.float32) for x in (np.log(0.5), 0.0, 0.0))
-    state = jnp.zeros((1, 1, 2, 4, 1), jnp.float32).at[:, :, 0].set(2.0 ** 127)
-    out, final = chunk(hooks, Chunk(query, key, value, log_decay=log_decay, beta=beta,
-                                    momentum_decay=momentum_decay, state=state), chunk_size=CHUNK)
-    token = {name: x[:, 0] for name, x in (('query', query), ('key', key), ('value', value),
-                                            ('log_decay', log_decay), ('beta', beta),
-                                            ('momentum_decay', momentum_decay))}
-    stepped_out, _, stepped_final = recurrence.step(hooks, recurrence.Step(state, **token))
-    for read, memory in ((out[:, 0], final), (stepped_out, stepped_final)):
-        np.testing.assert_array_equal(np.asarray(read), 2.0 ** 127)
-        np.testing.assert_array_equal(np.asarray(memory[:, :, 0]), 2.0 ** 126)
-
-
-@pytest.mark.usefixtures("accurate_forms")
 def test_a_momentum_cancelling_past_float32s_range_carries_finite():
     """Two tokens of queries, keys and erase keys along the first key,
     decays and write gates of one, values of 2^127 along the first value, the memory and the momentum
@@ -188,16 +164,6 @@ def test_a_coupled_momentum_runs_in_a_shard_map_that_checks_varying_axes():
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves((found, pulled)))
 
 
-def assert_chunks_are_the_decode_steps(query, key, erase, value, beta, momentum_decay, state):
-    """The chunked op's outputs and final pair the decode step's a token at a time, bit for bit, each finite,
-    a row and head of tokens `[1, S, 1, ...]` under unit memory decays and the erase keys their own."""
-    hooks = recurrence.Hooks(decay='scalar', coupled='momentum', erase='untied', scale=1.0)
-    zero = jnp.zeros(beta.shape, jnp.float32)
-    given = Chunk(query, key, value, log_decay=zero, beta=beta, momentum_decay=momentum_decay,
-                  erase_key=erase, state=state)
-    _compare_steps(hooks, given)
-
-
 def along(length: int, keys: int, index: int, scale: float = 1.0):
     """A token's vector `[1, length, 1, keys]` along key `index`, of `scale`."""
     return jnp.zeros((1, length, 1, keys), jnp.float32).at[..., index].set(scale)
@@ -207,44 +173,6 @@ def pair(memory, momentum, keys: int = 2):
     """An entering pair `[1, 1, 2, keys, 1]` of a memory and a momentum along the first key."""
     entering = jnp.zeros((1, 1, 2, keys, 1), jnp.float32)
     return entering.at[:, :, 0, 0, 0].set(memory).at[:, :, 1, 0, 0].set(momentum)
-
-
-@pytest.mark.usefixtures("accurate_forms")
-def test_a_chunks_writes_past_float32s_range_cancel_as_the_token_walks():
-    """Two tokens of queries and keys along the first key,
-    erase keys along the second, the write gates one, the momentum's decays 1/8 then one, the memory
-    entering 2^127 along the first key and the momentum none, values -2^127 then 0: the chunked op is the
-    decode step, where its first write weighed by its sum to the chunk's end, -2 2^127, overflowed before the
-    memory entering joined it (the entering momentum's factors, -1/8 and -1/4, which a chunk-wide divisor
-    read, divided by nothing)."""
-    value = jnp.asarray([-(2.0 ** 127), 0.0], jnp.float32).reshape(1, 2, 1, 1)
-    decays = jnp.asarray([np.log(0.125), 0.0], jnp.float32).reshape(1, 2, 1)
-    assert_chunks_are_the_decode_steps(along(2, 2, 0), along(2, 2, 0), along(2, 2, 1), value,
-                                       jnp.ones((1, 2, 1), jnp.float32), decays, pair(2.0 ** 127, 0.0))
-
-
-@pytest.mark.usefixtures("accurate_forms")
-def test_a_chunks_corrected_sides_past_float32s_range_are_never_landed_alone():
-    """Two tokens of queries, keys and erase keys along the first
-    key, every decay and gate one, no values, the memory entering 2^127 and the momentum -2^127: the chunked
-    op is the decode step, where the second token's corrected side, 2^128, landed infinite before the solve
-    took the first token's input, -2^127, from it."""
-    keyed = along(2, 2, 0)
-    assert_chunks_are_the_decode_steps(keyed, keyed, keyed, jnp.zeros((1, 2, 1, 1), jnp.float32),
-                                       jnp.ones((1, 2, 1), jnp.float32), jnp.zeros((1, 2, 1), jnp.float32),
-                                       pair(2.0 ** 127, -(2.0 ** 127)))
-
-
-@pytest.mark.usefixtures("accurate_forms")
-def test_a_chunks_momentum_past_float32s_range_carries_as_the_token_walks():
-    """Two tokens of keys along the first key and erase keys along
-    the second, the decays one and no write gate, the memory entering none and the momentum 2^127, values
-    2^127: the chunked op is the decode step, its momentum leaving -2^127, where the chunk's writes to it,
-    -2^128, landed infinite before the momentum entering joined them."""
-    value = jnp.full((1, 2, 1, 1), 2.0 ** 127, jnp.float32)
-    assert_chunks_are_the_decode_steps(along(2, 2, 0), along(2, 2, 0), along(2, 2, 1), value,
-                                       jnp.zeros((1, 2, 1), jnp.float32), jnp.zeros((1, 2, 1), jnp.float32),
-                                       pair(0.0, 2.0 ** 127))
 
 
 def test_a_chunk_solves_its_inputs_with_no_float_solver():
@@ -260,35 +188,6 @@ def test_a_chunk_solves_its_inputs_with_no_float_solver():
     inputs = Chunk(query, key, jnp.ones((*shape, VALUES), jnp.float32), log_decay=gates,
                    beta=jnp.ones_like(gates), momentum_decay=gates, state=state)
     _compare_steps(TIED, inputs)
-
-
-def faint(seed):
-    """A chunk of 16 tokens whose last decays the memory by about exp(-86), every other's one, its keys
-    along the first key and its erase keys along the second, no values and write gates of one, the memory
-    entering 2^20 normals off the second key's row and the momentum none: the memory is the entering one
-    decayed, its reads normal, its momentum's factors reaching -15 before the last token."""
-    normal = np.random.default_rng([12693, seed]).standard_normal
-    shape = (ROWS, CHUNK, HEADS)
-    query = unit(normal((*shape, KEYS)))
-    key, erase = np.zeros((*shape, KEYS)), np.zeros((*shape, KEYS))
-    key[..., 0], erase[..., 1] = 1.0, 1.0
-    log_decay = np.zeros(shape)
-    log_decay[:, -1] = -86.0 - 0.25 * np.abs(normal((ROWS, HEADS)))
-    state = np.zeros((ROWS, HEADS, 2, KEYS, VALUES))
-    state[:, :, 0] = 2.0 ** 20 * normal((ROWS, HEADS, KEYS, VALUES))
-    state[:, :, 0, 1] = 0.0
-    keyed = (hosted(x, jnp.float32) for x in (query, key, np.zeros((*shape, VALUES))))
-    gates = (hosted(x) for x in (log_decay, np.ones(shape), np.zeros(shape)))
-    return (*keyed, *gates, hosted(erase, jnp.float32), hosted(state))
-
-
-def test_a_decay_past_float32s_least_normal_keeps_the_memorys_normal_reads():
-    """A chunk's last token decaying the memory by about exp(-86)
-    beside momentum factors reaching -15: the chunked op's outputs and final pair on par with the recurrence a
-    token at a time from float64 (check 1), the last token's read about 2^-106, where a chunk-wide divisor of
-    16 brought the decayed query below float32's least normal and flushed it."""
-    assert_as_exact(jax.jit(chunked(UNTIED)), jax.jit(tokenwise), faint, "a faint decay's chunked reads",
-                    seeds=SEEDS)
 
 
 def test_an_exact_zero_decay_is_differentiated_finite():

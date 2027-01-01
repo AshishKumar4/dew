@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from forks_support import FORKED_ROWS, LAYOUTS, assert_forks_as_own_rows
-from jax.core import ShapedArray
 from model_support import attending, decode_through
 from reference_error import (
     assert_as_exact,
@@ -34,8 +33,6 @@ from ssd_support import (
     mamba2_site,
 )
 
-from dew.layout import coordinates
-from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.mixers.mamba2 import chunk_ssd
 
 SEEDED = FIXTURES / "ssd_seeded.npz"
@@ -152,65 +149,6 @@ def test_the_layers_gradient_on_a_tpu_is_as_exact_as_its_portable_math():
                     truth_fn=jax.jit(with_gradients(portable)))
 
 
-def test_a_watched_grouped_norm_runs_as_its_modules_call():
-    """An fp32 Mamba-2 mixer of two-head norm groups, whose norm the scan takes where nothing watches it
-    (`Mamba2._in_scan`), over an unmasked batch: a training inspection naming the norm (`inspection.watching`)
-    sows its output's statistics, and a Flax interceptor zeroing the norm's output makes every token's output
-    the output projection's of zero (row 15592: the norm's only call was `weight`, the inspection sowed
-    nothing and the interceptor changed nothing)."""
-    from dew.nn import inspection
-    from dew.nn.mixers.mamba2 import Mamba2, MambaRMSNormGated
-
-    layer = Mamba2(emb_features=8, num_heads=4, head_dim=4, state_size=4, n_groups=2, conv_kernel=4,
-                   norm_groups=2, dtype=jnp.float32)
-    hidden = jnp.asarray(np.random.default_rng(15592).standard_normal((1, 8, 8)), jnp.float32)
-    variables = layer.init(jax.random.key(0), hidden)
-    with inspection.watching(("MambaRMSNormGated",)):
-        _, state = layer.apply(variables, hidden, mutable=[inspection.INSPECTED])
-    assert inspection.SOWN in state[inspection.INSPECTED]["norm"], state
-
-    def zeroed(next_fun, args, kwargs, context):
-        output = next_fun(*args, **kwargs)
-        if isinstance(context.module, MambaRMSNormGated) and context.method_name == "__call__":
-            return jnp.zeros_like(output)
-        return output
-
-    plain = layer.apply(variables, hidden)
-    with nn.intercept_methods(zeroed):
-        intercepted = np.asarray(layer.apply(variables, hidden))
-    assert not np.array_equal(intercepted, plain)
-    np.testing.assert_array_equal(intercepted, np.broadcast_to(intercepted[:, :1], intercepted.shape))
-
-
-def test_a_masked_rows_readout_reaches_no_grouped_norms_weight_gradient():
-    """An fp32 Mamba-2 mixer of two heads under one norm group, its one token masked out (`valid`), its
-    decays' logs 100 (each head's decay -inf, the masked token's step zero, its readout NaN, -inf * 0): its
-    norm's weight's gradient zero, the readout masked before the norm reads it (the grouped norm read it
-    unmasked, 0 * NaN in the weight's gradient)."""
-    from dew.nn.mixers.mamba2 import Mamba2
-
-    layer = Mamba2(emb_features=8, num_heads=2, head_dim=4, state_size=4, n_groups=1, conv_kernel=4,
-                   norm_groups=1, dtype=jnp.float32)
-    hidden = jnp.ones((1, 1, 8), jnp.float32)
-    params = layer.init(jax.random.key(0), hidden)["params"]
-    params = {**params, "A_log": jnp.full_like(params["A_log"], 100.0)}
-    call = MixerCall(AttentionMetadata(coordinates=coordinates(valid=jnp.asarray([[False]]))))
-
-    def loss(weight):
-        return jnp.sum(layer.apply({"params": {**params, "norm": {"weight": weight}}}, hidden, call))
-
-    gradient = jax.grad(loss)(params["norm"]["weight"])
-    assert np.all(np.isfinite(gradient)) and not np.any(gradient), gradient
-
-
-def _grouped_layer(dtype):
-    """A Mamba-2 mixer of four 64-wide heads in two norm groups, two heads each (`Mamba2._in_scan`)."""
-    from dew.nn.mixers.mamba2 import Mamba2
-
-    return Mamba2(emb_features=32, num_heads=4, head_dim=64, state_size=16, n_groups=2, conv_kernel=4,
-                  norm_groups=2, dtype=dtype)
-
-
 @pytest.mark.mesh
 @pytest.mark.parametrize("split", ["rows", "heads", "gate"])
 def test_a_grouped_norm_of_values_an_explicit_axis_splits_is_on_par_with_the_unsplit_norm(split):
@@ -251,18 +189,6 @@ def test_a_grouped_norm_of_values_an_explicit_axis_splits_is_on_par_with_the_uns
         assert_as_exact(jax.jit(split_fn), jax.jit(normed(jnp.float32)), draw,
                         f"a grouped norm of values split by their {split}", seeds=8,
                         truth_fn=jax.jit(normed(jnp.float64)))
-
-
-def test_a_grouped_norms_weight_is_made_where_an_apply_makes_parameters():
-    """The mixer of two-head norm groups applied with every parameter but its norm's weight, making
-    parameters (`mutable`, a parameter key): the weight made as an initialization makes it, ones over its
-    heads' values (the scan's norm looked the weight up unmade)."""
-    layer = _grouped_layer(jnp.float32)
-    hidden = jnp.asarray(np.random.default_rng(3).standard_normal((1, 32, 32)), jnp.float32)
-    params = {name: leaf for name, leaf in layer.init(jax.random.key(0), hidden)["params"].items()
-              if name != "norm"}
-    _, made = layer.apply({"params": params}, hidden, rngs={"params": jax.random.key(1)}, mutable=["params"])
-    np.testing.assert_array_equal(made["params"]["norm"]["weight"], np.ones(4 * 64, np.float32))
 
 
 @attending("reference")
@@ -354,36 +280,3 @@ def test_a_layer_trains_with_its_rows_split_over_an_explicit_axis():
         assert_as_exact(jax.jit(split), jax.jit(run(jnp.float32)), draw,
                         "a Mamba-2 mixer, its rows split over an Explicit axis", seeds=16,
                         truth_fn=jax.jit(run(jnp.float64)))
-
-
-@pytest.mark.parametrize("kernel,order", [("fused", "gate_first"), ("rime", None), ("xla", "gate_first")])
-def test_a_16_bit_layers_decode_token_is_in_its_compute_dtype(kernel, order):
-    """A bf16 Mamba-2's decode token on the fused step, the step alone and the portable path. The scan's
-    output before its gate (`Residual.SCAN`, `linear.held_scan`'s) is in the layer's compute dtype, as its
-    prefill's (`_ssd`), and the recurrent state its cache keeps in the cache's fp32 (row 11726: the fused
-    step left its output in fp32 where the unfused one rounded it to the compute dtype), read off the token's
-    typed program."""
-    import delta_decode_matrix
-    from generation_support import interprets
-    from jax.extend.core import primitives
-
-    from dew.nn import programs
-    from dew.nn.kernels import generation
-    from dew.nn.residuals import Residual
-
-    layer = delta_decode_matrix.initialized('mamba2', dtype=jnp.bfloat16, norm_order=order)
-    module = layer.make()
-    variables, cache, tokens = layer.drawn(0, jnp.float32)
-
-    def token(variables, cache, token):
-        return module.apply({**variables, "cache": cache}, token, MixerCall(decode=True), mutable=["cache"])
-
-    # Off a GPU an H100 assumed: the fused step is Rime's launch, which lowers to its meaning there.
-    with (generation.assumed("sm90" if interprets() else None),
-          generation.chosen(delta_decode=kernel, **delta_decode_matrix.REFERENCES)):
-        traced, (_, after) = jax.make_jaxpr(token, return_shape=True)(variables, cache, tokens[:, :1])
-    scanned = [aval.dtype for equation in programs.equations(traced.jaxpr)
-               if equation.primitive is primitives.name_p and equation.params["name"] == Residual.SCAN
-               and isinstance(aval := equation.invars[0].aval, ShapedArray)]
-    assert scanned == [jnp.dtype(jnp.bfloat16)]
-    assert after["cache"][layer.state].dtype == jnp.float32

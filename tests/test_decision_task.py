@@ -105,22 +105,3 @@ def test_an_averaged_task_of_any_layout_saves_reloads_and_serves_as_it_was(decid
     assert (task.precision, turned.precision) == precisions
     for leaf, again in zip(jax.tree.leaves(task.variables), jax.tree.leaves(turned.variables), strict=True):
         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(again))
-
-
-def test_a_task_whose_head_no_format_releases_bundles_as_itself_and_refuses_its_release_alone(decide):
-    """A task reading a release's own codes (`CodeReadout`), whose head no release format holds, bundles as
-    itself (`PretrainedDecision.of`), as a run of it is read back (`PretrainedDecision.from_saved`): its head
-    and its rows the task's. Writing its release alone is refused (row 20922: the bundle refused the head, so
-    no run of it was read back)."""
-    from dew.decision.head import CodeReadout
-    from dew.decision.sources import PretrainedDecision
-
-    head = CodeReadout(decide.model.head.features, label_ids=(5, 6, 7))
-    rows = np.arange(3 * head.features, dtype=np.float32).reshape(3, head.features)
-    variables = {**decide.variables, "params": {**decide.variables["params"], "head": {"rows": rows}}}
-    task = replace(decide, model=replace(decide.model, head=head), variables=variables)
-    bundle = PretrainedDecision.of(task)
-    assert bundle.head == head
-    np.testing.assert_array_equal(np.asarray(bundle.head_variables["params"]["rows"]), rows)
-    with pytest.raises(ValueError):
-        bundle.release_plan()

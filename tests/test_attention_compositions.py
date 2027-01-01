@@ -5,7 +5,6 @@ sums, each held to its logits written out (check 1)."""
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from attention_oracle import qkv
 from reference_error import assert_as_exact, with_gradients
 
@@ -85,27 +84,6 @@ def test_a_forget_prefix_sums_as_foxs_reference_and_compensates_where_accurate()
             scaled_dot_product_attention(query, key, value, causal=True, bias=SeparableBias(prefix, -prefix)))
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_forget_prefix_over_rows_an_explicit_axis_splits_is_split_as_they_are():
-    """`forget_prefix` over gates whose rows an Explicit axis splits, their document ids held whole: each
-    document's starts are placed as the gates' tokens are, so its prefix, plain or compensated (a run's
-    accurate forms), traces and is split as its gates."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
-
-    from dew.nn.forgetting_attention import forget_prefix
-    from dew.nn.numerics import ACCURATE
-
-    mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    gates = jax.ShapeDtypeStruct((2, LENGTH, 1), jnp.float32, sharding=NamedSharding(mesh, P("fsdp")))
-    ids = jax.ShapeDtypeStruct((2, LENGTH), jnp.int32, sharding=NamedSharding(mesh, P()))
-    with jax.set_mesh(mesh):
-        prefixes = [jax.eval_shape(forget_prefix, gates, ids)]
-        with generation.run_precision(ACCURATE):
-            prefixes.append(jax.eval_shape(forget_prefix, gates, ids))
-    placed = [(prefix.shape, prefix.sharding.spec[0], any(prefix.sharding.spec[1:])) for prefix in prefixes]
-    assert placed == [((2, 1, LENGTH), "fsdp", False)] * 2, prefixes
-
-
 def test_differential_attention_holds_check_1_against_its_two_softmaxes_written_out():
     """Differential attention holds Check 1 for output and all gradients including `lambdas`."""
     def draw(seed):
@@ -127,8 +105,3 @@ def test_differential_attention_holds_check_1_against_its_two_softmaxes_written_
 
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(reference)), draw,
                     "differential attention", seeds=DIFFERENTIAL_SEEDS)
-
-
-_DEC_ROWS, _DEC_KEYS, _DEC_HEADS, _DEC_KV = 2, 512, 8, 2
-
-

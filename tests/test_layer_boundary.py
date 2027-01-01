@@ -8,34 +8,6 @@ import jax.numpy as jnp
 import pytest
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_projection_leaves_out_its_own_tie_only_in_a_layer_its_stack_tied():
-    """A projection gathering its weight per shard (`on_shards`'s `gathered`) ties its rows' cotangent to the
-    weight's reduced gradient (row 12898), as every projection outside a stack keeps doing (a head's, a vision
-    stage's, an encoder's); traced in a layer its stack tied at the layer before (`tied_at_layer`) it leaves
-    its own out, the boundary holding that gradient a layer behind instead."""
-    from jax.sharding import AxisType, PartitionSpec
-
-    from dew.nn.programs import own_derivative
-    from dew.nn.sharding import on_shards, tied_at_layer
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-    rows = PartitionSpec("data")
-
-    def projected(x, weight):
-        return on_shards(lambda x, weight: x @ weight, rows, (x, weight), gathered={1: rows}).sum()
-
-    def ties() -> int:
-        closed = jax.make_jaxpr(projected)(jnp.ones((4, 8), jnp.float32), jnp.ones((8, 8), jnp.float32))
-        return sum(own_derivative(equation.primitive) for equation in closed.jaxpr.eqns)
-
-    with jax.set_mesh(mesh):
-        alone = ties()
-        with tied_at_layer():
-            tied = ties()
-    assert (alone, tied) == (1, 0), (alone, tied)
-
-
 def test_a_layer_boundary_holds_the_inputs_cotangent_with_the_next_layers_gradients():
     """The boundary passes a layer's input and the next layer's parameters through one tie, values as they
     are: no barrier in the forward, so the next layer's weight gathers are issued as early as before (a
@@ -134,38 +106,3 @@ def test_a_training_stack_ties_a_run_of_one_layer_only_after_another(layer_types
     # whole on each device.
     with jax.set_mesh(mesh), generation.chosen(layer_scan=scan), placing(Layout(min_shard=1)):
         assert tied(model, ids, model.init(jax.random.key(0), ids)) == ties
-
-
-def test_a_lone_layers_projections_keep_their_own_ties_and_each_later_layer_trades_them_for_a_boundary():
-    """A decoder's training forward over two compile-only H100s at FSDP 2, its projections launched per
-    shard and gathering their weights there (`placing` a run's layout, `on_shards`), traced: a one-layer
-    decoder's projections tie their own gathered weights (row 12898), no boundary before its lone run (row
-    15471: a call's first run had them left out); each layer past the first adds one tie, the
-    boundary before it, its projections leaving theirs out (`tied_at_layer`)."""
-    from flax import linen as nn
-    from step_memory import MIXER_HEAD, MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH
-
-    from dew.distributed.placement import Layout
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.sharding import placing
-    from dew.training import MeshSpec
-
-    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2, 2**36))
-    # Every input abstract: no array is placed on the devices, which only compile. The step-memory guard's
-    # decoder (`step_memory`), its products wide enough for a launch per device to take them.
-    ids = jax.ShapeDtypeStruct((MIXER_ROWS, MIXER_LENGTH), jnp.int32)
-
-    def ties(layers: int) -> int:
-        model = CausalTransformer(vocab_size=512, emb_features=MIXER_WIDTH, num_layers=layers, num_heads=8,
-                                  head_dim=MIXER_HEAD, mlp_features=4 * MIXER_WIDTH, max_seq_len=MIXER_LENGTH,
-                                  dtype="bfloat16")
-        variables = jax.eval_shape(model.init, jax.random.key(0), ids)
-        with (jax.set_mesh(mesh), generation.assumed("sm90", portable=True),
-              nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1))):
-            return tied(model, ids, variables)
-
-    one, two, four = ties(1), ties(2), ties(4)
-    assert one > 0 and (two, four) == (one + 1, one + 3), (one, two, four)

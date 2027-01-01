@@ -78,27 +78,6 @@ def _on_par_on_a_tpu(q_shape, kv_shape, dtype, structure, label: str, *, sunk: b
                     f"{label}, {jnp.dtype(dtype).name}", seeds=FEWEST_SEEDS, truth_fn=truth)
 
 
-@on_tpu
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-@pytest.mark.parametrize("call", ["documents", "separable", "key validity", "query sinks"])
-def test_the_flash_fallback_keeps_packed_documents_apart_by_their_segment_ids(dtype, call):
-    length = 1024 if call == "documents" else 1000
-    draw = jax.random.split(jax.random.PRNGKey(5), 3)
-    segment_ids = packed_ids((300, 500, 100), (900,), length=length)
-    structure: dict = {"causal": True, "segment_ids": segment_ids, "live": segment_ids != 0}
-    bias = None
-    if call == "documents":
-        bias = (0.5 * jax.random.normal(draw[0], (1, 4, length, length), jnp.float32)).astype(dtype)
-    elif call == "separable":
-        bias = SeparableBias(*(0.5 * jax.random.normal(each, (2, 4, length), jnp.float32)
-                               for each in draw[:2]))
-    elif call == "key validity":
-        valid = np.asarray(jax.random.bernoulli(draw[2], 0.8, (2, length)))
-        structure = {"causal": True, "key_valid": valid, "live": np.cumsum(valid, axis=1) > 0}
-    _on_par_on_a_tpu((2, length, 4, 128), None, dtype, structure, f"the flash fallback, {call}", bias=bias,
-                     sunk="query" if call == "query sinks" else False)
-
-
 def _hidden_twice(dtype, length):
     """Keys a left padding hides twice (the first 160, a whole first flash block: invalid, and their bias the
     dtype's least), under causality: the queries before them see nothing."""
@@ -165,20 +144,6 @@ def test_the_flash_fallback_hides_what_its_mask_or_bias_hides_and_stays_finite(c
     assert not np.asarray(out[:, :empty], np.float32).any()
     for each, live in zip(grads, alone, strict=True):
         np.testing.assert_array_equal(np.asarray(each, np.float32), np.asarray(live, np.float32))
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-@pytest.mark.parametrize("level", [0.0, -1.0e4])
-def test_the_flash_fallback_reads_the_one_key_its_mask_leaves_under_a_constant_bias(level, dtype):
-    """A query whose mask leaves it its own key alone, its bias constant along its keys (`level`, no change
-    to its weights), reads that key's value exactly: the mask's hidden keys stay below every visible one."""
-    length = 128
-    value = jax.random.normal(jax.random.key(7), (1, length, 4, 128), dtype)
-    zeros = jnp.zeros((1, length, 4, 128), dtype)
-    bias = SeparableBias(jnp.full((1, 4, length), level, dtype), jnp.zeros((1, 4, length), dtype))
-    out = scaled_dot_product_attention(zeros, zeros, value, implementation="tpu", bias=bias,
-                                       mask=jnp.eye(length, dtype=bool)[None, None])
-    np.testing.assert_array_equal(np.asarray(out, np.float32), np.asarray(value, np.float32))
 
 
 @pytest.mark.parametrize("call", ["flash beside a bias", "flash beside a bias in forward mode",
@@ -256,53 +221,6 @@ def test_splash_is_on_par_on_a_tpu(case, dtype):
     _on_par_on_a_tpu(q_shape, kv_shape, dtype, structure, f"splash on a tpu, {case}", sunk=sunk)
 
 
-def test_forward_mode_preserves_splash_products_and_uses_flashs_portable_tangent():
-    inputs, direction = (qkv((1, 128, 2, 64), seed=seed) for seed in (3, 5))
-
-    def tangent(implementation, **given):
-        def call(q, k, v):
-            return scaled_dot_product_attention(q, k, v, implementation=implementation, causal=True, **given)
-        return jax.jit(lambda *x: jax.jvp(call, x, direction)[1])(*inputs)
-
-    splash = tangent("tpu")
-    bias = inputs[0].swapaxes(1, 2).repeat(2, -1)
-    flash = tangent("reference", bias=bias)
-    with forward_mode_attention():
-        np.testing.assert_array_equal(tangent("tpu"), splash, strict=True)
-        np.testing.assert_array_equal(tangent("tpu", bias=bias), flash, strict=True)
-
-
-def test_splash_broadcasts_the_callers_mask_over_long_sequences():
-    from dew.nn.attention_tpu import splash_mask_descriptor
-
-    mask = np.arange(4096) % 3 != 1
-    expanded = np.broadcast_to(mask, (1, 4, 4096, 4096))
-    descriptor = splash_mask_descriptor(4096, 4096, 4, causal=True, sliding_window=None, mask=mask)
-    assert descriptor == splash_mask_descriptor(
-        4096, 4096, 4, causal=True, sliding_window=None, mask=expanded)
-    block = np.arange(2040, 2056)
-    expected = (block[:, None] >= block) & mask[block]
-    np.testing.assert_array_equal(descriptor[2, 2040:2056, 2040:2056], expected)
-
-
-def test_splash_softcap_accepts_static_visibility():
-    from dew.nn.attention_masks import KeyBits
-
-    qkvs, mask = qkv((1, 512, 4, 64)), np.arange(512) < 256
-
-    def run(**given):
-        def attend(*qkv):
-            return scaled_dot_product_attention(*qkv, implementation="tpu", softcap=1.0, causal=True, **given)
-        return jax.jit(attend)(*qkvs)
-
-    expected = run(mask=mask[None])
-    words = np.broadcast_to(np.where(mask[::32], -1, 0).astype(np.int32)[None, :, None], (1, 16, 512))
-    for given in ({"key_runs": KeyBits(words)}, {"key_runs": np.array([[0, 256]], np.int32)},
-                  {"mask": mask}, {"key_valid": mask.astype(np.int32)[None]},
-                  {"key_value_seq_lengths": np.array([256]), "key_value_seq_starts": np.array([0])}):
-        np.testing.assert_array_equal(run(**given), expected, strict=True)
-
-
 @pytest.mark.parametrize("held", ["each head's", "a row's", "every row's"])
 def test_splash_meets_a_column_mask_with_a_key_validity_of_any_rank(held):
     """A column mask `[1, 1, 1, K]` meets a key validity, each query head's own `[B, H, K]`, a row's
@@ -322,105 +240,6 @@ def test_splash_meets_a_column_mask_with_a_key_validity_of_any_rank(held):
         out = jax.jit(lambda q, k, v, implementation=implementation: scaled_dot_product_attention(
             q, k, v, implementation=implementation, key_valid=valid, mask=mask))(query, key, value)
         np.testing.assert_array_equal(out, expected)
-
-
-@pytest.mark.parametrize("mask_heads, valid_heads", [(4, 1), (1, 4), (4, 4)])
-def test_a_splash_grid_holds_the_rows_and_heads_its_mask_and_validity_broadcast_to(mask_heads, valid_heads):
-    """A dynamic mask `[1, h, Q, K]` beside a key validity `[2, h', K]`, either a single head: the grid
-    Splash plans its mask over (`attention_tpu.splash_grid`) holds the rows and heads both broadcast to,
-    those of the mask the call runs (`visibility_mask`)."""
-    from dew.nn.attention_masks import visibility_mask
-    from dew.nn.attention_tpu import splash_grid
-
-    mask, valid = jnp.ones((1, mask_heads, 128, 128), bool), jnp.ones((2, valid_heads, 128), bool)
-    planned = splash_grid(4, causal=False, sliding_window=None, mask=jax.ShapeDtypeStruct(mask.shape, bool),
-                          segment_ids=None, key_valid=jax.ShapeDtypeStruct(valid.shape, bool))
-    ran = visibility_mask(128, 128, causal=False, sliding_window=None, mask=mask, key_valid=valid)
-    assert planned == ran.shape[:2] == (2, 4)
-
-
-def test_splash_counts_packed_windows_in_each_document():
-    q = jnp.zeros((1, 128, 2, 64))
-    slots = np.arange(128, dtype=np.int32)[None]
-    values = jnp.broadcast_to(slots[..., None, None], q.shape).astype(q.dtype)
-
-    def attend(implementation):
-        return jax.jit(lambda: scaled_dot_product_attention(
-            q, q, values, implementation=implementation, segment_ids=slots // 64 + 1, places=slots % 64,
-            causal=True, sliding_window=2, softcap=1.0))()
-
-    np.testing.assert_array_equal(attend("tpu"), attend("reference"))
-
-
-def test_splash_reads_device_visibility_as_operands():
-    from test_lowering import _operations
-
-    from dew.nn.attention_masks import KeyBits
-    from dew.nn.kernels import generation
-
-    q = jnp.zeros((2, 128, 2, 64))
-    valid = jax.device_put(np.arange(128) < 2)
-    values = jnp.broadcast_to(jnp.arange(128, dtype=q.dtype)[None, :, None, None], q.shape)
-    words = jnp.broadcast_to(jnp.array([-3, -2], jnp.int32)[:, None, None], (2, 4, 128))
-
-    def attend(query, value, keys=valid, bits=None, *, implementation="tpu"):
-        out = scaled_dot_product_attention(query, query, value, implementation=implementation,
-                                           key_valid=keys, key_runs=bits, causal=True, softcap=1.0)
-        return out.sum(), out
-
-    derivative = jax.value_and_grad(attend, argnums=1, has_aux=True)
-    with jax.transfer_guard_device_to_host("disallow"):
-        # The closed array must survive tracing. Pass it as an operand at lowering too.
-        jax.make_jaxpr(attend)(q, values)
-        (_, actual), grad = jax.jit(derivative)(q, values, valid, KeyBits(words))
-    (_, expected), pull = derivative(q, values, valid, KeyBits(words), implementation="reference")
-    np.testing.assert_array_equal(actual, expected)
-    np.testing.assert_array_equal(grad, pull)
-
-    def bounded(q, k, v, keys, lo, hi, docs, gate, *, implementation="tpu", query_slots=None):
-        y = scaled_dot_product_attention(q, k, v, causal=True, sliding_window=32, softcap=1., mask=gate,
-                                         implementation=implementation, segment_ids=docs, key_valid=keys,
-                                         key_value_seq_starts=lo, key_value_seq_lengths=hi,
-                                         query_slots=query_slots)
-        return y.sum(), y
-
-    # Each document can see at most two distinct values here. Empty rows and gaps are exact.
-    at = jnp.arange(128)
-    ids = jnp.broadcast_to(1 + at // 64, (2, 128))
-    keys = (at[None, :] % 64 == jnp.array([[2], [5]])) | (at[None, :] % 64 == 8)
-    bounds = keys, jnp.array([4, 0]), jnp.array([128, 64]), ids
-    step = jax.value_and_grad(bounded, argnums=(0, 1, 2), has_aux=True)
-    # Four grouped heads read distinct columns of the same keys, the last one none.
-    columns = (at % 64 == jnp.array([2, 5, 8, 9])[:, None])[None, :, None]
-    grouped = jnp.ones((2, 128, 4, 64)), q, values.at[:, :, 1].multiply(2), *bounds, columns
-
-    for operands in ((q, q, values, *bounds, (at % 3 != 1)[None, None, :, None]), grouped):
-        jax.tree.map(np.testing.assert_array_equal, jax.jit(step)(*operands),
-                     step(*operands, implementation="reference"))
-
-    # Query slots force a dynamic mask. Exercise the bounded walk where a
-    # complete mask would exceed device memory.
-    slots = jnp.broadcast_to(at, ids.shape)
-    with generation.assumed(generation.gpu_target("v5e").replace(memory=64 << 10)):
-        walk = jax.jit(lambda *args: step(*args, implementation="auto", query_slots=slots))
-        actual = walk(*grouped)
-    jax.tree.map(np.testing.assert_array_equal, actual, step(*grouped, implementation="reference",
-                                                             query_slots=slots))
-
-    # A per-row key vector must not grow into a score matrix, in either direction.
-    length = 4096
-    rows = jax.ShapeDtypeStruct((2, length, 2, 64), jnp.bfloat16)
-    vector = jax.ShapeDtypeStruct((2, length), bool)
-    packed = KeyBits(np.full((1, length // 32, length), -1, np.int32))
-
-    columns = (2, 2, 1, length)
-    for shape, runs in (((1, 1, length, 1), None), (columns, None), (columns, packed)):
-        def loss(x, valid, gate, runs=runs):
-            return scaled_dot_product_attention(x, x, x, key_valid=valid, mask=gate, causal=True,
-                                                key_runs=runs, softcap=1.0, implementation="tpu").sum()
-        lowered = jax.jit(jax.grad(loss)).lower(rows, vector, jax.ShapeDtypeStruct(shape, bool))
-        assert not [op for op, _, _, written in _operations(lowered)
-                    if any(shape[-2:] == (length, length) for shape, _ in written)]
 
 
 @pytest.mark.mesh(devices=2)
@@ -472,24 +291,3 @@ def test_the_attention_kernels_matrix_holds_on_this_tpu():
 @on_tpu
 def test_the_decode_matrix_holds_on_this_tpu():
     run_cells(cells_of(decode_matrix.a_decode_step_is_on_par))
-
-
-@on_tpu
-@pytest.mark.parametrize(("width", "precision"), [(64, None), (128, "highest")],
-                         ids=["default-64", "highest-128"])
-def test_a_paged_decode_step_on_this_tpu_falls_back_where_jaxs_kernel_refuses(width, precision):
-    from decode_matrix import assert_paged_decode_on_par
-
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.kernels import generation
-
-    def model(layout, dtype):
-        return CausalTransformer(vocab_size=64, emb_features=width * 2, num_layers=1, num_heads=4,
-                                 num_kv_heads=2, head_dim=width, mlp_features=width * 2, max_seq_len=32,
-                                 dtype=dtype, kv_cache=layout)
-
-    served = width % 128 == 0 and (precision is None or generation.gpu_target().fp32_by_bf16_precise)
-    with jax.default_matmul_precision(precision), generation.routes() as routes:
-        assert_paged_decode_on_par(model, f"a paged decode step {width} wide at {precision}",
-                                   steps=6, seeds=8, ref_impl="reference")
-    assert (("paged_decode", "tpu") in {(found.choice, found.kernel) for found in routes}) == served

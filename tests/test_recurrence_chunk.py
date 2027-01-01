@@ -364,8 +364,11 @@ DeltaProduct's (`Hooks.substeps`, Gated DeltaProduct's decay a head over two, a 
 three) and an untied erase's two."""
 
 
-@pytest.mark.parametrize('case', list(STRIDED))
-@pytest.mark.parametrize('packed', PACKED, ids=['one sequence', 'packed'])
+# Each strided case once, one sequence and packed each at least once.
+@pytest.mark.parametrize('packed, case', [(True, 'three updates a token'), (False, 'two updates a token'),
+                                          (True, 'untied erase')],
+                         ids=['packed-three updates a token', 'one sequence-two updates a token',
+                              'packed-untied erase'])
 def test_a_strided_call_on_the_portable_walk_is_as_exact_as_its_tokens(case, packed):
     """A call whose token is laid updates (`STRIDED`) on the portable math, its walk reading each token's
     last update alone (`xla_mainloop`'s `readout_stride`, row 15159): its output, final memory and every

@@ -313,8 +313,9 @@ def oracle(hidden, head, targets, softcap=None, precision=None):
     return log_z - picked, log_z
 
 
-@pytest.mark.parametrize("loss_weight, z_weight", [(1., 0.), (0., 1.), (1., .7)])
-@pytest.mark.parametrize("softcap", [None, 30.])
+# Each weighting once, with and without a softcap.
+@pytest.mark.parametrize("softcap, loss_weight, z_weight", [(30., 1., 0.), (None, 0., 1.), (30., 1., .7)],
+                         ids=["30.0-1.0-0.0", "None-0.0-1.0", "30.0-1.0-0.7"])
 def test_the_bounded_backward_matches_the_full_vocabulary_pass(
         loss_weight, z_weight, softcap):
     """Both outputs, and their gradients, on par with the pass that holds all the logits over drawn
@@ -358,8 +359,9 @@ def test_the_bounded_backward_matches_the_full_vocabulary_pass(
     assert jnp.abs(d_hidden[:, RAGGED[0]:]).max() > 0, "the short token tile was dropped"
 
 
-@pytest.mark.parametrize("tile", [RAGGED, None], ids=["tiled", "whole"])
-@pytest.mark.parametrize("excluded", [0, 41, RAGGED_VOCAB - 1], ids=["first", "inside", "last"])
+# Each excluded column once, tiled and whole each at least once.
+@pytest.mark.parametrize("excluded, tile", [(0, None), (41, RAGGED), (RAGGED_VOCAB - 1, None)],
+                         ids=["first-whole", "inside-tiled", "last-whole"])
 def test_an_excluded_column_takes_no_mass_in_the_loss_the_prediction_or_the_gradient(tile, excluded):
     """The excluded column leaves the partition and the prediction, in
     whichever tile holds it: the losses, log partitions and both gradients

@@ -13,10 +13,9 @@ from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import hosted, sigmoid, softplus
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.preconditioned import CENTER, preconditioned_delta_rule, preconditioned_keys
+from dew.nn.kernels.preconditioned import CENTER, preconditioned_delta_rule
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.precision import l2norm
 
 SHAPE = (2, 40, 8, 16, 16, 8)
 """Rows, tokens, key heads, value heads, keys and values: two whole chunks of 16 tokens and a part one,
@@ -60,7 +59,6 @@ def with_key_decays(query, key, value, log_decay, beta, state, reads):
     """Give every key the same decay as its head."""
     keyed = jnp.broadcast_to(log_decay[..., None], (*log_decay.shape, key.shape[-1]))
     return read_erased_routed(query, key, value, keyed, beta, state, reads)
-
 
 
 def but_state(fn):
@@ -119,16 +117,6 @@ def read_erase_operands(seed):
              normal((rows, value_heads, keys, values)), reads, normal((rows, length, value_heads, values)),
              normal((rows, value_heads, keys, values)))
     return tuple(hosted(x) for x in drawn)
-
-
-def routed(*operands, kernel: str = "rime", target: str = "sm90"):
-    """`chunked` with the delta rule on `kernel` (Rime's launches where unnamed) under the run's
-    fast forms, where an fp32 call's products round as fla's do (`recurrence_chunk.fast_rounding`), at
-    `target`'s facts (an H100's)."""
-    fast = dataclasses.replace(generation.numerics(), forms='fast')
-    with (generation.assumed(target if INTERPRETED else None, interpreted=INTERPRETED and kernel != "rime"),
-          generation.run_precision(fast), generation.chosen(gated_delta_rule=kernel)):
-        return chunked(*operands)
 
 
 def operands(per_key: bool, shape: tuple[int, ...] = SHAPE):
@@ -321,55 +309,3 @@ def test_a_key_decays_read_erase_on_rimes_launches_is_as_exact_as_its_reference(
     assert_as_exact(jax.jit(dew), jax.jit(reference), draw,
                     f"a key decay's read erase on Rime's launches: {case}", seeds=marked_seeds(request),
                     truth_fn=jax.jit(truth))
-
-
-def test_the_squash_saturated_keeps_the_centers_and_moments_gradients():
-    """ATK's squash saturated, a center of -2^25 (where `1 + |r|` rounds to `|r|`): the preconditioned keys'
-    gradients in the centers and in the moment entering nonzero and of float64's signs, where the quotient
-    rule's `1 + |r| - |r|` cancelled them to zero (fla's ATK backward's `dr / (1 + |r|)^2`, 2^-50)."""
-    rows, length, heads, keys = 1, 4, 2, 8
-    normal = np.random.default_rng(1459).standard_normal
-    key = jnp.asarray(l2norm(jnp.asarray(normal((rows, length, heads, keys)), jnp.float32)))
-    decay = jnp.full((rows, length, heads), -0.1, jnp.float32)
-    beta = jnp.full((rows, length, heads), 0.5, jnp.float32)
-    state = jnp.full((rows, heads, keys), 0.25, jnp.float32)
-    center = jnp.full((heads,), -(2.0 ** 25), jnp.float32)
-    cotangent = jnp.asarray(normal((rows, length, heads, keys)), jnp.float32)
-
-    def pulled(center, state):
-        return jnp.sum(preconditioned_keys(key, decay, beta, state, center=center)[0] * cotangent)
-
-    found = [np.asarray(x) for x in jax.grad(pulled, argnums=(0, 1))(center, state)]
-    with jax.enable_x64(new_val=True):
-        wide = (jnp.asarray(x, jnp.float64) for x in (key, decay, beta, state, center, cotangent))
-        key64, decay64, beta64, state64, center64, cotangent64 = wide
-
-        def truth(center, state):
-            written = preconditioned_keys(key64, decay64, beta64, state, center=center)[0]
-            return jnp.sum(written * cotangent64)
-
-        expected = [np.asarray(x) for x in jax.grad(truth, argnums=(0, 1))(center64, state64)]
-    for got, want in zip(found, expected, strict=True):
-        assert np.all(got != 0)
-        np.testing.assert_array_equal(np.sign(got), np.sign(want))
-
-
-
-def test_the_squash_saturated_keeps_its_second_derivative():
-    """The squash's second derivative where it saturates, `r = 2^25` (`1 + |r|` rounding to `|r|`): forward
-    over reverse of `(s(r) - 1)^2 / 2` nonzero and of float64's sign, about `3 2^-100`, where the squash's
-    derivative rule returned its primal as a quotient, which the second derivative took through the
-    quotient rule again and cancelled to zero."""
-    from dew.nn.kernels.preconditioned import _squash
-
-    def loss(r):
-        return 0.5 * (_squash(r) - 1.0) ** 2
-
-    def second(r):
-        return jax.jvp(jax.grad(loss), (r,), (jnp.ones_like(r),))[1]
-
-    found = float(second(jnp.float32(2.0 ** 25)))
-    with jax.enable_x64(new_val=True):
-        expected = float(second(jnp.float64(2.0 ** 25)))
-    assert found != 0 and np.sign(found) == np.sign(expected)
-

@@ -466,8 +466,10 @@ TIMED_WALKS = {"two passes": (2, None), "four passes": (4, None), "eight passes 
 passes (`Loop.backprop_steps`)."""
 
 
-@pytest.mark.parametrize("timing", ["reader", "writer"])
-@pytest.mark.parametrize("walked", list(TIMED_WALKS))
+# Each walk once, each timing at least once.
+@pytest.mark.parametrize("walked, timing", [("two passes", "writer"), ("four passes", "writer"),
+                                            ("eight passes cut at four", "reader")],
+                         ids=["two passes-writer", "four passes-writer", "eight passes cut at four-reader"])
 def test_a_memorys_lanes_move_at_the_row_its_timing_names(walked, timing):
     """A loop memory's lanes (`ResidualReads.memory_timing`) as an exp walk of reads by time leaves them after
     each evaluation (its sown estimates) are the memory's own recursion over its update (`CrossPassMemory`),

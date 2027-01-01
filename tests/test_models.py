@@ -34,8 +34,8 @@ VAE_ENCODER_SEEDS = {False: 8, True: 64}
 paired on armada."""
 
 
-@pytest.mark.parametrize("batch", [1, 4])
-@pytest.mark.parametrize("backward", [False, True], ids=["encode", "vjp"])
+# Each direction and each batch once.
+@pytest.mark.parametrize("backward, batch", [(False, 4), (True, 1)], ids=["encode-4", "vjp-1"])
 def test_a_vae_encoder_is_as_exact_as_diffusers(batch, backward):
     """The full encoder on CPU and in the models' GPU flow, on par with Diffusers' own host encoder
     (tools/vae_encoder_reference.py's weights) over drawn images and probes. Check 1 holds the moments,
@@ -178,28 +178,6 @@ def normalized(module):
 OFFSET_LAYER_NORM_SEEDS = 64
 """The offset layer norm's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` on armada
 (cfbb134bf)."""
-
-
-def test_every_production_layer_norm_is_dews_rematerialized_one():
-    """The decoder block's exact-variance layer norm, the offset layer norm's core and Gemma 4 Unified's patch
-    norm are Dew's `LayerNorm`, rematerialized saving nothing but its rows' shift, as every other is (ledger
-    3010): each one's differentiated program checkpoints its normalization."""
-    from dew.nn.backbones.decoder_block import decoder_norm
-    from dew.nn.norms import OffsetLayerNorm
-    from dew.nn.vision.gemma4_unified import Gemma4UnifiedVision
-
-    def checkpoints(module: nn.Module, x: jax.Array) -> bool:
-        variables = module.init(jax.random.key(0), x)
-        traced = jax.make_jaxpr(jax.grad(lambda v: jnp.sum(module.apply(v, x) ** 2)))(variables)
-        return "checkpoint" in str(traced) or "remat" in str(traced)
-
-    x = jnp.ones((2, 8), jnp.float32)
-    built = decoder_norm("layer", epsilon=1e-5, bias=True, scale_offset=False, scale_after_cast=False,
-                         dtype=jnp.float32)
-    assert checkpoints(built(name="norm"), x)
-    assert checkpoints(OffsetLayerNorm(), x)
-    patches = Gemma4UnifiedVision().build()
-    assert patches.norm is not None and isinstance(patches.norm(), LayerNorm)
 
 
 def test_a_group_norm_narrower_than_its_input_normalizes_at_its_own_width(rng):

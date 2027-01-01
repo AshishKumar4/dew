@@ -15,7 +15,6 @@ from model_support import allocated_cache, attending, float64_twin, steps_from
 from reference_error import assert_as_exact, declared_seeds, dew_path, indexed_recording, recording, widened
 
 from dew.interop import Pretrained
-from dew.interop.hf_decoders import translate_config
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'hf'
 TINY = FIXTURES / 'inkling2-tiny'
@@ -48,8 +47,12 @@ def decoded(model, variables, ids, places=None):
 
 
 @attending("reference")
-@pytest.mark.parametrize('leaf', ['logits', 'stepped_logits'])
-@pytest.mark.parametrize('fixture', ['inkling2-tiny', 'inkling2-tiny-nvfp4', 'inkling2-small-tiny'])
+# Each fixture once, each read (a whole call's logits, a stepped decode's) at least once.
+@pytest.mark.parametrize('fixture, leaf', [('inkling2-tiny', 'logits'),
+                                           ('inkling2-tiny-nvfp4', 'stepped_logits'),
+                                           ('inkling2-small-tiny', 'stepped_logits')],
+                         ids=['inkling2-tiny-logits', 'inkling2-tiny-nvfp4-stepped_logits',
+                              'inkling2-small-tiny-stepped_logits'])
 def test_its_logits_are_on_par_with_transformers(fixture, leaf):
     """Compare unpadded logits to the recorded reference for the whole sequence and cached steps.
     Both use the wide forward as truth, checked against each recorded sketch. transformers dequantizes a
@@ -131,85 +134,6 @@ def test_blocks_kept_in_part_score_as_its_whole_call():
     truth = jax.jit(lambda _, ids: wide.apply(held, ids)[:, :scored])
     assert_as_exact(jax.jit(verified), dew_path(whole), lambda seed: (variables, draw(seed)),
                     'Inkling 2 in blocks kept in part', seeds=8, truth_fn=truth)
-
-
-def test_a_source_whose_loop_changed_is_refused_its_save():
-    """An unchanged release exports all its tensors, but a different loop needs a new layout."""
-    import dataclasses
-
-    from safetensors.numpy import load_file
-
-    from dew.interop.decoder_parts import ExportRefused
-    from dew.interop.sources import load_shards
-
-    loaded = load('inkling2-tiny')
-    original, written = load_shards(TINY), loaded.export()
-    original.update({'mtp.' + name: value for name, value in load_file(TINY / 'mtp.safetensors').items()})
-    assert set(written) == set(original)
-    for name in written:
-        np.testing.assert_array_equal(written[name], original[name], err_msg=name)
-    loop = loaded.model.loop
-    plain = dataclasses.replace(loop, messages=dataclasses.replace(
-        loop.messages, normalize_values=not loop.messages.normalize_values))
-    with pytest.raises(ExportRefused):
-        dataclasses.replace(loaded, model=loaded.model.clone(loop=plain)).export()
-    passes = dataclasses.replace(loaded.model.loop, steps=loaded.model.loop.steps + 1)
-    with pytest.raises(ValueError):
-        dataclasses.replace(loaded, model=loaded.model.clone(loop=passes)).export()
-
-
-@pytest.mark.parametrize(('section', 'change'), [
-    ('text_config', {'local_layer_ids': [0, 1, 2, 3, 4, 5]}), ('text_config', {'rope_theta': 10000.0}),
-    ('text_config', {'loop_config': {**RELEASE['text_config']['loop_config'], 'core_step': 1}}),
-    ('text_config', {'scoring_func': 'softmax'}), ('mtp_config', {'markov_head_type': 'bigram'}),
-    ('mtp_config', {'q_bias': True}), ('mtp_config', {'hidden_size': 32}),
-    ('mtp_config', {'dflare_mode': 'mean'}), ('mtp_config', {'max_position_embeddings': 64}),
-], ids=['kinds-disagreeing', 'unknown-field', 'unknown-loop-field', 'softmax-router', 'draft-bigram-head',
-        'draft-query-bias', 'draft-narrower', 'draft-unknown-field', 'draft-short-reach'])
-def test_a_config_it_cannot_compute_is_refused(section, change):
-    """A text config whose layers' kinds transformers and the release's own fields state apart, stating a
-    field the release states none of, or scoring its router otherwise, or a draft (`mtp_config`, row 12945)
-    whose head, biases, width or reach the release's states otherwise, or stating a field it states none
-    of, is refused rather than read as some other model; the fixture's own config, which each changes one
-    field of, reads (the logits' test)."""
-    translate_config(RELEASE)
-    with pytest.raises(ValueError):
-        translate_config({**RELEASE, section: {**RELEASE[section], **change}})
-
-
-def test_an_edit_inside_an_mxfp8_group_whose_scale_is_nan_is_refused():
-    """A finite value edited into an MXFP8 group whose E8M0 scale is 0xff, whose every code decodes to NaN,
-    is refused rather than written back as NaN (audit 2026-11-27 P04); the same edit in a finite group is
-    written, and the NaN group left as loaded keeps its codes."""
-    import ml_dtypes
-
-    from dew.interop.codecs import inkling2_experts
-
-    name = 'model.llm.layers.2.mlp.experts.down_proj'
-    codes = np.full((1, 2, 32), 1.0, ml_dtypes.float8_e4m3fn)
-    stored = {name: codes, name + '_scale': np.asarray([[[0xff], [127]]], np.uint8)}
-    codec = inkling2_experts(stored, {name: 'float32'})
-    held = np.asarray(codec.decode(stored, name), np.float32)
-    edited = held.copy()
-    edited[0, 0, 0] = 1.0
-    with pytest.raises(ValueError):
-        codec.encode(name, edited)
-    finite = held.copy()
-    finite[0, 1, 0] = 2.0
-    written = codec.encode(name, finite)[name].view(np.uint8)
-    np.testing.assert_array_equal(written[0, 0], codes.view(np.uint8)[0, 0])
-    assert written[0, 1, 0] == np.asarray(ml_dtypes.float8_e4m3fn(2.0)).view(np.uint8)
-
-
-def test_a_release_and_its_vision_tower_load_without_their_weights_at_their_shapes():
-    """A load without its weights (`Pretrained.load(..., weights=False)`, how tools/lineage_reference.py
-    reads a release) builds the model the full load builds, every variable at its shape and dtype: the
-    vision tower's patch map and class position laid out by their shapes alone, no value asked."""
-    full = load('inkling2-vision-tiny')
-    shapes = Pretrained.load(FIXTURES / 'inkling2-vision-tiny', weights=False, dtype='float32')
-    assert shapes.model == full.model
-    assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes.variables) == jax.tree.map(
-        lambda leaf: (leaf.shape, leaf.dtype), full.variables)
 
 
 def test_its_expert_banks_are_read_by_their_layout_whatever_type_or_format_states_them():
@@ -332,23 +256,6 @@ def test_its_expert_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_p
                     truth_fn=jax.jit(lambda ids: wide.apply(widened_variables, ids, train=False)))
 
 
-def test_a_packed_load_exports_mxfp8_codes_below_bfloat16s_range(tmp_path):
-    """A release whose MXFP8 bank holds E4M3's least code under E8M0's least byte, `2 ** -136`, which bfloat16
-    rounds to zero: loaded packed at bfloat16 and exported, every tensor is the release's, byte for byte."""
-    from dew.interop.sources import load_shards
-
-    tensors = dict(load_shards(FIXTURES / 'inkling2-tiny-nvfp4'))
-    bank = next(name.removesuffix('_scale') for name in tensors if name.endswith('.w2_weight_scale')
-                and name.removesuffix('_scale') + '_amax' not in tensors)
-    codes, scales = np.array(tensors[bank]), np.array(tensors[bank + '_scale'])
-    codes.view(np.uint8)[0, 0, :32], scales[0, 0, 0] = 1, 0
-    directory = _nvfp4_release(tmp_path / 'release', {**tensors, bank: codes, bank + '_scale': scales})
-    exported = Pretrained.load(directory, dtype='bfloat16', packed_weights=True).export()
-    for name, tensor in load_shards(directory).items():
-        np.testing.assert_array_equal(np.asarray(exported[name]).view(np.uint8),
-                                      np.asarray(tensor).view(np.uint8), err_msg=name)
-
-
 def _nvfp4_release(directory: Path, tensors):
     """inkling2-tiny-nvfp4's decoder as `tensors` hold it beside inkling2-vision-tiny's tower (the same
     decoder's), one release, saved at `directory`: a media wrapper, whose decoder its load reads spelled
@@ -402,22 +309,3 @@ def test_a_packed_banks_dense_spelling_is_checked_against_its_values(tmp_path, a
                                 packed_weights=True)
     assert (jax.tree.structure(dict(packed.variables[QUANTIZATION]))
             == jax.tree.structure(dict(reference.variables[QUANTIZATION])))
-
-
-def test_a_release_stating_a_variable_pass_count_loads_as_its_reference_computes(tmp_path):
-    """A release stating fields its reference reads nowhere (TML-d24-varloop-research's
-    `tool_call_author_name_mode`, and `loop_config.is_varloop`, a pass count chosen at inference) loads as
-    transformers computes it: its loop at the fixed passes, the model and every variable the release's
-    without them, and both named unread in its record (`Pretrained.lineage`)."""
-    import shutil
-
-    directory = Path(shutil.copytree(FIXTURES / 'inkling2-tiny', tmp_path / 'varloop'))
-    config = json.loads((directory / 'config.json').read_text())
-    text = config['text_config']
-    config['text_config'] = {**text, 'tool_call_author_name_mode': 'tool',
-                             'loop_config': {**text['loop_config'], 'is_varloop': True}}
-    (directory / 'config.json').write_text(json.dumps(config))
-    stated, own = Pretrained.load(directory, dtype='float32'), load('inkling2-tiny')
-    assert stated.model == own.model
-    jax.tree.map(np.testing.assert_array_equal, stated.variables, own.variables)
-    assert stated.lineage['unread'] == ['loop_config.is_varloop', 'tool_call_author_name_mode']

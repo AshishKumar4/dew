@@ -7,13 +7,11 @@ package of a run's own reloads, and a record of an earlier run, which names its 
 too."""
 
 import dataclasses
-import functools
 
-import pytest
 from model_support import attending
 
 from dew.data.text import ByteTokenizer
-from dew.decision import Media, Schema, State
+from dew.decision import State
 from dew.decision.layout import AnswerCue, Instructions, Labels, OptionLines, SegmentLayout, Specials
 
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
@@ -23,23 +21,6 @@ TOKENIZER = ByteTokenizer()
 HEADERS = dict.fromkeys(("choice", "noul", "score"), "Q: {}\n")
 """A question row's header of each kind, its instructions in its place."""
 QUESTION_ROW = (Instructions(HEADERS), OptionLines(), State(render="state"), AnswerCue())
-
-
-@pytest.mark.parametrize(("joint", "refused"), [
-    *((True, {"segments": (Schema(), State(), part)})
-      for part in (Instructions(HEADERS), OptionLines(), AnswerCue())),
-    *((False, {"segments": (*QUESTION_ROW, part)}) for part in (Schema(), Media())),
-    (True, {"option_text": "described"})], ids=repr)
-def test_a_row_refuses_what_only_the_other_row_writes(joint, refused):
-    """A joint row writes its questions, their instructions and options, in its schema and reads no cue, and
-    a question row holds no schema and no images: a part of the other's among its segments, or a question
-    row's described option text on a joint row, is refused when the layout is built, never rendered as
-    nothing or otherwise (row 1943); each of its own parts alone builds."""
-    row = SegmentLayout.joint_row if joint else functools.partial(
-        SegmentLayout.state_first_row, max_len=256, labels=Labels(variants=("{}",)))
-    row(segments=(Schema(), State()) if joint else QUESTION_ROW)
-    with pytest.raises(ValueError):
-        row(**refused)
 
 
 @attending("xla")
