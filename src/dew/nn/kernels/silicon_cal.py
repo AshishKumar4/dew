@@ -133,10 +133,8 @@ def _median_kernel_seconds(timer, fn: Callable, *args, evicted: bool, repeats: i
 def probe_node_silicon(
     device: _DeviceLike | None = None,
     *,
-    force: bool = False,
     read_clock: Callable[[], int | None] | None = None,
     bus_id: str | None = None,
-    timing: Callable | None = None,
     use_cache: bool = True,
 ) -> cost.NodeSiliconProfile | None:
     """One-time ~1-2 s live GPU silicon calibration probe measuring sustained SM clock, HBM streaming
@@ -158,12 +156,11 @@ def probe_node_silicon(
     if sku is None:
         return None
     resolved_bus = device_bus_id(target_device) if bus_id is None else bus_id
-    if use_cache and not force:
+    if use_cache:
         cached = load_cached_silicon_profile(kind, bus_id=resolved_bus)
         if cached is not None:
             return cached
 
-    timer_factory = device_time if timing is None else timing
     dram_bps: float | None = None
     l2_bps: float | None = None
     tensor_fps: float | None = None
@@ -175,7 +172,7 @@ def probe_node_silicon(
     )
 
     try:
-        with device_ctx, timer_factory() as timer:
+        with device_ctx, device_time() as timer:
             hbm_buf = jnp.ones((_HBM_ELEMENTS,), jnp.float32)
             hbm_s = _median_kernel_seconds(
                 timer, _hbm_probe_op, hbm_buf, evicted=True, repeats=_PROBE_REPEATS
@@ -316,15 +313,13 @@ def _should_run_oracle(sku: str, nvgpu_home: Path, mode: Literal["off", "on", "a
     return True
 
 
-def oracle_enabled_for(
-    target_or_kind: targets.GpuTarget | str, *, nvgpu_home: str | Path | None = None
-) -> bool:
+def oracle_enabled_for(target_or_kind: targets.GpuTarget | str) -> bool:
     """Whether off-GPU `nvgpu-lean` finalist refinement is active for `target_or_kind`."""
     mode = _oracle_env_mode()
     if mode == "off":
         return False
     target = generation.gpu_target(target_or_kind) if isinstance(target_or_kind, str) else target_or_kind
-    home_raw = os.environ.get("NVGPU_LEAN_HOME") if nvgpu_home is None else str(nvgpu_home)
+    home_raw = os.environ.get("NVGPU_LEAN_HOME")
     if not home_raw:
         return False
     if (mismatch := oracle_target_mismatch(target)) is not None:
@@ -340,10 +335,8 @@ def _export_candidate(
     timed: Callable,
     specs: Sequence[jax.ShapeDtypeStruct],
     *,
-    export_platforms: tuple[str, ...],
-    target: targets.GpuTarget | None = None,
+    target: targets.GpuTarget,
     placed: tuning.Placement | None = None,
-    kind: str | None = None,
 ) -> bytes:
     """Export one runnable finalist candidate (preserving admitted `target`, placement assumptions,
     hooks, reverse-mode pullbacks, and admitted replays) to serialized StableHLO without concrete
@@ -352,36 +345,24 @@ def _export_candidate(
     placed_specs = tuple(specs)
     # On the assumed GPU's mesh alone (`programs.meshless`), where its target names one.
     placing: tuple[Callable[[], contextlib.AbstractContextManager[None]], ...] = ()
-    if "cuda" in export_platforms:
-        resolved = (
-            target
-            if target is not None
-            else (
-                placed.assumption.target
-                if placed is not None
-                and placed.assumption is not None
-                and placed.assumption.target is not None
-                else generation.gpu_target(kind)
-            )
+    if generation.capability(target.generation) is not None and target.shared_limit is not None:
+        mesh = generation.gpu_mesh(jax.sharding.AbstractMesh((1,), ("launch",)), target)
+        sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+        placed_specs = tuple(
+            jax.ShapeDtypeStruct(s.shape, s.dtype, sharding=sharding) for s in specs
         )
-        if generation.capability(resolved.generation) is not None and resolved.shared_limit is not None:
-            mesh = generation.gpu_mesh(jax.sharding.AbstractMesh((1,), ("launch",)), resolved)
-            sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-            placed_specs = tuple(
-                jax.ShapeDtypeStruct(s.shape, s.dtype, sharding=sharding) for s in specs
-            )
-            assumption = placed.assumption if placed is not None else None
-            if assumption is not None and assumption.target == resolved:
-                assuming = functools.partial(generation.reassumed, assumption)
-            else:
-                portable = assumption.portable if assumption is not None else False
-                assuming = functools.partial(generation.assumed, resolved, portable=portable)
-            placing = (assuming, functools.partial(jax.sharding.use_abstract_mesh, mesh))
+        assumption = placed.assumption if placed is not None else None
+        if assumption is not None and assumption.target == target:
+            assuming = functools.partial(generation.reassumed, assumption)
+        else:
+            portable = assumption.portable if assumption is not None else False
+            assuming = functools.partial(generation.assumed, target, portable=portable)
+        placing = (assuming, functools.partial(jax.sharding.use_abstract_mesh, mesh))
 
     def exported() -> jax.export.Exported:
         return jax.export.export(
             options.owned_program(timed)._jitted(),
-            platforms=export_platforms,
+            platforms=("cuda",),
             disabled_checks=checks,
         )(*placed_specs)
 
@@ -510,32 +491,25 @@ def oracle_time_finalists(
     specs: Sequence[jax.ShapeDtypeStruct],
     finalists: Sequence[Hashable],
     *,
-    kind: str | None = None,
-    target: targets.GpuTarget | None = None,
+    target: targets.GpuTarget,
     placed: tuning.Placement | None = None,
     op: tuning.KernelOp | None = None,
     launch_counts: Mapping[Hashable, int] | None = None,
-    max_finalists: int | None = None,
-    timeout_s: float | None = None,
-    nvgpu_home: str | Path | None = None,
-    export_platforms: tuple[str, ...] = ("cuda",),
 ) -> dict[Hashable, tuple[int, float, float]] | None:
     """Time shortlisted candidates on `nvgpu-lean`'s cycle-level simulator by exporting each
     candidate's exact runnable program (preserving admitted `target`, placement assumptions, hooks,
     and replays) over abstract `specs`, returning `{config: (cycles, sim_clock_mhz, log_sigma)}` for
     `dew._rime.facts.refine_finalists_with_oracle`."""
-    resolved_target = target if target is not None else generation.gpu_target(kind)
-    if len(finalists) < 2 or not oracle_enabled_for(resolved_target, nvgpu_home=nvgpu_home):
+    if len(finalists) < 2 or not oracle_enabled_for(target):
         return None
-    sku = cost.sku_for_device(resolved_target.device_kind, pinned_only=True)
+    sku = cost.sku_for_device(target.device_kind, pinned_only=True)
     assert sku is not None
-    home = Path(os.environ["NVGPU_LEAN_HOME"] if nvgpu_home is None else str(nvgpu_home))
+    home = Path(os.environ["NVGPU_LEAN_HOME"])
 
-    window = finalists if max_finalists is None else finalists[:max_finalists]
-    chosen = [cfg for cfg in window if timed_by_cfg.get(cfg) is not None]
+    chosen = [cfg for cfg in finalists if timed_by_cfg.get(cfg) is not None]
     if len(chosen) < 2:
         return None
-    budget = float(os.environ.get("DEW_NVGPU_ORACLE_TIMEOUT", "180")) if timeout_s is None else timeout_s
+    budget = float(os.environ.get("DEW_NVGPU_ORACLE_TIMEOUT", "180"))
     work_root = Path(tempfile.mkdtemp(prefix="dew-nvgpu-oracle-"))
     retain_dir = False
     try:
@@ -546,9 +520,7 @@ def oracle_time_finalists(
             timed = timed_by_cfg[cfg]
             assert timed is not None
             try:
-                raw = _export_candidate(
-                    timed, specs, export_platforms=export_platforms, target=resolved_target, placed=placed,
-                )
+                raw = _export_candidate(timed, specs, target=target, placed=placed)
             except (TypeError, ValueError, RuntimeError, NotImplementedError) as err:
                 _log.debug("skipping unexportable nvgpu-lean finalist %r (%s)", cfg, str(err))
                 continue
@@ -594,9 +566,7 @@ def oracle_time_finalists(
             shutil.rmtree(work_root, ignore_errors=True)
 
 
-def _run_oracle_worker(
-    spec_path: Path, *, read_device_ns: Callable[[], int] | None = None,
-) -> list[list[float | int]]:
+def _run_oracle_worker(spec_path: Path) -> list[list[float | int]]:
     """Subprocess worker invoked under `NVGPU_LEAN_HOME/env.sh` with `NVGPU_LEAN_TIMED=1`, compiling
     and warming each exported StableHLO finalist before reading `libcuda.so.1::nvgpuLeanDeviceNs`."""
     spec = json.loads(spec_path.read_text())
@@ -604,15 +574,12 @@ def _run_oracle_worker(
     catalog = cost.NodeSiliconProfile.catalog(sku)
     sim_clock_mhz = float(catalog.spec_clock_mhz)
     spec_gap_s = float(catalog.spec_launch_gap_seconds)
-    if read_device_ns is None:
-        lib = ctypes.CDLL("libcuda.so.1")
-        lib.nvgpuLeanDeviceNs.restype = ctypes.c_uint64
-        lib.nvgpuLeanDeviceNs.argtypes = [ctypes.c_int]
+    lib = ctypes.CDLL("libcuda.so.1")
+    lib.nvgpuLeanDeviceNs.restype = ctypes.c_uint64
+    lib.nvgpuLeanDeviceNs.argtypes = [ctypes.c_int]
 
-        def device_ns() -> int:
-            return int(lib.nvgpuLeanDeviceNs(0))
-    else:
-        device_ns = read_device_ns
+    def device_ns() -> int:
+        return int(lib.nvgpuLeanDeviceNs(0))
 
     programs = [Path(p) for p in spec["programs"]]
     launch_counts = [int(n) for n in spec.get("launch_counts", [1] * len(programs))]

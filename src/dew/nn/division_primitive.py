@@ -1,6 +1,6 @@
 """Dew's correctly rounded fp32 division as a primitive of its own (`correctly_rounded_divide_p`), the object
 alone: its rules, its lowerings and its software form are `dew.nn.division`'s, which registers them, so a
-reader that recognises the operation (a count of a kernel's work, `templates.operation_work`; a rounding
+reader that recognises the operation (a count of a kernel's work, `dew._rime.op_work`; a rounding
 model) reads it without the division's closure."""
 
 from jax.extend import core

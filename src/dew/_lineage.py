@@ -26,14 +26,13 @@ of a type the file does not name loads as before: through a registered family, t
 from __future__ import annotations
 
 import functools
-import hashlib
 import json
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from dew import _environment
+from dew import _environment, _records
 
 _log = logging.getLogger(__name__)
 
@@ -146,7 +145,7 @@ def structure(config: Mapping[str, object]) -> str:
         return [shape(member) for member in field[:1]]
 
     shaped = shape(json.loads(json.dumps(config)))
-    return hashlib.sha256(json.dumps(shaped, sort_keys=True).encode()).hexdigest()
+    return _records.digest(shaped)
 
 
 def exact(config: Mapping[str, object]) -> str:
@@ -160,7 +159,7 @@ def exact(config: Mapping[str, object]) -> str:
         return [kept(member) for member in field] if isinstance(field, list) else field
 
     stated = kept(json.loads(json.dumps(config)))
-    return hashlib.sha256(json.dumps(stated, sort_keys=True).encode()).hexdigest()
+    return _records.digest(stated)
 
 
 def admitted(config: Mapping[str, object], repo: str | None = None) -> Lineage | None:

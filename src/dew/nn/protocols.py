@@ -515,8 +515,7 @@ class SteppedInContext(Protocol):
     variables, None without a level (a chain's levels' trees in order, `dew.nn.continuum`); the tree
     with others in their place; and the two halves of the head the steps run between, the levels on
     final states (`continuum_states`, each level alone by its index) and the head past them
-    (`head_logits`). Its owner keeps the levels' place in its tree, so an objective never reads it;
-    `in_context_levels` counts them.
+    (`head_logits`). Its owner keeps the levels' place in its tree, so an objective never reads it.
     `in_context` says whether the model holds a level, and what a damped step's rate reads
     (`ChunkAdaptation.damped`): `head_bounds`, read from the bound model at the states `head_logits`
     reads, what bounds the curvature and slope of a slot's loss in them (`HeadTerms`); `level_terms`, for
@@ -525,9 +524,6 @@ class SteppedInContext(Protocol):
 
     @property
     def in_context(self) -> bool: ...
-
-    @property
-    def in_context_levels(self) -> int: ...
 
     def head_bounds(self, states: jax.Array) -> HeadTerms: ...
 

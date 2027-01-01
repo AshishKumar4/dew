@@ -233,9 +233,7 @@ def write_seeded(worker, names: list[str], out: Path) -> None:
     from recorded_references import oracle_held, provenance, record_case
     from reference_error import chain_roundings, widened
     from reference_worker import arms
-    from test_recurrence_chunk import chunk_on, token_by_token
-
-    from dew.nn.kernels.selection import KernelRefused
+    from test_recurrence_chunk import token_by_token
 
     version, device = worker.started.split(maxsplit=1)
     simple, stored = recording_of(names), {}
@@ -267,21 +265,7 @@ def write_seeded(worker, names: list[str], out: Path) -> None:
 
         evaluate = oracle_held(fla, exact_run, roundings, f"fla {name}")
 
-        if site.paired:
-            # Sized paired with the template's own arm: the site's errors are
-            # heavy-tailed across draws alike in both arms, which no count of either alone resolves. Where
-            # the template refuses the call its test skips the site, which no recording then serves.
-            dew = jax.jit(functools.partial(lambda hooks, arrays, leaves: ruled(
-                functools.partial(chunk_on, 'mosaic_gpu', hooks), arrays, leaves), site.hooks,
-                leaves=site.leaves))
-            try:
-                dew(sample)
-            except KernelRefused as refused:
-                print(f"{name}: not recorded, the template refuses it ({refused})", flush=True)
-                continue
-            stored.update(record_case(name, site.arrays, evaluate, store_inputs=False, summary=True, dew=dew))
-        else:
-            stored.update(record_case(name, site.arrays, evaluate, store_inputs=False, summary=True))
+        stored.update(record_case(name, site.arrays, evaluate, store_inputs=False, summary=True))
         print(f"{name}: recorded in {time.perf_counter() - began:.0f} s", flush=True)
     stored["provenance"] = provenance(
         version, version, device.strip(),

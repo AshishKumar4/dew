@@ -52,12 +52,6 @@ def sequence_router_moments(scores: jax.Array, indices: jax.Array, valid: jax.Ar
     return RouterMoments(summed, counts, positions, indices.shape[-1])
 
 
-def sequence_router_losses(scores: jax.Array, indices: jax.Array, alpha: float) -> jax.Array:
-    """One DeepSeek V2 balance loss per intact sequence (arXiv 2405.04434, section 2.1.4)."""
-    stats = sequence_router_moments(scores, indices, jnp.ones(scores.shape[:2], bool))
-    return global_router_loss(stats, alpha)[:, 0]
-
-
 def load_balance_update(counts: jax.Array, rate: jax.typing.ArrayLike) -> jax.Array:
     """Bias displacement from nonnegative per-expert counts.
 

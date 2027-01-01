@@ -130,15 +130,12 @@ def emit_bundle(
     builder: TypedJobBuilder,
     region: terms.Region,
     roots: Sequence[terms.Term] | None = None,
-    *,
-    root_name: str = "main",
-    include_summed: bool = True,
 ) -> tuple[terms.Term, list[terms.Term]]:
-    """Emits `region` plus a `TermBundle` anchored at `(rime_root <root_name>)`."""
+    """Emits `region` and its summed facts plus a `TermBundle` anchored at `(rime_root main)`."""
     resolved = list(region.roots()) if roots is None else list(roots)
-    emit_region(builder, region, include_summed=include_summed)
+    emit_region(builder, region, include_summed=True)
     bundle = terms.Term.bundle(resolved)
-    builder.emit_root(root_name, bundle)
+    builder.emit_root("main", bundle)
     return bundle, resolved
 
 

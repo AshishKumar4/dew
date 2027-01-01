@@ -828,8 +828,7 @@ def _reader(declared: Annotation) -> Callable[[Configured, str], Configured]:
     members = typing.get_args(declared)
     if types.NoneType in members:
         [stated] = (member for member in members if member is not types.NoneType)
-        read = _reader(stated)
-        return lambda value, key: None if value is None else read(value, key)
+        return _records.optional(_reader(stated))
     if typing.get_origin(declared) is typing.Literal:
         return functools.partial(_one_among, members)
     if members:

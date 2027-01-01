@@ -1,7 +1,6 @@
 """A hyper-connection's gated read (`hyper_connections._gated_read`: each of its `ways` streams' normed
 rows gated by the logistic of its columns of the up projection, their mean over them) as Rime's launch each
-way (`rime.gated_read`), beside the up projection; or XLA's arithmetic, which the up projection's launch
-forms in its narrowed epilogue (`wide.Narrowed`).
+way (`rime.gated_read`), after the up projection; or XLA's arithmetic.
 
 XLA's reverse of the read saves the gate's slope in fp32 in the streams' layout and reads it twice: once
 for the up product's cotangent, once for the streams'. A B300 site of 32768 tokens and four 2048-wide
@@ -44,8 +43,7 @@ class GatedReadCase:
 
 
 def _read_preferred(case: GatedReadCase) -> str:
-    # An underfilled launch is cheaper beside the projection in the narrowed epilogue; a launch filling
-    # a Blackwell device's multiprocessors avoids interleaving the wide residual.
+    # A launch that fills a Blackwell device's multiprocessors is Rime's; an underfilled one is XLA's.
     target = generation.gpu_target()
     return ("rime" if _rime_rows.target_sm() is not None and target.tmem_columns
             and case.rows >= (target.multiprocessors or 1)

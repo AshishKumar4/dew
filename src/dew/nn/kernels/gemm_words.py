@@ -1,5 +1,5 @@
 """Products of word-packed matrices (a ternary bank's, a bf16 window's, FP8 codes widened): the selector,
-the call and the derivative rules `templates.gemm.ternary`, `window` and `converted` share, Rime's GEMM
+the call and the derivative rules `_gemm.ternary`, `window` and `converted` share, Rime's GEMM
 reading the matrix where it lies (`RimeRead`) or XLA's product of the matrix decoded whole."""
 
 from __future__ import annotations

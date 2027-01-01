@@ -195,26 +195,6 @@ def resolve_local_hook(
     return program, row_unit, col_unit
 
 
-def local_hook(
-    hook: Callable,
-    sides: Sequence,
-    side_axes: Sequence[Sequence[str | None]],
-    tile_axes: tuple[str, str],
-    in_dtype,
-    out_dtype,
-    shape: tuple[int, int],
-    *,
-    split_rows: bool = False,
-    split_cols: bool = False,
-) -> tuple[Callable, int, int] | None:
-    """Prove shard locality on the hook's whole logical `shape`, returning `(shard_hook, row_unit, col_unit)`
-    or None if the hook cannot run independently per shard. Declared local hooks (`ColumnLocal`)
-    and `QuantizedRows` with local activations keep their declared unit; any other hook translates once on
-    the logical domain through `dew._rime.hooks.program` so whole-domain constants are baked in."""
-    basis = local_basis(hook, sides, side_axes, tile_axes, in_dtype, out_dtype, shape)
-    return resolve_local_hook(basis, out_dtype, split_rows=split_rows, split_cols=split_cols)
-
-
 _SUMMED_ROWS = -1
 """Sum of row-local cotangent contributions for a shared argument, no remaining row coordinate."""
 

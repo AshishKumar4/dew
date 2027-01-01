@@ -1,4 +1,4 @@
-"""Dew: a GEMM launch's hooks (`templates.gemm`): its prologue and epilogue, each a JAX function of a tile and
+"""A GEMM launch's hooks: its prologue and epilogue, each a JAX function of a tile and
 its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace them (`Hooks`)."""
 
 import dataclasses
@@ -44,13 +44,12 @@ class PlainOptions(Mapping[str, bool | PrecisionLike]):
 
 @dataclasses.dataclass(frozen=True)
 class Hooks:
-    """A launch's prologue and epilogue (`templates.gemm`): each a JAX function of a tile and its side
-    tiles, or None, with each side operand's launch axes ('rows', 'depth', 'columns'), the positions of
-    each side operand's dimensions of one the launch squeezed out (the hook gets them back), the dtypes of
-    the epilogue's outputs where it returns several, and the dtypes a kernel traces each hook at (its tile's
-    then each side tile's: `prologue_dtypes`, `epilogue_dtypes`). The side operands themselves are the
-    launch's `prologue_operands` and `epilogue_operands`. A `paired` product's epilogue takes its two
-    accumulators before its side tiles (`gemm.gemm`'s `paired`)."""
+    """A launch's prologue and epilogue: each a JAX function of a tile and its side tiles, or None, with each
+    side operand's launch axes ('rows', 'depth', 'columns'), the positions of each side operand's dimensions
+    of one the launch squeezed out (the hook gets them back), and the dtypes of the epilogue's outputs where
+    it returns several. The side operands themselves are the launch's `prologue_operands` and
+    `epilogue_operands`. A `paired` product's epilogue takes its two accumulators before its side tiles
+    (`gemm.gemm`'s `paired`)."""
     prologue: Callable | None = None
     prologue_axes: tuple = ()
     epilogue: Callable | None = None
@@ -58,8 +57,6 @@ class Hooks:
     out_dtypes: tuple | None = None
     prologue_broadcast: tuple = ()
     epilogue_broadcast: tuple = ()
-    prologue_dtypes: tuple = ()
-    epilogue_dtypes: tuple = ()
     accumulators: int = 1
     """The accumulator tiles the epilogue takes before its side tiles: two where a second matrix is bound
     (`gmm_call`'s `paired`), never a caller's."""
@@ -83,8 +80,8 @@ class Hooks:
 
     @functools.cached_property
     def sides_in_order(self) -> bool:
-        """Whether Mosaic GPU can load these sides in their declared order. It tests a binding's
-        families during search and for explicit pins; no candidate changes the side axes."""
+        """Whether each side names its launch axes in the order a launch lays its tile
+        (`sides.in_launch_order`)."""
         from .sides import in_launch_order
 
         return (all(in_launch_order(axes, 'prologue') for axes in self.prologue_axes)
@@ -102,16 +99,15 @@ class Hooks:
 
     def side_tiles(self, name: str, extents: dict, dtypes) -> tuple:
         """Its `name` hook's side tiles at a tile of `extents` (by launch axis, 'groups' at each row), in
-        `dtypes`, each laid as the hook takes it (`side_axes`; a run's its rows by the narrowed output's
-        columns, `axes.run_columns`; one held whole the tuple of its entries, `axes.entries`), as
-        `jax.ShapeDtypeStruct`s."""
+        `dtypes`, each laid as the hook takes it (`side_axes`; one held whole the tuple of its entries,
+        `axes.entries`), as `jax.ShapeDtypeStruct`s."""
         from dew.nn.kernels import axes
 
         positions = getattr(self, name + '_broadcast')
 
         def tile(stored: tuple, held: tuple, dtype, where):
-            by_axis = {**axes.run_columns(extents, stored), **axes.whole_extents(stored)}
-            shape = [by_axis['columns' if axes.run_of(axis) is not None else axis] for axis in held]
+            by_axis = {**extents, **axes.whole_extents(stored)}
+            shape = [by_axis[axis] for axis in held]
             for axis in where:
                 shape.insert(axis, 1)
             return axes.entries(jax.ShapeDtypeStruct(tuple(shape), dtype), held)
@@ -144,8 +140,8 @@ def launch_parts(prologue, rows, sides: tuple, axes_of: tuple) -> tuple:
     """A launch's prologue, side operands, their axes and its rows' column ranges (`Hooks.ranges`) from a
     call's: a `Parted` prologue's tile function, its rows' further ranges its first side operands (`rows`
     itself, the array the launch reads, at `('rows', 'depth')`, each read at its range by the launch, a
-    gathered call's at its table's entries as its rows are: `mosaic_gpu.GatheredRange`; formed apart where
-    no launch reads them so, `gemm._gemm`, `gemm._gemm_t`); any other prologue's as given, one range."""
+    gathered call's at its table's entries as its rows are; formed apart where no launch reads them so,
+    `gemm._gemm`, `gemm._gemm_t`); any other prologue's as given, one range."""
     if not isinstance(prologue, Parted):
         return prologue, tuple(sides), tuple(axes_of), 1
     further = prologue.parts - 1
@@ -198,7 +194,7 @@ def logical_tracer(hook: Callable) -> LogicalTraced | None:
 @runtime_checkable
 class Formed(Protocol):
     """An epilogue that states how each of its outputs stores (`Hooks.out_forms`, `quantized.Form`): one
-    whose outputs are narrower than its tile (`wide.Gated`'s gated product), which a launch's declared
+    whose outputs are narrower than its tile (`StatedEpilogue`'s row sums), which a launch's declared
     outputs and stores read before it is traced."""
 
     @property
@@ -216,8 +212,8 @@ def stated_forms(hook) -> tuple | None:
 
 @runtime_checkable
 class Residualized(Protocol):
-    """An epilogue whose first `residuals` outputs a reverse pass alone reads (`wide.Gated`'s saved rounded
-    product): `gemm` writes them where a derivative is taken, under their names (its `named`), returns the
+    """An epilogue whose first `residuals` outputs a reverse pass alone reads (a gated pair's saved rounded
+    gate and up): `gemm` writes them where a derivative is taken, under their names (its `named`), returns the
     rest, and runs `unsaved()`, the epilogue without them, where none is (`linear_tangent`'s `primal`), so
     an inference's launch stores none."""
 
@@ -263,7 +259,7 @@ class ColumnLocal:
     """Each row's value and cotangent read only that row, also in a tile across two groups."""
     unit: int = 1
     """The columns a slice computes its own in whole multiples of: one where any slice does (a declared
-    hook's), an output form's blocks where `locality.local_hook` proves no narrower."""
+    hook's), an output form's blocks where `locality.local_basis` proves no narrower."""
 
     def __call__(self, *tiles):
         return self.hook(*tiles)
@@ -323,7 +319,7 @@ class ScaledRows:
 
 def local_unit(hook) -> int | None:
     """The columns `hook` computes its own slices of in whole multiples of (`ColumnLocal.unit`: declared, or
-    proven via `locality.local_hook`), None where it is not
+    proven via `locality.local_basis`), None where it is not
     local, as a launch holds it: through the form every launch takes it in (`Prepared`'s source; the
     algebra's rewrite computes its function) and its side tiles' dimensions of one given back
     with their logical singleton dimensions. A launch's read-out reads it a chunk of whole units

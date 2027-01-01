@@ -1380,8 +1380,8 @@ def entrywise(primitive: jcore.Primitive) -> bool:
     """Whether `primitive`'s every output entry reads its operands' entries at its own index (each operand of
     the output's shape, or a scalar) and nothing else (`_KINDS`: JAX's unary and n-ary operations, a cast,
     a selection, a clamp, the sum its derivatives add with; Dew's own `register_entrywise`). The one
-    vocabulary the analyses of a program's entries read (`templates.layout`,
-    `dew.interop.sequence_causality`, the algebra's fusion). A primitive of another library's or a user's
+    vocabulary the analyses of a program's entries read (a hook's locality,
+    `dew.interop.sequence_causality`, the algebra's pricing). A primitive of another library's or a user's
     states nothing and is none, whatever its name."""
     return _is("entrywise", primitive)
 

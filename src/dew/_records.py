@@ -19,6 +19,7 @@ import contextlib
 import contextvars
 import datetime
 import functools
+import hashlib
 import json
 import math
 import re
@@ -179,6 +180,17 @@ def text(value: object, key: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{key}={value!r}: this field is a string")
     return value
+
+
+def optional[Given, Value](read: Callable[[Given, str], Value]
+                           ) -> Callable[[Given | None, str], Value | None]:
+    """`read` for a field its file may state as null."""
+    return lambda value, key: None if value is None else read(value, key)
+
+
+def digest(value: object) -> str:
+    """The sha256 of `value` as JSON, its mappings' keys in order: one value's alike in every process."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def record(value: object, key: str) -> Mapping[str, object]:

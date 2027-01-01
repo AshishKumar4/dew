@@ -154,22 +154,17 @@ def is_collective(lowered: jax.stages.Lowered) -> bool:
     return len(_peer_processes(lowered)) > 1
 
 
-def compile_bytes(lowered: jax.stages.Lowered, *,
-                  bytes_per_op: float = admission.BYTES_PER_OP) -> int:
+def compile_bytes(lowered: jax.stages.Lowered) -> int:
     """Estimated host RAM for compiling `lowered`, derived from its StableHLO op count."""
     ops = _requirements(lowered).ops if _mesh_computation(lowered) is not None else 0
-    return max(admission.MIN_COMPILE_BYTES, int(ops * bytes_per_op))
+    return max(admission.MIN_COMPILE_BYTES, ops * admission.BYTES_PER_OP)
 
 
-def admit_lowered(lowered: jax.stages.Lowered, *,
-                  reserved: int | None = None,
-                  agree_all: admission.AgreeAll | None = None) -> admission.SlotTicket:
+def admit_lowered(lowered: jax.stages.Lowered) -> admission.SlotTicket:
     """Admit a foreground collective `lowered` through the active `CompileSlots` owner."""
-    need = compile_bytes(lowered) if reserved is None else reserved
     peers = _peer_processes(lowered)
-    tag = _collective_tag(lowered, peers)
     return admission.compile_slots().acquire_foreground(
-        reserved=need, peers=peers or None, tag=tag, agree_all=agree_all)
+        reserved=compile_bytes(lowered), peers=peers or None, tag=_collective_tag(lowered, peers))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -909,7 +904,7 @@ def _ordered_attempts[S](
     local: Sequence[int], compile_one: Callable[[S], Attempt], *,
     meanwhile: Meanwhile | None = None, max_workers: int | None = None,
     collective_bytes: int = 0, collective_peers: tuple[int, ...] | None = None,
-    collective_tag: str = "", collective_vote: admission.AgreeAll | None = None,
+    collective_tag: str = "",
 ) -> list[Attempt]:
     """Run `ordered_collective` strictly sequentially in agreed order under one ordered `SlotTicket` (sized
     to `collective_bytes`, admitted through `CompileSlots.acquire_collective` for both foreground and
@@ -923,7 +918,7 @@ def _ordered_attempts[S](
         if ordered_collective:
             with interrupts_held():
                 ticket, owns_ticket, active_admission = admission.acquire_batch_ticket(
-                    collective_bytes, peers=collective_peers, tag=collective_tag, agree_all=collective_vote)
+                    collective_bytes, peers=collective_peers, tag=collective_tag)
 
         def run_collective() -> list[Attempt]:
             settled: list[Attempt] = []
@@ -1068,7 +1063,7 @@ class _Prefetched:
 class Prefetch[Key: Hashable]:
     """Bounded, structured background XLA compiles for speculative candidates and frontier waves.
 
-    Runs only pure XLA compiles (`compile_one`, default `attempted`) on worker threads under
+    Runs only pure XLA compiles (`attempted`) on worker threads under
     `behind(pending)` (admitted through the single `compile_slots()` CPU + host-RAM owner), submits and
     settles via `dew._coordination.produced` while dropping completed handles before settlement so consumed
     lowerings and executables are never pinned after `take()`, cancels unstarted single-process entries
@@ -1081,18 +1076,13 @@ class Prefetch[Key: Hashable]:
         options_key: Callable[[jax.stages.Lowered, jax.stages.CompilerOptions | None], str] = option_key,
         limit_of: Callable[[jax.stages.CompilerOptions | None], int | None] | None = None,
         limit_hit: Callable[[jax.stages.Compiled], bool] | None = None,
-        compile_one: Callable[[jax.stages.Lowered, jax.stages.CompilerOptions | None], Attempt] = attempted,
-        executor: Executor | None = None,
-        agree_all: admission.AgreeAll | None = None,
     ) -> None:
         cpu_cap = admission.cpu_compile_slots()
         self._workers = cpu_cap if max_workers is None else max(1, min(max_workers, cpu_cap))
         self._options_key = options_key
         self._limit_of = limit_of
         self._limit_hit = limit_hit
-        self._compile_one = compile_one
-        self._pool: Executor | None = executor
-        self._agree_all = agree_all
+        self._pool: Executor | None = None
         self._lock = threading.Lock()
         self._pending: dict[Key, _Prefetched] = {}
         self._active: set[Produced[Attempt | None]] = set()
@@ -1114,7 +1104,7 @@ class Prefetch[Key: Hashable]:
 
         pallas_backends_imported()
         peers = _peer_processes(lowered)
-        collective = len(peers) > 1 or self._agree_all is not None
+        collective = len(peers) > 1
         opt_key = self._options_key(lowered, options)
         snapshot = refusals._snapshot()
         limit = None if self._limit_of is None else self._limit_of(options)
@@ -1122,7 +1112,6 @@ class Prefetch[Key: Hashable]:
         pending: admission.Behind[Attempt | None] = admission.Behind()
         cancelled = admission.CancelToken()
         entry = _Prefetched(lowered, opt_key, snapshot, limit, pending, cancelled)
-        compile_one, agree_all = self._compile_one, self._agree_all
         stream_name = agreement_stream() or ""
 
         def work() -> Attempt | None:
@@ -1135,17 +1124,17 @@ class Prefetch[Key: Hashable]:
                         if collective:
                             slots = admission.compile_slots()
                             need = compile_bytes(lowered)
-                            tag = _collective_tag(lowered, peers) if len(peers) > 1 else str(key)
-                            order_key: admission.OrderKey = (1, f"prefetch/{stream_name}", tag)
+                            order_key: admission.OrderKey = (1, f"prefetch/{stream_name}",
+                                                             _collective_tag(lowered, peers))
                             with slots.held_collective(
-                                reserved=need, order_key=order_key, peers=peers or None,
-                                agree_all=agree_all, cancelled=lambda: cancelled.stopped,
+                                reserved=need, order_key=order_key, peers=peers,
+                                cancelled=lambda: cancelled.stopped,
                             ):
-                                return compile_one(lowered, options)
+                                return attempted(lowered, options)
                         with admission.cancellable(cancelled):
                             if cancelled.is_stopped():
                                 return None
-                            return compile_one(lowered, options)
+                            return attempted(lowered, options)
 
                 return context.run(compiled)
             except admission.Skipped as skipped:
@@ -1266,19 +1255,17 @@ def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
 
 
 def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None,
-                                             Callable[[], jax.stages.Lowered]]],
-                     kept_from: Sequence[list[jax.stages.Lowered]] | None = None, *,
-                     contexts: Sequence[Enter] | None = None,
-                     max_workers: int | None = None) -> list[jax.stages.Compiled]:
+                                             Callable[[], jax.stages.Lowered]]]
+                     ) -> list[jax.stages.Compiled]:
     """Each of `programs`, a lowering, its options and its `relower`, compiled as `compiled` compiles it:
     first compiles each in its own thread (`attempted`), at most `compile_workers()` at once, as XLA's compile
     releases the GIL and runs one program on only part of a host's cores; then kept (`settled`) and admitted
     in this thread in the order given, under whose contexts a spill's refusal commits and its program
     relowers, so one lowered before an earlier one's refusals committed is relowered past them and compiled
-    in turn. `kept_from` given, each program's kept lowering is appended to its own list. A pool's processes
-    take theirs in one order (`_pool_order`): each multi-process program's cache read is agreed, and its
-    autotuning spans the hosts, so orders of their own would wait on programs the others have not begun."""
-    kept = compiled_batch(programs, kept_from, contexts=contexts, max_workers=max_workers)
+    in turn. A pool's processes take theirs in one order (`_pool_order`): each multi-process program's cache
+    read is agreed, and its autotuning spans the hosts, so orders of their own would wait on programs the
+    others have not begun."""
+    kept = compiled_batch(programs)
     return [program for program in kept if program is not None]
 
 
@@ -1286,17 +1273,17 @@ def compiled_batch(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Compi
                                             Callable[[], jax.stages.Lowered]]],
                    kept_from: Sequence[list[jax.stages.Lowered]] | None = None, *,
                    contexts: Sequence[Enter] | None = None,
-                   max_workers: int | None = None,
                    on_untuned: Callable[[int, Untuned], None] | None = None
                    ) -> list[jax.stages.Compiled | None]:
-    """`compiled_at_once`, optionally deferring per-program `Untuned` errors via `on_untuned` (leaving `None`
-    at deferred slots) so a `picks_read` warm pass still compiles and collects every tuned sibling."""
+    """`compiled_at_once`, each program's kept lowering appended to its own list of `kept_from` where given,
+    optionally deferring per-program `Untuned` errors via `on_untuned` (leaving `None` at deferred slots) so a
+    `picks_read` warm pass still compiles and collects every tuned sibling."""
     inputs = [(lowered, options) for lowered, options, _ in programs]
     if contexts is None:
         contexts = (_cache.carried(),) * len(inputs)
     order = _pool_order(inputs, contexts)
     firsts = attempts([inputs[index] for index in order],
-                      contexts=[contexts[i] for i in order], max_workers=max_workers)
+                      contexts=[contexts[i] for i in order])
     held = refusals._snapshot()
     kept_programs: list[jax.stages.Compiled | None] = [None] * len(programs)
     for index, first in zip(order, firsts, strict=True):

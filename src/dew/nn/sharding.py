@@ -1718,11 +1718,11 @@ def reductions_dropped[T](tree: T) -> T:
 
 
 def whole_first[**Arguments, Result](read: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
-    """A public read of rows (`mixed_sources.mixed_sources`, `adapter_inputs`,
-    `attention_residuals.anchored_departure`) of its operands' sums where they hold partial ones
-    (`sums_taken`) and whole on every device where typed `reduced` (`reductions_dropped`), the one placement
-    its walks' map and XLA's program both read (row 17929's review), taken once at its ingress: a read
-    composing another calls its evaluator of whole operands (`mixed_sources.whole_mixed_sources`)."""
+    """A public read of rows (`mixed_sources.mixed_sources`, `attention_residuals.anchored_departure`) of
+    its operands' sums where they hold partial ones (`sums_taken`) and whole on every device where typed
+    `reduced` (`reductions_dropped`), the one placement its walks' map and XLA's program both read (row
+    17929's review), taken once at its ingress: a read composing another calls its evaluator of whole operands
+    (`mixed_sources.whole_mixed_sources`)."""
     return _taken_first(read, reductions_dropped)
 
 
@@ -1965,7 +1965,7 @@ def summed_like(cotangent, like):
     `like`'s and fp32, never narrowed, so every sum is taken wide; over each manual mesh axis it varies over
     that `like` does not (`summed_to`: a replicated operand's cotangent each shard's partial of a split one's,
     which JAX's accumulator refuses unsummed); and placed as `like` is where an Explicit axis places it, as
-    `templates.gemm.factored` places its rows' (a replicated value's cotangent left split as a split
+    `dew.nn.kernels._gemm.factored` places its rows' (a replicated value's cotangent left split as a split
     exponent's was; train 1398's review). One transpose's reduction for every declared rule that broadcasts
     an operand (`dew.nn.kernels.recurrence_forms`', `dew.nn.kernels.recurrence_inner`'s)."""
     summing = jnp.promote_types(jnp.promote_types(cotangent.dtype, like.dtype), jnp.float32)

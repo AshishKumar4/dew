@@ -1,8 +1,7 @@
 """Thin JAX primitive/dtype boundary over Rust `rime-facts` (`dew._rime.facts`).
 
-Replaces both `dew.nn.kernels.templates.operation_work` and `dew.nn.kernels.templates.product_modes`
-with one exclusive Rust pricing owner (`rime_facts::op_work`) for equation work, special-function/
-conversion/division tables, XLA dot product modes, and tiled warp-shuffle reductions.
+Rust (`rime_facts::op_work`) prices equation work, special functions, conversions, divisions, XLA dot
+product modes and tiled warp-shuffle reductions.
 """
 
 from __future__ import annotations

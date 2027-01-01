@@ -225,7 +225,7 @@ DORY_CONFIG = ConfigLayout(
         ConfigField('initializer_range', 'std', parse=_deviation),
         ConfigField('ngpt_alpha_init', 'alpha', parse=_records.number),
         ConfigField('attention_output_gate_logit_scale_init', 'gate_logit',
-                    parse=lambda value, key: None if value is None else _records.number(value, key))),
+                    parse=_records.optional(_records.number))),
            lambda model: model.ngpt),
     ConfigPart(_loop, _loop_written),
     constant('pre_norms', value=False), constant('output_gate', value=True),

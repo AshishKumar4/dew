@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.kernels import axes as side_axes_of
-from dew.nn.kernels.axes import GROUPS, RUNS, WHOLE_AXIS
+from dew.nn.kernels.axes import GROUPS, WHOLE_AXIS
 from dew.nn.kernels.hooks import Hook, Side
 
 LAUNCH_AXES = {'prologue': ('rows', 'depth'), 'epilogue': ('rows', 'columns')}
@@ -38,24 +38,21 @@ def split(sides: tuple[Side, ...], hook: str,
     """A hook's side operands' arrays and their axes (`hooks.Side`), each checked: one axis per dimension,
     each a launch axis the hook's operands follow (a prologue's depth in blocks too, `axes.depth_blocks`, one
     value a block of its depths), `groups` beside no rows (one value a group of the call's, a dense product's
-    one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch axis; an epilogue's `runs`
-    its runs' axis between its rows and its columns (`axes.RUNS`); an epilogue's `whole` its leading axis held
-    whole before its launch axes, its hook taking it entry by entry (`axes.WHOLE_AXIS`, a hook declaring each
-    row and column its own, `ColumnLocal(rows_local=True)`), beside no groups, runs or dimension of one: each
-    entry a launch's side tile laid whole after the last, as its copy stages it."""
+    one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch axis; an epilogue's
+    `whole` its leading axis held whole before its launch axes, its hook taking it entry by entry
+    (`axes.WHOLE_AXIS`, a hook declaring each row and column its own, `ColumnLocal(rows_local=True)`), beside
+    no groups or dimension of one: each entry a launch's side tile laid whole after the last, as its copy
+    stages it."""
     groups = 1 if group_sizes is None else group_sizes.shape[0]
     arrays, axes_of = [], []
     for side in sides:
         array, axes = side.value, tuple(side.axes)
-        if RUNS in axes and (hook != 'epilogue' or axes != ('rows', RUNS, 'columns')):
-            raise ValueError(f"a side operand's runs lie between an epilogue's rows and columns "
-                             f"('rows', {RUNS!r}, 'columns'), not {hook} axes {axes}")
         if WHOLE_AXIS in axes and (hook != 'epilogue' or axes[0] != WHOLE_AXIS
                                    or axes.count(WHOLE_AXIS) != 1
-                                   or any(axis in (None, GROUPS, RUNS) for axis in axes)):
+                                   or any(axis in (None, GROUPS) for axis in axes)):
             raise ValueError(f"a side operand's axis held whole ({WHOLE_AXIS!r}) is an epilogue's leading "
-                             f"one, beside no groups, runs or dimension of one, not {hook} axes {axes}")
-        named = [launch_axis(axis, hook) for axis in axes if axis not in (None, GROUPS, RUNS, WHOLE_AXIS)]
+                             f"one, beside no groups or dimension of one, not {hook} axes {axes}")
+        named = [launch_axis(axis, hook) for axis in axes if axis not in (None, GROUPS, WHOLE_AXIS)]
         scalar_broadcast = axes == (None,) and array.shape == (1,)
         if (len(axes) != array.ndim or (not named and not scalar_broadcast)
                 or any(axis not in LAUNCH_AXES[hook] for axis in named)
@@ -74,10 +71,9 @@ def split(sides: tuple[Side, ...], hook: str,
 
 def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array | None, rows: int) -> tuple:
     """The side operands as XLA's program reads them: a `groups` axis as `rows` rows, each its group's
-    value (`axes.at_rows`), a `runs` axis as each run's slice in their order (`axes.RUNS`), a `whole` axis
-    as the tuple of its entries its hook takes (`axes.entries`), a block of the depth
-    (`axes.depth_blocks`) repeated over its depths, every other operand as it is: what the hook's
-    derivatives differentiate too, each entry's cotangent its slice's."""
+    value (`axes.at_rows`), a `whole` axis as the tuple of its entries its hook takes (`axes.entries`), a
+    block of the depth (`axes.depth_blocks`) repeated over its depths, every other operand as it is: what the
+    hook's derivatives differentiate too, each entry's cotangent its slice's."""
     read = []
     for array, axes in zip(arrays, axes_of, strict=True):
         spans = enumerate(map(side_axes_of.blocks_of, axes))
@@ -88,10 +84,6 @@ def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array | None, rows: int
             if GROUPS in axes:
                 array = side_axes_of.at_rows(array, axes, group_sizes, rows)
             read.append(array)
-        elif RUNS in axes:
-            at = axes.index(RUNS)
-            read.extend(jax.lax.index_in_dim(array, run, at, keepdims=False)
-                        for run in range(array.shape[at]))
         elif GROUPS in axes:
             read.append(side_axes_of.at_rows(array, axes, group_sizes, rows))
         else:
@@ -101,29 +93,19 @@ def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array | None, rows: int
 
 def launchable(arrays: tuple, axes_of: tuple) -> tuple[tuple, tuple, tuple]:
     """The side operands and axes a launch takes, each dimension of one squeezed out, and each one's
-    positions of them, which the launch gives the hook back (`Hooks`); a `runs` side its runs flattened
-    (`[rows, runs * columns]`, a view), one of the launch's sides a run along the run's own column axis
-    (`axes.run_axis`), each reading the one array, as XLA's program reads each run (`rows`); an abstract
-    operand's (`jax.ShapeDtypeStruct`, a pricing's stand-in) its shape so laid; a `whole` axis named with
-    its extent (`axes.whole_axis`), which the launch's readers of its tile's shape take there."""
-    expanded = []
+    positions of them, which the launch gives the hook back (`Hooks`); a `whole` axis named with its extent
+    (`axes.whole_axis`), which the launch's readers of its tile's shape take there."""
+    launched = []
     for array, axes in zip(arrays, axes_of, strict=True):
         if WHOLE_AXIS in axes:
             at = axes.index(WHOLE_AXIS)
-            expanded.append((array, (*axes[:at], side_axes_of.whole_axis(array.shape[at]), *axes[at + 1:])))
-            continue
-        if RUNS not in axes:
-            expanded.append((array, axes))
-            continue
-        rows, runs, columns = array.shape
-        flat = (jax.ShapeDtypeStruct((rows, runs * columns), array.dtype)
-                if isinstance(array, jax.ShapeDtypeStruct) else array.reshape(rows, runs * columns))
-        expanded.extend((flat, ('rows', side_axes_of.run_axis(run, runs))) for run in range(runs))
-    positions = tuple(tuple(i for i, axis in enumerate(axes) if axis is None) for _, axes in expanded)
-    named = tuple(tuple(axis for axis in axes if axis is not None) for _, axes in expanded)
+            axes = (*axes[:at], side_axes_of.whole_axis(array.shape[at]), *axes[at + 1:])
+        launched.append(axes)
+    positions = tuple(tuple(i for i, axis in enumerate(axes) if axis is None) for axes in launched)
+    named = tuple(tuple(axis for axis in axes if axis is not None) for axes in launched)
     squeezed = tuple(
         _squeezed(array, where if kept else ())
-        for (array, _), where, kept in zip(expanded, positions, named, strict=True)
+        for array, where, kept in zip(arrays, positions, named, strict=True)
     )
     return squeezed, named, positions if any(positions) else ()
 
@@ -138,11 +120,7 @@ def _side_avals(arrays: tuple, axes_of: tuple, rows_n: int) -> list:
                 shape[at] *= span
         if GROUPS in axes:
             shape[axes.index(GROUPS)] = rows_n
-        if RUNS in axes:
-            at = axes.index(RUNS)
-            sub = tuple(d for i, d in enumerate(shape) if i != at)
-            out.extend(jax.ShapeDtypeStruct(sub, array.dtype) for _ in range(shape[at]))
-        elif WHOLE_AXIS in axes:
+        if WHOLE_AXIS in axes:
             at = axes.index(WHOLE_AXIS)
             sub = tuple(d for i, d in enumerate(shape) if i != at)
             out.append(tuple(jax.ShapeDtypeStruct(sub, array.dtype) for _ in range(shape[at])))

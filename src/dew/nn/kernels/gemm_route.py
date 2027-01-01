@@ -103,8 +103,8 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     scale a column, declared column-local), its sides along them split alike. None where no such
     split holds (the call whole, its contracted rows or tables split, another split; a prologue reading the
     rows' columns whole) or no cell computes the translated logical hook, or a device's columns hold no whole
-    cells of it (`locality.local_hook`: a hook needing its whole output, or one reading 32-column blocks
-    split at 48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
+    cells of it (`locality.resolve_local_hook`: a hook needing its whole output, or one reading 32-column
+    blocks split at 48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
     (`launched_whole`)."""
     from dew.nn.sharding import explicit_spec, typed_mesh
 
@@ -581,7 +581,7 @@ def side_by_side(candidate: Beside) -> generation.Route | None:
 def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Array | Gather | None = None, *,
                             out_dtype, precision: PrecisionLike, interpret_on_cpu: bool) -> tuple:
     """`gemm_t` of `lhs` with each of `cotangents` (one dtype and count of rows): their kernel gradients from
-    one launch over the cotangents side by side where Mosaic GPU's takes it (`tgmm_call`'s `beside`: a gated
+    one launch over the cotangents side by side where Rime's takes it (`tgmm_call`'s `beside`: a gated
     MLP's gate and up kernel gradients), else each its own (`_gemm_t`), the meaning it is bound by
     (`derivatives.bind`), which a vmapped call and every reverse order run. The rows are `lhs`'s at
     `table`'s entries where given (`gemm_t`'s `gather` of the rows: a mixture's tokens where they lie), read

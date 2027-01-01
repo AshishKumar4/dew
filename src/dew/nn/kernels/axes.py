@@ -1,7 +1,7 @@
 """Named axes and broadcast geometry of whole operands and their tiles."""
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -14,17 +14,6 @@ GROUPS = 'groups'
 """A side operand's axis of one value a group (`dew.nn.kernels.gemm`'s, row 3963): a launch reads the operand
 at its tile's group, the axis indexed away (`held`), and hands its hook the value at each of the
 tile's rows (`by_rows`), as the portable program reads it repeated at each row."""
-
-
-RUNS = 'runs'
-"""An epilogue side operand's axis of the runs a narrowed output is computed from (`quantized.Form.narrowed`,
-row 16710): `[rows, runs, columns]`, its columns the narrowed output's, each run's laid as its own matrix's.
-A launch interleaving the runs' matrices a column run at a time (`templates.gemm.wide.interleaved`) reads it a
-run at a time: its runs flattened `[rows, runs * columns]`, each run a side of the launch along its own
-column axis (`run_axis`), its tile `[rows, columns / runs]` of the accumulator's columns at the run's own,
-its hook taking each run's tile in their order where the operand's was; XLA's program reads
-each run's slice (`templates.gemm.sides.rows`): a hyper-connection's streams read beside the product whose
-columns gate them, none copied out of the streams' layout."""
 
 
 WHOLE_AXIS = 'whole'
@@ -82,20 +71,6 @@ def entries(value, axes: Sequence[str]):
     return tuple(jax.lax.index_in_dim(whole, index, at, keepdims=False) for index in range(value.shape[at]))
 
 
-def run_axis(run: int, runs: int) -> str:
-    """The column axis one run of a `RUNS` side operand follows as its launch reads it (`run_of`): `run` of
-    `runs`, its columns the run's span of the operand's flattened runs, its other runs' the same array."""
-    return f'{RUNS} {run}/{runs}'
-
-
-def run_of(axis) -> tuple[int, int] | None:
-    """The run and the runs of a `run_axis`, None for any other axis."""
-    if not isinstance(axis, str) or not axis.startswith(f'{RUNS} '):
-        return None
-    run, runs = axis[len(RUNS) + 1:].split('/')
-    return int(run), int(runs)
-
-
 DEPTH_BLOCKS = 'depth'
 """The prefix of a prologue side operand's axis along the depth in blocks of `span` depths, one value a
 block (`depth_blocks`): a hyper-connection seam's inverse RMS of each stream, `[rows, depth / span]`,
@@ -115,14 +90,6 @@ def depth_blocks(span: int) -> str:
 def blocks_of(axis) -> int | None:
     """The span of a `depth_blocks` axis, None for any other axis."""
     return _counted(axis, f'{DEPTH_BLOCKS}/')
-
-
-def run_columns(by_axis: Mapping[str, int], axes: Sequence[str]) -> dict[str, int]:
-    """Give a side spanning one interleaved run its share of the product's columns."""
-    runs = next((run[1] for run in map(run_of, axes) if run is not None), 1)
-    if runs == 1 or 'columns' not in by_axis:
-        return dict(by_axis)
-    return {**by_axis, 'columns': by_axis['columns'] // runs}
 
 
 def whole(count: int, block: int) -> int:

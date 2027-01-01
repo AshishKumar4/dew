@@ -620,11 +620,6 @@ class MultimodalTransformer(DecoderWrapper):
         """Whether the decoder holds a continuum level (`SteppedInContext`)."""
         return self.language_model.in_context
 
-    @property
-    def in_context_levels(self) -> int:
-        """The decoder's continuum levels (`SteppedInContext`)."""
-        return self.language_model.in_context_levels
-
     def head_bounds(self, states):
         """What bounds the decoder's head's curvature and slope past its level at `states`
         (`SteppedInContext`)."""

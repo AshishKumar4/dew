@@ -68,25 +68,6 @@ Level Matrix Multiply-Accumulate), which every CUDA target from sm80 issues (`Ar
 fewest rows a product's launch walks a tile of."""
 
 
-MMA = "mma.sync"
-MMA_FED = "mma.sync.fed"
-MMA_PRODUCED = "mma.sync.produced"
-WGMMA = "wgmma"
-WGMMA_FED = "wgmma.fed"
-
-
-def register_bundles(device: Architecture, issuer: str, *, produced: bool = False) -> tuple[str, ...]:
-    """Register-accumulator bundles for one issuer, in launch order. WGMMA reads TMA rings.
-    Warp MMA can instead use cp.async on a device without TMA."""
-    if issuer == WGMMA:
-        return (WGMMA, WGMMA_FED) if device.tma else ()
-    if issuer != MMA:
-        return ()
-    if not device.tma:
-        return (MMA,)
-    return (MMA_FED, MMA_PRODUCED) if produced else (MMA_FED,)
-
-
 @functools.cache
 def architecture(generation: str) -> Architecture | None:
     """Strict instruction-family lookup from Rust `rime-facts` (never guesses unknown future SMs)."""
@@ -523,16 +504,11 @@ def shared_budget(target: GpuTarget) -> int:
 __all__ = [
     "CUDA_EXPONENTIALS",
     "INTEGER_PER_CLOCK",
-    "MMA",
-    "MMA_FED",
-    "MMA_PRODUCED",
     "SETMAXNREG",
     "SHARED_BUDGET",
     "SKU_TARGETS",
     "TARGETS",
     "UNCLOCKED",
-    "WGMMA",
-    "WGMMA_FED",
     "Architecture",
     "Clocked",
     "Control",
@@ -545,7 +521,6 @@ __all__ = [
     "capability",
     "family",
     "named_target",
-    "register_bundles",
     "shared_budget",
     "tpu",
 ]

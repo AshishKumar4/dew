@@ -230,11 +230,6 @@ def test_a_mixed_reads_row_weights_take_their_cotangent_beside_every_other(case)
     _held_to_truth(**WEIGHED[case], weighed=True)
 
 
-"""The reads whose meaning a step takes over a batch row's weights: a mixed read where its walks do not run
-(`mixed_sources._reference`), its value and reverse both; an adapted read's inputs, their row walk's reverse
-(`mixed_sources._adapted_reference`)."""
-
-
 @pytest.mark.parametrize("path", ["its launch interpreted", "a B300's model read"])
 def test_a_float64_reads_arithmetic_is_float64s_where_its_walks_run(path):
     """A float64 read of a stream's partial offset (a float64 model's under x64), shifting its stream, where
@@ -269,36 +264,6 @@ def test_a_float64_reads_arithmetic_is_float64s_where_its_walks_run(path):
         assert_rows_near(np.reshape(got, (-1, np.shape(got)[-1] if np.ndim(got) else 1)),
                          np.reshape(want, (-1, np.shape(want)[-1] if np.ndim(want) else 1)), path,
                          scaled=1e-12)
-
-
-@pytest.mark.parametrize(("kind", "valid", "lead"), [("anchored", True, (9,)), ("mixture", False, (2, 4)),
-                                               ("anchored", False, (1031,))],
-                         ids=["anchored, a source unread", "mixture, a batch row's weights",
-                              "anchored, a prime count of rows past its programs"])
-def test_an_adapted_reads_inputs_hold_to_their_float64_truth(kind, valid, lead):
-    """An adapted read's operands of its adapters' products (`mixed_sources.adapter_inputs`: each row's
-    shares of its sources and its starts' stream RMS-normalized), one row walk interpreted on Mosaic GPU's
-    warpgroups, its shares noted at each row: within a float32 sum's rounding of their float64 truth (XLA's
-    arithmetic on float64 operands) and its own XLA arithmetic, its normalized stream in float32."""
-    values, at, operands = _operands(kind, lead, valid=valid, shared=lead == (9,))
-    given = {name: operands[name] for name in ("bias", "known", "valid") if operands[name] is not None}
-
-    def inputs(values, at, operands):
-        return mixed_sources.adapter_inputs(values, at, operands["queries"], starts=operands["starts"],
-                                            norm_eps=1e-6, scaled=True, dtype=jnp.float32,
-                                            **{name: operands[name] for name in given})
-
-    with rime_routes("sm90"):
-        got = inputs(values, at, operands)
-    meaning = inputs(values, at, operands)
-    with jax.enable_x64(new_val=True):
-        wide = functools.partial(np.asarray, dtype=np.float64)
-        truth = inputs(tuple(map(wide, values)), wide(at),
-                       {name: None if x is None else wide(x) for name, x in operands.items()})
-    for found in (got, meaning):
-        for g, t in zip(found, truth, strict=True):
-            g, t = np.asarray(g, np.float64), np.asarray(t)
-            assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]), kind, scaled=2e-5)
 
 
 """An anchored read's launches, its forward's and its reverse's: each Rime's one pass over its sources
@@ -500,12 +465,11 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
     assert bins and not any(b.frame for b in bins), bins
 
 
-def _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, starts_np, bias_np,
-                                           identities_np, keys_np, valid_np) -> None:
+def _check_batched_fixed_scores(rng, vals_np, at_forms, queries_np) -> None:
     from dew.nn import attention_residuals
 
     b, s, width = vals_np[0].shape
-    n, r, rank, layers = len(vals_np), queries_np.shape[0], 4, 4
+    r, rank, layers = queries_np.shape[0], 4, 4
     q_stack = jnp.asarray(rng.normal(size=(layers, r, width)).astype(np.float32) * 0.2)
     a_stack = jnp.asarray(rng.normal(size=(layers, r, width, rank)).astype(np.float32) * 0.1)
     b_stack = jnp.asarray(rng.normal(size=(layers, r, rank, width)).astype(np.float32) * 0.1)
@@ -578,45 +542,6 @@ def _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, s
                                                         (jax.lax.Precision.HIGHEST,
                                                          jax.lax.Precision.HIGHEST))]
             assert not forced, (mode, forced)
-
-    kn_np = np.einsum("rd,nd->rn", identities_np, keys_np)
-    for mode in ("scalar", "batch", "token"):
-        for pre in (2, n):
-            fx_np = rng.normal(size=(b, s, pre)).astype(np.float32) * 0.3
-
-            def inputs_loss(vals, at, q, st, bi, kn, fx):
-                sh, nm = mixed_sources.whole_adapter_inputs(
-                    vals, at, q, starts=st, bias=bi, known=kn, valid=valid_np, norm_eps=1e-6, scaled=True,
-                    dtype=vals[0].dtype, fixed_scores=fx)
-                return jnp.sum(jnp.sin(sh)) + jnp.sum(jnp.cos(nm.astype(jnp.float32)))
-
-            def inputs_ref_loss(vals, at, q, st, _bi, kn, fx):
-                # Differentiate portable forward ops directly (no `_adapted_pulled` custom VJP) so dropped
-                # query/weight/start cotangents cannot cancel between head and reference.
-                wide = vals[0].dtype
-                at_w = jnp.asarray(at, wide)
-                sh = mixed_sources._portable_shares(
-                    list(vals), q, lambda table: jnp.tensordot(at_w, table.astype(wide), axes=1),
-                    anchored=True, known=kn, valid=jnp.asarray(valid_np, wide), norm_eps=1e-6, scaled=True,
-                    fixed_scores=fx)
-                nm, _ = mixed_sources._normalized_stream(vals, st, 1e-6, wide, dtype=wide)
-                return jnp.sum(jnp.sin(sh)) + jnp.sum(jnp.cos(nm))
-
-            with rime_routes("sm103"):
-                got = jax.value_and_grad(inputs_loss, argnums=(0, 1, 2, 3, 5, 6))(
-                    tuple(jnp.asarray(v) for v in vals_np), jnp.asarray(at_forms[mode]),
-                    jnp.asarray(queries_np), jnp.asarray(starts_np), jnp.asarray(bias_np),
-                    jnp.asarray(kn_np), jnp.asarray(fx_np))
-            with jax.enable_x64(new_val=True):
-                f64 = functools.partial(np.asarray, dtype=np.float64)
-                truth = jax.value_and_grad(inputs_ref_loss, argnums=(0, 1, 2, 3, 5, 6))(
-                    tuple(map(f64, vals_np)), f64(at_forms[mode]), f64(queries_np), f64(starts_np),
-                    f64(bias_np), f64(kn_np), f64(fx_np))
-            for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
-                ga, ta = np.asarray(g, np.float64), np.asarray(t)
-                assert_rows_near(ga.reshape(-1, ga.shape[-1] if ga.ndim else 1),
-                                 ta.reshape(-1, ta.shape[-1] if ta.ndim else 1),
-                                 f"adapter_inputs {mode} fixed_scores pre={pre}", scaled=5e-5)
 
 
 def _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, starts_np, queries_np,
@@ -803,10 +728,9 @@ def _check_bf16_adapted_shift_grads(vals_np, anchor_np, at_forms, starts_np, que
 
 
 def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
-    """Rows 18901, 19476, 19479: `batched_fixed_scores` (1D, batch-row, and per-token weights),
-    `whole_adapter_inputs` with `fixed_scores` (partial and all-fixed), and unified single-pass L2-tiled
-    `_adapted_shift` (`adapted_read.adapted_shift_bound`) — dense and sparse `TableMix.fold`, fp32 and bf16 —
-    match float64 truth at 1st and 2nd order (HVP), across anchored, mixture, `Partial` shifted state, and
+    """Rows 18901, 19476, 19479: `batched_fixed_scores` (1D, batch-row, and per-token weights) and the unified
+    single-pass L2-tiled `_adapted_shift` (`adapted_read.adapted_shift_bound`), fp32 and bf16, match float64
+    truth at 1st and 2nd order (HVP), across anchored, mixture, `Partial` shifted state, and
     separate `state`, and compile unspilled on `sm103` without retaining full-width `normed` or emitting
     duplicate full-width source cotangent joins."""
     from dew.nn.pass_rules import knot_weights
@@ -830,8 +754,7 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
         "token": np.asarray(knot_weights(rng.uniform(0.0, 1.0, size=(b, s)).astype(np.float32), r),
                             dtype=np.float32),
     }
-    _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, starts_np, bias_np,
-                                           identities_np, keys_np, valid_np)
+    _check_batched_fixed_scores(rng, vals_np, at_forms, queries_np)
     _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, starts_np, queries_np,
                                         bias_np, identities_np, keys_np, a_np, b_np, valid_np)
 

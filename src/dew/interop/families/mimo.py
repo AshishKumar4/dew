@@ -131,7 +131,7 @@ def _attention(*, scale: float | None) -> tuple[ConfigField[CausalTransformer], 
     """What both MiMo-V2 configs state of the attention alike: the value heads' scale
     (`attention_value_scale`, `scale` where the config omits it) and the attention dropout."""
     return (ConfigField('attention_value_scale', 'value_scale', scale,
-                        parse=lambda value, key: None if value is None else _records.number(value, key)),
+                        parse=_records.optional(_records.number)),
             ConfigField('attention_dropout', 'attention_dropout_rate', 0.0, parse=_records.number))
 
 

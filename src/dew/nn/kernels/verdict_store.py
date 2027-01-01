@@ -169,7 +169,7 @@ def sealed_key(stated: Callable[[], tuple | None]) -> str | None:
         return None
     head, *fields = state
     keyed = [head, installed, *fields, _keyed_environment()]
-    return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
+    return _records.digest(keyed)
 
 
 _KEYED_VARIABLES = re.compile(r"^(JAX|XLA|MOSAIC|NVSHMEM|CUDA|TRITON)")

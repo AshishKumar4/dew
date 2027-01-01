@@ -32,9 +32,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
-import hashlib
 import itertools
-import json
 import logging
 import os
 import threading
@@ -47,7 +45,7 @@ from typing import Protocol, runtime_checkable
 import jax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from dew import _pool, _xla_flags
+from dew import _pool, _records, _xla_flags
 from dew._builds import dew_cache_dir
 from dew._cache import keep, kept_beside, read_kept
 from dew._code import code_digest
@@ -253,7 +251,7 @@ Dew's own code instead (`collectives_kept`)."""
 def measured(configured: Mapping, *, measure: Callable[[Mapping], Needs]) -> Needs:
     """The measurement for `configured`, from Dew's cache, or `measure`d and kept there (`dew._cache.keep`),
     in this `FORM`."""
-    digest = hashlib.sha256(json.dumps(configured, sort_keys=True).encode()).hexdigest()[:24]
+    digest = _records.digest(configured)[:24]
     path = Path(dew_cache_dir()) / "communicators" / f"form-{FORM}" / f"{digest}.json"
     found = read_kept(path)
     if isinstance(found, dict) and isinstance(held := found.get("needs"), dict):

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import hashlib
 import json
 import logging
 import threading
@@ -16,7 +15,7 @@ from typing import TYPE_CHECKING
 
 import jax
 
-from dew import _facts
+from dew import _facts, _records
 from dew._coordination import Produced, spanned
 from dew._facts import Facts
 from dew._records import JSON
@@ -51,8 +50,7 @@ def name(digest: str, mesh: Mesh, rung: JSON, *, run: str) -> str | None:
     some of that."""
     around = restarts.surroundings(mesh.devices.flat)
     assignment = [(device.device_kind, device.id) for device in mesh.devices.flat]
-    return None if around is None else hashlib.sha256(
-        json.dumps([digest, assignment, rung, around, run], sort_keys=True).encode()).hexdigest()
+    return None if around is None else _records.digest([digest, assignment, rung, around, run])
 
 
 def found(asked: str, mesh: Mesh) -> AheadOfTime | None:

@@ -343,10 +343,6 @@ def _mla(model: CausalTransformer) -> MLAMixer:
     return mixer
 
 
-def _optional_integer(value: Configured, key: str) -> int | None:
-    return None if value is None else _records.integer(value, key)
-
-
 def mla_fields(*, sparse: bool) -> ConfigLayout[MLAMixer]:
     """The MLA block of a DeepSeek V2, V3 or V3.2 config, both ways: the latents' ranks, the query and key
     heads' rotated and unrotated widths and the values', and where it selects keys (`sparse`: V3.2's,
@@ -355,7 +351,7 @@ def mla_fields(*, sparse: bool) -> ConfigLayout[MLAMixer]:
                          value=True, written=True)
                   if sparse else flag('rope_interleave', 'rope_interleave', default=True))
     return ConfigLayout(
-        ConfigField('q_lora_rank', 'q_lora_rank', None, parse=_optional_integer),
+        ConfigField('q_lora_rank', 'q_lora_rank', None, parse=_records.optional(_records.integer)),
         integer('kv_lora_rank', 'kv_lora_rank'), integer('qk_nope_head_dim', 'qk_nope_head_dim'),
         integer('qk_rope_head_dim', 'qk_rope_head_dim'), integer('v_head_dim', 'v_head_dim'), interleave,
         *((integer('index_topk', 'index_topk'), integer('index_n_heads', 'index_n_heads'),

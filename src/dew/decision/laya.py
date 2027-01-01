@@ -86,9 +86,8 @@ def _temperature(value: object, key: str) -> tuple[float, ...] | float:
     return tuple(_records.number(each, key) for each in value)
 
 
-def _budget(value: _records.JSON, key: str) -> int | None:
-    """A question budget Laya's file states: a count of tokens, or null to keep that part whole."""
-    return None if value is None else _records.integer(value, key)
+_budget = _records.optional(_records.integer)
+"""A question budget Laya's file states: a count of tokens, or null to keep that part whole."""
 
 
 @dataclass(frozen=True)

@@ -437,8 +437,8 @@ class Gathered:
     """Expert-sorted rows read where they lie: row `i` is `tokens[rows[i]]`, slot `slots[i]`, times
     `scales[i]` where a dispatch scales its input (Llama 4's `scale_inputs`: each slot's routing weight)
     (`_sorted_locally`'s slots, for a project that takes them: `expert_dispatch`'s `gathered_project`). The
-    expert projections multiply them through the template's gathered rows (`gemm.gemm`'s `gather`: Mosaic
-    GPU's producer reads each slot's token where it lies, no sorted copy of the tokens made, row 1376), a
+    expert projections multiply them through the template's gathered rows (`gemm.gemm`'s `gather`: each
+    slot's token read where it lies, no sorted copy of the tokens made, row 1376), a
     scale in the product's prologue on the rows so read (row 12306), any other use reading them gathered
     (`gathered`); the last projection writes each row at its slot (`gemm.gemm`'s `scatter`), the slots in
     token order, or, with no `slots`, its rows in the experts' order as they lie (a dropping combined

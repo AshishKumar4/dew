@@ -793,9 +793,11 @@ pass, as many as the tokens' chunks, a row's and one, whatever the bound (`chunk
 FLA_PORT = Kernel[PortCase]('fla', PORT_SUPPORTS)
 """Dew's port of fla's kernels (`fla_rule`)."""
 
-def _unrated(case: PortCase) -> bool:
-    """Whether `case` is an unrated scalar-decay scan without the delta rule (Mamba-3's turned calls, an
-    unrated scan), the TPU Pallas scan's own (`TPU_PORT_SUPPORTS`)."""
+
+def _linear_per_head(case: PortCase) -> bool:
+    """Whether the delta rule's selector's call is the linear rule under a decay a head: a rated scan its
+    scan's selector leaves it (a scale or norm of its own), Mamba-3's, a gated linear attention's, a
+    log-linear attention's levels. The TPU Pallas scan takes no other (`TPU_PORT_SUPPORTS`)."""
     return not case.delta and case.decayed and not case.per_key
 
 
@@ -807,7 +809,7 @@ LEAVES = Requirement[PortCase](
 TPU_PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     TRANSITION, LEAVES,
     Requirement('reads', lambda case: not case.reads, READS_HANDOFF, row=INHERENT, kind='handoff'),
-    Requirement('unrated_scan', _unrated,
+    Requirement('unrated_scan', _linear_per_head,
                 "the TPU Pallas scan takes a scalar-decay recurrence without the delta rule (Mamba-3 and "
                 "unrated scans), not a delta rule or per-key decay", row=INHERENT, kind='handoff'),
     _varying(),
@@ -875,13 +877,6 @@ def _trains_decay[C: Produced](unsafe: Callable[[C], bool]) -> Requirement[C]:
     a capability a forced choice cannot pass."""
     return Requirement('gradient', lambda case: not (case.decay_trained and unsafe(case)), _DECAY_GRADIENT,
                        row='ledger 21335')
-
-
-def _linear_per_head(case: PortCase) -> bool:
-    """Whether the delta rule's selector's call is the linear rule under a decay a head: a rated scan its
-    scan's selector leaves it (a scale or norm of its own), Mamba-3's, a gated linear attention's, a
-    log-linear attention's levels."""
-    return not case.delta and case.decayed and not case.per_key
 
 
 def whole_intermediates(hooks: recurrence.Hooks, dtype) -> bool:

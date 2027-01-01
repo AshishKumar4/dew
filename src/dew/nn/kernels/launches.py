@@ -136,8 +136,8 @@ def interpreting() -> bool | None:
 def tracing_body(interpret):
     """Within the block, a launch's body traces (`interpreting`), run in Pallas's interpreter where
     `interpret` is given: a launch's own (`_traced`), or a probe of what one traces on its tiles (a hook's
-    primitives, `templates.gemm.hooks`). A body a GPU or TPU kernel lowers from traces its integers in 32
-    bits whatever `jax_enable_x64` holds, as Mosaic's lowering reads them; the interpreter runs either.
+    primitives, `_gemm.hooks`). A body a GPU or TPU kernel lowers from traces its integers in 32
+    bits whatever `jax_enable_x64` holds, as Pallas's lowerings read them; the interpreter runs either.
     A body is staged whatever compile-time evaluation encloses its launch (`jax.ensure_compile_time_eval`,
     `programs.on_host`): its primitives of no inputs (a grid's `program_id`) have no eager rule."""
     with (scoped(_INTERPRETING, bool(interpret)),

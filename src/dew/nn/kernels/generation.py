@@ -33,7 +33,6 @@ from dew.nn.kernels.targets import (
     architecture,
     capability,
     named_target,
-    register_bundles,
     shared_budget,
     tpu,
 )
@@ -82,11 +81,10 @@ def assumed(generation: str | GpuTarget | None, *, interpreted: bool = False,
     a CPU (`dew.training._lowering`). Given a target's facts (a GPU no row names, its multiprocessors,
     shared memory, clock and bandwidth its own), `gpu_target` answers with them, so every launch is sized
     and costed by them alone. `interpreted`, the kernels run where the process places them (`backend` the
-    placed platform's) by the device's own bundles and facts, which Mosaic GPU's interpreter runs
-    (`interpreted_target`): an interpreted check of that device's route on a CPU. `portable`, the program
-    is compiled for any GPU of the generation (a canonical target's compile-only devices,
-    `compile_only_gpus`), not one host's own: a kernel whose compiled plan holds to its
-    GPU's model alone (cuDNN's) does not lower in it. `rime`, Rime's PJRT plugin compiles the program for
+    placed platform's) by the device's own facts (`interpreted_target`): a check of that device's route on a
+    CPU. `portable`, the program is compiled for any GPU of the generation (a canonical target's compile-only
+    devices, `compile_only_gpus`), not one host's own: a kernel whose compiled plan holds to its GPU's model
+    alone (cuDNN's) does not lower in it. `rime`, Rime's PJRT plugin compiles the program for
     that generation (`xla_lowers` false), not XLA. None assumes nothing. JAX keys its trace and compile
     caches on the device assumed (`dew._cache.KERNEL_ASSUMED`), so a function jitted for one traces again
     for another."""
@@ -185,7 +183,7 @@ class Choice(enum.StrEnum):
     PAGED_DECODE = 'paged_decode'
     PROLOGUE_PULLBACK = 'prologue_pullback'
     """An entrywise GEMM prologue's pullback where no product's epilogue carries it: Rime's row map or XLA's
-    fusion (`dew.nn.kernels.templates.gemm.pulled.PULLED`)."""
+    fusion (`dew.nn.kernels._gemm.pulled.PULLED`)."""
     QKV = 'qkv'
     RMS_NORM = 'rms_norm'
     ROUTED_SUM = 'routed_sum'
@@ -330,9 +328,8 @@ lab verifies on the GPU. 'flash' and 'cudnn' name CUDA libraries."""
 
 
 INTERPRETED_GENERATION = "sm90"
-"""The generation whose bundles and facts an interpreted launch takes where no GPU is assumed
-(`interpreted_target`): wgmma's, whose producer role, TMA rings and barriers Mosaic GPU's interpreter
-models; a price a CPU process reads is for its facts too (`priced_target`)."""
+"""The generation whose facts an interpreted launch takes where no GPU is assumed (`interpreted_target`);
+a price a CPU process reads is for its facts too (`priced_target`)."""
 
 
 def interpreted_target() -> GpuTarget:
@@ -784,8 +781,8 @@ class GpuFacts:
     bandwidth (bytes a second) and L2 cache (`l2_bytes`), the shared memory a block may stage
     (`shared_per_block`, bytes), a multiprocessor's 32-bit `registers`, the most a thread holds
     (`thread_registers`) and the most threads and blocks resident on it at once, the dense tensor peaks by
-    dtype (`dense_peaks`, FLOP a second), and the matrix instruction families it issues and the kernel
-    bundles Dew's templates compose there (`bundles`, for bf16 operands). A fact no source states is None."""
+    dtype (`dense_peaks`, FLOP a second), and the matrix instruction families it issues. A fact no source
+    states is None."""
 
     part: str
     generation: str
@@ -801,7 +798,6 @@ class GpuFacts:
     resident_blocks: int | None
     dense_peaks: Mapping[str, float]
     instruction_families: tuple[str, ...]
-    bundles: tuple[str, ...]
 
 
 def gpu_facts(part: str | None = None) -> GpuFacts:
@@ -818,8 +814,6 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
         raise ValueError(f"Dew knows no GPU named {part!r}")
     device = target.architecture
     resources = device.multiprocessor
-    # A launch with no accumulator scope keeps its sums in registers.
-    bundles = next((names for issuer in device.issuers if (names := register_bundles(device, issuer))), ())
     return GpuFacts(
         part=target.device_kind, generation=target.generation, capability=capability(target.generation),
         multiprocessors=target.multiprocessors, clock_hz=target.clock_hz,
@@ -830,7 +824,7 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
         resident_threads=resources and resources.resident_threads,
         resident_blocks=resources and resources.resident_blocks,
         dense_peaks=MappingProxyType(dict(target.peaks)),
-        instruction_families=device.issuers, bundles=bundles)
+        instruction_families=device.issuers)
 
 
 @functools.lru_cache(maxsize=64)

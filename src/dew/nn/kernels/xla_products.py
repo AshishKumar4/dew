@@ -436,17 +436,6 @@ def ragged_product(values: jax.Array, matrices: jax.Array, group_sizes: jax.Arra
                              precision=precision, out_sharding=placed)
 
 
-def placed_ragged_dot(values: jax.Array, matrices: jax.Array, group_sizes: jax.Array, *,
-                      precision: PrecisionLike = None,
-                      preferred_element_type: Dtype | None = None) -> jax.Array:
-    """`jax.lax.ragged_dot` as written (its one primitive, which a fuser reads as the program's dot), placed
-    where an Explicit mesh axis places its operands (`ragged_product`); its zeros where it has no groups
-    (`precision.ragged`)."""
-    values, matrices = without_reduced(values), without_reduced(matrices)
-    product = ragged_product(values, matrices, group_sizes, precision=precision)
-    return ragged(product, values, matrices, group_sizes, preferred_element_type=preferred_element_type)
-
-
 def ragged_placement(sources: tuple, group_sizes: jax.Array | None = None
                      ) -> jax.sharding.NamedSharding | None:
     """Where a ragged product lands where an operand's type places it on a mesh with Explicit axes, split or
@@ -604,11 +593,10 @@ def blockwise_values(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Arra
 
 
 def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth: int, start: Callable,
-                added: Callable, finished: Callable, *, precision: PrecisionLike,
-                dtype=jnp.float32) -> jax.Array:
+                added: Callable, finished: Callable, *, precision: PrecisionLike) -> jax.Array:
     """The block-scaled products' walk (`step_scaled`'s): each `depth`-deep block of
     each group's rows of `lhs` `[rows, k]` times its matrix of `kernel` `[groups, k, width]`, its partial
-    in `dtype` added in the blocks' order into a carry (`start` of the zero sum, `added(index, partial,
+    in fp32 added in the blocks' order into a carry (`start` of the zero sum, `added(index, partial,
     owner, carry, aligned)`, `owner` each row's group, `aligned` placing a matrices'-side `[rows, width]`
     operand as the sum) that `finished` makes the sum, placed as the products'
     operands place it (`ragged_placement`); then the rows past the groups zero, selected once after every
@@ -618,7 +606,7 @@ def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth
     rows, groups, width = lhs.shape[0], kernel.shape[0], kernel.shape[2]
     placed = ragged_placement(((lhs, 0), (kernel, -1)), group_sizes)
     # Made where a product of the operands runs (`sharding.placed_zeros`), eagerly too.
-    zeros = placed_zeros((rows, width), dtype, placed, lhs, kernel)
+    zeros = placed_zeros((rows, width), jnp.float32, placed, lhs, kernel)
 
     def aligned(value: jax.Array) -> jax.Array:
         # A `[rows, width]` operand gathered by its rows' groups from the matrices' side, placed as the sum
@@ -627,20 +615,18 @@ def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth
     blocks = lhs.shape[1] // depth
     if blocks == 0 or groups == 0:
         # No contraction, or no group a row could belong to: the empty sum.
-        return zeros.astype(jnp.float32)
+        return zeros
     owner = jnp.minimum(jnp.repeat(jnp.arange(groups), group_sizes, total_repeat_length=rows), groups - 1)
     if blocks == 1:
-        partial = xla_ragged_dot(lhs.astype(dtype) if dtype == jnp.float64 else lhs,
-                                 kernel.astype(dtype) if dtype == jnp.float64 else kernel,
-                                 group_sizes, precision=precision, preferred_element_type=dtype)
+        partial = xla_ragged_dot(lhs, kernel, group_sizes, precision=precision,
+                                 preferred_element_type=jnp.float32)
         total = finished(added(0, partial, owner, start(zeros), aligned))
     else:
         def block(index, carry):
             lhs_block = jax.lax.dynamic_slice_in_dim(lhs, index * depth, depth, axis=1)
             kernel_block = jax.lax.dynamic_slice_in_dim(kernel, index * depth, depth, axis=1)
-            partial = xla_ragged_dot(lhs_block.astype(dtype) if dtype == jnp.float64 else lhs_block,
-                                     kernel_block.astype(dtype) if dtype == jnp.float64 else kernel_block,
-                                     group_sizes, precision=precision, preferred_element_type=dtype)
+            partial = xla_ragged_dot(lhs_block, kernel_block, group_sizes, precision=precision,
+                                     preferred_element_type=jnp.float32)
             return added(index, partial, owner, carry, aligned)
 
         total = finished(jax.lax.fori_loop(0, blocks, block, start(zeros)))

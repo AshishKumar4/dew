@@ -72,10 +72,6 @@ def _releases() -> list[_records.JSON] | None:
     return held
 
 
-def _digest(*parts: _records.JSON) -> str:
-    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
-
-
 def _parts(held: value_json.Rebuilt) -> tuple:
     """The tuple `held` is: a question or answer of a fact's as `_facts` holds it, or one a record holds."""
     assert isinstance(held, tuple)
@@ -382,8 +378,8 @@ def surroundings(devices: Iterable) -> str | None:
         _log.info("what is traced here is traced again by each process: %s", str(unstated))
         return None
     own = generation.own_device(devices)
-    return _digest(held, _code.whole_digest(), releases, generation.target_key(own),
-                   " ".join(generation.target_flags(device=own)))
+    return _records.digest([held, _code.whole_digest(), releases, generation.target_key(own),
+                            " ".join(generation.target_flags(device=own))])
 
 
 _ARGUMENTS: dict[tuple[int, bool], tuple[weakref.ref, _records.JSON]] = {}
@@ -444,7 +440,7 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
     if not alone:
         with contextlib.suppress(Unestablished):
             alike.append(_static(program, args, kwargs, here=False))
-    restart = Restart(program, args, kwargs, processes, _exported_on(first), _digest(alike))
+    restart = Restart(program, args, kwargs, processes, _exported_on(first), _records.digest([alike]))
     if unplaced or not (alone or _agreeing(processes)) or (releases := _releases()) is None:
         return restart
     try:
@@ -459,8 +455,8 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
         return restart
     return dataclasses.replace(
         restart, kept=None if measured or generation.assumption() is not None else kept_here(),
-        key=_digest(call, _code.whole_digest(), releases, generation.target_key(own),
-                    " ".join(generation.target_flags(device=own))))
+        key=_records.digest([call, _code.whole_digest(), releases, generation.target_key(own),
+                             " ".join(generation.target_flags(device=own))]))
 
 
 def _exported_on(device) -> str:
