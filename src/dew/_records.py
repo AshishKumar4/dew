@@ -321,7 +321,7 @@ RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
     "short_conv": frozenset({"mosaic_gpu"}), "sinkhorn": frozenset({"pallas"}),
     "ssd": frozenset({"mosaic_gpu", "pallas"}), "swiglu": frozenset({"pallas"}), "syrk": None,
     "wkv4": frozenset({"mosaic_gpu"}), "gemm_prologue": None,
-    "attention": frozenset({"template", "inference"}), "attention_mainloop": None,
+    "attention": frozenset({"template", "inference", "triton"}), "attention_mainloop": None,
     "decode": frozenset({"template"}), "merge": None, "paged_decode": frozenset({"template", "triton"}),
     "prologue_pullback": frozenset({"pallas"}), "rms_norm": frozenset({"pallas"}),
     "selected_bits": frozenset({"triton"}), "sparse_attention": frozenset({"template"}),
