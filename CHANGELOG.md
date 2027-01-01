@@ -7,6 +7,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Automatic loading starts a loading worker only where the host's memory holds the corpus it would be sent.
+  A read held in memory (`read="memory"`, `Memory`) is copied to each worker, and its first was started by
+  what a worker's imports take: a large corpus could take the host out of memory before the first step. Such
+  a read now runs in the training process.
 - `dew.GpuFacts` no longer states `bundles`, the thread counts of Pallas Mosaic GPU launches, which no kernel
   of Dew's makes, and `dew.nn.kernels.targets` no longer names them (`register_bundles`, `MMA`, `WGMMA` and
   their variants). A GPU's clocks, memories and instruction facts are as they were.
