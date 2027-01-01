@@ -15,7 +15,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 21281, 21282, 21284]
 - The kernel challenge's lessons in the templates. [5271]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 21224]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 19380, 19640, 19641, 19914, 19967, 20007, 20390, 20400, 20731, 20748, 20749, 20769, 21100, 21151, 21526, 21527, 21537, 21549, 21550, 21551, 21552, 21554, 21574, 21575, 21589, 21590]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 19380, 19640, 19641, 19914, 19967, 20007, 20390, 20400, 20731, 20748, 20749, 20769, 21100, 21151, 21526, 21527, 21537, 21550, 21551, 21552, 21554, 21574, 21575, 21590]
 - P0 findings. [16706, 20045, 20046, 20063, 20885]
 - The full November-December audit's findings, each fixed at its cause. [19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20728, 20732]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [20829]
