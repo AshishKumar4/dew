@@ -214,12 +214,11 @@ def in_pipeline_stage() -> bool:
 
 
 def stored_paths(path: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
-    """The stored module paths a module at `path` runs as, the paths a reader keyed by stored layers (an
-    adapter's targets, a quantization's rules) knows: inside a pipeline stage that is tracing
-    (`pipeline_stage`), a stage's layer `stages/{name}` stands for that layer of every stage
-    (`StackView.run_layers`), and inside a scanned run (`scanned_run`) a run's module for each layer it
-    runs, a periodic run's position for that position of every repeat (`scanned_layers`; rows 21830, 21831:
-    a rule naming layers matched neither); any other module, itself."""
+    """The stored module paths a module at `path` runs as, which a reader keyed by stored layers (an adapter's
+    targets, a quantization's rules) knows: in a tracing pipeline stage (`pipeline_stage`), a stage's layer
+    `stages/{name}` for that layer of every stage (`StackView.run_layers`), and in a scanned run a run's
+    module for each layer it runs, a periodic run's position for it in every repeat (`scanned_layers`; rows
+    21830, 21831: a rule naming layers matched neither); any other module, itself."""
     held = _STAGED.get()
     staged: tuple[tuple[str, ...], ...] = (path,)
     if held is not None:
