@@ -1604,10 +1604,9 @@ class StepCompiler[L, E](Ladder[L, E]):
                                       links=links, split=planned.split)
         if name is None or key is None:
             return keep
-        companions = {role: each for role, each in planned.inventory() if role != "step"}
         probes, own = settled_probe(plan, planned)
         taken_ahead = {**record(plan, "plan"), "probes": [probes[own]]}
-        packaged = functools.partial(kept_steps.packaged, planned.executable, companions, key=key,
+        packaged = functools.partial(kept_steps.packaged, planned, as_placed(stepping, state), key=key,
                                      plan=taken_ahead, links=links, copies=dict(planned.candidate.copies),
                                      mesh=mesh)
         first = all(probe["fits"] is True for probe in probes)

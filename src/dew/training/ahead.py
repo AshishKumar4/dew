@@ -2214,7 +2214,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     memory = compiled_memory(compiled)
     if memory is None:
         raise ValueError(f"XLA states no memory of the step it compiled for {generation}")
-    programs = _step_programs(planned, starts, placed_shapes(start.abstract, start.shardings))
+    programs = step_programs(planned, starts, placed_shapes(start.abstract, start.shardings))
     need = programs_need(devices[0], [(compiled_memory(executable), held, built)
                                       for executable, held, built in programs])
     pretrace_info, mesh = trainer._compiler._last_pretrace, trainer.device_mesh
@@ -2240,9 +2240,12 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         probes=probes, calls=calls)
 
 
-def _step_programs(planned: Planned, starts: Started, placed: TrainState
-                   ) -> list[tuple[jax.stages.Compiled, int, int]]:
-    """Pair each executable with its external held/built bytes via shared `role_memory` (18939, 18942)."""
+def step_programs(planned: Planned, starts: Started, placed: TrainState
+                  ) -> list[tuple[jax.stages.Compiled, int, int]]:
+    """Each of `planned`'s executables (`Planned.inventory`) and `starts`' with the bytes held and built
+    beside it outside its arguments (`role_memory`: a prepare's resident model, prefetched batches, sibling
+    prepared microbatches; rows 18939, 18942), over the run's `placed` state: what `programs_need` reads of
+    a step compiled ahead and of a kept one (`kept_steps.packaged`) alike."""
     from dew.distributed.placement import placed_bytes
     from dew.training.candidate import role_memory
 

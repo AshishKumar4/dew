@@ -358,7 +358,17 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     from dew.nn.kernels import compiling
     from dew.nn.kernels.generation import assumed, device_target, gpu_target
     from dew.training import compiler as compiler_mod, kept_steps
-    from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for, step_batch
+    from dew.distributed.placement import placed_shapes
+    from dew.telemetry.instrumentation import compiled_memory
+    from dew.training.ahead import (
+        AheadOfTime,
+        BuildTarget,
+        Executable,
+        pretrace_key_for,
+        programs_need,
+        step_batch,
+        step_programs,
+    )
     from dew.training.distributed import trainer_scope
 
     archive = tmp_path / "gpu.dew-aot"
@@ -402,13 +412,15 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     picks.mkdir()
     with trainer_scope(own), own._compiler.recording_pretrace():
         plan = planned(own)
+        start = own._started()
+    placed = placed_shapes(start.abstract, start.shardings)
     recorded, links = own._compiler._last_pretrace, own._compiler.links(mesh)
     assert recorded is not None
     with compiling.for_devices(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("XLA_FLAGS", f"{os.environ.get('XLA_FLAGS', '')} "
                                f"--xla_gpu_per_fusion_autotune_cache_dir={picks}")
         kept = kept_steps.packaged(
-            plan.executable, {role: program for role, program in plan.inventory() if role != "step"},
+            plan, placed,
             key=recorded.key(target=device_target(mesh.devices.flat[0]), mesh=mesh, links=links,
                              split=plan.split),
             plan={**own.plan, "autotuned": True}, links=links, copies=dict(plan.candidate.copies), mesh=mesh)
@@ -420,6 +432,14 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     assert kept.built is not None and here.memory is not None
     peer = dataclasses.replace(here, memory=here.memory - (4 << 30))
     assert kept.built.differences(peer) == kept.built.differences(here)
+    # And what they need counts the bytes held and built beside each (a prepare's resident model, the
+    # prefetched batches), which a peer's pool one byte short of refuses (row 21843).
+    need = programs_need(mesh.devices.flat[0], [(compiled_memory(executable), held, built)
+                                                 for executable, held, built
+                                                 in step_programs(plan, {}, placed)])
+    assert need is not None
+    short = dataclasses.replace(here, memory=need - 1)
+    assert kept.built.differences(short) != kept.built.differences(here)
 
     # Build one shared CPU pre-trace artifact through public `Trainer.fit` (`19002`), verifying
     # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`.
@@ -894,15 +914,15 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
     assert verdict.candidate.prepared_live == verdict.candidate.prepared_arg == 0
     tr, st, planned, ahead_split = restart(toks, train)
 
-    # Row 18949: `lowered_for` includes named `prepare` lowering beside `step`, and `_step_programs` prices
+    # Row 18949: `lowered_for` includes named `prepare` lowering beside `step`, and `step_programs` prices
     # `prepare` with the full resident state external and `built=0`.
     progs, _ = lowered_for(tr._stepping(), tr.objective, st, toks, "sm100", narrow=True)
     assert [name for name, _ in progs] == ["step", "prepare"]
     from dew.distributed.placement import placed_bytes
-    from dew.training.ahead import _step_programs
+    from dew.training.ahead import step_programs
 
     assert planned.prepare is not None
-    by_exe = {exe: (held, built) for exe, held, built in _step_programs(planned, {}, st)}
+    by_exe = {exe: (held, built) for exe, held, built in step_programs(planned, {}, st)}
     prep_held, prep_built = by_exe[planned.prepare.executable]
     assert prep_built == 0
     assert prep_held == placed_bytes(st, memory="device") + planned.candidate.held, (prep_held, prep_built)
