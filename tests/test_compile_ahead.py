@@ -355,10 +355,10 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     """Row 18761: verify compile-only `portable=True` to live `StepCompiler._try_pretrace_ahead`
     (`handed(ahead)`, `portable=False`) pre-trace key identity, XLA-flag mismatch refusal, and live
     zero-trace AOT cache hit."""
+    from dew.distributed.placement import placed_shapes
     from dew.nn.kernels import compiling
     from dew.nn.kernels.generation import assumed, device_target, gpu_target
     from dew.training import compiler as compiler_mod, kept_steps
-    from dew.distributed.placement import placed_shapes
     from dew.training.ahead import (
         AheadOfTime,
         BuildTarget,
