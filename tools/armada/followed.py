@@ -1156,10 +1156,30 @@ class Appended:
         self.held = bytearray()
 
     def write(self, text: str) -> None:
-        self.held += text.encode()
-        with contextlib.suppress(OSError):  # held for the next line, or none (above)
-            while self.held:
-                del self.held[:os.write(self.fd, self.held)]
+        # One thread at a time (a run's threads each record: one resizing the lines another was writing raised
+        # BufferError into a checkpoint test's save); the lines held are taken before they are written, so a
+        # line a signal's handler records as they are under way is written after them, and none twice.
+        with _appending:
+            self.held += text.encode()
+            lines, self.held, written = self.held, bytearray(), 0
+            try:
+                while written < len(lines):
+                    written += os.write(self.fd, lines[written:])
+            except OSError:  # held for the next line, or none (above)
+                self.held[:0] = lines[written:]
+
+
+_appending = threading.RLock()
+"""The lock of every record's log (`Appended`), made anew in a forked child, where the thread that held it is
+none."""
+
+
+def _appending_forked() -> None:
+    global _appending
+    _appending = threading.RLock()
+
+
+os.register_at_fork(after_in_child=_appending_forked)
 
 
 class Log:
