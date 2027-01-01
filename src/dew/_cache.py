@@ -1580,6 +1580,18 @@ INPUT_ROWS = _context(default_value=None)
 (`dew.nn.coded_rows.rows_dot_general`), None for none (`dew.quantization.InputQuantization`)."""
 
 
+def _lowering_states() -> None:
+    """JAX's own states a kernel's lowering defines, made here beside Dew's contexts: Pallas's fuser's
+    (`jax.experimental.pallas.fuser`, its `pallas_fuser_disable_nested_fuse`, a trace context's), which
+    Pallas imports at a launch's first lowering (its einshape, its Mosaic lowering). Made then, mid-run, it
+    grows every trace context after it: a kernel's name and price read before it differ from those read
+    after it (a certified launch's, a worker's lowering of its parent's), and a span held before it is traced
+    again (row 6133's miss, which tokamax's import at `import dew` covered until tokamax left)."""
+    importlib.import_module("jax.experimental.pallas.fuser")
+
+
+_lowering_states()
+
 TUNING_READS = _context(default_value=None, priced=False)
 """Whether traces read stored tuning picks (`tuning.reading`), keyed in JAX's trace context so a tuned
 trace never aliases an earlier untuned trace of the same `jax.jit` callable without renumbering earlier
