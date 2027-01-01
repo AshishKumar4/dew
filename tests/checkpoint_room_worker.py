@@ -507,12 +507,15 @@ def stale_plan(args) -> dict:
 
 def unread_metrics(args) -> dict:
     """Two processes saving step 1 of a fit's state, then scoring it late through a fresh handle on the run,
-    process 1's first read of a step's scores (`CheckpointManager.metrics`) failing with an I/O error as the
-    handle's store opens: reports the steps its store holds."""
+    process 1's first read as the handle's store opens failing: of a step's scores
+    (`CheckpointManager.metrics`), with an I/O error; or, as `unlooked_root`, its look for the run's directory
+    itself, as a bucket's transport fails (`TransportError`): reports the steps its store holds."""
     from unittest import mock
 
     import jax
     import orbax.checkpoint as ocp
+    from etils import epath
+    from room_support import TransportError
 
     from dew.checkpoints import Checkpoints
 
@@ -520,16 +523,20 @@ def unread_metrics(args) -> dict:
     with Checkpoints(run, keep=10) as saves:
         saves.save(1, state)
         saves.wait()
-    metrics, failing = ocp.CheckpointManager.metrics, [jax.process_index() == 1]
+    root, failing = args.mode == "unlooked_root", [jax.process_index() == 1]
+    owner, name = (type(epath.Path(run)), "exists") if root else (ocp.CheckpointManager, "metrics")
+    held = getattr(owner, name)
 
-    def metric(manager, step):
-        if failing[0]:
+    def reading(read, *given):
+        if failing[0] and (not root or Path(str(read)) == Path(run)):
             failing[0] = False
+            if root:
+                raise TransportError(f"the transport ended looking for {run}")
             raise OSError(errno.EIO, "Input/output error reading a step's scores")
-        return metrics(manager, step)
+        return held(read, *given)
 
     reopened = Checkpoints(run, keep=10)
-    with mock.patch.object(ocp.CheckpointManager, "metrics", metric):
+    with mock.patch.object(owner, name, reading):
         reopened.scored(1, {"val/loss": 1.0})
         steps = sorted(reopened._open().all_steps())
     reopened.close()
@@ -657,7 +664,7 @@ def unclearable(args) -> dict:
     import orbax.checkpoint as ocp
     from affine_run import Regression
     from etils import epath
-    from room_support import Quota, Quoted, nospace, scheduled
+    from room_support import Quota, Quoted, TransportError, nospace, scheduled
 
     import dew.checkpoints as checkpointing
     from dew.checkpoints import Checkpoints, Keep, _room
@@ -679,9 +686,6 @@ def unclearable(args) -> dict:
 
         def start(self) -> None:
             raise RuntimeError("can't start new thread")
-
-    class TransportError(Exception):
-        """A bucket's transport failing, which no backend raises as an `OSError`."""
 
     def refused(*options) -> None:
         if name == "reload":
@@ -1609,7 +1613,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank,
          "blind_record": blind_rank, "signalled_wait": signalled_wait,
          "unopened_inventory": unopened_inventory, "named_resume": named_resume, "planned_save": planned_save,
-         "stale_plan": stale_plan, "unread_metrics": unread_metrics}
+         "stale_plan": stale_plan, "unread_metrics": unread_metrics, "unlooked_root": unread_metrics}
 
 
 def main(argv=None) -> None:

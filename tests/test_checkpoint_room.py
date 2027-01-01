@@ -37,6 +37,7 @@ from room_support import (
     Quoted,
     Roomed,
     Stated,
+    TransportError,
     Unreachable,
     local_commits,
     nospace,
@@ -1137,17 +1138,19 @@ def test_a_runs_last_save_waiting_through_a_storm_of_sigusr1_lands_once_its_stor
 @pytest.mark.parametrize("resume", ["auto", "never", "never_beside"])
 def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_step_or_starts_afresh(
         tmp_path, monkeypatch, resume, failure):
-    """A run whose persistent checkpoints' every listing fails until it first saves, with an I/O error or as
-    a bucket's transport fails, raising no `OSError`, and every read of the scores published beside them:
-    resuming ("auto"), it resumes the step its local tier holds as that save recorded it, said, lists the
-    tier no more as it starts, and once it has, reads the scores published for that step since; started
-    afresh ("never"), it lists nothing to choose a step and trains from its first, the directory's failure
-    said, and is refused where its local tier holds a step (row 21711: the listing's failure ended the run, a
-    valid local save beside it, or one that resumes none; its review: a fresh run trained beside the local
-    step the failed listing hid; row 21743: the resume read the step's published scores from the failed
-    tier, which ended it; row 21784: a transport's failure was read as the program's; row 21785: the step's
-    scores published past the resume were never read; row 21811: its start listed the tier again, which
-    ended it)."""
+    """A run whose updates pool two steps, its persistent checkpoints' every listing failing until it first
+    saves, with an I/O error or as a bucket's transport fails, raising no `OSError`, and every read of the
+    scores published beside them, trained to its third step, one into an update: resuming ("auto"), it
+    resumes the step its local tier holds as that save recorded it, said, lists the tier no more as it
+    starts, ends rolled back to that step, whose save the recovered tier holds already, and once it has,
+    reads the scores published for that step since; started afresh ("never"), it lists nothing to choose a
+    step and trains from its first, the directory's failure said, and is refused where its local tier holds a
+    step (row 21711: the listing's failure ended the run, a valid local save beside it, or one that resumes
+    none; its review: a fresh run trained beside the local step the failed listing hid; row 21743: the resume
+    read the step's published scores from the failed tier, which ended it; row 21784: a transport's failure
+    was read as the program's; row 21785: the step's scores published past the resume were never read; row
+    21811: its start listed the tier again, which ended it; row 21840: its end saved the step there again,
+    which Orbax refused)."""
     directory, local, made, failing = str(tmp_path / "run"), str(tmp_path / "local"), [], []
 
     class Recovering(Checkpoints):
@@ -1160,7 +1163,7 @@ def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_ste
     def trainer(tracker=None):
         made.append(Recovering(directory, local_directory=local, local_every=1, keep=10))
         return Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=made[-1],
-                       tracker=tracker)
+                       tracker=tracker, accumulation=2)
 
     data = Loader(lambda partition: Counting(), None, None, BATCH)
     if resume != "never":
@@ -1191,12 +1194,13 @@ def test_a_run_whose_persistent_listing_fails_at_its_start_resumes_its_local_ste
         patched.setattr(paths, "read_text", reading)
         if resume == "never_beside":
             with pytest.raises(ValueError):
-                trainer().fit(data, steps=4, checkpoint_every=2, resume="never")
+                trainer().fit(data, steps=3, checkpoint_every=2, resume="never")
             assert len(failed) == 1
             return
-        state = trainer(tracker).fit(data, steps=4, checkpoint_every=2, resume=resume)
+        state = trainer(tracker).fit(data, steps=3, checkpoint_every=2, resume=resume)
     started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
-    assert (int(state.step), started.start_step, len(failed)) == (4, 2 if resume == "auto" else 0, 1)
+    outcome = (int(state.step), started.start_step, len(failed), committed_steps(tmp_path / "run"))
+    assert outcome == (2, 2 if resume == "auto" else 0, 1, [2]), outcome
     if resume == "auto":
         made[-1].scored(2, {"val/loss": 1.0}, control={"late": 1})
         assert made[-1].control(2)["late"] == 1
@@ -1225,10 +1229,6 @@ def test_a_configured_run_whose_standing_record_its_storage_cannot_read_trains_a
     state = config.train(Regression(), Loader(lambda partition: Counting(), None, None, BATCH), name="run")
     assert int(state.step) == 2 and len(failed) == 1 and committed_steps(runs / "run") == [1, 2]
     assert RunConfig.load(str(runs / "run")).trainer.steps == 2
-
-
-class TransportError(Exception):
-    """A bucket's transport failing past its retries, which no backend raises as an `OSError`."""
 
 
 def test_a_save_whose_records_bucket_transport_fails_is_skipped_and_the_run_saves_on(tmp_path, monkeypatch):
@@ -1445,15 +1445,17 @@ def test_a_fresh_handle_whose_steps_inventory_failed_to_read_refuses_a_turned_ra
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("mode", ["stale_plan", "unread_metrics"])
+@pytest.mark.parametrize("mode", ["stale_plan", "unread_metrics", "unlooked_root"])
 def test_a_pools_processes_reading_a_runs_steps_apart_keep_one_view_of_them(tmp_path, mode):
     """Two processes saving a run's steps, process 1 reading what they hold apart from process 0:
     `stale_plan`, process 1's view of the published scores stale, missing a ranked step's, as its later saves'
     retention is planned; `unread_metrics`, process 1's first read of a step's scores failing with an I/O
-    error as a fresh handle's store opens for a late score. Every process holds the same steps, and none is
+    error as a fresh handle's store opens for a late score; `unlooked_root`, its first look for the run's
+    directory failing there as a bucket's transport fails. Every process holds the same steps, and none is
     left at a meeting its peer never comes to (row 21816: each process planned by its own view, and process 1
     dropped the step process 0 kept; row 21817: process 1's failed read left process 0 at Orbax's meeting
-    past it)."""
+    past it; row 21841: its failed look left process 0 at the meeting Orbax's making of the directory
+    holds)."""
     reports = run_pool(mode, tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
     assert [report["steps"] for report in reports] == [reports[0]["steps"]] * 2, reports
     assert reports[0]["steps"] == ([1, 3] if mode == "stale_plan" else [1]), reports

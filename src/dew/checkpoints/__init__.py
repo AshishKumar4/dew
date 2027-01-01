@@ -144,6 +144,7 @@ from dew.checkpoints._room import (
     cleared,
     deletion_settled,
     fresh_confirmed,
+    held_already,
     landed,
     maintained,
     need,
@@ -1070,13 +1071,21 @@ class Checkpoints:
         return _coordination.together(phase, read)
 
     def _opened(self) -> ocp.CheckpointManager:
-        """A new manager of the persistent store (`_open`), its saves joined over the pool (`_commits`):
-        Orbax's root metadata, which no save of Dew's writes, unsynced, so no meeting of Orbax's follows its
-        reads of the steps it finds (row 21817)."""
+        """A new manager of the persistent store (`_open`), its saves joined over the pool (`_commits`): its
+        root made first, where absent, by process 0 alone, in an agreement of the pool's, and not by Orbax
+        (`create`), whose every process looks for it ahead of a meeting of Orbax's own that a peer whose look
+        failed never comes to (row 21841); Orbax's root metadata, which no save of Dew's writes, unsynced, so
+        no meeting of Orbax's follows its reads of the steps it finds (row 21817)."""
+        def rooted() -> None:
+            root = epath.Path(self.directory)
+            if jax.process_index() == 0 and not root.exists():
+                root.mkdir(parents=True, exist_ok=True)
+
+        agreed("the checkpoint store's root", rooted)
         _check_shared(self.directory)
         options = ocp.CheckpointManagerOptions(
             preservation_policy=RankedSteps(self), best_fn=_recorded_rank, best_mode='min',
-            create=True, enable_async_checkpointing=True, async_options=_commits.untimed(),
+            create=False, enable_async_checkpointing=True, async_options=_commits.untimed(),
             file_options=_commits.FILES, save_root_metadata=False)
         # A step's items (`ROLES`), or the one item of a step an earlier Dew wrote or a mapping's.
         handlers = {name: _handler(self.codec) for name in (*ROLES, ONE_ITEM)}
@@ -1283,14 +1292,13 @@ class Checkpoints:
         name, which Orbax refuses as host-local), and its host tables as held, their own rows recorded.
 
         `state` is a run's `TrainState`, or a mapping of arrays in its place for a state that is not a
-        training run's, such as a simulation's, which has no optimizer, average or loss scale. `boxed` is the
-        axes the model's modules box on their own parameters (`dew.nn.sharding.boxed_axes`), which the state
-        holds unboxed; `variables` places with them. A mapping is written as it is, with `metrics`, `ranking`
-        and `control` as a train state's are, and `restore` reads it back through a mapping template; it takes
-        no data position, share, weights-only split, rung, artifact or training record (`training`, what the
-        objective's loss computes, `Objective.training_record`, which a resume compares). It is written whole
-        at every step, without the store a train state's static collections go to (`FROZEN_STORE`), so large
-        arrays no step changes are better kept out of it.
+        training run's, such as a simulation's, which has no optimizer, average or loss scale. A mapping is
+        written as it is, with `metrics`, `ranking` and `control` as a train state's are, and `restore` reads
+        it back through a mapping template; it takes no data position, share, weights-only split, rung,
+        artifact or training record (`training`, what the objective's loss computes,
+        `Objective.training_record`, which a resume compares). It is written whole at every step, without the
+        store a train state's static collections go to (`FROZEN_STORE`), so large arrays no step changes are
+        better kept out of it.
 
         Sharded arrays go straight to Orbax. Gathering them onto the host first would serialise the whole
         state through one process and defeat the purpose of an async checkpointer. A stream reports its
@@ -1341,8 +1349,7 @@ class Checkpoints:
             payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
         profile_metadata = _profile_metadata(snapshot.tree, profiles)
         self._metadata = None
-        if profiles is not None:
-            self._profile_snapshots.add(step)
+        self._profile_snapshots.update([step] if profiles is not None else [])
         scores = {**(metrics or {}), **({'checkpoint/weights_only': 1.0} if weights_only else {})}
         rankings = () if ranking is None else (ranking,) if isinstance(ranking, Ranking) else ranking
         rules = self._ranked(rankings, scores)
@@ -1355,6 +1362,9 @@ class Checkpoints:
                   "primary": primary or (rankings[0].metric if rankings else None),
                   "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping),
                   **({"frozen_paths": paths} if paths else {})}
+        if held_already(self, persistent, step, _save, payloads):
+            self._provisional = step if provisional else None
+            return
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
         self._staged[step] = _Save(scores, copy.deepcopy(custom),
