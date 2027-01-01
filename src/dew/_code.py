@@ -424,19 +424,6 @@ def provenance_code(root: str, provenance: frozenset[str] | None, *,
     return [code_digest(module) if apart is None else code_digest(module, apart=apart) for module in modules]
 
 
-DATA_PACKAGES = frozenset({"builtins", "numpy", "jax", "jaxlib", "ml_dtypes", "rime"})
-"""The packages whose instances a value holds as data, no code of their own run as Dew's code reads them."""
-
-
-def states_its_code(values: Sequence[object]) -> bool:
-    """Whether every value `values` hold (`_held`) is a class, data (`DATA_PACKAGES`) or an instance of a
-    class of Dew's (`stated_class`): none a function, a library's wrapper or an instance of a user's class,
-    whose code no module of Dew's states."""
-    return not any(not isinstance(part, type) and not stated_class(type(part))
-                   and type(part).__module__.partition(".")[0] not in DATA_PACKAGES
-                   for value in values for part in _held(value))
-
-
 @runtime_checkable
 class _Untraced(Protocol):
     @classmethod

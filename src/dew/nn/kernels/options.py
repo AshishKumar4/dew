@@ -113,14 +113,11 @@ def _run_passes() -> dict[str, Option]:
     return {DISABLED_PASSES: existing} if isinstance(existing, str) and existing else {}
 
 
-def effective_compiler_options(
-    base: Mapping[str, Option] | None = None, *, gpu: bool = False,
-) -> dict[str, Option]:
-    """Complete effective XLA compiler options for the current scope: `base` merged with active
-    `compiled_with` options (`compiler_options()`), plus `RIME_FUSION_PASS` disabled on GPU targets
-    when any active kernel choice forces `'xla'`. Returns `{}` when none apply so default compile
-    and dispatch keys stay unchanged."""
-    values = merged(base, compiler_options())
+def effective_compiler_options(*, gpu: bool = False) -> dict[str, Option]:
+    """Complete effective XLA compiler options for the current scope: the active `compiled_with` options
+    (`compiler_options()`), plus `RIME_FUSION_PASS` disabled on GPU targets when any active kernel choice
+    forces `'xla'`. Returns `{}` when none apply so default compile and dispatch keys stay unchanged."""
+    values = compiler_options()
     if gpu and any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
         values = without_pass(values, RIME_FUSION_PASS)
     return values
@@ -2095,17 +2092,14 @@ def _local_kernel(trace: TraceContext) -> KernelContext:
     return name
 
 
-def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:
+def choice_context() -> tuple[Hashable, Hashable]:
     """The context a kernel of Dew's is chosen in, which every held kernel decision keys (`_cache.holding`:
     a grouped product's fusion, a squared product's, a projection's launch): the derivation's
     (`setting.context`: the mesh, the target priced for, the numerics and precision) beside the thread's
     trace context less the contexts a trace reads only as facts (`trace_context`'s `facts_apart`: the
-    device a launch is certified on), reusing a precomputed `base` where given. Those facts and the
-    individual launch refusals are recorded and validated per entry by `_cache.holding`
-    (`_facts.traced_fact`, `refusals.refusals_of`), so a refusal on one launch invalidates only entries that
-    read that launch's refusals."""
-    if base is not None:
-        return base
+    device a launch is certified on). Those facts and the individual launch refusals are recorded and
+    validated per entry by `_cache.holding` (`_facts.traced_fact`, `refusals.refusals_of`), so a refusal on
+    one launch invalidates only entries that read that launch's refusals."""
     from dew.nn.kernels import setting
 
     # Whether a block around it collects what its traces select or price, never which collection: a held

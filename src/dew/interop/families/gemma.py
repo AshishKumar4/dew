@@ -155,8 +155,7 @@ def _whole_head(entry: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in entry.items() if key != 'partial_rotary_factor'}
 
 
-def _number(value: Configured, key: str) -> float | None:
-    return None if value is None else _records.number(value, key)
+_number = _records.optional(_records.number)
 
 
 _GEMMA_DECODER = DecoderSpelling(reads=frozenset({'attention_bias'}), scale_after_cast=False,

@@ -135,16 +135,15 @@ class GatedCase:
 
     def adapted_launch_refusal(self) -> Refusal | None:
         """Why the adapted grouped launches (plain base gate/up pair, `PriorGated` adapter `b` epilogue, and
-        the actual down launch — plain when `down_adapted`, gated-prologue otherwise) do not all run on
-        Rime's GEMMs, None where every launch runs."""
+        the plain down launch over the formed rows) do not all run on Rime's GEMMs, None where every launch
+        runs."""
         if self.kernels is None or self.hook is None or self.adapter_b is None or not self.grouped:
             return Refusal('launched', "the adapted call holds no grouped kernels, hook, or adapter geometry")
         return _paired_refusal(
             self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
             dense=False, group_sizes=self.group_sizes, gather=self.gather,
             scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu,
-            biases=self.biases, prologue=self.prologue, adapter_b=self.adapter_b,
-            down_adapted=self.down_adapted)
+            biases=self.biases, prologue=self.prologue, adapter_b=self.adapter_b)
 
 def _recomputes_gate_up() -> bool:
     """Whether an enclosing remat rung recomputes the gate or up projection (`RECOMPUTED`)."""
@@ -341,7 +340,6 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
                     biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None),
                     prologue: Hook | None = None,
                     adapter_b: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct | None, bool] | None = None,
-                    down_adapted: bool = False,
                     ) -> Refusal | None:
     """Weigh the same gate/up pair and down call through the GEMM selector, with actual route tables: None
     where each runs on Rime's GEMMs, else the selector's own refusal under its row (`_untaken`). Dense down

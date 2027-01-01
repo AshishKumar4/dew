@@ -25,7 +25,7 @@ class Gather:
     taken in the producer's lanes as each entry is read (`rings.Rows.slots`), no table of tokens formed
     apart. `in_range`, the caller's statement that every row it names lies in `[0, rows)` (a sort's order of
     `rows * slots` slots): the launch reads the table as given, where any other's rows are first normalized
-    as `x[rows]` reads them (`mosaic_gpu._row_table`). A plain int32 table is one of a slot a row, its rows
+    as `x[rows]` reads them. A plain int32 table is one of a slot a row, its rows
     normalized."""
 
     table: jax.Array

@@ -186,11 +186,6 @@ class AttentionCase:
         """A device mask is a lower bound on storage for either dense implementation."""
         return not self.splash_bytes or generation.device_holds(self.splash_bytes)
 
-    @property
-    def fp32_products(self) -> bool:
-        """Whether the call multiplies fp32 operands at IEEE precision."""
-        return self.products == "highest"
-
 
 _Need = Requirement[AttentionCase]
 

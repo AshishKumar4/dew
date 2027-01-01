@@ -19,7 +19,7 @@ import jax
 import rime as _rime
 from jax.core import ShapedArray
 
-from dew import _builds, _cache, _files, _keys
+from dew import _builds, _cache, _files, _keys, _records
 from dew._interrupts import interrupts_held
 from dew._records import JSON
 
@@ -378,7 +378,7 @@ class PallasLowerings:
             if kernel_names.launched(name):
                 return None
         body = body_identity(request)
-        return _key([caller, body]) if caller and body is not None else body
+        return _records.digest([caller, body]) if caller and body is not None else body
 
     def keyed(self, request) -> "Keyed | None":
         """`request`'s full key read once (`Keyed`): its kernel's identity (`identity_of`) and what the
@@ -392,7 +392,7 @@ class PallasLowerings:
         if keyed is None:
             return None
         caller = CALLER.get()
-        return Keyed(_key(keyed), keyed, caller is not None and self.identity(caller) is None)
+        return Keyed(_records.digest(keyed), keyed, caller is not None and self.identity(caller) is None)
 
     def lookup(self, request) -> bytes | None:
         return self.looked(request, self.keyed(request))
@@ -505,7 +505,7 @@ class Keyed(NamedTuple):
         differ in."""
         _, installed, identity, given = self.keyed
         parts = {"installed": installed, "identity": identity, **given}
-        return {part: _key([value])[:10] for part, value in sorted(parts.items())}
+        return {part: _records.digest([value])[:10] for part, value in sorted(parts.items())}
 
 
 def _keyed(request, identity: str | None) -> list | None:
@@ -560,10 +560,6 @@ def _index_map(closed) -> str:
     if closed.consts or not portable:
         raise TypeError("a block's index map holds a value no process states")
     return program
-
-
-def _key(keyed: list) -> str:
-    return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
 
 def _typed(value) -> JSON | Hashable:

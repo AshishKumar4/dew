@@ -34,6 +34,7 @@ import pyarrow.parquet as pq
 from fsspec.spec import AbstractFileSystem
 from fsspec.utils import infer_compression
 
+from dew import _records
 from dew._records import integer, record, text
 from dew.batch import Batch
 from dew.data.dataset import Ranges, Records, closed
@@ -1232,7 +1233,7 @@ class Files(Dataset):
             return {}
         indexes = set(self._indexes)
         headers = [metadata for url, metadata in self._file_facts if url in indexes]
-        return {"row_index": hashlib.sha256(json.dumps(headers, sort_keys=True).encode()).hexdigest()}
+        return {"row_index": _records.digest(headers)}
 
     def metadata(self) -> Mapping[str, object]:
         return self._metadata

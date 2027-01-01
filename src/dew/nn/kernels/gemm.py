@@ -2040,8 +2040,7 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     before_sides, before_axes, before_broadcast = hook_sides.launchable(*launched)
     after_sides, after_axes, after_broadcast = hook_sides.launchable(epilogue_arrays, epilogue_axes)
     # Matrices side by side state one dtype, each one's output's (`gmm_call`'s `beside`); an epilogue stating
-    # its outputs' forms (`hooks.Formed`: a wide product's narrowed gated product, a fused quantize's codes
-    # and block scales), each stored so.
+    # its outputs' forms (`hooks.Formed`: a fused quantize's codes and block scales), each stored so.
     stated = tuple(dtype.name for dtype in dtypes) if several and not beside else None
     hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated, prologue_broadcast=before_broadcast,
                   epilogue_broadcast=after_broadcast, out_forms=stated_forms(epilogue) if stated else None,

@@ -52,39 +52,8 @@ MAX_BROWNIAN_DEPTH = int(jnp.finfo(jnp.float32).nmant) + 1
 (24), so a descent deeper cannot tell two positions apart and only pretends to refine."""
 
 
-def _brownian_walk(state: _Brownian, point, shape, depth: int) -> jax.Array:
-    """W(point) - W(low) of the bridge, by Levy's construction to `depth`.
-
-    W(low) is zero and W(high) is sqrt(high - low) times the root draw; each
-    level conditions the midpoint of the half the point falls in, which is the
-    Brownian bridge's own N((W(a) + W(b)) / 2, (b - a) / 4). A node's draw comes
-    from its level and its dyadic index alone, so deepening the construction
-    leaves every coarser node where it was, and the path inside the finest
-    cell, of width (high - low) / 2**depth, is read off that cell's two ends.
-
-    The descent reads the binary expansion of the normalized position by
-    doubling and subtracting, which is exact in binary floating point, and
-    names each node by its integer dyadic index, so no level's bounds are
-    accumulated and none collapses however deep the construction runs.
-
-    `point` is a scalar: a source noise sampler is one tree over the whole
-    batch tensor, so the interval is the grid's, not a row's.
-    """
-    return _brownian_walks(state, (point,), shape, depth)[0]
-
-
-def _brownian_walks(state: _Brownian, points, shape, depth: int) -> tuple[jax.Array, ...]:
-    """`_brownian_walk` at each of `points` (scalars), descended together: a node the descent of a point
-    shares with the one before it (the same index at a level, as two descents that part never meet again) is
-    drawn once and read by both, each value bit for bit its own walk's. A DPM-Solver SDE step reads two
-    points of the path, its middle and its end, whose descents share the path's coarse levels
-    (`DPMSolverSDE.step`)."""
-    return _values(_cells(state, points, shape, depth))
-
-
 def _values(cells: tuple[tuple[jax.Array, ...], ...]) -> tuple[jax.Array, ...]:
-    """The path at the point each of `cells` holds (`_cells`), read straight across its finest cell: the one
-    interpolation the walk's steps (`_path`) and its queries (`_brownian_walks`) read."""
+    """The path at the point each of `cells` holds (`_cells`), read straight across its finest cell."""
     return tuple(low + position * (high - low) for low, high, position, _ in cells)
 
 
@@ -106,8 +75,16 @@ _clipped = functools.partial(jnp.clip, min=0.0, max=1.0)
 
 
 def _cells(state: _Brownian, points, shape, depth: int) -> tuple[tuple[jax.Array, ...], ...]:
-    """The finest cell of the bridge holding each of `points` (`_brownian_walks`): the path's values at its
-    two ends, the point's normalized position within it, and its dyadic index."""
+    """The finest cell of the bridge holding each of `points` (scalars: one tree over the whole batch tensor,
+    its interval the grid's), by Levy's construction to `depth`: the path's values at its two ends, the
+    point's normalized position within it, and its dyadic index. W(low) is zero and W(high) is
+    sqrt(high - low) times the root draw; each level conditions the midpoint of the half the point falls in,
+    the Brownian bridge's own N((W(a) + W(b)) / 2, (b - a) / 4). A node's draw comes from its level and its
+    dyadic index alone, so deepening the construction leaves every coarser node where it was. The descent
+    reads the binary expansion of the normalized position by doubling and subtracting, exact in binary
+    floating point, and accumulates no level's bounds, so none collapses however deep it runs. A node two
+    points' descents share (the same index at a level, as two that part never meet again) is drawn once and
+    read by both: a DPM-Solver SDE step reads the path at its middle and its end (`DPMSolverSDE.step`)."""
     span = state.high - state.low
     # A grid whose only interval lands on sigma zero prepares a zero-width
     # interval and never queries it; the walk stays at the path's origin (`_position`).
@@ -143,7 +120,7 @@ def _cells(state: _Brownian, points, shape, depth: int) -> tuple[tuple[jax.Array
 
 
 def _path(state: _Brownian, points, shape, depth: int) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
-    """The path at each of `points` (`_brownian_walks`) and its slope there, its derivative in the point: its
+    """The path at each of `points` and its slope there, its derivative in the point: its
     finest cell's, through which the path runs straight, the difference of its ends over the cell's width,
     divided by the width's square root twice, so a difference of a Brownian path's size is a draw's before it
     is scaled, in range wherever the slope is (round 2 of its review: the descent's own derivative, the

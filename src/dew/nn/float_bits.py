@@ -203,7 +203,7 @@ def significand_product(left: jax.Array, right: jax.Array) -> tuple[jax.Array, j
     """The exact product of two significands under `2**24` each (int32 or uint32, the halves of their own
     dtype), as its high and low 24-bit halves (`high * 2**24 + low`), from 12-bit pieces whose every partial
     product and sum stays under `2**31`: the one exact float32 significand multiply, an owed product's
-    (`owed_product`) and a GEMM rescue's (`templates.gemm.factored`)."""
+    (`owed_product`) and a GEMM rescue's (`_gemm.factored`)."""
     a_l, b_l, a_r, b_r = left >> 12, left & 0xFFF, right >> 12, right & 0xFFF
     middle = a_l * b_r + b_l * a_r
     low = b_l * b_r + ((middle & 0xFFF) << 12)
@@ -219,7 +219,7 @@ def owed_product(left: jax.Array, right: jax.Array, owed: jax.Array | int) -> ja
     (`rounded_binary`), so a process whose float32 arithmetic flushes a subnormal operand or result (XLA's
     CPU, row 4023) still returns it; a non-finite operand's product IEEE's, read off the operands' bits.
     The one rule of an owed scaled product: a stored bfloat16 decode times its scale (`dew.quantization`'s,
-    row 11807) and a GEMM product times its factor (`templates.gemm.factored`'s). A float32 multiply
+    row 11807) and a GEMM product times its factor (`_gemm.factored`'s). A float32 multiply
     rounds a result below the least normal twice where its operands' significands are wider than the
     result's (to 24 bits, then to the subnormal's), or flushes it: 1.5 times 0.25 times 2^-126 (1 + 7
     2^-23) is 3145730.625 2^-149, `0x00300003` once rounded, `0x00300002` twice; and the owed power applied

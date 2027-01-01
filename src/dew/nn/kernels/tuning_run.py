@@ -572,8 +572,7 @@ def _nvml() -> ctypes.CDLL | None:
     return nvml
 
 
-def _clock_reader(device, *, nvml=None,
-                  place_of: Callable[[int], str | None] | None = None) -> Callable[[], int | None] | None:
+def _clock_reader(device) -> Callable[[], int | None] | None:
     """A reading of the SM clock (MHz) of the GPU `device` is, through NVML (`nvmlDeviceGetClockInfo`) at the
     PCI bus `_devices.gpu_place` reports for its ordinal (under `CUDA_VISIBLE_DEVICES`, where NVML's own
     index counts every GPU); None where no NVML or driver loads here, or either places the GPU nowhere."""
@@ -582,12 +581,10 @@ def _clock_reader(device, *, nvml=None,
 
     if not silicon_cal.attached_gpu(device):
         return None
-    nvml = _nvml() if nvml is None else nvml
-    if nvml is None:
+    if (nvml := _nvml()) is None:
         return None
-    resolve = _devices.gpu_place if place_of is None else place_of
     try:
-        place = resolve(device.local_hardware_id)
+        place = _devices.gpu_place(device.local_hardware_id)
     except RuntimeError as error:
         _log.info("no PCI bus of %s (%s): its measurements record no SM clock", device, str(error))
         return None
@@ -930,7 +927,6 @@ def _shortlist(op: KernelOp, ba: BoundArguments, space: Sequence[Hashable],
             timed_by_cfg,
             specs,
             finalists,
-            kind=kind,
             target=target,
             placed=placed,
             op=op,
@@ -973,8 +969,6 @@ def _oracle_measured(
     op: KernelOp,
     ba: BoundArguments,
     calls: Sequence[Observed] = (),
-    *,
-    export_platforms: tuple[str, ...] = ("cuda",),
 ) -> _OracleSelection:
     """Off-GPU target-driven finalist ranking through `nvgpu-lean` (`silicon_cal.oracle_time_finalists`
     + `facts.refine_finalists_with_oracle`) using abstract `ShapeDtypeStruct` specs alone — zero parent
@@ -1031,8 +1025,8 @@ def _oracle_measured(
         cfg: entry.native.launches for cfg in sim_pool if (entry := prices.get(cfg)) is not None
     }
     oracle = silicon_cal.oracle_time_finalists(
-        timed_by_cfg, specs, sim_pool, kind=kind, target=target, placed=placed, op=op,
-        launch_counts=launch_counts, export_platforms=export_platforms,
+        timed_by_cfg, specs, sim_pool, target=target, placed=placed, op=op,
+        launch_counts=launch_counts,
     )
     if not oracle:
         return _OracleSelection(Timings({}), None)
@@ -1460,8 +1454,7 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
 
 
 TUNED_COMPILERS = ("triton", "mosaic_tpu")
-"""The kernel compilers whose launches the tuner times (`tune`): a GPU's Triton and Mosaic GPU, a TPU's
-Mosaic TPU."""
+"""The kernel compilers whose launches the tuner times (`tune`): a GPU's Triton, a TPU's Mosaic TPU."""
 
 
 class Reach(NamedTuple):

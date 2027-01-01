@@ -38,7 +38,7 @@ from fsspec.implementations.local import LocalFileSystem
 from fsspec.spec import AbstractFileSystem
 from typing_extensions import TypeIs
 
-from dew import _environment
+from dew import _environment, _records
 from dew._builds import dew_cache_dir
 from dew._files import inside, published_by, write_atomically
 from dew._records import JSON, json_value, record, text
@@ -262,7 +262,7 @@ class BoundedFileCache(WholeFileCacheFileSystem):
                 namespace = remote.protocol
                 if is_filesystem(remote, "s3"):
                     namespace = (namespace, remote.endpoint_url or remote.client_kwargs.get("endpoint_url"))
-            digest = hashlib.sha256(json.dumps(namespace, sort_keys=True).encode()).hexdigest()[:16]
+            digest = _records.digest(namespace)[:16]
             kwargs["cache_storage"] = os.path.join(dew_cache_dir(), "transport", digest)
         super().__init__(**{"check_files": True, **kwargs})
         if len(self.storage) != 1:

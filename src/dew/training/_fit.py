@@ -307,11 +307,6 @@ class FitPlan:
         return tuple({id(metric): metric for metric in every}.values())
 
     @property
-    def cadenced(self) -> bool:
-        """Whether any evaluation runs before the end."""
-        return bool(self.eval_every or any(suite.every for suite in self.suites.values()))
-
-    @property
     def evaluates(self) -> bool:
         """Whether the run evaluates at all: midway (`evaluates_midway`) or at its end, which validates
         where it names a split, a cadence, a ranking or a stop."""

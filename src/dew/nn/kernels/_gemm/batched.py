@@ -2,8 +2,8 @@
 (kernel-templates.md Appendix C, row 6104):
 - `[B, M, K] @ [K, N]` folds into one dense product of `[B * M, K] @ [K, N]` rows.
 - `[B, M, K] @ [B, K, N]` (or `[M, K] @ [B, K, N]`) folds into one grouped product with `group_sizes=[M] * B`.
-- Unfoldable cases preserve named batched dispatch (`cutlass`, `xla`), raise `selection.KernelRefused` when a
-  non-batchable Pallas kernel (`mosaic`) is explicitly forced, and vmap `portable_fn` under auto."""
+- Unfoldable cases preserve named batched dispatch (`xla`), raise `selection.KernelRefused` when a
+  non-batchable kernel is explicitly forced, and vmap `portable_fn` under auto."""
 
 from __future__ import annotations
 
@@ -115,7 +115,7 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
     declares row- and column-local (`ColumnLocal(rows_local=True)`). Unbatched column-only sides stay
     shared; mapped non-row sides fold onto `'groups'` when `grouped` (`rhs` is batched), keeping all
     original dimensions and wrapping the hook row-by-row to preserve each side's original rank."""
-    from dew.nn.kernels.axes import RUNS, is_whole, run_of
+    from dew.nn.kernels.axes import is_whole
 
     from .hooks import ColumnLocal, StatedEpilogue
 
@@ -155,8 +155,7 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
 
     needs_logical = any(expanded) or isinstance(source.hook, (_LiftedCall, _FoldedLogicalHook))
     if needs_logical:
-        if any(axis == RUNS or run_of(axis) is not None or is_whole(axis)
-               for ax in folded_ax_tuple for axis in ax):
+        if any(is_whole(axis) for ax in folded_ax_tuple for axis in ax):
             return None
         wrapped = _wrap_folded_domain(hook, tuple(expanded), folded_ax_tuple, axis_size, rows_each, lanes)
         if wrapped is None:
@@ -170,7 +169,7 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
     """Execute an unfoldable vmapped GEMM preserving named dispatch:
     - Named `xla` runs through `dispatch_fn` so route selection stays active (raising `KernelRefused` when
       the named route refuses the call).
-    - Non-batchable forced kernels (`mosaic`) run the named kernel once a batch
+    - Non-batchable forced kernels run the named kernel once a batch
       element (`lax.map` of `element_fn`, the batched call itself where given, so an enclosing vmap batches
       each element's call by this rule again: a nested vmap over a side alone), as the unmapped calls run,
       never silently XLA's; a call whose route was selected for it (`named`) likewise, its route kept

@@ -268,7 +268,7 @@ def enable_compilation_cache(path: str):
     A directory named after the process first compiled holds the programs
     compiled after: JAX's cache is settled again at the next compile.
 
-    Each Pallas Mosaic GPU kernel a process lowers is kept beside them
+    Each Pallas kernel a process lowers for a GPU is kept beside them
     (`keep_lowerings`).
 
     A run under `--xla_gpu_deterministic_ops` keeps no picks (`keeps_picks`):
@@ -1471,7 +1471,7 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
     function of its key and its facts, so either is the same. The one owner of what a process decides and
     derives once and the facts it read (rows 7167, 12296: a held value its facts did not hold kept a choice
     an enclosing trace's key alone answered): a marked
-    span (`dew.nn.derivatives`), a launch's derived config and its decision (`templates.base`,
+    span (`dew.nn.derivatives`), a launch's derived config and its decision (`tuning`,
     `projections`), a module's counted work (`dew.nn.flops`) and a keyed objective's traced work
     (`objectives.base.traced_update_flops`). A value whose facts answer otherwise here is kept beside the one
     made under these answers, at `key` beside them (`answered`): a value read under each of a few answers in
@@ -1597,10 +1597,9 @@ INPUT_ROWS = _context(default_value=None)
 def _lowering_states() -> None:
     """JAX's own states a kernel's lowering defines, made here beside Dew's contexts: Pallas's fuser's
     (`jax.experimental.pallas.fuser`, its `pallas_fuser_disable_nested_fuse`, a trace context's), which
-    Pallas imports at a launch's first lowering (its einshape, its Mosaic lowering). Made then, mid-run, it
-    grows every trace context after it: a kernel's name and price read before it differ from those read
-    after it (a certified launch's, a worker's lowering of its parent's), and a span held before it is traced
-    again (row 6133's miss, which tokamax's import at `import dew` covered until tokamax left)."""
+    Pallas imports at a launch's first lowering. Made then, mid-run, it grows every trace context after it: a
+    kernel's name and price read before it differ from those read after it (a certified launch's, a worker's
+    lowering of its parent's), and a span held before it is traced again (row 6133's miss)."""
     importlib.import_module("jax.experimental.pallas.fuser")
 
 
@@ -1801,7 +1800,7 @@ def persist_compilations() -> None:
     if named:
         # A directory the user or a launcher named (JAX_COMPILATION_CACHE_DIR) is theirs, and the
         # kernels' lowerings follow it (`_sidecars`): left off, every program and process lowered every
-        # Mosaic kernel again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
+        # Pallas kernel again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
         keep_lowerings()
         agree_cache_reads()
         _keep_every_program()

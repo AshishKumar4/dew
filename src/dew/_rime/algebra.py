@@ -331,8 +331,8 @@ def iter_subterms(
 class TypedJobBuilder:
     """Iterative O(V+E) postorder typed DAG & fact builder for Rime's native e-graph.
 
-    Replaces `ProgramBuilder` s-expression formatting with dense integer node indices and closed
-    schema `(CtorId, FuncId, RelId)` tags sourced directly from `_rime.algebra_schema_ids()`.
+    Nodes are dense integer indices under the closed schema's `(CtorId, FuncId, RelId)` tags
+    (`_rime.algebra_schema_ids()`).
     Supports both one-shot batch calls (`build()`) and incremental multi-phase sessions
     (`take_delta()`).
     """

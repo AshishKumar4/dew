@@ -206,32 +206,6 @@ mixed_sources = whole_first(whole_mixed_sources)
 """`whole_mixed_sources` of its operands taken whole first (`sharding.whole_first`): the public read."""
 
 
-def whole_adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=None, norm_eps: float,
-                         scaled: bool, dtype, axes=None,
-                         fixed_scores: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
-    """An adapted read's operands of its adapters' products (rows 17674, 18759, 18901): each row's shares of
-    its sources, `[..., n]` fp32 (`mixed_sources`' own: `_source_shares`, an anchored read's `n softmax`),
-    and the stream its starts weigh, `Σ_s ω_s v_s` in fp32, RMS-normalized (`norms.residual_rmsnorm`'s
-    arithmetic, `norm_eps`) and rounded once to `dtype` (the first product's compute dtype), `[..., D]`.
-    When `fixed_scores` `[..., F]` is supplied, skips rescoring the leading `F` fixed sources. Uses factored
-    tensor-core/XLA scoring (`_factored_read`) so neither forward nor backward materializes `[R, D]` mixed
-    query rows or runs slow scalar `row_walk` passes. Its operands whole, as `whole_mixed_sources`' are."""
-    kind = "mixture" if bias is None else "anchored"
-    operands = (tuple(values), jnp.asarray(at),
-                None if fixed_scores is None else jnp.asarray(fixed_scores),
-                queries, jnp.asarray(starts), *map(_table, (bias, known, valid)))
-    mapped = launches(values) or any(explicit_spec(leaf) is not None for leaf in _rowed(values))
-    read = functools.partial(_adapted, kind=kind, eps=norm_eps, scaled=scaled, dtype=jnp.dtype(dtype))
-    # Its shares a value a row a source, its normalized stream a row's features.
-    shares, normed = (rows_per_shard(read, operands, axes, (False, True), rowed=1) if mapped
-                      else read(*whole_tables(operands)))
-    return shares, normed
-
-
-adapter_inputs = whole_first(whole_adapter_inputs)
-"""`whole_adapter_inputs` of its operands taken whole first (`sharding.whole_first`): the public read."""
-
-
 def _scores_cotangent(shares: jax.Array, d_shares: jax.Array, *, anchored: bool,
                       valid: jax.Array | None, n: int, wide) -> jax.Array:
     """Pull back `d_shares` through `_shares_from_scores`, zeroing unread (`valid <= 0`) sources."""
@@ -259,19 +233,6 @@ def _normed_stream_pullback(dn: jax.Array, normed: jax.Array, sri: jax.Array) ->
     dn_w, n_w = dn.astype(wide), normed.astype(wide)
     inv = sri.astype(wide)[..., None]
     return inv * (dn_w - n_w * jnp.mean(dn_w * n_w, axis=-1, keepdims=True))
-
-
-def _adapted_forward(read: "_Read", dtype, *operands) -> tuple[tuple[jax.Array, jax.Array], tuple]:
-    """Factored forward pass for `adapter_inputs` (rows 18759, 18792, 18794, 18901): delegates scoring and
-    normalization to `_factored_read` (keeping `Partial` sources unformed to avoid extra `[R, D]` temps)
-    and saves only compact `[tokens, n]` scalars for `_adapted_pulled`."""
-    sources, weights, queries, starts, _bias, known, valid, fixed_scores = operands
-    shares, normed, dots, rms_inv, stream_rms_inv = _factored_read(
-        sources, weights, read.per, queries, starts=starts[0], known=known, valid=valid, norm_eps=read.eps,
-        scaled=read.scaled, anchored=read.anchored, dtype=dtype, fixed_scores=fixed_scores,
-        device_rows=read.device_rows)
-    assert normed is not None and stream_rms_inv is not None
-    return (shares, normed), (operands, shares, dots, rms_inv, stream_rms_inv)
 
 
 def _zero_like_aval(shape: tuple[int, ...], dtype, aval) -> jax.Array:
@@ -442,7 +403,7 @@ def score_source_cotangent(
 ) -> tuple[jax.Array, jax.Array | None]:
     """Add per-source scoring contribution `c_dot * q_rows + c_rms * v_c` to `dv` and accumulate
     `q_acc += c_dot * v_c` before updating `dv` so `v_c` and `q_acc` do not stay live beside a separate
-    `dv_score` buffer; shared by `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
+    `dv_score` buffer (`adapted_read._shift_tile_pullback`)."""
     c_dot = cd_c[..., slot:slot + 1]
     if need_q_acc:
         term = c_dot * v_c
@@ -455,8 +416,8 @@ def contract_query_cotangents(
     need_q: bool, need_w: bool, grouped: bool = False,
 ) -> tuple[jax.Array | None, jax.Array | None]:
     """Contract accumulated scoring cotangent `q_acc` (`[tile, width]`) into `(q_bar, w_bar)` for grouped
-    (`sum(q_acc, axis=0)`) or per-token (`w_c.T @ q_acc` and `q_acc @ queries.T` at `knot_precision()`) modes;
-    shared by `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
+    (`sum(q_acc, axis=0)`) or per-token (`w_c.T @ q_acc` and `q_acc @ queries.T` at `knot_precision()`) modes
+    (`adapted_read._shift_tile_pullback`)."""
     width = queries.shape[-1]
     if grouped:
         q_bar = (None if not need_q else
@@ -470,163 +431,6 @@ def contract_query_cotangents(
              jnp.zeros_like(w_c) if q_acc is None
              else jnp.matmul(q_acc, queries.T, precision=prec, preferred_element_type=wide))
     return q_bar, w_bar
-
-
-def _adapted_tile_body(
-    sources: Sequence, q_rows: jax.Array, starts: jax.Array,
-    cd_c: jax.Array, cr_c: jax.Array, dn_c: jax.Array, sri_c: jax.Array, *,
-    wide, pre: int = 0,
-) -> tuple[tuple, jax.Array | None, jax.Array]:
-    """Shared tile pullback body for `_adapted_pulled` over 2D `[tile, D]` or 3D `[groups, tile, D]` tiles."""
-    dn_w = jnp.asarray(dn_c, wide)
-    stream_c = _weighed([starts[0, pos] for pos in range(len(sources))],
-                        (wide_source(src, wide) for src in sources))
-    d_stream = _stream_pullback(dn_w, stream_c, sri_c)
-    out_sources = []
-    st_parts: list[jax.Array] = []
-    q_acc: jax.Array | None = None
-    for pos, src in enumerate(sources):
-        v_c = wide_source(src, wide)
-        st_parts.append(jnp.sum(d_stream * v_c))
-        dv = starts[0, pos] * d_stream
-        if pos >= pre:
-            dv, q_acc = score_source_cotangent(
-                dv, v_c, q_rows, cd_c, cr_c, pos - pre, q_acc, need_q_acc=True)
-        out_sources.append(cast_source_bar(src, dv))
-    return tuple(out_sources), q_acc, jnp.stack(st_parts)
-
-
-def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
-    """Analytical XLA/tensor-core pullback of `adapter_inputs` (rows 18759, 18794, 18901): tiles per-token,
-    1D global, and batch-row modes via `over_row_tiles` (`fitting_tile`) without repeating mixed queries."""
-    operands, shares, dots, rms_inv, stream_rms_inv = saved
-    sources, weights, queries, starts, bias, known, valid, fixed_scores = operands
-    d_shares, d_normed = cotangent
-    wide = queries.dtype
-    rows_a, knots = weights.shape
-    width = read.width
-    total_rows = rows_a * read.per
-    inv_sqrt_d = jnp.asarray(width ** -0.5, wide) if read.scaled else jnp.asarray(1.0, wide)
-    d_scores = _scores_cotangent(shares, d_shares, anchored=read.anchored, valid=valid, n=read.n, wide=wide)
-    pre = 0 if fixed_scores is None else fixed_scores.shape[-1]
-    d_fixed = None if fixed_scores is None else d_scores[:, :pre].astype(fixed_scores.dtype)
-    d_scores_grouped = d_scores.reshape(rows_a, read.per, read.n).sum(axis=1)
-    prec = knot_precision()
-    known_bar = (None if known is None else jnp.matmul(
-        weights.T, d_scores_grouped, precision=prec, preferred_element_type=wide))
-    tail_n = read.n - pre
-    if tail_n > 0:
-        d_tail = d_scores[:, pre:]
-        coeff_dot = d_tail * inv_sqrt_d * rms_inv
-        coeff_rms = -d_tail * inv_sqrt_d * dots * (rms_inv ** 3) / jnp.asarray(width, wide)
-    else:
-        coeff_dot = coeff_rms = jnp.zeros((total_rows, 0), wide)
-    weighed = any(index in live for index in _leaf_places(operands)[1])
-    if read.per == 1 and rows_a > knots:
-        def pull_tok(rowed):
-            tile_sources, w_c, cd_c, cr_c, dn_c, sri_c = rowed
-            out_s, q_acc, st_part = _adapted_tile_body(
-                tile_sources, knot_mix(w_c, queries), starts, cd_c, cr_c, dn_c, sri_c, wide=wide, pre=pre)
-            q_part, w_part = contract_query_cotangents(
-                q_acc, w_c, queries, wide=wide, need_q=True, need_w=weighed, grouped=False)
-            assert q_part is not None
-            return (q_part, st_part), (out_s, w_part)
-
-        (queries_bar, starts_bar), (source_bars, w_bar_core) = over_row_tiles(
-            pull_tok, (tuple(sources), weights, coeff_dot, coeff_rms, d_normed, stream_rms_inv))
-    else:
-        q_mix = knot_mix(weights, queries)
-        if rows_a == 1:
-            def pull_1d(rowed):
-                tile_sources, cd_c, cr_c, dn_c, sri_c = rowed
-                out_s, q_acc, st_part = _adapted_tile_body(
-                    tile_sources, q_mix, starts, cd_c, cr_c, dn_c, sri_c, wide=wide, pre=pre)
-                d_q_part = (jnp.zeros((1, width), wide) if q_acc is None
-                            else jnp.sum(q_acc, axis=0, keepdims=True))
-                return (d_q_part, st_part), out_s
-
-            (d_q_mix, starts_bar), source_bars = over_row_tiles(
-                pull_1d, (tuple(sources), coeff_dot, coeff_rms, d_normed, stream_rms_inv))
-        elif read.per > 1:
-            q_batch = q_mix[:, None, :]
-
-            def pull_batch(rowed):
-                tile_sources, cd_c, cr_c, dn_c, sri_c = rowed
-                out_s, q_acc, st_part = _adapted_tile_body(
-                    tile_sources, q_batch, starts, cd_c, cr_c, dn_c, sri_c, wide=wide, pre=pre)
-                d_q_part = (jnp.zeros((rows_a, width), wide) if q_acc is None
-                            else jnp.sum(q_acc, axis=1))
-                return (d_q_part, st_part), out_s
-
-            batched_srcs = tuple(_reshape_source(src, (rows_a, read.per, width)) for src in sources)
-            rowed_batch = (
-                batched_srcs,
-                coeff_dot.reshape(rows_a, read.per, tail_n),
-                coeff_rms.reshape(rows_a, read.per, tail_n),
-                d_normed.reshape(rows_a, read.per, width),
-                stream_rms_inv.reshape(rows_a, read.per),
-            )
-            (d_q_mix, starts_bar), source_bars_b = over_row_tiles(pull_batch, rowed_batch, axis=1)
-            source_bars = tuple(_reshape_source(src, (total_rows, width)) for src in source_bars_b)
-        else:
-            source_bars, q_acc, starts_bar = _adapted_tile_body(
-                sources, q_mix, starts, coeff_dot, coeff_rms, d_normed, stream_rms_inv, wide=wide, pre=pre)
-            d_q_mix = jnp.zeros((rows_a, width), wide) if q_acc is None else q_acc
-        queries_bar = jnp.matmul(weights.T, d_q_mix, precision=prec, preferred_element_type=wide)
-        w_bar_core = (jnp.matmul(d_q_mix, queries.T, precision=prec, preferred_element_type=wide)
-                      if weighed else None)
-    weights_bar = (
-        w_bar_core + (0 if known is None else jnp.matmul(
-            d_scores_grouped, known.T, precision=prec, preferred_element_type=wide))
-        if w_bar_core is not None else jnp.zeros_like(weights))
-    starts_out = starts_bar.reshape(1, read.n)
-    found = (
-        tuple(source_bars), weights_bar.astype(weights.dtype), queries_bar.astype(queries.dtype),
-        starts_out.astype(starts.dtype),
-        None if bias is None else jnp.zeros_like(bias),
-        None if known_bar is None else known_bar.astype(known.dtype),
-        None if valid is None else jnp.zeros_like(valid),
-        d_fixed,
-    )
-    leaves = jax.tree.leaves(found)
-    assert len(leaves) == len(jax.tree.leaves(operands))
-    return tuple(leaves[index] for index in live)
-
-
-def _adapted(values, at, fixed_scores, queries, starts, bias, known, valid, *, kind: str, eps: float,
-             scaled: bool, dtype) -> tuple[jax.Array, jax.Array]:
-    """`adapter_inputs` of a shard's operands via factored tensor-core/XLA scoring (`_adapted_forward`,
-    `_adapted_pulled`, rows 18759, 18901), bound to `_adapted_reference` so forward-mode and higher-order
-    derivatives stay exact while reverse mode avoids materializing per-source FP32 temporaries."""
-    read, operands, lead = _prepared(values, at, queries, starts, bias, known, valid, kind=kind, eps=eps,
-                                     scaled=scaled, stream=False, shifted=False)
-    wide = operands.queries.dtype
-    fixed_flat = (None if fixed_scores is None
-                  else fixed_scores.astype(wide).reshape(-1, fixed_scores.shape[-1]))
-    meaning = functools.partial(_adapted_reference, read, dtype)
-    forward = functools.partial(_adapted_forward, read, dtype)
-    pulled = functools.partial(_adapted_pulled, read)
-
-    def value(*ops):
-        return forward(*ops)[0]
-
-    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
-                Realization(value, forward=forward, pulled=pulled))
-    shares, normed = call(*operands, fixed_flat)
-    return shares.reshape(*lead, read.n), normed.reshape(*lead, read.width)
-
-
-def _adapted_reference(read: "_Read", dtype, sources, weights, queries, starts, bias, known, valid,
-                       fixed_scores=None) -> tuple:
-    """`adapter_inputs`' factored arithmetic on XLA/tensor cores, float32 to its rounding: shares the one
-    factored scoring and normalization computation (`_factored_read`, rows 18792, 18901)."""
-    del bias
-    shares, normed, *_ = _factored_read(
-        sources, weights, read.per, queries, starts=starts[0], known=known, valid=valid, norm_eps=read.eps,
-        scaled=read.scaled, anchored=read.anchored, dtype=dtype, fixed_scores=fixed_scores,
-        device_rows=read.device_rows)
-    assert normed is not None
-    return shares, normed
 
 
 def launches(values) -> bool:
@@ -937,12 +741,12 @@ def _factored_read(
     starts=None, known: jax.Array | None, valid: jax.Array | None, norm_eps: float,
     scaled: bool, anchored: bool, dtype=None, fixed_scores: jax.Array | None = None, device_rows: int,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array, jax.Array | None]:
-    """Single-pass tiled scoring and stream-normalization computation shared by `_adapted_forward`,
-    `_adapted_reference`, and `_factored_shares` (rows 18759, 18792, 18794): mixes `[R_a, r] @ [r, D]` once
-    whenever each weight row serves multiple tokens (`per > 1`) or `R_a <= r`, and fuses per-token
-    `knot_mix(w_c, q_wide)` elementwise inside one `over_row_tiles` pass (`_factored_tile`) so each source
-    is read once per tile for dots, RMS, and normalized stream with zero per-source scan loops or padded
-    tiny-N score GEMMs."""
+    """Single-pass tiled scoring and stream-normalization computation shared by an adapted read's shift
+    (`adapted_read.adapted_shift_bound`) and `_factored_shares` (rows 18759, 18792, 18794): mixes
+    `[R_a, r] @ [r, D]` once whenever each weight row serves multiple tokens (`per > 1`) or `R_a <= r`, and
+    fuses per-token `knot_mix(w_c, q_wide)` elementwise inside one `over_row_tiles` pass (`_factored_tile`) so
+    each source is read once per tile for dots, RMS, and normalized stream with zero per-source scan loops or
+    padded tiny-N score GEMMs."""
     first_leaf = sources[0].state if isinstance(sources[0], Partial) else sources[0]
     wide = jnp.result_type(first_leaf.dtype, queries.dtype, jnp.float32)
     rows_a, knots = weights.shape
@@ -1036,7 +840,7 @@ def _portable_shares(values: list[jax.Array], queries: jax.Array, mix: Callable[
                      anchored: bool, known: jax.Array | None, valid: jax.Array | None, norm_eps: float,
                      scaled: bool, fixed_scores: jax.Array | None = None) -> jax.Array:
     """Each source's share `[..., n]` in `values[0]`'s wide dtype (`_portable_scores` ->
-    `_shares_from_scores`), shared by `_adapted_reference`, `_reference`, and `portable_departure`."""
+    `_shares_from_scores`), shared by `_reference` and `portable_departure`."""
     wide = values[0].dtype
     scores = _portable_scores(values, queries, mix, known=known, valid=valid, norm_eps=norm_eps,
                               scaled=scaled, fixed_scores=fixed_scores)

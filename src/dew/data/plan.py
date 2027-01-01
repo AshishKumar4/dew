@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkab
 import jax
 import numpy as np
 
-from dew import _checkout, _sources
+from dew import _checkout, _records, _sources
 from dew._annotations import NO_STEPS, Receiver, Rows, mapping_orders, rows_of
 from dew._canonical import Graph, canonical
 from dew._hashing import array_header
@@ -385,10 +385,6 @@ class StepIdentity:
         return {name: value for name, value in self.record().items() if name != "modules"}
 
 
-def _hashed(statement: str) -> str:
-    return hashlib.sha256(json.dumps(statement, sort_keys=True).encode()).hexdigest()
-
-
 @runtime_checkable
 class _DeclaredIdentity(Protocol):
     identity: str | None
@@ -478,7 +474,7 @@ class _Described:
         on. None, and nothing exact, where that reaches a value no statement holds."""
         at = f"the data step code {holder.__module__}.{holder.__qualname__}"
         reached, *_ = [self._stated(holder, at, rows, receiver) for receiver in self.held[holder]]
-        return None if reached is None else _hashed(reached)
+        return None if reached is None else _records.digest(reached)
 
     def _stated(self, value, at: str, rows: Rows, receiver: Receiver | None = None) -> str | None:
         """`value`, a user's code or a value that holds some, as the one statement of it states it
@@ -511,7 +507,7 @@ class _Described:
             try:
                 read = tuple((found.function, *found.answered(at)) for found in reading)
                 self.annotated.append(Annotated(
-                    _hashed(stated(read, at, placed=False)),
+                    _records.digest(stated(read, at, placed=False)),
                     config_key("dew.data.annotations.v1", (read, tuple(mapping_orders(read))), at,
                                placed=False)))
             except Unestablished as refusal:

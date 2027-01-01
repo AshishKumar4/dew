@@ -60,11 +60,6 @@ class Site(NamedTuple):
     leaves: tuple[str, ...] = LEAVES
     """The leaves its tests read, which the recorder records: a forward's site its output and final memory
     alone, no gradient run."""
-    paired: bool = False
-    """Whether its recording sizes its seed count paired with Dew's own arm (`record_case`'s
-    `dew`), as check 1's verdict pairs them: a site whose errors are heavy-tailed across draws alike in both
-    arms, where fla compared with itself on other draws resolved no count within 512 seeds (the final
-    memory under decays near zero)."""
 
     def arrays(self, seed: int) -> dict[str, np.ndarray | jax.Array]:
         """The seed's draw as host arrays, the recording's inputs (keeping tracers during `eval_shape`)."""

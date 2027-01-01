@@ -604,15 +604,15 @@ h100 = dew.gpu_facts("sm90")       # a named part: a generation, a device kind, 
 print(h100.multiprocessors, h100.l2_bytes, h100.shared_per_block, h100.instruction_families)
 ```
 
-`dew.gpu_facts()`, with no `part`, describes this process's first GPU: the multiprocessors, shared memory per block, clocks
-and L2 its CUDA driver reports, and Dew's table for the rest. Inside `dew.nn.kernels.generation.assumed(...)`
-it describes the assumed part. A named part reads the table alone. The fields are the part (its device
-kind), its CUDA generation and compute capability, the multiprocessor count and clock, memory bandwidth in
-bytes a second, L2 bytes, the shared memory a block may stage, a multiprocessor's registers, the most a
-thread holds, the most threads and blocks resident on it, the dense tensor peaks by dtype (a read-only
-mapping, FLOP a second), the matrix instruction families it issues and the kernel bundles Dew's templates
-compose there. A fact no source states is `None`. A process whose device isn't a GPU, and a part Dew
-doesn't know, raise `ValueError`.
+`dew.gpu_facts()`, with no `part`, describes this process's first GPU: the multiprocessors, shared memory per
+block, clocks and L2 its CUDA driver reports, and Dew's table for the rest. Inside
+`dew.nn.kernels.generation.assumed(...)` it describes the assumed part. A named part reads the table alone.
+The fields are the part (its device kind), its CUDA generation and compute capability, the multiprocessor
+count and clock, memory bandwidth in bytes a second, L2 bytes, the shared memory a block may stage, a
+multiprocessor's registers, the most a thread holds, the most threads and blocks resident on it, the dense
+tensor peaks by dtype (a read-only mapping, FLOP a second), and the matrix instruction families it issues. A
+fact no source states is `None`. A process whose device isn't a GPU, and a part Dew doesn't know, raise
+`ValueError`.
 
 ## Kernel choice
 

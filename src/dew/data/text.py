@@ -31,6 +31,7 @@ import grain.python as grain
 import numpy as np
 from etils import epath
 
+from dew import _records
 from dew._files import inside, is_uri, staged
 from dew.data.pipeline import TOKEN_FIELDS, Rejected
 from dew.data.tokens import chunk_counts
@@ -96,7 +97,7 @@ def files_digest(files: Mapping[str, str]) -> str:
     """One digest of a tokenizer's files by their hashes (`PinnedTokenizer.files`): what names the files
     wherever Dew keeps a copy, in a run (`held_place`) or in this host's cache (`cached_tokenizer`), and
     the load every reader of them shares (`PinnedTokenizer.transformers`)."""
-    return hashlib.sha256(json.dumps(dict(files), sort_keys=True).encode()).hexdigest()[:24]
+    return _records.digest(dict(files))[:24]
 
 
 def pin_tokenizer(name: str, *, local_files_only: bool = False, code: bool = False,

@@ -302,7 +302,7 @@ def gated_hook(activation: GatedActivation,
     """A gated MLP's product of its gate and up projections as a GEMM hook traces it (`dew.nn.gated_mlp`):
     the projections clamped by `limit` (`swiglu_clamped`), then `gated_product`'s arithmetic of
     `activation`'s gate ('swiglu', 'geglu', 'geglu_exact'), each rounding a cast pair (`cast_rounded`), or a
-    `Situ`'s own, declared column-local (`templates.gemm.hooks.ColumnLocal`)."""
+    `Situ`'s own, declared column-local (`_gemm.hooks.ColumnLocal`)."""
     from dew.nn.kernels._gemm.hooks import ColumnLocal
 
     # Entrywise in its operands, so a GEMM reads its tile, or its derivative's, out a chunk of columns at a

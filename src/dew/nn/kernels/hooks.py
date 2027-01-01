@@ -14,10 +14,9 @@ import jax.numpy as jnp
 @dataclasses.dataclass(frozen=True)
 class Side:
     """A hook's side operand: its array (`value`) and the axis each of its dimensions follows (`axes`,
-    static), by launch name (`axes.py`: a GEMM's 'rows', 'depth', 'columns' and 'groups', a
-    narrowed epilogue's 'runs', each run's tile its own argument, attention's 'batch', 'heads', 'queries',
-    'keys' and 'width', its `Kind`s), None for a dimension of one. A launch reads the tile of it at its own
-    tile's origins along those axes."""
+    static), by launch name (`axes.py`: a GEMM's 'rows', 'depth', 'columns' and 'groups', attention's
+    'batch', 'heads', 'queries', 'keys' and 'width', its `Kind`s), None for a dimension of one. A launch reads
+    the tile of it at its own tile's origins along those axes."""
 
     value: Any
     axes: tuple = dataclasses.field(metadata={"static": True})

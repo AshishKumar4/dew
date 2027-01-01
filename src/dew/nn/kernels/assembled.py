@@ -137,12 +137,9 @@ def carried_entries(thunks: list[tuple[str, bytes]], *,
     return found
 
 
-def _sass_fields(elf: bytes, *, spilling: int, decoded: bool, spills: bool, registers: int,
-                 listing: str | None = None) -> dict:
-    """SASS-derived fields for a cubin (`decoded_entry`, `binary_of`) launching at `registers` a thread,
-    reusing `listing` where given."""
-    if listing is None:
-        listing = sass_listing(elf) if decoded or (spills and spilling) else None
+def _sass_fields(elf: bytes, *, spilling: int, decoded: bool, spills: bool, registers: int) -> dict:
+    """SASS-derived fields for a cubin (`decoded_entry`, `binary_of`) launching at `registers` a thread."""
+    listing = sass_listing(elf) if decoded or (spills and spilling) else None
     decreased, raised = (None, None) if listing is None else reconfigured(listing)
     return {
         "sass": (None if listing is None else sass_findings_of(listing, registers)) if decoded else (),
@@ -223,10 +220,9 @@ def proto_fields(message: bytes) -> dict[int, list]:
     return fields
 
 
-def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = False, *,
-              kind: str = "triton", listing: str | None = None) -> Binary:
-    """Read register use, stack frames and thread limits from the cubin. A supplied disassembly
-    can also identify register moves, spilling roles and SASS findings."""
+def binary_of(function: str, elf: bytes, *, kind: str) -> Binary:
+    """Read register use, stack frames and thread limits from the cubin, its machine code undecoded
+    (`decoded_entry`)."""
     kernels = _rime.inspect_cubin_bytes(elf)["kernels"]
     reg_entries = [entry for entry in kernels if entry["has_regcount"]]
     if not reg_entries:
@@ -239,6 +235,5 @@ def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = F
         if max_threads is not None:
             threads = math.prod(max_threads)
     kernel, launch, index = kernel_of(function)
-    fields = _sass_fields(elf, spilling=frame, decoded=decoded, spills=spills, registers=registers,
-                          listing=listing)
+    fields = _sass_fields(elf, spilling=frame, decoded=False, spills=False, registers=registers)
     return Binary(kernel, launch, registers, frame, kind=kind, threads=threads, index=index, **fields)

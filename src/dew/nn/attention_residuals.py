@@ -1060,7 +1060,7 @@ def scalar_time_prefers_xla(values, at) -> bool:
     fixed-source scores over the hooked shift launch: where no launch runs it (`_shift_launches`), where the
     grouped products are named XLA's (`generation.chosen(grouped_matmul=...)`), and where none is named, on
     a target whose receipt measured XLA ahead (`grouped_cells.adapted_shift_prefers_xla`); a named launch
-    (`'mosaic'`) takes the shift. The one decision the read (`anchored_departure`) and its pass's
+    (`'rime'`) takes the shift. The one decision the read (`anchored_departure`) and its pass's
     fixed-source precompute (`spanned.span_reads`) both read (row 19292)."""
     from .kernels import generation, grouped_cells, selection
 
@@ -1076,11 +1076,11 @@ def scalar_time_prefers_xla(values, at) -> bool:
 
 def _under_a_tile(values) -> bool:
     """Whether an adapted read's tokens are fewer than one tile of its shift's launch holds, on a GPU whose
-    grouped products no caller names Mosaic's: a decode step's one token. The launch would pad every source
-    and side to its tile's rows, a launch each, and multiply rows no token holds, where XLA forms the token's
-    departure in the reduction its adapters' product is (`_formed_departure`). Its launch a grouped product's,
-    a kernel a run names for them names it (`xla_products.under_a_tile` reads the rows each shard of its map
-    holds, `mixed_sources.shard_rows`, and the GPU alone)."""
+    grouped products no caller names a launch for: a decode step's one token. The launch would pad every
+    source and side to its tile's rows, a launch each, and multiply rows no token holds, where XLA forms the
+    token's departure in the reduction its adapters' product is (`_formed_departure`). Its launch a grouped
+    product's, a kernel a run names for them names it (`xla_products.under_a_tile` reads the rows each shard
+    of its map holds, `mixed_sources.shard_rows`, and the GPU alone)."""
     from .kernels import generation, mixed_sources, selection
     from .kernels.xla_products import under_a_tile
 
@@ -1092,7 +1092,7 @@ def _shift_launches(values) -> bool:
     """Whether an adapted read by time rows its departure and shift in its second product's epilogue
     (`_adapted_shift`): where that product's launches run, a GPU's or a TPU's (`generation.backend`, as
     `gemm` dispatches its epilogue, `xla_products._on_platform`), its first product's inputs choosing their
-    own arithmetic (`mixed_sources.adapter_inputs`); a CPU's, or a float64 read's at its own width (row
+    own arithmetic (`adapted_read.adapted_shift_bound`); a CPU's, or a float64 read's at its own width (row
     17743), XLA's arithmetic (`_formed_departure`), no portable program of the hooked product a source's
     equations each."""
     from .kernels import generation

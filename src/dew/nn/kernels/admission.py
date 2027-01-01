@@ -17,8 +17,6 @@ import itertools
 import threading
 import weakref
 from collections.abc import Callable, Collection, Iterator
-from pathlib import Path
-from typing import Protocol
 
 from dew import _cache, _records
 from dew._coordination import Produced
@@ -40,35 +38,32 @@ _CHANGED = threading.Condition(threading.RLock())
 each change waking waits via `dew._waits.condition_told` (`_woken`)."""
 
 
-def compile_threads(group: Path | None = None, root: Path | None = None, *,
-                    allowed: int | None = None) -> int:
+def compile_threads(*, allowed: int | None = None) -> int:
     """The most programs `compiled_at_once` compiles at once, and launches `certifying_aside` compiles: half
-    the CPUs this process may use (`cgroups.usable_cpus` over its cgroup `group` up to `root`, its own by
-    default, and the CPUs it is `allowed`, its affinity by default), a compile threading its LLVM passes over
-    about two, so more at once only slows each: a 4-vCPU container's two, a 72-core Grace's 36. A process
-    allowed three CPUs or fewer compiles one at a time whatever its quota, which a quota can only lower: its
-    cgroup's files are not read."""
+    the CPUs this process may use (`cgroups.usable_cpus` over its own cgroup and the CPUs it is `allowed`,
+    its affinity by default), a compile threading its LLVM passes over about two, so more at once only slows
+    each: a 4-vCPU container's two, a 72-core Grace's 36. A process allowed three CPUs or fewer compiles one
+    at a time whatever its quota, which a quota can only lower: its cgroup's files are not read."""
     from dew import _cgroups as cgroups
 
     allowed = cgroups.allowed_cpus() if allowed is None else allowed
     if allowed < 4:
         return 1
-    return max(1, cgroups.usable_cpus(group, cgroups.ROOT if root is None else root, allowed=allowed) // 2)
+    return max(1, cgroups.usable_cpus(allowed=allowed) // 2)
 
 
-def compile_workers(*, per_compile: int = COMPILE_BYTES,
-                    resources: Callable[[], tuple[int, int]] | None = None) -> int:
+def compile_workers(*, per_compile: int = COMPILE_BYTES) -> int:
     """Host-thread concurrency for parallel XLA compiles, bounded by both this process's share of the host's
     CPUs (`compile_threads`) and its share of available host/cgroup memory (`dew._pool.host_resources`,
     `per_compile` per concurrent compile), at least one."""
-    if resources is None and (scoped := _SLOTS.get()) is not _COMPILE_SLOTS:
+    if (scoped := _SLOTS.get()) is not _COMPILE_SLOTS:
         by_cpu = scoped.slot_limit()
         if by_cpu <= 1 or per_compile <= 0 or scoped._available_memory is None:
             return max(1, by_cpu)
         return max(1, min(by_cpu, scoped._available_memory() // per_compile))
     from dew import _pool
 
-    cpus, memory = _pool.host_resources() if resources is None else resources()
+    cpus, memory = _pool.host_resources()
     by_cpu = compile_threads(allowed=cpus)
     if by_cpu <= 1 or per_compile <= 0:
         return 1
@@ -290,13 +285,6 @@ type _Vote = tuple[bool, bool, bool, bool]
 type _AgreedRound = Callable[[str, Callable[[], _Vote]], _Vote]
 
 
-class AgreeAll(Protocol):
-    """Cross-rank round transport exchanging one encoded agreement `word` per rank
-    (`dew._coordination.round_through`), sitting below `_coordination.agreed_values`'s outcome handling."""
-
-    def __call__(self, phase: str, word: str) -> list[str]: ...
-
-
 def _collective_admit_stream(order_key: OrderKey) -> str:
     digest = hashlib.blake2b(
         f"{order_key[0]}\0{order_key[1]}\0{order_key[2]}".encode(), digest_size=16,
@@ -304,24 +292,19 @@ def _collective_admit_stream(order_key: OrderKey) -> str:
     return f"compile-admit/{digest}"
 
 
-def _collective_vote(
-    order_key: OrderKey, *, peers: tuple[int, ...] | None, agree_all: AgreeAll | None = None,
-) -> _AgreedRound:
-    """Build a rank-scoped, stream-isolated ranked-outcome voter for `CompileSlots.acquire_collective`.
-    Both the pool's coordination service and any injected round transport (`agree_all`) share the same
-    `within(peers)` participant scope and run the fallible local operation inside
-    `dew._coordination.agreed_values` so readiness or reservation failures unwind every peer identically."""
-    admit_stream = "" if agree_all is not None else _collective_admit_stream(order_key)
+def _collective_vote(order_key: OrderKey, *, peers: tuple[int, ...] | None) -> _AgreedRound:
+    """Build a rank-scoped, stream-isolated ranked-outcome voter for `CompileSlots.acquire_collective`: the
+    fallible local operation runs inside `dew._coordination.agreed_values` within `peers`, so readiness or
+    reservation failures unwind every peer identically."""
+    admit_stream = _collective_admit_stream(order_key)
 
     def vote(phase: str, operation: Callable[[], _Vote]) -> _Vote:
-        if agree_all is None and peers is not None and len(peers) <= 1:
+        if peers is not None and len(peers) <= 1:
             return operation()
-        from dew._coordination import agreed_values, agreeing_apart, participants, round_through, within
+        from dew._coordination import agreed_values, agreeing_apart, participants, within
 
-        with (contextlib.nullcontext() if peers is None else within(peers),
-              agreeing_apart(admit_stream) if admit_stream else contextlib.nullcontext(),
-              contextlib.nullcontext() if agree_all is None else round_through(agree_all)):
-            if agree_all is None and len(participants()) <= 1:
+        with contextlib.nullcontext() if peers is None else within(peers), agreeing_apart(admit_stream):
+            if len(participants()) <= 1:
                 return operation()
             _, votes = agreed_values(phase, operation, lambda bits: [*bits])
         return (all(isinstance(vote, list) and bool(vote[0]) for vote in votes),
@@ -343,12 +326,10 @@ class Admission:
     `close` releases any held ticket and wakes `ready` if no collective compile ran."""
 
     def __init__(self, *, force_collective: bool = False,
-                 order_key: tuple[int, str] = (1, ""),
-                 agree_all: AgreeAll | None = None) -> None:
+                 order_key: tuple[int, str] = (1, "")) -> None:
         self.ready: Produced[None] = Produced()
         self.force_collective = force_collective
         self.order_key = order_key
-        self._agree_all = agree_all
         self.ticket: SlotTicket | None = None
         self._lock = threading.Lock()
 
@@ -373,7 +354,7 @@ class Admission:
             full_key: OrderKey = (self.order_key[0], self.order_key[1], tag)
             return slots.acquire_collective(
                 reserved=need, order_key=full_key,
-                vote=_collective_vote(full_key, peers=peers, agree_all=self._agree_all),
+                vote=_collective_vote(full_key, peers=peers),
                 on_commit=self._commit, replace=held,
             )
         except BaseException:
@@ -722,7 +703,6 @@ class CompileSlots:
 
     def acquire_foreground(
         self, *, reserved: int, peers: tuple[int, ...] | None = None, tag: str = "",
-        agree_all: AgreeAll | None = None,
     ) -> SlotTicket:
         """Admit a foreground collective compile through `acquire_collective`."""
         from dew._coordination import agreement_stream
@@ -730,13 +710,13 @@ class CompileSlots:
         order_key: OrderKey = (0, agreement_stream() or "", tag)
         return self.acquire_collective(
             reserved=reserved, order_key=order_key,
-            vote=_collective_vote(order_key, peers=peers, agree_all=agree_all),
+            vote=_collective_vote(order_key, peers=peers),
         )
 
     @contextlib.contextmanager
     def held_collective(
         self, *, reserved: int, order_key: OrderKey,
-        peers: tuple[int, ...] | None = None, agree_all: AgreeAll | None = None,
+        peers: tuple[int, ...] | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> Iterator[None]:
         """Hold and bind an ordered collective `SlotTicket` for the block (`acquire_collective`)."""
@@ -745,7 +725,7 @@ class CompileSlots:
             with interrupts_held():
                 ticket = self.acquire_collective(
                     reserved=reserved, order_key=order_key,
-                    vote=_collective_vote(order_key, peers=peers, agree_all=agree_all),
+                    vote=_collective_vote(order_key, peers=peers),
                     cancelled=cancelled,
                 )
             with _records.scoped(_ADMITTED, ticket):
@@ -868,7 +848,7 @@ def admit_compile(estimate: Callable[[], int], *, peers: tuple[int, ...], tag: s
 
 
 def acquire_batch_ticket(
-    reserved: int, *, peers: tuple[int, ...] | None, tag: str, agree_all: AgreeAll | None,
+    reserved: int, *, peers: tuple[int, ...] | None, tag: str,
 ) -> tuple[SlotTicket, bool, Admission | None]:
     """Acquire or reuse the collective `SlotTicket` for an ordered batch of collective compiles."""
     active = _ADMISSION.get()
@@ -878,5 +858,5 @@ def acquire_batch_ticket(
     if active is not None:
         return active.acquire_for(slots, reserved, peers=peers, tag=tag), False, active
     with interrupts_held():
-        ticket = slots.acquire_foreground(reserved=reserved, peers=peers, tag=tag, agree_all=agree_all)
+        ticket = slots.acquire_foreground(reserved=reserved, peers=peers, tag=tag)
     return ticket, True, None

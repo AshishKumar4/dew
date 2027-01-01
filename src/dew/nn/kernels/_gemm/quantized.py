@@ -86,7 +86,7 @@ def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 def blockwise_tile(values: jax.Array, encode: Callable) -> tuple[jax.Array, jax.Array]:
     """Encode one full block per row, retaining the scale as a vector until the consumer stores it.
-    Mosaic writes the E4M3 codes as bytes, a block map as native E4M3."""
+    `encode` gives its caller's codes: bytes, or native E4M3."""
     from dew.nn.fake_quant import fp8_block_scale
 
     scales = fp8_block_scale(largest_magnitude(values, axis=1))
@@ -256,31 +256,20 @@ class Form(NamedTuple):
     across each `divisor`-column block, one a row a block (a next product's block scales, `BlockRows`),
     `transposed` its rows contiguous (`[columns // divisor, rows]`, as a block-scaled product reads them).
     `packed`: two 4-bit codes a byte (`divisor` 2, row-major), the even column's in its low nibble, as a
-    sub-byte array packs them (NVFP4's E2M1 codes, `paired`; row 12743). `narrowed`, where nonzero: its
-    epilogue computes it a `divisor`-th as wide as the tile (`[rows, columns // divisor]`, row-major) from
-    whole runs of `narrowed` columns, `divisor` of them a stored run (a wide gated product's hidden
-    activation, one of each gate and up run, `templates.gemm.wide.GROUP`), stored as computed; a tile, and
-    every piece its issuer reads out at once, holds whole `unit`s. `summed`: each block's row sum of the
-    epilogue's own values (`BlockRows`), fp32 and transposed, `[columns // divisor, rows]`: a row's
+    sub-byte array packs them (NVFP4's E2M1 codes, `paired`; row 12743). `summed`: each block's row sum of
+    the epilogue's own values (`BlockRows`), fp32 and transposed, `[columns // divisor, rows]`: a row's
     partial sums, whose sum over the blocks (a finishing reduction past the launch) is its sum over the
     product's columns, so no `[rows, columns]` value is stored for a row reduction."""
 
     divisor: int
     transposed: bool = False
     packed: bool = False
-    narrowed: int = 0
     summed: bool = False
 
-    @property
-    def unit(self) -> int:
-        """The tile columns its epilogue narrows whole (`divisor` runs of `narrowed`), else its `divisor`."""
-        return self.divisor * self.narrowed if self.narrowed else self.divisor
-
     def __repr__(self) -> str:
-        # A held decision's key reads its forms' repr: a form at a later field's default (`narrowed`,
-        # `summed`) keys as it did before that field was one.
-        later = "".join(f", {name}={getattr(self, name)!r}" for name in ("narrowed", "summed")
-                        if getattr(self, name))
+        # A held decision's key reads its forms' repr: an unsummed form keys as it did before `summed` was a
+        # field.
+        later = f", summed={self.summed!r}" if self.summed else ""
         first = f"divisor={self.divisor!r}, transposed={self.transposed!r}, packed={self.packed!r}"
         return f"Form({first}{later})"
 
@@ -300,10 +289,7 @@ def forms_of(out_forms: tuple | None, dtypes: tuple) -> tuple:
                                                  or jnp.dtype(dtype) != jnp.dtype(jnp.uint8)):
             raise ValueError(f"a packed output is two 4-bit codes a byte, row-major, uint8, not {form} in "
                              f"{jnp.dtype(dtype)}")
-        if form is not None and form.narrowed and (form.divisor < 2 or form.transposed or form.packed):
-            raise ValueError(f"a narrowed output is a divisor-th of the tile's columns, row-major, not "
-                             f"{form}")
-        if form is not None and form.summed and (not form.transposed or form.packed or form.narrowed
+        if form is not None and form.summed and (not form.transposed or form.packed
                                                  or jnp.dtype(dtype) != jnp.dtype(jnp.float32)):
             raise ValueError(f"a summed output is each block's row sums, transposed, fp32, not {form} in "
                              f"{jnp.dtype(dtype)}")
@@ -335,8 +321,6 @@ def stored(value: jax.Array, form: Form | tuple | None) -> jax.Array:
     if form is None:
         return value
     form = _form(form)
-    if form.narrowed:
-        return value
     if form.packed:
         return _pairs(value)
     if form.summed:

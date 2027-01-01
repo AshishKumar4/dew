@@ -171,7 +171,7 @@ def chosen_attention() -> AttentionImpl:
 class KeyColumns:
     """A value that is its keys' leading `width` columns (`key[..., :width]`), passed as
     `scaled_dot_product_attention`'s `value`: an absorbed latent attention's (DeepSeek's key its latent and
-    rotary columns, its value the latent). Rime's Mosaic forward reads it from the key's slot, the
+    rotary columns, its value the latent). Rime's forward reads it from the key's slot, the
     keys loaded once (`attention_rime.attend`'s `value_dim`); every other path takes the slice. A static
     pytree node, its width no leaf, so a jitted call's value of it stays a width, never a tracer."""
 

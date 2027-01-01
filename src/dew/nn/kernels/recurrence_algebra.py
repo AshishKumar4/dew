@@ -214,7 +214,7 @@ def between(later, earlier):
     return exp2(fraction - its_fraction) * exact_power2(jnp.clip(whole - other, -127.0, PAIR_CEILING))
 
 
-def first_decays(dg, entered, d_entered, first, memory, takes, live, passed=None):
+def first_decays(dg, entered, d_entered, first, memory, takes, live):
     """`dg` `[N, ...]`, a decay a key dimension's gradient summed back over each chunk (a token or a laid
     row a row), with each sequence's first token's taken from the memory its decay scales: the memory it
     enters (`entered` `[M, ..., Dv]`, its index `memory` among them) against that memory's gradient
@@ -222,15 +222,11 @@ def first_decays(dg, entered, d_entered, first, memory, takes, live, passed=None
     enters none; a sequence's first token at row `first`, one with no tokens (not `live`) dropped. Summed
     back, that token's gradient is every term of its chunk, which cancel to fp32's residue where the memory
     is zero: rows of float64 zero further from it than fla's (row 5194), and nearer on a zero initial
-    memory, as a float64 recurrence holds it exactly. fla_kda's port reads it so. Where `passed` (`dg`'s
-    shape) is given, a token's value only where it holds: a clamped log decay's derivative zero
-    (`fla_gdn.clamped`)."""
+    memory, as a float64 recurrence holds it exactly. fla_kda's port reads it so."""
     shared = jnp.sum(entered.astype(jnp.float32) * d_entered, axis=-1).reshape(-1, *dg.shape[1:])
     taking = takes.reshape(-1, *(1,) * (dg.ndim - 1))
     value = jnp.where(taking, shared[memory], 0.0)
     index = jnp.where(live, first, dg.shape[0])
-    if passed is not None:
-        value = jnp.where(passed[jnp.minimum(index, dg.shape[0] - 1)], value, 0.0)
     return dg.at[index].set(value.astype(dg.dtype), mode="drop")
 
 
@@ -414,12 +410,9 @@ def system(keys: Load, decay: Callable[[int, int], jax.Array], betas, count: int
     return {(i, j): block(i, j) for i in range(count) for j in range(i + 1)}
 
 
-def score_products(products, decays, kept, scales=None):
-    """Apply decay, then a column's write gate, then the causal mask before storage."""
-    weighted = products * decays
-    if scales is not None:
-        weighted = weighted * scales[None, :]
-    return jnp.where(kept, weighted, 0.0)
+def score_products(products, decays, kept):
+    """Apply decay, then the causal mask before storage."""
+    return jnp.where(kept, products * decays, 0.0)
 
 
 def doubled(a, issue: Issue):
@@ -460,15 +453,13 @@ def inverted(blocks: dict, issue: Issue, *, neighbours_first: bool = False) -> d
     return inverse
 
 
-def corrected(values, weights: Load | None, state, dtype, issue: Issue, *, state_scale=None):
+def corrected(values, weights: Load | None, state, dtype, issue: Issue):
     """A chunk's corrected values `u - w S` `[C, BV]`, fp32: `values` its `u`, `weights(i)` its `w`'s key
     slice `i` of the memory's (`state`, fp32), each slice cast to `w`'s `dtype` for its product; without the
-    delta rule (`weights` None) `u` itself. `state_scale`, where given, restores a power-of-two load scale."""
+    delta rule (`weights` None) `u` itself."""
     if weights is None:
         return values.astype(jnp.float32)
     predicted = sum(issue("corrected", weights(i), part.astype(dtype)) for i, part in enumerate(state))
-    if state_scale is not None:
-        predicted = predicted * state_scale
     return values.astype(jnp.float32) - predicted
 
 def advance(state, decay, write: Callable) -> list:
@@ -514,14 +505,12 @@ def plain_decay(later: tuple, earlier: tuple = ()):
 
 
 def chunk_output(queries: Load, entered: Load, columns: int, decays, local: Callable,
-                 issue: Issue, *, memory_scale=None):
+                 issue: Issue):
     """Read the entering state in key slices and decay the sum once, then add the local read.
     The caller owns the accumulator. A loop over local scores may accumulate in place,
     while a separately rounded product scales its own sum before joining the memory.
     """
     out = functools.reduce(operator.add, (issue("memory", queries(c), entered(c)) for c in range(columns)))
-    if memory_scale is not None:
-        decays = decays * memory_scale
     return local(out * decays[:, None])
 
 

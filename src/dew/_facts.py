@@ -536,7 +536,7 @@ def _declared[**Question, Answer](reader: Callable[Question, Answer], scope: Sco
 def matmul_precision() -> str | None:
     """JAX's matmul precision as the process holds it now (`jax_default_matmul_precision`), the one a product
     stating none multiplies at: a fact a trace reads where what it makes depends on it (a launch's derived
-    config, `dew.nn.kernels.templates.base`), so a value made under one precision holds under it alone."""
+    config, `dew.nn.kernels.tuning`), so a value made under one precision holds under it alone."""
     return _jax().config.jax_default_matmul_precision
 
 

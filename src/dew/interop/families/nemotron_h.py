@@ -212,8 +212,7 @@ _MOE = ConfigLayout(
         integer("n_group", "groups", 1), integer("topk_group", "groups_per_token", 1),
         integer("moe_intermediate_size", "expert_features", 7688),
         integer("moe_shared_expert_intermediate_size", "shared_features", 7688),
-        ConfigField("moe_latent_size", "latent_features", None,
-                    parse=lambda value, key: None if value is None else _records.integer(value, key)),
+        ConfigField("moe_latent_size", "latent_features", None, parse=_records.optional(_records.integer)),
         constant("score_function", value="sigmoid"), constant("bias", value=True)), _routed),
     ConfigPart(_routed_widths, lambda mixer: {}), _ACTIVATION)
 """The MoE block's mixer, both ways: its routed experts (`Mixture`) and its widths (`_routed_widths`)."""

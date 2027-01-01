@@ -849,24 +849,6 @@ def _plus_bias(acc: jax.Array, bias: jax.Array) -> jax.Array:
     return acc + bias
 
 
-def paired_projections(x: jax.Array | Gathered, first: _ExpertKernel | Layered,
-                       second: _ExpertKernel | Layered, group_sizes: jax.Array, dtype: Dtype | None,
-                       implementation: str, precision: PrecisionLike) -> tuple[jax.Array, jax.Array]:
-    """`expert_projection` of the same rows through two expert matrices of one shape (a gate's and an up
-    projection's), as one paired product (`gemm.gemm`'s `paired`): a launch that takes the pair reads the rows
-    once for both, and the call hands the two products on apart where its launch takes none
-    (`grouped_matmul.APART`), each under `expert_projection`'s law. Both products take one compute dtype, the
-    rows' and both matrices' however a matrix is held; two stacks read at one layer index (`Layered`, the same
-    index: `ExpertMLP`'s kernels, `_one_layer`) pair at it, read in place, and stacks read at two indices each
-    at its own. `Gathered` rows are read and scaled where they lie, as `expert_projection` reads them."""
-    with _named(implementation):
-        compute, paired = _paired(x, first, second, dtype, owned := ruled((first, second)))
-    first_rows, second_rows = (_apart(x, (first, second), group_sizes, compute, implementation, precision,
-                                      owned=owned) if paired is None else
-                               _paired_call(paired, group_sizes, compute, implementation, precision))
-    return first_rows, second_rows
-
-
 class Adapters(NamedTuple):
     """An expert MLP's projections' low-rank updates (`LowRank`, None for a projection an adapter leaves
     alone), in its projections' order, over its dispatch's rows, `sizes` counting its groups' (an adapter
@@ -1196,8 +1178,8 @@ def _computed(output: jax.Array, compute: Dtype, landed: jax.Array | Combined | 
 
 def _paired(x: jax.Array | Gathered | formats.MxFp8, first: _ExpertKernel | Layered,
             second: _ExpertKernel | Layered, dtype: Dtype | None, owned: bool) -> tuple[Dtype, tuple | None]:
-    """The compute dtype of a paired product of `first` and `second` over `x` (`paired_projections`: the
-    rows' and both matrices' however a matrix is held), and what the product takes: the template's tokens,
+    """The compute dtype of a paired product of `first` and `second` over `x` (the rows' and both matrices'
+    however a matrix is held), and what the product takes: the template's tokens,
     the rows it gathers and its prologue (`_streamed`), both stacks and the layer read; None where the two
     run apart: matrices of two layer indices (or a stack's layer beside a matrix), a
     packed bank (its product the NVFP4 one, which pairs with none), a run's low-precision recipe that takes
@@ -1218,7 +1200,7 @@ def _one_layer(kernels: tuple) -> tuple:
     """An `ExpertMLP`'s kernels as its projections read them: a bank's (`Layered`) every one at the first's
     layer index. They are one layer's by construction (`at_iteration` writes the iteration's index beside
     every kernel of the run), which the dispatch hands on as a tracer a kernel (`derivatives.span`), so the
-    gate and up projections pair at that one index (`paired_projections`)."""
+    gate and up projections pair at that one index (`_paired`)."""
     if not all(isinstance(kernel, Layered) for kernel in kernels):
         return kernels
     layer = kernels[0].layer

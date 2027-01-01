@@ -314,8 +314,7 @@ def _llada_moe(*, v2: bool) -> ConfigLayout[CausalTransformer]:
         _moe_decoder(keys={'intermediate_size': 'dense_intermediate_size'}, spelling=None,
                      default_factor=None),
         flag('qk_layernorm', 'qk_norm', default=False),
-        ConfigField('pad_token_id', 'padding_idx', 1,
-                    parse=lambda value, key: None if value is None else _records.integer(value, key)),
+        ConfigField('pad_token_id', 'padding_idx', 1, parse=_records.optional(_records.integer)),
         inert('clip_qkv', 'clipping normalized queries, keys and values is not configured'),
         scheduled_experts(
             experts(
