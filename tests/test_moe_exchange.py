@@ -2163,3 +2163,54 @@ def test_a_combined_exchange_with_fewer_shards_than_top_k_packs_pairs_and_routes
             assert_rows_near(np.asarray(gg, np.float32).reshape(-1, gg.shape[-1]),
                              np.asarray(rg, np.float32).reshape(-1, rg.shape[-1]),
                              f"21593 cap={cap} grad[{pos}]", scaled=3e-2)
+
+
+@pytest.mark.mesh(devices=4)
+def test_overflow_exchange_backward_on_explicit_expert_tensor_mesh():
+    """Row 21828: overflow_rounds backward on Explicit expert+tensor mesh preserves tensor-sharded bank
+    cotangent placements in `while_loop` carry (`zero_like` / `zero_cotangent`)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.sharding import boxed, boxed_axes, placing, stored_on
+    from dew.training import Layout
+
+    et_mesh = MeshSpec(expert=2, tensor=2, explicit=("expert", "tensor")).build(jax.devices()[:4])
+    layout = Layout(min_shard=1)
+    et_rng = np.random.default_rng(21828)
+    et_x = jnp.asarray(et_rng.normal(size=(16, 16)) * 0.2, jnp.float32)
+    et_w = jnp.asarray(jax.nn.softmax(et_rng.normal(size=(16, 2)), axis=-1), jnp.float32)
+    # Skew all rank-0 routes to rank-1 experts (2, 3) to force multi-round overflow_rounds.
+    et_idx = jnp.asarray([[2, 3]] * 8 + [[0, 1]] * 8, jnp.int32)
+    et_cot = jnp.asarray(et_rng.normal(size=(16, 16)), jnp.float32)
+    et_ex = ExpertMLP(num_experts=4, hidden_features=16, out_features=16, dtype=jnp.float32,
+                      dispatch="exchange")
+    et_gl = ExpertMLP(num_experts=4, hidden_features=16, out_features=16, dtype=jnp.float32,
+                      dispatch="global")
+    et_v = nn.unbox(et_ex.init(jax.random.key(9), et_x, et_w, et_idx))
+    et_axes = boxed_axes(jax.eval_shape(et_ex.init, jax.random.key(9), et_x, et_w, et_idx))
+
+    def _run_et(layer):
+        def loss_fn(v, xi, wi, ii, ci):
+            out = jnp.asarray(layer.apply(v, xi, wi, ii))
+            return jnp.sum(out * ci), out
+
+        with jax.set_mesh(et_mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout), boxed(et_axes):
+            auto_sh = layout.shardings(stored_on(et_mesh), et_v)
+            v_sh = jax.tree.map(lambda a, s: jax.device_put(a, NamedSharding(et_mesh, s.spec)), et_v, auto_sh)
+            sh_row = NamedSharding(et_mesh, P("expert", None))
+            return jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1, 2), has_aux=True))(
+                v_sh, jax.device_put(et_x, sh_row), jax.device_put(et_w, sh_row),
+                jax.device_put(et_idx, sh_row), jax.device_put(et_cot, sh_row))
+
+    (et_gl_l, et_gl_o), et_gl_g = _run_et(et_gl)
+    (et_ex_l, et_ex_o), et_ex_g = _run_et(et_ex)
+    assert_rows_near(np.asarray(et_ex_o, np.float32), np.asarray(et_gl_o, np.float32), "21828 out",
+                     scaled=1e-4)
+    assert_rows_near(np.asarray([[et_ex_l]], np.float32), np.asarray([[et_gl_l]], np.float32), "21828 loss",
+                     scaled=1e-4)
+    for pos, (gg, rg) in enumerate(zip(jax.tree.leaves(et_ex_g), jax.tree.leaves(et_gl_g), strict=True)):
+        assert_rows_near(np.asarray(gg, np.float32).reshape(-1, gg.shape[-1]),
+                         np.asarray(rg, np.float32).reshape(-1, rg.shape[-1]),
+                         f"21828 grad[{pos}]", scaled=1e-4)
