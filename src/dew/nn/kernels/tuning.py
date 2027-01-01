@@ -220,9 +220,11 @@ object took) is none."""
 
 class Arguments(Mapping[str, Any]):
     """A launch's arguments by name, in its `_fwd`'s order (`BoundArguments.arguments`), or as its picks are
-    keyed (`KernelOp._get_autotuning_cache_key`): a mapping, hashable as its items are."""
+    keyed (`KernelOp._get_autotuning_cache_key`): a mapping, hashable as its items are, and weakly referenced
+    where a kernel call's table holds what it built of them (`call_scope.once_a_call`: a launch's identity),
+    so the table holds no trace's tracers past the trace."""
 
-    __slots__ = ("_items",)
+    __slots__ = ("_items", "__weakref__")
 
     def __init__(self, named: Mapping[str, object]) -> None:
         self._items: dict[str, Any] = dict(named)

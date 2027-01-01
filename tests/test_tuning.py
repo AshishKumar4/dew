@@ -634,14 +634,16 @@ def test_a_sweep_keeping_no_picks_calibrates_on_its_own_measurements_alone(monke
     `_timings_of` reads none of) calibrates its prices on none of the measurements its GPU model's other
     sweeps hold, its own alone, which join it as they are measured (row 17604)."""
     kind, row = "an ignoring GPU", ("an ignoring GPU", "rows", 1.0, 1.0)
-    flags = os.environ.get("XLA_FLAGS", "")
+    # Each policy stated, as the cuda lane's own flags hold deterministic ops already.
+    keeping, ignoring = keeping_picks(), f"{keeping_picks()} {DETERMINISTIC_OPS}"
     try:
+        monkeypatch.setenv("XLA_FLAGS", keeping)
         tuning_run._calibration(kind).measured([row] * tuning_run.CALIBRATED)
         with monkeypatch.context() as deterministic:
-            deterministic.setenv("XLA_FLAGS", f"{flags} --xla_gpu_deterministic_ops=true")
-            ignoring = tuning_run._calibration(kind)
-            assert ignoring.counted("rows") == 0
-            ignoring.measured([row])
+            deterministic.setenv("XLA_FLAGS", ignoring)
+            alone = tuning_run._calibration(kind)
+            assert alone.counted("rows") == 0
+            alone.measured([row])
             assert tuning_run._calibration(kind).counted("rows") == 1
         assert tuning_run._calibration(kind).counted("rows") == tuning_run.CALIBRATED
     finally:
