@@ -916,8 +916,9 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
     prep_held, prep_built = by_exe[planned.prepare.executable]
     assert prep_built == 0
     assert prep_held == placed_bytes(st, memory="device") + planned.candidate.held, (prep_held, prep_built)
-    # A kept step's need holds the state its prepare runs beside, on a GPU its device stands in for
-    # (`ahead.planned_need`, which `kept_steps.packaged` states; row 21843).
+    # The need a kept step states (`ahead.planned_need`, which `kept_steps.packaged` records) admits a GPU
+    # whose pool is that need, as the planner admits the plan there (`Planned.fits`): the bytes its prepare
+    # runs beside and its step's prefetched batches counted, on a GPU its device stands in for (row 21843).
     from dew._devices import STATED_GPUS, StatedGpu
     from dew.training.ahead import planned_need
 
@@ -925,7 +926,9 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
     with pytest.MonkeyPatch.context() as mp:
         mp.setitem(STATED_GPUS, stand_in, StatedGpu(memory=1 << 40, share=1.0))
         need = planned_need(planned, st, stand_in)
-    assert need is not None and need >= prep_held, (need, prep_held)
+        assert need is not None
+        mp.setitem(STATED_GPUS, stand_in, StatedGpu(memory=need, share=1.0))
+        assert planned.fits(one_mesh, planned.candidate.held, placed=True).fit, need
     _check_compile_only_prepare_state_residency(_model, one_mesh, toks, st, planned, ahead_split)
 
     # Row 18951: abstract `_host_run` keeps `window_size` as `ShapeDtypeStruct` (no concrete `device_put`).
