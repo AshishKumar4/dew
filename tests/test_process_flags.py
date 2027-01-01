@@ -413,3 +413,15 @@ def test_a_shared_keys_target_is_read_of_this_processs_own_device():
     first, second = generation.compile_only_gpus("sm90", 2, hosts=2)
     assert (first.process_index, second.process_index) == (0, 1)
     assert generation.own_device((second, first)) is first
+
+
+def test_a_host_whose_driver_answers_no_gpus_memory_sizes_no_pool(monkeypatch):
+    """A host whose driver answers none of its GPUs' memory (`gpu_memory` None for each, so `gpu_memories`
+    holds none) while its communicators' needs are measured sizes no pool (`communicators.sized_pool`), never
+    reading a share of no GPU's free bytes (row 21825)."""
+    from dew import communicators
+
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_ALLOCATOR", raising=False)
+    needs = communicators.Needs({}, {}, {}, {}, {}, 0.)
+    assert communicators.sized_pool(measure=lambda: needs, memories=dict, cuda=True, opened=False,
+                                    processes=2) is None
