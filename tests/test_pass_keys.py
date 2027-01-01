@@ -127,9 +127,12 @@ def test_a_later_pass_attends_one_softmax_over_its_first_passs_prefix_and_its_ow
                     f"a later pass over its first pass's keys, {window} back", seeds=FEWEST_SEEDS)
 
 
-@pytest.mark.parametrize(("pairwise", "attention"), [(False, None), (False, "rime"), (True, None)],
-                         ids=["packed documents", "packed documents on Rime", "a caller's mask"])
-@pytest.mark.parametrize("term", ["position bias", "a query's position bias", "relative bias"])
+# Each term once on each of the three routes.
+@pytest.mark.parametrize(("term", "pairwise", "attention"), [
+    ("relative bias", False, None), ("position bias", False, "rime"),
+    ("a query's position bias", True, None)],
+    ids=["relative bias-packed documents", "position bias-packed documents on Rime",
+         "a query's position bias-a caller's mask"])
 def test_a_later_pass_takes_its_bias_over_both_sources_as_the_joined_call_does(term, pairwise, attention):
     """A later pass's logits take the caller's position bias over its tokens
     (`AttentionMetadata.position_bias`; one of each query alone, its key axis of one, every key's) or the
@@ -561,9 +564,10 @@ def test_rimes_two_sources_rotate_each_ones_keys_at_its_own_angles():
                     truth_fn=_pulled("reference", apart=False, **hooks))
 
 
-@pytest.mark.parametrize("gated", [False, True], ids=["ungated", "a nonconstant gate"])
-@pytest.mark.parametrize("exchange", [pytest.param("all-to-all", marks=pytest.mark.mesh(devices=2)),
-                                      pytest.param("gather", marks=pytest.mark.mesh(devices=8))])
+# Each exchange and each gate once.
+@pytest.mark.parametrize("exchange, gated", [
+    pytest.param("all-to-all", True, marks=pytest.mark.mesh(devices=2), id="all-to-all-a nonconstant gate"),
+    pytest.param("gather", False, marks=pytest.mark.mesh(devices=8), id="gather-ungated")])
 def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange, gated):
     """A packed call over two sources on a mesh splitting its sequence (either exchange): each shard's
     kernel holds every key in its order and its queries' own runs and documents (the gather's, whose

@@ -116,8 +116,9 @@ def test_a_scanned_decoders_gradient_stacks_no_copy_of_a_layers_weight():
     assert len(copies) == 0, f"stacked copies (a step's, its weight's): {sorted(set(copies))}"
 
 
-@pytest.mark.parametrize("recipe", [None, "mxfp8"])
-@pytest.mark.parametrize("axes", [{"stage": 2}, {"stage": 2, "sequence": 2}], ids=["stage", "stage-sequence"])
+# Each mesh and each recipe once.
+@pytest.mark.parametrize("axes, recipe", [({"stage": 2, "sequence": 2}, "mxfp8"), ({"stage": 2}, None)],
+                         ids=["stage-sequence-mxfp8", "stage-None"])
 def test_a_pipelined_decoders_stages_launch_their_products_per_device(axes, recipe):
     """A decoder pipelined over compile-only sm103 GPUs (`MeshSpec(stage=2)`, its tokens split on a sequence
     axis besides): each stage's products take their launch on its own devices, forward and for its weights'

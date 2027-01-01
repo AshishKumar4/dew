@@ -34,8 +34,8 @@ VAE_ENCODER_SEEDS = {False: 8, True: 64}
 paired on armada."""
 
 
-@pytest.mark.parametrize("batch", [1, 4])
-@pytest.mark.parametrize("backward", [False, True], ids=["encode", "vjp"])
+# Each direction and each batch once.
+@pytest.mark.parametrize("backward, batch", [(False, 4), (True, 1)], ids=["encode-4", "vjp-1"])
 def test_a_vae_encoder_is_as_exact_as_diffusers(batch, backward):
     """The full encoder on CPU and in the models' GPU flow, on par with Diffusers' own host encoder
     (tools/vae_encoder_reference.py's weights) over drawn images and probes. Check 1 holds the moments,

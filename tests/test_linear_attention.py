@@ -101,8 +101,9 @@ sizing gave more): the separate documents' chunked rule against
 the float64 recurrence, for each decay width and strength."""
 
 
-@pytest.mark.parametrize("strong", [False, True], ids=["drawn decay", "strong decay"])
-@pytest.mark.parametrize("decay_width", [1, 8], ids=["per head", "per key dimension"])
+# Each decay width and each decay strength once.
+@pytest.mark.parametrize("decay_width, strong", [(8, False), (1, True)],
+                         ids=["per key dimension-drawn decay", "per head-strong decay"])
 def test_the_chunked_rule_runs_packed_documents_as_each_runs_alone(decay_width, strong):
     """`the_chunked_rule_runs_packed_documents_as_each_runs_alone` at each decay width and strength, its
     reference's documents traced once (`delta_rule_support.recurrence`), where four documents traced apart

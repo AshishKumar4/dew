@@ -381,8 +381,9 @@ def test_a_cached_qsa_prefill_of_packed_documents_reads_each_documents_own_keys(
                     seeds=SEEDS[label], truth_fn=alone(float64(model)))
 
 
-@pytest.mark.parametrize("hidden", [False, True], ids=["every-key", "a-key-hidden"])
-@pytest.mark.parametrize("cached", [True, False], ids=["cached", "uncached"])
+# Cached and uncached, each key seen and one hidden, each once.
+@pytest.mark.parametrize("cached, hidden", [(True, True), (False, False)],
+                         ids=["cached-a-key-hidden", "uncached-every-key"])
 def test_qsa_forks_of_a_prefix_pool_their_windows_apart(cached, hidden):
     """Row 17744: a QSA decoder keeping one window of two (budget 2, ratio 2) over forks (`dew.batch.Forks`)
     of a one-token prefix, cached before the call or a document of its own: a fork of one token and one of

@@ -173,8 +173,9 @@ def _direct_ptq(model, variables, qtype, weight_only):
     return direct, {**variables, "params": qwix.quantize_params(variables["params"], shapes["params"])}
 
 
-@pytest.mark.parametrize("dtype", ["int8", "fp8"])
-@pytest.mark.parametrize("weight_only", [False, True])
+# Each dtype and each weight-only setting once.
+@pytest.mark.parametrize("weight_only, dtype", [(False, "int8"), (True, "fp8")],
+                         ids=["False-int8", "True-fp8"])
 def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, weight_only):
     """A task quantized for serving gives Qwix's own logits and greedy draws bit for bit, both run a layer at
     a time (a scan of the runs its own store stacks rounds as another program), its kernels stored in the

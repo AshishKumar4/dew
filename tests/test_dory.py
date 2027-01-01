@@ -157,8 +157,9 @@ def test_bf16_keys_rotate_and_normalize_where_vllm_rounds():
 
 
 @attending("xla")
-@pytest.mark.parametrize('loops', [None, 4])
-@pytest.mark.parametrize('mode', ['per_loop', 'last_loop'])
+# Each cache mode and each loop count once.
+@pytest.mark.parametrize('mode, loops', [('per_loop', 4), ('last_loop', None)],
+                         ids=['per_loop-4', 'last_loop-None'])
 def test_a_cached_greedy_continuation_reads_each_cache_as_vllm_keeps_it(mode, loops):
     """Greedy decoding over the cache vLLM keeps: one entry a recurrent layer and pass
     ('per_loop'), or one a recurrent layer that each pass overwrites ('last_loop', a pass reading

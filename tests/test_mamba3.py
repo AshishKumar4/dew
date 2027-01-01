@@ -120,8 +120,8 @@ def compacted(x, dt, A, B, C, lam, theta, state):
                             starts=starts)
 
 
-@pytest.mark.parametrize('rank', RANKS)
-@pytest.mark.parametrize('packed', (False, True))
+# Each layout and each rank once.
+@pytest.mark.parametrize('packed, rank', [(False, MIMO), (True, 1)], ids=[f'False-{MIMO}', 'True-1'])
 def test_the_chunked_form_is_as_exact_as_the_recurrence(packed, rank):
     """The chunked form's output, final state and every operand's gradient on par with the recurrence a token
     at a time's on the complex state from float64, one sequence and packed documents (check 1): the

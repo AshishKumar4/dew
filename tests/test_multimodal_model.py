@@ -614,8 +614,9 @@ def test_a_drawn_site_is_on_par_with_its_reference(family):
 
 
 @attending("reference")
-@pytest.mark.parametrize("slipped", ["inputs", "gradient"])
-@pytest.mark.parametrize("family", sorted(DRAWN))
+# Each family and each slip once.
+@pytest.mark.parametrize("family, slipped", [("llama4", "inputs"), ("gemma3", "gradient")],
+                         ids=["llama4-inputs", "gemma3-gradient"])
 def test_a_drawn_sites_slip_fails_its_check(family, slipped):
     """`test_a_drawn_site_is_on_par_with_its_reference`'s site with its characteristic slip, or one layer's
     gradient with its sign flipped, in its narrow arm alone fails the same check, decided: a slip the

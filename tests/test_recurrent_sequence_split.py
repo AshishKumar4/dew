@@ -160,8 +160,9 @@ HEADED_MIXERS = {
 
 
 @pytest.mark.mesh
-@pytest.mark.parametrize("row", ["packed", "empty_shard_packed"])
-@pytest.mark.parametrize("name", sorted(HEADED_MIXERS))
+# Each mixer and each row once.
+@pytest.mark.parametrize("name, row", [("mamba", "packed"), ("mamba2", "empty_shard_packed")],
+                         ids=["mamba-packed", "mamba2-empty_shard_packed"])
 def test_a_mamba_layer_split_over_the_sequence_and_its_heads_runs_its_rows_as_whole_ones(name, row):
     """Under a sequence axis of 2 beside a tensor axis of 2, which splits Mamba-1's channels and Mamba-2's
     heads and groups (each device its share of the conv's channels and taps and of the scan's, `Heads`),

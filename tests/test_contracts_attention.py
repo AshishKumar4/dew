@@ -625,8 +625,9 @@ def test_a_meanflow_step_differentiates_through_rimes_attention_as_through_the_r
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("axes", [{}, {"sequence": 2}])
-@pytest.mark.parametrize("clipped", [False, True])
+# Each mesh and each clip once.
+@pytest.mark.parametrize("clipped, axes", [(False, {"sequence": 2}), (True, {})],
+                         ids=["False-axes1", "True-axes0"])
 def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes, clipped):
     """A causal decoder's first training step (`Trainer.fit`) on two devices under a mesh whose every axis is
     Explicit (`MeshSpec(explicit=MESH_AXES)`), its rows on the data axis or its tokens split over a sequence

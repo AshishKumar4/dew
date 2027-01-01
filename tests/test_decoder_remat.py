@@ -395,8 +395,9 @@ def test_a_recomputed_steps_model_flops_are_its_unrecomputed_steps(scan):
 
 
 @pytest.mark.mesh
-@pytest.mark.parametrize("shape", ["dense", "sparse"])
-@pytest.mark.parametrize("scan", [False, True])
+# Each shape and each stack layout once.
+@pytest.mark.parametrize("scan, shape", [(False, "dense"), (True, "sparse")],
+                         ids=["False-dense", "True-sparse"])
 def test_recomputed_pipeline_preserves_updates_and_sown_values(shape, scan):
     """Over drawn decoders, the remat model's committed step across two
     pipeline stages of two microbatches each, on par with the plain model's

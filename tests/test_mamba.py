@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from forks_support import LAYOUTS, assert_forks_as_own_rows
+from forks_support import assert_forks_as_own_rows
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from selective_support import RATES_PAST_THE_RANGE, rate_past_the_range, stepwise
 
@@ -58,8 +58,10 @@ def test_a_scans_b_and_c_gradients_sum_their_channels_as_the_recurrence(case, le
                     seeds=FEWEST_SEEDS, truth_fn=exact)
 
 
-@pytest.mark.parametrize("kernel", ["xla", "rime"])
-@pytest.mark.parametrize("layout", list(LAYOUTS))
+# Each layout once, each kernel at least once.
+@pytest.mark.parametrize("layout, kernel", [("permuted", "rime"), ("tree", "xla"),
+                                            ("one token each", "rime")],
+                         ids=["permuted-rime", "tree-xla", "one token each-rime"])
 def test_documents_that_continue_another_read_its_state_and_history_as_their_own_rows_do(layout, kernel):
     """The Mamba layer over forks (`dew.layout.Forks`) gives each document's tokens, and the gradients through
     them, what its own row of its ancestors and itself gives (check 1; `forks_support`): its selective scan

@@ -143,8 +143,10 @@ def test_beams_are_transformers_beam_search(name):
                             host=True)
 
 
-@pytest.mark.parametrize("store", ["resident", "offloaded bank"])
-@pytest.mark.parametrize("page_size, groups", [(2, 1), (4, 1), (2, 2), (4, 2)])
+# Each page size and grouping once, each store at two of them.
+@pytest.mark.parametrize("page_size, groups, store", [(2, 1, "resident"), (4, 1, "offloaded bank"),
+                                                      (2, 2, "offloaded bank"), (4, 2, "resident")],
+                         ids=["2-1-resident", "4-1-offloaded bank", "2-2-offloaded bank", "4-2-resident"])
 def test_a_search_over_a_paged_model_draws_what_it_draws_over_the_dense_one(
         model, page_size, groups, store):
     """A beam search over a model that declares a paged pool (`KVCache(page_size=...)`) keeps

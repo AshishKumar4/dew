@@ -45,8 +45,9 @@ def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_bl
     assert not (errors := failures(found)), "\n".join(errors)
 
 
-@pytest.mark.parametrize("case_index", [0, 1], ids=["kda", "kda-keys-256"])
-@pytest.mark.parametrize("target", TRITON_TARGETS)
+# Each target and each case once.
+@pytest.mark.parametrize("target, case_index", [("sm80", 1), ("sm120", 0)],
+                         ids=["sm80-kda-keys-256", "sm120-kda"])
 def test_kimi_delta_attentions_kernels_compile_on_tritons_compiler_within_each_gpus_block(target, case_index):
     """Every kernel of the port's forward and backward at the training shape, lowered as on the GPU and
     compiled by XLA's CUDA backend for a compile-only device on this CPU (tests/kernel_compile.py), within

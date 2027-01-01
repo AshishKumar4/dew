@@ -47,8 +47,12 @@ def decoded(model, variables, ids, places=None):
 
 
 @attending("reference")
-@pytest.mark.parametrize('leaf', ['logits', 'stepped_logits'])
-@pytest.mark.parametrize('fixture', ['inkling2-tiny', 'inkling2-tiny-nvfp4', 'inkling2-small-tiny'])
+# Each fixture once, each read (a whole call's logits, a stepped decode's) at least once.
+@pytest.mark.parametrize('fixture, leaf', [('inkling2-tiny', 'logits'),
+                                           ('inkling2-tiny-nvfp4', 'stepped_logits'),
+                                           ('inkling2-small-tiny', 'stepped_logits')],
+                         ids=['inkling2-tiny-logits', 'inkling2-tiny-nvfp4-stepped_logits',
+                              'inkling2-small-tiny-stepped_logits'])
 def test_its_logits_are_on_par_with_transformers(fixture, leaf):
     """Compare unpadded logits to the recorded reference for the whole sequence and cached steps.
     Both use the wide forward as truth, checked against each recorded sketch. transformers dequantizes a

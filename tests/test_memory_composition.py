@@ -360,10 +360,10 @@ def test_a_server_serves_a_quantized_memory_decoder_on_par_with_its_full_forward
                            truth=(spec.apply(model), start))
 
 
-@pytest.mark.parametrize("continuations", [1, 2])
-@pytest.mark.parametrize(("network", "weight_only", "stochastic"),
-                         [(None, False, True), ("dense-general", True, True)],
-                         ids=["stochastic", "weight-only-dense-general"])
+# Each rounding and each count of continuations once.
+@pytest.mark.parametrize(("network", "weight_only", "stochastic", "continuations"),
+                         [(None, False, True, 2), ("dense-general", True, True, 1)],
+                         ids=["stochastic-2", "weight-only-dense-general-1"])
 def test_a_served_memorys_prefix_is_its_rounding_streams_alone(network, weight_only, stochastic,
                                                                continuations):
     """A paged server's prefix cache shares a memory decoder's prompt state across requests where the

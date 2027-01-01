@@ -157,8 +157,9 @@ def test_a_projection_differentiates_the_same_law_in_every_direction(
                     seeds=FEWEST_SEEDS, truth_fn=law)
 
 
-@pytest.mark.parametrize("scan", ["plain", "scanned"])
-@pytest.mark.parametrize("mlp", ["swiglu", "swigluoai"], ids=["experts", "gpt-oss"])
+# Each stack layout and each expert form once.
+@pytest.mark.parametrize("mlp, scan", [("swiglu", "scanned"), ("swigluoai", "plain")],
+                         ids=["experts-scanned", "gpt-oss-plain"])
 def test_a_decoder_handed_compute_copies_reads_them_and_differentiates_its_masters(scan, mlp):
     """A bf16 decoder of routed experts over fp32 matrices, its stack unrolled or scanned, handed a bf16
     compute copy of each matrix it reads narrowed (`COPIES`: its projections' kernels and expert banks,

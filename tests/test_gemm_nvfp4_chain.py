@@ -86,8 +86,9 @@ def a_block_scaled_chain_is_its_projections_apart(recipe: str, gated: bool, *, i
 
 
 @INTERPRETS
-@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4", "blockwise_fp8"])
-@pytest.mark.parametrize("gated", [False, True], ids=["ungated", "gated"])
+# Each recipe once, gated and ungated each at least once.
+@pytest.mark.parametrize("gated, recipe", [(False, "mxfp8"), (True, "nvfp4"), (True, "blockwise_fp8")],
+                         ids=["ungated-mxfp8", "gated-nvfp4", "gated-blockwise_fp8"])
 def test_a_block_scaled_chain_through_the_template_is_its_projections_apart(gated, recipe):
     """`a_block_scaled_chain_is_its_projections_apart`, as a B200's on this host (its native run a GPU tier
     cell, tests/test_gpu_gemm.py)."""

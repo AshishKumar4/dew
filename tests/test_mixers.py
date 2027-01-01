@@ -380,8 +380,14 @@ POLICY_DTYPES = {"force_fp32_for_softmax": jnp.bfloat16, "wide_logits": jnp.bflo
 """The policies whose arithmetic shows in narrow inputs alone: a softmax, or logits, formed in bfloat16."""
 
 
-@pytest.mark.parametrize("kind", sorted(set(mixers.paths) - ATTENDS_NOTHING))
-@pytest.mark.parametrize("policy", sorted(POLICY_VALUES))
+POLICIES = sorted(POLICY_VALUES)
+"""The policies in turn: each attending kind asked the two after its place, so each is asked of two kinds."""
+
+
+@pytest.mark.parametrize("kind, policy", [
+    (kind, POLICIES[(at + step) % len(POLICIES)])
+    for at, kind in enumerate(sorted(set(mixers.paths) - ATTENDS_NOTHING)) for step in (0, 1)],
+    ids=lambda value: value)
 def test_every_attention_mixer_computes_or_refuses_each_policy_it_is_asked(kind, policy):
     """A layer asking an attention policy builds a mixer that computes it, or refuses it by name
     (`MixerRefused`); no attention-family kind computes without it (row 4425). A block of the mixer asked

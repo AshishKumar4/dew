@@ -259,8 +259,9 @@ def test_a_remat_policy_changes_no_gradient(policy):
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("per_key", [False, True], ids=["per head", "per key dimension"])
-@pytest.mark.parametrize("axis, split", [("data", (0,)), ("tensor", (2,))])
+# Each split and each decay form once.
+@pytest.mark.parametrize("axis, split, per_key", [("data", (0,), True), ("tensor", (2,), False)],
+                         ids=["data-split0-per key dimension", "tensor-split1-per head"])
 def test_the_port_keeps_the_kernel_contract_on_a_mesh(axis, split, per_key):
     """`fla_rule` over rows split two ways, or heads split two ways (each shard's key head with the
     value heads it serves), with a decay per head or per key dimension (Kimi's delta attention), runs

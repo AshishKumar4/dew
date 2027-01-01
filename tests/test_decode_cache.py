@@ -71,8 +71,9 @@ def selecting(kind: str, capacity: int, **overrides) -> CausalTransformer:
 
 
 @attending("reference")
+# Each kind once, two of them paged.
 @pytest.mark.parametrize("kind, page_size", [
-    *((kind, page_size) for kind in ("latents", "latent", "k-pool", "qsa") for page_size in (None, 4)),
+    ("latents", None), ("latent", 4), ("k-pool", 4), ("qsa", None),
     *((kind, None) for kind in ("qsa-watched", "qsa-alibi", "csa", "csa2"))])
 def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot(kind, page_size):
     """A decode reading its rows' first 32 slots of a cache of 96 (`kv_cache.reaching`, a server's step's

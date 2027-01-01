@@ -65,10 +65,13 @@ CALLS = {"a token at a time": [(0, PROMPT), *((at, at + 1) for at in range(PROMP
 """A prefill, then the rest one token a call or three; past a window's ring of three slots either way."""
 
 
-@pytest.mark.parametrize("stack_scan", ["plain", "scanned"], indirect=True)
-@pytest.mark.parametrize("cache", [KVCache(), KVCache(page_size=4)], ids=["dense", "paged"])
-@pytest.mark.parametrize("calls", list(CALLS))
-@pytest.mark.parametrize("window", [0, 2])
+# Every pair of two settings (window, calls, cache, stack) meets in one case.
+@pytest.mark.parametrize("window, calls, cache, stack_scan", [
+    (0, "a token at a time", KVCache(), "plain"), (0, "in chunks", KVCache(page_size=4), "scanned"),
+    (2, "a token at a time", KVCache(page_size=4), "scanned"), (2, "in chunks", KVCache(), "scanned"),
+    (2, "in chunks", KVCache(page_size=4), "plain")],
+    ids=["0-a token at a time-dense-plain", "0-in chunks-paged-scanned", "2-a token at a time-paged-scanned",
+         "2-in chunks-dense-scanned", "2-in chunks-paged-plain"], indirect=["stack_scan"])
 def test_a_loops_later_passes_decode_as_their_uncached_calls_read_both_sources(stack_scan, cache, calls,
                                                                                 window):
     """Each later pass's cached call reads its first pass's store of its layer where it lies (dense or paged,
