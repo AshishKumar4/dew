@@ -13,6 +13,7 @@ from blockwise_matrix import assert_bitwise_leaves
 from generation_support import INTERPRETS
 from reference_error import with_gradients
 
+from dew.nn.dense import nvfp4_amax
 from dew.nn.kernels import bits, formats, gemm, generation, projections
 from dew.nn.kernels._gemm import quantized
 from dew.nn.kernels._gemm.hooks import ColumnLocal
@@ -39,7 +40,7 @@ def _operands(seed: int, rows: int, gated: bool):
 def _scales(x):
     """Delayed tensor scales a step's histories hold, not the step's own: the rows' at twice their largest
     magnitude, the hidden activation's at a scale that clips its largest blocks (delayed scaling's)."""
-    return (bits.nvfp4_tensor_scale(2 * projections.nvfp4_amax(x)), jnp.float32(2.0 ** -9))
+    return (bits.nvfp4_tensor_scale(2 * nvfp4_amax(x)), jnp.float32(2.0 ** -9))
 
 
 def a_block_scaled_chain_is_its_projections_apart(recipe: str, gated: bool, *, interpret: bool) -> None:

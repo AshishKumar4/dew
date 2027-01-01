@@ -168,7 +168,7 @@ def nvfp4_tensor_scale(largest: jax.Array, quotient=None) -> jax.Array:
     forms (`correctly_rounded_divide`: one scalar's division, free, and the reference's IEEE scale, which a
     backend's division by a constant, XLA's product with its rounded reciprocal, misses by an ulp) or
     `quotient`'s (a float64 truth's, `nvfp4_quotient`). A delayed-scaling recipe's scale of the largest
-    magnitude its amax history holds (`dew.nn.kernels.projections.delayed_tensor_scale`, row 12721)."""
+    magnitude its amax history holds (`dew.nn.dense.delayed_tensor_scale`, row 12721)."""
     quotient = correctly_rounded_divide if quotient is None else quotient
     least_normal = np.float32(np.finfo(np.float32).tiny)
     over = quotient(largest, np.float32(E2M1_MAX * E4M3_MAX))

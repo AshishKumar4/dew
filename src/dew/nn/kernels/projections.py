@@ -301,9 +301,10 @@ def recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: j
     trains in no recipe or the recipe does not take the projection: its role keeps the run's dtypes (a
     router's, a head's) or its widths hold no whole blocks of the recipe's, each such projection's route
     reported with the reason. `tensor_scale`, the rows' NVFP4 tensor scale under the run's delayed scaling
-    (`LowPrecision.tensor_scaling`, `delayed_tensor_scale` of the run's amax history), which it requires and
-    no other recipe takes (row 12721). `weight_scale`, the matrix's NVFP4 tensor scale in place of its own,
-    where it is columns of a matrix the recipe scales whole (`kept_columns`); no other recipe takes one.
+    (`LowPrecision.tensor_scaling`, `dense.delayed_tensor_scale` of the run's amax history), which it
+    requires and no other recipe takes (row 12721). `weight_scale`, the matrix's NVFP4 tensor scale in place
+    of its own, where it is columns of a matrix the recipe scales whole (`kept_columns`); no other recipe
+    takes one.
     `rounded_to`, the dtype the matrix's values are taken in (a wider master's compute values,
     `precision.rounded_operand`'s, its gradient the master's dtype): rounded as MXFP8's quantization reads
     them, no copy of them made; every other recipe's quantization reads them rounded first."""
@@ -1700,30 +1701,6 @@ def _nvfp4_value(*args):
     return _nvfp4_forward(*args)[0]
 
 
-@whole_first
-def nvfp4_amax(x: jax.Array) -> jax.Array:
-    """`x`'s largest finite magnitude in fp32 (0 for none: an empty `x`, or one all NaN or infinite), no
-    gradient through it: the value a delayed-scaling NVFP4 run records in its amax history for the
-    projection `x` is the rows of (row 12721), the max over devices its state's to take."""
-    return jax.lax.stop_gradient(_finite_largest(jnp.abs(x.astype(jnp.float32))))
-
-
-@whole_first
-def delayed_tensor_scale(history: jax.Array) -> jax.Array:
-    """The NVFP4 tensor scale of an amax `history` (its last steps' largest magnitudes): the scale of their
-    largest finite one (`bits.nvfp4_tensor_scale`, 1 for none), as Transformer Engine's delayed scaling
-    takes it (row 12721): an empty history, or a step's NaN or infinite record, leaves the scale the other
-    steps' rather than infinite or reset to 1."""
-    from dew.nn.kernels import bits
-
-    return bits.nvfp4_tensor_scale(_finite_largest(jnp.asarray(history, jnp.float32)))
-
-
-def _finite_largest(values: jax.Array) -> jax.Array:
-    """The largest of `values`' finite entries and 0: an amax's reduction, defined on none."""
-    return jnp.max(jnp.where(jnp.isfinite(values), values, jnp.float32(0)), initial=jnp.float32(0))
-
-
 class Recipe(NamedTuple):
     """A low-precision recipe's projection (`recipe_projection`): `projection(x, w, group_blocks, out_dtype=)`
     over whole 128-row blocks (accepting `dense=True` where the caller proves every row belongs to one
@@ -1918,6 +1895,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
     `columns` selects a packed projection's columns after the full matrix is placed and gathered.
     Only a matrix product takes it. The bias already has those columns, and the recipe is asked once
     for that selection (`dew.nn.dense.column_product`)."""
+    from dew.nn.numerics import recipe_role
+
     def product(lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None, bias=None,
                 tensor_scale=None, widened=None, master=None, **kwargs):
         given = (lhs, rhs)
@@ -1962,22 +1941,25 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         read = {} if master is None else {"rounded_to": rhs.dtype}
         if columns is None and (taken := recipe(rhs if master is None else master, **read)) is not None:
             return added(taken)
+        # The master the recipe may read of the kept columns, carried beside its kernel where a recipe runs.
+        carried = None if columns is None or recipe_role() is None else master
         if (plain and (path is not None or not jax.sharding.get_abstract_mesh().auto_axes)
                 and (shards := mapped_shards(lhs, (rhs,), (path,), out_dtype, precision)) is not None):
-            def local(lhs, rhs, tensor_scale, side):
+            def local(lhs, rhs, tensor_scale, side, carried):
                 if side is not None:
                     hook = _column_hook(side, out_dtype, rounded_once=False)
                     hook = _supported_bias(lhs, rhs, hook, out_dtype, precision)
                     if hook is not None:
                         return _launched(lhs, rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
                 out = product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
-                              tensor_scale=tensor_scale)
+                              tensor_scale=tensor_scale, master=carried)
                 return out if side is None else biased(out, side)
 
             def mapped(lhs, rhs, side=None):
                 split, gathered = shards
-                return on_shards(local, split, (lhs, rhs, tensor_scale, side), whole=(2, 3),
-                                 gathered=gathered)
+                beside = {} if carried is None else {4: gathered[1]}
+                return on_shards(local, split, (lhs, rhs, tensor_scale, side, carried), whole=(2, 3),
+                                 gathered={**gathered, **beside})
 
             if (columns is None and bias is not None and bias.dtype == out_dtype
                     and _column_bias(bias, rhs.shape[1]) and explicit_spec(bias) is None):
@@ -1985,11 +1967,14 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             return added(mapped(lhs, rhs))
         if plain and path is not None:
             (rhs,) = held_whole(lhs, (rhs,), (path,))
+            if carried is not None:
+                (carried,) = held_whole(lhs, (carried,), (path,))
         if columns is not None:
             # Placed and gathered whole above, the columns the product keeps taken now, the recipe's scales of
-            # the whole matrix beside them (`kept_columns`).
+            # the whole matrix beside them (`kept_columns`), a carried master's columns at `rhs`'s dtype.
             rhs, whole = kept_columns(rhs, columns)
-            if (taken := recipe(rhs, **whole)) is not None:
+            read = {} if carried is None else {"rounded_to": rhs.dtype}
+            if (taken := recipe(rhs if carried is None else columns(carried), **whole, **read)) is not None:
                 return added(taken)
         if plain and rhs.size != 0:  # no launch takes no columns
             rows_shape = jax.ShapeDtypeStruct((math.prod(lhs.shape[:-1]), lhs.shape[-1]), lhs.dtype)
@@ -1999,18 +1984,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         elif (grouped and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision,
                                                    path=path)) is not None):
             return added(out)
-        # The kernel's gradient placed where the layout places the kernel (`shard_placement`), the bias's as
-        # formed: the whole kernel's product alone, the layout's placement read at its stored shape; a kernel
-        # held whole for the backward (`held_whole`) leaves as its constraint's transpose leaves it, and kept
-        # columns (`kept_columns`, a packed layer's members apart) as formed.
-        placeable = plain and path is not None and columns is None and not keeps_gathered()
-        placement = shard_placement(lhs, (rhs,), (path,)) if placeable else None
-        kernel = None if placement is None else placement[1][1]
-        # A gathered parameter's gradient is already typed unreduced. Its primal's reduced
-        # placement would force a sum before the gather's transpose.
-        placed = () if kernel is None or kernel.reduced else (kernel, *(() if bias is None else (None,)))
-        return _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, placed,
-                                 **kwargs)(lhs, (rhs,) if bias is None else (rhs, bias))
+        return _in_layer_product(xla, lhs, rhs, bias, dimension_numbers, precision, preferred_element_type,
+                                 path if plain and columns is None else None, **kwargs)
 
     return product
 
@@ -2085,16 +2060,23 @@ def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision, *, path:
                            bias_fn=bias_fn)
 
 
-def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
-                      placed: tuple[jax.sharding.PartitionSpec | None, ...] = (), **kwargs):
+def _in_layer_product(xla, lhs, rhs, bias, dimension_numbers, precision, preferred_element_type,
+                      path: tuple | None, **kwargs) -> jax.Array:
     """A projection's product no launch takes, XLA's own (`xla`, any of its forms: a batched one's, DeepSeek
-    V4's grouped `o_a_proj`), of its rows and its parameters, its kernel and its bias where it has one
-    (added as `precision.biased` adds it, a span the algebra keeps as that one is), through the rule
-    as the template's is (`derivatives.bind`'s launch arm, bound here with its placements,
-    `Realization.placed`): the input's cotangent returned only with the parameters' gradients formed, one
-    barrier for both, each gradient formed where `placed` places its parameter (the kernel where the layout
-    places it, `shard_placement`), so the partitioner reduce-scatters it there as a map's gather's
-    transpose does (`on_shards`), never summing it whole on every device first (row 15877)."""
+    V4's grouped `o_a_proj`), of its rows `lhs` and its parameters, its kernel `rhs` and its `bias` where it
+    has one (added as `precision.biased` adds it, a span the algebra keeps as that one is), through the rule
+    as a launch's is (`derivatives.bind`'s launch arm, bound here with its placements, `Realization.placed`):
+    the input's cotangent returned only with the parameters' gradients formed, one barrier for both, the
+    kernel's formed where the layout places the matrix product's kernel at its variables `path`
+    (`shard_placement`, read at its stored shape), so the partitioner reduce-scatters it there as a map's
+    gather's transpose does (`on_shards`), never summing it whole on every device first (row 15877); the
+    bias's, a kernel held whole for the backward (`held_whole`) and kept columns (`kept_columns`, a packed
+    layer's members apart, no `path`) as formed."""
+    placement = None if path is None or keeps_gathered() else shard_placement(lhs, (rhs,), (path,))
+    kernel = None if placement is None else placement[1][1]
+    # A gathered parameter's gradient is already typed unreduced. Its primal's reduced
+    # placement would force a sum before the gather's transpose.
+    placed = () if kernel is None or kernel.reduced else (kernel, *(() if bias is None else (None,)))
     extra = tuple(kwargs.items())
 
     def portable(lhs, parameters):
@@ -2103,8 +2085,9 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
                   preferred_element_type=preferred_element_type, **dict(extra))
         return marked(Protected(), biased_value)(out, *bias) if bias else out
 
-    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
-                Realization(portable, launch=True, placed=placed))
+    bound = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
+                 Realization(portable, launch=True, placed=placed))
+    return bound(lhs, (rhs,) if bias is None else (rhs, bias))
 
 
 def _covered_axes(mesh, split: jax.sharding.PartitionSpec) -> set[str]:

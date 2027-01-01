@@ -42,7 +42,15 @@ from dew.batch import Variables
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, spec_axes, spec_partitions
 from dew.nn import expert_low_rank
 from dew.nn.copies import WideCopy, read_narrow
-from dew.nn.dense import Dense, amax_history, captures_any_method, noted_amax, packed_matrix
+from dew.nn.dense import (
+    Dense,
+    amax_history,
+    captures_any_method,
+    delayed_tensor_scale,
+    noted_amax,
+    nvfp4_amax,
+    packed_matrix,
+)
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.expert_low_rank import LowRank
@@ -1339,10 +1347,10 @@ def admitted_amax(x: jax.Array | Gathered | formats.MxFp8, group_sizes: jax.Arra
     """The largest magnitude among `x`'s rows a recipe's grouped product quantizes
     (`projections.recipe_projection`): those `group_sizes` admits, the first `sum(group_sizes)` as
     computed in `compute` (a slot capacity dropped, past them, it never quantizes), finite
-    (`projections.nvfp4_amax`); its derivative none (row 12721)."""
+    (`dense.nvfp4_amax`); its derivative none (row 12721)."""
     rows = _whole_rows(x, compute)
     admitted = jnp.arange(rows.shape[0]) < jnp.sum(group_sizes)
-    return jax.lax.stop_gradient(projections.nvfp4_amax(jnp.where(admitted[:, None], rows, 0)))
+    return jax.lax.stop_gradient(nvfp4_amax(jnp.where(admitted[:, None], rows, 0)))
 
 
 def expert_dispatch[Parameters](
@@ -2176,7 +2184,7 @@ def delayed_scales(holders: Iterable) -> tuple[jax.Array, ...]:
     """The delayed-scaling NVFP4 tensor scale of each of `holders`' histories that holds one (`None` where
     none), outside every derivative (an expert projection's state, no parameter of it): what an expert
     dispatch hands its projections beside their kernels (`ExpertProjection`), each axes `()`."""
-    return tuple(jax.lax.stop_gradient(projections.delayed_tensor_scale(history.value))
+    return tuple(jax.lax.stop_gradient(delayed_tensor_scale(history.value))
                  for history in holders if history is not None)
 
 
