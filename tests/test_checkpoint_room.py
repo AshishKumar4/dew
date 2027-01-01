@@ -405,16 +405,16 @@ def test_a_full_disks_failed_deletion_past_a_commit_costs_no_step_the_run_keeps(
         tmp_path, monkeypatch, unread):
     """A run keeping every second step beside its newest, whose last save commits on a disk with room for no
     other and whose deletion of the step before it then fails for room, the committed step's directory read at
-    once or, `unread`, a stale handle the first time: the save has landed, and the step kept beside it stands
-    (it went to make room to write the committed step again)."""
+    once or, `unread`, a stale handle as what the save left is cleared and its commit looked for: the save has
+    landed, and the step kept beside it stands (it went to make room to write the committed step again)."""
     directory, keep = tmp_path / "run", Keep(latest=1, every=2, ranked=False)
     kept_run(directory, 3, keep=keep, checkpoint_every=1)
     assert named_steps(directory) == [2, 3]
-    listdir, stale = os.listdir, [directory / "5"] if unread else []
+    listdir, stale = os.listdir, [directory / "5"] * (2 if unread else 0)
     with undeletable(monkeypatch, directory / "3", errno.ENOSPC) as stood, monkeypatch.context() as patched:
         def read(path="."):
             if stood and not isinstance(path, int) and Path(os.fsdecode(path)) in stale:
-                stale.clear()
+                stale.pop()
                 raise OSError(errno.ESTALE, f"Stale file handle reading {path}")
             return listdir(path)
 
