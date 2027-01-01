@@ -115,11 +115,33 @@ module_reads: dict = {}
 
 
 def taken(code, offset, value, *rest) -> None:
-    """sys.monitoring's PY_RETURN of `importlib.import_module` and CALL of code that takes modules by key
-    (`followed.by_key`): the checkout module it returned, or the call's first argument, taken as a value
-    (`followed.taken_module`), its owner's."""
-    if (item := followed.taken_module(rest[0] if rest else value, root)) is not None:
+    """sys.monitoring's CALL of code that takes modules by key (`followed.by_key`), and PY_RETURN of
+    `importlib.import_module`: the call's first argument, or the checkout module it returned, taken as a value
+    (`followed.taken_module`), its owner's. PY_RETURN of code whose imports were not all found as it started
+    (`read_modules`): its reads read again, the modules it imported found now."""
+    if rest or code is importlib.import_module.__code__:
+        if (item := followed.taken_module(rest[0] if rest else value, root)) is not None:
+            write(owner(), item)
+        return
+    found, _ = followed.module_reads(code, sys._getframe(1), root)
+    module_reads[code] = tuple(found)
+    for item in found:
         write(owner(), item)
+    sys.monitoring.set_local_events(TOOL, code, sys.monitoring.events.CALL if followed.by_key(code) else 0)
+
+
+def read_modules(code, frame) -> tuple[str, ...]:
+    """What `code`, starting in `frame`, reads of the checkout's modules (`followed.module_reads`), read off it
+    once: its calls watched where it takes modules by key, and its return where an import it makes was not found
+    as it started (`taken`)."""
+    if (reads := module_reads.get(code)) is None:
+        found, settled = followed.module_reads(code, frame, root)
+        reads = module_reads[code] = tuple(found)
+        events = (sys.monitoring.events.CALL if followed.by_key(code) else 0) | (
+            0 if settled else sys.monitoring.events.PY_RETURN)
+        if events:
+            sys.monitoring.set_local_events(TOOL, code, events)
+    return reads
 
 
 def started(code, offset):
@@ -140,7 +162,15 @@ def started(code, offset):
         return None
     name = code.co_filename
     if not followed.checkout(name, root):
-        return sys.monitoring.DISABLE
+        # Code outside the checkout (a `-c` program, a library's) that may read a checkout module by name is read
+        # as the checkout's is, at each start; any other is seen once.
+        frame = sys._getframe(1)
+        if not followed.may_read_modules(code, frame, root):
+            return sys.monitoring.DISABLE
+        reads = read_modules(code, frame)
+        for item in reads:
+            write(owner(), item)
+        return None if reads else sys.monitoring.DISABLE
     # A conftest's fixtures and hooks as any module's functions: each file's run that ran one keys it, so no
     # event of it is turned off after its first owner's (`followed.code_unit`); with the names of its module a
     # function reads (`followed.code_units`).
@@ -149,11 +179,7 @@ def started(code, offset):
     # What it reads of the checkout's modules (`followed.module_reads`), read off its code once, and of those it
     # is given each time.
     frame = sys._getframe(1)
-    if (reads := module_reads.get(code)) is None:
-        reads = module_reads[code] = followed.module_reads(code, frame, root)
-        if followed.by_key(code):
-            sys.monitoring.set_local_events(TOOL, code, sys.monitoring.events.CALL)
-    for item in (*reads, *followed.module_arguments(code, frame, root)):
+    for item in (*read_modules(code, frame), *followed.module_arguments(code, frame, root)):
         write(owner(), item)
     if code.co_name == "<module>":
         # Each module body sees every reader it calls, however many bodies called it before.
