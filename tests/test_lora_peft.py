@@ -656,12 +656,13 @@ def _mixture(layers: int, experts: int, width: int, hidden: int):
     return model, variables, layouts
 
 
-def test_an_adapter_training_an_expert_whole_serves_quantized_as_its_merge_served_quantized():
-    """An adapter training one expert's gate whole over a mixture, quantized for serving (Qwix's PTQ): the
-    layer's gate bank, stored quantized, takes the trained expert quantized by the bank's own recipe where
-    the layer reads it, each expert's matrix by its own columns, so the adapter serves what its merge served
-    quantized serves (row 21803: the trained rows were set into the bank's annotation as into an array, which
-    refused)."""
+@pytest.mark.parametrize("held", [lambda tree: tree, jax.device_get], ids=["on the device", "on the host"])
+def test_an_adapter_training_an_expert_whole_serves_quantized_as_its_merge_served_quantized(held):
+    """An adapter training one expert's gate whole over a mixture, quantized for serving (Qwix's PTQ) from the
+    device's arrays or the host's: the layer's gate bank, stored quantized, takes the trained expert quantized
+    by the bank's own recipe where the layer reads it, each expert's matrix by its own columns, so the adapter
+    serves what its merge served quantized serves (row 21803: the trained rows were set into the bank's
+    annotation as into an array, which refused; row 21834: into the host's codes, which hold no `.at`)."""
     from dew.quantization import Quantization, quantize_for_serving
 
     model, variables, layouts = _mixture(1, 4, 64, 128)
@@ -673,7 +674,7 @@ def test_an_adapter_training_an_expert_whole_serves_quantized_as_its_merge_serve
         _kept_moved(adapter.variables["params"]))}
     tokens = jnp.asarray(np.random.default_rng(21803).integers(0, 64, (2, 6)), jnp.int32)
     spec = Quantization(weight_only=True)
-    served = {"adapted": quantize_for_serving(adapter.model, trained, spec, tokens),
+    served = {"adapted": quantize_for_serving(adapter.model, held(trained), spec, tokens),
               "merged": quantize_for_serving(model, adapter.merge(trained), spec, tokens),
               "base": quantize_for_serving(model, variables, spec, tokens)}
     logits = {name: np.asarray(jnp.asarray(made.apply(tree, tokens), jnp.float32))
