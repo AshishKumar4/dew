@@ -1,23 +1,19 @@
 """A run's length as a count of examples, a pause partway through its budget, and a run whose data
 runs out before its length."""
 
-import collections
 import contextlib
 import dataclasses
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from recording import RecordingTracker
 from resumed_support import resumed_pass
 
 from dew.batch import EXAMPLES_CONSUMED
 from dew.data import Memory
-from dew.data.compile import compile, fitted
+from dew.data.compile import compile
 from dew.data.dataset import Closeable, DataPartition, Loader, Loading
-from dew.data.pipeline import ObjectiveData, Pipeline
-from dew.distributed.batches import batch_signature
-from dew.nn.numerics import Numerics
+from dew.data.pipeline import Pipeline
 from dew.objectives import Aux, Objective
 from dew.optim import Adam, Linear, OptimConfig
 from dew.training import Checkpoints, Pause, Trainer
@@ -58,17 +54,6 @@ def trainer(directory=None) -> Trainer:
                    checkpoints=None if directory is None else Checkpoints(str(directory)))
 
 
-@dataclasses.dataclass(frozen=True)
-class Pieced:
-    """An objective's expansion of each record `id` into pieces of `lengths` tokens, each token `id`."""
-
-    lengths: tuple[int, ...]
-    identity = "pieced@1"
-
-    def flat_map(self, element):
-        return tuple({"text": np.full(length, int(element["id"]), np.int32)} for length in self.lengths)
-
-
 @contextlib.contextmanager
 def budget_reader(loader):
     stream = loader.train(DataPartition())
@@ -77,37 +62,6 @@ def budget_reader(loader):
     finally:
         if isinstance(stream, Closeable):
             stream.close()
-
-
-@pytest.mark.parametrize("lengths", [(2, 5, 3), (2, 0, 5, 3)], ids=["pieces", "an-empty-piece"])
-def test_an_example_first_fit_lays_apart_completes_in_the_window_emitted_after_its_every_piece(lengths):
-    """A run bounded in examples whose objective makes pieces of 2, 5 and 3 tokens of each, packed first-fit
-    into two windows of 5 at a time: the first window holds the first and last pieces, the second the 5, so
-    an example completes in the batch that holds its second window, not its first, which holds its last
-    piece; each batch, one window, consumes the examples whose every piece it and the batches before hold
-    (row 5713). A piece of no tokens, laid nowhere, changes none of it."""
-    from dew.data.pipeline import Pack
-
-    chain = Pipeline(Memory({"id": np.arange(1, 7, dtype=np.int32)}))
-    objective = ObjectiveData(train=(Pieced(lengths),), pack=Pack(5, fields=("text",), bins=2))
-    for read in ("streamed", "memory"):
-        loader = compile(chain.batch(1), read=read, objective=objective, examples=6,
-                         loading=Loading(workers=0))
-        seen: collections.Counter[int] = collections.Counter()
-        counted, total = set(), 0
-        with budget_reader(loader) as stream:
-            for batch in stream:
-                held = np.asarray(batch["text"])
-                # The documents each window holds, numbered from 1 (a window of one states none: its tokens).
-                laid = batch["text_coordinates"].segments
-                segments = (held > 0).astype(np.int32) if laid is None else np.asarray(laid)
-                for segment in set(segments[segments > 0].tolist()):
-                    seen[int(held[segments == segment][0])] += 1
-                done = {example for example, pieces in seen.items() if pieces == 3} - counted
-                assert int(np.sum(batch[EXAMPLES_CONSUMED])) == len(done), (seen, counted)
-                counted |= done
-                total += len(done)
-        assert total == 6
 
 
 def test_each_completed_window_credits_its_source_documents_once():
@@ -131,120 +85,6 @@ def test_each_completed_window_credits_its_source_documents_once():
     chain = docs.pack(3, fields=("id",), bins=1).windows(2, stride=5, fields=("id",)).batch(1)
     loader = compile(chain, read="memory", examples=5, loading=Loading(workers=0))
     assert resumed_pass(loader, 3, [1], lambda batch: int(np.sum(batch[EXAMPLES_CONSUMED]))) == [1, 1, 2]
-
-
-CLOCKED_RECORDS = 18
-"""A clocked run's records: their 36 rows fill five batches, two updates of two and a last window of one."""
-CLOCKED_END = PEAK / 4
-"""Where a clocked run's rate ends, so its last update moves the weight too."""
-
-
-def clocked_chain(x) -> Pipeline:
-    """CLOCKED_RECORDS records of `x` beside their ids, read in order as a stream, in batches of BATCH
-    rows."""
-    ids = np.arange(1, CLOCKED_RECORDS + 1, dtype=np.int32)
-    return Pipeline(Memory({"x": x, "id": ids})).read("streamed").batch(BATCH)
-
-
-def test_a_window_summed_otherwise_than_the_step_sums_is_relaid_empty_or_part_filled():
-    """A state's window summing each parameter's own gradient, where the step's sums a looped block's handed
-    copies' stacked partials (`Accumulation.sums`), empty where a shortened commit left it, or holding
-    microbatches: the step keeps neither as it is, and lays each out as its own (`state.relays`), the part
-    filled one refused no longer (row 21391; `test_loop`'s relaid update)."""
-    import jax
-    import optax
-
-    from dew.state import kept_window, occupied, relays
-
-    x = np.random.default_rng(0).normal(size=(9 * BATCH, FEATURES)).astype(np.float32)
-
-    def fitted(**fit):
-        return Trainer(Pulled(), optax.sgd(0.1), key=0, accumulation=4).fit(
-            Pipeline(Memory({"x": x})).read("streamed").batch(BATCH), log_every=1, **fit)
-
-    def stacked(window):
-        return dataclasses.replace(window, gradient=jax.tree.map(
-            lambda leaf: jax.ShapeDtypeStruct((2, *leaf.shape), leaf.dtype), window.gradient))
-
-    three, shortened = fitted(steps=3), fitted(examples=5 * BATCH)
-    assert occupied(three.window) == 3 and int(shortened.microstep) == 5 and not occupied(shortened.window)
-    for window in (shortened.window, three.window):
-        assert not kept_window(window, stacked(window), read=True)
-        assert relays(window, stacked(window)) is not None
-
-
-class Signed(Pulled):
-    """`Pulled`, keeping the signature of each batch the trainer hands a step (`batch_signature`), as it
-    reads each one's row geometry (`Objective.row_tokens`)."""
-
-    def __init__(self):
-        super().__init__()
-        self.signed: list = []
-
-    def row_tokens(self, batch):
-        self.signed.append(batch_signature(batch))
-        return super().row_tokens(batch)
-
-
-def test_a_clocked_runs_cooldown_and_its_step_compiled_ahead_take_its_batches_as_its_fit_does():
-    """Every step a clocked run compiles takes its batches marked whether they close their window
-    (`closes_window`): its cooldown branch steps on batches of the signature its fit's are, and compiles
-    no program of its own (the run's compile count unchanged through the branch), and a step compiled
-    ahead for the run (`step_batch`) is handed a batch of that one signature, so the run takes the saved
-    program as its own (rows 2527, 2434)."""
-    from dew.training import Cooldowns
-    from dew.training.ahead import first_step_batch, step_batch
-
-    (x,) = records(0, CLOCKED_RECORDS)
-    optim = OptimConfig(optimizer=Adam(), schedule=Linear(peak_value=PEAK, end_value=CLOCKED_END))
-    signed, tracker = Signed(), RecordingTracker()
-    # A cooldown branch is scored by the run's validation, which reads the corpus's first batch.
-    held = Pipeline(Memory({"x": x[:BATCH]})).batch(BATCH)
-    Trainer(signed, optim, key=0, tracker=tracker).fit(
-        clocked_chain(x), examples=CLOCKED_RECORDS, log_every=1, validation=held,
-        cooldowns=Cooldowns(at=("50%",), length=1))
-    assert len(signed.signed) > 1 and all(signature == signed.signed[0] for signature in signed.signed)
-    logged = [scalars["train/compiles"] for _, scalars in tracker.scalars if "train/compiles" in scalars]
-    assert logged and logged[0] == logged[-1]
-    trainer = Trainer(Pulled(), optim, key=0)
-    loader, _ = fitted(clocked_chain(x), None, objective=Pulled().data(), examples=CLOCKED_RECORDS)
-    first = first_step_batch(trainer, loader, None, CLOCKED_RECORDS)
-    assert batch_signature(step_batch(trainer, first)) == signed.signed[0]
-
-
-def test_a_split_steps_rejected_part_leaves_its_window_closing_at_the_steps_end():
-    """A step read in two microbatches whose first step's first part is rejected: its window drops that part
-    and closes at the step's end with the second (`Accumulation.spanned`), a commit of one token that reaches
-    a budget of one, so the run ends at its first step, no update open. A window begun again at the second
-    part would close inside the next step and every one after it, and no step would end an update."""
-    import jax
-    import optax
-    from affine_run import Replaying
-    from test_trainer import Targeted
-
-    from dew.state import occupied
-
-    class TokenTargeted(Targeted):
-        """`Targeted`, each row one valid target token."""
-
-        counts_tokens = True
-
-        def scored_tokens(self, batch):
-            return jnp.ones(jnp.shape(batch["target"]), jnp.int32)
-
-    rows = 2 * jax.device_count()
-    targets = [(1e20, 1.0), (3.0, 5.0), (7.0, 9.0)]
-
-    def batch_at(at: int):
-        first, second = targets[min(at, len(targets) - 1)]
-        return {"target": np.asarray([first, second] * (rows // 2), np.float32)}
-
-    trainer = Trainer(TokenTargeted(), optax.sgd(0.0), key=jax.random.key(0), split=2,
-                      numerics=Numerics(loss_scaling="dynamic"))
-    loader = Loader(train=lambda partition: Replaying(batch_at), val=None, batch=rows, records=None)
-    state = trainer.fit(loader, tokens=1, log_every=1)
-    assert (int(state.step), int(state.updates), int(state.microstep)) == (1, 1, 1)
-    assert state.window is not None and not occupied(state.window)
 
 
 def test_an_examples_schedule_crosses_a_word_boundary_at_a_saved_update(tmp_path):

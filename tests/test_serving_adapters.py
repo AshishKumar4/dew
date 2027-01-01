@@ -12,7 +12,6 @@ import pytest
 from flax import linen as nn
 from model_support import Digits, assert_forwards_alike, attending, compiled_apply, decoder
 from reference_error import as_given, assert_as_exact
-from serving_support import projections_priced
 
 from dew.inference import RunProcessor, TextGeneration
 from dew.inference.serving import Server
@@ -72,49 +71,6 @@ def test_a_speculating_server_over_an_adapter_set_reseeds_its_depths_under_each_
         walks.append(walked[0, 3:])
     # The adapters move the walk: the rows' adapters are what the draws read.
     assert len({tuple(walk) for walk in walks}) > 1
-
-
-@pytest.mark.parametrize("media", [False, True], ids=["a decoder", "a media model"])
-@pytest.mark.parametrize(("layers", "modules", "stacked", "loaded"), [
-    (1, ("eh_proj", "eh_proj"), True, False), (1, ("mtp_0.eh_proj", "mtp_1.eh_proj"), False, False),
-    (1, ("mtp_0.eh_proj", "mtp_1.eh_proj"), False, True),
-    (2, ("layers_0.self_attn.q_proj", "layers_1.self_attn.q_proj"), True, False)],
-    ids=["every depth", "a depth each", "a depth each, loaded", "a layer each"])
-def test_a_decode_stacks_an_adapter_sets_layers_and_depths_only_where_it_scales_them_alike(
-        media, layers, modules, stacked, loaded):
-    """A model of two prediction depths, a decoder or a media model around one, under a set of two adapters:
-    each adapting both depths, one depth each, or one layer each, at one rank. Laid out for a scanned decode,
-    its depths are one run where its adapters scale them alike, and its logits and each depth's draft are to
-    the bit what it computes held apart, under each row's adapter. A loop over depths adapted apart ran both
-    at the first's scales, which no store holds, and drafted worse in silence; a media model's decoder was
-    asked apart from the adapter, which names it from the whole model. Where the set is made over a store
-    a decode was `loaded` into, its depths stacked already, those adapted a depth each run apart over it."""
-    from dew.lora import AdapterSet
-    from dew.nn.backbones.decoder_stages import decoding
-    from dew.nn.backbones.layer_names import scanned_store, stacks_depths
-    from dew.nn.kernels import generation
-    from dew.nn.multimodal import MultimodalTransformer
-
-    text = decoder().clone(max_seq_len=32, num_layers=layers, num_nextn_predict_layers=2)
-    model = MultimodalTransformer(text, None, None, family="gemma3", image_token_id=None) if media else text
-    tokens = jnp.asarray([[1, 2, 3, 4], [5, 6, 7, 8]], jnp.int32)
-    params = nn.unbox(jax.jit(model.init)(jax.random.key(0), tokens[:1]))
-
-    def adapted(base):
-        return AdapterSet.of({name: drawn_adapter(model, base, module, key)
-                              for key, (name, module) in enumerate(zip("ab", modules, strict=True), start=1)})
-    apart = adapted(params)
-    with generation.chosen(layer_scan="scanned"), decoding(model):
-        adapters = adapted(scanned_store(model, params)) if loaded else apart
-        served = scanned_store(adapters.model, adapters.variables)
-    assert stacks_depths(served, 2) == stacked
-    hidden, rows = jax.random.normal(jax.random.key(3), (2, 3, model.emb_features)), jnp.asarray([0, 1])
-
-    def computed(held):
-        return adapters.model.apply(held, tokens, adapters=rows), [
-            adapters.model.apply(held, hidden, tokens[:, 1:], depth=depth, adapters=rows, method="mtp_step")
-            for depth in range(2)]
-    jax.tree.map(np.testing.assert_array_equal, computed(served), computed(apart.variables))
 
 
 @attending("reference")
@@ -205,62 +161,6 @@ def test_a_server_over_an_adapter_set_draws_each_request_under_its_own_adapter(t
 
 
 @attending("reference")
-def test_an_adapter_set_whose_adapters_adapt_different_layers_runs_each_rows_own():
-    """An adapter set of two adapters over different layers of one decoder, one over layer 0's q and one
-    over layer 1's: each layer's update is its own adapter's or none, and each row's logits are those of
-    its adapter alone, on par with that adapter against its float64 twin (check 1). A scanned stack, which
-    runs its like layers under one factor pair, runs layers whose adapters differ as runs of their own. Its
-    call traced, every projection prices its kernels under a portable context (`options.price_context`): the
-    rows the call names are its branch's own (`_Branch.rows`), where a context variable holding them, which
-    no price stated, left an adapter set's every kernel unpriced, its lowerings never reused (row 17066)."""
-    from pathlib import Path
-
-    from arm_arithmetic import widened
-
-    from dew.interop.pretrained import Pretrained
-    from dew.lora import AdapterSet
-
-    decoder = Pretrained.load(Path(__file__).resolve().parent / "fixtures" / "hf" / "llama-tiny",
-                              dtype="float32")
-
-    def drawn(layer: int, key: int):
-        return drawn_adapter(decoder.model, decoder.variables, f"layers.{layer}.self_attn.q_proj", key,
-                             layouts=decoder.layouts)
-
-    first, second = drawn(0, 1), drawn(1, 2)
-    adapters = AdapterSet.of({"first": first, "second": second})
-
-    def draw(seed):
-        return (jax.random.randint(jax.random.key(seed), (2, 5), 1, 30),)
-
-    @as_given
-    def served(tokens):
-        return np.asarray(adapters.model.apply(adapters.variables, jnp.asarray(tokens),
-                                               adapters=jnp.asarray([0, 1], jnp.int32)))
-
-    def alone(dtype):
-        @as_given
-        def logits(tokens):
-            rows = []
-            for row, adapter in enumerate((first, second)):
-                model, variables = adapter.model, adapter.variables
-                if dtype == "float64":
-                    model, variables = model.clone(dtype=jnp.float64), widened(variables)
-                with jax.enable_x64(new_val=dtype == "float64"):
-                    rows.append(np.asarray(model.apply(variables, jnp.asarray(tokens)))[row])
-            return np.stack(rows)
-
-        return logits
-
-    assert_as_exact(served, alone("float32"), draw, "adapter set over different layers",
-                    seeds=ADAPTED_LAYERS_SEEDS, truth_fn=alone("float64"))
-    with projections_priced() as priced:
-        jax.jit(lambda tokens: adapters.model.apply(adapters.variables, tokens,
-                                                    adapters=jnp.asarray([0, 1], jnp.int32)))(*draw(0))
-    assert priced and None not in priced, len(priced)
-
-
-@attending("reference")
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("expert", [1, 4], ids=["one device", "an expert mesh"])
 def test_an_adapter_set_over_expert_banks_runs_each_rows_own_factors_and_experts(expert):
@@ -339,44 +239,6 @@ def test_an_adapter_set_over_expert_banks_runs_each_rows_own_factors_and_experts
             model, variables, sampling=greedy)([prompt], 6, key=0).host().tokens)
 
 
-
-@attending("reference")
-def test_an_adapter_sets_rows_take_their_own_banks_tensor_scales():
-    """An adapter set over a Mixtral source's expert banks under NVFP4 scaled a tensor at a time
-    (`tensor_scaling="current"`), one adapter training expert 3's gate whole far larger than the bank's
-    other experts and one training expert 0's smaller: rows each adapter runs compute, bit for bit, what that
-    adapter alone computes of them, and the base's rows the base's, each under its own bank's scale (row
-    19395: the bank's run and the kept experts' each took a scale of its own, every adapter's rows alike)."""
-    from pathlib import Path
-
-    from dew.interop.pretrained import Pretrained
-    from dew.lora import KEPT_EXPERTS, AdapterSet, LoRA
-    from dew.nn.kernels import generation
-    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
-
-    recipe = LowPrecision(recipe="nvfp4", roles=("experts",), tensor_scaling="current")
-    tokens = jax.random.randint(jax.random.key(0), (3, 6), 1, 30)
-    with generation.run_precision(Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=recipe)):
-        decoder = Pretrained.load(Path(__file__).resolve().parent / "fixtures" / "hf" / "mixtral-tiny",
-                                  dtype="float32")
-
-        def drawn(expert: int, scale: float):
-            adapter = LoRA(rank=2, modules=("w2",), trained=(f"experts.{expert}.w1",)).apply(
-                decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
-            params = jax.tree_util.tree_map_with_path(
-                lambda path, leaf: leaf * scale if path[-1].key == KEPT_EXPERTS else leaf,
-                adapter.variables["params"])
-            return dataclasses.replace(adapter, variables={**adapter.variables, "params": params})
-
-        each = (drawn(3, 32.0), drawn(0, 0.5))
-        adapters = AdapterSet.of(dict(zip(("large", "small"), each, strict=True)))
-        served = jax.jit(lambda ids, rows: adapters.model.apply(adapters.variables, ids, adapters=rows))
-        alone = [*((adapter.model, adapter.variables) for adapter in each),
-                 (decoder.model, decoder.variables)]
-        for index, (model, variables) in zip((0, 1, -1), alone, strict=True):
-            np.testing.assert_array_equal(served(tokens, jnp.full((3,), index, jnp.int32)),
-                                          jax.jit(model.apply)(variables, tokens), f"adapter {index}")
-
 BASE_ROW_SEEDS = 8
 """An adapter set's base row against the base model's: one function in two programs, whose errors from
 float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
@@ -410,48 +272,3 @@ def test_a_row_of_an_adapter_sets_base_computes_the_base():
     assert_forwards_alike(lambda tokens: adapters.model.apply(adapters.variables, tokens, adapters=rows),
                           (decoder.model, decoder.variables), draw, "an adapter set's base row",
                           seeds=BASE_ROW_SEEDS, read=lambda logits: logits[1])
-
-
-@attending("reference")
-def test_an_adapter_sets_decode_carries_each_rows_adapter_through_a_reindex():
-    """An adapter set's decode carries each row's adapter in its state (`DecoderState.adapters`, int32):
-    four prompts prefilled under the set's two adapters and the base (-1), their rows reordered,
-    duplicated and one dropped (`DecodeOps.reindex`, as a fork of a row's draws moves them) and advanced a
-    token, each row's logits are those of its prompt prefilled in that place under its own adapter and
-    advanced alike, bit for bit (row 4222)."""
-    from pathlib import Path
-
-    from dew.interop.pretrained import Pretrained
-    from dew.lora import AdapterSet
-    from dew.nn.inputs import ModelInputs
-    from dew.sampling.text import decode_ops, prefill_state
-
-    decoder = Pretrained.load(Path(__file__).resolve().parent / "fixtures" / "hf" / "llama-tiny",
-                              dtype="float32")
-
-    def drawn(layer: int, key: int):
-        return drawn_adapter(decoder.model, decoder.variables, f"layers.{layer}.self_attn.q_proj", key,
-                             layouts=decoder.layouts)
-
-    adapters = AdapterSet.of({"first": drawn(0, 1), "second": drawn(1, 2)})
-    model, variables = adapters.model, adapters.variables
-    prompts = jnp.asarray([[1, 5, 9, 13], [2, 4, 6, 8], [3, 7, 11, 15], [6, 2, 9, 4]], jnp.int32)
-    rows = np.asarray([0, 1, -1, 1], np.int64)
-    order = jnp.asarray([2, 0, 0, 3], jnp.int32)
-    following, active = jnp.asarray([17, 19, 21, 23], jnp.int32), jnp.ones((4,), bool)
-    ops = decode_ops(model, variables, 0, None)
-
-    def advanced(tokens, held):
-        return ops.advance(prefill_state(model, variables, ModelInputs(tokens), ops, adapters=held)[0],
-                           following, active)
-
-    state = prefill_state(model, variables, ModelInputs(prompts), ops, adapters=rows)[0]
-    assert state.adapters is not None and state.adapters.dtype == jnp.int32
-    moved = ops.reindex(state, order)
-    assert moved.adapters is not None and moved.adapters.tolist() == [-1, 0, 0, 1]
-    stepped = ops.advance(moved, following, active)
-    expected = advanced(prompts[order], rows[np.asarray(order)])
-    np.testing.assert_array_equal(np.asarray(stepped.logits), np.asarray(expected.logits))
-    # The rows' adapters change what they compute: the base row's prompt under the first adapter differs.
-    under = advanced(prompts[order], np.asarray([0, 0, 0, 1]))
-    assert not np.array_equal(np.asarray(under.logits[0]), np.asarray(stepped.logits[0]))

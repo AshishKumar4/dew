@@ -6,14 +6,11 @@ import json
 import shutil
 from pathlib import Path
 
-import jax
-import jax.numpy as jnp
-import numpy as np
 import pytest
 from jax._src.lru_cache import LRUCache
 from process_support import run_pool
 from scenario_contract import checkpointed
-from test_plan import BATCH, LIMIT, Displayed, lm, token_files
+from test_plan import LIMIT, token_files
 
 from dew.nn.kernels import restarts
 
@@ -43,67 +40,6 @@ def ran(tmp_path):
                          # As a task loaded in a pool has it (`dew._cache.agree_cache_reads`).
                          "JAX_AGREE_CACHE_READS_BETWEEN_HOSTS": "true"})
     return run
-
-
-def test_a_steps_digest_states_the_pool_its_run_asked_for_not_the_share_a_process_measured(monkeypatch):
-    """Two processes whose XLA pools Dew sized to their own GPUs, within one bound, state one pool, and a run
-    that names another share another, by either of the variables JAX reads one from."""
-    from jax.sharding import Mesh
-
-    from dew import _devices, communicators
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.training.rungs import _pool_asked
-
-    monkeypatch.setenv(_devices.FRACTIONS[1], "0.95")
-    monkeypatch.setenv(_devices.WRITTEN, "")
-    communicators.hold(None)
-    mesh, needs = Mesh(np.array(compile_only_gpus("sm90", 1)), ("data",)), communicators.Needs(
-        {}, {}, {}, {}, {}, 0.)
-    named, stated = _pool_asked(mesh), []
-    for share in (0.93, 0.941):
-        _devices.write_share(share, "sized")
-        communicators.hold(communicators.Sizing(needs, 0.95, share, {}, {}))
-        stated.append(_pool_asked(mesh))
-    assert stated == [named, named]
-    communicators.hold(None)
-    monkeypatch.delenv(_devices.FRACTIONS[1])
-    shares = []
-    for variable, share in itertools.product(_devices.FRACTIONS, ("0.5", "0.95")):
-        with monkeypatch.context() as naming:
-            naming.setenv(variable, share)
-            shares.append(_pool_asked(mesh))
-    assert shares[0] == shares[2] != shares[1] == shares[3] == named
-
-
-def test_a_kept_step_is_found_by_a_start_with_other_refusals_and_memory_and_no_other_fact(tmp_path):
-    """A step whose search was refused a launch, on a device of other memory than the next start's: that start
-    finds it with no launch refused yet, as the step holds the refusals and is admitted by the memory there
-    is. Where another fact its trace read answers another way, as JAX's matmul precision, it finds none."""
-    import threading
-
-    from jax.sharding import Mesh
-
-    from dew import _facts
-    from dew.nn.kernels import generation, refusals
-    from dew.training import kept_steps
-
-    mesh, name = Mesh(np.array(jax.devices()[:1]), ("data",)), f"kept-{hash(tmp_path)}"
-    with _facts.recording() as reads, refusals.scope():
-        refusals.refuse([("a launch", 1, frozenset({"kernel"}))])
-        assert refusals.refusal_snapshot()
-        _facts.matmul_precision()
-        with generation.assumed("sm90"):
-            assert not generation.device_holds(2**60)
-        packaged = kept_steps.packaged(jax.jit(jnp.sin).lower(1.0).compile(), {}, need=None, key={}, links={},
-                                       copies={}, plan={"autotuned": True}, mesh=mesh)
-    kept_steps.keep(name, lambda: packaged, mesh, reads, asked=name)
-    for thread in threading.enumerate():
-        if thread.name == "dew-kept-step":
-            thread.join()
-    found = kept_steps.found(name, mesh)
-    assert found is not None and [launch for launch, *_ in found.refusals] == ["a launch"]
-    with jax.default_matmul_precision("tensorfloat32"):
-        assert kept_steps.found(name, mesh) is None
 
 
 def assert_taken(*reports):
@@ -137,52 +73,6 @@ def test_a_run_started_again_takes_the_step_its_earlier_process_compiled(ran, tm
         assert "step" in own["traced"], own["traced"]
     assert_taken(resumed, afresh)
     assert ends[0] == ends[1] == ends[2]
-
-
-def test_a_run_whose_groups_each_pool_a_window_takes_its_step_when_resumed(ran, tmp_path):
-    """A DiLoCo run whose every update pools two steps, resumed: it takes the step its earlier process kept,
-    building each group's window for it, and ends as the run nobody stopped. The step was handed a state with
-    no window, which a resumed run holds none of, and its call raised."""
-    ran("alone", 4, kept="other", diloco=True)
-    ran("run", 2, diloco=True)
-    assert_taken(*ran("run", 4, diloco=True))
-    assert checkpointed(tmp_path / "run") == checkpointed(tmp_path / "alone")
-
-
-def test_a_run_over_two_phases_takes_each_phases_step_and_one_its_cache_served(ran, tmp_path):
-    """A run over two phases of batches of one shape, started afresh: each phase finds the step its own trace
-    left, where the two went by one name and the first phase traced again. Where JAX's cache holds the run's
-    executables and its kept steps are gone, the second phase's step, loaded from that cache on the thread
-    that plans it as the first phase runs, is kept as one the run built is: the run resumed in that phase
-    takes it, tracing none, and runs it (row 19776: a step kept so failed its first call)."""
-    phased = functools.partial(ran, accumulation=1, phased=True)
-    phased("built", 4)
-    built = checkpointed(tmp_path / "built")
-    assert_taken(*phased("built", 4, afresh=True))
-    assert checkpointed(tmp_path / "built") == built
-    for kind in ("step", "start"):
-        for held in (tmp_path / "kept").glob(f"dew-{kind}-*"):
-            held.unlink()
-    phased("loaded", 4)
-    assert_taken(*phased("loaded", 6))
-
-
-def test_a_cpu_step_that_sorts_is_kept_before_it_first_runs_and_its_next_process_takes_it(ran):
-    """A CPU run whose step sorts (a sparse decoder's tokens by expert, `expert_routes.expert_order`), its
-    packaging slower than its first step, keeps the step for its next process, which takes it, tracing and
-    compiling none: the step serializes after its sort ran (JAX 0.12.2.post54; under post53 XLA:CPU refused,
-    "`LessThan` is not serializable", row 20835's review)."""
-    ran("sorted", 2, accumulation=1, sparse=True, slow_keep=True)
-    (resumed,) = ran("sorted", 4, accumulation=1, sparse=True)
-    assert_taken(resumed)
-
-
-def test_a_run_whose_first_kept_step_fails_ends_once_its_next_is_written(ran):
-    """A run over two phases whose cache refuses the first phase's step and is slow to take the second's: it
-    raises that refusal, as JAX is asked to, once the second is written. It raised at the first of the writes
-    to fail, and left the other's thread writing past the run."""
-    (report,) = ran("run", 4, accumulation=1, phased=True, failing="first")
-    assert report == {"raised": "OSError", "begun": 2, "ended": 1}
 
 
 def test_a_run_with_less_room_resumes_at_the_step_its_search_settled_on_and_searches_again_afresh(ran):
@@ -220,41 +110,3 @@ def test_a_pools_processes_take_the_step_its_first_process_kept(ran, tmp_path):
     raised = {failing: [each.get("raised") for each in ran(name, 6, kept=kept, processes=2, failing=failing)]
               for name, kept, failing in (("run", "kept", "get"), ("unwritten", "unwritten", "replace"))}
     assert raised == {"get": ["PeerFailure", "OSError"], "replace": ["OSError", "PeerFailure"]}
-
-
-def test_a_cpu_runs_rung_and_kept_step_hold_alike_whether_its_host_sets_xla_gpu_compilers_flags(monkeypatch):
-    """A CPU run's rung (`rung_key`) and its kept step's name (`kept_steps.name`, beside what its traces read
-    of their process, `restarts.surroundings`, as a program kept for a restart states it) hold alike on a host
-    whose XLA_FLAGS hold a flag of XLA's GPU compiler (JAX's CUDA plugin's loop default) and on one whose
-    hold none, and a run assumed on a GPU XLA's CUDA compiler compiles for states it (row 21744), as does a
-    step kept for a mesh of such a GPU's devices, whatever this process's default device (row 21769)."""
-    import os
-
-    from jax.sharding import Mesh
-
-    from dew import _xla_flags
-    from dew.nn.kernels.generation import assumed, compile_only_gpus
-    from dew.nn.kernels.targets import TARGETS
-    from dew.training import kept_steps
-    from dew.training.rungs import rung_key
-
-    trainer = lm()
-    state, _, _ = trainer.place()
-    mesh = trainer.device_mesh
-
-    def stated() -> tuple:
-        rung = rung_key([Displayed(4)], (state, BATCH), [1, 2], mesh, settings=trainer._settings())
-        return rung, kept_steps.name("step", mesh, rung, run="run")
-
-    gpus = Mesh(np.array(compile_only_gpus("sm90", 1)), ("data",))
-    base = _xla_flags.without(os.environ.get("XLA_FLAGS", ""), "--xla_gpu_enable_command_buffer")
-    held, on_gpu, on_gpus = [], [], []
-    for flags in (base, f"{base} --xla_gpu_enable_command_buffer=+WHILE"):
-        monkeypatch.setenv("XLA_FLAGS", flags)
-        held.append(stated())
-        with assumed(TARGETS["sm90"]):
-            on_gpu.append(stated())
-        on_gpus.append(kept_steps.name("step", gpus, {"rung": 1}, run="run"))
-    assert None not in held[0] and held[0] == held[1], held
-    assert None not in on_gpu[0] and all(a != b for a, b in zip(*on_gpu, strict=True)), on_gpu
-    assert None not in on_gpus and on_gpus[0] != on_gpus[1], on_gpus

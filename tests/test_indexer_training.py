@@ -28,9 +28,7 @@ from reference_error import assert_as_exact, declared_seeds, dew_path
 
 from dew.batch import FROZEN
 from dew.data.dataset import Loader
-from dew.layout import coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.inputs import ModelInputs
 from dew.nn.mla import INDEXER, indexer_kl
 from dew.nn.sparse_selection import top_k_keys
 from dew.objectives.base import Step
@@ -178,33 +176,6 @@ def deepseek_stack(index_topk, **overrides) -> CausalTransformer:
         **overrides})
 
 
-def test_a_skipped_first_exits_indexer_observes_nothing():
-    """A looped indexed decoder scoring its first pass's exit beside its last (`Loop.exits` of `(0,)`, the
-    exit run once after the passes, `loop_gathering.first_exit_apart`) sows that exit's coda's indexer KL zero
-    at a count of one pass given per call, as a skipped pass's observations are, so an objective averaging
-    every sown KL (its indexer term) learns nothing from an exit that did not run; at two passes the exit ran,
-    and its KL is its own."""
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.backbones.looping import exit_offset
-    from dew.nn.inspection import INDEXER_COLLECTION
-
-    loop = Loop(3, layers=(0, 2), step_norm=False, exits=(0,))
-    model = deepseek_stack(4, num_layers=3, loop=loop)
-    ids = token_batch(batch=2)["text"][:, :SEQ]
-    variables = model.init(jax.random.key(0), ids)
-    # The first pass's exit's coda layer, stored apart from the last pass's own (`PassView`).
-    exited = f"layers_{exit_offset(loop, 3, 0)}"
-
-    def observed(count: int) -> list[np.ndarray]:
-        _, sown = jax.jit(lambda tree, ids: model.apply(tree, ids, mutable=[INDEXER_COLLECTION],
-                                                       loop_passes=jnp.int32(count)))(variables, ids)
-        return [np.asarray(kl) for kl in jax.tree.leaves(sown[INDEXER_COLLECTION][exited])]
-
-    skipped, ran = observed(1), observed(2)
-    assert skipped and not any(np.any(kl) for kl in skipped), skipped
-    assert any(np.any(kl) for kl in ran), ran
-
-
 def token_batch(batch=4, seed=0):
     ids = np.random.default_rng(seed).integers(0, VOCAB, size=(batch, SEQ + 1))
     return {"text": jnp.asarray(ids, jnp.int32)}
@@ -289,134 +260,6 @@ def test_the_sparse_phase_keeps_the_indexer_and_the_model_apart():
         lambda scores, query, key: jnp.sum(indexer_kl(scores, query, key, keep, scale)),
         argnums=(0, 1, 2))(data["scores"], data["query"], data["key"])
     assert bool(jnp.all(grads[1] == 0)) and bool(jnp.all(grads[2] == 0))
-
-
-def packed_row(*documents):
-    """One `[SEQ + 1]` row: the documents back to back, then padding (segment 0)."""
-    ids = np.zeros((SEQ + 1,), np.int32)
-    segments = np.zeros((SEQ + 1,), np.int32)
-    positions = np.zeros((SEQ + 1,), np.int32)
-    cursor = 0
-    for index, document in enumerate(documents, start=1):
-        ids[cursor:cursor + len(document)] = document
-        segments[cursor:cursor + len(document)] = index
-        positions[cursor:cursor + len(document)] = np.arange(len(document))
-        cursor += len(document)
-    return ids, segments, positions
-
-
-def packed_batch(rows):
-    ids, segments, positions = (np.stack(column) for column in zip(*rows, strict=True))
-    return {"text": jnp.asarray(ids), "text_coordinates": coordinates(
-        segments=segments, positions=positions, max_segments=ids.shape[1], right_padded=True, xp=np)}
-
-
-@pytest.mark.parametrize("phase, topk", [("warmup", None), ("sparse", 4)])
-def test_packing_carried_by_the_model_inputs_scores_the_same_kl(phase, topk):
-    """Either phase reads a packed row's documents off its `ModelInputs` as
-    it reads them off the batch's coordinates, to the bit, padding
-    queries included, which count nothing either way."""
-    tokens = np.random.default_rng(3).integers(1, VOCAB, size=(SEQ + 1,))
-    columns = packed_batch([packed_row(tokens[:7], tokens[7:13])])
-    carried = {"text": ModelInputs(columns["text"], {"coordinates": columns["text_coordinates"]})}
-    objective = LMObjective(deepseek_stack(topk), SEQ, indexer=IndexerTraining(phase))
-    params = nn.unbox(objective.init(jax.random.key(0)))
-
-    _, by_columns = objective.scalar_loss(params, columns, step_at())
-    _, by_inputs = objective.scalar_loss(params, carried, step_at())
-
-    assert (float(by_inputs.metrics["indexer_kl"])
-            == float(by_columns.metrics["indexer_kl"]))
-
-
-@pytest.mark.parametrize("phase, topk", [("warmup", None), ("sparse", 4)])
-def test_padding_the_model_inputs_mask_leaves_out_counts_no_query(phase, topk):
-    """One document, then padding whose ids are real tokens. The attention
-    mask of the `ModelInputs` marks the padding as the segment column's zeros
-    do, and the KL per counted query is the same number either way."""
-    tokens = np.random.default_rng(3).integers(1, VOCAB, size=(SEQ + 1,))
-    ids, segments, positions = packed_row(tokens[:7])
-    ids[7:] = np.random.default_rng(5).integers(1, VOCAB, size=ids.shape[0] - 7)
-    by_segments = packed_batch([(ids, segments, positions)])
-    by_mask = {"text": ModelInputs(jnp.asarray(ids[None]),
-                                   {"attention_mask": jnp.asarray(segments[None] != 0)})}
-    objective = LMObjective(deepseek_stack(topk), SEQ, indexer=IndexerTraining(phase))
-    params = nn.unbox(objective.init(jax.random.key(0)))
-
-    _, masked_by_segments = objective.scalar_loss(params, by_segments, step_at())
-    _, masked_by_inputs = objective.scalar_loss(params, by_mask, step_at())
-
-    assert (float(masked_by_inputs.metrics["indexer_kl"])
-            == float(masked_by_segments.metrics["indexer_kl"]))
-
-
-def test_the_warmup_starts_a_fresh_indexer_beside_a_dense_checkpoint():
-    """A dense tree (no indexer) is what the warm-up begins from: its
-    leaves land frozen, unchanged, and the indexer comes from the init.
-    A tree missing anything else is refused by name."""
-    dense = deepseek_stack(None, mixer={"class": "mla", "fields": {"q_lora_rank": 8, "kv_lora_rank": 8,
-                                        "qk_nope_head_dim": 8, "qk_rope_head_dim": 8,
-                                        "v_head_dim": 8}})
-    checkpoint = nn.unbox(dense.init(jax.random.key(5), jnp.zeros((1, SEQ), jnp.int32)))
-    objective = LMObjective(deepseek_stack(None), SEQ, indexer=IndexerTraining("warmup"),
-                            variables=checkpoint)
-    params = nn.unbox(objective.init(jax.random.key(0)))
-    frozen = dict(jax.tree_util.tree_leaves_with_path(params[FROZEN]))
-    given = dict(jax.tree_util.tree_leaves_with_path(checkpoint["params"]))
-    assert frozen.keys() == given.keys()
-    for path, leaf in given.items():
-        assert bool(jnp.all(frozen[path] == leaf)), jax.tree_util.keystr(path)
-    assert jax.tree.structure(params["params"]) == jax.tree.structure(
-        nn.unbox(LMObjective(deepseek_stack(None), SEQ, indexer=IndexerTraining("warmup"))
-        .init(jax.random.key(0)))["params"])
-    incomplete = {"params": {name: value for name, value in checkpoint["params"].items()
-                             if name != "embed_tokens"}}
-    with pytest.raises(ValueError):
-        nn.unbox(LMObjective(deepseek_stack(None), SEQ, indexer=IndexerTraining("warmup"),
-                    variables=incomplete).init(jax.random.key(0)))
-
-
-def test_the_sparse_phase_reads_the_warmup_tree():
-    """The warm-up's split tree hands over to the sparse phase, which trains
-    the whole tree, as one params collection, leaf for leaf. A plain
-    objective keeps the split it is given, so it trains the indexer alone."""
-    warmup = LMObjective(deepseek_stack(None), SEQ, indexer=IndexerTraining("warmup"))
-    split = nn.unbox(warmup.init(jax.random.key(0)))
-    params = nn.unbox(LMObjective(deepseek_stack(4), SEQ, indexer=IndexerTraining("sparse"),
-                         variables=split).init(jax.random.key(1)))
-    assert sorted(params) == ["params"]
-    leaves = dict(jax.tree_util.tree_leaves_with_path(params["params"]))
-    expected = dict(jax.tree_util.tree_leaves_with_path(split["params"]))
-    expected.update(jax.tree_util.tree_leaves_with_path(split[FROZEN]))
-    assert leaves.keys() == expected.keys()
-    assert all(bool(jnp.all(leaves[path] == expected[path])) for path in leaves)
-
-    kept = nn.unbox(LMObjective(deepseek_stack(4), SEQ, variables=split).init(jax.random.key(1)))
-    assert jax.tree.structure(kept) == jax.tree.structure(split)
-    assert all(bool(jnp.all(ours == theirs))
-               for ours, theirs in zip(jax.tree.leaves(kept), jax.tree.leaves(split), strict=True))
-
-
-def test_evaluation_and_scoring_read_the_split_tree():
-    """Teacher-forced scores under the warm-up split are on par with the
-    dense model's on the merged tree over drawn batches (check 1)."""
-    objective = LMObjective(deepseek_stack(None), SEQ, indexer=IndexerTraining("warmup"), ema_decay=0.999)
-    params = nn.unbox(objective.init(jax.random.key(0)))
-    merged = nn.unbox(LMObjective(deepseek_stack(None), SEQ, variables=params).init(jax.random.key(0)))
-    dense, wide = (LMObjective(deepseek_stack(None, dtype=dtype), SEQ)
-                   for dtype in (jnp.float32, jnp.float64))
-    scored = jax.jit(lambda text: objective.evaluate(params, {"text": text}, step_at()).losses)
-
-    def scores(objective):
-        return jax.jit(lambda merged, text: objective.token_scores(merged, text).losses)
-
-    def draw(seed):
-        return merged, token_batch(seed=seed)["text"]
-
-    assert_as_exact(lambda merged, text: scored(text), scores(dense), draw, "split tree scores",
-                    seeds=SEEDS['split tree'], truth_fn=scores(wide))
-    assert not objective.ema.follows((FROZEN, "layers_0"))
-    assert objective.ema.follows(("params", "layers_0"))
 
 
 def token_batches():

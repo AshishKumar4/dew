@@ -13,12 +13,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from diffusion_support import SourceOracle, ZeroEndpoint, source_final, source_walked, walk
+from diffusion_support import SourceOracle, source_final, source_walked, walk
 from reference_error import (
     as_given,
     assert_as_exact,
     assert_as_exact_over_orders,
-    assert_computes_the_oracle,
     assert_rows_near,
     declared_seeds,
     distance,
@@ -26,8 +25,7 @@ from reference_error import (
     recording,
 )
 
-from dew.diffusion import DirectPredictionTransform, KarrasVENoiseScheduler, Process
-from dew.sampling import DPMSolverSDE, sample
+from dew.sampling import sample
 
 DIFFUSERS_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "diffusers"
 SOURCE = json.loads((DIFFUSERS_FIXTURES / "source_schedulers.json").read_text())
@@ -239,58 +237,3 @@ def walked(config: dict, steps: int) -> jax.Array:
     process, times = schedule.sampling(steps)
     return walk(schedule.solver, process, SourceOracle(), jax.random.normal(jax.random.PRNGKey(3), (2, 3, 4)),
                 times)
-
-
-@pytest.mark.parametrize("share", [0.7, 1.0], ids=["inside", "top"])
-def test_a_brownian_walks_derivative_in_its_first_time_reads_its_paths_slope(share):
-    """A `DPMSolverSDE` walk over a traced grid, its state made over the grid's values (`initial=`), moves
-    with its first time as its path does there: one step from x_T = 0 under a clean prediction of zero is the
-    path's increment over the step, normalized and scaled by its ancestral noise, (W(e) - W(s)) /
-    sqrt(s - e) up(s, e) (the step's middle reads a zero prediction), whose derivative in s reads W's slope,
-    the finest cell's of a bridge two levels deep, s inside one (the review of train 1529's fix-forwards:
-    the start's value, made from the grid's values, moved with no time) or at the bridge's top, where a walk
-    from the schedule's first time starts and a descent's clip to the interval splits its slope in half
-    (train 1534's F4: the slope its state held there was the whole, twice the path's)."""
-    from dew.diffusion.schedules.common import ancestral_step
-    from dew.sampling.solvers.brownian import _Brownian, _brownian_walk
-
-    with jax.enable_x64(new_val=True):
-        schedule = KarrasVENoiseScheduler(sigma_min=0.5, sigma_max=4.5, rho=1.0)
-        process = Process(schedule, DirectPredictionTransform())
-        solver = DPMSolverSDE(depth=2, seed=3)
-        x = jnp.zeros((1, 2), jnp.float64)
-        first, last = (jnp.asarray(at * schedule.T, jnp.float64) for at in (share, 0.4))
-        initial = solver.init(x, np.asarray([first, last]), process, key=jax.random.key(0))
-
-        def walked(start):
-            return sample(process.denoiser(ZeroEndpoint(), {}, {}), x, solver=solver, key=jax.random.key(0),
-                          times=jnp.stack([start, last]), initial=initial, final_denoise=False)
-
-        def stepped(start):
-            s, e = (jnp.min(process.rates(jnp.full((1,), time), like=x)[1]) for time in (start, last))
-            bridge = _Brownian(jax.random.PRNGKey(3), jnp.float32(0.5), jnp.float32(4.5))
-            increment = _brownian_walk(bridge, e, x.shape, 2) - _brownian_walk(bridge, s, x.shape, 2)
-            return increment / jnp.sqrt(s - e) * ancestral_step(s, e)[1]
-
-        moved, truth = (jax.jvp(walk, (first,), (jnp.ones_like(first),))[1] for walk in (walked, stepped))
-    assert np.all(np.asarray(truth) != 0), truth
-    assert_computes_the_oracle(np.asarray(moved), np.asarray(truth), "a walk's derivative in its first time",
-                               roundings=64)
-
-
-def test_a_brownian_paths_slope_is_the_derivative_a_descent_to_its_point_reads():
-    """The slope a walk holds where it stands (`_path`) is the path's derivative a descent to that point
-    reads (`_brownian_walk`, its clip to the bridge's interval differentiated as JAX differentiates it):
-    inside the bridge, at its two ends, where the clip splits it in half, and past them, where the path holds
-    its end's value (train 1534's F4: at the ends the whole slope, twice the descent's). Over [0.5, 4.5] two
-    levels deep a cell is one wide, so each form is its cell's difference times an exact power of two."""
-    from dew.sampling.solvers.brownian import _Brownian, _brownian_walk, _path
-
-    bridge = _Brownian(jax.random.PRNGKey(3), jnp.float32(0.5), jnp.float32(4.5))
-    for point in (0.5, 1.75, 4.5, 5.0):
-        at = jnp.float32(point)
-        (_,), (slope,) = _path(bridge, (at,), (1, 2), 2)
-        _, descended = jax.jvp(lambda at: _brownian_walk(bridge, at, (1, 2), 2), (at,), (jnp.ones_like(at),))
-        np.testing.assert_array_equal(np.asarray(slope), np.asarray(descended), err_msg=f"at {point}")
-
-

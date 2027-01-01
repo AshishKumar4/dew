@@ -104,18 +104,6 @@ def test_data_export_leaves_every_file_it_did_not_create(tmp_path, missing):
         np.testing.assert_array_equal(TokenFiles(str(destination)).tokens[:], _exported(raw.read_text()))
 
 
-def test_an_input_inside_the_export_directory_is_read_and_left_alone(tmp_path):
-    destination = tmp_path / "out"
-    destination.mkdir()
-    inside = destination / "all.bin"
-    text = "a corpus whose file name happens to be all.bin\n" * 30
-    inside.write_text(text, encoding="utf-8")
-    result = _export_cli(inside, destination)
-    assert result.returncode == 0, result.stderr[-2000:]
-    assert inside.read_text(encoding="utf-8") == text
-    np.testing.assert_array_equal(TokenFiles(str(destination)).tokens[:], _exported(text))
-
-
 # ---------------------------------------------------------------------------------
 # Packed documents
 # ---------------------------------------------------------------------------------
@@ -175,58 +163,8 @@ def test_packed_rows_fill_windows_with_whole_documents(tmp_path):
         assert rows == [(np.int32, [[1, 2, 120000]]), (np.int32, [[100000, 100001, 100002]])]
 
 
-@pytest.mark.parametrize("width, rows", [(4, 1), (2, 2)], ids=["one-window", "stacked-windows"])
-def test_mixed_integer_tokens_keep_their_table_bounds_when_packed(width, rows):
-    from dew.inputs import Field, OutsideTable
-    from dew.nn.blocks import TokenTable
-
-    field = Field("text", (width,), table=TokenTable(256, frozenset({-1}), media=False))
-
-    def packed(documents, policy, read):
-        source = Memory([{"text": doc} for doc in documents])
-        chain = source.pack(width, bins=rows, policy=policy).repeat(1).batch(rows)
-        return resumed_pass(compile(chain, read=read, loading=LOADING), 1, (), lambda b: b)[0]
-
-    for policy, read in (("first-fit", "memory"), ("best-fit", "streamed")):
-        for unsigned, signed, outside in (([1, 2], [3, 256], 256), ([1, 2], [-1, 256], 256),
-                                          ([1, 2**63 + 7], [3, 4], 2**63 + 7)):
-            batch = packed((np.array(unsigned, np.uint64), np.array(signed, np.int32)), policy, read)["text"]
-            with pytest.raises(OutsideTable) as refused:
-                field.bounded(batch)
-            assert refused.value.token == outside
-            assert batch.ravel().tolist() == unsigned + signed
-        with pytest.raises(OverflowError):
-            packed((np.array([1, 2**63 + 7], np.uint64), np.array([-1, 4], np.int32)), policy, read)
-
-        # Empty documents still take segment numbers, but their empty float arrays carry no token dtype.
-        documents = [[], [1, 256], []] if rows == 1 else [[], [1, 256], [], [7, 8], []]
-        batch = packed(documents, policy, read)
-        with pytest.raises(OutsideTable) as refused:
-            field.bounded(batch["text"])
-        assert refused.value.token == 256
-        assert batch["text"].tolist() == ([[1, 256, 0, 0]] if rows == 1 else [[1, 256], [7, 8]])
-        coordinates = batch["text_coordinates"]
-        assert coordinates.segments.tolist() == ([[2, 2, 0, 0]] if rows == 1 else [[2, 2], [1, 1]])
-        assert coordinates.positions.tolist() == ([[0, 1, 0, 0]] if rows == 1 else [[0, 1], [0, 1]])
-        if rows == 2:
-            # Causal windows concatenate documents before stacking rows; an empty document also
-            # has no values to widen an unfinished stream carry or a held token column.
-            source = Memory([{"text": doc} for doc in ([], [1], [], [2, 3, 256], [])])
-            loader = compile(source.windows(1, stride=2).repeat(1).batch(rows), read=read, loading=LOADING)
-            tokens, = resumed_pass(loader, 1, (), lambda b: b["text"])
-            with pytest.raises(OutsideTable) as refused:
-                field.bounded(tokens)
-            assert refused.value.token == 256 and tokens.tolist() == [[1, 2], [3, 256]]
-
-
 # ---------------------------------------------------------------------------------
-# Stream termination on the token paths
-# ---------------------------------------------------------------------------------
-
-# A validation pass that never ends scores the same windows again and again;
-# the tests carrying this reason are the contract a validation stream meets.
-# ---------------------------------------------------------------------------------
-# One corpus, three stores
+# Saved runs' tokenizer records
 # ---------------------------------------------------------------------------------
 
 

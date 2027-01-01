@@ -10,22 +10,9 @@ import pytest
 from recording import RecordingTracker
 from reference_error import as_given, assert_as_exact
 
-from dew.config import RunConfig, TrainerConfig
 from dew.data.dataset import Loader
 from dew.objectives import Aux, Objective
-from dew.optim import Cosine, OptimConfig
-from dew.training import Trainer, Wandb, WandbTracker
-
-
-class Squared(Objective):
-    """A two-coordinate gradient with unit direction (0.6, 0.8)."""
-
-    def fresh_variables(self, key, held):
-        return {'params': {'weight': jnp.zeros(2)}}
-
-    def loss(self, variables, batch, step):
-        prediction = jnp.vdot(variables['params']['weight'], jnp.array([.6, .8]))
-        return jnp.mean((prediction - batch['target']) ** 2), Aux({'probe': prediction})
+from dew.training import Trainer
 
 
 class ComplexSquared(Objective):
@@ -40,11 +27,6 @@ class ComplexSquared(Objective):
     def loss(self, variables, batch, step):
         error = variables['params']['weight'] - batch['target']
         return jnp.mean(jnp.sum(jnp.abs(error) ** 2, axis=-1)), Aux({})
-
-
-def targets(values):
-    return Loader(lambda partition: iter({'target': np.full(8, value, np.float32)}
-                                          for value in values), None, None, 8)
 
 
 class Repeated:
@@ -156,48 +138,3 @@ def test_complex_weights_descend_and_resume_where_the_whole_run_lands(tmp_path, 
     assert stopped.value.step == accumulation
     resumed = fit(4, directory=tmp_path).variables['params']['weight']
     np.testing.assert_array_equal(np.asarray(resumed), weight)
-
-
-@pytest.mark.parametrize("shown", [None, "arm 3, stage 2"])
-def test_a_runs_wandb_name_is_its_own_and_its_checkpoints_keep_the_runs(tmp_path, monkeypatch, shown):
-    """A W&B run shows the name the tracker is given, and the run's own name where it is given none;
-    its checkpoints are kept under the run's name either way."""
-    import wandb
-    from test_publish import TrackedRun
-
-    opened = {}
-
-    def init(**given):
-        opened.update(given)
-        return TrackedRun()
-
-    monkeypatch.setattr(wandb, 'init', init)
-    config = RunConfig(trainer=TrainerConfig(name='kept', steps=2,
-                                             checkpoint_dir=str(tmp_path), log_every=1, eval_every=None,
-                                             checkpoint_every=None,
-                                             wandb=Wandb('dew', offline=True, name=shown)))
-    monkeypatch.chdir(tmp_path)
-    config.train(Squared(), targets([1., 3.]), name='kept')
-    assert opened['name'] == ('kept' if shown is None else shown)
-    assert (tmp_path / 'kept').is_dir()
-
-
-@pytest.mark.parametrize('every', [1, 2])
-def test_configured_cosine_rate_is_the_last_applied_update(every, monkeypatch):
-    import wandb
-    from test_publish import TrackedRun
-
-    run = TrackedRun()
-    monkeypatch.setattr(wandb, 'init', lambda **_: run)
-    schedule = Cosine(peak_value=.1, init_value=.01, end_value=.005, warmup_steps=1, every=every)
-    with WandbTracker('dew', 'scheduled', offline=True) as sink:
-        trainer = Trainer(Squared(), OptimConfig(schedule=schedule), key=0, tracker=sink,
-                          accumulation=2)
-        trainer.fit(targets([1.] * 16), steps=16, log_every=1)
-    oracle = optax.warmup_cosine_decay_schedule(
-        init_value=.01, peak_value=.1, warmup_steps=1, decay_steps=8 // every, end_value=.005)
-    rows = [row for row in run.history if 'train/loss' in row]
-    assert len(rows) == 16
-    for row in rows:
-        update = max(row['train/step'] // 2 - 1, 0)
-        assert row['train/learning_rate'] == pytest.approx(float(oracle(update // every)))

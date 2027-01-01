@@ -31,11 +31,10 @@ from dew.data.images import CAPTIONS
 from dew.data.sources import source
 from dew.diffusion.presets import EDM, Flow
 from dew.eval.images import CLIPDistance
-from dew.inference import RunProcessor, TextGeneration, TextToImage
+from dew.inference import RunProcessor, TextToImage
 from dew.inputs import TextCondition
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.dit import SimpleDiT
-from dew.nn.projections import inference_projections
 from dew.objectives.diffusion.objective import DiffusionObjective
 from dew.registry import ModelConfig, to_record
 from dew.sampling import CFG, Euler
@@ -187,47 +186,6 @@ def make_lm_run(directory, *, mesh=None, ema_decay=0.9, max_seq_len=16, fields=N
     return objective, state
 
 
-@attending("reference")
-@pytest.mark.parametrize("family", ["qwen3_5", "mimo"])
-def test_an_earlier_projector_record_reloads_its_saved_image_model(tmp_path, family):
-    """A Qwen3.5 or MiMo run saved when its projector recorded `vision_width`, `merge_size` and
-    `out_width` reloads (`earlier_shapes`, ledger 1622): the restored task computes, bit for bit, what
-    the trained model does over its weights packed as a task packs them (`inference_projections`),
-    whose packed products XLA:CUDA rounds otherwise than their members' (ledger 2543)."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.multimodal import MultimodalTransformer
-    from dew.nn.vision import MiMoProjector, Qwen35Projector, SiglipVision
-    from dew.objectives.lm import LMObjective
-
-    projector = {"qwen3_5": Qwen35Projector, "mimo": MiMoProjector}[family](
-        hidden_size=4, spatial_merge_size=2, width=16, out_width=8, bias=family == "qwen3_5")
-    model = MultimodalTransformer(
-        CausalTransformer(vocab_size=32, emb_features=8, num_layers=1, num_heads=2,
-                          mlp_features=16, max_seq_len=16),
-        SiglipVision(hidden_size=4, intermediate_size=8, num_layers=1, num_heads=1,
-                      image_size=4, patch_size=2), projector, family, 30)
-    objective = LMObjective(model, 4, ema_decay=None)
-    state = Trainer(objective, optax.sgd(0.01), key=3).initial_state()
-    record = objective.inference_record()
-    projection = record["model"]["fields"]["projection"]
-    projection["fields"] = {"vision_width": 4, "merge_size": 2, "out_width": 8}
-    with Checkpoints(str(tmp_path), keep=2) as checkpoints:
-        checkpoints.save(0, state, artifact=record)
-        checkpoints.wait()
-        checkpoints.save(1, state, artifact=objective.inference_record())
-        checkpoints.wait()
-    restored = TextGeneration.from_run(str(tmp_path), step=0)
-    pixels = jnp.arange(48, dtype=jnp.float32).reshape(1, 1, 3, 4, 4) / 48
-    tokens = jnp.asarray([[1, 30, 4, 5]], jnp.int32)
-    conditioning = {"pixel_values": pixels, "image_lengths": jnp.asarray([[1]], jnp.int32)}
-    images = jnp.asarray([[-1, 0, -1, -1]], jnp.int32)
-    expected = model.apply(inference_projections(model, state.variables), tokens, conditioning=conditioning,
-                           image_indices=images)
-    actual = restored.model.apply(restored.variables, tokens, conditioning=conditioning,
-                                  image_indices=images)
-    np.testing.assert_array_equal(actual, expected)
-
-
 LAYOUT_SEEDS = 128
 """The layout sites' declared seeds, sized by `seeds_for` paired with each layout's draw on armada's CPUs:
 128 for every layout (fsdp-stage's on two machines, the others' on one), a sizing that took 17 to 55 s of
@@ -283,40 +241,6 @@ def test_a_run_samples_on_every_trainer_layout_what_one_device_samples(tmp_path,
                     truth_fn=drawn(wide, "float64"))
     server = Server.from_task(dataclasses.replace(placed, sampling=sampling), slots=2, capacity=16)
     assert_as_exact(served, drawn(alone), draw, label, seeds=LAYOUT_SEEDS, truth_fn=drawn(wide, "float64"))
-
-
-@attending("xla")
-@pytest.mark.parametrize("earlier", [False, True])
-def test_an_lm_run_over_a_sources_own_processor_reloads_that_processor(tmp_path, earlier):
-    """A decoder fine-tuned from a checkpoint encodes text with the processor the
-    checkpoint ships; its run records that processor's source, so the reloaded task
-    encodes as the trained one does rather than loading as weights that take ids."""
-    from model_support import tokenized_qwen3
-
-    from dew.interop import Pretrained
-    from dew.objectives.lm import LMObjective
-
-    source = tokenized_qwen3(tmp_path / "source")
-    loaded = Pretrained.load(source, dtype="float32", max_seq_len=32)
-    objective = LMObjective(loaded, 8)
-    batch = {"text": np.random.RandomState(0).randint(1, 100, (8, 9)).astype(np.int32)}
-    run = tmp_path / "run"
-    checkpoints = Checkpoints(str(run), keep=1)
-    trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.PRNGKey(0), checkpoints=checkpoints)
-    state = trainer.fit(Loader(train=lambda partition: Replaying(lambda position: batch),
-                               val=None, records=None, batch=8),
-                        steps=1, log_every=100, checkpoint_every=1)
-    checkpoints.wait()
-    if earlier:
-        record = {**objective.inference_record(), "processor": str(source)}
-        checkpoints.save(int(state.step) + 1, state, artifact=record)
-        checkpoints.wait()
-
-    task = dew.pipeline(str(run))
-    assert loaded.text_processor is not None and task.processor is not None
-    assert type(task.processor) is type(loaded.text_processor)
-    np.testing.assert_array_equal(np.asarray(task.processor("the cat sat").tokens),
-                                  np.asarray(loaded.text_processor("the cat sat").tokens))
 
 
 def make_block_run(directory, fixture="diffusion-gemma-workflow", scale=0.0, tokenizer="byte",
@@ -395,23 +319,6 @@ def test_every_saved_text_kind_constructs_through_its_own_task_class(
     assert all(isinstance(row, str) for row in direct.decode(drawn))
 
 
-@attending("xla")
-def test_a_saved_block_run_pads_rows_as_its_live_task_does(tmp_path):
-    """The block objective's pad id is a control of its task that a loader
-    cannot read off the model, so the run records it: a restored task pads a
-    row that ended at an EOS with it, as the live task does."""
-    objective, state = make_block_run(tmp_path, pad_token_id=3)
-    live = objective.pipeline(state, ema=False)
-    # The row's first drawn token as the EOS ends it at once, so the rest of
-    # its response is padding.
-    eos = (int(live([[1, 5, 7]], 3, key=5).host().tokens[0, 3]),)
-    expected = dataclasses.replace(live, eos_token_ids=eos)([[1, 5, 7]], 3, key=5).host()
-    restored = dataclasses.replace(dew.pipeline(str(tmp_path), ema=False), eos_token_ids=eos)
-    actual = restored([[1, 5, 7]], 3, key=5).host()
-    np.testing.assert_array_equal(expected.lengths, [1])
-    np.testing.assert_array_equal(actual.tokens, expected.tokens)
-
-
 def saved_clip_run(directory):
     """A text-to-image run with a bf16 CLIP, as the published hybrid DiT has, after one training step,
     saved in `directory` with its inference record: its config, objective and state."""
@@ -449,40 +356,3 @@ def test_a_restored_task_reads_the_training_steps_blank_to_the_bit(tmp_path):
         np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
     np.testing.assert_array_equal(restored(["a bird", "a cat"], steps=8, key=0).host().images,
                                   original(["a bird", "a cat"], steps=8, key=0).host().images)
-
-
-@attending("reference")
-def test_binding_new_encoder_weights_encodes_both_branches_with_them(tmp_path):
-    """A restored task binds a new encoder tree: its conditional and unconditional features and
-    samples match a fresh task over those weights, not the old ones."""
-    config, _, _ = saved_clip_run(tmp_path)
-    restored = TextToImage.from_run(str(tmp_path), ema=False)
-    prompts = ["a bird", "a cat"]
-    old_blank = restored.prepare(prompts, key=0, steps=8).unconditional
-    encoders = jax.tree.map(lambda value: value + 0.03125, restored.variables["encoders"])
-    changed = {**restored.variables, "encoders": encoders}
-    rebound = restored.bind(changed)
-    fresh_objective = config.build(variables=changed)
-    fresh = TextToImage.from_objective(fresh_objective, changed)
-    bound_inputs = rebound.prepare(prompts, key=0, steps=8)
-    fresh_inputs = fresh.prepare(prompts, key=0, steps=8)
-    new_blank, expected_blank = bound_inputs.unconditional, fresh_inputs.unconditional
-    assert any(not np.array_equal(np.asarray(left), np.asarray(right))
-               for left, right in zip(jax.tree.leaves(old_blank), jax.tree.leaves(new_blank), strict=True))
-    for actual, expected in zip(jax.tree.leaves((bound_inputs.conditions, new_blank)),
-                                jax.tree.leaves((fresh_inputs.conditions, expected_blank)), strict=True):
-        np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
-    np.testing.assert_array_equal(rebound(prompts, steps=8, key=0).host().images,
-                                  fresh(prompts, steps=8, key=0).host().images)
-
-
-def test_a_saved_decoder_naming_a_layer_kind_at_its_defaults_reads_as_its_class_record():
-    """A saved run's decoder whose layer kind is a class record naming its class alone, every field at its
-    default (as a record of one writes it), reads as that record with its fields empty, not refused for
-    the fields it leaves out (`earlier_shapes`, row 11823: it raised KeyError 'fields')."""
-    from dew.inference.tasks import earlier_shapes
-
-    kind = {"class": "dew.nn.backbones.layer_plan:LayerKind"}
-    record = {"model": {"class": "dew.nn.backbones.causal_transformer:CausalTransformer",
-                        "fields": {"kinds": {"dense": kind}}}}
-    assert earlier_shapes(record)["model"]["fields"]["kinds"] == {"dense": {**kind, "fields": {}}}

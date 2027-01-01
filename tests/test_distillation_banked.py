@@ -247,8 +247,7 @@ PLACED_ROWS = {
     "a split onto one device": ((0, 1), (1,)), "one device onto a split": ((1,), (0, 1))}
 """Where a run placed a frozen model's rows and where the bank a start holds them in lies, by the devices'
 places (`test_a_frozen_models_placed_rows_stack_into_its_bank_wherever_a_run_placed_them`): a mesh's
-devices, or its rows of devices for a two-axis mesh; a pool's, two processes', in
-`multiprocess_worker.mode_placed_bank`."""
+devices, or its rows of devices for a two-axis mesh."""
 
 
 @pytest.mark.mesh(devices=2)

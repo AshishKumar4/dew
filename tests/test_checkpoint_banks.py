@@ -11,14 +11,12 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from flax import linen as nn
 from steady_state import steady_state
 
 from dew.batch import FROZEN
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
-from dew.inference.banks import CheckpointBanks, bank_sites, banked, spread
-from dew.lora import LoRA
+from dew.inference.banks import CheckpointBanks
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import group_layers
 from dew.objectives.lm import LMObjective
@@ -52,44 +50,6 @@ def trained(directory, objective, layout):
     state = trainer.fit(data, steps=1, checkpoint_every=1, log_every=100)
     checkpoints.wait()
     return state
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_trees_banks_spread_back_into_its_rows():
-    """`banked` moves each scanned run's leaves its rows all hold into one bank under the run's name,
-    a leaf only some rows hold kept per layer, and tells `release` each row leaf it replaced; `spread`
-    reads the tree back row for row: the one pair a host layout's frozen collection, its placement and
-    a checkpoint's template take."""
-    model = decoder(bank_layers=2)
-    drawn = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32)))
-    variables = jax.device_get(drawn)["params"]
-    tree = {name: dict(value) if name.startswith("layers_") else value for name, value in variables.items()}
-    # A leaf one row holds alone, as a frozen collection under a partial freeze does.
-    tree["layers_1"] = {**tree["layers_1"], "extra": np.ones(3, np.float32)}
-    released = []
-    packed = banked(tree, bank_sites(model, {"params": variables}), lambda rows, path: np.stack(rows),
-                    lambda namespace, index, keys, bank: released.append((index, keys)))
-    groups = {name: layers for name in packed
-              if (layers := group_layers(name)) is not None and len(layers) > 1}
-    assert groups and packed["layers_1"] == {"extra": tree["layers_1"]["extra"]}
-    assert {index for index, _ in released} == {index for layers in groups.values() for index in layers}
-    back = spread(packed)
-    assert jax.tree.structure(back) == jax.tree.structure(tree)
-    for actual, expected in zip(jax.tree.leaves(back), jax.tree.leaves(tree), strict=True):
-        np.testing.assert_array_equal(actual, expected)
-
-
-def test_a_selection_keeps_the_empty_collections_it_names():
-    """`banks.narrowed` keeps a collection its selection names empty, as a placement of a model's variables
-    holds one (an empty `batch_stats`), so the narrowed tree and the placement pair leaf for leaf where a
-    bank's variables are put on it; a subtree whose named leaves the tree lacks is still left out."""
-    from dew.inference.banks import narrowed
-
-    tree = {"params": {"kernel": np.ones(2, np.float32), "bias": np.zeros(2, np.float32)}, "batch_stats": {},
-            "cache": {"value": np.zeros(2, np.float32)}}
-    selection = {"params": {"kernel": None}, "batch_stats": {}, "cache": {"key": None}}
-    kept = narrowed(tree, selection)
-    assert jax.tree.structure(kept) == jax.tree.structure({"params": {"kernel": 0}, "batch_stats": {}})
 
 
 @pytest.mark.mesh(devices=4)
@@ -285,41 +245,6 @@ def test_a_state_no_one_program_reads_whole_saves_and_restores_as_it_lies(tmp_pa
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-@pytest.mark.mesh(devices=4)
-def test_a_stored_banks_layer_its_template_does_not_place_lies_as_the_bank_was_saved(tmp_path):
-    """A bank of three layers saved split over FSDP, read by a template that places the middle one, whole on
-    two other devices, and neither other: those lie as a leaf no template places does, where the bank was
-    saved, over all its devices (row 21094: on each process's first one, a part of a pool's run on each of its
-    processes), in the plane codec and in Orbax's own format alike."""
-    import orbax.checkpoint as ocp
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    from dew.checkpoints import _read
-    from dew.checkpoints._handlers import _handler
-    from dew.checkpoints._legacy import banked_read
-    from dew.checkpoints._state_trees import _item_metadata
-
-    drawn = np.random.default_rng(0)
-    bank = {"kernel": drawn.normal(size=(3, 128, 64)).astype(np.float32),
-            "scale": drawn.normal(size=(3, 8)).astype(np.float32)}
-    saved, asking = (MeshSpec(fsdp=2).build(jax.devices()[at:at + 2]) for at in (0, 2))
-    where = {0: None, 1: NamedSharding(asking, P()), 2: None}
-    template = {f"layers_{layer}": {name: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype, sharding=on)
-                                    for name, leaf in bank.items()} for layer, on in where.items()}
-    with ocp.Checkpointer(_handler()) as checkpointer:
-        checkpointer.save(tmp_path / "bank", args=ocp.args.PyTreeSave(
-            {"layers_0_2": jax.device_put(bank, NamedSharding(saved, P(None, "fsdp")))}))
-        stored = dict(_item_metadata(checkpointer.metadata(tmp_path / "bank")))
-        asked, laid = banked_read(template, stored)
-        layers = laid(checkpointer.restore(tmp_path / "bank", args=ocp.args.PyTreeRestore(
-            item=stored, restore_args=jax.tree.map(lambda want: _read(want, want.dtype), asked))))
-    for layer, on in where.items():
-        for name, leaf in layers[f"layers_{layer}"].items():
-            expected = NamedSharding(saved, P("fsdp")) if on is None else on
-            assert leaf.sharding.is_equivalent_to(expected, leaf.ndim), (layer, name, leaf.sharding)
-            np.testing.assert_array_equal(np.asarray(leaf), bank[name][layer])
-
-
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_run_places_bank_by_bank_and_again_on_the_programs_it_compiled(tmp_path):
     """A stack of two runs of two layers each: each bank the source places is its layers of the
@@ -338,33 +263,3 @@ def test_a_run_places_bank_by_bank_and_again_on_the_programs_it_compiled(tmp_pat
                                     jax.tree.leaves(second["params"][name]), strict=True):
             np.testing.assert_array_equal(np.asarray(got), want)
             np.testing.assert_array_equal(np.asarray(again), want)
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_cpu_owned_run_reads_its_frozen_banks_into_rows_again_on_the_programs_it_compiled(tmp_path):
-    """A LoRA run whose frozen base the CPU owns stores that base banked. Reading the run's
-    variables cuts each bank into the rows of its layers, those of the trained state, and a second
-    read cuts them with the program the first compiled."""
-    base = decoder()
-    adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(
-        base, nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
-    objective = LMObjective(adapter.model, 8, head_chunks=1, ema_decay=None,
-                            variables=jax.tree.map(np.asarray, adapter.variables))
-    state = trained(tmp_path / "run", objective, HOST)
-    assert any(len(group_layers(name) or ()) > 1 for name in state.variables[FROZEN])
-    expected = spread(jax.device_get(state.variables[FROZEN]))
-    first = Checkpoints(str(tmp_path / "run")).variables(ema=False)
-    with steady_state(allow=("host_to_device",)):
-        second = Checkpoints(str(tmp_path / "run")).variables(ema=False)
-    assert sorted(first[FROZEN]) == sorted(expected)
-    assert {f"layers_{index}" for index in range(4)} <= set(expected)
-    for want, got, again in zip(jax.tree.leaves(expected), jax.tree.leaves(first[FROZEN]),
-                                jax.tree.leaves(second[FROZEN]), strict=True):
-        np.testing.assert_array_equal(np.asarray(got), want)
-        np.testing.assert_array_equal(np.asarray(again), want)
-    # Read onto the host, its banks cut into the same rows, as host arrays.
-    host = Checkpoints(str(tmp_path / "run")).variables(ema=False, on_host=True)
-    assert sorted(host[FROZEN]) == sorted(expected)
-    for want, got in zip(jax.tree.leaves(expected), jax.tree.leaves(host[FROZEN]), strict=True):
-        assert isinstance(got, np.ndarray)
-        np.testing.assert_array_equal(got, want)

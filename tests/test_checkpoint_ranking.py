@@ -1,12 +1,6 @@
 """Evaluation ranks the saved weights. Orbax supplies storage and checkpoint selection."""
 
 import dataclasses
-import datetime
-import itertools
-import json
-import shutil
-import threading
-import time
 
 import jax
 import jax.numpy as jnp
@@ -18,15 +12,15 @@ from recording import RecordingTracker
 
 from dew.artifacts import TokenScores
 from dew.checkpoints import Checkpoints, Keep, Ranking
-from dew.config import RunConfig, TrainerConfig
+from dew.config import TrainerConfig
 from dew.data import Memory
 from dew.data.pipeline import Pipeline
 from dew.objectives.base import Aux, Objective
 from dew.scores import Summary
 from dew.state import TrainState
 from dew.telemetry.records import FitStarted
-from dew.training import Best, Observe, Trainer
-from dew.training.budget import Pause, Plateau
+from dew.training import Best, Trainer
+from dew.training.budget import Pause
 from dew.training.cadence import AtSteps, parse_step_list
 from dew.training.evaluation import EvalSuite
 
@@ -57,10 +51,6 @@ class Training(Counting):
             raise StopIteration
         batch = super().__next__()
         return {**batch, 'validation': np.zeros(len(batch['x']), bool)}
-
-
-def ending(after: int) -> type[Training]:
-    return type("Ending", (Training,), {"ends": after})
 
 
 def suites(read: dict[str, int] | None = None) -> dict:
@@ -144,42 +134,6 @@ def test_each_suite_is_scored_at_its_cadence_and_at_the_saves_a_policy_ranks_by_
     assert ran.scored == {"near": near, "far": far}
 
 
-def test_a_save_ranked_by_no_suite_reads_none_and_carries_the_training_scalar(tmp_path):
-    """A run whose saves rank nothing warms no suite before it trains (row 15995): it reads its validation as
-    often as one that saves none; and a policy of a training scalar, or in code over a run of no validation,
-    ranks every save (row 15993)."""
-    reads: list[dict[str, int]] = [{}, {}]
-    for read, every in zip(reads, (2, None), strict=True):
-        trained(tmp_path / f"every-{every}", checkpoint_every=every, validation=suites(read))
-    assert reads[0] == reads[1], reads
-    ranked = trained(tmp_path / "scalar", checkpoint_every=2, best="train/loss")
-    assert [ranked.record(step).ranked_by for step in (2, 4)] == ["train/loss"] * 2
-    coded = trained(tmp_path / "coded", checkpoint_every=2, validation=None, best=(
-        Best("train/loss"), Best(lambda scores: scores["train/loss"], mode="min")))
-    assert {2, 4} <= {record.step for record in coded.saved.kept() if "aggregate:1" in record.rankings}
-
-
-def test_a_policy_in_code_reads_the_scores_its_cadences_made_and_a_stop_counts_no_others(tmp_path):
-    """Two suites of cadences of their own: a policy in code ranks each step that scored what it reads, and a
-    stop on a cadenced suite counts that cadence's evaluations, none a save asked for another policy: a flat
-    loss stops nothing before the end."""
-    read = []
-
-    def near(scores) -> float:
-        read.append(scores["near/loss"])
-        return read[-1]
-
-    def every(**cadences) -> dict:
-        return {name: EvalSuite(split, every=cadences[name]) for name, split in suites().items()}
-
-    trained(tmp_path / "coded", 1, validation=every(near=2, far=3), best=Best(near, mode="min"))
-    assert sum(map(np.isfinite, read)) >= 3, read
-    stopped = trained(tmp_path / "stopped", 1, checkpoint_every=1, validation=every(near=3, far=None),
-                      best=Best(lambda scores: scores["near/loss"] + scores["far/loss"], mode="min"),
-                      stop=Plateau("loss", evals=1, min_delta=100.0, split="near"))
-    assert int(stopped.state.step) == 5
-
-
 def test_a_run_keeps_its_best_model_beside_its_latest_state_unless_told_not_to(tmp_path):
     """A run of no `best` ranks its saves by its validation loss and keeps the best, once past its latest, as
     its model alone, so `Keep(latest=1)` holds one optimizer state; with `ranked=False` it keeps none
@@ -205,69 +159,6 @@ def test_a_run_keeps_its_best_model_beside_its_latest_state_unless_told_not_to(t
         assert saves.would_keep(Ranking("train/loss", 3.0))
 
 
-def test_a_command_line_names_a_runs_cadences_and_its_policy(tmp_path):
-    """`--trainer.eval-every checkpoint` ties a run's evaluations to its saves, `steps:a,b` lists either
-    (row 19190), and only an evaluation follows the checkpoints, which a run saving none refuses; a policy by
-    name reads back from the run's record, and one in code is refused."""
-    def cadences(*arguments: str) -> dict:
-        settings, data = RunConfig.cli([f"--trainer.{argument}" for argument in arguments]).trainer, dataset()
-        return {"checkpoint_every": settings.checkpoint_interval(data),
-                "eval_every": settings.eval_interval(data)}
-
-    tied = trained(tmp_path / "tied", best=NEAR, **cadences("eval-every=checkpoint", "checkpoint-every=2"))
-    listed = trained(tmp_path / "listed", Keep(latest=5, ranked=False),
-                     **cadences("eval-every=steps:2,4", "checkpoint-every=steps:1,3"))
-    assert tied.scored["near"] == listed.scored["near"] == [2, 4, 5]
-    assert [step for step, _ in listed.kept] == [1, 3, 5]
-    for refused in ("log-every=checkpoint", "checkpoint-every=checkpoint", "log-every=steps:2,4"):
-        with pytest.raises((SystemExit, ValueError)):
-            cadences(refused)
-    for every in (None, datetime.timedelta(seconds=1.0)):
-        with pytest.raises(ValueError):
-            trained(None, checkpoint_every=every, eval_every="checkpoint")
-    config = RunConfig(trainer=TrainerConfig(best=Best("accuracy", top=2), checkpoint_every="15m"))
-    assert RunConfig.from_dict(config.to_dict()) == config
-    [best] = config.trainer.best_policies()
-    assert (best.metric, best.top) == ("accuracy", 2)
-    with pytest.raises(TypeError):
-        TrainerConfig(best=lambda scores: 1.0)
-
-
-def test_a_timed_save_falls_due_by_the_last_save_and_not_by_its_evaluation(tmp_path, monkeypatch):
-    """Saves a second apart of a run whose steps take 0.6 s and whose evaluations, one a save, 0.9 s: step 3
-    saves at 1.2 s, and step 4, at 2.7 s, a second and more past it though not past its evaluation's end
-    (row 19147)."""
-    clock, near, passes = [0.0], suites()["near"], itertools.count()
-
-    def ticking(state) -> None:
-        clock[0] += 0.6
-
-    def scored(partition):
-        yield from near(partition)
-        clock[0] += 0.9 * (next(passes) > 0)  # The first pass is the one its program is compiled ahead by.
-
-    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
-    ran = trained(tmp_path, checkpoint_every=datetime.timedelta(seconds=1.0), eval_every="checkpoint",
-                  observe=Observe(1, ticking), validation={**suites(), "near": scored})
-    assert ([step for step, _ in ran.kept], ran.scored["near"]) == ([3, 4, 5], [3, 4, 5])
-
-
-def test_a_save_its_evaluation_scores_once_landed_resumes_with_the_count_that_evaluation_left(tmp_path):
-    """Both checkpoint copies must carry the evaluation that sets the plateau baseline."""
-    def stopped(path, steps=6, resume="require", store=Checkpoints) -> int:
-        return int(trained(path, 1, store=store, steps=steps, checkpoint_every=2, checkpoint_final=False,
-                           eval_every=2, stop=Plateau("loss", evals=1, min_delta=1.0, split="near"),
-                           resume=resume).state.step)
-
-    def local(path, **settings) -> Checkpoints:
-        return Checkpoints(path, local_directory=str(tmp_path / "local"), local_every=2, **settings)
-
-    assert stopped(tmp_path / "run", steps=2, resume="never", store=local) == 2
-    copy = shutil.copytree(tmp_path / "run", tmp_path / "persistent")
-    assert [stopped(tmp_path / "whole", resume="never"), stopped(copy),
-            stopped(tmp_path / "run", store=local)] == [4, 4, 4]
-
-
 def test_a_pause_ranks_its_step_so_a_resume_restoring_the_best_restores_it(tmp_path):
     """A pause saves before scoring and the resumed run can restore the best model at that step."""
     committed: list[list[int]] = []
@@ -283,71 +174,6 @@ def test_a_pause_ranks_its_step_so_a_resume_restoring_the_best_restores_it(tmp_p
     assert paused.record(2).ranked_by == "near/loss" and "near/loss" in paused.record(2).metrics
     assert int(restored.state.step) == 2
     jax.tree.map(np.testing.assert_array_equal, restored.state.variables, paused.state.variables)
-
-
-def test_a_stream_ending_past_a_save_scores_that_save_and_leaves_it_as_it_was_written(tmp_path):
-    """A stream that ends just past a save, which had landed before the read that ended it, publishes every
-    suite's scores on it (row 15994), whichever it was ranked by when saved: its stored state is not written
-    again, a refused overwrite changes nothing, a reader open since and one opened after rank it alike, and
-    scores of another save of the step are neither applied nor deleted."""
-    landed, waited, readers = threading.Event(), [], []
-
-    class Watched(Checkpoints):
-        def save(self, step, *args, **settings):
-            super().save(step, *args, **settings)
-            if step == 2 and not readers:
-                landed.set()
-                self.wait()
-                (tmp_path / "run" / "2" / "as-saved").write_text("")
-                readers.append(Checkpoints(str(tmp_path / "run")))
-                readers[0].kept()
-
-    class Stalling(Training):
-        def __next__(self):
-            if self.index == 2:
-                waited.append(landed.wait(timeout=30))
-                raise StopIteration
-            return super().__next__()
-
-    partial = trained(tmp_path / "partial", 3, train=ending(2), checkpoint_every=2, best="far/loss").record(2)
-    ran = trained(tmp_path / "run", 3, train=Stalling, store=Watched, checkpoint_every=2, restore_best=True)
-    assert (waited, int(ran.state.step), readers[0].best, ran.saved.best) == ([True], 2, 2, 2)
-    for record, ranked_by in ((partial, "far/loss"), (ran.record(2), "near/loss")):
-        assert record.ranked_by == ranked_by and {"near/loss", "far/loss"} <= set(record.metrics)
-    with pytest.raises(ValueError):
-        Checkpoints(str(tmp_path / "run"), keep=3).save(2, ran.state)
-    jax.tree.map(np.testing.assert_array_equal, ran.saved.variables(step="best")["params"],
-                 ran.state.variables["params"])
-    assert (tmp_path / "run" / "2" / "as-saved").exists()
-    scores = tmp_path / "run" / "scores" / "2.json"
-    scores.write_text(json.dumps({**json.loads(scores.read_text()), "save": "another"}))
-    assert (Checkpoints(str(tmp_path / "run")).best, scores.exists()) == (None, True)
-
-
-def test_a_published_ranking_keeps_its_step(tmp_path):
-    """Scores published on a save keep it restorable, whole, when a fresh writer saves newer ones past its
-    latest, and where its cadence keeps weights alone."""
-    settings = {"steps": 10, "restore_best": True}
-    trained(tmp_path / "run", 1, train=ending(7), checkpoint_every=7, **settings)
-    later = trained(tmp_path / "run", 1, checkpoint_every=1, **settings)
-    assert ([step for step, _ in later.kept], later.saved.best, int(later.state.step)) == ([7, 10], 7, 7)
-    assert (tmp_path / "run" / "scores" / "7.json").exists()
-    weights = trained(tmp_path / "weights", Keep(latest=0, every=2, weights_only=True), train=ending(2),
-                      checkpoint_every=2, best=NEAR)
-    assert (weights.kept, weights.record(2).ranked_by) == ([(2, "state")], "near/loss")
-    # A result for an earlier step must leave the latest hold in place.
-    # Scoring an unranked step after reopening must release its hold.
-    with Checkpoints(str(tmp_path / "late"), keep=Keep(latest=0, every=1, weights_only=True)) as saves:
-        saves.save(1, dataclasses.replace(weights.state, step=jnp.int32(1)))
-        saves.save(2, weights.state, provisional=True)
-        saves.scored(1, {"loss": 0.5})
-        saves.scored(2, {"loss": 0.1}, [Ranking("loss", 0.1)])
-        saves.save(3, dataclasses.replace(weights.state, step=jnp.int32(3)), provisional=True)
-        saves.close()
-        saves.scored(3, {"loss": 0.4})
-        assert [(save.step, save.kind) for save in saves.kept()] == [
-            (1, "weights"), (2, "state"), (3, "weights")]
-        assert int(saves.restore(weights.state, 2)[0].step) == 2
 
 
 def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path):

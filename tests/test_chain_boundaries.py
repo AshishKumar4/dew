@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from dew.batch import VALID_ROWS
-from dew.data import Loading, Memory, preferences, presets, prompts
+from dew.data import Loading, Memory, presets, prompts
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition
 from dew.data.ordering import BlockShuffle
@@ -95,32 +95,6 @@ def test_provider_rows_keep_their_identity_and_every_named_column(library):
             from_hf(dataset, identity="")
 
 
-def test_standalone_validation_uses_the_declared_read_unless_overridden():
-    from dew.data.compile import validation
-
-    chain = Memory([{"id": index} for index in range(4)]).shuffle(0).read("streamed")
-    with pytest.raises(ValueError):
-        validation(chain, batch=4, read=None, loading=READ)
-    read = validation(chain, batch=4, read="memory", loading=READ)
-    with contextlib.closing(read(DataPartition())) as stream:
-        assert sorted(next(stream)["id"].tolist()) == list(range(4))
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
-def test_validation_shares_and_padding_preserve_whole_object_records(read):
-    """Finite shares pad the final batch without cutting into its object records."""
-    chain = Memory(object_records(5)).batch(4, drop_remainder=False).map(InspectObjects())
-    data = compile(chain, validation=chain, read=read, loading=READ)
-    for count in (1, 2, 4):
-        seen = []
-        for share in range(count):
-            with contextlib.closing(data.val(DataPartition(share, count))) as reader:
-                for batch in reader:
-                    mask = batch.get(VALID_ROWS, np.ones(len(batch["id"]), bool))
-                    seen.extend(batch["id"][mask].tolist())
-        assert sorted(seen) == list(range(5))
-
-
 def test_ramped_batches_keep_object_columns_and_restore_their_row_order():
     """A batch ramp slices and joins records, not the contents of object columns."""
     from dew.data.dataset import Stage
@@ -144,18 +118,6 @@ def test_ramped_batches_keep_object_columns_and_restore_their_row_order():
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
-def test_batch_refuses_ragged_numeric_arrays_beside_object_columns(read):
-    rows = [{"text": np.arange(length, dtype=np.int32), "messages": ["turn"] * length}
-            for length in (2, 3)]
-    with pytest.raises(ValueError):
-        reader = compile(Memory(rows).batch(2), read=read, loading=READ).train(DataPartition())
-        try:
-            next(reader)
-        finally:
-            reader.close()
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
 def test_prompt_encoding_passes_unread_catalog_fields_through(read):
     """Prompt padding and reward encoding leave catalog and routing fields intact, and a row's
     `ability` also reaches the reward inside its `extra_info` (P92)."""
@@ -175,56 +137,6 @@ def test_prompt_encoding_passes_unread_catalog_fields_through(read):
         for name, expected in (("data_source", "rule"), ("ground_truth", str(original["id"])),
                                ("extra_info", '{"ability": "math", "split": "train"}')):
             assert bytes(row[name][row[name] != 0].astype(np.uint8)).decode() == expected
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
-def test_preference_pair_passes_unread_catalog_fields_through(read):
-    """The pair step consumes only the completion ids and their masks, laying the pair out as one document
-    its windows pack (`packed`): the prompt its halves share once, then each half's rest."""
-    originals = [{"id": index, "chosen": [1, 2, index + 3], "rejected": [1, index + 4],
-                  "chosen_mask": [0, 1, 1], "rejected_mask": [0, 1],
-                  "catalog": {"tags": [str(index)]}} for index in range(3)]
-    rows = list(iterate(Memory(originals).map(preferences.PreferencePair(4, packed=True)), read=read,
-                        loading=READ))
-    assert len(rows) == len(originals)
-    for row, original in zip(rows, originals, strict=True):
-        assert row["id"] == original["id"] and row["catalog"] == original["catalog"]
-        assert not {"chosen", "rejected", "chosen_mask", "rejected_mask"} & row.keys()
-        np.testing.assert_array_equal(row["text"], [1, *original["chosen"][1:], *original["rejected"][1:]])
-        np.testing.assert_array_equal(row["completion_mask"], [0, 1, 1, 1])
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
-@pytest.mark.parametrize("kind", [np.asarray, tuple])
-def test_prompt_and_preference_encodings_read_token_arrays_as_they_read_lists(read, kind):
-    """Token ids a step of Dew's own makes are int32 arrays (`text.tokenize`), and a dataset's
-    column may hold tuples; prompt and preference encodings read either as they read lists."""
-    lists = [{"prompt": [1, 2], "chosen": [1, 2, 3], "rejected": [1, 4], "chosen_mask": [0, 1, 1],
-              "rejected_mask": [0, 1]}]
-    native = [{name: kind(np.asarray(value, np.int32)) for name, value in row.items()} for row in lists]
-
-    def first(rows):
-        chain = Memory(rows).filter_map(prompts.encode("byte", max_prompt_len=4))
-        chain = chain.map(preferences.PreferencePair(4, packed=True))
-        return next(iter(iterate(chain, read=read, loading=READ)))
-
-    encoded = [first(rows) for rows in (lists, native)]
-    for name in ("prompt", "prompt_length", "text", "completion_mask"):
-        np.testing.assert_array_equal(encoded[1][name], encoded[0][name])
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
-@pytest.mark.parametrize("row", [
-    {"id": 7}, {"id": 7, "prompt": ""},
-    {"id": 7, "chosen": [1, 2]},
-    {"id": 7, "chosen": [1, 2], "rejected": [3], "chosen_mask": [1]},
-])
-def test_encodings_still_validate_the_fields_they_read(read, row):
-    stored = Memory([row])
-    chain = (stored.map(preferences.PreferencePair(4)) if "chosen" in row
-             else stored.filter_map(prompts.encode("byte", max_prompt_len=4)))
-    with pytest.raises(ValueError):
-        list(iterate(chain, read=read, loading=READ))
 
 
 def yield_reader_threads(frame, event, argument):

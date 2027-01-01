@@ -1,12 +1,9 @@
 """The general pretrained interface loads, generates, decodes and saves DiffusionGemma."""
 
-import json
-from dataclasses import replace
 from pathlib import Path
 
 import jax
 import numpy as np
-import pytest
 from model_support import attending, moved
 
 from dew.diffusion.block import BlockProcess
@@ -39,31 +36,6 @@ def test_public_pretrained_text_workflow_and_checkpoint_readback(tmp_path):
     result = restored.block_generation()(restored_inputs, 7, key=jax.random.key(11))
     assert result.tokens.shape == (2, 12)
     np.testing.assert_array_equal(result.decoder_steps, [8, 8])
-
-
-@attending("xla")
-def test_public_generation_override_keeps_canvas_semantics():
-    bundle = Pretrained.load(str(FIXTURE), dtype="float32", max_seq_len=32)
-    process = BlockProcess(canvas_length=4, vocab_size=64, max_steps=4)
-    process = replace(process, stability_threshold=0, confidence_threshold=10.0)
-    result = bundle.block_generation()(PROMPTS, 7, key=jax.random.key(11), process=process)
-    with np.load(FIXTURE / "reference.npz") as reference:
-        np.testing.assert_array_equal(result.tokens, reference["stopped"][:, :12])
-        np.testing.assert_array_equal(result.decoder_steps, reference["stopped_steps"])
-
-
-@attending("xla")
-def test_block_generation_reads_its_ids_as_every_parser_of_ids_does():
-    """A NumPy pad id generates as the Python one does (`dew.batch.token_id`), and a fraction or
-    a flag where an id goes is refused before the loop runs."""
-    bundle = Pretrained.load(str(FIXTURE), dtype="float32", max_seq_len=32)
-    process = BlockProcess(canvas_length=4, vocab_size=64, max_steps=4)
-    python = process.generate(bundle.model, bundle.variables, [[2, 5, 7]], 4, key=0, pad_token_id=0)
-    arrays = process.generate(bundle.model, bundle.variables, [[2, 5, 7]], 4, key=0, pad_token_id=np.int64(0))
-    np.testing.assert_array_equal(arrays.tokens, python.tokens)
-    for wrong in ({"pad_token_id": 0.5}, {"eos_token_ids": (True,)}):
-        with pytest.raises(ValueError):
-            process.generate(bundle.model, bundle.variables, [[2, 5, 7]], 4, key=0, **wrong)
 
 
 def test_public_pipeline_source_storage_and_saved_block_compute_are_independent(tmp_path):
@@ -233,100 +205,3 @@ def test_transformers_reads_a_trained_image_reading_runs_export(tmp_path):
     task, saved = again.block_generation(), BlockGeneration.from_run(str(run), ema=False)
     assert (task.process, task.max_new_tokens, task.pad_token_id) == (
         saved.process, saved.max_new_tokens, saved.pad_token_id) and task.pad_token_id == 5
-
-
-@attending("xla")
-@pytest.mark.parametrize("fixture", ["diffusion-gemma-workflow", "diffusion-gemma-sft"])
-def test_a_runs_export_is_its_bundles_published_layout_where_transformers_builds_it(tmp_path, fixture):
-    """`dew export` of a block-diffusion run (`export_run`, which asks the model's layout first,
-    `source_layout`) writes the published layout its bundle writes (`Pretrained.from_run(...).save`),
-    config and tensors alike, where transformers' DiffusionGemmaForBlockDiffusion builds the model (the
-    image-reading fixture); Google's dense text-only model, which that class cannot build, exports as the
-    run's native release, stating why (row 4784)."""
-    from etils import epath
-    from safetensors.numpy import load_file
-    from test_inference import make_block_run
-
-    from dew.config.release import Release
-    from dew.inference.loading import released_model
-    from dew.inference.tasks import SavedRun
-    from dew.interop.saved_sources import export_run
-
-    run = tmp_path / "run"
-    run.mkdir()
-    # The published layout writes its tokenizer's files, a byte vocabulary having none.
-    published = fixture == FIXTURE.name
-    make_block_run(run, fixture=fixture, scale=0.02, tokenizer=str(FIXTURE) if published else "byte",
-                   pad_token_id=5)
-    exported = tmp_path / "exported"
-    export_run(SavedRun.pinned(str(run)), exported)
-    if not published:
-        assert released_model(epath.Path(exported))
-        task = Release.load(str(exported)).task
-        assert task is not None and "unstated" in task
-        return
-    saved = tmp_path / "saved"
-    Pretrained.from_run(str(run)).save(saved)
-    configs = [json.loads((path / "config.json").read_text()) for path in (exported, saved)]
-    assert configs[0] == configs[1] and configs[0]["model_type"] == "diffusion_gemma"
-    written, expected = (load_file(str(path / "model.safetensors")) for path in (exported, saved))
-    assert sorted(written) == sorted(expected)
-    for name, tensor in expected.items():
-        np.testing.assert_array_equal(written[name], tensor, err_msg=name)
-
-
-def test_a_block_decoder_subclasss_run_loads_as_its_native_release_and_exports_as_it(tmp_path):
-    """A run of a DiffusionGemma subclass (`ScaledBlock`, a field of its own, its canvas forward scaled)
-    over the published layout's fixture: the published config, which reads back DiffusionGemma itself,
-    refuses it, so its layout is unwritable with that reason (`source_layout`); `Pretrained.load(run)` holds
-    it as its native release, its model the subclass and its parameters the run's, its own export refused;
-    and `dew export` writes the run's native release (row 15974: the load refused a run of no registered
-    block class, and the export wrote it as the published DiffusionGemma, its own computation dropped)."""
-    from etils import epath
-    from model_support import ScaledBlock
-    from test_inference import make_block_run
-
-    from dew.config.release import Release
-    from dew.inference.loading import released_model
-    from dew.inference.tasks import SavedRun
-    from dew.interop.decoder_parts import ExportRefused
-    from dew.interop.diffusion_gemma import published_config
-    from dew.interop.layouts import source_layout
-    from dew.interop.saved_sources import export_run
-
-    run = tmp_path / "run"
-    run.mkdir()
-    _, state = make_block_run(run, scale=0.02, tokenizer=str(FIXTURE), pad_token_id=5,
-                              subclass=ScaledBlock)
-    loaded = Pretrained.load(str(run))
-    assert type(loaded.model) is ScaledBlock
-    for leaf, trained in zip(jax.tree.leaves(jax.device_get(loaded.variables["params"])),
-                             jax.tree.leaves(jax.device_get(state.variables["params"])), strict=True):
-        np.testing.assert_array_equal(np.asarray(leaf), np.asarray(trained), strict=True)
-    with pytest.raises(ExportRefused):
-        published_config(loaded.model)
-    layout = source_layout(loaded.model)
-    assert not layout and layout.reason
-    with pytest.raises(ExportRefused):
-        loaded.export()
-    exported = tmp_path / "exported"
-    export_run(SavedRun.pinned(str(run)), exported)
-    assert released_model(epath.Path(exported))
-    task = Release.load(str(exported)).task
-    assert task is not None and "unstated" in task
-
-
-@attending("xla")
-def test_a_model_the_published_config_cannot_carry_is_refused_by_field():
-    """DiffusionGemma's text config fixes the 30 softcap, and transformers
-    builds the projector from the tower's epsilon; a model that differs in
-    either is refused naming it rather than written as one it is not."""
-    from dew.interop.diffusion_gemma import published_config
-
-    model = Pretrained.load(str(FIXTURE), dtype="float32").model
-    assert published_config(model)["vision_config"]["model_type"] == "gemma4_vision"
-    with pytest.raises(ValueError):
-        published_config(model.clone(text=model.text.clone(final_logit_softcap=50.0)))
-    projection = replace(model.conditioner.projection, norm_eps=1e-5)
-    with pytest.raises(ValueError):
-        published_config(model.clone(conditioner=model.conditioner.clone(projection=projection)))

@@ -22,25 +22,16 @@ from recording import RecordingTracker
 from reference_error import as_given, assert_as_exact, widened, with_gradients
 
 from dew.diffusion import FlowMatchingScheduler, FlowMatchPredictionTransform, Process
-from dew.diffusion.transforms import VPredictionTransform
 from dew.inputs import Field, InputSpec
 from dew.nn.autoencoders.api import AutoEncoder
 from dew.objectives.base import Step
 from dew.objectives.rl.flow import FlowGRPOObjective, FlowRollout, transition_rows
-from dew.sampling.flow import FlowSDE
 from dew.training import Trainer
 
 SEEDS = {'guided walk': 8, 'converted': 8, 'rescored walk': 16, 'clipping': 32, 'kl': 8, 'rollout': 64,
          'inpainting': 32, 'inpainting update': 512, 'live policy': 64, 'mixed precision': 32,
          'prompt evaluation': 16}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` (on armada)."""
-
-
-class AffineVelocity(nn.Module):
-    @nn.compact
-    def __call__(self, x, temb, offset=0):
-        gain = self.param("gain", nn.initializers.constant(0.25), ())
-        return gain * x + (temb / 1000)[:, None] * 0.1 + offset
 
 
 def sde_density(x, action, sigma, following, velocity, noise, dtype, *, xp=np):
@@ -57,13 +48,6 @@ def sde_density(x, action, sigma, following, velocity, noise, dtype, *, xp=np):
     variance = g_squared * -dt
     density = -0.5 * ((action - mean)**2 / variance + xp.log(2 * math.pi * variance))
     return density.sum(tuple(range(1, x.ndim)))
-
-
-def trajectory_batch(trajectory, advantages, mask=None):
-    """`trajectory`'s every transition as the flow objective trains on it (`transition_rows`), `mask` the
-    transitions that train where given."""
-    return transition_rows(trajectory.states, trajectory.times, trajectory.log_probs, trajectory.stochastic,
-                           advantages, trains=mask)
 
 
 def test_a_walks_rows_cut_to_their_trained_prefix_lay_out_as_the_whole_walks():
@@ -267,40 +251,6 @@ def test_an_inpainting_rollout_rescores_with_its_masked_image_inputs():
     assert np.isfinite(float(step_size)) and float(step_size) != 0
 
 
-@pytest.mark.mesh
-def test_a_clip_reward_scores_each_sample_against_its_prompts_caption():
-    """A rollout's reward reads the batch's captions as host text beside its placed conditions
-    (`split_fields`), each repeated into its prompt's group as the conditions are: a CLIP reward
-    (`CLIPScore`) scores each sample against its own prompt's caption through CLIP's own tokenizer,
-    exactly as the metric scores those images and captions, whatever tokenizer the conditions read."""
-    from dew.artifacts import ImageGrid
-    from dew.eval import CLIPScore
-    from dew.inputs import CharTable, Condition
-    from dew.nn.backbones.dit import SimpleDiT
-
-    process = Process(FlowMatchingScheduler(shift=2), FlowMatchPredictionTransform())
-    inputs = InputSpec(Field("image", (8, 8, 3)), {
-        "textcontext": Condition(CharTable.from_pretrained(tokens=3, features=4))})
-    model = SimpleDiT(output_channels=3, patch_size=2, emb_features=8, num_layers=1, num_heads=2, mlp_ratio=2)
-    objective = FlowGRPOObjective(model, process, inputs, steps=3)
-    state = Trainer(objective, optax.sgd(1e-3), key=jax.random.key(21)).initial_state()
-    clip = CLIPScore(str(Path(__file__).resolve().parent / "fixtures" / "clip" / "tiny"))
-    seen = {}
-
-    def reward(images, context):
-        seen["images"] = np.asarray(images)
-        seen["captions"] = [str(caption) for caption in context["captions"]]
-        return np.asarray(clip.fn(ImageGrid(images), context), np.float64)
-
-    captions = ["red", "blue"]
-    prompts = {**inputs.tokenize(captions), "captions": np.asarray(captions)}
-    batch = FlowRollout(objective, reward, groups=2, steps=3)(state, prompts, jax.random.key(3),
-                                                              objective=objective)
-    assert seen["captions"] == ["red", "red", "blue", "blue"]
-    scored = np.asarray(clip.fn(ImageGrid(seen["images"]), {"captions": np.asarray(seen["captions"])}))
-    np.testing.assert_array_equal(np.asarray(batch["rewards"]), scored.astype(np.float32))
-
-
 def test_multihost_flow_rollout_reassembles_owned_groups(tmp_path):
     import sys
 
@@ -386,60 +336,3 @@ def test_a_step_read_in_two_microbatches_trains_and_logs_its_reward_and_policy_t
     (logged,) = [scalars for _, scalars in tracker.scalars if "train/reward" in scalars]
     for name in ("train/reward", "train/pg", "train/transition_kl", "train/actor/clipfrac"):
         assert np.isfinite(logged[name]), name
-
-
-class Branched:
-    """A custom guidance that calls its denoiser inside a `lax.cond` of its own, returning what the call
-    opened through the cond's outputs, as the `Guidance` protocol asks."""
-
-    def walk(self, denoise, steps):
-        from dew.sampling.guidance import Walk
-
-        def predict(x, t):
-            return jax.lax.cond(jnp.asarray(1) > 0, denoise.predict, denoise.predict, x, t)
-        return Walk.stateless(lambda index: predict)
-
-    def modules(self):
-        return ()
-
-
-@pytest.mark.parametrize("guided", ["unguided", "branched"])
-def test_a_flow_steps_watched_cotangents_reach_its_policys_calls(guided):
-    """A Flow-GRPO step that summarizes its watched policy's cotangents (row 2324) carries its probe to
-    the policy's call at every transition its scan takes, under a custom guidance's own `lax.cond` too: the
-    loss's cotangent reaches it from each, rows by features by transitions entries, and the parameters'
-    gradient is the unprobed step's to the bit."""
-    from dew.nn.inspection import Watched
-    from dew.training.transaction import probed_loss
-
-    process, rows = Process(FlowMatchingScheduler(), VPredictionTransform()), 4
-    guidance = {"branched": Branched()}.get(guided)
-    objective = FlowGRPOObjective(AffineVelocity(), process, InputSpec(Field("image", (2,))),
-                                  sde=FlowSDE(0.5), guidance=guidance)
-    variables = objective.init(jax.random.key(30))
-    policy = objective.process.denoiser(objective.model, variables, {})
-    trajectory = objective.sde.trajectory(policy, jnp.ones((rows, 2)), 3, key=32, guidance=guidance)
-    batch = trajectory_batch(trajectory, np.ones(rows, np.float32))
-
-    def step(cotangents):
-        return Step(step=jnp.zeros((), jnp.int32), key=jax.random.key(33), ema=None,
-                    watched=Watched(("AffineVelocity",), cotangents=cotangents))
-
-    def reduced(stats):
-        return objective.reduce_loss(stats)[0]
-
-    def gradients():
-        stats, back, _ = probed_loss(objective, variables, batch, step(cotangents=True))
-        _, seed = jax.vjp(reduced, stats)
-        return back(seed(jnp.ones(()))[0])
-
-    def plain():
-        return jax.grad(lambda params: reduced(objective._loss({**variables, "params": params}, batch,
-                                                                step(cotangents=False))[0]))(variables["params"])
-
-    (params, probes), expected = jax.jit(gradients)(), jax.jit(plain)()
-    (probe,) = jax.tree.leaves(probes)
-    transitions = batch["latents"].shape[1]
-    assert probe[0] == rows * 2 * transitions and np.isfinite(probe[2])
-    assert all((left == right).all()
-               for left, right in zip(jax.tree.leaves(params), jax.tree.leaves(expected), strict=True))

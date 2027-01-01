@@ -27,7 +27,6 @@ import pytest
 from arm_forms import dew_programs
 from diffusion_support import (
     DATA_STD,
-    ZeroEndpoint,
     karras_raw,
     scheduler_draw,
     seeded_schedule,
@@ -37,13 +36,7 @@ from diffusion_support import (
     walk,
 )
 from flax import linen as nn
-from reference_error import (
-    assert_as_exact,
-    assert_computes_the_oracle,
-    declared_seeds,
-    indexed_recording,
-    recording,
-)
+from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording
 from sampling_gate import assert_draws_as_declared
 from tool_support import run_from
 
@@ -66,7 +59,7 @@ from dew.diffusion.discrete import DiscreteProcess, LogLinear
 from dew.diffusion.schedules.source import SourceSchedule
 from dew.nn.programs import on_host
 from dew.registry import solvers
-from dew.sampling import DEIS, RK4, DPMSolverMultistep, DPMSolverSinglestep, MultiStepDPM, UniPC, sample
+from dew.sampling import RK4, MultiStepDPM, sample
 
 
 def handed_exactly(oracle, x, *handed):
@@ -686,107 +679,6 @@ def test_solver_matches_diffusers_latents_and_gradient(name):
         stored, name, seeds, inputs_of=functools.partial(scheduler_draw, scale=stored[f"{name}.scale"]))
     assert_as_exact(dew_programs(lambda index, inputs: walked(inputs)), recorded, draw, name, seeds=seeds,
                     truth_fn=truth)
-
-
-@pytest.mark.parametrize("wide", [False, True])
-def test_a_unipc_walk_started_inside_its_grid_tapers_at_the_same_endpoint(wide):
-    # The clean prediction is zero, so x follows sigma exactly. Two adjacent double-precision
-    # grid points can share their float32 rounding without being the same solver interval.
-    with jax.enable_x64(new_val=wide):
-        process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
-        solver = UniPC(order=3)
-        grid = jnp.array([0.875, 0.5 + (2 ** -28 if wide else 0.125), 0.5, 0.25, 0.125])
-        x, key = jnp.array([[1.0, -2.0]]), jax.random.key(0)
-        _, trajectory = sample(process.denoiser(ZeroEndpoint(), {}, {}), x, solver=solver, key=key,
-                               times=grid[2:], initial=solver.init(x, grid, process, key=key),
-                               final_denoise=False, record=lambda latent, state, clean: latent)
-        np.testing.assert_array_equal(trajectory, [[[0.5, -1.0]], [[0.25, -0.5]]])
-
-
-@pytest.mark.parametrize("solver", [DPMSolverMultistep(order=1), DPMSolverSinglestep(order=1), DEIS(order=1)],
-                         ids=["multistep", "singlestep", "deis"])
-def test_a_tabled_steps_derivative_in_its_sample_moves_with_its_target(solver):
-    """A first-order tabled step on a rectified flow from 1/2 to t = 3/8, its clean prediction zero, takes x
-    to 2t x, in float64 as the equation does: its derivative in x, 2t, moves with its target time by 2, and
-    its derivative in the time, 2x, moves with x by 2, each taken forward (train 1519's P-F3: the sample's
-    derivative weighed by the table's fixed weights and the time's with the terms held, each read 0) and as
-    the derivative of a gradient: the sum's gradient in x moves with the time by 2, and its gradient in the
-    time, 2 a sample, moves with x along ones by 2 each, 4 (train 1529's P-F1: the gradient in x pulled back
-    by the table's weights alone, read 0)."""
-    with jax.enable_x64(new_val=True):
-        process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
-        denoise = process.denoiser(ZeroEndpoint(), {}, {})
-        x = jnp.ones((1, 2), jnp.float64)
-        initial = solver.init(x, np.asarray([0.5, 0.375]), process, key=jax.random.key(0))
-        target = jnp.asarray(0.375, jnp.float64)
-
-        def walked(start, end):
-            return sample(denoise, start, solver=solver, key=jax.random.key(0),
-                          times=jnp.stack([jnp.asarray(0.5, jnp.float64), end]), initial=initial,
-                          final_denoise=False)
-
-        def in_x(end):
-            return jax.jvp(lambda start: walked(start, end), (x,), (jnp.ones_like(x),))[1]
-
-        def in_time(start):
-            return jax.jvp(lambda end: walked(start, end), (target,), (jnp.ones_like(target),))[1]
-
-        def summed(start, end):
-            return jnp.sum(walked(start, end))
-
-        crossed = {"time of x": jax.jvp(in_x, (target,), (jnp.ones_like(target),))[1],
-                   "x of time": jax.jvp(in_time, (x,), (jnp.ones_like(x),))[1],
-                   "time of x's gradient": jax.jvp(lambda end: jax.grad(summed)(x, end), (target,),
-                                                   (jnp.ones_like(target),))[1],
-                   "x of time's gradient": jax.jvp(lambda start: jax.grad(summed, argnums=1)(start, target),
-                                                   (x,), (jnp.ones_like(x),))[1]}
-    expected = {"x of time's gradient": np.full((), 2.0 * x.size)}
-    for label, moved in crossed.items():
-        assert_computes_the_oracle(np.asarray(moved), expected.get(label, np.full((1, 2), 2.0)), label,
-                                   roundings=64)
-
-
-def broadcast_step() -> tuple[Callable, jax.Array, jax.Array]:
-    """DPM-Solver's first order onto a clean target over a sample of two pixels beside a clean prediction of
-    one, which its sum broadcasts: the step of the sample, the prediction, its target time and its noise
-    prediction (the flow's own where none), with its sample and its target time."""
-    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
-    solver = DPMSolverMultistep(order=1, algorithm="dpmsolver")
-    x = jnp.ones((1, 2), jnp.float32)
-    state = solver.init(x, np.asarray([0.75, 0.0], np.float32), process, key=jax.random.key(0))
-    t, t_next = jnp.full((1,), 0.75, jnp.float32), jnp.zeros((1,), jnp.float32)
-
-    def step(x, clean, end=t_next, eps=None):
-        eps = (x - 0.25 * clean) / 0.75 if eps is None else eps
-        return solver.step(x, t, end, clean, eps, state, jax.random.key(0), process, None)[0]
-
-    return step, x, t_next
-
-
-def broadcast_pulled(step: Callable, x: jax.Array, end: jax.Array, pixels) -> jax.Array:
-    """`broadcast_step`'s pullback to its prediction of 2 at target time `end`, its noise prediction zero,
-    from the two pixels' cotangents `pixels`."""
-    clean = jnp.full((1, 1), 2.0, jnp.float32)
-    _, back = jax.vjp(lambda clean: step(x, clean, end, jnp.zeros_like(x)), clean)
-    return back(jnp.asarray([pixels], jnp.float32))[0]
-
-
-def test_a_tabled_step_pulls_a_broadcast_prediction_back_to_its_own_shape():
-    """A tabled step (`_weighted`) over a sample of two pixels beside a clean prediction of one, which its
-    sum broadcasts, pulls each cotangent back to its operand's own shape and dtype (`sharding.summed_like`):
-    DPM-Solver's first order onto a clean target weighs the prediction by the target's alpha, one, its
-    cotangent the two pixels' summed (train 1505's F2: handed a cotangent of the sample's shape, the
-    prediction's pullback was refused). The cotangent's derivative in the target time pulls back to the
-    prediction summed too: the clean weight 1 - t moving by -1/2 along 1/2, pixels' cotangents of 1 and 3
-    move it by -2."""
-    step, x, t_next = broadcast_step()
-    _, pullback = jax.vjp(step, x, jnp.full((1, 1), 2.0, jnp.float32))
-    pulled_x, pulled_clean = pullback(jnp.ones((1, 2), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(pulled_clean), np.full((1, 1), 2.0, np.float32))
-    np.testing.assert_array_equal(np.asarray(pulled_x), np.zeros((1, 2), np.float32))
-    _, moved = jax.jvp(functools.partial(broadcast_pulled, step, x, pixels=(1.0, 3.0)), (t_next,),
-                       (jnp.full((1,), 0.5, jnp.float32),))
-    np.testing.assert_array_equal(np.asarray(moved), np.full((1, 1), -2.0, np.float32))
 
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])

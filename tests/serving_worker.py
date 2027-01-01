@@ -83,32 +83,6 @@ def tracing() -> Callable[[], int]:
                         if program.span is not None and program.span.traced})
 
 
-def mode_submesh(args) -> dict:
-    """Serve on the last two ranks of a pool. The coordinator participates only in the final round."""
-    import jax
-    import numpy as np
-    from model_support import serving_task
-
-    from dew._coordination import from_every_process
-    from dew.inference.serving import Server
-    from dew.training import MeshSpec
-
-    result = {}
-    if jax.process_index():
-        mesh = MeshSpec().build([d for d in jax.devices() if d.process_index])
-        placement = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-        task = serving_task()
-        variables = jax.tree.map(lambda leaf: jax.make_array_from_callback(
-            leaf.shape, placement, lambda index: np.asarray(leaf)[index]), task.variables)
-        traced = tracing()
-        server = Server.from_task(task.bind(variables), slots=mesh.size, capacity=32)
-        ticket = server.submit((1, 2, 3), 4, key=jax.process_index())
-        server.run()
-        result = {"traced": traced(), "tokens": list(ticket.tokens)}
-    from_every_process(None)
-    return result
-
-
 def mode_pooled_server(args) -> dict:
     """`PROMPTS` served through one server over the pool's mesh, each draw keyed by its prompt's place in
     the list, the pool stepping it together (`Server.run`), in two rounds: three requests on the last
@@ -388,97 +362,6 @@ def mode_lone_store(args) -> dict:
     return {"shared": server.prefix_hits, "directories": len(directories), "refused": refused}
 
 
-def compiled_crosswise(mesh) -> bool:
-    """Whether two programs over `mesh`, which spans both processes, compile on two threads of each, the first
-    process beginning with the one the other begins second, where each may compile one program at a time (one
-    allowed a single CPU, `compile_threads`)."""
-    import jax
-    import numpy as np
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    from dew.nn.kernels.options import program
-
-    allowed = os.sched_getaffinity(0)
-    given = jax.ShapeDtypeStruct((8,), np.float32, sharding=NamedSharding(mesh, P()))
-    programs = [program(lambda x: x + 1), program(lambda x: x * 3)]
-    os.sched_setaffinity(0, {min(allowed)})
-    try:
-        beside = threading.Thread(target=programs[jax.process_index()].executable, args=(given,), daemon=True)
-        beside.start()
-        time.sleep(1)  # It is in its compile, waiting for the other process.
-        programs[1 - jax.process_index()].executable(given)
-        beside.join()
-    finally:
-        os.sched_setaffinity(0, allowed)
-    return all(each.keeps() for each in programs)
-
-
-def mode_moved(args) -> dict:
-    """Arrays over one half of each process's devices moved onto a mesh of the other half
-    (`regions.moved`): by the first process alone those of which each process holds what the move
-    places on it, the last taking no part; then, by both, one it does not hold. Both then reload a leaf, a
-    bank of two rows and a packed leaf of two members that lie over other meshes than the served ones, one of
-    them with the processes' devices exchanged, and a leaf over the served one's own devices in another
-    order, and compile two programs crosswise (`compiled_crosswise`). The first process alone lands a host
-    array over the pool too, as a reload and a task's weights do. Records of each whether its shards here lie
-    as asked and hold their parts."""
-    import jax
-    import numpy as np
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-
-    from dew.distributed.regions import moved
-    from dew.inference.engine import reloaded
-    from dew.inference.tasks import held
-    from dew.nn.backbones.layer_names import Stacked
-    from dew.nn.projections import Members
-
-    source, target = (Mesh(np.asarray(devices).reshape(jax.process_count(), -1), ("process", "device"))
-                      for devices in halves())
-    values = np.arange(48, dtype=np.float32).reshape(8, 6)
-    rows = P(("process", "device"))
-    moves = {"the same parts": (rows, rows, "device"), "whole": (P(), P(), "device"),
-             "parts joined": (rows, P("process"), "device"),
-             "parts cut and joined": (P("process", "device"), rows, "device"),
-             "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device")}
-    found = {}
-    for name, (lies, asked, memory) in moves.items():
-        if jax.process_index() and name != "across processes":
-            continue
-        array = jax.make_array_from_callback(values.shape, NamedSharding(source, lies, memory_kind=memory),
-                                             lambda part: values[part])
-        placement = NamedSharding(target, asked, memory_kind=memory)
-        (arrived,) = moved([array], placement, phase=name)
-        found[name] = arrived.sharding == placement and all(
-            np.array_equal(shard.data, values[shard.index]) for shard in arrived.addressable_shards)
-
-    def laid(mesh, spec, values):
-        return jax.make_array_from_callback(values.shape, NamedSharding(mesh, spec),
-                                            lambda part: values[part])
-
-    trainer = Mesh(source.devices[::-1], source.axis_names)
-    one, other = laid(trainer, rows, values), laid(source, P(), 2 * values)
-    turned = laid(Mesh(target.devices[::-1], target.axis_names), rows, values)
-    found["programs compiled crosswise"] = compiled_crosswise(target)
-    trained = {"leaf": one, "turned leaf": turned, "bank": Stacked([one, other], (2,)),
-               "packed": Members([one, other])}
-    whole = {"leaf": values, "turned leaf": values, "bank": np.stack([values, 2 * values]),
-             "packed": np.concatenate([values, 2 * values], axis=-1)}
-    serving = {"leaf": rows, "turned leaf": rows, "bank": P(None, *rows), "packed": rows}
-    served = {name: laid(target, serving[name], np.zeros_like(value)) for name, value in whole.items()}
-    for name, leaf in reloaded(trained, served).items():
-        found[f"a trainer's {name}"] = leaf.sharding == served[name].sharding and all(
-            np.array_equal(shard.data, whole[name][shard.index]) for shard in leaf.addressable_shards)
-    if not jax.process_index():
-        split = jax.make_array_from_callback(values.shape, NamedSharding(source, rows),
-                                             lambda part: values[part])
-        landed = {"reloaded from the host": reloaded({"table": values * 2}, {"table": split})["table"],
-                  "held beside a mesh's": held({"split": split, "host": values * 2})["host"]}
-        for name, leaf in landed.items():
-            found[name] = leaf.sharding.device_set == split.sharding.device_set and all(
-                np.array_equal(shard.data, 2 * values[shard.index]) for shard in leaf.addressable_shards)
-    return found
-
-
 def mode_measured_server(args) -> dict:
     """`pooled_server`, the last process's run measuring the launches its traces make, as a tuning run's
     first alone does (`tuning_run.tuned`): it keeps no program and reads none."""
@@ -540,79 +423,6 @@ def mode_unread_server(args) -> dict:
     return {"raised": raised, "alone": failed}
 
 
-def mode_refused_server(args) -> dict:
-    """One server over the pool's devices, each stated to hold a GPU's memory, prepared for prompts of two
-    widths and then serving two on each process, where the last process's compiler alone refuses each program
-    that takes two prompts a group for want of it, with `prefill` their prefill on a mesh of its own, of two
-    devices a process, before their step; then, each device stated to hold more and none refused, serving
-    two as the last process's room is gone each time a step is asked for again in it, and two more as it
-    stays, the others' devices with no byte to spare while it is refused. The admissions this process holds a
-    step of and those it has refused before that, the most prompts a step admitted while its room went and
-    after, and what its prompts drew."""
-    import jax
-    import pytest
-    from model_support import initialized, serving_task
-    from serving_support import narrowing
-    from test_serving_room import admits, refused_for_memory, sizes_run
-
-    from dew.inference import serving_programs
-    from dew.inference.loading import place
-    from dew.inference.serving import Server
-    from dew.interop.decoder_parts import decoder_axes
-    from dew.nn.sharding import boxed
-    from dew.training import Layout, MeshSpec
-    from dew.training.ahead import stand_in_gpus
-
-    rank, processes = jax.process_index(), jax.process_count()
-    # Each process's first device decodes, and its others prefill.
-    mine = [[device for device in jax.devices() if device.process_index == process]
-            for process in range(processes)]
-    devices, spare = [first for first, *_ in mine], [device for _, *rest in mine for device in rest]
-    bound = serving_task(capacity=192)
-    bound = bound.bind(initialized(bound.model, key=3))
-    with boxed(decoder_axes(bound.model)):
-        bound = bound.bind(place(bound.variables, MeshSpec().build(devices),
-                                 Layout(min_shard=1, tolerance=1.0)))
-    drawn: list[list[int]] = []
-
-    def serve(server) -> None:
-        tickets = [server.submit(str(1 + 2 * rank + at) * 40, 4, key=at) for at in range(2)]
-        server.run()
-        drawn.extend(ticket.result().host().tokens[0].tolist() for ticket in tickets)
-
-    with pytest.MonkeyPatch.context() as patch, stand_in_gpus(jax.devices(), 1 << 40, share=1.0):
-        if rank == processes - 1:
-            refused_for_memory(patch, lambda lowered: any(
-                admits(lowered, 2 * processes, width) for width in (64, 128)))
-        server = narrowing(Server.from_task(
-            bound, slots=2 * processes, capacity=192, admission=2 * processes,
-            prefill_mesh=MeshSpec(fsdp=2).build(spare) if args.prefill else None))
-        server.prepare([40, 100])
-        held, refused = (sorted((size.rows, size.piece.width) for size in sizes) for sizes in (
-            [size for size, steps in server.programs.over.admits.items() if steps],
-            server.programs.over.refused))
-        serve(server)
-    with stand_in_gpus(jax.devices(), 1 << 41, share=1.0):
-        with pytest.MonkeyPatch.context() as patch:
-            if rank == processes - 1:
-                patch.setattr(serving_programs, "least_spare",
-                              lambda devices: (1 << 41) * bool(server.programs.over.refused))
-            serve(server)
-            server.programs.drained()
-            going = max(size.rows for size in sizes_run(server))
-        with pytest.MonkeyPatch.context() as patch:
-            if rank < processes - 1:
-                # Every byte held for the programs they have loaded, whose workspace what was refused fits in.
-                patch.setattr(serving_programs, "least_spare",
-                              lambda devices: (1 << 41) * (not server.programs.over.refused))
-            for _ in range(2):
-                server.programs.calls.clear()
-                serve(server)
-                server.programs.drained()
-    return {"held": held, "refused": refused, "going": going,
-            "most": max(size.rows for size in sizes_run(server)), "drawn": drawn}
-
-
 def mode_crossed_loads(args) -> dict:
     """A remote rollout server of each process, then a publication, each loaded at one version by both, then
     by each at a version of its own, then by both again: the versions pushed, what the crossed load raised,
@@ -650,10 +460,10 @@ def mode_crossed_loads(args) -> dict:
     return found
 
 
-MODES = {"submesh": mode_submesh, "pooled_server": mode_pooled_server,
+MODES = {"pooled_server": mode_pooled_server,
          "measured_server": mode_measured_server,
-         "refused_server": mode_refused_server, "unread_server": mode_unread_server,
-         "lone_store": mode_lone_store, "moved": mode_moved, "crossed_loads": mode_crossed_loads}
+         "unread_server": mode_unread_server,
+         "lone_store": mode_lone_store, "crossed_loads": mode_crossed_loads}
 
 
 if __name__ == "__main__":

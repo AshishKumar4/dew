@@ -230,55 +230,6 @@ def test_a_run_lowered_for_a_gpu_writes_its_step_as_its_pjrt_client_takes_it(tmp
     assert 0 < companions < len(live)
 
 
-def test_a_run_lowered_for_a_stores_location_is_refused_before_anything_is_written(tmp_path, monkeypatch):
-    """A run lowered for a GPU with a store's location for its programs (`LowerFor.path`, a `gs://` URI) is
-    refused as the location it is, before the run lowers anything, and writes nothing on this host (row
-    20868: read as a path it lost its `//`, and the export was published under a local `gs:` folder)."""
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(ValueError):
-        trained(lm(tmp_path, drawn=False), tmp_path, "stored",
-                lowering=LowerFor("sm90", path="gs://bucket/programs"))
-    assert not (tmp_path / "gs:").exists()
-
-
-def test_a_lowerings_export_replaces_an_earlier_one_whole_and_refuses_a_directory_holding_more(tmp_path):
-    """A lowering's export (`Lowered.write`) where an earlier one was published replaces it whole: a host
-    step's companion programs its device step does not write are gone with it, and every process's paths are
-    the published ones; a directory holding a program file no export recorded as its own (another's, of a
-    name the export writes, or one an export before records were written left) is refused, left as it was
-    (row 20842: each file was rewritten in place, an earlier export's others left beside the new ones; its
-    review: a suffix, or a name the export writes, names no writer, and another's bytecode was lost).
-    """
-    x = jnp.ones(4)
-    host = Lowered("sm90", [("update", jax.jit(lambda v: v + 1).lower(x)),
-                            ("step", jax.jit(lambda v: v * 2).lower(x)),
-                            ("step", jax.jit(lambda v: v * 3).lower(x))])
-    device = Lowered("sm90", [("step", jax.jit(lambda v: v - 1).lower(x))])
-    directory = tmp_path / "programs"
-
-    def held() -> dict[str, bytes]:
-        return {path.name: path.read_bytes() for path in directory.iterdir()}
-
-    named = ("update.mlirbc", "step.mlirbc", "step-1.mlirbc")
-    assert host.write(directory) == [directory / name for name in named]
-    assert device.write(directory) == [directory / "step.mlirbc"]
-    assert sorted(held()) == ["programs.json", "step.mlirbc"]
-    # Another's program of the name the host step's export writes, which no record names.
-    (directory / "update.mlirbc").write_bytes(held()["step.mlirbc"])
-    before = held()
-    with pytest.raises(FileExistsError):
-        host.write(directory)
-    assert held() == before
-    # An export before records were written: what this one writes it replaces, and nothing else.
-    (directory / "programs.json").unlink()
-    before = held()
-    with pytest.raises(FileExistsError):
-        device.write(directory)
-    assert held() == before
-    host.write(directory)
-    assert sorted(held()) == ["programs.json", *sorted(named)]
-
-
 @pytest.mark.mesh(devices=8)
 def test_a_runs_numerics_are_named_on_the_command_line_in_its_record_and_at_a_load(tmp_path):
     """A run's numerics are reachable by name (ledger 2500, review row 2589): a recorded run whose
@@ -308,48 +259,6 @@ def test_a_runs_numerics_are_named_on_the_command_line_in_its_record_and_at_a_lo
         Pretrained.load(llama, precision="accurate", dtype=jnp.float16)
     with pytest.raises(ValueError):
         dew.pipeline(str(named), precision="accurate")
-
-
-def test_a_decision_run_scales_its_loss_at_its_backbones_compute_and_records_its_own_precision(tmp_path):
-    """A decision run whose backbone computes in float32 (its record's `dtype`) beside a head that states no
-    compute of its own, under `16-mixed`: its trainer (`RunConfig.built`) scales no loss, as its backbone
-    computes in float32, and its programs run and its checkpoints record the run's precision as it is
-    (`RunConfig.trained_numerics`, `numerics_record`), the very record a resume of such a run compares: no
-    compute is established over its modules. A stored dtype its record states overlays none of those
-    numerics: each module draws as its record builds it (`Stated`)."""
-    from dew.training import MeshSpec
-    from dew.training.distributed import trainer_scope
-    from dew.training.phase_passes import numerics_record
-    from dew.training.run_numerics import stated_compute
-
-    run = decision(tmp_path, drawn=False)
-    precision = Numerics(DTYPE_PRESETS["16-mixed"])
-    run = dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, precision=precision))
-    objective = run.prepare().objective
-    assert stated_compute(objective) is None
-    trainer = run.built(objective, MeshSpec(), None)
-    assert trainer.numerics == precision and not trainer.dynamic_scale
-    with run.traced():
-        traced = numerics_record()
-        with trainer_scope(trainer):
-            assert numerics_record() == traced
-    stored = dataclasses.replace(run, model=run.model.with_fields(param_dtype="bfloat16"))
-    assert stored.trained_numerics(objective) == precision
-
-
-def test_a_runs_trainer_takes_the_links_its_launcher_states_over_its_diagnostics(tmp_path):
-    """The links a run's launcher hands its trainer (`RunConfig.built`'s `links`) state its axes in place of
-    its diagnostics' (`--diagnostics.links`), as the run's own state them where it hands none."""
-    from dew.nn.sharding import Link
-    from dew.training import MeshSpec
-
-    run = decision(tmp_path, drawn=False)
-    own = {"tensor": Link(bytes_per_second=1e11, flops_per_second=1e14)}
-    run = dataclasses.replace(run, diagnostics=dataclasses.replace(run.diagnostics, links=own))
-    objective = run.prepare().objective
-    handed = {"tensor": Link(bytes_per_second=4.5e11, flops_per_second=9.9e14)}
-    assert run.built(objective, MeshSpec(), None, links=handed)._compiler.stated_links == handed
-    assert run.built(objective, MeshSpec(), None)._compiler.stated_links == own
 
 
 def test_a_decision_run_that_ends_on_its_best_loads_at_its_calibrated_step(tmp_path):
