@@ -21,6 +21,7 @@ from dew.config.lm import LMRunConfig
 from dew.data import Loading, presets
 from dew.data.dataset import Loader
 from dew.data.sources.tokens import TokenFiles
+from dew.objectives.lm.objective import LMObjective
 
 pytestmark = pytest.mark.mesh
 
@@ -94,6 +95,14 @@ pretrained_config(types.SimpleNamespace(train=train, val=val), "local/decoder", 
 """A named LM run over the Hub's `local/decoder` whose objective declares no task (`Undeclared`), trained to
 the steps named in a process of its own (which reads `HF_ENDPOINT` as it imports the Hub client): the token
 corpus's training and validation stores and the steps."""
+
+
+class Undeclared(LMObjective):
+    """An LM objective declaring no task (`task_settings` None), as a research method may: its steps restore
+    their trained state, and record no model to rebuild."""
+
+    def task_settings(self) -> None:
+        return None
 
 
 def recipe_run(kind, tokens, *args, model_config="{}", objective=None, objective_fields=MappingProxyType({}),
