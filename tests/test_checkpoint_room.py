@@ -1463,9 +1463,9 @@ def test_a_configured_run_resuming_its_local_step_past_its_failed_persistent_tie
         tmp_path, monkeypatch):
     """A configured run keeping a local step at each step, trained for three, then again under its name for
     four, its persistent tier's listing failing as it starts and its persistent record and cooldown record
-    failing too: it resumes its local step 3, reading the run's record and the step's pending cooldown off
-    that step's own local save, and trains to its end (row 21783: the resume read them off the failed tier,
-    which ended it)."""
+    failing too: it resumes its local step 3, its root record's failed read said, reading the run's record
+    and the step's pending cooldown off that step's own local save, and trains to its end (row 21783: the
+    resume read them off the failed tier, which ended it)."""
     runs, local, failed = tmp_path / "runs", tmp_path / "local", []
     directory = runs / "run"
 
@@ -1500,7 +1500,7 @@ def test_a_configured_run_resuming_its_local_step_past_its_failed_persistent_tie
         state = config(4).train(Regression(), data, name="run")
     # The run's journal, which both runs kept, logs no step of the second's before step 4: it resumed step 3.
     logged = {step for step, _ in journal.scalars()[before:]}
-    assert (int(state.step), logged, failed) == (4, {4}, ["listing"])
+    assert (int(state.step), logged, failed) == (4, {4}, ["listing", RUN_FILE])
 
 
 @pytest.mark.parametrize("refused", ["write", "close"])
@@ -1873,10 +1873,10 @@ def test_a_pool_whose_storage_owner_cannot_sweep_its_frozen_store_skips_that_sav
 @pytest.mark.distributed
 @pytest.mark.parametrize("mode", ["late_plan", "late_read"])
 def test_a_late_score_one_process_cannot_read_for_leaves_the_pools_plan_alike_and_saves_on(tmp_path, mode):
-    """Two processes saving a step, then publishing a late score for it, process 1's read of the published
-    scores the run's retention is planned by failing with an I/O error, its scores published, or, a fresh
-    handle scoring it, its read of the step's record, which publishes none: neither raises, both hold the
-    plan they held before, alike, so neither goes on to a cut the other never comes to, and the next save
+    """Two processes saving a step, then publishing a late score for it, process 0's read of the published
+    scores it plans the pool's retention by failing with an I/O error, its scores published, or, a fresh
+    handle scoring it, process 1's read of the step's record, which publishes none: neither raises, both hold
+    the plan they held before, alike, so neither goes on to a cut the other never comes to, and the next save
     lands on both (the review of row 21655's fix: the rank whose read succeeded went on to cut its steps while
     the failed one left the plan, a read before the scores' agreement left the peer waiting in it, and
     process 0 published scores its peer had failed to read for)."""
@@ -1887,13 +1887,13 @@ def test_a_late_score_one_process_cannot_read_for_leaves_the_pools_plan_alike_an
 
 @pytest.mark.distributed
 def test_a_late_score_an_interrupt_ends_on_one_process_leaves_neither_a_plan_and_both_close(tmp_path):
-    """Two processes saving a step, then publishing a late score for it, an interrupt landing on process 1
-    as the run's retention is planned: process 1 raises it and process 0 the cancellation, neither holds a
+    """Two processes saving a step, then publishing a late score for it, an interrupt landing on process 0
+    as it plans the pool's retention: process 0 raises it and process 1 the cancellation, neither holds a
     plan, and each closes its checkpoints, neither left at a cut the other never comes to (the review of row
     21655's fix: the peer whose plan finished kept it, and its close cut alone)."""
     reports = run_pool("late_plan_interrupted", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    assert reports == [{"raised": "PeerCancelled", "planned": False, "closed": True},
-                       {"raised": "KeyboardInterrupt", "planned": False, "closed": True}], reports
+    assert reports == [{"raised": "KeyboardInterrupt", "planned": False, "closed": True},
+                       {"raised": "PeerCancelled", "planned": False, "closed": True}], reports
 
 
 @pytest.mark.distributed

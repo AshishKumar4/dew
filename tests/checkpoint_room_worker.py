@@ -305,7 +305,7 @@ def skewed_commit(args) -> dict:
 
 def late_plan(args) -> dict:
     """Two processes saving step 1 of a fit's state, then publishing a late score for it
-    (`Checkpoints.scored`), process 1's read of the published scores the run's retention is planned by
+    (`Checkpoints.scored`), process 0's read of the published scores it plans the pool's retention by
     failing with an I/O error (`late_plan`) or an interrupt landing there (`late_plan_interrupted`), or, the
     score published by a fresh handle on the run, process 1's read of the step's record failing with an I/O
     error (`late_read`): reports what the late score raised, whether the process then holds a plan to cut its
@@ -342,8 +342,8 @@ def late_plan(args) -> dict:
             return super()._cache_step(*given)
 
     def globbing(path, *given):
-        # Process 1's read of the published scores, as the run's retention is planned with them.
-        if args.mode != "late_read" and jax.process_index() == 1 and path.name == SCORES:
+        # Process 0's read of the published scores, as it plans the run's retention with them for the pool.
+        if args.mode != "late_read" and jax.process_index() == 0 and path.name == SCORES:
             if args.mode == "late_plan_interrupted":
                 raise KeyboardInterrupt
             raise OSError(errno.EIO, "Input/output error reading the published scores")

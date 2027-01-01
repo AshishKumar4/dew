@@ -1037,7 +1037,6 @@ class Checkpoints:
                     attempted([("Checkpoint store close", held.close) for held in made], primary=failure)
                     raise
             self._manager = store
-            self._commits.over(_commits.writer_of(store))
             self._rank_limits.update(limits)
             self._rank_modes.update(modes)
             self._profile_snapshots.update(profiles)
@@ -1071,8 +1070,9 @@ class Checkpoints:
         return _coordination.together(phase, read)
 
     def _opened(self) -> ocp.CheckpointManager:
-        """A new manager of the persistent store (`_open`): Orbax's root metadata, which no save of Dew's
-        writes, unsynced, so no meeting of Orbax's follows its reads of the steps it finds (row 21817)."""
+        """A new manager of the persistent store (`_open`), its saves joined over the pool (`_commits`):
+        Orbax's root metadata, which no save of Dew's writes, unsynced, so no meeting of Orbax's follows its
+        reads of the steps it finds (row 21817)."""
         _check_shared(self.directory)
         options = ocp.CheckpointManagerOptions(
             preservation_policy=RankedSteps(self), best_fn=_recorded_rank, best_mode='min',
@@ -1080,7 +1080,9 @@ class Checkpoints:
             file_options=_commits.FILES, save_root_metadata=False)
         # A step's items (`ROLES`), or the one item of a step an earlier Dew wrote or a mapping's.
         handlers = {name: _handler(self.codec) for name in (*ROLES, ONE_ITEM)}
-        return ocp.CheckpointManager(self.directory, options=options, item_handlers=handlers)
+        store = ocp.CheckpointManager(self.directory, options=options, item_handlers=handlers)
+        self._commits.over(_commits.writer_of(store))
+        return store
 
     def _step_metadata(self, step: int, *, local: bool = False) -> _StepFacts:
         """Share Orbax's array metadata and each plane item's one descriptor, validated as it opens (rows
