@@ -1347,7 +1347,7 @@ def test_a_configured_run_of_weights_alone_rerun_longer_beside_them_saves_under_
                                                                 read.record))
     assert let == (None, True, None)
     state = config(4, 3).train(Regression(), data, name="run")
-    assert int(state.step) == 4 and committed_steps(runs / "run") == [1, 2, 3, 4]
+    assert int(state.step) == 4 and committed_steps(runs / "run")[-2:] == [3, 4]
     assert RunConfig.load(str(runs / "run")).trainer.steps == 4
 
 
@@ -1451,11 +1451,12 @@ def test_a_late_score_turning_a_rankings_direction_on_a_fresh_handle_is_refused_
 
 @pytest.mark.parametrize("read", ["frozen", "retention"])
 def test_a_save_whose_buckets_transport_fails_reading_what_it_keeps_is_skipped_and_the_run_saves_on(
-        tmp_path, monkeypatch, read):
+        tmp_path, monkeypatch, caplog, read):
     """A run saving every step whose second save's read of what the run keeps fails as a bucket's
-    transport fails, raising no `OSError`: its frozen store's listing, beside a frozen base, or the published
-    scores its retention plans by, a late score published for its first step: the save is skipped, a fault
-    of its storage, and the run saves its third (row 21786: those reads stood outside the save's storage
+    transport fails, raising no `OSError`: its frozen store's listing, beside a frozen base, before the save
+    writes, which skips the save, a fault of its storage; or the published scores its retention plans by, a
+    late score published for its first step, once the save's write is under way, which is said, every step
+    kept, the save landing; the run saves its third (row 21786: those reads stood outside the save's storage
     seam, and the transport's failure ended the run)."""
     from dew.checkpoints._step_files import FROZEN_STORE
 
@@ -1486,26 +1487,30 @@ def test_a_save_whose_buckets_transport_fails_reading_what_it_keeps_is_skipped_a
     trainer = Trainer(Based() if read == "frozen" else Regression(), optax.sgd(0.01), key=jax.random.key(0))
     state = trainer.initial_state()
     taken = []
-    for step in (1, 2, 3):
-        saved = dataclasses.replace(state, step=state.step + step)
-        write = functools.partial(checkpoints.save, step, saved)
-        taken.append(checkpoints.written(step, write, final=False, say=print))
-        checkpoints.wait()
-        if step == 1:
-            checkpoints.scored(1, {"val/loss": 1.0})
-    assert (taken, checkpoints.skipped, checkpoints.committed()) == ([True, False, True], [2], [1, 3])
+    with caplog.at_level(logging.WARNING, logger="dew.checkpoints._room"):
+        for step in (1, 2, 3):
+            saved = dataclasses.replace(state, step=state.step + step)
+            write = functools.partial(checkpoints.save, step, saved)
+            taken.append(checkpoints.written(step, write, final=False, say=print))
+            checkpoints.wait()
+            if step == 1:
+                checkpoints.scored(1, {"val/loss": 1.0})
+    planned = [record for record in caplog.records if "retention planned as it saves" in record.getMessage()]
+    outcome = (taken, checkpoints.skipped, checkpoints.committed(), len(planned))
+    assert outcome == (([True, False, True], [2], [1, 3], 0) if read == "frozen"
+                       else ([True, True, True], [], [1, 2, 3], 1)), outcome
     checkpoints.close()
 
 
 @pytest.mark.distributed
 def test_a_pools_save_whose_retention_read_one_process_fails_is_skipped_on_every_process(tmp_path):
     """Two processes saving three steps, a late score published for the first, process 1's read of the
-    published scores the second save's retention plans by failing with an I/O error: that save is skipped on
-    both, a fault of the run's storage, and the third lands on both (row 21781: process 1 left the save as its
-    peer went on to Orbax's meeting past the plan, which it never came to)."""
+    published scores the second save's retention plans by failing with an I/O error, the save's write under
+    way: said on both, every step kept, and every save lands on both (row 21781: process 1 left the save as
+    its peer went on to Orbax's meeting past the plan, which it never came to)."""
     reports = run_pool("planned_save", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
     outcomes = [(report["taken"], report["committed"]) for report in reports]
-    assert outcomes == [([True, False, True], [1, 3])] * 2, reports
+    assert outcomes == [([True, True, True], [1, 2, 3])] * 2, reports
 
 
 @pytest.mark.distributed

@@ -112,15 +112,18 @@ class RankedSteps(preservation.PreservationPolicy):
 
     def should_preserve(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo], *,
                         context: preservation.PreservationContext) -> Sequence[bool]:
-        # Every process's plan agreed before any goes on to Orbax's meeting past this callback, its reads a
-        # storage seam's whatever the submission around it is, the predicate's own failure the program's
-        # (`_program`), kept as a failure leaves it for the save's recovery (`_room.attempted`; row 21781: one
-        # process's failed read left its peers at that meeting; row 21786: a transport's failure in it ended
-        # the run).
+        # Every process's plan agreed before any goes on to Orbax's meeting past this callback, which runs
+        # once the save's write is under way: one its storage fails anywhere is said, every step kept whole
+        # for now and the retention decided again at the next save, the save going on; the predicate's own
+        # failure (`_program`) raised on every process (`maintained`; row 21781: one process's failed read
+        # left its peers at that meeting; row 21786: a transport's failure in it ended the run).
         owner = self.checkpoints
-        seam, owner._seam = owner._seam, True
-        held = agreed("the run's retention planned", lambda: self.plan(checkpoints, context))
-        owner._seam = seam
+        try:
+            held = agreed("the run's retention planned", lambda: self.plan(checkpoints, context))
+        except Exception as failed:
+            maintained(owner, "the run's retention planned as it saves", failed, program=owner._program)
+            owner._plan = None
+            return [True] * len(checkpoints)
         owner._plan = (max(checkpoint.step for checkpoint in checkpoints), held) if held else None
         deleting = owner._deleting
         # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
