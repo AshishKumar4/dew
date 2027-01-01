@@ -47,7 +47,7 @@ from test_multiprocess import (
 from dew.checkpoints import Checkpoints, Keep, _step_records
 from dew.checkpoints._published import SCORES, RankedSteps
 from dew.checkpoints._room import MARGIN, Room
-from dew.checkpoints._step_records import DELETED, step_header
+from dew.checkpoints._step_records import step_header
 from dew.data.dataset import Loader
 from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitStarted
 from dew.training import Layout, Trainer
@@ -334,9 +334,9 @@ def named_steps(directory: Path) -> list[int]:
 @contextlib.contextmanager
 def undeletable(monkeypatch, step: Path, code: int, *, partway: bool = False) -> Iterator[dict[str, dict]]:
     """Within the block, each deletion of `step`'s directory fails with the errno `code`, before it takes
-    anything of it or `partway`, past its files, a wait for storage ending at once. Holds the newest step
-    beside it and that step's digest as the first deletion failed."""
-    stood, paths = {}, type(epath.Path(step))
+    anything of it or `partway`, past its files, wherever it was moved to, a wait for storage ending at once.
+    Holds the newest step beside it and that step's digest as the first deletion failed."""
+    stood, lies, paths = {}, [step], type(epath.Path(step))
     rmtree, rename, unlink = paths.rmtree, paths.rename, os.unlink
 
     def refused(path) -> None:
@@ -351,15 +351,17 @@ def undeletable(monkeypatch, step: Path, code: int, *, partway: bool = False) ->
         return unlink(path, *given, **asked)
 
     def removed(path, *given, **asked):
-        if Path(str(path)) == step or Path(str(path)).name.startswith(f"{DELETED}{step.name}-"):
+        if Path(str(path)) in lies:
             for file in [held for held in Path(str(path)).rglob("*") if partway and held.is_file()]:
                 file.unlink()
             refused(path)
         return rmtree(path, *given, **asked)
 
     def renamed(path, *given, **asked):
-        if not partway and Path(str(path)) == step:
-            refused(path)
+        if Path(str(path)) == step:
+            if not partway:
+                refused(path)
+            lies.append(Path(str(given[0])))
         return rename(path, *given, **asked)
 
     with monkeypatch.context() as patched, lifted(lambda: bool(stood), lambda: None, threading.Event()):
@@ -393,7 +395,8 @@ def test_a_run_ends_on_its_last_save_where_its_storage_deletes_no_older_step(
             ended = stopped.value.step
     assert stood == {str(ended): digest(directory / str(ended))}, ended
     resumed, whole = kept_run(directory, 8), kept_run(tmp_path / "whole", 8)
-    assert named_steps(directory) == [8] and not list(directory.glob(f"{DELETED}*"))
+    left, undisturbed = ({entry.name for entry in run.iterdir()} for run in (directory, tmp_path / "whole"))
+    assert left == undisturbed
     jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
 
 
