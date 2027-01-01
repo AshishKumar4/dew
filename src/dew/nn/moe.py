@@ -123,7 +123,7 @@ from .expert_routes import (
     weighs_hidden,
     with_row_axes,
 )
-from .expert_rules import held_places, placed_rows, ruled, ruled_map, ruled_product, slot_places
+from .expert_rules import held_places, placed_rows, ruled, ruled_map, ruled_product, slot_places, stored_bank
 from .expert_shares import bank_shares, gated_shares, on_shares, own_bias, summed_shares
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import down_plan, fuses_grouped, named_gated_product, separate_activation
@@ -788,8 +788,8 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
         with _named(implementation):
             owned = ruled((kernel,)) if owned is None else owned
         if owned:
-            matrices = ((kernel,) if isinstance(kernel, quantization.Annotated)  # served (`served_bank`)
-                        else _recipe_matrices((kernel,)))
+            # A served bank as stored (`served_bank`), a decode's stack of them held whole too (`Layered`).
+            matrices = (held,) if (held := stored_bank(kernel)) is not None else _recipe_matrices((kernel,))
             assert matrices is not None
             return _scattered(ruled_product(_whole_rows(x, compute), matrices[0], group_sizes, compute,
                                             precision, bias=bias, row_scales=row_scales, wide=wide), scatter)

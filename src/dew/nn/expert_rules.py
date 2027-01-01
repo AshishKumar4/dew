@@ -15,11 +15,13 @@ from flax.typing import Dtype, PrecisionLike
 from dew import quantization
 from dew.mesh import STAGE_AXIS
 
+from .copies import WideCopy
 from .dense import PACKED_OWNER, WRAPPER_OWNER, refuse_rule, trained_rule, weight_rule
 from .expert_exchange import ExchangeRows
 from .expert_parameters import Layered
 from .expert_routes import RowPlacement, global_positions, rows_over
 from .kernels import formats, generation, selection
+from .kernels._gemm import served
 from .kernels.xla_products import ragged_placement
 from .numerics import projection_role, refuse_recipe
 from .precision import at_least_fp32, rounded_operand
@@ -174,20 +176,51 @@ def served_bank(bank, store: Callable[[jax.Array, HowToQuantize], quantization.A
         qtype=rule.weight_qtype, tile_size=rule.tile_size, calibration_method=rule.weight_calibration_method))
 
 
-def ruled_product(rows: jax.Array, matrices: jax.Array | quantization.Annotated, group_sizes: jax.Array,
-                  compute: Dtype, precision: PrecisionLike, *, bias: jax.Array | None = None,
-                  row_scales: jax.Array | None = None, wide: bool = False) -> jax.Array:
+def _weights_alone() -> bool:
+    """Whether the rule over the expert layer calling forms a served bank's products of its values and the
+    rows as given: a serving rule quantizing weights alone, or none matching the bank, which multiplies by
+    the recipe it records, its activations unquantized (the serving provider's `_recorded`)."""
+    rule = weight_rule("ragged_dot")
+    return rule is None or (not trained_rule("ragged_dot") and rule.act_qtype is None)
+
+
+def stored_bank(kernel: jax.Array | formats.PackedBank | WideCopy | Layered
+                ) -> quantization.Annotated | Layered | None:
+    """`kernel` where it is a served bank (stored quantized, `served_bank`), which the rule's product reads as
+    stored (`ruled_product`): the layer's own, or a decode's run's stack of them held whole beside the layer
+    read (`Layered`, `expert_parameters.experts_apart`); None for any other."""
+    stack = kernel.stack if isinstance(kernel, Layered) else kernel
+    if not isinstance(stack, quantization.Annotated):
+        return None
+    return kernel if isinstance(kernel, Layered) else stack
+
+
+def ruled_product(rows: jax.Array, matrices: jax.Array | quantization.Annotated | Layered,
+                  group_sizes: jax.Array, compute: Dtype, precision: PrecisionLike, *,
+                  bias: jax.Array | None = None, row_scales: jax.Array | None = None,
+                  wide: bool = False) -> jax.Array:
     """`moe.expert_projection` of the expert-sorted `rows` `[rows, in]` through `matrices` `[experts, in,
     out]` as the rule over the layer quantizes it: each expert's rows and matrix as a Dense's under that rule,
     both quantized from `compute`, as a Dense's operands are, its sums, in at least fp32, times `row_scales`
     and plus `bias` before their one rounding. A row past the groups adds nothing, in the product or in a
     statistic of it. A served bank (stored quantized, `served_bank`) is read as stored, its scales in
-    `compute`, as a served Linear's kernel's are (`quantization`'s serving provider's `promote_dtype`)."""
+    `compute`, as a served Linear's kernel's are (`quantization`'s serving provider's `promote_dtype`); a
+    decode's run's stack of them (`Layered`, `stored_bank`) at its layer where the stack holds it, on Rime's
+    GEMM where a rule weighing weights alone forms the product and the GEMM reads the bank
+    (`served.served_product`: a column's scale each, no zero point), else its layer's matrices cut out."""
     work = at_least_fp32(compute)
-    if isinstance(matrices, jax.Array):
-        weights, values = jnp.asarray(matrices, compute), matrices
+    whole: tuple[quantization.Annotated, jax.Array] | None = None
+    bank: jax.Array | quantization.Annotated
+    if isinstance(matrices, Layered):
+        stack, layer = matrices.stack, matrices.layer
+        assert isinstance(stack, quantization.Annotated)  # what `stored_bank` hands on
+        whole, bank = (stack, layer), jax.tree.map(lambda leaf: leaf[layer], stack)
     else:
-        weights, values = quantization.quantized_in(matrices, compute), matrices.array.qvalue
+        bank = matrices
+    if isinstance(bank, jax.Array):
+        weights, values = jnp.asarray(bank, compute), bank
+    else:
+        weights, values = quantization.quantized_in(bank, compute), bank.array.qvalue
     groups = jnp.searchsorted(jnp.cumsum(group_sizes), jnp.arange(rows.shape[0]), side='right')
     held = (groups < values.shape[0])[:, None]
     # The rows' places in the routed positions' order where they stand out of it (`placed_rows`), Qwix's
@@ -211,7 +244,14 @@ def ruled_product(rows: jax.Array, matrices: jax.Array | quantization.Annotated,
     operands = (jnp.where(held, jnp.asarray(rows, compute), 0), weights, group_sizes,
                 *(() if places is None else (places,)))
     placed = ragged_placement(((rows, 0), (values, -1)), group_sizes)
-    if placed is None:
+    # A decode's stack's layer read where the stack holds it, where the rule weighs weights alone, whose
+    # product Qwix forms of the bank's values as the rows are given, and the bank holds no zero point.
+    in_place = (None if whole is None or whole[0].array.zero_point is not None or not _weights_alone() else
+                served.served_product(operands[0], whole[0].array.qvalue, whole[0].array.scale, whole[1],
+                                      group_sizes, compute))
+    if in_place is not None:
+        sums = in_place
+    elif placed is None:
         sums = product(*operands)
     else:
         # On a mesh with Explicit axes JAX infers no ragged dot's placement, and the rule's products (its

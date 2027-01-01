@@ -213,18 +213,21 @@ def in_pipeline_stage() -> bool:
 
 
 def stored_paths(path: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
-    """The stored module paths a module at `path` runs as: inside a pipeline stage that is tracing
+    """The stored module paths a module at `path` runs as, the paths a reader keyed by stored layers (an
+    adapter's targets, a quantization's rules) knows: inside a pipeline stage that is tracing
     (`pipeline_stage`), a stage's layer `stages/{name}` stands for that layer of every stage
-    (`StackView.run_layers`), the paths a reader keyed by stored layers (an adapter's targets) knows;
-    any other module, itself."""
+    (`StackView.run_layers`), and inside a scanned run (`scanned_run`) a run's module for each layer it
+    runs, a periodic run's position for that position of every repeat (`scanned_layers`; rows 21830, 21831:
+    a rule naming layers matched neither); any other module, itself."""
     held = _STAGED.get()
-    if held is None:
-        return (path,)
-    stack, view = held
-    depth = len(stack)
-    inside = path[:depth + 1] == (*stack, 'stages') and len(path) > depth + 1
-    run = view.run_layers(path[depth + 1]) if inside else None
-    return (path,) if run is None else tuple((*stack, layer, *path[depth + 2:]) for layer in run[0])
+    staged: tuple[tuple[str, ...], ...] = (path,)
+    if held is not None:
+        stack, view = held
+        depth = len(stack)
+        inside = path[:depth + 1] == (*stack, 'stages') and len(path) > depth + 1
+        run = view.run_layers(path[depth + 1]) if inside else None
+        staged = staged if run is None else tuple((*stack, layer, *path[depth + 2:]) for layer in run[0])
+    return tuple(layer for each in staged for layer in (scanned_layers(each) or (each,)))
 
 
 @contextlib.contextmanager
@@ -2322,7 +2325,7 @@ def declared_dispatch(path) -> str:
 # Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and launch.
 _STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_launch(
     contextvars.ContextVar("stored_at", default=()))
-_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int], ...]] = _cache.read_as_fact(
+_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.read_as_fact(
     _cache.outside_launch(contextvars.ContextVar("scanned_runs", default=())))
 """The decoder's scanned runs the trace is inside (`scanned_run`), read only as facts (`within_scanned_run`,
 `stored_names`): a span that asks neither keys alike in every run, where each run's name keyed it apart."""
@@ -2338,16 +2341,16 @@ def stored_at(*names: str) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def scanned_run(path: Suffix, first: int) -> Iterator[None]:
+def scanned_run(path: Suffix, first: int, period: int = 1) -> Iterator[None]:
     """Within the block, the module at scope `path` is a decoder's scanned run (`dew.nn.backbones.
-    decoder_stack`) whose iterations each run the layers of one repeat of its period, its first repeat
+    decoder_stack`) whose iterations each run the layers of one repeat of its `period`, its first repeat
     the stored layers from `first`: a parameter read under it is stored at that layer
     (`stored_path`). Bound by the decoder where it creates the run's scope, so no other module's name is
     read as one. Its own answers of the run's facts (`within_scanned_run`, `stored_names`, `run_layers_at`)
     are kept from the recordings around it (`_facts.answering`): a trace held around the run (a server's
     step) reads the run the block sets itself, never its caller's, so it is taken again under its caller's
     own, where recorded it was traced again at every call."""
-    runs = (*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first))
+    runs = (*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first, period))
     facts = (within_scanned_run, stored_names, run_layers_at)
     with _facts.answering(*facts), _records.scoped(_SCANNED_RUNS, runs):
         yield
@@ -2373,24 +2376,27 @@ def stored_names(names: Suffix, at: Suffix) -> Suffix:
     if not names:
         return ()
     tail = (*at, *names[1:])
-    for run, first in reversed(_SCANNED_RUNS.get()):
+    for run, first, period in reversed(_SCANNED_RUNS.get()):
         if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:
             # A run whose bank the store holds (its leaves declared under the run's own name) is read there.
             continue
-        tail = next(_on_layers(run, first, tail[len(run):]))
+        tail = next(_on_layers(run, first, period, tail[len(run):]))
     return (names[0], *tail)
 
 
-def _on_layers(run: Suffix, first: int, rest: Suffix) -> Iterator[Suffix]:
-    """The scope `rest` below a scanned run at `run` (first stored layer `first`) at each stored layer it
-    runs as, lazily: a periodic body's position (`layers_1`) at its first repeat's, a flat scan's at each."""
+def _on_layers(run: Suffix, first: int, period: int, rest: Suffix) -> Iterator[Suffix]:
+    """The scope `rest` below a scanned run at `run` (first stored layer `first`, its iterations each a
+    repeat of `period` layers) at each stored layer it runs as, lazily, its first repeat's first: a periodic
+    body's position (`layers_1`) at that position of each repeat (row 21830: at its first repeat's alone),
+    a flat scan's at each of its layers."""
     from dew.nn.backbones.layer_names import LAYERS, group_layers
 
-    if rest and (position := group_layers(rest[0])) is not None:
-        first, rest, count = first + position.start, rest[1:], 1
+    layers = group_layers(run[-1]) or range(1)
+    if period > 1 and rest and (position := group_layers(rest[0])) is not None:
+        start, rest = first + position.start, rest[1:]
     else:
-        count = len(group_layers(run[-1]) or range(1))
-    return ((*run[:-1], f"{LAYERS}{layer}", *rest) for layer in range(first, first + count))
+        start, period = first, 1
+    return ((*run[:-1], f"{LAYERS}{layer}", *rest) for layer in range(start, first + len(layers), period))
 
 
 def scanned_layers(path: Suffix) -> tuple[Suffix, ...] | None:
@@ -2405,12 +2411,12 @@ def run_layers_at(path: Suffix, at: Suffix) -> tuple[Suffix, ...] | None:
     as `stored_names` is: each run holding it read onto its layers from the innermost out, a run within a
     layer of another's (a decoder a mixer runs) onto each layer of both."""
     tails, start = [(*at, *path)], None
-    for run, first in reversed(_SCANNED_RUNS.get()):
+    for run, first, period in reversed(_SCANNED_RUNS.get()):
         if len(run) >= len(at) and any(tail[:len(run)] == run for tail in tails):
             # A run at the root of where the module is stored names its layer as the path's first.
             start = min(len(at) if start is None else start, len(run) - 1)
             tails = [held for tail in tails for held in (
-                _on_layers(run, first, tail[len(run):]) if tail[:len(run)] == run else (tail,))]
+                _on_layers(run, first, period, tail[len(run):]) if tail[:len(run)] == run else (tail,))]
     return None if start is None else tuple(tail[start:] for tail in tails)
 
 

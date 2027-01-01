@@ -24,9 +24,10 @@ from .sharding import explicit_placement, gathered_whole, mapped_part
 
 class Layered(struct.PyTreeNode):
     """An expert kernel read in place from a bank: the run's stack `[layers, experts, in, out]` (or a
-    packed load's stacked NVFP4 banks, `formats.NvFp4.layer`) and the layer read, which the GEMM template
-    reads where it lies (`gemm.gemm`'s `layer`) rather than as a slice copied out a layer at a time (1.2 GB
-    a layer at Qwen3-30B-A3B's experts, half a decode step on an H100)."""
+    packed load's stacked NVFP4 banks, `formats.NvFp4.layer`; or a served one's codes and scales, stored
+    quantized, `expert_rules.stored_bank`) and the layer read, which the GEMM template reads where it lies
+    (`gemm.gemm`'s `layer`, `expert_rules.ruled_product`'s) rather than as a slice copied out a layer at a
+    time (1.2 GB a layer at Qwen3-30B-A3B's experts, half a decode step on an H100)."""
 
     stack: jax.Array | formats.PackedBank
     layer: jax.Array
@@ -138,19 +139,24 @@ def _parameter_specs(parameters, parameter_axes: Sequence[LogicalAxes], manual: 
         placed = explicit_placement(jax.typeof(leaf)) if explicit and isinstance(leaf, jax.Array) else None
         return mapped_part(logical_spec(axes, leaf.shape) if placed is None else placed.spec, manual)
 
+    from dew import quantization
+
     stored, experts = [], []
     for parameter, axes in zip(jax.tree.leaves(parameters, is_leaf=_layered), parameter_axes, strict=True):
         if _layered(parameter):
-            if isinstance(parameter.stack, formats.PACKED_BANKS):
-                leaf_map = parameter.stack.leaf_axes((None, *axes))
-                leaf_specs = [spec(getattr(parameter.stack, name), leaf_ax)
-                              for name, leaf_ax in leaf_map.items()]
-                stored += [*leaf_specs, P()]
-                experts.append(leaf_specs[0].update(partitions=leaf_specs[0].partitions[1:]))
+            # Each leaf of the stack (a packed one's planes, a served one's codes and scales,
+            # `quantization.expert_leaf_axes`), then its layer; its experts' those of its first, its codes.
+            stack, held = parameter.stack, (None, *axes)
+            if isinstance(stack, formats.PACKED_BANKS):
+                leaf_specs = [spec(getattr(stack, name), leaf_ax)
+                              for name, leaf_ax in stack.leaf_axes(held).items()]
+            elif isinstance(stack, quantization.Annotated):
+                leaf_specs = [spec(leaf, leaf_ax) for leaf, leaf_ax in zip(
+                    jax.tree.leaves(stack), quantization.expert_leaf_axes(stack, held), strict=True)]
             else:
-                stack = spec(parameter.stack, (None, *axes))
-                stored += [stack, P()]
-                experts.append(stack.update(partitions=stack.partitions[1:]))
+                leaf_specs = [spec(stack, held)]
+            stored += [*leaf_specs, P()]
+            experts.append(leaf_specs[0].update(partitions=leaf_specs[0].partitions[1:]))
         elif not axes:
             # A projection's state beside its experts (a delayed tensor scale, `delayed_scales`): whole.
             stored.append(P())
@@ -288,10 +294,14 @@ def _read_wide[Parameters](parameters: Parameters, *, deferred: bool = False,
     such matrix read beside its widened value: `copies.WideCopy` when `deferred` and `accepts_wide` (callbacks
     declaring `AcceptsWideCopy`), plain `jax.Array` without a narrow barrier (`compute_read(...,
     barrier=False)`) when `deferred` for array-only callbacks, and `copies.compute_read` on single-round
-    exchanges. A bank read in place (`Layered`), a packed one and any other leaf are read as they are."""
+    exchanges. A bank read in place (`Layered`), a packed one, a served one (stored quantized, its scales as
+    it stores them, which a bank set from an adapter's rows quantizes by, row 21833) and any other leaf are
+    read as they are."""
+    from dew import quantization
+
     leaves, tree = jax.tree.flatten(
         parameters,
-        is_leaf=lambda value: isinstance(value, (Layered, *formats.PACKED_BANKS)),
+        is_leaf=lambda value: isinstance(value, (Layered, quantization.Annotated, *formats.PACKED_BANKS)),
     )
     wide = [leaf.astype(jnp.float32) if isinstance(leaf, jax.Array) and leaf.dtype.itemsize == 2
             and jnp.issubdtype(leaf.dtype, jnp.floating) else None for leaf in leaves]

@@ -10,7 +10,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -543,6 +543,22 @@ def layer_structures(variables: Mapping[str, Mapping], layers: int, *, prefix: s
                 own[index].extend(entries)
     layered = [tuple(sorted(entries, key=lambda entry: entry[0])) for entries in own]
     return tuple((bank, layered[first]) for bank, first in zip(banks, read, strict=True))
+
+
+def structure_scopes(structure: tuple) -> frozenset[tuple[str, ...]]:
+    """The module scopes beneath a layer at which its `layer_structures` entry holds parameters: each
+    parameter's module and every module above it, as the layer's own suffixes."""
+    def paths(node: jax.tree_util.PyTreeDef) -> Iterator[tuple[str, ...]]:
+        held = node.node_data()
+        if held is None or not issubclass(held[0], Mapping):
+            yield ()
+            return
+        for key, child in zip(held[1], node.children(), strict=True):
+            yield from ((str(key), *rest) for rest in paths(child))
+
+    _, layered = structure
+    return frozenset(path[:end] for collection, tree, *_ in layered if collection == 'params'
+                     for path in paths(tree) for end in range(1, len(path)))
 
 
 def placements(tree) -> tuple[jax.sharding.Sharding | None, ...]:

@@ -103,11 +103,12 @@ def with_slices(stack, rows, values):
     leaf composed with the slices an adapter trains of it, as a layer multiplies by it and a merge writes
     it. A bank stored quantized (a served one, `quantization.Annotated`) takes them as it holds its own
     (`held_like`), its codes and scales set at `rows`: the composed bank quantized whole, each expert's matrix
-    by its own columns (row 21803: its slices were set into its annotation as into an array)."""
+    by its own columns (row 21803: its slices were set into its annotation as into an array), a host's
+    codes and scales too (row 21834: `quantize_for_serving` over host arrays)."""
     updates = values.read_wide() if isinstance(values, WideCopy) else values
     at = jnp.asarray(rows)
     if isinstance(stack, quantization.Annotated):
-        return jax.tree.map(lambda base, new: base.at[at].set(new, mode='drop'), stack,
+        return jax.tree.map(lambda base, new: jnp.asarray(base).at[at].set(new, mode='drop'), stack,
                             held_like(updates, stack))
     base = stack.read_wide() if isinstance(stack, WideCopy) else stack
     return jnp.asarray(base).at[at].set(jnp.asarray(updates, base.dtype), mode='drop')
