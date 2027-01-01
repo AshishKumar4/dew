@@ -295,7 +295,16 @@ def test_routed_expert_projections_accumulate_their_input_gradient_in_place():
                 and any(tuple(entry[name].proto.shape.dimensions) == bank.shape for name in op.operands)]
     # Follow the actual producer edge. Aliasing a copy would still allocate a second full buffer.
     reused = {op.operands[a.operand_index] for op in partials for a in op.proto.output_operand_aliasing}
-    assert reused & {op.name for op in partials}, (reused, [(op.name, op.operands) for op in partials])
+    wide_f32 = [op for op in entry.values()
+                if tuple(op.proto.shape.dimensions) == (rows, width) and element_type(op.proto.shape) == "f32"
+                and op.opcode in ("custom-call", "add", "copy")]
+    # Under a fused two-bank grouped GEMM, one launch reads both distinct banks into a single wide f32
+    # buffer, leaving no second wide partial, add, or copy to alias.
+    fused = (len(partials) == 1 and len(wide_f32) == 1
+             and len({name for name in partials[0].operands
+                      if tuple(entry[name].proto.shape.dimensions) == bank.shape}) == 2)
+    assert fused or (reused & {op.name for op in partials}), (
+        reused, [(op.name, op.operands) for op in partials], [op.name for op in wide_f32])
 
 
 def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
