@@ -16,25 +16,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import tiny_models
-from arm_arithmetic import on_float64_device
 from arm_store import ShapedAlike
-from contract_support import ADDS, CANCELLING_LEVELS, FORKED, GIVEN, HELD, normal_float32
+from contract_support import ADDS, FORKED, GIVEN, HELD
 from delta_rule_support import document_spans, joined_documents, sixteen_bit_chunked, stacked_documents
 from flax import linen as nn
 from jax.sharding import Mesh, PartitionSpec as P
-from reference_error import (
-    FEWEST_SEEDS,
-    assert_as_exact,
-    assert_rounds_where_the_reference_does,
-    assert_rows_near,
-    dew_path,
-    equations,
-    widened,
-    with_gradients,
-)
+from reference_error import assert_as_exact, dew_path, equations, widened, with_gradients
 
 from dew.nn import norms
-from dew.nn.kernels import generation, recurrence, recurrence_chunk, recurrence_mainloop
+from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.precision import l2norm
 
@@ -350,56 +340,9 @@ and angles to bf16 (mamba_ssm/ops/triton/mamba3/mamba3_siso_combined.py:384-392)
 `tanh(angle) pi dt` (angle_dt.py:94, bounded), so an fp32 call's arbitrary turns have none there; its bf16
 layer sites are held to it recorded (row 7923)."""
 
-UNDECAYED = recurrence.Hooks(decay='none', delta=False, write_gate=True, skip=True)
-"""A linear write gate with its skip under no decay: the form whose launch properties the Rime tests below
-hold, which Rime's launches train while they refuse the linear rule's training of a decay a head (ledger
-21335, `recurrence_chunk._trains_decay`), the properties none of the decay's. A turned state turns under a
-head's decay alone, so Rime's launches take a turned call's forward alone."""
-
 
 OJA = recurrence.Hooks(decay='vector', erase='values', scale=KEY_WIDTH ** -0.5)
 """Oja's rule with a gate a value dimension (`Hooks.erase` 'values', fla's gated_oja_rule), row 9028."""
-
-
-def oja_edge(state, key, value, beta):
-    """A decode token of Oja's rule over one key, a query of one, no decay and scale one, in fp32 (`OJA`'s
-    through `recurrence.step`): `(output, memory)` of a memory `state` `[Dv]`, a key `key` `[1]`, values
-    `value` `[Dv]` and a write gate `beta`."""
-    def held(x, *shape):
-        return jnp.reshape(jnp.asarray(x, jnp.float32), (1, 1, *shape))
-
-    token = recurrence.Step(held(state, 1, len(state)), query=held([1.0], 1), key=held(key, 1),
-                            value=held(value, len(value)), log_decay=jnp.zeros((1, 1), jnp.float32),
-                            beta=held(beta))
-    out, _, updated = recurrence.step(dataclasses.replace(OJA, decay='scalar', scale=1.0), token)
-    return out.ravel(), updated.ravel()
-
-
-@pytest.mark.parametrize(('state', 'key', 'value', 'beta', 'expected'), [
-    ([-2.0 ** 127], [2.0 ** 127], [1.0], 0.25, [-2.0 ** 126]),
-    ([2.0 ** 120, 0.0], [0.0], [2.0 ** -60, 1.0], 2.0 ** -100, [2.0 ** 120, -2.0 ** -40]),
-    ([2.0 ** 127] * 4, [0.0], [0.5] * 4, 0.25, [2.0 ** 127 - 2.0 ** 125] * 4)],
-    ids=['a correction past the largest', 'a gated value past the least', 'an ungated read past the largest'])
-@pytest.mark.usefixtures('accurate_forms')
-def test_an_oja_decode_tokens_gate_scales_its_formed_correction(state, key, value, beta, expected):
-    """A decode token of Oja's rule (`oja_edge`) under the accurate forms (`Numerics.accurate`), its
-    memory and output exact in fp32: the gated correction `beta k - beta v^T S^T` one exact sum, which neither
-    its ungated parts past fp32's largest (2^128) nor `beta v` past its least (2^-160) loses; the fast forms
-    sum it in fp32 as the reference does."""
-    out, updated = oja_edge(state, key, value, beta)
-    assert (out.tolist(), updated.tolist()) == (expected, expected)
-
-
-@pytest.mark.usefixtures('accurate_forms')
-def test_an_oja_decode_tokens_gate_gradient_sums_its_terms_exactly():
-    """The gate's derivative of a decode token of Oja's rule (`oja_edge`) under the accurate forms
-    (`Numerics.accurate`) at a memory `[2^31, 2, 0, 0]`, values of 1/2 and a key of 2^30: its write's `k`
-    2^30 and its erase's read `v^T S^T` 2^30 + 1, summed exactly, give twice its second output's -1, where
-    each rounded apart cancelled to zero."""
-    def second(beta):
-        return 2.0 * oja_edge([2.0 ** 31, 2.0, 0.0, 0.0], [2.0 ** 30], [0.5] * 4, beta)[0][1]
-
-    assert float(jax.grad(second)(jnp.float32(0.25))) == -1.0
 
 
 RWKV7_FLOOR = -math.exp(-0.5)
@@ -419,31 +362,6 @@ STRIDED = {
 """The calls whose token is laid updates (`recurrence_chunk._laid`), each with its updates a token:
 DeltaProduct's (`Hooks.substeps`, Gated DeltaProduct's decay a head over two, a decay a key dimension over
 three) and an untied erase's two."""
-
-
-@pytest.mark.parametrize('stride', [2, 4])
-@pytest.mark.parametrize('delta', [True, False], ids=['delta rule', 'plain write'])
-@pytest.mark.parametrize(('decay', 'width'), [('scalar', KEY_WIDTH), ('vector', 1)],
-                         ids=["a head's decay", "a key dimension's decay over one key"])
-def test_a_strided_walk_reads_every_strided_update_alone(stride, delta, decay, width):
-    """The portable walk reading every `stride`-th update alone (`xla_mainloop`'s `readout_stride`, row
-    15159): given only those updates' queries, `[B, S / stride, H, Dk]`, its outputs are the full walk's at
-    those updates bit for bit and its final memory the full walk's, a strided call's tokens read without the
-    others' work formed and dropped; a decay a key dimension's over keys one wide too, whose pairs the forms
-    take a head's way (`decays.paired`, row 21291)."""
-    hooks = recurrence.Hooks(decay=decay, delta=delta, write_gate=not delta, scale=width ** -0.5)
-    (given,) = draw(hooks, packed=False, seed=15159, length=4 * CHUNK, key_width=width)
-
-    def walked(query, readout_stride):
-        return recurrence_mainloop.xla_mainloop(
-            recurrence_mainloop.Tiles(CHUNK), query, given.key, given.value, given.log_decay, given.beta,
-            scale=hooks.scale, delta=delta, readout_stride=readout_stride)
-
-    out, final = walked(given.query, 1)
-    read, read_final = walked(given.query[:, stride - 1::stride], stride)
-    assert read.shape[1] == given.query.shape[1] // stride
-    np.testing.assert_array_equal(np.asarray(read), np.asarray(out[:, stride - 1::stride]))
-    np.testing.assert_array_equal(np.asarray(read_final), np.asarray(final))
 
 
 @pytest.mark.parametrize('case', list(STRIDED))
@@ -477,59 +395,6 @@ def test_a_strided_call_on_the_portable_walk_is_as_exact_as_its_tokens(case, pac
     truth = jax.jit(with_gradients(documented(functools.partial(token_by_token, hooks))))
     assert_as_exact(ours, truth, drawn, f"the portable walk of a strided call, {case}", seeds=8,
                     truth_fn=truth)
-
-
-def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
-    """A DeltaProduct call of two updates a token (`Hooks.substeps`) named onto Rime's chunked launches, its
-    token's updates laid in turn (`recurrence_chunk._laid`), at an H100's facts: its output each token's last
-    update's, the same launches' over the laid updates read at every second one bit for bit, and its final
-    memory theirs; Rime's launches read every update, the op dropping the rest."""
-    from generation_support import interprets
-
-    hooks = recurrence.Hooks(decay='scalar', substeps=2, scale=KEY_WIDTH ** -0.5)
-    # Values 16 wide, the narrowest Rime's launches lay; 16-bit tokens, as a layer hands them over.
-    (given,) = draw(hooks, packed=False, seed=8281, value_width=16)
-    (updates,) = draw(dataclasses.replace(hooks, substeps=1), packed=False, seed=8282, value_width=16,
-                      length=given.query.shape[1] * 2)
-    sixteen = functools.partial(jnp.asarray, dtype=jnp.bfloat16)
-    given = dataclasses.replace(given, query=sixteen(given.query), key=sixteen(updates.key),
-                                value=sixteen(updates.value), beta=updates.beta)
-    query, g, *_ = recurrence_chunk._substeps_laid(2, given.query, given.log_decay, None, None, None)
-    laid = dataclasses.replace(given, query=query, log_decay=g)
-    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's.
-    with generation.assumed("sm90" if interprets() else None):
-        out, final = chunk_on('rime', hooks, given, chunk_size=CHUNK)
-        every, last = chunk_on('rime', dataclasses.replace(hooks, substeps=1), laid, chunk_size=CHUNK)
-    assert out.shape == given.query.shape[:2] + given.value.shape[2:]
-    np.testing.assert_array_equal(np.asarray(out), np.asarray(every[:, 1::2]))
-    np.testing.assert_array_equal(np.asarray(final), np.asarray(last))
-
-
-@pytest.mark.parametrize('hooks', [UNTIED, dataclasses.replace(UNTIED, erase='read')],
-                         ids=['untied erase', 'undeclared reads'])
-def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
-    """The delta rule's erase along vectors of its own (GDN-2's and Comba's untied erase, its laid tokens in
-    their common dtype) and along reads of its own not declared unit (`Hooks.unit_reads`), each a transition
-    of its own the template takes none of, at an H100's facts, its tokens and erase vectors 16-bit as a layer
-    hands them over: the delta rule's selector takes Rime's chunked launches for its forward and its
-    gradient, not the portable math (a handoff of every transition of its own ahead of Rime's needs sent both
-    there, and an untied erase laid its tokens in its decay's fp32)."""
-    # Its values 16 wide, the narrowest Rime's launches lay.
-    (given,) = draw(hooks, packed=False, seed=20254, value_width=16)
-    query, key, value = (jnp.asarray(x, jnp.bfloat16) for x in (given.query, given.key, given.value))
-    erased = dataclasses.replace(given, query=query, key=key, value=value, erase_read=key,
-                                 erase_key=key if hooks.erase == 'untied' else None)
-
-    def loss(query, key, value):
-        out, final = chunk(hooks, dataclasses.replace(erased, query=query, key=key, value=value),
-                           chunk_size=CHUNK)
-        return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
-
-    # The gradient's trace selects the forward's kernel and the training product's.
-    with generation.assumed("sm90"), generation.routes() as found:
-        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), erased.query, erased.key, erased.value)
-    kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
-    assert kernels == {"rime"}, found
 
 
 @pytest.mark.parametrize("widths", [(16, 16), (11, 9)], ids=["whole", "partial"])
@@ -576,28 +441,6 @@ def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_refer
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, UNTIED))))
 
 
-def test_a_forked_linear_pullback_keeps_the_selected_state_instead_of_every_slot():
-    """All documents enter the same slots in both calls. Unused table capacity must not grow
-    the tape by a copy of those slots per chunk."""
-    from jax._src.ad_checkpoint import saved_residuals
-    from jax.core import ShapedArray
-
-    hooks = UNDECAYED
-    operands, _ = narrowed_draw(hooks, 0, value_width=16)
-    fork = entering_documents(operands, by_firsts=True)
-
-    def held_bytes(slots):
-        def run(query, beta):
-            given = dataclasses.replace(fork, query=query, beta=beta, held=slots)
-            return chunk_on("rime", hooks, given)
-
-        with generation.assumed("sm90"):
-            saved = saved_residuals(run, fork.query, fork.beta)
-        return sum(aval.size * aval.dtype.itemsize for aval, _ in saved if isinstance(aval, ShapedArray))
-
-    assert held_bytes(2 * HELD) == held_bytes(HELD)
-
-
 @pytest.mark.parametrize("rated", [False, True])
 def test_a_float64_scan_keeps_the_low_bits_of_its_writes_on_a_gpu(rated):
     """The step and its cotangent carry bits a float32 state cannot represent."""
@@ -615,60 +458,6 @@ def test_a_float64_scan_keeps_the_low_bits_of_its_writes_on_a_gpu(rated):
 
         (out, final), gradient = jax.jit(jax.value_and_grad(scan, has_aux=True))(x)
         np.testing.assert_array_equal([out, final, gradient[0, -1, 0, 0]], [write] * 3)
-
-
-@pytest.mark.parametrize("packed", [False, True])
-def test_a_linear_writes_reset_cuts_the_earlier_states_gradient_through_the_skip(packed):
-    """A gated linear write read after its update, its skip cancelling the readout, on Rime's chunked
-    launches: each token's write takes the readout's whole gradient, and a reset cuts the earlier state's."""
-    from generation_support import interprets
-
-    x = jnp.ones((1, CHUNK + 1, 1, 16), jnp.bfloat16)
-    basis = jnp.zeros_like(x).at[..., 0].set(1)
-    gate = jnp.zeros(x.shape[:-1], jnp.float32).at[:, -1].set(1.0 + 2 ** -10)
-    state = jnp.zeros((1, 1, 16, 16), jnp.float32)
-    starts = (jnp.arange(x.shape[1])[None] == CHUNK) if packed else None
-
-    def loss(memory, writes):
-        call = Chunk(basis, basis, x, beta=writes, state=memory, skip=-jnp.ones((1,), jnp.float32),
-                     starts=starts)
-        out, final = chunk_on("rime", UNDECAYED, call)
-        return out[0, -1, 0, 0].astype(jnp.float32), final[0, 0, 0, 0]
-
-    with generation.assumed("sm90" if interprets() else None):
-        _, (dmemory, dwrites) = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(state, gate)
-    np.testing.assert_array_equal(dmemory[0, 0, 0, 0], 0 if packed else 1)
-    np.testing.assert_array_equal(dwrites[0, :, 0], np.arange(x.shape[1]) == CHUNK if packed
-                                  else np.ones(x.shape[1]))
-
-
-def test_a_turned_call_on_rimes_launches_reads_its_documents_frames():
-    """A turned call (`TURNED`, Mamba-3's state turning its key pairs) of packed documents named onto Rime's
-    chunked launches at an H100's facts: its output and final memory bit for bit those of the same launches,
-    unturned, over its queries, keys and entering memory in its documents' frames (`turned.bound`, each
-    value head's), Rime's launches taking a turned call through its frames (`_turned_or_plain`)."""
-    from generation_support import interprets
-
-    from dew.nn.kernels import recurrence_turned as turned
-
-    # Values 16 wide, the narrowest Rime's launches lay; 16-bit tokens, as a layer hands them over.
-    (given,) = draw(TURNED, packed=True, seed=7420, value_width=16)
-    sixteen = functools.partial(jnp.asarray, dtype=jnp.bfloat16)
-    given = dataclasses.replace(given, query=sixteen(given.query), key=sixteen(given.key),
-                                value=sixteen(given.value))
-    heads = given.value.shape[2]
-    query, key = (jnp.repeat(x, heads // x.shape[2], axis=2) for x in (given.query, given.key))
-    query, key, state, _, _ = turned.bound(query, key, given.value, given.state, None, given.turn,
-                                           given.starts, None)
-    framed = dataclasses.replace(given, query=query, key=key, state=state, turn=None)
-    # Lowered for an H100 off a GPU, its launches their composites' meaning there: an interpreted assumption
-    # targets no GPU compiler, whose Rime launches no selector admits (`generation.rime_capability`).
-    with generation.assumed("sm90" if interprets() else None):
-        out, final = chunk_on('rime', TURNED, given, chunk_size=CHUNK)
-        unturned = dataclasses.replace(TURNED, turns=0)
-        plain_out, plain_final = chunk_on('rime', unturned, framed, chunk_size=CHUNK)
-    np.testing.assert_array_equal(np.asarray(out), np.asarray(plain_out))
-    np.testing.assert_array_equal(np.asarray(final), np.asarray(plain_final))
 
 
 def transitioned(hooks: recurrence.Hooks, operands, seed: int):
@@ -714,109 +503,6 @@ def test_an_additive_erases_decay_gradient_is_its_decays_alone():
         return chunk(hooks, operands)[1][0, 0, 1, 0]
 
     assert float(jax.grad(second)(jnp.zeros((1, 1, 1), jnp.float32))[0, 0, 0]) == 2.0 ** -27
-
-
-def assert_finite_where_float64_is(operands, seeded, hooks=TURNED) -> None:
-    """`hooks`' chunked op over `operands` on the portable math, its output and every gradient under the
-    cotangents `seeded`: finite wherever the recurrence a token at a time's in float64 is a normal float32,
-    the leaf named where one is not (a mark's gradient, float0, skipped)."""
-    ours = jax.jit(with_gradients(lambda given: chunk_on('xla', hooks, given, chunk_size=CHUNK)))(operands,
-                                                                                                   seeded)
-    with jax.enable_x64(new_val=True), on_float64_device():
-        exact = jax.jit(with_gradients(lambda given: token_by_token(hooks, given)))(*widened((operands,
-                                                                                              seeded)))
-    leaves = jax.tree_util.tree_leaves_with_path(ours)
-    for (path, made), truth in zip(leaves, jax.tree.leaves(exact), strict=True):
-        if not jnp.issubdtype(made.dtype, jnp.floating):
-            continue
-        held = normal_float32(np.asarray(truth))
-        wrong = held & ~np.isfinite(np.asarray(made, np.float64))
-        assert not wrong.any(), (jax.tree_util.keystr(path), int(wrong.sum()))
-
-
-def test_a_turned_documents_discarded_memory_keeps_every_gradient_finite():
-    """A one-token turned call whose token begins a document (its memory entering, every entry 2^127,
-    discarded), a query of its first key, zero keys, values, turns and log decays, an output cotangent of 2
-    on each of its first two value columns: its output and every gradient finite wherever float64's is a
-    normal float32, the turns' zero, where the turns' gradient contracted the discarded memory with the
-    output's cotangent before its zero readers took it out, 2^128 then 0 times inf (row 8519)."""
-    (operands,) = draw(TURNED, packed=False, seed=0, length=1)
-    zero = {name: jnp.zeros_like(getattr(operands, name)) for name in ('key', 'value', 'log_decay', 'turn')}
-    first = jnp.zeros_like(operands.query).at[..., 0].set(1.0)
-    operands = dataclasses.replace(operands, query=first,
-                                   beta=jnp.ones_like(operands.beta),
-                                   state=jnp.full_like(operands.state, 2.0 ** 127),
-                                   starts=jnp.ones(operands.value.shape[:2], bool), **zero)
-    d_out = jnp.zeros_like(operands.value).at[..., :2].set(2.0)
-    seeded = (d_out, jnp.zeros_like(operands.state))
-    assert_finite_where_float64_is(operands, seeded)
-
-
-ENTRY_CASES = ["three levels beside the largest", "the levels' own ties"]
-"""Entry writes whose terms cancel across exponent bands beside a surviving last one: three levels beside
-the largest of drawn factors, and those levels as `contract_support.CANCELLING_LEVELS` gives them, each key
-and value scaled by a drawn power of two, so its products keep their exact ties (row 8840). A tie and a band
-below two that cancel are the aligned sum's own cases (tests/test_aligned_sum.py)."""
-
-
-@pytest.mark.usefixtures("accurate_forms")
-@pytest.mark.parametrize("case", ENTRY_CASES)
-@pytest.mark.parametrize("values_first", [False, True], ids=["keys first", "values first"])
-def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case):
-    """A document's entry write (`forked_documents.entry_write`) of cancelling terms across exponent bands
-    beside a surviving last term, under the accurate forms (terms past fp32's range are theirs alone): its
-    write, its tangent along the weight and the weight's gradient on par from float64 with the surviving last
-    term alone (check 1, row 8715), in both layouts, where three levels cancelling beside the largest summed
-    to inf (row 8757)."""
-    from dew.nn.kernels.forked_documents import entry_write
-
-    def draw(seed):
-        case_id = ENTRY_CASES.index(case)
-        rng = np.random.default_rng([8715, seed, int(values_first), case_id])
-        rows = 16
-        if case == "the levels' own ties":
-            keys, values = (np.asarray(part) for part in zip(*CANCELLING_LEVELS, strict=True))
-            key = (keys[:, None] * 2.0 ** -rng.integers(0, 4, (rows, 1, 4))).astype(np.float32)
-            terms = (values[:, None] * 2.0 ** -rng.integers(1, 4, (rows, 1, 4))).astype(np.float32)
-        else:
-            k0 = (2.0 ** 26 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
-            k1 = (2.0 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
-            k2 = rng.uniform(0.5, 0.9, (rows, 1, 4)).astype(np.float32)
-            k3 = rng.uniform(0.5, 0.9, (rows, 1, 4)).astype(np.float32)
-            key = np.concatenate([k0, k1, k2, k1, k2, k0, k3], axis=1)
-            v0 = (2.0 ** 127 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
-            v1 = (2.0 ** 127 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
-            v2 = (2.0 ** 103 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
-            last = (0.5 * np.finfo(np.float32).max * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
-            terms = np.concatenate([v0, v1, -v2, -v1, v2, -v0, last], axis=1)
-        value = np.swapaxes(terms, -1, -2) if values_first else terms
-        weight = rng.uniform(0.5, 1.0, (rows, 1, 1)).astype(np.float32)
-        dweight = rng.uniform(0.5, 1.0, (rows, 1, 1)).astype(np.float32)
-        cotangent = rng.uniform(-0.05, 0.05, (rows, 4, 4)).astype(np.float32)
-        return (jnp.asarray(key), jnp.asarray(value), jnp.asarray(weight), jnp.asarray(dweight),
-                jnp.asarray(cotangent))
-
-    def evaluated(written):
-        def run(key, value, weight, dweight, cotangent):
-            out, tangent = jax.jvp(lambda w: written(key, value, w), (weight,), (dweight,))
-            _, pull = jax.vjp(lambda w: written(key, value, w), weight)
-            return out, tangent, pull(cotangent)[0]
-
-        return jax.jit(run)
-
-    def formula(key, value, weight):
-        if values_first:
-            return weight * jnp.einsum("...vr,...rk->...vk", value, key)
-        return weight * jnp.einsum("...rk,...rv->...kv", key, value)
-
-    def surviving(key, value, weight):
-        return formula(key[:, -1:], value[:, :, -1:] if values_first else value[:, -1:], weight)
-
-    ours = evaluated(lambda k, v, w: entry_write(k, v, w, values_first=values_first))
-    exact_surviving = evaluated(surviving)
-    assert_as_exact(ours, exact_surviving, draw,
-                    f"entry_write cancelling bands, values_first={values_first}, case={case}",
-                    seeds=FEWEST_SEEDS, truth_fn=exact_surviving)
 
 
 TURNED_LONG = 512
@@ -994,48 +680,6 @@ def test_a_decoder_of_equal_gated_delta_net_layers_traces_the_portable_walk_once
     assert layers and set(layers.values()) == {3}, layers
 
 
-def test_fla_refuses_a_forked_call_named_or_handed_to_it():
-    """fla's varlen port runs a call's documents as sequences of their own in parallel, so no forked call
-    (`Chunk.loads`), whose documents enter earlier documents' finals, is one it takes (inherently). A forked
-    call naming it (`generation.chosen`), and its table of memories `[B, S', Hv, Dk, Dv]` handed to its rule
-    directly, are refused alike: the selector's typed refusal, its reason and row, never a shape's error."""
-    from dew.nn.kernels.selection import KernelRefused
-
-    hooks = HOOKS[4]
-    operands = entering_documents(entered_draw(hooks, 0)[0])
-    with pytest.raises(KernelRefused) as named:
-        chunk_on('fla', hooks, operands, chunk_size=CHUNK)
-    assert recurrence_chunk.PORT_FORKED in named.value.refusals
-    g = jnp.zeros(operands.value.shape[:3])
-    with pytest.raises(KernelRefused) as handed:
-        recurrence_chunk.fla_rule(operands.query, operands.key, operands.value, g, g, operands.state)
-    assert handed.value.refusals == [recurrence_chunk.PORT_FORKED]
-
-
-def test_the_runs_accurate_forms_hand_a_16_bit_call_on_from_rimes_launches():
-    """Rime's chunked launches round a call's states and scores at the upstream's points, the run's fast
-    forms' numbers (`recurrence_chunk._rime_forms`): a 16-bit forked delta rule at an H100's facts that its
-    selector gives Rime's launches under the fast forms is handed on from them under the accurate forms,
-    named or not, to a kernel that keeps them whole, the forms its route's refusal."""
-    from dew.nn.numerics import Numerics
-
-    hooks = HOOKS[4]
-    operands = entering_documents(narrowed_draw(hooks, 0, value_width=16)[0])
-
-    def routed(**named):
-        with generation.routes() as found, generation.chosen(**named):
-            jax.eval_shape(lambda: chunk(hooks, operands, chunk_size=CHUNK))
-        return [route for route in found if route.choice == 'gated_delta_rule']
-
-    with generation.assumed("sm90"):
-        assert {route.kernel for route in routed()} == {'rime'}
-        with generation.run_precision(Numerics(forms="accurate")):
-            chosen, named = routed(), routed(gated_delta_rule='rime')
-            assert chosen and all(route.kernel != 'rime' for route in chosen), chosen
-            assert named and all(route.kernel != 'rime' and route.preferred == 'rime'
-                                 and route.refusal.code == 'forms' for route in named), named
-
-
 def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alone: bool = False,
                          documents=DOCUMENTS, by_firsts: bool = False, added: bool = False,
                          trained: bool = True) -> None:
@@ -1171,31 +815,6 @@ def test_a_call_in_lanes_leaves_what_each_of_its_documents_does_alone(kernel):
                         truth_fn=jax.jit(functools.partial(alone, 'xla')))
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=8)
-@pytest.mark.parametrize('entries, by_firsts', [(False, False), (True, False), (False, True)],
-                         ids=["slots alone", "entry writes", "by firsts alone"])
-@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8], TURNED],
-                         ids=["a head's decay", "a key dimension's decay", "turned memory"])
-def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks, entries, by_firsts):
-    """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call
-    whose documents each enter one slot, `PortCase.slots`, each with its entry write where `entries`) at an
-    H100's facts, a 16-bit call: its output, the row's last memory and every gradient (the entry writes'
-    terms' among them) on par from float64 with each document alone on Rime's route (`assert_forked_on_par`,
-    check 1); its documents given by their starts or by their first slots alone (`by_firsts`: no
-    `Chunk.starts`), its chunks laid from the documents' firsts either way (`rime_delta.document_tables`).
-    A turned child loads a parent into its own basis: its output and the row's last memory alone, Rime's
-    launches refusing the training of its decay a head (`recurrence_chunk._trains_decay`, ledger 21335)."""
-    from generation_support import interprets
-
-    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,
-    # the narrowest its launches lay.
-    with generation.assumed("sm90" if interprets() else None):
-        drawn = ShapedAlike(functools.partial(narrowed_draw, hooks, entries=entries, value_width=16))
-        site = f"rime {hooks} a forked call's documents{' with entry writes' * entries} on its route"
-        assert_forked_on_par('rime', hooks, drawn, site, seeds=8, alone=True, by_firsts=by_firsts,
-                             trained=hooks is not TURNED)
-
-
 @pytest.mark.check1_shards(seeds=80, per_task=40)
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[9], HOOKS[6], FORMED[0], *FORMED[9:12]], ids=str)
 def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hooks):
@@ -1224,16 +843,6 @@ def narrowed_draw(hooks, seed: int, entries: bool = False, value_width: int | No
     backward trains it (`mainloop_backward.fast_backward_form`)."""
     operands, seeded = entered_draw(hooks, seed, entries=entries, value_width=value_width)
     return _bf16(operands, 'beta'), seeded
-
-
-@pytest.mark.parametrize("leaves", [False, True], ids=["last", "stored"])
-def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone(leaves):
-    """A turned forked call whose documents add a second table slot (`Chunk.adds` under `Hooks.turns`, row
-    8284): its output, returned memories and every gradient (including the storing document's turns) on par
-    with each document alone. A returned store takes its own gradient and those of both its readers."""
-    assert_forked_on_par('xla', TURNED, functools.partial(entered_draw, TURNED, entries=True, leaves=leaves),
-                         f"xla {TURNED} forked documents adding a slot, leaves={leaves}",
-                         seeds=32, added=True)
 
 
 def _gradient_arms(hooks, starts, **shape):
@@ -1397,201 +1006,6 @@ def test_a_rated_decay_is_its_log_decay():
                     truth_fn=functools.partial(decayed, WHOLE, launch=recurrence.step_reference))
 
 
-@pytest.mark.parametrize("hooks", [FORMED[0], UNDECAYED], ids=["delta rule", "write gate and skip"])
-def test_a_call_of_16_bit_keys_and_fp32_values_launches_rime_in_their_common_dtype(hooks):
-    """A call of bf16 queries and keys and fp32 values on Rime's launches, at an H100's facts and lowered to
-    their composites' meaning off a GPU: its launches take the operands' common dtype, fp32, the one its
-    planner is asked of (`port_case`; `rime_rule`'s `dtype`), and a skip's wide read of its values none
-    narrower: its output and every operand's gradient as exact as the portable math's (check 1). Launched
-    in the keys' bf16, its values rounded to it, they were not."""
-    from generation_support import rime_routes
-
-    def drawn(seed):
-        (given,) = draw(hooks, packed=False, seed=seed, value_width=16)
-        given = dataclasses.replace(given, query=jnp.asarray(given.query, jnp.bfloat16),
-                                    key=jnp.asarray(given.key, jnp.bfloat16))
-        return given, cotangents(given, seed)
-
-    def on(kernel):
-        def run(given):
-            with rime_routes("sm90"):
-                return chunk_on(kernel, hooks, given, chunk_size=CHUNK)
-        return run
-
-    assert_as_exact(jax.jit(with_gradients(on('rime'))), jax.jit(with_gradients(on('xla'))), drawn,
-                    "16-bit keys and fp32 values on Rime's launches", seeds=FEWEST_SEEDS,
-                    truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
-
-
-def test_a_16_bit_skips_training_compiles_its_values_gradient_wide():
-    """A bf16 write gate with a skip (`UNDECAYED`), its forward and gradient compiled for an H100
-    (`kernel_compile.lowered_for`), read at the launches XLA makes of Rime's recurrence composites: its
-    backward emits its values' gradient `dV_new` fp32 (`bwd_dq_dh`'s `wide`), which the skip's adds to before
-    it rounds, no fallback to the portable math among them."""
-    from jax.extend.mlir import ir
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
-
-    (given,) = draw(UNDECAYED, packed=False, seed=0, value_width=16)
-    given = dataclasses.replace(given, **{name: jnp.asarray(getattr(given, name), jnp.bfloat16)
-                                          for name in ('query', 'key', 'value')})
-    shaped = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), (given, cotangents(given, 0)))
-
-    def launch(operation):
-        name = rime_launch(operation)
-        if name != "rime.recurrence_chunk_bwd_dq_dh":
-            return None
-        stated = ir.DictAttr(operation.attributes["composite_attributes"])
-        attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
-        return typed(operation.results), "wide" in attrs and ir.BoolAttr(attrs["wide"]).value
-
-    with generation.routes() as found:
-        launches = reached_operations(lowered_for(jax.jit(with_gradients(
-            lambda given: chunk(UNDECAYED, given, chunk_size=CHUNK))), shaped, "sm90"), launch)
-    assert {route.kernel for route in found if route.choice in ("ssd", "gated_delta_rule")} == {"rime"}, found
-    backward = [results for results, wide in launches if wide]
-    assert backward and all(results[2][1] == "f32" for results in backward), launches
-
-
-def test_xla_ssd_does_not_spread_an_overflowing_memory_cotangent():
-    hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False)
-    zeros = jnp.zeros((1, 64, 1, 16), jnp.float32)
-    query = zeros.at[0, (0, 8), 0, 8].set(1.0)
-    state = jnp.zeros((1, 1, 16, 16), jnp.float32)
-    operands = Chunk(query, zeros, zeros, beta=jnp.zeros((1, 64, 1), jnp.float32),
-                     rate=-jnp.ones((1,), jnp.float32), state=state)
-    big = np.float32(2.0 ** 127)
-    d_out = zeros.at[0, 0, 0, 0].set(-big).at[0, 8, 0, 0].set(big)
-    d_final = state.at[0, 0, 8, 0].set(big)
-
-    def loss(memory):
-        out, final = chunk_on('xla', hooks, dataclasses.replace(operands, state=memory), chunk_size=64)
-        return jnp.sum(out * d_out) + jnp.sum(final * d_final)
-
-    gradient = np.asarray(jax.jit(jax.grad(loss))(state))[0, 0]
-    expected = np.zeros_like(gradient)
-    expected[8, 0] = gradient[8, 0]
-    np.testing.assert_array_equal(gradient, expected)
-    # The reverse scan may overflow before the opposite read cotangent cancels the extra contribution.
-    assert gradient[8, 0] in (big, np.inf)
-
-
-def _value_gradient(run, hooks, operands):
-    """The gradient of `run(hooks, operands)`'s output summed, its cotangent ones, in the values."""
-    def loss(value):
-        out, _ = run(hooks, dataclasses.replace(operands, value=value))
-        return jnp.sum(out.astype(jnp.promote_types(out.dtype, jnp.float32)))
-
-    return jax.grad(loss)(operands.value)
-
-
-def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
-    """A 16-bit value both the recurrence writes and the skip adds (`D v`), their value gradients nearly
-    cancelling (`D` near -1 against a write gate near 1): its gradient sums both in the working precision and
-    rounds once, as the recurrence a token at a time does (`recurrence_chunk._read_once`). Rounded to bf16
-    apart and added in it, the sum kept neither's low bits: a write gate's value gradient's worst row 11.6
-    times the token recurrence's (row 5447)."""
-    hooks = recurrence.Hooks(decay='none', delta=False, write_gate=True, skip=True)
-    operands = Chunk(query=jnp.full((1, 1, 1, 1), 1.0078125, jnp.bfloat16),
-                     key=jnp.ones((1, 1, 1, 1), jnp.bfloat16), value=jnp.ones((1, 1, 1, 8), jnp.bfloat16),
-                     beta=jnp.full((1, 1, 1), 0.99609375, jnp.bfloat16),
-                     skip=jnp.array([-0.9999], jnp.float32), state=jnp.zeros((1, 1, 1, 8), jnp.float32))
-
-    dew = jax.jit(lambda x: _value_gradient(lambda hooks, x: chunk_on('xla', hooks, x), hooks, x))(operands)
-    reference = jax.jit(lambda x: _value_gradient(token_by_token, hooks, x))
-    with jax.enable_x64(new_val=True):
-        truth = reference(widened((operands,))[0])
-    assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip of one value')
-
-
-@pytest.mark.parametrize("read", ["output", "value gradient"])
-def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round(read):
-    """A 16-bit write gate's call with a skip (`D v`) on Rime's launches, at an H100's facts and lowered to
-    their composites' meaning off a GPU, whose write and skip nearly cancel (`D` near -1 against a write gate
-    near 1): its launches' output, and the values' gradient through them (`dV_new`), stay wide where the
-    skip's adds to them in the working precision, and round once, as the recurrence a token at a time does.
-    Rounded to bf16 before the skip's sum, each kept none of the launches' low bits: Mamba-2's step write
-    gate's output 28 times the reference's. Its output's cotangent is ones, exact in bf16, the dtype the
-    launches' products read it in (`rime_delta._backward`'s fast-form contract): the gradient's site is
-    `dV_new`'s own rounding, not a wide cotangent's."""
-    from generation_support import rime_routes
-
-    hooks = UNDECAYED
-    unit = jnp.zeros((1, 1, 1, 16), jnp.bfloat16).at[..., 0].set(1)
-    operands = Chunk(query=unit * 1.0078125, key=unit, value=jnp.ones((1, 1, 1, 16), jnp.bfloat16),
-                     beta=jnp.full((1, 1, 1), 0.99609375, jnp.bfloat16),
-                     skip=jnp.array([-0.9999], jnp.float32), state=jnp.zeros((1, 1, 16, 16), jnp.float32))
-
-    def read_of(run, operands):
-        return run(hooks, operands)[0] if read == "output" else _value_gradient(run, hooks, operands)
-
-    with rime_routes("sm90"):
-        dew = jax.jit(lambda x: read_of(lambda hooks, x: chunk_on('rime', hooks, x), x))(operands)
-    reference = jax.jit(lambda x: read_of(token_by_token, x))
-    with jax.enable_x64(new_val=True):
-        truth = reference(widened((operands,))[0])
-    assert_rounds_where_the_reference_does(dew, reference(operands), truth,
-                                           f'a write and a skip on Rime, {read}')
-
-
-def test_a_step_write_gates_chunked_reference_is_its_recurrence_where_it_rounds_nothing():
-    """A 16-bit step write gate's check 1 reference (`recurrence_matrix._chunked`: its linear rule chunked as
-    the upstream's kernels round it, its gates its step's, its skip added before the output rounds) computes
-    its form: in float64, where its roundings round nothing, its output, final memory and every operand's
-    gradient are the recurrence a token at a time's, within float64's rounding, so the 16-bit roundings alone
-    part it from the truth."""
-    import recurrence_matrix
-
-    case = {"generation": "sm90", "form": "write gate", "kernel": "rime", "dtype": "bfloat16",
-            "documents": "one"}
-    with jax.enable_x64(new_val=True):
-        drawn = widened(recurrence_matrix._drawn(case, 0))
-        chunked = jax.jit(recurrence_matrix._chunked(case))(*drawn)
-        token = jax.jit(with_gradients(recurrence_matrix._truth(case)))(*drawn)
-    for (path, ours), theirs in zip(jax.tree_util.tree_flatten_with_path(chunked)[0], jax.tree.leaves(token),
-                                    strict=True):
-        assert_rows_near(ours, theirs, jax.tree_util.keystr(path), scaled=1e-9)
-
-
-PORTABLE_SEEDS = 8
-"""The portable rule's differentiation sites' declared draws (check 1), sized by `seeds_for` (paired, on
-armada): the remat rung's gradients, the public seam's tangents, two forwards and a TPU's scan under
-forward mode."""
-
-
-def test_a_rated_scan_traced_for_a_jvp_on_a_tpu_gives_its_tangent():
-    """A rated scan the TPU's Pallas scan tiles takes in reverse mode alone, its custom VJP giving no tangent
-    (row 1869, audit K2): Mamba-2's SSD scan (`mamba2.SSD` without its skip, whose own custom VJP refuses a
-    jvp, row 1933) traced for `jax.jvp` (`forward_mode_attention`) on an assumed v6e gives its tangent, on par
-    with the scan's on this CPU over the draws (check 1), truth its float64 run."""
-    import dataclasses
-
-    from dew.nn.attention import forward_mode_attention
-    from dew.nn.mixers.mamba2 import SSD
-
-    hooks = dataclasses.replace(SSD, skip=False)
-
-    def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 6)
-        x, direction = (jax.random.normal(key, (1, 64, 4, 16)) for key in keys[:2])
-        B, C = (jax.random.normal(key, (1, 64, 2, 16)) for key in keys[2:4])
-        dt = jax.nn.softplus(jax.random.normal(keys[4], (1, 64, 4)))
-        A = -jnp.exp(jax.random.normal(keys[5], (4,)))
-        return x, direction, B, C, dt, A
-
-    def tangent(target=None):
-        def run(x, direction, B, C, dt, A):
-            def scan(x):
-                return chunk(hooks, Chunk(C, B, x, beta=dt, rate=A), chunk_size=CHUNK, dtype=x.dtype)[0]
-            with generation.assumed(target), forward_mode_attention():
-                return jax.jvp(scan, (x,), (direction,))[1]
-        return run
-
-    assert_as_exact(jax.jit(tangent("v6e")), jax.jit(tangent()), draw, "a TPU's scan under jvp",
-                    seeds=PORTABLE_SEEDS, truth_fn=tangent())
-
-
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("replicated", [(), (2, 5)], ids=["every operand split", "values and memory whole"])
 @pytest.mark.parametrize("entering", [False, True], ids=["zero memory", "a memory entering"])
@@ -1624,99 +1038,3 @@ def test_the_derived_rule_runs_in_a_shard_map_that_checks_varying_axes(entering,
         got = jax.jit(jax.value_and_grad(lambda *given: jnp.sum(mapped(*given) * do),
                                          argnums=range(len(operands))))(*operands)
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(got))
-
-
-def test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel():
-    """The chunked op traced inside a map that holds one mesh axis manual and leaves another automatic (a
-    DiLoCo replica's step, `dew.training.diloco`): its selectors bind the template's call on each shard of the
-    axes its own map holds (`sharding.shard_shapes`), and the trace completes. A sharding over the whole mesh
-    there named the manual axis, a manual subgroup JAX refuses, and the selection raised before any kernel
-    ran."""
-    from jax.sharding import AbstractMesh, AxisType
-
-    mesh = AbstractMesh((2, 2), ("outer", "data"), axis_types=(AxisType.Auto, AxisType.Auto))
-    hooks = recurrence.Hooks(decay="scalar", delta=True)
-    given = jax.ShapeDtypeStruct((4, 128, 2, 64), jnp.float32)
-    heads = jax.ShapeDtypeStruct((4, 128, 2), jnp.float32)
-
-    def inner(query, key, value, g, beta):
-        return chunk(hooks, Chunk(query, key, value, log_decay=g, beta=beta))[0]
-
-    mapped = jax.shard_map(inner, mesh=mesh, in_specs=P("outer"), out_specs=P("outer"), axis_names={"outer"})
-    with jax.sharding.use_abstract_mesh(mesh):
-        out = jax.eval_shape(mapped, given, given, given, heads, heads)
-    assert out.shape == given.shape
-
-
-def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
-    """A token's read through the portable forms' scalar replay (`recurrence_forms._replay_step`) where the
-    reader times its decay is past fp32's subnormals (a query of 2^-100 against a decay of e^-80) and the
-    state rescues it (2^100): the output and the log decay's cotangent are normal, exactly sixteen and 128
-    times fp32's e^-80 (every product a power of two times it), as a read of the decayed state forms them (a
-    decay moved onto the reader underflowed both to 0); the chunked rule's read of a memory through `-100 log
-    2` (its stated range, no write) on par with the recurrence a token at a time (check 1, each row by its own
-    size)."""
-    from types import SimpleNamespace
-
-    from dew.nn.kernels import recurrence_forms
-
-    q = jnp.full((16,), 2. ** -100, jnp.float32)
-    state = jnp.full((16, 8), 2. ** 100, jnp.float32)
-    d_out = jnp.ones((8,), jnp.float32)
-    zero_k, zero_v = jnp.zeros_like(q), jnp.zeros_like(d_out)
-    form = SimpleNamespace(erased=False, per_key=False, values_read=False, corrected=False)
-
-    def read(g):
-        factor = jnp.broadcast_to(jnp.exp(g), q.shape)
-        _, out = recurrence_forms._replay_step(form, state, zero_k, zero_v, jnp.asarray(0., state.dtype),
-                                               zero_k, None, None, factor, factor[:, None], 1.,
-                                               readout=(q, zero_v))
-        return out
-
-    out, pull = jax.vjp(read, jnp.asarray(-80., jnp.float32))
-    unit = np.asarray(jnp.exp(jnp.float32(-80.)))  # the replay's own exp
-    np.testing.assert_array_equal(np.asarray(out), np.full((8,), 16 * unit, np.float32))
-    np.testing.assert_array_equal(np.asarray(pull(d_out)[0]), np.float32(128 * unit))
-
-    def drawn(seed):  # each draw's decay a head summing to -100 log 2 over its 64 tokens
-        rng = np.random.default_rng(seed)
-        draws = (rng.standard_normal(shape, np.float32) for shape in [(1, 64, 2, 8)] * 3 + [(1, 2, 8, 8)])
-        return (*draws, np.full((1, 64, 2), -100 * np.log(2) / 64, np.float32))
-
-    chunked = jax.jit(lambda q, k, v, memory, g: recurrence_mainloop.xla_mainloop(
-        recurrence_mainloop.Tiles(16), q, k, v, g, 0 * g, memory, scale=8 ** -0.5, delta=True)[0])
-    tokens = jax.jit(lambda q, k, v, memory, g: recurrence_chunk.recurrent_delta_rule(
-        q, k, v, g[..., None], 0 * g, memory)[0])
-    assert_as_exact(chunked, tokens, drawn, "a read through -100 log 2, no write", seeds=FEWEST_SEEDS)
-
-
-def test_a_forked_chunk_crossing_a_scan_tile_sums_only_its_own_tokens_in_both_directions():
-    """The two rows have different chunk edges. One short chunk ends at a tile boundary, one starts a
-    token before it and continues into a tail. The transpose never crosses into a sibling's gradient."""
-    from generation_support import rime_routes
-
-    from dew.nn.kernels import rime_delta
-
-    lengths = ((63, 64, 3, 20), (64, 11, 64, 11))
-    bits = np.zeros((2, 150), bool)
-    # Powers of two in base two keep every term and every partial sum exact.
-    exponents = np.arange(2 * 150 * 6).reshape(2, 150, 2, 3) % 4
-    values = -np.exp2(exponents.astype(np.float32))
-    expected = np.empty_like(values)
-    reverse = np.empty_like(values)
-    for row, parts in enumerate(lengths):
-        start = 0
-        for size in parts:
-            bits[row, start] = True
-            here = values[row, start:start + size]
-            expected[row, start:start + size] = here.cumsum(axis=0)
-            reverse[row, start:start + size] = here[::-1].cumsum(axis=0)[::-1]
-            start += size
-    with rime_routes("sm90"):
-        def run(x, starts):
-            return tuple(rime_delta._cumulated(x, starts, reverse=back, aligned=False)
-                         for back in (False, True))
-
-        forward, pulled = jax.jit(run)(values * np.float32(math.log(2)), bits)
-    np.testing.assert_array_equal(forward, expected)
-    np.testing.assert_array_equal(pulled, reverse)

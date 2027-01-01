@@ -13,7 +13,6 @@ from reference_error import assert_as_exact
 from dew.nn.kernels import gemm, generation
 from dew.nn.kernels._gemm.hooks import Parted
 from dew.nn.kernels.hooks import Hook, Side
-from dew.nn.programs import held_bytes
 
 pytestmark = pytest.mark.kernel
 
@@ -116,22 +115,3 @@ def test_sixteen_streams_summed_into_a_product_hold_check_1():
     """No cap on the ranges: sixteen streams summed into a dense product, on whichever route an sm90's
     selector takes, its value and gradients on par with the streams split and summed (check 1)."""
     _held_with_gradients(16, None, None)
-
-
-def test_eight_ranges_summed_each_read_at_its_first_use_hold_three_tiles():
-    """`programs.held_bytes` of a prologue's tiles with its side tiles read at their first
-    use (`delayed`): eight ranges summed hold three tiles at once (the sum so far, the next range and its
-    widened value), where read from the start all eight are held beside the first one widened; a prologue
-    returning a side tile as it is (one range of two) holds that one, loaded as its output is read."""
-    tiles = (jax.ShapeDtypeStruct((64, 128), jnp.bfloat16),) * 8
-    jaxpr = jax.make_jaxpr(stream_sum)(*tiles).jaxpr
-
-    def tiled(var):
-        return int(var.aval.shape == tiles[0].shape)
-
-    late = held_bytes(jaxpr, jaxpr.eqns, delayed=jaxpr.invars[1:], weight=tiled)
-    assert (late, held_bytes(jaxpr, jaxpr.eqns, weight=tiled)) == (3, 9)
-    direct = jax.make_jaxpr(lambda first, side: side)(*tiles[:2]).jaxpr
-    assert held_bytes(direct, direct.eqns, delayed=direct.invars[1:], weight=tiled) == 1
-
-

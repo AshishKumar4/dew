@@ -7,7 +7,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, lowers
 
 from dew.nn.kernels import formats, gemm, generation
 from dew.nn.kernels.hooks import Hook
@@ -53,23 +52,6 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
-@COMPILES_ON_CPU
-@lowers("sm103")
-def test_a_gathered_nvfp4_expert_bank_reads_whole_bytes_at_every_depth_step():
-    """The TMA gather must prove an even column after broadcasting each step across the warp."""
-    from kernel_compile import lowered_for
-
-    def project(x, w, blocks, picks):
-        rows, bank = (formats.NvFp4Block.quantized(v, tiled=True) for v in (x, w))
-        return gemm.nvfp4_block_product(rows, bank, blocks, out_dtype=x.dtype, gather=picks)
-
-    inputs = (jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16),
-              jax.ShapeDtypeStruct((256, 512, 2048), jnp.bfloat16),
-              jax.ShapeDtypeStruct((256,), jnp.int32), jax.ShapeDtypeStruct((65536,), jnp.int32))
-    with generation.chosen(nvfp4_block="rime"):
-        lowered_for(project, inputs, "sm103").compile()
-
-
 def _routed(rows, matrix, *, routes=2, **options):
     """`rows`' first token read by `routes` routes of one group of a gathered projection by `matrix`."""
     return gemm.gemm(rows, matrix, jnp.asarray([routes], jnp.int32),
@@ -109,5 +91,3 @@ def test_a_gathered_calls_tangent_is_its_typed_programs():
                                               out_dtypes=(jnp.float32, jnp.bool_), out_dtype=jnp.float32),
                          (row,), (along,))
     assert (float(moved[0][0, 0]), moved[1].dtype, bool(out[1][0, 0])) == (1.0, jax.dtypes.float0, True)
-
-

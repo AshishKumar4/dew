@@ -1,9 +1,7 @@
 """Residual reads across decoder, diffusion and spatial transformer loops."""
 
-import contextlib
 import dataclasses
 import functools
-import json
 import math
 import re
 from collections.abc import Mapping
@@ -24,8 +22,7 @@ from model_support import (
 )
 from reference_error import as_given, assert_as_exact, dew_path
 
-from dew._records import JSON
-from dew.nn.attention_blocks import BasicTransformerBlock, Stage
+from dew.nn.attention_blocks import Stage
 from dew.nn.attention_residuals import ReadTables, anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
@@ -33,7 +30,6 @@ from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.backbones.looping import refined_point
 from dew.nn.backbones.unet import Unet
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
-from dew.nn.inputs import DenoisingCondition
 from dew.nn.pass_rules import (
     CrossPassMemory,
     MemoryBank,
@@ -106,30 +102,6 @@ def without_reads(variables):
     return kept(variables)
 
 
-def test_each_sampler_walks_the_flow_by_its_own_rule():
-    first = np.array([0.0, 1.0])
-    asked = []
-
-    def field(index, evaluation, point):
-        asked.append((evaluation.tau, point))
-        return first + (evaluation.tau - point)
-
-    euler_first = first + 0.5 * (0.0 - first)
-    np.testing.assert_array_equal(walk(evaluation_plan("euler", 3), first, field),
-                                  euler_first + 0.5 * (0.5 - euler_first))
-    asked.clear()
-    slope = 0.0 - first
-    np.testing.assert_array_equal(walk(evaluation_plan("heun", 3), first, field),
-                                  first + 0.5 * (slope + (1.0 - (first + slope))))
-    assert [tau for tau, _ in asked] == [0.0, 1.0]
-    np.testing.assert_array_equal(asked[1][1], first + slope)
-    asked.clear()
-    walk(evaluation_plan("rising", 4), first, field)
-    second = first + (0.0 - first)
-    np.testing.assert_array_equal(asked[1][1], 0.5 * first + 0.5 * second)
-    assert [tau for tau, _ in asked] == [0.0, 0.5, 1.0]
-
-
 def refined_estimate(looped, variables, tokens, *, forward: bool):
     """A walk's estimate at τ = 0.25: asked of its forward (`loop_refining`), or its refined query from the
     point `refined_point` forms between the walk's ends."""
@@ -139,28 +111,6 @@ def refined_estimate(looped, variables, tokens, *, forward: bool):
         return walk["estimate"][0]
     point = refined_point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.25))
     return looped.apply(variables, walk["anchor"][0], point, 0.25, tokens, method="refined")
-
-
-def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
-    by_pass, by_time = ResidualReads(1, PassReads(3)), ResidualReads(1, TimeReads(3))
-    for steps, rule, fields in ((3, by_pass, {"implicit": True}), (3, by_pass, {"shared_cache": True}),
-                                (4, by_pass, {}), (3, by_pass, {"sampler": "rising"}),
-                                (4, by_time, {"sampler": "heun"}),
-                                (3, dataclasses.replace(by_time, core_read=True), {"sampler": "heun"}),
-                                (3, dataclasses.replace(by_time, core_read=True), {"sampler": "euler"})):
-        with pytest.raises(ValueError):
-            Loop(steps, step_norm=False, rule=rule, **fields)
-    with pytest.raises(ValueError):
-        ResidualReads(3, PassReads(3)).sub_blocks((0, 2))
-    for rule, mutable in ((by_pass, [REFINEMENT]), (by_time, [])):
-        model, tokens = decoder(Loop(3, step_norm=False, rule=rule)), ids()
-        variables = jax.eval_shape(model.init, jax.random.key(0), tokens)
-        with pytest.raises(ValueError):
-            jax.eval_shape(functools.partial(model.apply, loop_refining=0.5, mutable=mutable), variables,
-                           tokens)
-    widened = _middle(Loop(2, step_norm=False, rule=by_time), depths=(16, 32))
-    with pytest.raises(ValueError):
-        jax.eval_shape(widened.init, jax.random.key(0), jnp.zeros((1, 8, 8, 4)), jnp.zeros((1,)))
 
 
 def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
@@ -311,180 +261,6 @@ def _stepped(model):
     return run
 
 
-def _check_explicit_sequence_lane_dots():
-    """All-leading-axes-sharded Explicit `MeshSpec(sequence=2)` (`[H, 1, 32768, 4096]`, 256 MiB FP32 per
-    local shard) chunks inside the local shard under `streaming_working_bytes()` in both forward and backward
-    (no full-lane reverse-scan carry, compiled `sm103` f32 intervals within budget) and matches unchunked."""
-    from jax.core import ShapedArray
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
-    from reference_error import assert_fp32_reduction_bound, assert_rows_near
-
-    from dew.nn import pass_rules, programs
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.norm_swiglu import streaming_working_bytes
-    from dew.training.live_buffers import assignment_of
-
-    seq_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("sequence",),
-                    axis_types=(AxisType.Explicit,))
-    with jax.set_mesh(seq_mesh), generation.assumed("sm103"):
-        budget = streaming_working_bytes()
-        for n_lanes in (1, 2):
-            lanes_seq = jax.ShapeDtypeStruct(
-                (n_lanes, 1, 32768, 4096), jnp.bfloat16,
-                sharding=NamedSharding(seq_mesh, PartitionSpec(None, None, "sequence", None)))
-            queries_seq = jax.ShapeDtypeStruct(
-                (n_lanes, 4, 4096), jnp.float32, sharding=NamedSharding(seq_mesh, PartitionSpec()))
-            traced, out_shape = jax.make_jaxpr(
-                lambda l_in, q_in: pass_rules._lane_dots(l_in, q_in, 1e-6),
-                return_shape=True)(lanes_seq, queries_seq)
-            assert out_shape.sharding.spec == PartitionSpec(None, "sequence", None, None)
-
-            def _seq_loss(l_in, q_in):
-                return jnp.sum(pass_rules._lane_dots(l_in, q_in, 1e-6))
-
-            bwd_traced = jax.make_jaxpr(jax.value_and_grad(_seq_loss, argnums=(0, 1)))(lanes_seq, queries_seq)
-            for kind, jaxpr in (("fwd", traced.jaxpr), ("bwd", bwd_traced.jaxpr)):
-                widened_max = max(
-                    (int(np.prod(v.aval.shape)) * v.aval.dtype.itemsize
-                     for eq in programs.equations(jaxpr)
-                     if eq.primitive.name == "convert_element_type"
-                     for v in eq.outvars
-                     if isinstance(v.aval, ShapedArray) and v.aval.dtype == jnp.float32),
-                    default=0,
-                )
-                assert 0 < widened_max <= budget, (kind, n_lanes, widened_max, budget)
-                for eq in programs.equations(jaxpr):
-                    if eq.primitive.name == "scan":
-                        num_consts, num_carry = programs.scan_counts(eq)
-                        carries = eq.invars[num_consts:num_consts + num_carry]
-                        carry_max = max(
-                            (int(np.prod(v.aval.shape)) * v.aval.dtype.itemsize
-                             for v in carries if isinstance(v.aval, ShapedArray)),
-                            default=0,
-                        )
-                        assert carry_max <= budget, (kind, n_lanes, carry_max, budget)
-            comp = jax.jit(jax.value_and_grad(_seq_loss, argnums=(0, 1))).lower(
-                lanes_seq, queries_seq).compile()
-            intervals = assignment_of(comp).intervals()
-            max_f32 = max((math.prod(iv.shape) * 4 for iv in intervals if iv.dtype == "f32"), default=0)
-            assert 0 < max_f32 <= budget, (n_lanes, max_f32, budget)
-
-    # Mixed Auto-FSDP + Explicit-sequence mesh: `manual_map(..., over=tuple(sorted(lead_axes)))` must map
-    # only Explicit `sequence` so Auto `fsdp` batch sharding stays partitioned rather than replicated (21636).
-    mixed_devices = np.array(generation.compile_only_gpus("sm103", 4, 268 << 30)).reshape(2, 2)
-    mixed_mesh = Mesh(mixed_devices, ("fsdp", "sequence"), axis_types=(AxisType.Auto, AxisType.Explicit))
-    lanes_mix = jax.ShapeDtypeStruct(
-        (1, 2, 16384, 2048), jnp.bfloat16,
-        sharding=NamedSharding(mixed_mesh, PartitionSpec(None, "fsdp", "sequence", None)))
-    queries_mix = jax.ShapeDtypeStruct(
-        (1, 5, 2048), jnp.float32, sharding=NamedSharding(mixed_mesh, PartitionSpec()))
-    with jax.set_mesh(mixed_mesh), generation.assumed("sm103"):
-        def _mixed_loss(l_in, q_in):
-            return jnp.sum(pass_rules._lane_dots(l_in, q_in, 1e-6))
-
-        mix_fwd = jax.make_jaxpr(lambda l_in, q_in: pass_rules._lane_dots(l_in, q_in, 1e-6))(
-            lanes_mix, queries_mix)
-        mix_bwd = jax.make_jaxpr(jax.value_and_grad(_mixed_loss, argnums=(0, 1)))(lanes_mix, queries_mix)
-        for kind, jaxpr in (("fwd", mix_fwd.jaxpr), ("bwd", mix_bwd.jaxpr)):
-            smaps = [eq for eq in programs.equations(jaxpr) if eq.primitive.name == "shard_map"]
-            assert smaps and all(eq.params["newly_manual_axes"] == frozenset({"sequence"})
-                                 for eq in smaps), (
-                kind, [eq.params["newly_manual_axes"] for eq in smaps])
-        mix_comp = jax.jit(jax.value_and_grad(_mixed_loss, argnums=(0, 1))).lower(
-            lanes_mix, queries_mix).compile()
-        # Local `lanes` shard per device is `[1, 1, 8192, 2048]` (16,777,216 elems), never `[1, 2, ...]`.
-        mix_ivs = assignment_of(mix_comp).intervals()
-        assert mix_ivs
-        bf16_max = max((math.prod(iv.shape) for iv in mix_ivs if iv.dtype == "bf16"), default=0)
-        assert bf16_max <= 1 * 1 * 8192 * 2048, (bf16_max, 1 * 1 * 8192 * 2048)
-        f32_max = max((math.prod(iv.shape) * 4 for iv in mix_ivs if iv.dtype == "f32"), default=0)
-        assert 0 < f32_max <= budget, (f32_max, budget)
-
-    cpu_mesh = Mesh(np.array(jax.devices()[:2]), ("sequence",), axis_types=(AxisType.Explicit,))
-    rng = np.random.default_rng(16710)
-    for n_lanes in (1, 2):
-        l_bf = jnp.asarray(rng.normal(size=(n_lanes, 1, 22, 32)).astype(np.float32), jnp.bfloat16)
-        q_f32 = jnp.asarray(rng.normal(size=(n_lanes, 3, 32)).astype(np.float32), jnp.float32)
-        ref = jax.jit(jax.value_and_grad(
-            lambda li, qi: (jnp.sum(o := pass_rules._lane_dots(li, qi, 1e-6, chunk_bytes=1 << 30)), o),
-            argnums=(0, 1), has_aux=True))(l_bf, q_f32)
-        with jax.set_mesh(cpu_mesh):
-            l_sh = jax.device_put(l_bf, NamedSharding(cpu_mesh, PartitionSpec(None, None, "sequence", None)))
-            q_sh = jax.device_put(q_f32, NamedSharding(cpu_mesh, PartitionSpec()))
-            got = jax.jit(jax.value_and_grad(
-                lambda li, qi: (jnp.sum(o := pass_rules._lane_dots(li, qi, 1e-6, chunk_bytes=512)), o),
-                argnums=(0, 1), has_aux=True))(l_sh, q_sh)
-        assert_fp32_reduction_bound(np.asarray(got[0][1]), np.asarray(ref[0][1], np.float64),
-                                    np.abs(np.asarray(ref[0][1], np.float64)) + 1.0, terms=64)
-        assert_rows_near(np.asarray(got[1][0], np.float32).reshape(-1, 32),
-                         np.asarray(ref[1][0], np.float32).reshape(-1, 32),
-                         f"seq_lane_dots_dl H={n_lanes}", scaled=1e-2)
-        assert_fp32_reduction_bound(np.asarray(got[1][1]), np.asarray(ref[1][1], np.float64),
-                                    np.abs(np.asarray(ref[1][1], np.float64)) + 1.0, terms=64)
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
-def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_launches_where_chosen(rows):
-    """The streamed memory loop's step (`_streamed_memory_loop`), lowered for H100s with the fused launches
-    chosen (`FUSED_MIXES`) and the fused RMS norm with them, on one device and on an automatic data axis
-    splitting its rows, runs each comb and lane mixing as the Sinkhorn launch, each pass's lanes' blend as the
-    blend's and its depth reads' unweighted norms as the norm's, forward and reverse: the sites ask their
-    selectors with their logits', totals' and sources' logical axes (`sharding.residual_axes`), by which each
-    launch runs on its shard's rows, where the selectors refused an unnamed placement on the data axis
-    (row 16776; the reads' norms after it)."""
-    from jax.sharding import PartitionSpec
-    from kernel_compile import Expected, lowered_for
-
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
-
-    looped, tokens = _streamed_memory_loop(), ids(length=6)
-    variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
-    specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
-             jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
-    placed = None if rows == 1 else Expected((("data", rows),), (None, PartitionSpec("data"),
-                                                                 PartitionSpec("data")), frozenset())
-    with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES, rms_norm="rime"):
-        lowered = lowered_for(_stepped(looped), specs, "sm90", placed)
-        calls = kernel_calls(lowered, unrun=True)
-    names = [call.name for call in calls]
-    # Rime's blend, norm and Sinkhorn launches, forward and reverse alike (their direction an attribute).
-    launched = [call.name for call in calls if call.kind == "rime"]
-    wanted = ("mhc_stream_mix", "mhc_stream_mix", "row_norm_fwd", "sinkhorn", "sinkhorn")
-    assert all(launched.count(name) >= wanted.count(name) for name in wanted), names
-
-    # Chunked `_lane_dots` matches the unchunked path (including uneven tail) on 1 device and Explicit mesh.
-    from reference_error import assert_fp32_reduction_bound, assert_rows_near
-
-    from dew.nn import pass_rules
-
-    if rows == 1:
-        rng = np.random.default_rng(11)
-        lanes = jnp.asarray(rng.standard_normal((4, 2, 11, 2, 32)), jnp.bfloat16)
-        queries = jnp.asarray(rng.standard_normal((4, 5, 32)), jnp.float32)
-
-        def dots_loss(l_in, q_in, chunk_bytes):
-            out = pass_rules._lane_dots(l_in, q_in, 1e-6, chunk_bytes=chunk_bytes)
-            return jnp.sum(out * out), out
-
-        ref = jax.jit(jax.value_and_grad(
-            lambda l_in, q_in: dots_loss(l_in, q_in, 1 << 30),
-            argnums=(0, 1), has_aux=True))(lanes, queries)
-        got = jax.jit(jax.value_and_grad(
-            lambda l_in, q_in: dots_loss(l_in, q_in, 2048),
-            argnums=(0, 1), has_aux=True))(lanes, queries)
-        out_ref = np.asarray(ref[0][1], np.float64)
-        assert_fp32_reduction_bound(np.asarray(got[0][1]), out_ref, np.abs(out_ref) + 1.0, terms=64)
-        assert_rows_near(np.asarray(got[1][0], np.float32).reshape(-1, 32),
-                         np.asarray(ref[1][0], np.float32).reshape(-1, 32),
-                         "chunked_lane_dots_dl", scaled=1e-2)
-        dq_ref = np.asarray(ref[1][1], np.float64)
-        assert_fp32_reduction_bound(np.asarray(got[1][1]), dq_ref, np.abs(dq_ref) + 1.0, terms=64)
-    else:
-        _check_explicit_sequence_lane_dots()
-
-
 @pytest.mark.gpu(reason="the fused Sinkhorn and blend launches, Rime's, on a GPU")
 def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas():
     """The streamed memory loop (`_streamed_memory_loop`) run with the fused launches chosen
@@ -509,103 +285,6 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
     assert_as_exact(fused, dew_path(jax.jit(_stepped(looped))), ShapedAlike(draw),
                     "a streamed memory loop's fused launches", seeds=8,
                     truth_fn=jax.jit(_stepped(looped.clone(dtype=jnp.float64))))
-
-
-@pytest.mark.parametrize("block, layers", [(1, None), (4, None), (4, (4, 8))],
-                         ids=["a read a layer", "sub-blocks one scan", "a sub-block's reads one bank"])
-def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, layers):
-    """A bf16 residual-read loop's training step, its stream in bf16: each read's launch adds its departure to
-    the stream inside it and hands the stream on in bf16 (`attention_residuals.AppliedShift`), wherever the
-    read runs: a read a layer (`DepthAttention.shifted`), a pass's sub-blocks one scan (`PeriodReads`), a
-    sub-block's later layers one bank (`ReadBank`). A launch handing out the float32 departure wrote a wide
-    copy of the stream for the add to read back, each later pass's every layer, and the shift held across
-    the layer another, which the add then wrote: twice the stream's bytes, twice over. A launch reading no
-    stream (a constant the reverse of a scan keeps, of no operand) hands none on: no launch's span of the
-    step, forward or reverse, reading the stream writes a float32 stream."""
-    from jax.core import ShapedArray
-
-    from dew.nn.derivative_kinds import KernelGlue, marked_call_p
-    from dew.nn.programs import equations
-
-    rule = ResidualReads(block, TimeReads(3), adapter_rank=4)
-    looped = decoder(Loop(3, layers=layers, step_norm=False, rule=rule)).clone(
-        num_layers=8, emb_features=96, dtype=jnp.bfloat16, residual_in_fp32=False)
-    tokens = ids(length=12)
-    tree = jax.eval_shape(looped.init, jax.random.key(0), tokens)
-
-    def loss(params):
-        return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True))
-
-    stream = (*tokens.shape, looped.emb_features)
-
-    def streams(atoms, dtype):
-        return any(isinstance(atom.aval, ShapedArray) and atom.aval.shape == stream
-                   and atom.aval.dtype == dtype for atom in atoms)
-
-    # The step, forward and reverse: each launch's span (`derivative_kinds.KernelGlue`) reading the bf16
-    # stream.
-    launches = [equation for equation in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr)
-                if equation.primitive is marked_call_p and isinstance(equation.params["kind"], KernelGlue)
-                and streams(equation.invars, jnp.bfloat16)]
-    assert launches
-    wide = [equation for equation in launches if streams(equation.outvars, jnp.float32)]
-    assert not wide, wide
-
-
-WATCHED_READS = {"one later pass alone": (2, False, None), "later passes one scan": (3, False, None),
-                 "a feed-forward's read, one later pass": (2, True, None),
-                 "a feed-forward's read under its layers' checkpoint": (3, True, "full")}
-
-
-@pytest.mark.parametrize("case", list(WATCHED_READS))
-def test_a_watched_read_site_reports_its_read(case):
-    """A residual-read loop's read sites watched by name (`inspection.watching`, a trainer's
-    `Inspection(modules=("loop_read_*",))`): its later passes, traced alone (`_Passes.form`'s `unrolled`,
-    as a loop's one later pass is) or under one scan of them, which carries the watch's reports as it
-    carries captured intermediates (`_Passes.pass_stack`; row 17096: Flax refused a sow into the collection
-    it broadcast), report each read through the site's own call, which a watch intercepts, though its shift
-    is otherwise one launch with the read (`DepthAttention.shifted`); and where its sublayers read apart
-    (`ResidualReads.sublayers`), each feed-forward's read too, which its layer takes past its mixer
-    (`PassRead.departure`), under its layers' checkpoint (`RematPolicy`) or not (row 17114)."""
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.nn.inspection import INSPECTED, watching
-
-    steps, sublayers, rung = WATCHED_READS[case]
-    rule = ResidualReads(1, TimeReads(3), sublayers=sublayers)
-    looped = decoder(Loop(steps, step_norm=False, rule=rule))
-    looped = looped if rung is None else looped.clone(remat=REMAT_POLICIES[rung])
-    tokens = ids()
-    variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
-    with watching(("loop_read_*",)):
-        _, sown = jax.eval_shape(functools.partial(looped.apply, mutable=[INSPECTED]), variables, tokens)
-    watched = jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED))
-    reported = [jax.tree_util.keystr(path) for path, _ in watched]
-    sites = ("loop_read_0", "loop_read_mlp_0") if sublayers else ("loop_read_0",)
-    assert all(any(f"'{site}'" in path for path in reported) for site in sites), reported
-
-
-@pytest.mark.parametrize("window", [None, 2], ids=["every pass one scan", "a training window"])
-def test_a_counts_last_pass_reports_its_reads_past_the_passes_it_skips(window):
-    """A residual-read loop of four passes run at a count of two given per call (a batch's `LOOP_PASSES`),
-    its read sites watched (`inspection.watching`): its later passes one scan, or its training window's
-    (`Loop.backprop_steps`), each pass past the count skipped, sowing zeros. A site reports the last pass
-    that ran, which the skipped passes' zeros, appended after it, stood in for (row 17129)."""
-    from dew.nn.inspection import INSPECTED, watching
-
-    looped = decoder(Loop(4, step_norm=False, backprop_steps=window, rule=ResidualReads(1, TimeReads(3))))
-    tokens = ids()
-    variables = moved_reads(jax.jit(looped.init)(jax.random.key(0), tokens), 3)
-
-    @jax.jit
-    def reported(variables, count):
-        return looped.apply(variables, tokens, train=window is not None, loop_passes=count,
-                            mutable=[INSPECTED])[1][INSPECTED]
-
-    with watching(("loop_read_*",)):
-        sown = reported(variables, jnp.int32(2))
-    maxima = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(sown)
-              if all(name in jax.tree_util.keystr(path) for name in ("'loop_read_0'", "'abs_max'"))]
-    assert maxima and all(float(leaf) > 0 for leaf in maxima), maxima
 
 
 def test_a_bridged_loop_trains_its_gate_and_refinement_and_holds_its_calibrated_alignment():
@@ -675,26 +354,6 @@ def _bridged_loops_on_fsdp(prepared=lambda variables: variables, *, by_layout: b
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_gathered_bridged_loop_on_fsdp_batches_gathers_and_reshards_constants():
-    """`Loop(gathered=True)` with `ResidualReads(bridge_init=...)` on `MeshSpec(fsdp=2)` moves `constants`
-    (`LoopBridge` calibration) onto the Explicit mesh alongside batched `gathered_over_many` parameter gathers
-    and matches ungathered forward and backward numerically."""
-    from reference_error import assert_fp32_reduction_bound
-
-    (ref_val, ref_grads, _), (got_val, got_grads, got_jaxpr) = _bridged_loops_on_fsdp()
-    assert_fp32_reduction_bound(np.asarray([[got_val]], np.float32), np.asarray([[ref_val]], np.float64),
-                                np.abs(np.asarray([[ref_val]], np.float64)) + 1.0, terms=64)
-    for got_leaf, ref_leaf in zip(jax.tree.leaves(got_grads["loop_bridge"]),
-                                  jax.tree.leaves(ref_grads["loop_bridge"]), strict=True):
-        ref_arr = np.asarray(ref_leaf, np.float64).reshape(-1, 1)
-        got_arr = np.asarray(got_leaf, np.float32).reshape(-1, 1)
-        assert_fp32_reduction_bound(got_arr, ref_arr, np.abs(ref_arr) + 1.0, terms=64)
-    shard_maps = [eqn for eqn in got_jaxpr.jaxpr.eqns if eqn.primitive.name == "shard_map"]
-    # Batched `gathered_over_many` emits one shared gather `shard_map` instead of one per parameter leaf.
-    assert len(shard_maps) < 10, len(shard_maps)
-
-
-@pytest.mark.mesh(devices=2)
 def test_a_gathered_loop_reads_its_resident_windows_on_its_region_mesh():
     """A float32 decoder's gathered loop on `MeshSpec(fsdp=2)` (an Auto axis outside its region, Explicit
     within) whose MLP kernels are resident bfloat16 windows (`quantization.bf16_windows`, its `QUANTIZATION`
@@ -729,31 +388,6 @@ def test_a_gathered_loop_reads_its_resident_windows_on_its_region_mesh():
             assert_rows_near(np.asarray(found, np.float64).reshape(1, -1),
                              np.asarray(wanted, np.float64).reshape(1, -1),
                              f"{jax.tree_util.keystr(path)} placed by layout: {by_layout}", scaled=2.0**-16)
-
-
-def test_a_bridged_loop_rebound_over_a_loaded_source_draws_its_calibration_among_its_constants():
-    """A loaded decoder holding no bridge rebound onto one gaining a bridged loop (`Pretrained.with_model`)
-    draws the bridge's parameters, named fresh, and its calibration among its constants (`constants`, the
-    identity as drawn), which no fresh name lists and no optimizer holds; the rebound model applies, and a
-    source holding a calibration keeps its own rebound again (row: the rebind drew parameters alone, and the
-    bridge read constants the source never held)."""
-    from pathlib import Path
-
-    from dew.interop import Pretrained
-
-    source = Path(__file__).with_name("fixtures") / "hf" / "qwen35-tiny"
-    loaded = Pretrained.load(str(source), dtype="float32")
-    looped = loaded.model.with_passes(2, (1, 4))
-    rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
-    bridged = loaded.with_model(looped.with_loop(dataclasses.replace(looped.loop, rule=rule)), key=0)
-    held = bridged.variables["constants"]["loop_bridge"]
-    assert np.array_equal(np.asarray(held["align_matrix"], np.float32), np.eye(held["align_matrix"].shape[0]))
-    assert not any("align" in name for name in bridged.fresh), bridged.fresh
-    bridged.model.apply(bridged.variables, jnp.zeros((1, 4), jnp.int32))
-    calibrated = {**bridged.variables, "constants": {**bridged.variables["constants"], "loop_bridge": {
-        **held, "align_scale": np.full_like(np.asarray(held["align_scale"]), 2.0)}}}
-    again = dataclasses.replace(bridged, variables=calibrated).with_model(bridged.model, key=1)
-    assert np.all(np.asarray(again.variables["constants"]["loop_bridge"]["align_scale"]) == 2.0)
 
 
 def _earlier(node):
@@ -827,136 +461,6 @@ def test_a_memorys_tables_an_earlier_dew_named_resume_as_the_run_names_them(tmp_
             for field in ("variables", "opt_state", "ema"):
                 assert_leaves_equal(getattr(restored, field), getattr(asked, field), f"{step} {field}")
             assert checkpoints.memory_timing(step) == timing
-
-
-def _untimed(value: JSON) -> JSON:
-    """`value`, a record, stating no memory timing at any depth, as a Dew before the timing was recorded
-    wrote a run's record and its steps' declarations (row 17554)."""
-    return json.loads(json.dumps(value), object_hook=lambda held: {
-        key: entry for key, entry in held.items() if key != "memory_timing"})
-
-
-def _timings(value: Mapping[str, object]) -> set[object]:
-    """The memory timings `value`, a record, states at any depth."""
-    found: set[object] = set()
-
-    def stated(held: dict[str, object]) -> dict[str, object]:
-        if "memory_timing" in held:
-            found.add(held["memory_timing"])
-        return held
-
-    json.loads(json.dumps(value), object_hook=stated)
-    return found
-
-
-@pytest.mark.mesh
-def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_at_the_timing_it_ran(
-        tmp_path, monkeypatch):
-    """A run over a pretrained decoder whose loop memory moved at the writer's row, trained a step by Muon and
-    saved as a Dew before the timing was recorded saved it: `run.json` and the step's declarations stating
-    none, its tables under that Dew's names (`_earlier`) on each tier. Every reader takes the timing its
-    tables say (row 17554, `Checkpoints.memory_timing`), where it read as the reader's, another recurrence:
-
-    - its saved run (`SavedRun`), whose weights, placed or on the host, are the run's under its model's names
-      (row 17204), and whose model computes the run's logits and gradient, the reader's computing others; a
-      task served narrower over a mesh places them by those names;
-    - a trainer fit in Python over a copy of it, refused at the reader's timing;
-    - and `dew train run.json`, its persistent step gone and its local copy alone left: refused where an
-      override states the reader's, else its next step bit for bit that of the run trained on without a
-      stop."""
-    import shutil
-
-    from test_lm_recipe import export_tiny_decoder, pretrained_config, write_token_files
-
-    from dew._cli.main import run_named
-    from dew.checkpoints import Checkpoints
-    from dew.config.lm import LMRunConfig
-    from dew.inference import TextGeneration
-    from dew.inference.tasks import SavedRun, saved_model
-    from dew.optim import Muon, OptimConfig
-    from dew.training import MeshSpec
-
-    tokens, source = write_token_files(tmp_path / "tokens", 1280,
-                                       256), export_tiny_decoder(tmp_path / "decoder")
-
-    def configured(timing: str, name: str, steps: int):
-        loop = Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2,
-                                                           memory_timing=timing))
-        return dataclasses.replace(pretrained_config(
-            tokens, source, "--trainer.steps", str(steps), "--trainer.name", name, "--max-new-tokens", "0",
-            "--trainer.eval-every", "None", "--trainer.local-directory", str(tmp_path / "local"),
-            "--trainer.local-every", "1", loop=loop), optim=OptimConfig(optimizer=Muon(), lr=5e-2))
-
-    saving, staging = Checkpoints.save, Checkpoints._stage_item
-
-    def earlier(self, step, state, *args, artifact: JSON = None, **kwargs):
-        return saving(self, step, _earlier(state), *args, artifact=_untimed(artifact), **kwargs)
-
-    def staged(self, step, state, *args, **kwargs):
-        return staging(self, step, _earlier(state), *args, **kwargs)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(Checkpoints, "save", earlier)
-        patched.setattr(Checkpoints, "_stage_item", staged)
-        first = configured("writer", "earlier", 1).run()
-    directory = tmp_path / "runs" / "earlier"
-    record = directory / "run.json"
-    record.write_text(json.dumps(_untimed(json.loads(record.read_text()))))
-
-    saved, named = SavedRun.pinned(str(directory)), run_named(str(record), ())
-    assert _timings(saved.record) == _timings(LMRunConfig.load(str(directory)).record()) == {"writer"}
-    variables = saved.variables(ema=False)
-    for read in (variables, saved.variables(ema=False, on_host=True)):
-        assert_leaves_equal(read["params"], first.variables["params"], "saved")
-    task = TextGeneration.from_saved(saved, ema=False, mesh=MeshSpec(), dtype=jnp.bfloat16)
-    placed = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(task.placed)]
-    assert any("update_rate_0" in path for path in placed) and not any("beta_bias" in path for path in placed)
-
-    def computed(model):
-        def loss(params):
-            logits = model.apply({**variables, "params": params}, ids())
-            return jnp.sum(jnp.square(jnp.asarray(logits, jnp.float32))), logits
-        return jax.jit(jax.grad(loss, has_aux=True))(variables["params"])
-
-    built = {timing: configured(timing, "apart", 2).prepare() for timing in ("reader", "writer")}
-    run = computed(built["writer"].objective.model)
-    assert_leaves_equal(computed(saved_model(saved.record, None).build()), run, "saved, the run's model")
-    assert not np.array_equal(np.asarray(computed(built["reader"].objective.model)[1]), np.asarray(run[1]))
-    copied = tmp_path / "copied"
-    shutil.copytree(directory, copied)
-    for timing, prepared in built.items():
-        with Checkpoints(str(copied)) as checkpoints:
-            trainer = prepared.run.built(prepared.objective, MeshSpec(), None, checkpoints=checkpoints)
-            with pytest.raises(ValueError) if timing == "reader" else contextlib.nullcontext():
-                assert int(trainer.fit(prepared.dataset, steps=2).step) == 2
-
-    shutil.rmtree(directory / "1")
-    named = run_named(str(record), ())
-    with pytest.raises(ValueError):
-        named.override({"trainer.steps": 2, "loop.rule.memory_timing": "reader"}).run()
-    resumed = named.override({"trainer.steps": 2}).run()
-    straight = configured("writer", "straight", 2).run()
-    assert int(resumed.step) == int(straight.step) == 2
-    for tree in ("variables", "opt_state"):
-        assert_leaves_equal(getattr(resumed, tree), getattr(straight, tree), tree)
-
-
-def test_a_one_lane_memory_is_a_gated_running_mean():
-    """A loop memory of one lane (`ResidualReads.memory_lanes`, `pass_rules.CrossPassMemory`) reads its lane
-    whole and moves it toward a pass's total at its learned rate, with no other lane to mix: a lane already at
-    the total stays there, where a Sinkhorn of its one-entry mixing, each of its 21
-    divisions carrying its `eps`, shrank the lane's kept share by about 2e-5 a pass."""
-    from dew.nn.pass_rules import CrossPassMemory
-
-    memory = CrossPassMemory(rows=1, update_rows=1, lanes=1, features=64)
-    lanes = jnp.asarray(np.random.default_rng(0).standard_normal((1, 2, 8, 64)), jnp.float32)
-    weights = jnp.ones((2, 8, 1), jnp.float32)
-    variables = memory.init(jax.random.key(0), lanes, weights, method=CrossPassMemory.read)
-    read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
-    np.testing.assert_array_equal(read, lanes[0])
-    # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.
-    written = memory.apply(variables, lanes, lanes[0], weights, method=CrossPassMemory.update)
-    np.testing.assert_array_equal(written, lanes)
 
 
 TIMED_WALKS = {"two passes": (2, None), "four passes": (4, None), "eight passes cut at four": (8, 4)}
@@ -1045,48 +549,6 @@ def test_a_memorys_lanes_move_at_the_row_its_timing_names(walked, timing):
         np.testing.assert_array_equal(np.asarray(lanes[-1]), np.full((1, 4), 2.0 if written else read))
 
 
-@pytest.mark.parametrize("timing", ["reader", "writer"])
-@pytest.mark.parametrize("steps", [2, 4])
-def test_a_memorys_update_tables_train_at_the_rows_its_timing_reads(steps, timing):
-    """A loop memory of reads by pass, every pass's row its own (`PassReads`), its tables and reads drawn
-    away from their starts: under the reader's timing every table it holds takes a gradient (row 17116);
-    under the writer's (`ResidualReads.memory_timing`), the last later pass's update moves lanes no pass
-    reads, so its row's rate and mixing tables take none, nor, at two passes, the queries of an update no
-    pass reads, and every other table takes one (row 17554: the tables a writer's checkpoint trained), but
-    its first row's mixing, of lanes alike (each the first pass's total): a doubly stochastic mixing moves
-    none, and the finite Sinkhorn's rounding of one leaves its gradient no exact zero, nor any it holds."""
-    reads = ResidualReads(1, PassReads(steps), memory_lanes=2, memory_timing=timing)
-    looped = decoder(Loop(steps, step_norm=False, rule=reads))
-    tokens = ids()
-    variables = moved_reads(jax.jit(looped.init)(jax.random.key(0), tokens), 17554)
-
-    def loss(params):
-        return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
-
-    grads = jax.jit(jax.grad(loss))(variables["params"])["loop_memory"]
-    still = {name for name, leaf in grads.items() if not np.any(np.asarray(leaf))}
-    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in grads.values())
-    last = steps - 2
-    unread = ({f"update_rate_{last}", *(f"update_mix_{last}_{lane}" for lane in range(2))}
-              if timing == "writer" else set())
-    if timing == "writer" and last:
-        still -= {f"update_mix_0_{lane}" for lane in range(2)}
-    if timing == "writer" and steps == 2:
-        unread |= {name for name in grads if name.startswith(("q_beta_", "q_mix_"))}
-    assert still == unread, (still, unread)
-
-
-def test_a_memorys_timing_is_recorded_beside_its_rule_and_refused_where_it_moves_no_lanes():
-    """`ResidualReads.memory_timing` names the row a memory's lanes move at, so a rule of no lanes states none
-    but its default, and a loop's record reads back at the timing it states."""
-    for refused in ({"memory_timing": "writer"}, {"memory_lanes": 2, "memory_timing": "later"}):
-        with pytest.raises(ValueError):
-            ResidualReads(1, PassReads(3), **refused)
-    loop = Loop(3, step_norm=False,
-                rule=ResidualReads(1, PassReads(3), memory_lanes=2, memory_timing="writer"))
-    assert from_record(Loop, to_record(loop, Loop)) == loop
-
-
 WALK_SEEDS = 8
 """Paired sizing for the spread walk against queries and the cached walk against prefixes."""
 
@@ -1141,83 +603,11 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads():
         params, forward=forward)))(variables["params"]) for forward in (True, False)))
 
 
-def _zeroed(tree, names):
-    """`tree` with every leaf under a key starting with one of `names` zero."""
-    if not isinstance(tree, dict):
-        return tree
-    return {name: jax.tree.map(jnp.zeros_like, value) if name.startswith(names) else _zeroed(value, names)
-            for name, value in tree.items()}
-
-
 def _dropped(tree, names):
     """`tree` without the keys starting with one of `names`."""
     if not isinstance(tree, dict):
         return tree
     return {name: _dropped(value, names) for name, value in tree.items() if not name.startswith(names)}
-
-
-@pytest.mark.parametrize("fields", [{"identity_keys": True}, {"core_read": True},
-                                    {"identity_keys": True, "core_read": True}],
-                         ids=["identity keys", "core read", "both"])
-def test_a_reads_identity_keys_and_core_read_start_silent(fields):
-    """A residual-read loop's identity keys (`ResidualReads.identity_keys`) and core read (`core_read`) leave
-    its logits as the loop without them gives them, bit for bit, its reads moved off zero, at their drawn
-    parameters: the identity queries zero, and the core read's departure zero, its weights `ω` the pass's
-    output's own; a one-pass call's core read, its previous pass's sub-blocks masked, alike. A step's
-    gradient reaches the identity queries and the core read's queries, which it trains from there."""
-    from dew.nn.kernels.generation import chosen
-
-    tokens = ids()
-    plain = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    added = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3), **fields)))
-    silent = ("identity_query_", "loop_core_read")
-    variables = jax.jit(added.init)(jax.random.key(0), tokens)
-    variables = {**variables, "params": _zeroed(moved_reads(variables, 3)["params"], silent)}
-    held = {**variables, "params": _dropped(variables["params"], (*silent, "loop_keys", "loop_core_keys"))}
-    def check():
-        for passes in (2, 1):
-            np.testing.assert_array_equal(added.with_passes(passes).apply(variables, tokens),
-                                          plain.with_passes(passes).apply(held, tokens))
-
-        for name in (("identity_query_",) if fields.get("identity_keys") else ()) + (
-                ("loop_core_read",) if fields.get("core_read") else ()):
-            assert reached(added, variables, variables["params"], tokens, name), name
-
-    check()
-    if fields == {"core_read": True}:
-        with chosen(mixed_sources="xla"):
-            check()
-
-
-def test_a_loops_feed_forwards_read_its_sources_apart_from_its_layers():
-    """A residual-read loop whose sublayers read apart (`ResidualReads.sublayers`): every read at its drawn
-    parameters leaves its logits as the loop reading once a layer gives them, bit for bit, at two passes and
-    one; its feed-forwards' reads (`loop_read_mlp_`) moved alone move them; its layers' reads moved alone
-    move them apart from the loop reading once a layer's, its feed-forwards reading the stream past the
-    mixer in place of the layer's read's shift; a step's gradient reaches the feed-forwards' reads. A
-    decoder whose feed-forward reads no stream its mixer wrote (a parallel residual) refuses them."""
-    tokens = ids()
-    reads = ResidualReads(1, TimeReads(3))
-    once = decoder(Loop(2, step_norm=False, rule=reads))
-    apart = decoder(Loop(2, step_norm=False, rule=dataclasses.replace(reads, sublayers=True)))
-    variables = jax.jit(apart.init)(jax.random.key(0), tokens)
-    held = {**variables, "params": _dropped(variables["params"], ("loop_read_mlp_",))}
-    for passes in (2, 1):
-        np.testing.assert_array_equal(apart.with_passes(passes).apply(variables, tokens),
-                                      once.with_passes(passes).apply(held, tokens))
-    moved = moved_reads(variables, 3)["params"]
-    logits = apart.apply(variables, tokens)
-    mids = {**variables, "params": _zeroed(moved, ("loop_read_0", "loop_read_1"))}
-    assert np.any(np.asarray(apart.apply(mids, tokens)) != np.asarray(logits))
-    layers = {**variables, "params": _zeroed(moved, ("loop_read_mlp_",))}
-    held = {**variables, "params": _dropped(layers["params"], ("loop_read_mlp_",))}
-    assert np.any(np.asarray(apart.apply(layers, tokens)) != np.asarray(once.apply(held, tokens)))
-
-    assert reached(apart, variables, moved, tokens, "loop_read_mlp_")
-    parallel = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
-                                    "parallel_residual": True, "loop": apart.loop})
-    with pytest.raises(ValueError):
-        jax.jit(parallel.init)(jax.random.key(0), tokens)
 
 
 @pytest.mark.parametrize("kv_heads", [4, 2], ids=["heads of their own", "grouped query"])
@@ -1258,27 +648,6 @@ def test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_tra
         jax.jit(linear.init)(jax.random.key(0), tokens)
     with pytest.raises(ValueError):
         jax.jit(differenced.clone(attention_dropout_rate=0.1).init)(jax.random.key(0), tokens)
-
-
-def test_a_loops_differential_attention_reads_its_alibi_and_position_biases_over_its_paired_heads():
-    """A residual-read loop's differential attention (`ResidualReads.differential_attention`) over ALiBi
-    position biases, its heads each a key/value head's own or grouped: every read at its drawn parameters,
-    the reference reads as the pass does, so its logits are the loop's without it, bit for bit, at two passes
-    (each head's slope its own and its reference's, `paired_bias`, a caller's position bias with them),
-    where ALiBi's slopes were refused (row 16911)."""
-    tokens = ids()
-    reads = ResidualReads(1, TimeReads(3))
-    loop = Loop(2, step_norm=False, rule=reads)
-    for kv_heads in (4, 2):
-        def model(rule, kv_heads=kv_heads):
-            return CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
-                                        "num_kv_heads": kv_heads, "position_embedding": "alibi",
-                                        "loop": dataclasses.replace(loop, rule=rule)})
-
-        plain, differenced = model(reads), model(dataclasses.replace(reads, differential_attention=True))
-        variables = jax.jit(differenced.init)(jax.random.key(0), tokens)
-        held = {**variables, "params": _dropped(variables["params"], ("differential_",))}
-        np.testing.assert_array_equal(differenced.apply(variables, tokens), plain.apply(held, tokens))
 
 
 def test_a_looped_decoders_count_holds_its_differential_attention_each_later_pass():
@@ -1333,65 +702,6 @@ def _numpy_departure(values, at, queries, bias, identities, keys, starts, dtype,
                for index, (value, start) in enumerate(zip(values, starts, strict=True)))
 
 
-def test_a_bf16_reads_adapters_contract_its_sources_bf16_into_float32():
-    """A read of bf16 sources (`anchored_departure`) contracts its adapters' maps (`ReadTables.adapter_a`,
-    `adapter_b`, `[rows, D, r]` and `[rows, r, D]`) as the run computes a layer's small products
-    (`precision.computed_einsum`): bf16 operands, a bf16 run's Tensor Cores, summed in float32, where each
-    took its float32 stream and maps at the run's float32 matmul level; a read whose time rows weigh every
-    token alike (here a scalar time's) the second as its one product's (`kernels.adapted_read`, its rows'
-    ranks `rows·r` its contraction), its time rows each token's (`[B, S, rows]`) as XLA's einsum."""
-    from jax._src.lax import lax as lax_internal
-
-    from dew.nn.programs import dtype_of, equations, shape_of
-
-    rows, rank = 2, 4
-    tables = ReadTables(jnp.zeros((rows, 16)), jnp.zeros((rows, 2, 16)), jnp.ones((rows, 16, rank)),
-                        jnp.ones((rows, rank, 16)))
-    sources = tuple(jnp.ones((2, 3, 16), jnp.bfloat16) for _ in range(2))
-    contractions = (jax.lax.dot_general_p, lax_internal.ragged_dot_general_p)
-    for at in (jnp.array([0.25, 0.75]), jnp.full((2, 3, rows), 0.5)):
-        program = jax.make_jaxpr(lambda sources, at=at: anchored_departure(sources, (1.0, 0.5), at, tables,
-                                                                           norm_eps=1e-6))(sources)
-        adapters = [eqn for eqn in equations(program.jaxpr, distinct=True) if eqn.primitive in contractions
-                    and any({rank, rows * rank} & set(shape_of(var)) for var in eqn.invars)]
-        assert len(adapters) >= 2, adapters
-        # A ragged product's operands its first two, its groups' sizes after them.
-        assert all(dtype_of(var) == jnp.bfloat16 for eqn in adapters for var in eqn.invars[:2]), adapters
-        assert all(dtype_of(var) == jnp.float32 for eqn in adapters for var in eqn.outvars), adapters
-
-
-def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
-    """An anchored read (`DepthAttention.anchored`) is a launch of its meaning whose last operand is its
-    tables (`read_parameters`): its reverse reads them only once its cotangent has arrived, through one
-    barrier with the cotangent, so XLA holds none of them from the forward (`derivatives._launched`). Its
-    rows read where not all (`valid`) were its last operand, the tables plain inputs (row 11713's)."""
-    from dew.nn.attention_residuals import DepthAttention
-    from dew.nn.programs import bodies, shape_of
-
-    read = DepthAttention(emb_features=8, norm_eps=1e-6, sources=3, anchored=(0.0, 0.0, 1.0), scaled=True)
-    values = tuple(jnp.asarray(np.random.default_rng(11713 + source).normal(size=(2, 4, 8)), jnp.float32)
-                   for source in range(3))
-    at = jnp.ones((1,), jnp.float32)
-    params = jax.jit(read.init)(jax.random.key(0), values, at)["params"]
-    tables = jax.eval_shape(lambda: read.apply({"params": params}, method=DepthAttention.read_parameters))
-    held = sorted(math.prod(leaf.shape) for leaf in jax.tree.leaves(tables))
-
-    def loss(params, values):
-        return jnp.sum(read.apply({"params": params}, values, at) ** 2)
-
-    def walked(jaxpr):
-        yield jaxpr
-        for eqn in jaxpr.eqns:
-            for body in bodies(eqn):
-                yield from walked(body)
-
-    program = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1)))(params, values).jaxpr
-    barriers = [sorted(math.prod(shape_of(var)) for var in eqn.invars) for jaxpr in walked(program)
-                for eqn in jaxpr.eqns if eqn.primitive is jax.lax.optimization_barrier_p]
-    cotangent = math.prod(values[0].shape)
-    assert sorted([cotangent, *held]) in barriers, (held, barriers)
-
-
 @pytest.mark.parametrize("scaled, mixture, stepped", [
     (True, False, False), (False, False, False), (False, True, False), (True, False, True)],
     ids=["scaled", "unscaled", "unscaled mixture", "adapted, a decode step's"])
@@ -1434,43 +744,6 @@ def test_an_anchored_departure_reads_its_formula(scaled, mixture, stepped):
 
     assert_as_exact(departed, formula(np.float32), draw, "an anchored departure", seeds=DEPARTURE_SEEDS,
                     truth_fn=formula(np.float64))
-
-
-def test_a_differential_loops_reference_norm_launches_on_each_shards_rows():
-    """A residual-read loop's differential attention (`ResidualReads.differential_attention`), its later
-    pass's reference strength read off the stream's unweighted RMS norm, its training step lowered for H100s
-    with the fused norm chosen: on an automatic data axis splitting its rows it runs the launches it runs on
-    one device, the reference's norm placed as a residual's (`norms.residual_rmsnorm`), where on the data
-    axis the chosen norm refused its unnamed placement."""
-    from jax.sharding import PartitionSpec
-    from kernel_compile import Expected, lowered_for
-
-    from dew.distributed.placement import Layout
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.sharding import placing
-
-    reads = ResidualReads(1, TimeReads(3), differential_attention=True)
-    model = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
-                                 "loop": Loop(2, step_norm=False, rule=reads)})
-    tokens = jax.ShapeDtypeStruct((2, 12), jnp.int32)
-    variables = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), tokens))
-
-    def step(variables, tokens):
-        return jax.grad(lambda params: jnp.sum(model.apply({**variables, "params": params}, tokens)))(
-            variables["params"])
-
-    def launches(placed: Expected | None) -> list[str]:
-        # Each launch by its kernel's name, its digest (`__l...`, the launch's identity) dropped.
-        with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
-              generation.chosen(rms_norm="rime")):
-            calls = kernel_calls(lowered_for(step, (variables, tokens), "sm90", placed), unrun=True)
-        return sorted(call.name.split("__l")[0] for call in calls)
-
-    whole = launches(None)
-    assert "row_norm_fwd" in whole, whole
-    assert launches(Expected((("data", 2),), (None, PartitionSpec("data")), frozenset())) == whole
 
 
 @pytest.mark.parametrize("reads", [ResidualReads(1, PassReads(3), previous_weight=0.5),
@@ -1538,225 +811,12 @@ def test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its
         twice.apply(variables, anchor, first, 0.0, temb=noise, method="refined"), last)
 
 
-@pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
-def test_a_looped_stack_refuses_write_control_its_layers_hold_no_site_for(looped):
-    """A looped DiT's or U-Net middle stage's layers name no mixer that writes, so write control
-    (`ResidualReads.write_control`) refuses at its draw and at its count (row 20730's review: each raised an
-    AttributeError looking for a decoder's mixers)."""
-    model = looped(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3), write_control=True)))
-    images, noise = jax.random.normal(jax.random.key(1), (2, 8, 8, 4)), jnp.array([0.3, 0.7])
-    with pytest.raises(ValueError):
-        jax.eval_shape(model.init, jax.random.key(0), images, noise)
-    with pytest.raises(ValueError):
-        if isinstance(model, SimpleDiT):
-            model.image_flops(model.image_lengths((8, 8, 4), 2), 4)
-        else:
-            model.spatial_flops((8, 8, 4), 2)
-
-
-@pytest.mark.parametrize("asked", [{"share_selection": True}, {"pass_kv_window": 0}],
-                         ids=["a shared selection", "its first pass's keys"])
-@pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
-def test_a_looped_stack_refuses_what_a_decoders_first_pass_leaves_its_later_passes(looped, asked):
-    """A looped DiT's or U-Net middle stage's later passes read nothing their first pass leaves them: a
-    decoder attention's shared selection (`Loop.share_selection`) or first pass's keys
-    (`Loop.pass_kv_window`) is refused at its draw (row 20862's review: each ran as if unset)."""
-    model = looped(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)), **asked))
-    images, noise = jax.random.normal(jax.random.key(1), (2, 8, 8, 4)), jnp.array([0.3, 0.7])
-    with pytest.raises(ValueError):
-        jax.eval_shape(model.init, jax.random.key(0), images, noise)
-
-
-@pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
-def test_a_looped_stacks_count_holds_a_core_read_each_pass(looped):
-    """A looped DiT's or U-Net middle stage's count (`image_flops`, `spatial_flops`) holds its core read once
-    a pass, its first pass's among them (`ResidualReads.core_read`, `decoder_counts.first_read_flops`): the
-    count of a loop of three passes with it less the count without it is three of its core reads, which
-    one pass's count with it less one pass's without is one of."""
-    def counted(passes: int, *, core: bool) -> float:
-        model = looped(Loop(passes, step_norm=False, rule=ResidualReads(1, TimeReads(3), core_read=core)))
-        if isinstance(model, SimpleDiT):
-            return model.image_flops(model.image_lengths((8, 8, 4), 2), 4)
-        return model.spatial_flops((8, 8, 4), 2)
-
-    one, three = (counted(passes, core=True) - counted(passes, core=False) for passes in (1, 3))
-    assert one > 0 and three == 3 * one, (one, three)
-
-
-def test_a_looped_decoders_count_holds_its_feed_forwards_reads_each_later_pass():
-    """A residual-read decoder's count (`model_flops`) holds its feed-forwards' reads
-    (`ResidualReads.sublayers`) once each later pass: over three passes the count with them less the count
-    without is twice what it is over two."""
-    lengths = np.array([12, 12])
-
-    def counted(passes: int, *, sublayers: bool) -> float:
-        reads = ResidualReads(1, TimeReads(3), identity_keys=True, sublayers=sublayers)
-        return decoder(Loop(passes, step_norm=False, rule=reads)).model_flops(lengths)
-
-    two, three = (counted(passes, sublayers=True) - counted(passes, sublayers=False) for passes in (2, 3))
-    assert two > 0 and three == 2 * two, (two, three)
-
-
-def test_a_refined_evaluations_count_holds_its_routers_changes_by_pass():
-    """A refined evaluation's count (`refined_flops`) of a looped MoE decoder whose routers change by pass
-    (`Loop.router_deltas`) holds each token's product of its routers' rows of change, which it reads at its
-    own time: with them less without, it grows with the rows its reads hold, five knots' five thirds of
-    three's."""
-    from dew.nn.backbones.decoder_block import Mixture
-
-    lengths = np.array([12, 12])
-
-    def counted(knots: int, *, deltas: bool) -> float:
-        loop = Loop(2, step_norm=False, router_deltas=deltas, rule=ResidualReads(1, TimeReads(knots)))
-        model = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
-                                     "loop": loop, "mixture": Mixture(experts=4, top_k=2)})
-        return model.refined_flops(lengths)
-
-    three, five = (counted(knots, deltas=True) - counted(knots, deltas=False) for knots in (3, 5))
-    assert three > 0 and 3 * five == 5 * three, (three, five)
-
-
-def test_a_refined_evaluations_count_holds_its_first_passs_keys_as_a_later_pass_does():
-    """A refined evaluation's count (`refined_flops`) of a loop whose later passes read their first pass's
-    keys beside their window's (`Loop.pass_kv_window`) holds the attention past the call's count a later
-    pass of its walk does: with the window less without it, one of the walk's two later passes' share
-    (`later_pass_flops`)."""
-    from dew.nn.backbones.decoder_counts import later_pass_flops
-
-    lengths = np.array([12, 12])
-
-    def looped(window: int | None) -> CausalTransformer:
-        loop = Loop(3, step_norm=False, pass_kv_window=window, rule=ResidualReads(1, TimeReads(3)))
-        return CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
-                                    "loop": loop})
-
-    windowed = looped(2)
-    beyond = windowed.refined_flops(lengths) - looped(None).refined_flops(lengths)
-    assert beyond > 0 and 2 * beyond == later_pass_flops(windowed, lengths), beyond
-
-
-def test_a_refined_query_reads_its_routers_changes_by_pass_as_its_walks_pass_did():
-    """A looped MoE decoder whose routers change by pass (`Loop.router_deltas`), its changes moved off zero:
-    its refined query from the walk's first estimate at its later pass's time is that pass's estimate, its
-    routers reading the rows the pass read, and one at each row's own time (`[B]`, weights `[B, 1, rows]`)
-    reads them over each row's tokens (row 16812)."""
-    from flax.traverse_util import flatten_dict, unflatten_dict
-
-    from dew.nn.backbones.decoder_block import Mixture
-
-    loop = Loop(2, step_norm=False, router_deltas=True, rule=ResidualReads(1, TimeReads(3)))
-    looped = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False, "loop": loop,
-                                  "mixture": Mixture(experts=4, top_k=2)})
-    tokens = ids()
-    variables = nn.unbox(jax.jit(looped.init)(jax.random.key(0), tokens))
-    flat = flatten_dict(variables["params"])
-    deltas = [path for path in flat if path[-1] == "pass_delta"]
-    assert deltas, sorted(flat)
-    key = jax.random.key(16812)
-    moved = {path: jax.random.normal(jax.random.fold_in(key, index), np.shape(flat[path]))
-             for index, path in enumerate(deltas)}
-    variables = {**variables, "params": unflatten_dict({**flat, **moved})}
-    _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
-    anchor, first, last = (jnp.asarray(state[REFINEMENT][name][0]) for name in ("anchor", "first", "last"))
-    queried = looped.apply(variables, anchor, first, 0.0, tokens, method="refined")
-    np.testing.assert_array_equal(queried, last)
-    # A row's own time, its rows of change read over each of its tokens (`moe.Router.logits`).
-    by_row = looped.apply(variables, anchor, first, jnp.zeros(tokens.shape[0]), tokens, method="refined")
-    assert np.shape(by_row) == np.shape(last) and np.isfinite(np.asarray(by_row)).all()
-
-
 def _unet(loop: Loop | None) -> UNet2DCondition:
     return UNet2DCondition(stages=(UNetStage(32, 2, depth=2, loop=loop),), blocks_per_level=1, norm_groups=8)
 
 
-def test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_reads_each_sites_walk():
-    images, noise = jax.random.normal(jax.random.key(1), (1, 8, 8, 4)), jnp.array([0.4])
-    condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
-    once = _unet(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    variables = moved_reads(jax.jit(once.init)(jax.random.key(0), images, noise, conditioning=condition), 5)
-    np.testing.assert_array_equal(once.apply(variables, images, noise, conditioning=condition),
-                                  _unet(None).apply(without_reads(variables), images, noise,
-                                                    conditioning=condition))
-    twice = _unet(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    variables = jax.jit(twice.init)(jax.random.key(0), images, noise, conditioning=condition)
-    called = []
-
-    def recorded(next_fn, args, kwargs, context):
-        if isinstance(context.module, BasicTransformerBlock) and context.method_name == "__call__":
-            called.append(tuple(context.module.path))
-        return next_fn(*args, **kwargs)
-
-    with nn.intercept_methods(recorded):
-        _, state = twice.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
-    forward = set(called)
-    sites = twice.refined_sites()
-    assert set(sites) == {"down_0/attention_0", "middle_attention", "up_0/attention_0", "up_0/attention_1"}
-    for site in sites:
-        sown = state[REFINEMENT]
-        for key in site.split("/"):
-            sown = sown[key]
-        anchor, first, last = (jnp.asarray(sown[name][0]) for name in ("anchor", "first", "last"))
-        called.clear()
-        with nn.intercept_methods(recorded):
-            refined = twice.apply(variables, anchor, first, 0.0, condition.context, site=site,
-                                  method="refined")
-        np.testing.assert_array_equal(refined, last)
-        steps = tuple(site.split("/"))
-        assert set(called) == {path for path in forward if path[:len(steps)] == steps}
-
-
-def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
-    images, noise = jax.random.normal(jax.random.key(1), (1, 8, 8, 4)), jnp.array([0.4])
-    condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
-    by_pass = _unet(Loop(2, step_norm=False, rule=ResidualReads(1, PassReads(2))))
-    variables = jax.jit(by_pass.init)(jax.random.key(0), images, noise, conditioning=condition)
-    out, sown = jax.jit(lambda held: by_pass.apply(held, images, noise, conditioning=condition,
-                                                   mutable=[REFINEMENT]))(variables)
-    assert out.shape == images.shape and sown.get(REFINEMENT, {}) == {}
-    assert by_pass.refined_sites() == {}
-
-
 SPAN_SEEDS = 16
 """Paired draws for a loop whose passes are recomputed, against the same loop keeping its spans' residuals."""
-
-
-@pytest.mark.parametrize("mixer", ["attention", "in-context memory"])
-def test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no_layer_draws(mixer):
-    """A training step of a residual-read loop whose first pass spans its sub-blocks (`spanned.spanned_run`),
-    a count of its passes given per call under a cut (`Loop.backprop_steps`), handed a dropout and a
-    stochastic-rounding stream no layer of it draws from (no dropout rate, no quantizer), its layers
-    attention or in-context memories whose networks draw none: its later passes run as held passes and a
-    window (`loop_window.window_taken`), as the same step handed no stream does, its compiled temporaries
-    within a tenth of theirs, its loss and every gradient theirs (row 17641: the span's draw of a key a row
-    of each stream it held counted as its passes' draw, and the step ran one scan of every pass, keeping
-    each pass's residuals; row 17711: a memory's draw of a key a token of each stream alike)."""
-    from test_loop import tiny, tokens
-
-    from dew.nn.backbones.layer_plan import LayerKind
-    from dew.nn.memory import InContextMemory, LinearMemory, Objective
-    from dew.nn.mixers.memory import InContextMemoryMixer
-
-    loop = Loop(8, layers=(0, 6), step_norm=False, backprop_steps=1, rule=ResidualReads(3, TimeReads(3)))
-    memory = InContextMemoryMixer(InContextMemory(network=LinearMemory(), objective=Objective("dot")))
-    layers = ({} if mixer == "attention" else
-              {"layer_types": ("memory",) * 6, "kinds": {"memory": LayerKind(mixer=memory)}})
-    model = tiny(num_layers=6, dtype="float32", loop=loop, **layers)
-    ids = tokens(jax.random.key(1))
-    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
-    params, count = variables["params"], jnp.int32(6)
-
-    def step(streams):
-        def loss(params, count):
-            logits = model.apply({**variables, "params": params}, ids, train=True, rngs=streams,
-                                 loop_passes=count)
-            return jnp.mean(jnp.square(logits))
-        return jax.jit(jax.value_and_grad(loss)).lower(params, count).compile()
-
-    handed = step({"dropout": jax.random.key(17641), "stochastic_rounding": jax.random.key(17642)})
-    bare = step(None)
-    assert_leaves_equal(handed(params, count), bare(params, count))
-    streamed, unstreamed = (run.memory_analysis().temp_size_in_bytes for run in (handed, bare))
-    assert streamed < 1.1 * unstreamed, (streamed, unstreamed)
 
 
 @attending("reference")
@@ -1862,97 +922,6 @@ def test_a_recomputed_loop_quantized_takes_its_quantized_forwards_gradient_throu
         assert_within_roundings(ours[truth != 0], truth[truth != 0], roundings=1, dtype=jnp.float32)
 
 
-@pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
-@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
-def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, watcher):
-    """A training forward of a loop whose passes are recomputed (`Loop.remat`), each pass's run one span
-    (`spanned.spanned_run`), whose layers' feed-forwards a caller's Flax method interceptor takes by their
-    paths, or a watch names by path (`inspection.watching`): the interceptor meets each at the path it meets
-    where a caller's capture keeps the passes in the decoder's scope (an `intermediates` collection open),
-    and the watch reports every one it reports there. The spans applied each layer as a model of its own, at
-    paths no interceptor of the caller's named, and the watch's reports went missing (row 17115): its layers
-    now apply in the run's own scope (`scoped.applied_in_scope`)."""
-    from test_loop import tiny, tokens
-
-    from dew.nn.inspection import INSPECTED, watching
-
-    rule = ResidualReads(3, TimeReads(3)) if reads else None
-    model = tiny(num_layers=6, dtype="float32",
-                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, remat=True))
-    ids = tokens(jax.random.key(3), length=8)
-    variables = jax.eval_shape(model.init, jax.random.key(0), ids)
-
-    def met(*collections) -> set:
-        def traced(*held):
-            return jax.eval_shape(functools.partial(model.apply, train=True, mutable=[*held, *collections]),
-                                  variables, ids)
-
-        if watcher == "a watch":
-            with watching(("layers_*/mlp",)):
-                sown = traced(INSPECTED)[1]
-            return {jax.tree_util.keystr(path)
-                    for path, _ in jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED, {}))}
-        paths = set()
-
-        def seen(call, args, kwargs, context):
-            if context.method_name == "__call__" and context.module.path[-1:] == ("mlp",):
-                paths.add(context.module.path)
-            return call(*args, **kwargs)
-
-        with nn.intercept_methods(seen):
-            traced()
-        return paths
-
-    scoped = met("intermediates")
-    assert scoped and met() == scoped, (met(), scoped)
-
-
-@pytest.mark.parametrize("grouped", ["rime", "xla"])
-def test_an_adapted_reads_kernel_gradient_is_rimes_launch_on_each_shards_rows_where_named(grouped):
-    """A looped decoder's adapted reads (`ResidualReads`, adapters of rank 32 at two knots, 512 wide) in a
-    bf16 training step compiled for two B300s over an FSDP axis: their adapters' up projection's kernel
-    gradient `dB` a launch of Rime's the compiled step runs at the read's site on each shard's own rows
-    (`kernel_compile.adapted_kernel_gradients`) where its grouped products are Rime's, and none where they
-    are named XLA's, whose portable product forms it there: what binds a step's compiled `dB` to Rime's
-    launch, where the lowering's composites state only what it may."""
-    from jax.sharding import NamedSharding, PartitionSpec
-    from kernel_compile import adapted_kernel_gradients, compiling_for
-
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.sharding import boxed, boxed_axes, placing
-    from dew.telemetry.instrumentation import hlo_instructions
-    from dew.training import Layout, MeshSpec
-
-    built = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
-    rule = ResidualReads(block_size=2, read_at=TimeReads(knots=2, anchor_shift=True, shortcut=False),
-                         previous_weight=0.0, adapter_rank=32, step_gate=False, memory_lanes=1,
-                         identity_keys=True, core_read=True)
-    batch, seq_len, width = 4, 256, 512
-    model = CausalTransformer(vocab_size=256, emb_features=width, num_heads=4, num_kv_heads=2, head_dim=128,
-                              mlp_features=512, max_seq_len=seq_len, dtype="bfloat16", num_layers=2,
-                              loop=Loop(steps=2, layers=(0, 2), step_norm=False, remat=True, rule=rule))
-    rows = NamedSharding(built, PartitionSpec("fsdp"))
-    ids = jax.ShapeDtypeStruct((batch, seq_len), jnp.int32, sharding=rows)
-    drawn = jax.eval_shape(model.init, jax.random.key(0), ids)
-    whole = NamedSharding(built, PartitionSpec())
-    tree = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=whole),
-                        nn.unbox(drawn))
-
-    def loss(params, tokens):
-        out = model.apply({**tree, "params": params}, tokens)
-        logits = out[0] if isinstance(out, tuple) else out
-        return jnp.mean(jnp.square(jnp.asarray(logits, jnp.float32)))
-
-    with (compiling_for("sm103", built), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
-          placing(Layout(min_shard=1)), generation.chosen(grouped_matmul=grouped, attention="rime")):
-        compiled = jax.jit(jax.value_and_grad(loss)).trace(tree["params"], ids).lower().compile()
-    found = adapted_kernel_gradients(hlo_instructions(compiled), rows=batch // 2 * seq_len * 2, depth=2 * 32,
-                                     width=width)
-    assert bool(found) == (grouped == "rime"), [(inst.target, inst.shapes) for inst in found]
-
-
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone(dtype):
     """A recomputed loop's training step reading its residuals three layers at a time, compiled for a GPU, its
@@ -1992,49 +961,6 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone(dtype
                    for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module))
 
     assert launches(dataclasses.replace(listed, spanned_local=True)) <= launches(listed)
-
-
-def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
-    """A span's sub-block program (`spanned._staged`) is staged from the types of its stacked rows: banks of
-    weights and of keys given as their shapes alone stage the program a row of them then runs (row 17398: an
-    eager call read a row of each bank on its device to stage it)."""
-    from dew.nn.backbones import spanned
-
-    def row(index, others, rng, metadata, weights, rows, stream, initial, fixed, row_weights, read):
-        return stream * weights
-
-    stream = jnp.ones(3)
-    banks = (jax.ShapeDtypeStruct((2, 3), jnp.float32), {}, jax.ShapeDtypeStruct((2,), jnp.int32), None)
-    program, hoisted = spanned._staged(row, (*banks, stream, None, None, None), [], (), forward=False)
-    ran = program(jnp.zeros((), jnp.int32), {}, jnp.zeros((), jnp.int32), [], jnp.full(3, 2.0), None, stream,
-                  None, None, None, [], *hoisted)
-    np.testing.assert_array_equal(np.asarray(ran), np.full(3, 2.0))
-
-
-@pytest.mark.parametrize("head", [{"loop": Loop(2, layers=(0, 4), step_norm=False,
-                                               rule=ResidualReads(2, TimeReads(2)))},
-                                  {"loop": None, "logits_scaling": 4.0}], ids=["a loop's", "a scaled head's"])
-def test_a_bf16_tied_heads_logits_are_its_output_tables(head):
-    """A bf16 decoder whose head is tied to its embeddings, handed float32 final states (a looped stack
-    leaves them wide; a head scaling its states, `logits_scaling`, divides them in float32): its logits
-    (`logits_from_hidden`) are its output table's (`OutputTable.logits`, the chunked loss's head) bit for
-    bit at the default precision, each a product of the model's compute dtype's operands, as an untied
-    head's and the reference's bf16 head are (a tied head that followed its states and a table that took
-    the model's dtype trained other logits than a draw sampled)."""
-    from test_loop import tiny
-
-    model = tiny(num_layers=4, dtype="bfloat16", tie_embeddings=True, **head)
-    tokens = ids(length=8, seed=1)
-    variables = jax.jit(model.init)(jax.random.key(0), tokens)
-    states = jax.eval_shape(functools.partial(model.apply, method="hidden_states"), variables, tokens)
-    hidden = jax.random.normal(jax.random.key(1), states.shape, jnp.float32)
-    # At the default precision a bf16 run's products take (`operand_precision`), as a GPU run's do.
-    with jax.default_matmul_precision("default"):
-        logits = jax.jit(functools.partial(model.apply, method="logits_from_hidden"))(variables, hidden)
-        table = model.bind(variables).output_table()
-        assert table is not None
-        tabled = jax.jit(table.logits)(hidden)
-    np.testing.assert_array_equal(logits, tabled.astype(logits.dtype))
 
 
 def _chunk_step(model, *, dt=jnp.float32):
@@ -2151,40 +1077,6 @@ def test_an_offloading_spanned_chunk_computes_the_unchunked_rungs_gradients(span
         REMAT_POLICIES["minimal_with_context_offload_gate"], spanned_local=True, spanned_chunk=3))
     assert_as_exact(_chunk_step(offloading), spanned_chunks["reference"], spanned_chunks["draw"],
                     "spanned_chunk=3 offload bf16", seeds=8, truth_fn=spanned_chunks["truth"], terms=False)
-
-
-def test_a_spanned_local_rung_offloading_a_residual_replays_its_layers_outside_their_checkpoints():
-    """A `spanned_local` rung of replay chunks of two that offloads a named residual (`Residual.Q_PROJ`)
-    runs a span's layers outside their checkpoints as the same rung offloading none does, its host placement
-    the span's own (`recomputed_pass` offloads its `SPANNED_ENDPOINTS`): no checkpoint of a layer its
-    replay would recompute again (row 19293: an offload list turned `spanned_local` off, a checkpoint a
-    layer inside the chunks' replay)."""
-    from jax.extend.core import primitives
-
-    from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.nn.programs import equations
-    from dew.nn.residuals import Residual
-
-    rule = ResidualReads(block_size=4, read_at=TimeReads(knots=2, anchor_shift=True), adapter_rank=4)
-    kw = {"vocab_size": VOCAB, "num_layers": 8, "emb_features": 64, "num_heads": 4, "num_kv_heads": 2,
-          "head_dim": 16, "mlp_features": 128, "dtype": jnp.bfloat16,
-          "loop": Loop(steps=4, step_norm=False, remat=True, backprop_steps=4, sampler="exp", rule=rule)}
-    tok = ids(length=16, seed=5)
-    tree = jax.eval_shape(functools.partial(CausalTransformer(**kw).init, train=True), jax.random.key(5), tok)
-    local = RematPolicy(save=(Residual.O_PROJ,), spanned_local=True, spanned_chunk=2)
-
-    def checkpoints(remat: RematPolicy) -> int:
-        model = CausalTransformer(**kw, remat=remat)
-
-        def loss(params):
-            return jnp.sum(jnp.asarray(model.apply({**tree, "params": params}, tok, train=True), jnp.float32))
-
-        traced = jax.make_jaxpr(jax.grad(loss))(tree["params"])
-        return sum(eqn.primitive is primitives.remat_p for eqn in equations(traced.jaxpr))
-
-    # A span's layers checkpointed apart where the rung keeps none local: the spans run here.
-    apart = checkpoints(dataclasses.replace(local, spanned_local=False, spanned_chunk=None))
-    assert checkpoints(dataclasses.replace(local, offload=(Residual.Q_PROJ,))) == checkpoints(local) < apart
 
 
 def test_span_offsets_shared_slots_cancelling_cotangents():

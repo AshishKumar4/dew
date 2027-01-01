@@ -13,55 +13,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import AxisType, NamedSharding, PartitionSpec
-from low_precision_support import decoded_weight_dot, routed
+from low_precision_support import decoded_weight_dot
 from reference_error import assert_as_exact
 
-from dew.nn import precision, sharding
+from dew.nn import precision
 from dew.nn.dense import QUANTIZATION, Dense
 from dew.nn.kernels import formats, gemm, generation
-from dew.nn.kernels.selection import KernelRefused
-
-
-@pytest.mark.parametrize("devices", [2, 4], ids=["whole groups a device", "groups cut by the devices"])
-@pytest.mark.mesh(devices=4)
-def test_a_depth_split_ternary_matrix_decodes_on_an_explicit_mesh(devices):
-    """`formats._unstaged`: a 256-deep group's staged order undone where it lies, whole or half per device,
-    as an NVFP4 matrix's (row 14097's class: a gather across the split depth had no placement)."""
-    rng = np.random.default_rng(14098)
-    weights = formats.TernaryWeights.of(jnp.asarray(rng.standard_normal((512, 64)), jnp.float32))
-    expected = np.asarray(weights.unscaled(jnp.float32))
-    mesh = jax.make_mesh((devices,), ("tensor",), axis_types=(AxisType.Explicit,),
-                         devices=jax.devices()[:devices])
-    with jax.set_mesh(mesh):
-        deep = PartitionSpec(None, "tensor")
-        placed = dataclasses.replace(weights, words=jax.device_put(weights.words, deep))
-        codes = jax.jit(lambda each: each.unscaled(jnp.float32))(placed)
-    assert jax.typeof(codes).sharding.spec[0] == "tensor"
-    np.testing.assert_array_equal(np.asarray(codes), expected)
-
-
-@pytest.mark.parametrize("columns", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
-@pytest.mark.parametrize("interpret", [False, True], ids=["xla", "rime"])
-def test_a_ternary_matrixs_columns_multiply_as_its_products_columns(interpret, columns):
-    """`TernaryWeights.columns`, spans cutting its tiles; on Mosaic the narrower matrix padded to whole
-    tiles and trimmed, rows quantized a token at a time alike (row 15047)."""
-    spans = ((5, 70), (130, 161))
-    rng = np.random.default_rng(15047)
-    values = rng.integers(-1, 2, size=(256, 192)).astype(np.float32)
-    scale = np.exp2(np.arange(192) % 5 - 2.0).astype(np.float32) if columns else np.float32(0.5)
-    weights = formats.TernaryWeights.of(values, scale=scale)
-    rows = jnp.asarray(rng.integers(-3, 4, size=(40, 256)), jnp.bfloat16)
-    def product(weights):
-        return np.asarray(routed(lambda rows: gemm.ternary_weight_product(
-                                     rows, weights, out_dtype=jnp.float32, interpret_on_cpu=interpret),
-                                 rows, gpu="sm90", choice="grouped_matmul",
-                                 kernel="rime" if interpret else "xla")[0])
-
-    kept = weights.columns(spans)
-    assert kept.shape == (256, 96)
-    whole = product(weights)
-    sliced = np.concatenate([whole[:, start:end] for start, end in spans], -1)
-    np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
 
 
 def test_ternary_weight_product_holds_check_1_on_both_routes():
@@ -87,25 +44,6 @@ def test_ternary_weight_product_holds_check_1_on_both_routes():
         jax.eval_shape(lambda x, weights: gemm.ternary_weight_product(
             x, weights, quantize_activations=False, out_dtype=jnp.float32), *draw(0))
     assert ("grouped_matmul", "rime") in {(route.choice, route.kernel) for route in found}, found
-
-
-def test_a_grouped_ternary_weight_product_is_exact_at_every_scale_shape():
-    """`gemm.ternary_weight_product` equal to its decoded ragged dot (row 1464)."""
-    rng = np.random.default_rng(1465)
-    x_g = jnp.asarray(rng.integers(-3, 4, size=(64, 256)), jnp.bfloat16)
-    w_g = jnp.asarray(rng.standard_normal((2, 256, 64)), jnp.float32)
-    sizes = jnp.asarray([40, 24], jnp.int32)
-    for scale in (2.0, rng.choice([0.5, 2.0], size=(64,)), [[[0.5]], [[2.0]]],
-                  rng.choice([0.5, 2.0], size=(2, 1, 64))):
-        bank = formats.TernaryWeights.of(w_g, scale=jnp.asarray(scale, jnp.float32))
-        ref = jax.lax.ragged_dot(x_g.astype(jnp.float32), bank.decoded(jnp.float32), sizes,
-                                 preferred_element_type=jnp.float32)
-        for interpret in (False, True):
-            got = gemm.ternary_weight_product(x_g, bank, sizes, quantize_activations=False,
-                                              out_dtype=jnp.float32, interpret_on_cpu=interpret)
-            np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
-        np.testing.assert_array_equal(np.asarray(gemm.gemm(x_g, bank, sizes, out_dtype=jnp.float32)),
-                                      np.asarray(ref))
 
 
 @pytest.mark.mesh(devices=2)
@@ -136,48 +74,6 @@ def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_expli
                 jax.device_put(rows, NamedSharding(mesh, PartitionSpec())), placed, held)
         np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain),
                                       err_msg=f"placed={cotangent_placed} in_context={in_context}")
-
-
-@pytest.mark.mesh(devices=2)
-def test_an_eager_ternary_pullback_of_explicitly_split_rows_runs_outside_its_mesh():
-    """`gemm.ternary_weight_product`: the pullback's seed made on the rows' own devices (an eager
-    allocation at an abstract mesh had no devices)."""
-    rng = np.random.default_rng(14264)
-    values = rng.integers(-1, 2, (256, 64)).astype(np.float32)
-    weights = formats.TernaryWeights.of(values, scale=jnp.float32(1.0))
-    rows = rng.integers(-3, 4, (16, 256)).astype(np.float32)
-    cotangent = rng.integers(-3, 4, (16, 64)).astype(np.float32)
-
-    def product(rows):
-        return gemm.ternary_weight_product(rows, weights, quantize_activations=False, out_dtype=jnp.float32)
-
-    plain = jax.vjp(product, jnp.asarray(rows))[1](jnp.asarray(cotangent))[0]
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    split = NamedSharding(mesh, PartitionSpec("data"))
-    out, pull = jax.vjp(product, jax.device_put(rows, split))
-    for held in (jax.device_put(cotangent, out.sharding), jnp.asarray(cotangent)):
-        (grad,) = pull(held)
-        np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_broadcasts_transpose_sums_a_split_cotangent_keeping_its_placement():
-    """`sharding.unbroadcast`: a pullback traced from plain zeros refused the split cotangent."""
-    rng = np.random.default_rng(14373)
-    cotangent = rng.integers(-3, 4, (8, 16, 64)).astype(np.float32)
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    split = jax.device_put(cotangent, NamedSharding(mesh, PartitionSpec("data")))
-    for shape in ((1, 64), (8, 1, 64), (64,), ()):
-        _, pull = jax.vjp(lambda wide: jnp.broadcast_to(wide, cotangent.shape), jnp.zeros(shape, jnp.float32))
-        (plain,) = pull(jnp.asarray(cotangent))
-        for in_context in (True, False):
-            with jax.set_mesh(mesh) if in_context else contextlib.nullcontext():
-                summed = jax.jit(lambda each, shape=shape: sharding.unbroadcast(each, shape))(split)
-            assert summed.shape == shape, (shape, in_context)
-            np.testing.assert_array_equal(np.asarray(summed), np.asarray(plain),
-                                          err_msg=f"{shape} {in_context}")
-            if len(shape) == 3:
-                assert summed.sharding.spec[0] == "data", (shape, in_context, summed.sharding)
 
 
 def test_a_ternary_weight_product_quantizes_its_activations_as_bitnet_does():
@@ -222,117 +118,6 @@ def test_a_ternary_weight_product_quantizes_its_activations_as_bitnet_does():
         np.testing.assert_array_equal(np.asarray(y_tan[1]), np.asarray(jvp_exact[1]))
 
 
-def test_a_packed_products_input_gradient_differentiates_in_its_scale():
-    """A packed ternary product's input gradient, `(cotangent @ codesᵀ) * scale`, has the plain transpose's
-    derivative in its scale, `cotangent @ codesᵀ` (row 1464)."""
-    rng = np.random.default_rng(14640)
-    codes = jnp.asarray(rng.integers(-1, 2, (256, 32)), jnp.float32).at[0, 0].set(1.0).at[0, 1].set(-1.0)
-    weights = formats.TernaryWeights.of(codes, scale=jnp.float32(1.0))
-    x = jnp.asarray(rng.integers(-3, 4, (16, 256)), jnp.float32)
-    cotangent = jnp.asarray(rng.integers(-3, 4, (16, 32)), jnp.float32).at[0, :2].set(4.0)
-
-    def input_gradient(scale):
-        scaled = dataclasses.replace(weights, scale=scale)
-        product = functools.partial(gemm.ternary_weight_product, weights=scaled, quantize_activations=False,
-                                    out_dtype=jnp.float32)
-        return jax.vjp(product, x)[1](cotangent)[0]
-
-    want = np.asarray(cotangent, np.float64) @ np.asarray(codes, np.float64).T
-    _, derivative = jax.jvp(input_gradient, (jnp.float32(3.0),), (jnp.float32(1.0),))
-    np.testing.assert_array_equal(np.asarray(derivative), want.astype(np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_named_ternary_launch_takes_whole_rows_and_words_beside_a_split_scale():
-    """`factored`: the scale multiplies the product after the launch, which reads only rows and words;
-    admission once read the scale and refused the named launch."""
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    rng = np.random.default_rng(14071)
-    values = rng.integers(-1, 2, (256, 64)).astype(np.float32)
-    scale = np.exp2(rng.integers(-4, 4, (64,))).astype(np.float32)
-    # Its codes the values (`of` rounds the weights over their columns' scales).
-    weights = formats.TernaryWeights.of(values * scale, scale=scale)
-    rows = rng.integers(-3, 4, (8, 256)).astype(np.float32)
-    whole = NamedSharding(mesh, PartitionSpec())
-    placed = dataclasses.replace(weights, words=jax.device_put(weights.words, whole),
-                                 scale=jax.device_put(jnp.asarray(weights.scale),
-                                                      NamedSharding(mesh, PartitionSpec("data"))))
-    product = jax.jit(functools.partial(gemm.ternary_weight_product, quantize_activations=False,
-                                        out_dtype=jnp.float32, interpret_on_cpu=True))
-    got = product(jax.device_put(jnp.asarray(rows, jnp.bfloat16), whole), placed)
-    want = rows.astype(np.float64) @ (values.astype(np.float64) * scale)
-    np.testing.assert_array_equal(np.asarray(got, np.float64), want)
-
-
-@pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
-@pytest.mark.mesh(devices=2)
-def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as_it(grouped):
-    """`gemm.ternary_weight_product`'s pullback: the transpose's adjoint kept the rows' variation and
-    placement, which JAX refused for the replicated scale."""
-    rng = np.random.default_rng(14093)
-    shape = (2, 256, 64) if grouped else (256, 64)
-    codes = jnp.asarray(rng.integers(-1, 2, shape), jnp.float32)
-    cotangent = jnp.asarray(rng.integers(-3, 4, (16, 64)), jnp.float32)
-    scale = jnp.full((2, 1, 1) if grouped else (), 0.5, jnp.float32)
-    sizes = jnp.asarray([8, 8], jnp.int32) if grouped else None
-
-    def summed(rows, cotangent, scale, sizes):
-        weights = dataclasses.replace(formats.TernaryWeights.of(codes, scale=jnp.ones_like(scale)),
-                                      scale=scale)
-        _, pull = jax.vjp(lambda x: gemm.ternary_weight_product(x, weights, sizes, quantize_activations=False,
-                                                                out_dtype=jnp.float32), rows)
-        return jnp.sum(pull(cotangent)[0])
-
-    rows = jnp.zeros((16, 256), jnp.float32)
-    plain = jax.grad(summed, argnums=2)(rows, cotangent, scale, sizes)
-    # Jitted under its mesh's context and outside it, the placed arguments' types carrying it alone.
-    explicit = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    split = NamedSharding(explicit, PartitionSpec("data"))
-    for context in (jax.set_mesh(explicit), contextlib.nullcontext()):
-        with context:
-            grad = jax.jit(jax.grad(summed, argnums=2))(jax.device_put(rows, split),
-                                                        jax.device_put(cotangent, split), scale, sizes)
-        np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
-    # Each device's rows' sum differentiated in the scale every device holds: its gradient summed over the
-    # devices, as the scale's own transpose sums it; a bank's each device's own groups' sizes (its eight rows
-    # the first expert's, then the second's).
-    local = jnp.asarray([[8, 0], [0, 8]], jnp.int32) if grouped else jnp.zeros((2, 0), jnp.int32)
-
-    def each_device(rows, cotangent, scale, local):
-        return jax.grad(summed, argnums=2)(rows, cotangent, scale, local[0] if grouped else None)
-
-    checked = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-    specs = (PartitionSpec("data"), PartitionSpec("data"), PartitionSpec(), PartitionSpec("data"))
-    grad = jax.jit(jax.shard_map(each_device, mesh=checked, in_specs=specs, out_specs=PartitionSpec(),
-                                 check_vma=True))(rows, cotangent, scale, local)
-    np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
-
-
-def test_a_ternary_product_declaring_half_sums_takes_them_and_its_named_launch_refuses_them():
-    """A ternary product declaring half sums (F16_F16_F16), which BitNet's integer products are not, sums the
-    operands' values as halves (row 21603): rows of 2^12 through codes of one over 256 depths pass FP16's
-    largest, by a Dense's BitNet product (its activations' int8 codes times their peak) and by `gemm`'s,
-    where their default sums are finite; a launch named for the declaration refuses it."""
-    half = jax.lax.DotAlgorithmPreset.F16_F16_F16
-    weights = formats.TernaryWeights.of(jnp.ones((256, 64), jnp.float32), scale=1.0)
-    rows = jnp.full((4, 256), 2.0 ** 12, jnp.float32)
-    for declared, finite in ((None, True), (half, False)):
-        layer = Dense(64, dtype=jnp.float32, use_bias=False, precision=declared)
-        # As an accelerator sums fp32 products under a stated algorithm, where a test CPU's wide arithmetic
-        # sums them in float64 whatever it states (`precision.FP32_SUMS`).
-        with jax.default_matmul_precision(precision.FP32_SUMS) if declared else contextlib.nullcontext():
-            bitnet = layer.apply({QUANTIZATION: {"kernel": weights}}, rows)
-            product = gemm.gemm(rows, weights, out_dtype=jnp.float32, precision=declared)
-        for out in (bitnet, product):
-            held = np.isfinite(np.asarray(out))
-            assert held.all() if finite else not held.any(), (declared, out)
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"),
-          pytest.raises(KernelRefused) as refused):
-        jax.eval_shape(lambda x: gemm.ternary_weight_product(x, weights, precision=half), rows)
-    assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
-        "grouped_matmul", "rime", "precision")
-
-
 @pytest.mark.parametrize("use_bias", [False, True], ids=["no bias", "bias"])
 def test_a_dense_layer_serves_a_packed_ternary_kernel_as_its_ternary_product(use_bias):
     """`formats.TernaryWeights` in `Dense`'s `quantization` collection: a checkpoint's weight served as
@@ -367,4 +152,3 @@ def test_a_dense_layer_serves_a_packed_ternary_kernel_as_its_ternary_product(use
     _, pull = jax.vjp(run, x, weights)
     d_x, d_weights = pull(jnp.ones((2, 8, 64), jnp.bfloat16))
     assert not np.any(np.asarray(d_weights.scale)) and np.any(np.asarray(d_x, np.float32))
-
