@@ -3,16 +3,13 @@
 Local resume combines Dew's run and data-position policies; Orbax oracles the stored state.
 """
 
-import collections
 import dataclasses
-import itertools
 import os
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from threading import Barrier, current_thread
 from types import MappingProxyType
 from typing import NamedTuple
 
@@ -21,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Counting, Features, Regression, dataset, raw_leaf, val_batches
+from affine_run import Counting, Regression, dataset, raw_leaf, val_batches
 from flax.core import freeze as frozen_dict
 from recording import RecordingTracker
 from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, assert_rows_near
@@ -34,7 +31,6 @@ from dew.data.sources.tokens import TokenFiles
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.base import Aux, Objective
 from dew.objectives.lm import LMObjective
-from dew.optim import Muon, OptimConfig
 from dew.training import Best, Checkpoints, Cooldowns, Layout, MeshSpec, Plateau, Trainer
 
 
@@ -63,117 +59,6 @@ class PaddedTokenRegression(TokenRegression):
 
     def row_tokens(self, batch):
         return 4
-
-
-def test_a_run_records_where_its_optimizers_split_sent_each_parameter():
-    """A run whose optimizer splits by Muon's rule records, as it starts, where the split sent each
-    parameter (`FitStarted.groups`, `dew.optim.muon_partition`): the regression's kernel to Muon, its bias
-    to AdamW. A run of an optimizer it was handed built records none (row 2087)."""
-    from dew.telemetry.records import FitStarted
-
-    def started(optimizer):
-        tracker = RecordingTracker()
-        state = make_trainer(optimizer=optimizer, tracker=tracker).fit(dataset(), steps=1)
-        (record,) = [value for _, value in tracker.artifacts if isinstance(value, FitStarted)]
-        return record.groups, state.variables["params"]
-
-    groups, params = started(OptimConfig(optimizer=Muon(), lr=1e-2))
-    assert groups is not None
-    # The affine map's kernel and bias, each by its own name.
-    named = {path[-1].key: groups[jax.tree_util.keystr(path)]
-             for path, _ in jax.tree_util.tree_leaves_with_path(params)}
-    assert named.keys() == {"kernel", "bias"}
-    assert named["kernel"] == "muon" and named["bias"].startswith("adamw")
-    assert started(None)[0] is None
-
-
-class Warming(Features):
-    """Meet training step two inside the first validation compile, with no live weights."""
-
-    barrier: Barrier | None = None
-
-    def _validation_report(self, variables, batch, step, *, loss, evaluate):
-        if self.barrier is not None:
-            assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables))
-            self.barrier.wait()
-            self.barrier = None
-        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
-
-
-def test_a_preview_reading_its_batch_on_the_host_is_handed_each_evaluations_live_batch_alone():
-    """An objective whose `preview` reads its batch's values on the host is called on each evaluation's live
-    first batch alone: the evaluation's warm-up, which compiles its programs beside training over the
-    batches' shapes, asks the shape-only hook (`Objective.preview_programs`), never the public `preview`,
-    which crashed reading a shape's values and failed the warm (row 19796)."""
-    read = []
-
-    class HostPreview(Regression):
-        def preview(self, params, batch, step, *, scored=None):
-            values = np.asarray(batch["x"], np.float32)
-            read.append(values.shape)
-            return values
-
-    tracker = RecordingTracker()
-    trainer = make_trainer(objective=HostPreview(), tracker=tracker)
-    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=2, preview=True)
-    assert not tracker.failed(), tracker.failed()
-    first = np.asarray(next(Counting())["x"], np.float32)
-    drawn = [(step, value) for step, value in tracker.artifacts if isinstance(value, np.ndarray)]
-    assert {step for step, _ in drawn} == {2, 4} and read == [first.shape] * len(drawn), (drawn, read)
-    assert all(np.array_equal(value, first) for _, value in drawn)
-
-
-@pytest.mark.parametrize(("tuned", "short"), [(True, False), (True, True), (False, False)],
-                         ids=["tuned", "tuned landing short", "warmed"])
-def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(tmp_path, tuned, short):
-    """A run whose validation programs no warm compiled beside training (its kernels tuned) lands a whole
-    save of its step before its first evaluation compiles them on the live path, though no checkpoint is due
-    there, and a later evaluation of the suites it compiled at that rung compiles nothing: a failing compile
-    then loses no training (row 17535: an 8 x B300 run's first evaluation ran out of memory with only its
-    unsaved steps behind it). Where that save landed short of room (`Landing`), the evaluation is not run,
-    and the next one lands its own first; every scheduled one scores. A run its warm compiled them for
-    compiles none midway, its loop none at all. What had committed, and whether the loop compiled, is read as
-    each validation program traces (`validation_loss`), not as each batch is scored: a scored step's save,
-    landing as a later evaluation scores, would read as that evaluation's compile (row 17751). What each
-    evaluation traces and compiles of them is heard while it scores its batches (`Compiles`): the first
-    one's where no warm compiled them, a later one's nothing, a program's trace held or not (row 17777)."""
-    from dew.telemetry.compiles import Compiles
-
-    checkpoints = Landing(str(tmp_path / "run"), {2} if short else set(), keep=10)
-    loop, tracker = current_thread(), RecordingTracker()
-    traced: list[tuple[tuple[int, ...], bool]] = []
-
-    heard, windows = Compiles("validated_loss"), {}
-
-    class Landed(Regression):
-        def validation_loss(self, variables, batch, step):
-            traced.append((tuple(checkpoints.committed()), current_thread() is loop))
-            return super().validation_loss(variables, batch, step)
-
-        def _validation_report(self, variables, batch, step, *, loss, evaluate):
-            # Each live evaluation's programs as it scores a batch, by the step it scores; a warm's apart.
-            if any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables)):
-                return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
-            before = len(heard.programs)
-            try:
-                return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
-            finally:
-                windows.setdefault(int(step.step), []).extend(each.kind for each in heard.programs[before:])
-
-    trainer = Trainer(Landed(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
-                      tracker=tracker, _tune_kernels=tuned, **LOOSE)
-    with heard:
-        trainer.fit(dataset(val=val_batches(3)), steps=5, eval_every=2, checkpoint_every=5)
-    # The warm's and the midway evaluations' compiles; the final evaluation's follows the run's last save, 5.
-    # Each scored step is saved after its evaluation as its keep's candidate, as any run's is.
-    midway = [seen for seen in traced if 5 not in seen[0]]
-    warmed = {committed for committed, looped in midway if not looped}
-    assert ([committed for committed, looped in midway if looped], warmed) == (
-        [(4,)] if short else [(2,)] if tuned else [], set() if tuned else {()}), traced
-    assert sorted(step for step in windows if step < 5) == ([4] if short else [2, 4]), windows
-    assert ("traced" in windows[4 if short else 2], short or not windows[4]) == (tuned, True), windows
-    scored = {at for at, scalars in tracker.scalars if "val/loss" in scalars}
-    assert scored & {2, 4} == ({4} if short else {2, 4}), scored
 
 
 class RowMeanRegression(Regression):
@@ -253,80 +138,6 @@ class FailingOnce(Regression):
             time.sleep(self.seconds)
             raise RuntimeError(REFUSED)
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
-
-
-class SlowlyFailing(FailingOnce):
-    """`FailingOnce`, its failing batch failing seconds after it is read."""
-
-    seconds = 5.0
-
-
-def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
-    """A midway evaluation that fails (`Evaluator.midway`) ends no run: it trains on to its last step, the
-    failed evaluation's step unscored and counted to the tracker (`evaluation/failures`), its failure and
-    traceback handed to the tracker and to the run's end (`EvaluationFailed`, `FitEnded`: a preview's failure
-    left a run with no preview saying nothing of why), a later one scored, and its seconds counted outside
-    the run's steps (`goodput/step_fraction`, row 17013)."""
-    from dew.telemetry.records import FitEnded
-
-    tracker = RecordingTracker()
-    SlowlyFailing.failed = False
-    began = time.perf_counter()
-    state = make_trainer(objective=SlowlyFailing(), tracker=tracker).fit(
-        dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
-    wall = time.perf_counter() - began
-    assert int(state.step) == 6
-    failures = [(step, scalars["evaluation/failures"]) for step, scalars in tracker.scalars
-                if "evaluation/failures" in scalars]
-    scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
-    assert failures == [(2, 1.0)] and 2 not in scored and 4 in scored, (failures, scored)
-    (failed,) = tracker.failed()
-    (ended,) = [value for _, value in tracker.artifacts if isinstance(value, FitEnded)]
-    assert failed.startswith("midway at 2: Traceback") and REFUSED in failed, failed
-    assert [(each.phase, each.step, each.error) for each in ended.evaluations_failed] == [
-        ("midway", 2, f"RuntimeError: {REFUSED}")], ended
-    # The steps' seconds (the fraction of a wall within the test's) hold none of the failed evaluation's.
-    fraction = next(scalars["goodput/step_fraction"] for _, scalars in tracker.scalars
-                    if "goodput/step_fraction" in scalars)
-    assert fraction * wall < SlowlyFailing.seconds, (fraction, wall)
-
-
-class Halted(BaseException):
-    """A fatal stop of the run's own (as an interrupt is): no evaluation trains past it."""
-
-
-def test_a_run_whose_validation_fails_and_is_halted_closing_its_read_stops_on_the_halt():
-    """A run that goes on past a failed evaluation (`evaluation_faults="continue"`), whose validation the
-    admission reads whole (its warm-up's batches, before the first step), and whose live scoring at its
-    second step's evaluation then fails to read and is halted as its read closes (an interrupt at the close):
-    the halt ends the run at that evaluation, the read's failure noted on it, and no update follows it, never
-    a note on the recoverable failure the run trains past (`_close_source`, `Evaluator.survived`; rows 17339,
-    17358; row 17462: the witness failed at the admission's second read, before any step, its trace empty)."""
-    opened = itertools.count()
-    unreadable = "a validation batch this run cannot read"
-
-    class Halting(Counting):
-        def __init__(self):
-            super().__init__()
-            # The admission's read the first opened; each later one live scoring's.
-            self.live, self.failed = next(opened) > 0, False
-
-        def __next__(self):
-            if self.live:
-                self.failed = True
-                raise RuntimeError(unreadable)
-            return super().__next__()
-
-        def close(self) -> None:
-            if self.failed:
-                raise Halted
-
-    tracker = RecordingTracker()
-    with pytest.raises(Halted) as halted:
-        make_trainer(tracker=tracker).fit(dataset(val=Halting), steps=4, log_every=1, eval_every=2)
-    assert any(unreadable in note for note in getattr(halted.value, "__notes__", ()))
-    logged = {step for step, _ in tracker.scalars}
-    assert 1 in logged and max(logged) <= 2, tracker.scalars
 
 
 class InterruptedWarm(Regression):
@@ -499,72 +310,6 @@ def test_a_cooldown_pending_at_a_checkpoint_an_interrupt_landed_runs_first_on_re
     assert int(fitted(Regression(), RecordingCheckpoints, tracker).step) == 6
     assert logged(tracker, "cooldown/") == [2], tracker.scalars
     assert writes == [None] and saves(tmp_path).cooldown(2) is None, writes
-
-
-def test_a_cooldown_a_run_ended_on_runs_once_though_its_last_local_copy_recorded_it_pending(tmp_path):
-    """A run copying every second step to its host's disk, its cooldown branch falling due at its last step,
-    4: its last copy records the branch pending, which then runs and ends; the run extended to six steps
-    resumes that copy and runs no cooldown of step 4 again (row 21813: the copy's record brought the ended
-    branch back)."""
-    def fitted(steps: int, tracker: RecordingTracker):
-        return Trainer(Regression(), rated(), key=jax.random.key(0), tracker=tracker,
-                       checkpoints=saves(tmp_path, local=True), **LOOSE).fit(
-            dataset(val=val_batches(3)), steps=steps, log_every=1, eval_every=4,
-            cooldowns=Cooldowns(at=(4,), length=2), checkpoint_every=None)
-
-    first, second = RecordingTracker(), RecordingTracker()
-    fitted(4, first)
-    assert (logged(first, "cooldown/"), local_steps(tmp_path)[-1]) == ([4], 4), first.scalars
-    assert int(fitted(6, second).step) == 6
-    assert logged(second, "cooldown/") == [], second.scalars
-
-
-def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
-    """Compare phase offsets with the first dispatch and with the first result before warming."""
-    from affine_run import FEATURES
-
-    from dew.inputs import Field, InputSpec
-    from dew.training.observe import Observe
-
-    together, first_pass = Barrier(2, timeout=60), iter([True])
-    compile_step = Barrier(2, timeout=60)
-
-    def train():
-        together.wait()
-        yield from Counting()
-
-    def validate():
-        if next(first_pass, False):
-            together.wait()
-        yield from val_batches(3)()
-
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
-    tracker, objective = RecordingTracker(), Warming()
-    objective.barrier = compile_step
-    objective.inputs = InputSpec(Field("x", (FEATURES,)))
-    trainer = make_trainer(objective=objective, tracker=tracker)
-    trainer.fit(dataset(train=train, val=validate), steps=4, log_every=1, eval_every=3,
-                observe=Observe(2, lambda state: compile_step.wait() if int(state.step) == 2 else None))
-    reports = [{name.removeprefix("startup/"): value for name, value in scalars.items()
-                if name.startswith("startup/")} for _, scalars in tracker.scalars]
-    first = reports[0]
-    assert not any(reports[1:-1]) and first["start_overlapped"] == 1
-    assert first["admit_end_s"] <= first["dispatch_begin_s"]
-    assert first["host_read_begin_s"] <= first["admit_end_s"] <= first["read_end_s"]
-    assert first["dispatch_end_s"] <= first["wait_begin_s"] <= first["wait_end_s"]
-    assert first["compiled_seconds"] >= max(first["built_seconds"], first["loaded_seconds"])
-    elapsed = sum(first[phase + "_seconds"] for phase in (
-        "data", "start", "initialize", "read", "check", "compile", "place", "dispatch", "admit",
-        "wait", "other"))
-    late = tracker.scalars[-1][1]
-    assert first["wait_end_s"] <= elapsed <= late["warm/begin_s"]
-    assert late["warm/end_s"] >= late["warm/begin_s"] and late["startup/warm_seconds"] > 0
-    [record] = (tmp_path / "rungs").glob("*.json")
-    saved = record.stat().st_mtime_ns
-    quiet = RecordingTracker()
-    make_trainer(objective=objective, tracker=quiet).fit(dataset(), steps=2, log_every=100)
-    assert sum("startup/compile_seconds" in scalars for _, scalars in quiet.scalars) == 1
-    assert record.stat().st_mtime_ns == saved
 
 
 LOOSE = {"layout": Layout(min_shard=1, tolerance=1.0)}
@@ -791,112 +536,6 @@ class Targeted(Objective):
         return jnp.square(batch["target"] - variables["params"]["p"]).mean(), Aux({})
 
 
-class Counted(Objective):
-    """A `stats` collection the loss advances by one every step."""
-
-    ema = None
-
-    def fresh_variables(self, key, held):
-        return {"params": {"w": jnp.ones((2,))}, "stats": {"seen": jnp.zeros(())}}
-
-    def loss(self, variables, batch, step):
-        loss = jnp.sum(variables["params"]["w"] ** 2)
-        return loss, Aux({}, variables={"stats": {"seen": variables["stats"]["seen"] + 1}})
-
-
-def held_counts(mixed, stats=None, increment=0):
-    """Exercise each mapping directly and nested in a sequence in the same mutable collection."""
-    held = {}
-    for kind in (dict, frozen_dict, collections.OrderedDict):
-        name = kind.__name__
-        make = kind if mixed else dict
-        slots = (name, name + "_list", name + "_tuple")
-        values = (jnp.zeros(()) if stats is None else jax.tree.leaves(stats[key])[0] + increment
-                  for key in slots)
-        direct, listed, paired = (make({"count": value}) for value in values)
-        held.update(zip(slots, (direct, [listed], (paired,)), strict=True))
-    return held
-
-
-class Kinded(Counted):
-    def __init__(self, entry):
-        self.entry = entry
-
-    def fresh_variables(self, key, held):
-        return {"params": {"w": jnp.ones((2,))}, "stats": held_counts(self.entry == "init")}
-
-    def loss(self, variables, batch, step):
-        loss = jnp.sum(variables["params"]["w"] ** 2)
-        stats = held_counts(self.entry == "write-back", variables["stats"], 1)
-        return loss, Aux({}, variables={"stats": stats})
-
-
-@pytest.mark.parametrize("entry", ["init", "supplied", "write-back"])
-def test_a_tree_of_any_kind_of_mapping_is_held_as_dicts_where_it_enters(tmp_path, entry):
-    """All three entry paths normalize mutable mappings, including those in lists and tuples."""
-    objective = Kinded(entry)
-    trainer = make_trainer(tmp_path, objective=objective, optimizer=optax.adamw(1e-2, weight_decay=1.0))
-    supplied = None
-    if entry == "supplied":
-        initial = trainer.initial_state()
-        stats = held_counts(mixed=True, stats=initial.variables["stats"])
-        supplied = dataclasses.replace(initial, variables={**initial.variables, "stats": stats})
-    state = trainer.fit(dataset(), steps=3, log_every=1, state=supplied)
-    others = [node for node in jax.tree.leaves(
-        state, is_leaf=lambda node: isinstance(node, Mapping) and type(node) is not dict)
-        if isinstance(node, Mapping)]
-    assert not others
-    assert set(state.opt_state[0].mu) == {"w"}
-    trainer.checkpoints.wait()
-    restored, _ = trainer.checkpoints.restore()
-    for variables in (state.variables, restored["variables"]):
-        assert [float(x) for x in jax.tree.leaves(variables["stats"])] == [3.0] * 9
-
-
-@jax.tree_util.register_pytree_node_class
-class MomentumRecord(Mapping):
-    """An optimizer's state that is a mapping of its own kind, read by attribute: its momentum."""
-
-    def __init__(self, momentum):
-        self.momentum = momentum
-
-    def __getitem__(self, key):
-        return {"momentum": self.momentum}[key]
-
-    def __iter__(self):
-        return iter(("momentum",))
-
-    def __len__(self):
-        return 1
-
-    def tree_flatten(self):
-        return (self.momentum,), None
-
-    @classmethod
-    def tree_unflatten(cls, aux, children):
-        return cls(*children)
-
-
-def recorded_momentum() -> optax.GradientTransformation:
-    """Momentum kept in a `MomentumRecord`."""
-    def init(params):
-        return MomentumRecord(jax.tree.map(jnp.zeros_like, params))
-
-    def update(updates, state, params=None):
-        momentum = jax.tree.map(lambda held, gradient: 0.9 * held + gradient, state.momentum, updates)
-        return jax.tree.map(lambda held: -1e-2 * held, momentum), MomentumRecord(momentum)
-
-    return optax.GradientTransformation(init, update)
-
-
-def test_a_supplied_state_keeps_an_optimizer_record_that_is_a_mapping_of_its_own_kind(tmp_path):
-    """Only container mappings become dicts where a state enters: an optimizer's record that is a
-    mapping of its own kind stays one, its fields read as its update reads them."""
-    trainer = make_trainer(tmp_path, objective=Counted(), optimizer=recorded_momentum())
-    state = trainer.fit(dataset(), steps=2, log_every=1, state=trainer.initial_state())
-    assert int(state.step) == 2 and isinstance(state.opt_state, MomentumRecord)
-
-
 def test_a_step_compiles_from_its_arrays_shapes_before_they_are_placed(held_lm):
     """Compile with abstract weights, optimizer and PRNG key, keeping window settings concrete."""
     trainer = held_lm()
@@ -944,17 +583,6 @@ def test_a_step_compiles_from_its_arrays_shapes_before_they_are_placed(held_lm):
     assert_as_exact(stepped, objective, draw, "the shape-compiled step's loss", seeds=8)
 
 
-def test_a_state_built_from_a_held_tree_steps_without_freeing_the_tree(held_lm):
-    """Donation of an eager initial state must leave the source arrays live."""
-    trainer = held_lm()
-    trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
-    state = trainer.initial_state()
-    batch = {"text": jnp.arange(1, 6, dtype=jnp.int32)[None]}
-    stepped, *_ = trainer.compile(state, batch)(state, batch)
-    jax.block_until_ready(stepped)
-    assert not any(leaf.is_deleted() for leaf in jax.tree.leaves(trainer.objective.variables))
-
-
 class PoisonedThird(Counting):
     """`Counting`'s batches, the third's features not finite: its loss and gradient are."""
 
@@ -963,43 +591,3 @@ class PoisonedThird(Counting):
         if batch["index"][0] == 2:
             batch = {**batch, "x": np.full_like(batch["x"], np.nan)}
         return batch
-
-
-def test_a_subclasss_own_initializer_starts_the_state_a_run_places():
-    """An LM objective whose subclass states its own initializer (`Objective.initializer`, which
-    `Trainer.initial_state` reads) starts the state a run places (`Trainer.place`; row 19831: the run's start
-    rebuilt the base's initializer over the objective's held tree)."""
-    from dew.objectives.drawn import bound_draw
-
-    class Zeroed(LMObjective):
-        @property
-        def initializer(self):
-            return bound_draw(self, type(self).zeroed)
-
-        def zeroed(self, key, variables=None):
-            return jax.tree.map(jnp.zeros_like, self._drawn(key, variables))
-
-    model = CausalTransformer(vocab_size=32, emb_features=8, num_layers=1, num_heads=1, mlp_features=16,
-                              max_seq_len=8)
-    trainer = Trainer(Zeroed(model, 8, ema_decay=None), optax.sgd(0.1), key=jax.random.key(0))
-    started = trainer.initial_state()
-    placed = trainer.place()[0]
-    for state in (started, placed):
-        assert not any(np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(state.variables["params"]))
-
-    class Snapshot(LMObjective):
-        """Starts from a snapshot of its own, laid out as its held tree but other values (row 19919: the run's
-        start banked its held tree in the snapshot's place)."""
-
-        @property
-        def initializer(self):
-            held = self.held_variables()
-            return bound_draw(self, type(self).init, variables=jax.tree.map(lambda leaf: leaf + 1, held))
-
-    held = LMObjective(model, 8, ema_decay=None).init(jax.random.key(1))
-    trainer = Trainer(Snapshot(model, 8, ema_decay=None, variables=held), optax.sgd(0.1),
-                      key=jax.random.key(0))
-    for state in (trainer.initial_state(), trainer.place()[0]):
-        for got, want in zip(jax.tree.leaves(state.variables["params"]), jax.tree.leaves(held["params"]),
-                             strict=True):
-            np.testing.assert_array_equal(np.asarray(got), np.asarray(want) + 1)

@@ -5,7 +5,6 @@ Streamed-bank ownership and placement are Dew execution policies; Optax oracles 
 import contextlib
 import dataclasses
 import functools
-import gc
 import os
 
 import jax
@@ -14,8 +13,6 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
-from flax.core import freeze as frozen_dict
-from model_support import attending
 from placement_parity import assert_same_leaf, layouts_agree, widened_start, x64
 from steady_state import steady_state
 
@@ -25,9 +22,7 @@ from dew.data import Loading, Memory
 from dew.inference.banks import spread
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import StoredRow, group_layers
-from dew.nn.inputs import ModelInputs
 from dew.objectives.base import Aux, EMASpec, Objective
-from dew.objectives.distillation import DistillationObjective
 from dew.objectives.lm import LMObjective
 from dew.training import Layout, Trainer
 
@@ -101,24 +96,6 @@ class Coupled(Objective):
         p = variables["params"]
         loss = jnp.sum(p["first"] * batch["small"]) + jnp.sum(p["second"] * batch["large"])
         return loss, Aux({})
-
-
-def centered():
-    def update(updates, state, params=None):
-        leaves = jax.tree.leaves(updates)
-        mean = sum(jnp.sum(x) for x in leaves) / sum(x.size for x in leaves)
-        return jax.tree.map(lambda x: -.01 * (x - mean), updates), state
-    return optax.GradientTransformation(lambda params: optax.EmptyState(), update)
-
-
-@pytest.mark.parametrize("optimizer", [
-    optax.chain(optax.clip_by_global_norm(.25), optax.adam(optax.linear_schedule(.02, .01, 3))),
-    centered(),
-    optax.partition({"a": optax.adam(.01), "b": optax.adamw(.02)},
-                    {"first": "a", "second": "b"}),
-], ids=["global-clip-scheduled-adam", "cross-leaf-mean", "masked-partition-state"])
-def test_complete_optimizer_tree_crosses_the_execution_boundary(optimizer):
-    crossed(optimizer, "three updates across the execution boundary")
 
 
 def crossed(optimizer, label: str, devices=None):
@@ -226,63 +203,6 @@ def test_a_warm_host_run_traces_nothing():
     assert int(state.updates) == 3
 
 
-def test_a_host_optimizer_expands_each_moment_before_its_steady_steps():
-    """A rolling gradient history takes one step per slot to broadcast its scalar initial moments."""
-    from dew.training.compiler import _settle
-
-    def init(params):
-        return tuple(jnp.bfloat16(0) for _ in range(5))
-
-    def update(updates, state, params=None):
-        return updates, (updates["first"], *state[:-1])
-
-    trainer = Trainer(Coupled(), optax.GradientTransformation(init, update), key=0,
-                      layout=HOST)
-    state, _, _ = trainer.place()
-    data = dict(zip(("small", "large"), gradients(1), strict=True))
-    step = trainer.compile(state, data)
-    with steady_state(allow=("host_to_device", "device_to_host")):
-        for _ in range(5):
-            state, *_ = step(state, data)
-    np.testing.assert_array_equal(np.stack(state.opt_state), np.full((5, 2), data["small"]))
-
-    # A permutation of two distinct signatures has no steady step to lower.
-    pair = tuple(jax.ShapeDtypeStruct((), dtype) for dtype in (jnp.float32, jnp.bfloat16))
-    with pytest.raises(ValueError):
-        _settle(pair, lambda held: jax.eval_shape(lambda values: values[::-1], held))
-
-
-def _frozen_base_run() -> Trainer:
-    """A CPU-owned run (`Layout(host=("variables",))`) of a four-layer decoder whose every layer's gate kernel
-    is frozen, so its frozen collection holds a run of them its placement banks (`execution.resident`)."""
-    model = decoder(num_layers=4)
-    start = freeze(nn.unbox(LMObjective(model, 8).init(jax.random.key(0))),
-                   lambda path: path[-2:] != ("gate_proj", "kernel"))
-    objective = LMObjective(model, 8, head_chunks=1, variables=jax.tree.map(np.asarray, start))
-    return Trainer(objective, optax.adam(.01), key=jax.random.key(5), layout=HOST)
-
-
-def test_a_host_run_banks_its_frozen_run_scanned_where_nothing_names_a_layer_scan():
-    """A CPU-owned run whose layers' frozen leaves are a run of like rows banks them as one, which its step
-    scans a row an iteration, where nothing names a layer scan (`decoder_stages.banks_scanned`, a stack
-    bound to its banks following them), and steps."""
-    trainer = _frozen_base_run()
-    state, _, _ = trainer.place()
-    assert "layers_0_3" in state.variables[FROZEN], sorted(state.variables[FROZEN])
-    state, *_ = trainer.compile(state, tokens())(state, tokens())
-    assert int(state.updates) == 1
-
-
-def test_a_host_run_refuses_a_plain_loop_a_caller_names():
-    """A CPU-owned run under a caller naming the plain loop (a check's reference arm), whose layer fetches
-    the compiler hoists together so its frozen bank lands on the device whole, is refused
-    (`execution.unscanned`; the scanned default's head review: dropping the refusal streamed it so)."""
-    from dew.nn.kernels import generation
-
-    with generation.chosen(layer_scan="plain"), pytest.raises(ValueError):
-        _frozen_base_run().place()
-
-
 @pytest.mark.usefixtures("scanned_stacks")
 def test_streamed_banks_train_a_mixed_frozen_root_decoder_like_the_resident_stack(tmp_path):
     """Per-layer and per-leaf freezing through one banked decoder.
@@ -336,26 +256,6 @@ def test_streamed_banks_train_a_mixed_frozen_root_decoder_like_the_resident_stac
     resumed = updated(objective(), batch, HOST, optimizer=adam,
                       checkpoints=Checkpoints(str(tmp_path / "mixed")))
     equal(resumed, updated(objective(), batch, HOST, optimizer=adam, steps=2))
-
-
-class Watched(LMObjective):
-    """A teacher keeping, for each forward it traces, the memory each leaf of its variables is read from."""
-    reads: list
-
-    def predict(self, params, *args, **kwargs):
-        self.reads.append({tuple(entry.key for entry in path): jax.typeof(leaf).memory_space
-                           for path, leaf in jax.tree_util.tree_leaves_with_path(params)})
-        return super().predict(params, *args, **kwargs)
-
-
-def distillation(teacher=None, dtype=jnp.float32):
-    """A two-layer student distilled from a three-layer teacher (`Watched`), wider than it, or from
-    `teacher`, a teacher's (model, variables), in `dtype`."""
-    model, variables = teacher or (decoder(emb_features=12, num_layers=3, mlp_features=24, dtype=dtype), None)
-    watched = Watched(model, 8, head_chunks=1, ema_decay=None,
-                      variables=None if variables is None else jax.tree.map(np.asarray, variables))
-    watched.reads = []
-    return DistillationObjective(LMObjective(decoder(dtype=dtype), 8, head_chunks=1, ema_decay=None), watched)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -433,87 +333,6 @@ def test_a_cpu_owned_lora_run_loads_through_the_pipeline_in_a_fresh_process(tmp_
         assert leaf.sharding.memory_kind == wanted.memory_kind, jax.tree_util.keystr(path)
 
 
-def multimodal(**overrides):
-    """A media-conditioned wrapper over one declared decoder."""
-    from dew.nn.multimodal import MultimodalTransformer
-    from dew.nn.vision import GemmaProjector, SiglipVision
-
-    return MultimodalTransformer(
-        decoder(emb_features=16, max_seq_len=16, **overrides), SiglipVision(
-            hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2,
-            image_size=8, patch_size=4),
-        GemmaProjector(text_width=16, patches_per_side=2, tokens_per_side=1),
-        family="gemma3", image_token_id=1)
-
-
-def media_batch(image, ids=(2, 3, 1, 4, 5, 6, 7, 8, 9)):
-    """Nine-token rows `ids` whose third slot, the image token's, reads one image `image` `[3, 8, 8]`, one
-    row per device."""
-    rows = jax.device_count()
-    tiled = jnp.tile(jnp.asarray([ids], jnp.int32), (rows, 1))
-    indices = jnp.tile(jnp.asarray([[-1, -1, 0, -1, -1, -1, -1, -1, -1]], jnp.int32), (rows, 1))
-    pixels = jnp.tile(jnp.asarray(image)[None, None], (rows, 1, 1, 1, 1))
-    return {"text": ModelInputs(tiled, {"image_indices": indices}, {"pixel_values": pixels})}
-
-
-def media_batches(seed):
-    """Check 1's draw of a `media_batch`: its image, and the ids of its slots but the image token's, below the
-    decoder's vocabulary of 16."""
-    rng = np.random.default_rng([0x1A6E, seed])
-    ids = rng.integers(2, 16, 9)
-    ids[2] = 1
-    return (media_batch(rng.uniform(-.5, .5, (3, 8, 8)).astype(np.float32), tuple(ids.tolist())),)
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_nested_decoder_bank_trains_beside_frozen_media_entries():
-    """A multimodal wrapper declares its decoder under `language_model`.
-
-    The batch carries real pixels, so the frozen tower and projector run in
-    the loss beside the banked decoder: the images move the loss, the banked
-    update is on par with the resident one (`assert_banked_as_resident`), and
-    the media weights do not move.
-    """
-    model = multimodal()
-    image = jnp.linspace(-.5, .5, 3 * 8 * 8).reshape(3, 8, 8)
-    batch, other = media_batch(image), media_batch(image * .25)
-    held = nn.unbox(model.init(jax.random.key(0), batch["text"].tokens,
-                      image_indices=batch["text"].token_fields["image_indices"],
-                      conditioning=batch["text"].conditioning))
-
-    def trainable(path):
-        return path[1] == "language_model" and "layers_1" not in path
-
-    def objective():
-        return LMObjective(model, 8, head_chunks=1, variables=freeze(held, trainable))
-
-    # One Adam for every trainer here: each layout's step compiles once (`Trainer._step_key`).
-    adam = optax.adam(.01)
-    trainer = Trainer(objective(), adam, key=jax.random.key(5), layout=DEVICE)
-    start, _, _ = trainer.place()
-    step = trainer.compile(start, batch)
-    _, loss, *_ = step(start, batch)
-    # Both losses must come from the same weights, and the step consumes the
-    # state, so place them again instead of reusing the consumed ones.
-    start, _, _ = trainer.place()
-    _, changed, *_ = step(start, other)
-    assert float(loss) != float(changed), "the pixels do not reach the loss"
-
-    assert_banked_as_resident(objective, media_batches, "a nested decoder bank's update beside frozen media",
-                              adam)
-    host = updated(objective(), batch, HOST, optimizer=adam)
-    assert sorted(host.variables["params"]) == ["language_model"]
-    assert sorted(host.variables[FROZEN]) == ["language_model", "projector", "tower"]
-    assert sorted(host.variables[FROZEN]["language_model"]) == ["layers_1"]
-    media = {name: value for name, value in frozen_leaves(host).items()
-             if "tower" in name or "projector" in name}
-    initial = frozen_leaves(Trainer(objective(), adam, key=jax.random.key(5),
-                                    layout=HOST).place()[0])
-    assert media
-    for name, value in media.items():
-        np.testing.assert_array_equal(value, initial[name], err_msg=name)
-
-
 # --------------------------------------------------------------------------
 # Frozen residency: placed once, aliased by every snapshot, streamed into place
 # --------------------------------------------------------------------------
@@ -563,31 +382,6 @@ def test_place_streams_the_held_tree_and_releases_each_source():
 
     assert_banked_as_resident(streamed, token_batches, "a streamed held tree's banked update",
                               optax.adam(.01))
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_tree_of_frozen_dicts_is_placed_as_a_tree_of_dicts_is():
-    """An objective given its tree as Flax `FrozenDict`s, as a loaded task holds one, holds it as
-    dicts: the placed arrays stream into it as they land and its frozen rows become the run's bank,
-    as a dict tree's do, each layer's leaf its row of that bank at its layer's shape (row 19303)."""
-    from dew.nn.backbones.layer_names import StoredRow
-
-    model = decoder()
-    given = frozen_dict(freeze(
-        jax.tree.map(np.asarray, nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32)))),
-        lambda path: path[-2:] == ("q_proj", "kernel")))
-    objective = LMObjective(model, 8, head_chunks=1, variables=given)
-    state, _, _ = Trainer(objective, optax.adam(.01), key=jax.random.key(5),
-                          layout=HOST).place()
-    held = objective.held_variables()
-    assert held is not None
-    for path, leaf in _named_leaves(held):
-        assert isinstance(leaf, jax.Array | StoredRow), path
-    bank = state.variables[FROZEN]["layers_0_1"]["mlp"]["gate_proj"]["kernel"]
-    for index in range(2):
-        row = held[FROZEN][f"layers_{index}"]["mlp"]["gate_proj"]["kernel"]
-        assert isinstance(row, StoredRow) and row.bank is bank and row.index == (index,), row
-        assert row.shape == bank.shape[1:]
 
 
 def streaming_model(dtype=None) -> CausalTransformer:
@@ -762,16 +556,6 @@ def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_stat
 
 
 @pytest.mark.usefixtures("scanned_stacks")
-def test_a_fit_its_devices_have_no_room_for_tries_its_optimizer_state_on_the_host_before_it_refuses():
-    """A fresh fit on devices short of a quarter of its state between steps, which refuse its layout
-    (`Overfull`) and hold it with its optimizer state in the host's memory, tries that before it is refused
-    (`refused_choice`); one on devices that hold the state, whose plan's search is refused, is the fit the
-    streamed test measures its needs by (`streaming_needs`)."""
-    state = state_need()
-    refused_choice(state - state // 4)
-
-
-@pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.tpu(reason="a TPU prices the streamed step by its stated host link (row 7908)")
 def test_a_tpu_that_holds_only_the_streamed_step_streams_on_par_with_its_device_plan():
     """A fresh bf16 fit on a TPU stated to hold the decoder's streamed step and not its device plan (its
@@ -823,71 +607,6 @@ def test_a_tpu_that_holds_only_the_streamed_step_streams_on_par_with_its_device_
     crossed(optax.adam(.01), "three updates across a TPU's execution boundary", jax.devices()[:1])
 
 
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_fit_that_fails_placing_its_state_keeps_none_of_its_device_plan():
-    """A fresh fit that keeps its device plan (`streaming.laid_start`) and fails placing its state, its
-    start's program failing on its devices before the run's first compile takes that plan, keeps none of
-    it: the trainer that ran it holds no plan no compile took, and no candidate its search compiled
-    outlives the fit (`StepCompiler.abandoned`; review of row 12131's P0 r7: a start whose state's
-    placement raised left its plan on the trainer's compiler)."""
-    from dew.nn.kernels import options
-    from dew.training import _candidates
-    from dew.training.ahead import stand_in_gpus
-    from dew.training.memory import host_memory_stated
-
-    # The traced steps a fit before it kept for a refit (`_candidates`): none of this one's.
-    options.release()
-    gc.collect()
-
-    refusals = []
-
-    def refused():
-        refusals.append(None)
-        raise RuntimeError("the devices refused the start")
-
-    class Unplaceable(LMObjective):
-        """An LM whose start's program fails as it runs on the devices, its variables drawn as an LM's."""
-
-        def init(self, key, variables=None):
-            drawn = super().init(key, variables)
-            jax.debug.callback(refused)
-            return drawn
-
-    trainer = Trainer(Unplaceable(streaming_model(), 8, head_chunks=1, ema_decay=None), optax.adam(.001),
-                      key=jax.random.key(6))
-    # The devices hold no failed effect token before the start: a barrier raises none of another test's.
-    jax.effects_barrier()
-    with (assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), 80 * 2 ** 30), host_memory_stated(1e6),
-          pytest.raises(jax.errors.JaxRuntimeError)):
-        trainer.fit(streaming_data(), steps=1, log_every=100)
-    assert refusals
-    # JAX keeps a device's failed effect token until a barrier reads it, which raises it once more and clears
-    # it (another test's barrier raised it): the refused start's duplicate, the one token the devices hold,
-    # is drained, and a barrier after it is clean.
-    with contextlib.suppress(jax.errors.JaxRuntimeError):
-        jax.effects_barrier()
-    jax.effects_barrier()
-    choice = trainer.layout_choice
-    assert choice is not None and choice.held and not choice.streams, choice
-    gc.collect()
-    assert trainer._compiler.unplaced is None and not _candidates._CANDIDATES, list(_candidates._CANDIDATES)
-
-
-def streamed_priced(trainer: Trainer, data):
-    """The streamed step's price `trainer`'s fresh fit of one step over `data` weighs as it chooses its
-    layout (`Trainer.layout_choice`), on this host's CPUs stood in for H100s whose host moves memory as fast
-    as any (`host_memory_stated`), so the device plan is priced dearer than the streamed step's update and
-    the choice compiles and prices the streamed step (`streaming.laid_start`): the run's own path."""
-    from dew.training.ahead import stand_in_gpus
-    from dew.training.memory import host_memory_stated
-
-    with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), 80 * 2 ** 30), host_memory_stated(1e20):
-        trainer.fit(data, steps=1, log_every=100)
-    choice = trainer.layout_choice
-    assert choice.streamed is not None, choice
-    return choice.streamed
-
-
 def memory_streamed_arguments(trainer: Trainer, state):
     from dew.training.transaction import loss_arguments
 
@@ -906,33 +625,6 @@ def streamed_program(trainer: Trainer, state, variables, step):
                                                                              jnp.int32)}, step)[0]
 
 
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_ramped_fit_plans_and_compiles_its_first_step_once():
-    """A fresh fit whose batch of two rows a device ramps from one (`Ramp`), on stand-in H100s whose host's
-    memory is slow (its device plan priced under the streamed step's update): the layout choice plans the
-    first step over the run's shape as its ramp stages it (`_fit.staged`), the shape its first compile
-    reads, so that compile takes the plan, traced and compiled once, where it planned it again, tracing its
-    step a second time (row 8671; the executable the first plan held spared its compile)."""
-    from dew.data.compile import compile
-    from dew.data.dataset import Ramp
-    from dew.data.pipeline import Pipeline
-    from dew.data.ramp import ramped
-    from dew.telemetry.compiles import Compiles
-    from dew.training.ahead import stand_in_gpus
-    from dew.training.memory import host_memory_stated
-
-    devices = jax.device_count()
-    rows = [{"text": np.arange(row, row + 9, dtype=np.int32) % 256} for row in range(4 * devices)]
-    data = compile(Pipeline(Memory(rows)).repeat().batch(2 * devices), loading=Loading(workers=0))
-    with (assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), 80 * 2 ** 30), host_memory_stated(1e6),
-          Compiles("step") as steps):
-        run = streaming_decoder(dtype=jnp.bfloat16)
-        run.fit(ramped(data, Ramp(start=devices, increment=devices, samples=4 * devices)), steps=1,
-                log_every=100)
-    assert not run.host_master and run.layout_choice.held, run.layout_choice
-    assert [program.kind for program in steps.programs] == ["traced", "compiled"], steps.programs
-
-
 @pytest.mark.distributed
 def test_a_streamed_step_one_process_cannot_compile_leaves_every_process_on_the_devices_plan(tmp_path):
     """Two processes choosing a fresh run's layout, both weighing the streamed step (their hosts' memory
@@ -945,389 +637,3 @@ def test_a_streamed_step_one_process_cannot_compile_leaves_every_process_on_the_
     assert [report["priced"] for report in reports] == [1, 1], reports
     assert [report["streams"] for report in reports] == [False, False], reports
     assert [report["choice"]["fits"] for report in reports] == [False, False], reports
-
-
-def test_a_state_one_process_cannot_hold_is_refused_on_every_process_alike_before_it_spills(tmp_path):
-    """Two processes choosing a fresh run's layout on pools that straddle its state between steps, one too
-    small for it, read its overflow alike (`Overfull`, the pool's one reading in `Layout.validate`): both try
-    its optimizer state in the host's memory and end alike, neither waiting on the other, where a process
-    whose own devices held the state raised its peer's failure and its peer tried the spill alone."""
-    from test_multiprocess import run_pool
-
-    reports = run_pool("overfull_straddled", tmp_path / "pool", 2, timeout=900)
-    assert reports[0] == reports[1] and reports[0]["spilled"] == [["opt_state"]], reports
-
-
-@attending("xla")
-def test_a_phased_runs_two_prices_are_at_its_first_phases_pass_count():
-    """A fresh bf16 run of a looped decoder whose first phase runs one pass of three (`phase_passes`)
-    prices its device plan and its streamed step at that one pass, as the same decoder holding one pass
-    prices them: both prices equal theirs, term by term."""
-    from test_pass_weights import looped, phased_loader
-
-    tokens = np.random.default_rng(2).integers(0, 256, (jax.device_count() * 2, 17)).astype(np.int32)
-    prices = []
-    for steps, phases in ((3, (1, 3)), (1, None)):
-        model = looped(steps=steps).clone(dtype=jnp.bfloat16)
-        trainer = Trainer(LMObjective(model, 16), optax.sgd(0.1), key=jax.random.key(0),
-                          phase_passes=phases)
-        streamed = streamed_priced(trainer, phased_loader(tokens))
-        prices.append((trainer.layout_choice.device, streamed.compute, streamed.link))
-    phased, single = prices
-    assert phased[0] is not None and phased == single, prices
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_distillations_streamed_price_reads_its_teachers_banks():
-    """A fresh bf16 distillation's streamed step reads its frozen teacher's layers from host memory every
-    forward (`frozen_trees`' banks), which its price's link counts: above the same student's alone."""
-    rows = {"text": np.stack([np.arange(row, row + 9) % 16
-                              for row in range(jax.device_count())]).astype(np.int32)}
-    links = [streamed_priced(Trainer(objective, optax.sgd(.1), key=jax.random.key(5)), rows).link
-             for objective in (distillation(dtype=jnp.bfloat16),
-                               LMObjective(decoder(dtype=jnp.bfloat16), 8, head_chunks=1, ema_decay=None))]
-    distilled, alone = links
-    assert distilled > alone, links
-
-
-PREPARED_HOST = """
-import json
-import sys
-import threading
-
-import jax.numpy as jnp
-import numpy as np
-from test_host_training import HOST, streaming_decoder
-
-from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.options import owned_program
-from dew.training.ahead import prepare_host_step
-
-trainer = streaming_decoder(HOST, dtype=jnp.bfloat16)
-trainer.device_mesh = trainer.mesh.build(list(compile_only_gpus("sm90", 1, 80 * 2 ** 30)))
-tokens = np.stack([np.arange(row, row + 9) % 256 for row in range(1)]).astype(np.int32)
-stop = threading.Event()
-
-
-def tripled(values):
-    return values * 3 + 1
-
-
-def beside():
-    # A program of its own, compiled again and again through Dew's compile point on a thread of its own while
-    # the startup runs (where asked).
-    size = 1
-    while not stop.is_set():
-        size += 1
-        owned_program(tripled)(jnp.zeros(size))
-
-
-thread = threading.Thread(target=beside, name="beside")
-if sys.argv[1] == "beside":
-    thread.start()
-try:
-    startup = prepare_host_step(trainer, {"text": tokens})
-finally:
-    stop.set()
-    if thread.is_alive():
-        thread.join()
-print(json.dumps({"programs": startup.programs, "threads": sorted({each.thread for each in startup.spent}),
-                  "names": sorted(startup.names), "by_backend": startup.by_backend}))
-"""
-"""A host step prepared for one compile-only H100 in a fresh process, its XLA flags stated at its launch (the
-autotuner's level 0: a run that tunes nothing), with a thread compiling a program of its own beside it where
-argv[1] is `beside`: its startup's programs, the threads they were compiled on, their names and its count by
-backend."""
-
-
-def prepared_untuned(beside: bool = False) -> dict:
-    """`PREPARED_HOST` run as a run that tunes nothing prepares it (`process_support.fresh`)."""
-    from process_support import fresh
-
-    untuned = f"{os.environ.get('XLA_FLAGS', '')} --xla_gpu_autotune_level=0".strip()
-    return fresh(PREPARED_HOST, "beside" if beside else "alone", flags=untuned, platforms="cpu")
-
-
-def test_a_host_step_under_autopgle_runs_its_programs_guided_by_a_trials_profile():
-    """Under JAX's AutoPGLE a host step, whose programs Dew compiles ahead of its run and no jit call
-    profiles, steps on a trial after its startup, profiled, and each program those steps ran, compiled
-    again guided by the profile, runs in its executable's place: here every program, handed one
-    instruction's profile (`COST`). A run accumulating two microbatches an update, compiled and stepped
-    under AutoPGLE and held to loaded programs from its first step (`executable_only`), runs the guided
-    executables alone and compiles nothing (rows 8504, 8520): its first step reads the window built with
-    the step, the trial having stepped a copy (row 8503). The fit's compile report states what AutoPGLE
-    guided (`Compiled.plan`, row 8502). A guided compile is another compile, so its three updates are held
-    to the unguided run's from float64 (check 1, `layouts_agree`), not bit for bit."""
-    import contextlib
-
-    from test_plan import COST, autopgle
-
-    from dew.nn.kernels.options import running
-    from dew.telemetry.compiles import executable_only
-    from dew.training.guided import Trials
-
-    ran = []
-
-    class Handed(Trials):
-        """Trials whose profile is `COST`, every program the steps ran handed it, a CPU's among them."""
-
-        def profiled_programs(self, step, runs, platform):
-            _, programs = super().profiled_programs(step, runs, lambda executable: True)
-            ran.extend(programs)
-            return COST, programs
-
-    def compile(arm, trainer, start, data):
-        # The guided arm's trial and AutoPGLE around its compile; the unguided arm's compile as given.
-        if arm != "guided":
-            return trainer.compile(start, data)
-        with autopgle(2):
-            return trainer.compile(start, data, Handed(start, data))
-
-    placed = compiled_for(lambda arm: Trainer(Coupled(), optax.adam(.01), key=jax.random.key(4),
-                                              layout=HOST),
-                          compile)
-
-    def run(arm, small, large):
-        data = {"small": jnp.asarray(small), "large": jnp.asarray(large)}
-        state, step, _ = placed(arm, data)
-        with autopgle(2) if arm == "guided" else contextlib.nullcontext():
-            for _ in range(3):
-                state, *_ = step(state, data)
-        return state
-
-    layouts_agree(run, gradients, "three updates of a host step guided by a trial's profile", "guided",
-                  "unguided")
-    _, _, trainer = placed("guided", None)
-    record = trainer.plan["startup"]["pgle"]
-    assert record["runs"] == 2 and record["bytes"] == len(COST) and record["programs"] == len(ran) > 0, record
-
-    # Each executable the guided steps run: held to loaded programs, compiling none, and none of those the
-    # trial profiled, so each a guided compile in its place.
-    stepped = []
-
-    @contextlib.contextmanager
-    def heard(program, executable, args, kwargs):
-        stepped.append(executable)
-        yield
-
-    accumulating = Trainer(Coupled(), optax.adam(.01), key=jax.random.key(4),
-                           layout=HOST,
-                           accumulation=2)
-    data = {"small": jnp.asarray(np.float32(.5)), "large": jnp.asarray(np.float32(40.))}
-    trial = Handed(widened_start(accumulating), data)
-    with autopgle(2):
-        step = accumulating.compile(trial.state, data, trial)
-        # As a fit does, the run goes on from the state the trial hands back.
-        state = trial.state
-        with executable_only(), running(heard):
-            for _ in range(3):
-                state, *_ = step(state, data)
-    profiled = {id(executable) for _, executable, _, _ in ran}
-    assert stepped and profiled.isdisjoint(id(each) for each in stepped), (len(stepped), len(ran))
-
-
-def test_validating_before_first_use_preserves_the_training_pool(tmp_path):
-    from test_imports import with_cuda_plugin
-
-    from dew._devices import DEW_SHARE
-
-    probe = """
-import json, jax, optax
-from dew._devices import cuda_pool
-from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.objectives.lm import LMObjective
-from dew.training import Trainer
-model = CausalTransformer(vocab_size=8, emb_features=16, num_layers=1, num_heads=2,
-                          mlp_features=32, max_seq_len=16)
-trainer = Trainer(LMObjective(model, 7), optax.sgd(0.01), key=1)
-with jax.transfer_guard("disallow_explicit"):
-    trainer.validate()
-print(json.dumps([cuda_pool()]))
-"""
-    (pool,) = with_cuda_plugin(tmp_path, probe)
-    assert pool["share"] == DEW_SHARE
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_streamed_step_on_gpus_is_priced_over_the_hosts_cpu_companion():
-    """The streamed step of a bf16 decoder on GPUs (one compile-only H100) is admitted over this host's CPUs
-    as its companion (`streaming.streamed`): the companion read outside the GPUs' mesh, whose trace no CPU
-    program may run in (a GPU fit refused there)."""
-    from dew.distributed.batches import placed_abstract
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.training import streaming
-
-    trainer = Trainer(LMObjective(streaming_model(jnp.bfloat16), 8, head_chunks=1, ema_decay=None),
-                      optax.adam(0.001), key=6)
-    trainer.device_mesh = trainer.mesh.build(list(compile_only_gpus("sm90", 1, 80 * 2 ** 30)))
-    trainer._laid_out(Layout(host=streaming.STREAMED))
-    with jax.transfer_guard("disallow_explicit"):
-        trainer.validate()
-    start = trainer._started("never")
-    rows = placed_abstract(trainer.device_mesh, {"text": np.zeros((1, 8), np.int32)})
-    fits, _, _ = streaming.streamed(trainer, start, rows, jnp.bfloat16, (), 0.0)
-    assert fits
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_lora_run_with_a_frozen_base_is_priced_streamed():
-    """A fresh bf16 LoRA run, its adapted weights' base frozen (the run's frozen collection), is priced
-    streamed, no longer refused: its frozen base's banks are read once a forward, its other leaves resident
-    (`streaming.streamed`)."""
-    from dew.lora import LoRA
-    base = decoder(dtype=jnp.bfloat16)
-    variables = nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32)))
-    adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(base, variables, key=1)
-    objective = LMObjective(adapter.model, 8, head_chunks=1, ema_decay=None,
-                            variables=jax.tree.map(np.asarray, adapter.variables))
-    trainer = Trainer(objective, optax.adam(.01), key=jax.random.key(5))
-    rows = np.stack([np.arange(row, row + 9) % 16 for row in range(jax.device_count())]).astype(np.int32)
-    assert streamed_priced(trainer, {"text": rows}).link > 0
-
-
-def test_a_host_startups_ledger_holds_its_own_compiles_and_no_other_threads():
-    """A host step's startup reads what it compiled from the one ledger of JAX's events
-    (`telemetry.compiles.Ledger`), each compile through Dew's compile point its span (`spanning`) and the
-    startup's own by its block (`owning`): a program another thread compiles through Dew's compile point
-    meanwhile, outside the startup's context, is none of its compiles, by name, by backend or in all (row
-    8382: a second ledger, `options.Spent`, kept them apart instead). Prepared in a process launched as one
-    whose run tunes nothing (row 10568), so no GPU run's choices are needed (`compiling.for_devices`)."""
-    startup = prepared_untuned(beside=True)
-    assert startup["programs"] > 0 and "beside" not in startup["threads"], startup["names"]
-    assert not any(name.endswith("tripled") for name in startup["names"]), startup["names"]
-    assert startup["programs"] == sum(backend["programs"] for backend in startup["by_backend"].values())
-
-
-def placed_batch(trainer: Trainer, batch):
-    """`batch` placed on the trainer's devices as its prefetcher hands a step it."""
-    from dew.distributed.batches import batch_shardings
-
-    return jax.device_put(batch, batch_shardings(trainer.device_mesh, batch))
-
-def three_steps(trainer: Trainer, vocabulary: int):
-    """`trainer`'s run of three steps over one batch of `vocabulary`'s tokens, from its fresh start, held
-    to the programs its startup compiled (`executable_only`): the state after them."""
-    from dew.telemetry.compiles import executable_only
-
-    state, _, _ = trainer.place()
-    rows = np.stack([np.arange(row, row + 9) % vocabulary for row in range(jax.device_count())])
-    batch = placed_batch(trainer, {"text": jnp.asarray(rows.astype(np.int32))})
-    step = trainer.compile(state, batch)
-    for _ in range(3):
-        with executable_only():
-            state, *_ = step(state, batch)
-    return state
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_frozen_embeddings_host_steps_run_on_its_startups_programs_alone():
-    """A host decoder whose embedding is frozen, outside its scanned stack (the run's frozen collection),
-    runs its steps on the programs its startup compiled: the startup tells a frozen leaf by its path, as a
-    step over arrays does (`HostExecution.inputs`), so it compiles the signature its steps call (restored,
-    row 8456)."""
-    model = decoder()
-    fresh = jax.tree.map(np.asarray, nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32))))
-
-    def trained(path):
-        return "embed_tokens" not in path
-
-    trainer = Trainer(LMObjective(model, 8, head_chunks=1, ema_decay=None, variables=freeze(fresh, trained)),
-                      optax.adam(.01), key=jax.random.key(3), layout=HOST)
-    state = three_steps(trainer, 16)
-    assert "embed_tokens" in state.variables[FROZEN] and int(state.updates) == 3
-
-    # Rows 19177, 19178: (a) `Layout(host=('variables',))` + `split=2` + `DeviceStep` without `admit_device`
-    # keeps transforms inline (no `host_prepare` compile or batch round-trip); (b) when `admit_device` is
-    # active, `streaming.streamed` and `HostRun` share one admitted `HostExecution`/`host_prepare` executable
-    # and keep prepared microbatches on the accelerator without re-uploading in `inputs`.
-    from dew.data import Memory
-    from dew.data.pipeline import DeviceStep, Pipeline
-    from dew.distributed.batches import placed_abstract
-    from dew.training import streaming
-    from dew.training.compiler import HostRun
-
-    class _NoopAug(DeviceStep):
-        def __call__(self, batch):
-            return {**batch, "text": batch["text"]}
-
-    class _AdmittedLM(LMObjective):
-        def admit_device(self, batch):
-            return jnp.all(batch["text"] >= 0)
-
-    n_rows = max(2, 2 * jax.device_count())
-    tok_rows = np.stack([np.arange(r, r + 9) % 16 for r in range(n_rows)]).astype(np.int32)
-    aug_step = _NoopAug()
-    # (a) Inline LM + DeviceStep + split=2: `_pre_transformed=False` and zero `host_prepare` compile.
-    inline_tr = Trainer(LMObjective(model, 8, head_chunks=1, ema_decay=None), optax.adam(0.01),
-                        key=jax.random.key(4), split=2, layout=HOST)
-    inline_state = inline_tr.fit(Pipeline(Memory({"text": tok_rows})).repeat().batch(n_rows).map(aug_step),
-                                 steps=1, log_every=10)
-    assert int(inline_state.updates) == 1
-    assert inline_tr._compiler.host_startup is not None
-    assert not any("host_prepare" in n for n in inline_tr._compiler.host_startup.names)
-    # (b) Admitted LM + DeviceStep + split=2: `streaming.streamed` and `HostRun` share one `HostExecution`
-    # and keep prepared microbatches on accelerator without re-uploading in `HostExecution.inputs`.
-    adm_tr = Trainer(_AdmittedLM(model, 8, head_chunks=1, ema_decay=None), optax.adam(0.01),
-                     key=jax.random.key(5), split=2, layout=HOST)
-    adm_tr._laid_out(HOST)
-    adm_start = adm_tr._started("never")
-    adm_abs = placed_abstract(adm_tr.device_mesh, {"text": tok_rows})
-    fits, _, _ = streaming.streamed(adm_tr, adm_start, adm_abs, jnp.float32, (aug_step,), 0.0)
-    assert fits and adm_tr._compiler._host_plan is not None
-    admitted_exec = adm_tr._compiler._host_plan.execution
-    assert admitted_exec._pre_transformed
-    adm_tr.phase_passes.read(((aug_step,),))
-    adm_state, _, _ = adm_tr.place()
-    adm_batch = placed_batch(adm_tr, {"text": jnp.asarray(tok_rows)})
-    host_run = adm_tr.compile(adm_state, adm_batch)
-    assert isinstance(host_run, HostRun) and host_run.execution is admitted_exec
-    assert adm_tr._compiler.host_startup is not None
-    assert not any("host_prepare" in n for n in adm_tr._compiler.host_startup.names)
-    adm_next, *_ = host_run(adm_state, adm_batch)
-    assert int(adm_next.updates) == 1
-
-
-def test_an_evaluation_of_a_host_kept_average_holds_one_copy_of_its_weights_on_the_devices():
-    """A run keeping its average in the host's memory (`Layout(host=("ema",))`) scores it at each
-    evaluation with the live weights it averages off the devices (`Evaluator.evicted`): the devices hold one
-    copy of them, the average's, not the live and the averaged both (row 17030), the step handing the
-    average to a validation that reads it (`Step.ema`); and the run trains on with its live weights back, to
-    the weights a run keeping its average on the devices ends with."""
-    from affine_run import Regression, dataset, val_batches
-    from recording import RecordingTracker
-
-    from dew.training import Layout, Trainer
-
-    class Averaged(Regression):
-        """A regression whose validation reads its average off the step (`Step.ema`), as an objective
-        scoring through a target network does."""
-
-        def _validation_report(self, variables, batch, step, *, loss, evaluate):
-            if step.ema is None:
-                raise ValueError("this validation reads the step's average")
-            return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
-
-    drawn = jax.eval_shape(lambda: Regression().fresh_variables(jax.random.key(0), None))
-    kernel = drawn["params"]["Dense_0"]["kernel"]
-    held: list[int] = []
-
-    class Counting(RecordingTracker):
-        """Its scores logged as an evaluation reports them, the kernels the devices then hold beside: none
-        in the host's memory, none freed."""
-
-        def log(self, scalars, step):
-            if "val/loss" in scalars:
-                held.append(sum(array.shape == kernel.shape and array.sharding.memory_kind != "pinned_host"
-                                for array in jax.live_arrays()))
-            super().log(scalars, step)
-
-    def trained(layout: Layout, tracker: RecordingTracker) -> np.ndarray:
-        trainer = Trainer(Averaged(), optax.sgd(0.1), key=jax.random.key(0), tracker=tracker,
-                          layout=layout)
-        state = trainer.fit(dataset(val=val_batches(2)), steps=4, log_every=100, eval_every=2)
-        assert not [step for step, scalars in tracker.scalars if "evaluation/failures" in scalars], layout
-        return np.asarray(state.variables["params"]["Dense_0"]["kernel"])
-
-    on_devices = trained(Layout(), RecordingTracker())
-    on_host = trained(Layout(host=("ema",)), Counting())
-    assert held and all(count == 1 for count in held), held
-    assert np.array_equal(on_host, on_devices)

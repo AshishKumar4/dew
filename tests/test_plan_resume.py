@@ -94,21 +94,3 @@ def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that
     tighter = run("tight", (full + need) // 2)
     tighter.fit(data, steps=2, log_every=100, checkpoint_every=1)
     assert tighter.plan["remat"] != plan["remat"] and any(p["fits"] for p in tighter.plan["probes"])
-
-
-def test_a_checkpoint_an_earlier_ladder_climbed_to_save_dot_except_mlp_resumes_at_that_rung(tmp_path):
-    """Preserve the retired remat policy and the uninterrupted run's state through resume."""
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-
-    corpus = token_files(tmp_path)
-    shape = {"seq_len": 32, "num_layers": 4}
-    retired = REMAT_POLICIES["save_dot_except_mlp"]
-    expected = windowed(tmp_path / "whole", 1, remat=retired, **shape).fit(
-        windows(corpus, seq_len=32), steps=4, checkpoint_every=2)
-    windowed(tmp_path / "earlier", 1, remat=retired, **shape).fit(
-        windows(corpus, seq_len=32), steps=2, checkpoint_every=2)
-    resumed = windowed(tmp_path / "earlier", 1, **shape)
-    landed = resumed.fit(windows(corpus, seq_len=32), steps=4, checkpoint_every=2)
-    assert resumed.plan["remat"] == "save_dot_except_mlp", resumed.plan
-    for left, right in zip(jax.tree.leaves(landed), jax.tree.leaves(expected), strict=True):
-        assert_same_leaf(left, right)

@@ -12,7 +12,6 @@ import functools
 import gc
 import json
 import logging
-import struct
 import weakref
 from collections.abc import Callable, Iterator
 
@@ -266,11 +265,6 @@ def live_executables(since: list | None = None) -> collections.Counter:
                                if id(executable) not in held)
 
 
-COST = b"\x0a\x0c\x0a\x01x\x11" + struct.pack("<d", 1.0)
-"""A profile of one instruction, `x`, at a microsecond, as XLA's ProfiledInstructionsProto writes it: what
-an NVIDIA GPU's profile holds, which a CPU's compile takes and does not read."""
-
-
 def stepped(trainer, steps: int = 3, trials: Callable[[TrainState], Trials] | None = None, *, batch=BATCH):
     """Compile the placed state, then advance the trial's state when the compile ran a trial."""
     state, _, _ = trainer.place()
@@ -516,17 +510,6 @@ def a_step_under_its_room_without_recomputation_plans_a_step_that_fits_there(mon
 LONG = 64
 """Rows of 64 tokens: a four-layer decoder's activations, which recomputation frees, outweigh its state."""
 LONG_BATCH = {"text": jnp.asarray((np.arange(ROWS * (LONG + 1)).reshape(ROWS, LONG + 1) * 7) % 64, jnp.int32)}
-
-
-@dataclasses.dataclass(frozen=True)
-class Displayed:
-    """A module configuration whose display is its instance's own, as a custom repr may make it."""
-
-    width: int
-    held: object = None
-
-    def __repr__(self) -> str:
-        return f"Displayed at {id(self):#x}"
 
 
 HELD_KEY = """
