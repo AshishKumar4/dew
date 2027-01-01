@@ -473,16 +473,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
             rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *hook_sides.rows(
                         prologue_arrays, prologue_axes, group_sizes, pulled_lhs.shape[0]))
                     if callable(prologue) else tokens if rows_of is None else rows_taken(tokens, rows_of))
-            dropped = None
-            if (combined.weighed(scatter, wanted, tabled) and not scatter.deferred and arrived is not None
-                    and jnp.dtype(arrived.dtype) != jnp.dtype(cotangent.dtype)):
-                # The part of a wide combine's own output's cotangent its reading narrowed away, through the
-                # matrices as the input gradient's product is, into the routes' weights' alone.
-                rest, _ = _worked(((arrived - cotangent.astype(arrived.dtype)).astype(cotangent.dtype),),
-                                  narrow[:1], compute)
-                dropped = _input_cotangents(pulled_lhs, rest, read_matrices, group_sizes, None, (), (),
-                                            compute, read_options, wide_rows=True)[0]
-            d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter, dropped)
+            d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
             d_lhs, d_prologue = ((d_operand if gather is not None else d_operand.astype(tokens.dtype), ())
                                  if prologue is None else
                                  _prologue_cotangents(prologue, pulled_lhs, prologue_arrays, prologue_axes,
