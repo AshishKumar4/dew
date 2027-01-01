@@ -49,7 +49,7 @@ from dew.nn.dense import (
 )
 from dew.nn.host_memory import fetched
 from dew.nn.kernels.hooks import NO_HOOK
-from dew.nn.precision import biased, float32_dot_general, widened
+from dew.nn.precision import biased, float32_dot_general, rounded_to, widened
 from dew.nn.protocols import ProjectionGroup
 
 from .kernels import gemm, generation
@@ -467,32 +467,25 @@ def _add_side(acc: jax.Array, other: jax.Array) -> jax.Array:
     return acc + other.astype(acc.dtype)
 
 
-def _gated_site_pulled(
-    saved, operands, cotangent, live, *,
+def _gated_projections_pulled(
+    x_flat: jax.Array | None, wd: jax.Array, wu: jax.Array, down: jax.Array, inj_raw: jax.Array | None,
+    act: jax.Array | None, up: jax.Array | None, d_read: jax.Array | None, d_injected: jax.Array | None, *,
     rows: int, width: int, hc: int, compute: jnp.dtype, precision: PrecisionLike, injects: bool,
-) -> tuple:
-    """Reverse pass of `gated_site_projections`: runs `rime.gated_read(backward)` first to obtain
-    `d_x_gated`, backprops through `up_proj`, `silu`, and injection logits, then folds
-    `d_x_down + d_x_gated` directly into `down_inject_proj` backward's `rime.gemm` epilogue."""
+    want_x: bool, want_wd: bool, want_wu: bool,
+) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None]:
+    """Shared reverse pass of a `GatedResidual` projection body (`down_inject_proj` + `silu` + `up_proj` +
+    `rime.gated_read`): folds `d_x_down + d_x_gated` into `down_inject_proj` backward's `rime.gemm` epilogue.
+    When `act`/`up` are None, recomputes them from saved `down`."""
     from .activations import logistic, silu
-    from .kernels import gated_read, norm_swiglu
+    from .kernels import gated_read
     from .kernels.hooks import Hook, Side
 
-    x_b, wd, wu = operands
-    x_flat = x_b.reshape(rows, hc * width)
-    if injects:
-        down, inj_raw, act, up = saved
-        d_read_raw, d_inj_raw_in = cotangent
-    else:
-        down, act, up = saved
-        inj_raw, d_inj_raw_in = None, None
-        (d_read_raw,) = cotangent
-    d_read = norm_swiglu._cotangent(d_read_raw)
-    d_injected = None if d_inj_raw_in is None else norm_swiglu._cotangent(d_inj_raw_in)
-    want_x, want_wd, want_wu = 0 in live, 1 in live, 2 in live
     need_down = want_x or want_wd
-
     if d_read is not None:
+        assert x_flat is not None
+        if act is None or up is None:
+            act = silu(down / hc)
+            up = gemm.gemm(act, wu, None, out_dtype=compute, precision=precision)
         d_up, d_x_gated = gated_read._pulled(up, x_flat, d_read.reshape(rows, width), hc)
         d_wu = (gemm.gemm_t(act, d_up, None, out_dtype=wu.dtype, precision=precision, derived=True)[0]
                 if want_wu else None)
@@ -519,33 +512,53 @@ def _gated_site_pulled(
             d_down_inj = jnp.concatenate([d_down, d_inj_raw], axis=-1)
         else:
             d_down_inj = d_down
-        d_wd = (gemm.gemm_t(x_flat, d_down_inj, None, out_dtype=wd.dtype,
-                            precision=precision, derived=True)[0] if want_wd else None)
+        if want_wd:
+            assert x_flat is not None
+            d_wd = gemm.gemm_t(x_flat, d_down_inj, None, out_dtype=wd.dtype,
+                               precision=precision, derived=True)[0]
+        else:
+            d_wd = None
         if want_x:
             epilogue = (Hook(_add_side, (Side(d_x_gated, ("rows", "columns")),))
                         if d_x_gated is not None else NO_HOOK)
             d_x = gemm.gemm(d_down_inj, wd, None, transpose_rhs=True, epilogue=epilogue,
-                            out_dtype=x_b.dtype, precision=precision).reshape(x_b.shape)
+                            out_dtype=compute, precision=precision)
         else:
             d_x = None
     else:
         d_x = d_wd = None
-    grads = (d_x, d_wd, d_wu)
+    return d_x, d_wd, d_wu
+
+
+def _gated_site_pulled(
+    saved, operands, cotangent, live, *,
+    rows: int, width: int, hc: int, compute: jnp.dtype, precision: PrecisionLike, injects: bool,
+) -> tuple:
+    """Reverse pass of `gated_site_projections`."""
+    from .kernels import norm_swiglu
+
+    x_b, wd, wu = operands
+    if injects:
+        down, inj_raw, act, up = saved
+        d_read_raw, d_inj_raw_in = cotangent
+    else:
+        down, act, up = saved
+        inj_raw, d_inj_raw_in = None, None
+        (d_read_raw,) = cotangent
+    d_x, d_wd, d_wu = _gated_projections_pulled(
+        x_b.reshape(rows, hc * width), wd, wu, down, inj_raw, act, up,
+        norm_swiglu._cotangent(d_read_raw),
+        None if d_inj_raw_in is None else norm_swiglu._cotangent(d_inj_raw_in),
+        rows=rows, width=width, hc=hc, compute=compute, precision=precision, injects=injects,
+        want_x=0 in live, want_wd=1 in live, want_wu=2 in live,
+    )
+    grads = (None if d_x is None else d_x.reshape(x_b.shape), d_wd, d_wu)
     return tuple(grads[i] for i in live)
 
 
-def gated_site_projections(
-    down_projs: Sequence[Dense], up_proj: Dense, normed: jax.Array, *,
-    rank: int, hc: int, injects: bool,
-) -> tuple[jax.Array, jax.Array | None] | None:
-    """Fused Qwen4-Exp gated-residual body (`down_inject_proj` + `silu` + `up_proj` + `rime.gated_read`):
-    folds `d_normed_down + d_normed_gated` directly into `down_inject_proj` backward's `rime.gemm` epilogue
-    so no separate `[tokens, hc * width]` `add_any` buffer or kernel is emitted. Returns `(read, injected)`
-    or `None` when initializing, quantized, biased, or outside a plain GEMM + Rime gated-read site."""
-    from .activations import logistic, silu
-    from .derivatives import Realization, Statement, bind
-    from .kernels import gated_read
-
+def _gated_site_plan(down_projs: Sequence[Dense], up_proj: Dense, normed: jax.Array, rank: int):
+    """Validate and prepare a `GatedResidual` projection body's shared `(compute, precision, shards,
+    x_in, kernels)` plan, or return None when ineligible."""
     if not normed.size or any(proj.use_bias for proj in (*down_projs, up_proj)):
         return None
     if not isinstance(down_plan := _concatenation(down_projs, normed), tuple):
@@ -574,11 +587,44 @@ def gated_site_projections(
     shards = mapped_shards(normed, all_kernels, all_paths, compute, precision)
     if shards is None and not launched_whole(normed, (*down_leaves.kernels, *up_leaves.kernels), ()):
         return None
-
     down_ops = prepared(normed, down_leaves)
-    x_in = down_ops.inputs[0]
     up_ops = prepared(jnp.zeros((), compute), up_leaves)
-    kernels = (*down_ops.kernels, up_ops.kernels[0])
+    return compute, precision, shards, down_ops.inputs[0], (*down_ops.kernels, up_ops.kernels[0])
+
+
+def _gated_projections_forward(
+    x_flat: jax.Array, wd: jax.Array, wu: jax.Array, *,
+    rank: int, hc: int, lead: tuple[int, ...], width: int,
+    compute: jnp.dtype, precision: PrecisionLike, injects: bool,
+) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array | None, jax.Array, jax.Array]:
+    """Shared forward body of `gated_site_projections` and `_gated_seam_local`."""
+    from .activations import logistic, silu
+    from .kernels import gated_read
+
+    down_inj = gemm.gemm(x_flat, wd, None, out_dtype=compute, precision=precision)
+    down = down_inj[:, :rank]
+    inj_raw = down_inj[:, rank:] if injects else None
+    act = silu(down / hc)
+    up = gemm.gemm(act, wu, None, out_dtype=compute, precision=precision)
+    read = gated_read._launched(up, x_flat, hc).reshape(*lead, width)
+    injected = None if inj_raw is None else (2 * logistic(inj_raw / hc)).reshape(*lead, hc)
+    return read, injected, down, inj_raw, act, up
+
+
+def gated_site_projections(
+    down_projs: Sequence[Dense], up_proj: Dense, normed: jax.Array, *,
+    rank: int, hc: int, injects: bool,
+) -> tuple[jax.Array, jax.Array | None] | None:
+    """Fused Qwen4-Exp gated-residual body (`down_inject_proj` + `silu` + `up_proj` + `rime.gated_read`):
+    folds `d_normed_down + d_normed_gated` directly into `down_inject_proj` backward's `rime.gemm` epilogue
+    so no separate `[tokens, hc * width]` `add_any` buffer or kernel is emitted. Returns `(read, injected)`
+    or `None` when initializing, quantized, biased, or outside a plain GEMM + Rime gated-read site."""
+    from .activations import logistic, silu
+    from .derivatives import Realization, Statement, bind
+
+    if (plan := _gated_site_plan(down_projs, up_proj, normed, rank)) is None:
+        return None
+    compute, precision, shards, x_in, kernels = plan
     width = x_in.shape[-1] // hc
 
     def _run_local(x_local: jax.Array, *ks: jax.Array):
@@ -601,17 +647,12 @@ def gated_site_projections(
             return read, 2 * logistic(down_inj[..., rank:] / hc)
 
         def forward(x_f: jax.Array, wd: jax.Array, wu: jax.Array):
-            x_flat = x_f.reshape(rows, hc * width)
-            down_inj = gemm.gemm(x_flat, wd, None, out_dtype=compute, precision=precision)
-            down = down_inj[:, :rank]
-            inj_raw = down_inj[:, rank:] if injects else None
-            act = silu(down / hc)
-            up = gemm.gemm(act, wu, None, out_dtype=compute, precision=precision)
-            read = gated_read._launched(up, x_flat, hc).reshape(*lead, width)
+            read, injected, down, inj_raw, act, up = _gated_projections_forward(
+                x_f.reshape(rows, hc * width), wd, wu, rank=rank, hc=hc, lead=lead, width=width,
+                compute=compute, precision=precision, injects=injects)
             if not injects:
                 return (read,), (down, act, up)
-            assert inj_raw is not None
-            injected = (2 * logistic(inj_raw / hc)).reshape(*lead, hc)
+            assert injected is not None and inj_raw is not None
             return (read, injected), (down, inj_raw, act, up)
 
         def value(x_v: jax.Array, wd: jax.Array, wu: jax.Array):
@@ -626,6 +667,262 @@ def gated_site_projections(
 
     made = _mapped(_run_local, x_in, kernels, shards)
     return (made[0], made[1]) if injects else (made[0], None)
+
+
+def _gated_seam_pulled(
+    saved, operands, cotangent, live, *,
+    rows: int, width: int, hc: int, compute: jnp.dtype, precision: PrecisionLike,
+    injects: bool, has_branch: bool, norm_spec,
+) -> tuple:
+    """Reverse pass of `gated_site_seam`: recomputes `normed` elementwise from `(summed, msq, scale)` and
+    `up` from saved `down`, runs the projection pullback folding `d_x_down + d_x_gated`, then runs
+    `rime.row_norm_bwd` folding `ds` directly (eliminating `attn_hc/add_any` and recomputed `down_proj`/
+    `row_norm_fwd`/`gated_read`)."""
+    from .derivatives import with_cotangent_arrived
+    from .kernels import norm_swiglu
+    from .sharding import summed_to
+
+    if has_branch:
+        _, b_out_b, b_inj_b, scale_b, wd, wu = operands
+        summed, msq, down = saved[:3]
+        inj_raw = saved[3] if injects else None
+        scale_idx, wd_idx, wu_idx = 3, 4, 5
+        want_norm = any(i in live for i in (0, 1, 2, 3))
+    else:
+        summed, scale_b, wd, wu = operands
+        b_out_b = b_inj_b = None
+        msq, down = saved[:2]
+        inj_raw = saved[2] if injects else None
+        scale_idx, wd_idx, wu_idx = 1, 2, 3
+        want_norm = any(i in live for i in (0, 1))
+    ds = norm_swiglu._cotangent(cotangent[0])
+    d_read = norm_swiglu._cotangent(cotangent[1])
+    d_injected = norm_swiglu._cotangent(cotangent[2]) if injects else None
+    want_wd, want_wu = wd_idx in live, wu_idx in live
+
+    if d_read is not None or d_injected is not None:
+        # Gate recomputed normed/up on cotangent arrival so XLA does not CSE backward up with forward up.
+        (d_read, d_injected), (summed, msq, scale_b, down, wu) = with_cotangent_arrived(
+            (d_read, d_injected), (summed, msq, scale_b, down, wu))
+        if d_read is not None or want_wd:
+            inv = jax.lax.rsqrt(msq.astype(jnp.float32)).reshape(rows, hc, 1)
+            wf = (scale_b.astype(jnp.float32) + jnp.float32(1.0) if norm_spec.offset
+                  else scale_b.astype(jnp.float32)).reshape(1, hc, width)
+            x_flat = (summed.reshape(rows, hc, width).astype(jnp.float32) * inv * wf).astype(
+                compute).reshape(rows, hc * width)
+        else:
+            x_flat = None
+        d_x_flat, d_wd, d_wu = _gated_projections_pulled(
+            x_flat, wd, wu, down, inj_raw, None, None, d_read, d_injected,
+            rows=rows, width=width, hc=hc, compute=compute, precision=precision, injects=injects,
+            want_x=want_norm, want_wd=want_wd, want_wu=want_wu,
+        )
+        d_normed = None if d_x_flat is None else d_x_flat.reshape(summed.shape)
+    else:
+        d_normed = None
+        d_wd = jnp.zeros_like(wd) if want_wd else None
+        d_wu = jnp.zeros_like(wu) if want_wu else None
+
+    if want_norm:
+        if d_normed is None and ds is None:
+            d_stream = jnp.zeros_like(summed)
+            d_scale = jnp.zeros_like(scale_b)
+            d_b_inj = jnp.zeros_like(b_inj_b) if b_inj_b is not None else None
+            d_b_out = jnp.zeros_like(b_out_b) if b_out_b is not None else None
+        else:
+            d_stream, _, d_scale, d_b_inj = norm_swiglu._rms_backward_call(
+                summed, scale_b, None, msq, d_normed, ds, norm_spec, branch=b_out_b)
+            if has_branch:
+                assert b_inj_b is not None
+                d_b_out = jnp.sum(
+                    d_stream.astype(jnp.float32) * b_inj_b.astype(jnp.float32)[..., None], axis=-2)
+            else:
+                d_b_out = None
+    else:
+        d_stream = d_scale = d_b_out = d_b_inj = None
+
+    raw_grads = ((d_stream, d_b_out, d_b_inj, d_scale, d_wd, d_wu) if has_branch
+                 else (d_stream, d_scale, d_wd, d_wu))
+    out = []
+    for index in live:
+        grad, operand = raw_grads[index], operands[index]
+        assert grad is not None
+        if index <= scale_idx:
+            grad = summed_to(grad, operand).astype(jax.typeof(operand).dtype)
+        out.append(grad)
+    return tuple(out)
+
+
+def _seam_sharding_compatible(split: jax.sharding.PartitionSpec, scale: jax.Array,
+                              b_out: jax.Array | None, b_inj: jax.Array | None) -> bool:
+    """Whether `scale` is replicated and any `branch` matches `split`'s leading shardings."""
+    scale_sh = explicit_placement(jax.typeof(scale))
+    if scale_sh is not None and any(axis is not None for axis in scale_sh.spec.partitions):
+        return False
+    lead = spec_partitions(split, 3)[:2]
+    for operand in (b_out, b_inj):
+        if operand is None:
+            continue
+        operand_sh = explicit_placement(jax.typeof(operand))
+        if operand_sh is not None and spec_partitions(operand_sh.spec, operand.ndim) != (*lead, None):
+            return False
+    return True
+
+
+def _gated_seam_local(
+    s_local: jax.Array, *rest: jax.Array,
+    rank: int, hc: int, width: int, injects: bool, has_branch: bool,
+    compute: jnp.dtype, precision: PrecisionLike, epsilon: float,
+    scale_offset: bool, fp32_statistics: bool,
+):
+    """Per-shard single-`bind` `GatedResidual` body (`gated_site_seam`)."""
+    from .activations import logistic, silu
+    from .derivatives import Realization, Statement, bind
+    from .hyper_connections import gated_write
+    from .kernels import norm_swiglu
+    from .norms import _xla_rms_normalized
+
+    if has_branch:
+        b_out_l, b_inj_l, scale_l, *ks = rest
+    else:
+        b_out_l = b_inj_l = None
+        scale_l, *ks = rest
+    down_ks, w_up = ks[:-1], ks[-1]
+    w_down = down_ks[0] if len(down_ks) == 1 else jnp.concatenate(down_ks, axis=-1)
+    lead = s_local.shape[:-2]
+    rows = math.prod(lead)
+    norm_spec = norm_swiglu._norm(epsilon, compute, scale_offset, after_cast=False, scale=scale_l)
+
+    def meaning(*args: jax.Array):
+        if has_branch:
+            s_m, bo_m, bi_m, sc_m, wd_m, wu_m = args
+            stream = gated_write(s_m, bi_m, bo_m)
+        else:
+            s_m, sc_m, wd_m, wu_m = args
+            stream = s_m
+        normed_g = _xla_rms_normalized(stream, sc_m, epsilon, compute, scale_offset,
+                                       scale_after_cast=False, fp32_statistics=fp32_statistics,
+                                       activation=None, weight_first=False)
+        x_m = normed_g.reshape(*lead, hc * width)
+        down_inj = float32_dot_general(
+            x_m, wd_m, (((x_m.ndim - 1,), (0,)), ((), ())), precision=precision).astype(compute)
+        down = down_inj[..., :rank]
+        up = float32_dot_general(
+            silu(down / hc), wu_m, (((down.ndim - 1,), (0,)), ((), ())),
+            precision=precision).astype(compute)
+        read = jnp.mean(logistic(up).reshape(*lead, hc, width) * normed_g, axis=-2)
+        if not injects:
+            return stream, read
+        return stream, read, 2 * logistic(down_inj[..., rank:] / hc)
+
+    def forward(*args: jax.Array):
+        if has_branch:
+            s_f, bo_f, bi_f, sc_f, wd_f, wu_f = args
+        else:
+            s_f, sc_f, wd_f, wu_f = args
+            bo_f = bi_f = None
+        (summed, normed_g), msq = norm_swiglu._rms_with_mean_square(
+            s_f, bo_f, sc_f, None, norm_spec, inject=bi_f)
+        read, injected, down, inj_raw, _, _ = _gated_projections_forward(
+            normed_g.reshape(rows, hc * width), wd_f, wu_f, rank=rank, hc=hc, lead=lead, width=width,
+            compute=compute, precision=precision, injects=injects)
+        saved = ((summed, msq, down, inj_raw) if injects else (summed, msq, down)) if has_branch else (
+            (msq, down, inj_raw) if injects else (msq, down))
+        if not injects:
+            return (summed, read), saved
+        assert injected is not None
+        return (summed, read, injected), saved
+
+    def value(*args: jax.Array):
+        return forward(*args)[0]
+
+    pulled = functools.partial(
+        _gated_seam_pulled, rows=rows, width=width, hc=hc, compute=compute, precision=precision,
+        injects=injects, has_branch=has_branch, norm_spec=norm_spec)
+    bound = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=meaning),
+                 Realization(value, launch=True, forward=forward, pulled=pulled,
+                             zero_cotangents=True, primal=value))
+    if has_branch:
+        assert b_out_l is not None and b_inj_l is not None
+        return bound(s_local, b_out_l, b_inj_l, scale_l, w_down, w_up)
+    return bound(s_local, scale_l, w_down, w_up)
+
+
+def gated_site_seam(
+    hc_norm, down_projs: Sequence[Dense], up_proj: Dense, streams: jax.Array, branch, *,
+    rank: int, hc: int, injects: bool, axes=None,
+) -> tuple[jax.Array, jax.Array, jax.Array | None] | None:
+    """Single-`bind` fused `GatedResidual` (`RMSNorm.seam` + `down_inject_proj` + `silu` + `up_proj` +
+    `rime.gated_read`): keeps `row_norm_fwd`, `down_proj`, and `gated_read` single-pass, saves only
+    `(msq, down[, inj_raw])` (plus `summed` when `branch` is given), recomputes elementwise `normed` and
+    `up` in backward, and folds `ds` straight into `rime.row_norm_bwd` (zero `nn.remat`, zero
+    `attn_hc/add_any`). Returns `(summed, read, injected)` or `None` when ineligible."""
+    from .kernels import norm_swiglu
+
+    if (observed(hc_norm) or intercepting(hc_norm) or hc_norm.scale_after_cast
+            or hc_norm.activation is not None or not hc_norm.with_scale or not hc_norm.fp32_statistics):
+        return None
+    batch, length, _, width = streams.shape
+    scale = hc_norm.weight(hc * width)
+    if scale is None:
+        return None
+    scale_g = scale.reshape(hc, width)
+    epsilon = hc_norm.epsilon
+    if epsilon is None or norm_swiglu.is_dynamic_epsilon(epsilon):
+        return None
+    norm_dtype = (hc_norm.dtype if hc_norm.dtype is not None
+                  else scale.dtype if hc_norm.weight_dtype_reads else streams.dtype)
+    b_out = b_inj = None
+    if branch is not None:
+        b_out, b_inj = branch.output, branch.injection
+        if jnp.result_type(streams, b_out) != streams.dtype:
+            b_out = b_out.astype(streams.dtype)
+        if jnp.result_type(streams, b_inj) != streams.dtype:
+            b_inj = rounded_to(b_inj, streams.dtype).astype(streams.dtype)
+    seam_axes = None if axes is None else (*axes, None)
+    if norm_swiglu.rms_kernel(
+            hc_norm.implementation, streams, scale_g, norm_dtype, hc_norm.fp32_statistics,
+            branch=b_out, inject=b_inj, axes=seam_axes, weight_offset=hc_norm.scale_offset,
+            after_cast=False, weight_first=False, epsilon=epsilon,
+            stream_out=branch is None) != 'rime':
+        return None
+    flat_probe = streams.reshape(batch, length, hc * width)
+    if jnp.dtype(norm_dtype) != flat_probe.dtype:
+        return None
+    if (plan := _gated_site_plan(down_projs, up_proj, flat_probe, rank)) is None:
+        return None
+    compute, precision, shards, _, kernels = plan
+    has_branch = b_out is not None
+    if shards is not None and not _seam_sharding_compatible(shards[0], scale_g, b_out, b_inj):
+        return None
+
+    run_local = functools.partial(
+        _gated_seam_local, rank=rank, hc=hc, width=width, injects=injects, has_branch=has_branch,
+        compute=compute, precision=precision, epsilon=float(epsilon),
+        scale_offset=hc_norm.scale_offset, fp32_statistics=hc_norm.fp32_statistics)
+    if shards is None:
+        if has_branch:
+            assert b_out is not None and b_inj is not None
+            made = run_local(streams, b_out, b_inj, scale_g, *kernels)
+        else:
+            made = run_local(streams, scale_g, *kernels)
+    else:
+        split, gathered = shards
+        lead_parts = spec_partitions(split, 3)[:2]
+        stream_spec = split.update(partitions=(*lead_parts, None, None))
+        inj_spec = split.update(partitions=(*lead_parts, None))
+        out_specs = (stream_spec, split, inj_spec) if injects else (stream_spec, split)
+        if has_branch:
+            assert b_out is not None and b_inj is not None
+            operands = (streams, b_out, b_inj, scale_g, *kernels)
+            scale_idx, k_shift = 3, 3
+        else:
+            operands = (streams, scale_g, *kernels)
+            scale_idx, k_shift = 1, 1
+        shifted_gathered = {idx + k_shift: g_spec for idx, g_spec in gathered.items()}
+        made = on_shards(run_local, split, operands, whole=(scale_idx,), out_specs=out_specs,
+                         gathered=shifted_gathered)
+    return (made[0], made[1], made[2]) if injects else (made[0], made[1], None)
 
 
 def _mapped[R](product: Callable[..., R], inputs: jax.Array, kernels: tuple,

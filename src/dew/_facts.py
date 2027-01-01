@@ -90,7 +90,7 @@ def _stated_deps() -> tuple[type, type, type]:
 
 
 def _plain(members: tuple) -> bool:
-    return not members or all(map(_PLAIN.__contains__, map(type, members)))
+    return all(type(member) in _PLAIN for member in members)
 
 
 _LAST_STATED_RULES: tuple[tuple, tuple] | None = None
@@ -155,13 +155,18 @@ def stated(value) -> Hashable:
         kind = type(value)
         # A plain value, Enum, and a tuple of them state themselves wherever they sit, never a place among
         # parts (`Again`): a question a restart asks again holds them as its arguments (a module's path).
-        if kind in _PLAIN or (kind is tuple and _plain(value)) or isinstance(value, enum.Enum):
+        if kind in _PLAIN:
             return value
-        if kind is not tuple and kind is not list and kind is not dict:
+        if kind is tuple:
+            if _plain(value):
+                return value
+        elif kind is not list and kind is not dict:
+            if isinstance(value, enum.Enum):
+                return value
+            if kind is gpu_target:
+                return value._rime_handle
             if isinstance(value, jax_array):
                 return same_cls(value)
-            if isinstance(value, gpu_target):
-                return value._rime_handle
             if (kind is not set and kind is not frozenset and kind is not MappingProxyType
                     and not isinstance(value, Mapping | list | tuple | set | frozenset)
                     and (not dataclasses.is_dataclass(value) or isinstance(value, type))):

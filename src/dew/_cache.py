@@ -724,11 +724,14 @@ class IdentityCache[K, V]:
             self._entries.pop(key, None)
 
     def get_or_set(self, owner: K, compute: Callable[[], V]) -> V:
+        return self.get_or_call(owner, lambda _: compute())
+
+    def get_or_call(self, owner: K, compute: Callable[[K], V]) -> V:
         key = id(owner)
         held = self._entries.get(key)
         if held is not None and held[0]() is owner:
             return held[1]
-        value = compute()
+        value = compute(owner)
         self._entries[key] = (weakref.ref(owner, lambda dead, k=key: self._evict(k, dead)), value)
         return value
 
@@ -742,7 +745,7 @@ def cached_hash[T](cls: type[T]) -> type[T]:
     cache: IdentityCache[T, int] = IdentityCache()
 
     def hashed(self: T) -> int:
-        return cache.get_or_set(self, lambda: orig_hash(self))
+        return cache.get_or_call(self, orig_hash)
 
     dunder = "__hash__"
     setattr(cls, dunder, hashed)

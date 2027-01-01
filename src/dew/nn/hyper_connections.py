@@ -73,7 +73,13 @@ from flax.typing import Dtype, PrecisionLike
 from dew.nn.activations import logistic, silu
 from dew.nn.dense import Dense
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.joined import concatenated_dense, concatenates, gated_site_projections, mapped_with
+from dew.nn.joined import (
+    concatenated_dense,
+    concatenates,
+    gated_site_projections,
+    gated_site_seam,
+    mapped_with,
+)
 from dew.nn.protocols import ProjectionGroup
 
 from .flops import projection_flops
@@ -596,28 +602,40 @@ class GatedResidual(nn.Module):
     def parameter_flops(self, lengths) -> float:
         return self.model_flops(lengths)
 
+    def _site_modules(self, streams, hc: int, width: int):
+        dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
+                                  dot_general=float32_dot_general)
+        hc_norm = RMSNorm(epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=streams.dtype,
+                          name='hc_norm')
+        up_proj = dense(hc * width, name='input_mix_weight_up')
+        rank = self.projections()['input_mix_weight_down'][1]
+        if self.injects and self.has_variable('params', 'down_inject_proj'):
+            group = self._down_group()
+            down_projs: tuple[Dense, ...] = (dense(sum(group.widths), name=group.packed),)
+        else:
+            down_proj = dense(rank, name='input_mix_weight_down')
+            inject_proj = dense(hc, name='block_inject_weight') if self.injects else None
+            down_projs = (down_proj,) if inject_proj is None else (down_proj, inject_proj)
+        return hc_norm, down_projs, up_proj, rank
+
+    @nn.compact
+    def _fused_seam_site(self, streams, branch: Injected | None) -> GatedRead | None:
+        _, _, hc, width = streams.shape
+        hc_norm, down_projs, up_proj, rank = self._site_modules(streams, hc, width)
+        fused = gated_site_seam(hc_norm, down_projs, up_proj, streams, branch,
+                                rank=rank, hc=hc, injects=self.injects, axes=RESIDUAL)
+        if fused is None:
+            return None
+        summed, read, injected = fused
+        return GatedRead(read, injected, summed)
+
     @nn.compact
     def _apply_site(self, streams, branch: Injected | None, rime_read: bool) -> GatedRead:
         from dew.nn.kernels import gated_read
 
         batch, length, hc, width = streams.shape
-        dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
-                                  dot_general=float32_dot_general)
-        summed, normed = RMSNorm(epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=streams.dtype,
-                                 name='hc_norm').seam(streams.reshape(batch, length, hc * width), branch,
-                                                      axes=RESIDUAL)
-        up_proj = dense(hc * width, name='input_mix_weight_up')
-        rank = self.projections()['input_mix_weight_down'][1]
-        # Down and injection read the same stream rows regardless of whether a row
-        # launch or the up projection consumes the gate below.
-        if self.injects and self.has_variable('params', 'down_inject_proj'):
-            group = self._down_group()
-            packed_down = dense(sum(group.widths), name=group.packed)
-            down_projs: tuple[Dense, ...] = (packed_down,)
-        else:
-            down_proj = dense(rank, name='input_mix_weight_down')
-            inject_proj = dense(hc, name='block_inject_weight') if self.injects else None
-            down_projs = (down_proj,) if inject_proj is None else (down_proj, inject_proj)
+        hc_norm, down_projs, up_proj, rank = self._site_modules(streams, hc, width)
+        summed, normed = hc_norm.seam(streams.reshape(batch, length, hc * width), branch, axes=RESIDUAL)
 
         if rime_read and (fused := gated_site_projections(
                 down_projs, up_proj, normed, rank=rank, hc=hc, injects=self.injects)) is not None:
@@ -672,6 +690,9 @@ class GatedResidual(nn.Module):
         # site during backward instead of pinning 2 * H * D activations across every layer.
         if (not self.is_initializing() and rime_read and hc * width > rank * 4
                 and up_bytes > norm_swiglu.streaming_working_bytes()):
+            if (fused := self._fused_seam_site(streams, branch)) is not None:
+                return fused
+
             def run(module: GatedResidual, streams_in, branch_in) -> GatedRead:
                 return module._apply_site(streams_in, branch_in, rime_read=True)
 

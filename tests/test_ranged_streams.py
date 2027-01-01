@@ -8,6 +8,7 @@ layers, DSpark's targets, V4's prediction depths, a learned head and Single-Pass
 fixture's whole-stack decoder is the reference arm, check 1 against it in float64.
 """
 
+import contextlib
 import dataclasses
 import math
 from pathlib import Path
@@ -392,6 +393,143 @@ def _check_plain_seam_and_deferred_write_on_sm103(site, variables, streams, mesh
         if any(f"layers_{i}._write/" in op for i in (1, 2, 3))
     ]
     assert not deferred_leaks, deferred_leaks
+    _check_gated_site_seam_on_sm103(site, variables, mesh, whole, split)
+
+
+def _check_gated_site_seam_on_sm103(site, variables, mesh, whole, split):
+    """Above `streaming_working_bytes()`, `GatedResidual` fuses `RMSNorm.seam` and projections into
+    one `bind` (`gated_site_seam`): single-pass `row_norm_fwd` and `down_proj`, zero `add_any`,
+    non-CSE'd recomputed `up` (bounded peak temporaries), Explicit `data=2` sharding, and Check 1
+    first/second-order derivative parity."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from kernel_compile import _device, compiling_for
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.norms import Injected
+    from dew.nn.sharding import placing
+    from dew.telemetry import hlo
+
+    wide_rows = 16384
+    big_streams = jax.ShapeDtypeStruct((1, wide_rows, 4, 2048), jnp.bfloat16, sharding=split)
+    big_out = jax.ShapeDtypeStruct((1, wide_rows, 2048), jnp.bfloat16, sharding=split)
+    big_inj = jax.ShapeDtypeStruct((1, wide_rows, 4), jnp.bfloat16, sharding=split)
+
+    for has_branch in (False, True):
+        def run_big(params, x, bo, bi, *, with_branch=has_branch):
+            br = Injected(bo, bi) if with_branch else None
+            values, pull = jax.vjp(lambda p, s, b: site.apply(p, s, b), params, x, br)
+            return values, pull(jax.tree.map(jnp.ones_like, values))
+
+        with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+              compiling_for("sm103", mesh),
+              generation.chosen(rms_norm="rime", gated_read="rime", grouped_matmul="rime")):
+            low = jax.jit(run_big).lower(variables, big_streams, big_out, big_inj)
+        calls = kernel_calls(low)
+        assert sum(call.name == "row_norm_fwd" for call in calls) == 1, calls
+        down_calls = [shape for call in calls if call.name == "gemm"
+                      for shape, _ in call.signature[1] if shape == (wide_rows, 260)]
+        assert len(down_calls) == 1, down_calls
+        exe = low.compile()
+        mod = hlo.walked_module(exe)
+        assert mod is not None
+        adds = [
+            ins.name for ins in hlo.instructions(mod)
+            if ins.entry and ins.opcode == "fusion"
+            and tuple(ins.proto.shape.dimensions) in ((wide_rows, 8192), (1, wide_rows, 4, 2048))
+            and "add_any" in (ins.proto.metadata.op_name or "")
+        ]
+        assert not adds, adds
+        # Backward recomputes `up_proj` rather than CSE-ing with forward `up` across layers.
+        entry = {ins.name: ins for ins in hlo.instructions(mod) if ins.entry}
+        up_launches = [
+            ins.name for ins in entry.values()
+            if ins.custom_call_target in ("__cublas$lt$matmul", "__rime$kernel")
+            and any(tuple(entry[op].proto.shape.dimensions) == (wide_rows, 256) for op in ins.operands)
+            and any(tuple(sh.dimensions) == (wide_rows, 8192)
+                    for sh in (ins.proto.shape.tuple_shapes or (ins.proto.shape,)))
+        ]
+        assert len(up_launches) == 2, up_launches
+
+    split_mesh = _device("sm103", (("data", 2),))
+    s_whole = NamedSharding(split_mesh, PartitionSpec())
+    s_split = NamedSharding(split_mesh, PartitionSpec("data"))
+    s_vars = jax.tree.map(lambda leaf: leaf.update(sharding=s_whole), variables)
+    s_x = jax.ShapeDtypeStruct((2, 8192, 4, 2048), jnp.bfloat16, sharding=s_split)
+    s_bo = jax.ShapeDtypeStruct((2, 8192, 2048), jnp.bfloat16, sharding=s_split)
+    s_bi = jax.ShapeDtypeStruct((2, 8192, 4), jnp.bfloat16, sharding=s_split)
+
+    def run_split(params, x, bo, bi):
+        values, pull = jax.vjp(lambda p, s, o, i: site.apply(p, s, Injected(o, i)), params, x, bo, bi)
+        return values, pull(jax.tree.map(jnp.ones_like, values))
+
+    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+          compiling_for("sm103", split_mesh),
+          generation.chosen(rms_norm="rime", gated_read="rime", grouped_matmul="rime")):
+        s_low = jax.jit(run_split).lower(s_vars, s_x, s_bo, s_bi)
+    s_calls = kernel_calls(s_low)
+    assert sum(call.name == "row_norm_fwd" for call in s_calls) == 1, s_calls
+    assert sum(shape == (8192, 260) for call in s_calls if call.name == "gemm"
+               for shape, _ in call.signature[1]) == 1, s_calls
+    _check_gated_site_seam_numerics()
+
+
+def _check_gated_site_seam_numerics():
+    """Check 1 parity of `gated_site_seam` across primal, VJP, JVP, and `jvp(vjp)` for all
+    `(injects, has_branch)` arms against portable XLA and float64 truth."""
+    from dew._rime.composites import common as rime_common
+    from dew.nn.norms import Injected
+
+    small_l2 = generation.gpu_target("sm103").replace(l2_bytes=4096)
+    tiny_spec = HyperConnections(head="gated", hc_mult=4, hc_lowrank=8)
+    for injects, has_branch in ((True, False), (True, True), (False, True)):
+        tiny_site = GatedResidual(tiny_spec, 32, injects=injects, dtype=jnp.bfloat16)
+        truth_site = GatedResidual(tiny_spec, 32, injects=injects, dtype=jnp.float64)
+
+        def draw_tiny(seed: int, *, _site=tiny_site):
+            rng = np.random.default_rng(seed + 101)
+            x = jnp.asarray(rng.normal(0.0, 0.5, (2, 16, 4, 32)), jnp.bfloat16)
+            bo = jnp.asarray(rng.normal(0.0, 0.5, (2, 16, 32)), jnp.bfloat16)
+            bi = jnp.asarray(rng.normal(0.0, 0.5, (2, 16, 4)), jnp.bfloat16)
+            v = nn.unbox(jax.jit(_site.init)(jax.random.key(seed + 7), x))
+            return v, x, bo, bi
+
+        def eval_site(mdl, *, use_rime: bool, widen: bool = False, _has_branch=has_branch):
+            def run(v, x, bo, bi):
+                if widen:
+                    v = jax.tree.map(lambda a: a.astype(jnp.float64), v)
+                    x, bo, bi = x.astype(jnp.float64), bo.astype(jnp.float64), bi.astype(jnp.float64)
+
+                def scalar(p, s, o, i):
+                    res = mdl.apply(p, s, Injected(o, i) if _has_branch else None)
+                    assert isinstance(res, GatedRead)
+                    total = jnp.mean(jnp.sin(res.read.astype(jnp.float64 if widen else jnp.float32)))
+                    total = total + 0.5 * jnp.mean(
+                        jnp.cos(res.streams.astype(jnp.float64 if widen else jnp.float32)))
+                    if res.injection is not None:
+                        total = total + 0.25 * jnp.mean(
+                            res.injection.astype(jnp.float64 if widen else jnp.float32))
+                    return total
+
+                ctx = ((rime_common.meaning(), generation.assumed(small_l2),
+                        generation.chosen(rms_norm="rime", gated_read="rime", grouped_matmul="rime"))
+                       if use_rime else (generation.chosen(rms_norm="xla", gated_read="xla"),))
+                with contextlib.ExitStack() as stack:
+                    for cm in ctx:
+                        stack.enter_context(cm)
+                    val, grads = jax.value_and_grad(scalar, argnums=(0, 1, 2, 3))(v, x, bo, bi)
+                    tangents = jax.tree.map(lambda a: jnp.full_like(a, 0.1), (v, x, bo, bi))
+                    _, dval = jax.jvp(scalar, (v, x, bo, bi), tangents)
+                    _, hvp = jax.jvp(lambda *a: jax.grad(scalar, argnums=(0, 1, 2, 3))(*a),
+                                     (v, x, bo, bi), tangents)
+                    return val, grads, dval, hvp
+
+            return jax.jit(run)
+
+        assert_as_exact(
+            eval_site(tiny_site, use_rime=True), dew_path(eval_site(tiny_site, use_rime=False)),
+            draw_tiny, f"gated_site_seam injects={injects} branch={has_branch}",
+            seeds=SPANNING_SEEDS, truth_fn=eval_site(truth_site, use_rime=False, widen=True))
 
 
 @pytest.mark.parametrize("kind", ["direct", "dense", "train", "weights", "master", "experts", "one tile",

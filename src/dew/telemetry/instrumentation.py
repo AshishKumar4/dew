@@ -1067,16 +1067,20 @@ def _matmul_flops(instruction: _Instruction, shapes: Mapping[str, tuple[int, ...
     return 0.0
 
 
+@functools.lru_cache(maxsize=512)
+def _gemm_contracting(config: str) -> tuple[int, ...]:
+    """Cached `lhs_contracting_dimensions` parsed from a cuBLAS `GemmBackendConfig` JSON string."""
+    numbers = json.loads(config or '{}').get('gemm_backend_config', {}).get('dot_dimension_numbers', {})
+    return tuple(int(axis) for axis in numbers.get('lhs_contracting_dimensions', ()))
+
+
 def _library_flops(call: _Call, instruction: _Instruction,
                    shapes: Mapping[str, tuple[int, ...]]) -> float | None:
     """A GEMM library call's multiply-add work, a cuBLAS GEMM's, a cuDNN convolution's or a grouped GEMM's;
     None for any other call, and where the module states too little to size it."""
     if call.kind == 'gemm':
         # cuBLAS's call states its dot's dimension numbers in its JSON config (`xla.gpu.GemmBackendConfig`).
-        numbers = json.loads(instruction.config or '{}').get('gemm_backend_config', {}).get(
-            'dot_dimension_numbers', {})
-        return _dot_flops(instruction, shapes,
-                          tuple(int(axis) for axis in numbers.get('lhs_contracting_dimensions', ())))
+        return _dot_flops(instruction, shapes, _gemm_contracting(instruction.config or ''))
     if call.kind == 'convolution':
         return _cudnn_convolution_flops(call.direction, instruction, shapes)
     return None

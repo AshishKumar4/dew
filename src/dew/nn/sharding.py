@@ -2103,18 +2103,27 @@ def declared(init: Initializer, axes: LogicalAxes | None, dispatch: str | None =
     return drawn
 
 
+def _is_partitioned(leaf) -> bool:
+    kind = type(leaf)
+    if kind in (nn.Partitioned, ExpertBox):
+        return True
+    if kind in (dict, jax.ShapeDtypeStruct, tuple, list):
+        return False
+    return isinstance(leaf, nn.Partitioned)
+
+
 def boxed_axes(tree) -> dict[Suffix, LogicalAxes]:
     """The axes each parameter carries in the box its module drew it in (`nn.with_logical_partitioning`),
     by its full path, collection first: where a run's table is read off its objective's draw
     (`Objective.parameter_axes`) and a tree given to `Layout` names its own; `nn.unbox` drops them."""
-    boxes = jax.tree_util.tree_leaves_with_path(tree, is_leaf=lambda leaf: isinstance(leaf, nn.Partitioned))
-    return {parameter_path(path): tuple(box.names) for path, box in boxes if isinstance(box, nn.Partitioned)}
+    boxes = jax.tree_util.tree_leaves_with_path(tree, is_leaf=_is_partitioned)
+    return {parameter_path(path): tuple(box.names) for path, box in boxes if _is_partitioned(box)}
 
 
 def boxed_dispatches(tree) -> dict[Suffix, str]:
     """The dispatch each expert bank's box names (`ExpertBox`), by its full path, collection first: the
     table `boxed_axes` reads beside, off the same draw."""
-    boxes = jax.tree_util.tree_leaves_with_path(tree, is_leaf=lambda leaf: isinstance(leaf, nn.Partitioned))
+    boxes = jax.tree_util.tree_leaves_with_path(tree, is_leaf=_is_partitioned)
     return {parameter_path(path): box.dispatch for path, box in boxes if isinstance(box, ExpertBox)}
 
 

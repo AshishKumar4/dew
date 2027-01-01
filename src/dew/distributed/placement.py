@@ -1117,6 +1117,12 @@ def allocated_bytes(tree) -> int:
     return allocation(tree)[0]
 
 
+_FIXED_DTYPES = frozenset((
+    np.dtype(jax.numpy.bfloat16), np.dtype(np.float32), np.dtype(np.float16),
+    np.dtype(np.int32), np.dtype(np.uint32), np.dtype(np.bool_),
+))
+
+
 def placed_shapes[TreeT](tree: TreeT, placement: Placement[TreeT], *, weak: bool = False) -> TreeT:
     """`tree`'s arrays as their shapes, each carrying where `placement` puts it: what a
     lowering, a restore and `Layout.validate` read of a state not yet placed. Each in the dtype a
@@ -1124,9 +1130,23 @@ def placed_shapes[TreeT](tree: TreeT, placement: Placement[TreeT], *, weak: bool
     placed from them is; weakly typed where `weak` and the leaf is (`weak_typed`): a host step's pass over
     the shapes of the arrays its calls take, which keys its programs as those calls do
     (`dew.training.execution`, `OuterProgram.abstract_of`)."""
-    return jax.tree.map(lambda leaf, sharding: jax.ShapeDtypeStruct(
-        np.shape(leaf), jax.dtypes.canonicalize_dtype(leaf.dtype, allow_extended_dtype=True),
-        sharding=sharding, weak_type=weak and weak_typed(leaf)), tree, placement)
+    def _placed_leaf(leaf, sharding):
+        kind = type(leaf)
+        if kind is jax.ShapeDtypeStruct:
+            dt = leaf.dtype
+            canon = dt if dt in _FIXED_DTYPES else jax.dtypes.canonicalize_dtype(
+                dt, allow_extended_dtype=True)
+            is_weak = weak and leaf.weak_type
+            if (canon == dt and leaf.sharding == sharding and leaf.weak_type == is_weak
+                    and leaf.format.layout is None):
+                return leaf
+            return jax.ShapeDtypeStruct(leaf.shape, canon, sharding=sharding, weak_type=is_weak)
+        dt = leaf.dtype
+        canon = dt if dt in _FIXED_DTYPES else jax.dtypes.canonicalize_dtype(dt, allow_extended_dtype=True)
+        shape = leaf.shape if isinstance(leaf, jax.Array | np.ndarray) else np.shape(leaf)
+        return jax.ShapeDtypeStruct(shape, canon, sharding=sharding, weak_type=weak and weak_typed(leaf))
+
+    return jax.tree.map(_placed_leaf, tree, placement)
 
 
 def weak_typed(leaf: jax.typing.ArrayLike | jax.ShapeDtypeStruct) -> bool:

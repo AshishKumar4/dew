@@ -540,6 +540,16 @@ def shapes_of(tree):
         return leaf.sharding if layout is None else Format(layout, leaf.sharding)
 
     def shaped(leaf):
+        kind = type(leaf)
+        if kind is jax.ShapeDtypeStruct and leaf.format.layout is None:
+            return leaf
+        if kind is ArrayImpl:
+            if not leaf.committed:
+                return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=None,
+                                            weak_type=leaf.aval.weak_type)
+            layout = _stated_layout(leaf.format.layout, leaf.sharding, leaf.shape, leaf.dtype)
+            return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placed(leaf, layout),
+                                        weak_type=leaf.aval.weak_type)
         if isinstance(leaf, jax_core.AbstractToken):
             return leaf
         if not isinstance(leaf, jax.Array):
@@ -547,12 +557,8 @@ def shapes_of(tree):
             return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placed(leaf, layout),
                                         weak_type=leaf.weak_type)
         if not leaf.committed:
-            # Its abstract value's weak type: a key array states none of its own.
             return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=None, weak_type=leaf.aval.weak_type)
-        # A typed key array states no layout (`_signature`).
-        layout = (_stated_layout(leaf.format.layout, leaf.sharding, leaf.shape, leaf.dtype)
-                  if isinstance(leaf, ArrayImpl) else None)
-        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placed(leaf, layout),
+        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding,
                                     weak_type=leaf.aval.weak_type)
 
     return jax.tree.map(shaped, tree)
