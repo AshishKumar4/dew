@@ -175,15 +175,23 @@ def code_units(code: types.CodeType, root: str) -> list[str]:
     the module it reads by name (`globals_read`). A test file is its code whole, and a module's or a class's body
     its top level, which hold every name they read."""
     unit = code_unit(code, root)
-    if unit.endswith(WHOLE) or not code.co_flags & OPTIMIZED:
+    if unit.endswith(WHOLE):
         return [unit]
     path = unit.partition(CODE)[0]
+    if not code.co_flags & OPTIMIZED:
+        # A top level reading its own namespace by a name no instruction gives (`globals()`, `vars()`) reads
+        # every name it binds.
+        dynamic = any(each.opname in GLOBAL_LOADS and each.argval in DYNAMIC for each in dis.get_instructions(code))
+        return [unit, f"{path}{CODE}{BOUND}"] if dynamic else [unit]
     return [unit, *(f"{path}{CODE}{BIND}{name}" for name in globals_read(code))]
 
 
-CLASS_MAKERS = frozenset({dataclasses.__file__, inspect.get_annotations.__code__})
-"""The code that reads a module's namespace whole as a class of it is made: the standard library's dataclasses
-(the globals of the methods it makes, an annotation given as text, `_is_type`) and `inspect.get_annotations`."""
+def _making_a_dataclass(reader: types.FrameType) -> bool:
+    """Whether frame `reader` is the standard library's dataclasses making a class (the globals of the methods it
+    makes, an annotation given as text, `_is_type`), or `inspect.get_annotations` called by it: a read of a module's
+    namespace whole whose names are those of the class's annotations."""
+    caller = reader.f_back if reader.f_code is inspect.get_annotations.__code__ else reader
+    return caller is not None and caller.f_code.co_filename == dataclasses.__file__
 _WATCHING: dict[type, tuple[str, Callable[[str], None]]] = {}
 """Each watched module class (`_watched`), by the module and the writer it watches for."""
 
@@ -194,10 +202,10 @@ def _watched(path: str, write: Callable[[str], None], base: type = types.ModuleT
     own = frozenset(dir(types.ModuleType)) - WHOLE_NAMESPACE
 
     def whole(module: types.ModuleType) -> None:
-        # But a class's own making as the module's body runs (`CLASS_MAKERS`): the names it reads are those of
-        # the class's annotations, which the top level holding the class statement holds (digests.py's `_loads`).
+        # But a dataclass's making as the module's body runs (`_making_a_dataclass`): the names it reads are those
+        # of the class's annotations, which the top level holding the class statement holds (digests.py's `_loads`).
         reader = sys._getframe(2)
-        if reader.f_code.co_filename in CLASS_MAKERS or reader.f_code in CLASS_MAKERS:
+        if _making_a_dataclass(reader):
             namespace, frame = types.ModuleType.__getattribute__(module, "__dict__"), reader
             while frame is not None:
                 if frame.f_code.co_name == TOP and frame.f_globals is namespace:

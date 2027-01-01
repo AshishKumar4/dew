@@ -493,6 +493,14 @@ EFFECTS = {
     "shadow.py": "from functools import partial\n\nREG = []\n\n\ndef partial(*given):\n    REG.append(1)\n",
     "made.py": "from __future__ import annotations\n\nimport dataclasses\n\nLIMIT = 1\nSPARE = 1\n\n\n"
                "@dataclasses.dataclass\nclass Point:\n    x: int = 0\n    y: '(int)' = 0\n",
+    "pattern.py": "import re\n\nLIMIT = 1\nPATTERN = re.compile('a')\n",
+    "pair.py": "LIMIT = 1\npair = (1, 2)\nLOW, HIGH = pair\n",
+    "spaced.py": "LIMIT = 1\nSNAP = globals()['LIMIT']\n",
+    "names.py": "A = 1\nB = 2\n",
+    "pkg2/__init__.py": "__version__ = '1.0'\nfrom pkg2 import sub\n",
+    "pkg2/sub.py": "import pkg2\n\nSEEN = pkg2.__version__\n",
+    "annotated.py": "import inspect\n\nLIMIT = 1\n\n\nclass C:\n    x: 'list[LIMIT]'\n\n\n"
+                    "HINTS = inspect.get_annotations(C, eval_str=True)\n",
 }
 
 
@@ -501,14 +509,20 @@ def test_what_a_modules_import_does_is_the_input_of_the_runs_that_read_what_it_c
     """Each statement of a module's import that may change what a run reads reruns it once it is edited,
     moved or added: a name bound again moved before the call that fills it, a name the module reads of its
     own namespace by hand, a set hashing the module's own object, a property of an imported object read, and
-    a call of a name that shadows an import. A function added changes none of it, and a dataclass made as
-    its module is imported keeps its module's other names apart."""
+    a call of a name that shadows an import, a call that may raise, an unpacking of a value no display gives,
+    a top level's read of its own namespace by `globals()` or `inspect.get_annotations`, the order of its
+    names, and a binding moved past an import that reads it. A function added changes none of it, and a
+    dataclass made as its module is imported keeps its module's other names apart."""
     readers = {"reg": "reg.REG == []", "snap": "snap.SNAPSHOT == 1", "keyed": "keyed.registry == []",
-               "lent": "helper.registry == []", "shadow": "shadow.REG == []", "made": "made.LIMIT == 1"}
+               "lent": "helper.registry == []", "shadow": "shadow.REG == []", "made": "made.LIMIT == 1",
+               "pattern": "pattern.LIMIT == 1", "pair": "pair.LIMIT == 1", "spaced": "spaced.SNAP == 1",
+               "names": "list(vars(names))[-2:] == ['A', 'B']", "pkg2": "pkg2.sub.SEEN == '1.0'",
+               "annotated": "annotated.HINTS == {'x': list[1]}"}
+    (tmp_path / "src/pkg2").mkdir(parents=True)
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         f"test_{name}.py": f"{ON_SRC}import helper, {name}\ndef test_{name}():\n    assert {check}\n"
         for name, check in readers.items()}, EFFECTS)
-    assert reused() == [True] * 6
+    assert reused() == [True] * len(readers)
     edits = [("reg.py", EFFECTS["reg.py"] + "\n\ndef spare():\n    return 1\n", None, "a function added"),
              ("made.py", EFFECTS["made.py"].replace("SPARE = 1", "SPARE = 2"), None, "a name no run read"),
              ("reg.py", EFFECTS["reg.py"].replace("_install()\nREG = []", "REG = []\n_install()"), 0,
@@ -517,10 +531,20 @@ def test_what_a_modules_import_does_is_the_input_of_the_runs_that_read_what_it_c
              ("keyed.py", EFFECTS["keyed.py"] + "unused = {key}\n", 2, "a set hashing the module's object"),
              ("lent.py", EFFECTS["lent.py"] + "unused = adapter.size\n", 3, "an imported object's property"),
              ("shadow.py", EFFECTS["shadow.py"] + "unused = partial(print)\n", 4,
-              "a name shadowing an import")]
+              "a name shadowing an import"),
+             ("pattern.py", EFFECTS["pattern.py"].replace("'a'", "'('"), 6, "a call that may raise"),
+             ("pair.py", EFFECTS["pair.py"].replace("(1, 2)", "(1, 2, 3)"), 7,
+              "an unpacking of another value"),
+             ("spaced.py", EFFECTS["spaced.py"].replace("LIMIT = 1", "LIMIT = 2"), 8,
+              "a top level's globals()"),
+             ("names.py", "B = 2\nA = 1\n", 9, "the order of a module's names"),
+             ("pkg2/__init__.py", "from pkg2 import sub\n__version__ = '1.0'\n", 10,
+              "a binding moved past an import that reads it"),
+             ("annotated.py", EFFECTS["annotated.py"].replace("LIMIT = 1", "LIMIT = 2"), 11,
+              "inspect.get_annotations at the top level")]
     for name, text, rerun, said in edits:
         (tmp_path / "src" / name).write_text(text)
-        assert reused() == [index != rerun for index in range(6)], said
+        assert reused() == [index != rerun for index in range(len(readers))], said
         (tmp_path / "src" / name).write_text(EFFECTS[name])
 
 

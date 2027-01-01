@@ -10,6 +10,7 @@ import functools
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
@@ -400,21 +401,6 @@ HOLDING = frozenset({
 """The callables whose call as a module is imported holds what it is given and runs none of it, nor changes it
 (a class decorator that gives its class methods, `total_ordering`, is not one): makers, wrappers and function
 decorators, whose operands may be any value (`_Purity.pure`)."""
-TAKING = frozenset({
-    *(f"builtins.{name}" for name in (
-        "abs", "all", "any", "bool", "bytes", "chr", "dict", "divmod", "enumerate", "float", "format", "frozenset",
-        "hex", "int", "len", "list", "max", "min", "oct", "ord", "pow", "range", "repr", "reversed", "round", "set",
-        "slice", "sorted", "str", "sum", "tuple", "zip", "object")),
-    "collections.namedtuple", "collections.defaultdict", "collections.OrderedDict", "collections.Counter",
-    "collections.deque", "typing.NamedTuple", "typing.TypedDict", "re.compile", "logging.getLogger",
-    "pathlib.Path", "pathlib.PurePath", "math.sqrt", "math.log", "math.log2", "math.exp", "math.prod", "math.ceil",
-    "math.floor",
-})
-"""The callables whose call as a module is imported makes a value of its operands, iterating, hashing, comparing
-or converting them, which runs the operands' own methods: pure only on inert operands (`_Purity.inert`), built of
-literals, builtins and the module's own inert values alone."""
-
-
 ANNOTATION_NAMES = re.compile(r"^(?:\s*(\w+)\s*\.)?\s*(\w+)")
 """The names a dataclass reads of its module for an annotation given as text (dataclasses' `_is_type`: a
 `ClassVar` or an `InitVar`, and the module it is taken of)."""
@@ -468,8 +454,9 @@ unpacking's `__iter__`)."""
 
 class _Purity:
     """Which expressions of a module's top level make a value and do nothing else, by the names its imports give and
-    those it binds itself (`hollow`): a call of `HOLDING`'s on any such operands and one of `TAKING`'s on inert ones
-    (`inert`), what `OPERATING` runs on inert ones, a set's elements and a mapping's keys inert (each is hashed),
+    those it binds itself (`hollow`): a call of `HOLDING`'s on any such operands (one that takes its operands'
+    values, `re.compile`'s, `int`'s, may raise on them, which ends the module's import: the top level's), what
+    `OPERATING` runs on inert ones (`inert`), a set's elements and a mapping's keys inert (each is hashed),
     a tuple or a list of such values, and a lambda of such defaults. A read of an attribute may run any code (a
     property, a module's `__getattr__`), and is the top level's. A name the module binds more than once, or any
     function of it declares `global` (`rebound`), or any name at all where the module reads its namespace by name
@@ -504,8 +491,8 @@ class _Purity:
 
     def inert(self, node: ast.AST | None) -> bool:
         """Whether `node`'s value is a literal's, whose methods are the interpreter's: a constant, a display of
-        such values, what `OPERATING` makes of them, a `TAKING` call's value on them, and the name of the module
-        or its file the import system gives it."""
+        such values, what `OPERATING` makes of them, and the name of the module or its file the import system
+        gives it."""
         if node is None or isinstance(node, (ast.Constant, ast.expr_context, ast.operator, ast.unaryop, ast.boolop,
                                              ast.cmpop)):
             return True
@@ -513,7 +500,7 @@ class _Purity:
             return node.id in ("__name__", "__file__") and node.id not in self.defined
         if isinstance(node, (ast.Tuple, ast.List, ast.Set, ast.Dict, *OPERATING)):
             return all(self.inert(child) for child in ast.iter_child_nodes(node))
-        return isinstance(node, ast.Call) and self.dotted(node.func) in TAKING and self.pure(node)
+        return False
 
     def pure(self, node: ast.AST | None) -> bool:
         """Whether evaluating `node` as the module is imported makes a value and does nothing else."""
@@ -523,9 +510,8 @@ class _Purity:
             called = self.dotted(node.func)
             operands = [*node.args, *(each.value for each in node.keywords if each.arg is not None)]
             # A `**` mapping's keys and items are read.
-            return all(self.inert(each.value) for each in node.keywords if each.arg is None) and (
-                called in HOLDING and all(map(self.pure, operands))
-                or called in TAKING and all(map(self.inert, operands)))
+            return (called in HOLDING and all(self.inert(each.value) for each in node.keywords if each.arg is None)
+                    and all(map(self.pure, operands)))
         if isinstance(node, ast.Lambda):
             return all(map(self.pure, [*node.args.defaults, *node.args.kw_defaults]))
         if isinstance(node, (ast.Tuple, ast.List)):
@@ -555,8 +541,9 @@ class _TopLevel:
         """Each name's binding statements, each by its place in the module (its statement's, and an import's
         name's among that statement's), with its effect epoch (`effects` before it)."""
         self.effects = 0
-        """The statements so far that do more than bind names and import (a class, a call, a binding by an impure
-        call or of a name bound again): a binding moved past one is another binding."""
+        """The statements so far that may do more than bind names (an import, which runs the module it loads, a
+        class, a call, a binding by an impure call or of a name bound again): a binding moved past one is another
+        binding. A name added to an import already there adds none."""
         self.reads: dict[str, set[str]] = collections.defaultdict(set)
         self.top: list[tuple[tuple[int, int], list]] = []
         self.top_reads: set[str] = set()
@@ -599,8 +586,13 @@ class _TopLevel:
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.TypeAlias)):
             targets = node.targets if isinstance(node, ast.Assign) else [
                 node.name if isinstance(node, ast.TypeAlias) else node.target]
-            plain = all(isinstance(each, ast.Name) or (isinstance(each, (ast.Tuple, ast.List)) and all(
-                isinstance(item, ast.Name) for item in each.elts)) for each in targets)
+            # Names unpacked only from a display of as many values: unpacking another value may raise (`LOW, HIGH =
+            # limits`, its length another), which ends the module's import.
+            value = getattr(node, "value", None)
+            plain = all(isinstance(each, ast.Name) or (
+                isinstance(each, (ast.Tuple, ast.List)) and all(isinstance(item, ast.Name) for item in each.elts)
+                and isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(each.elts)
+                and not any(isinstance(item, ast.Starred) for item in value.elts)) for each in targets)
             return plain and (isinstance(node, ast.TypeAlias) or (purity.pure(node.value) and (
                 self.future or not isinstance(node, ast.AnnAssign) or purity.pure(node.annotation))))
         tested = node.test if isinstance(node, ast.If) and not node.orelse else None
@@ -617,7 +609,7 @@ class _TopLevel:
         self.whole |= (isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
                        or bool(names & {"__getattr__", "__dir__"}))
         epoch = self.effects
-        self.effects += not alone and not importing
+        self.effects += importing or not alone
         text = ast.dump(node) + (json.dumps(self.shape(node.name)) if isinstance(
             node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else "")
         # A class's annotations are read as it is made (a dataclass's fields), whether evaluated then or not.
@@ -687,7 +679,10 @@ def bindings(hollow: ast.Module, held: list[list], declared: frozenset[str],
     head = _digest([ast.dump(hollow), held]) if module.whole else module.head()
     bound = {f"{followed.BIND}{name}": head if name in module.purity.rebound else module.unit(name)
              for name in {*module.binders, *declared}}
-    bound[followed.BOUND] = _digest(sorted((name, value.hex()) for name, value in bound.items()))
+    # In the order the module binds them, as a read of the whole namespace (its dict, `globals()`) sees it.
+    first = {name: min(place for place, _ in module.binders[name]) for name in module.binders}
+    bound[followed.BOUND] = _digest([(name, bound[name].hex()) for name in sorted(
+        bound, key=lambda name: (first.get(name.removeprefix(followed.BIND), (math.inf, 0)), name))])
     return head, bound, tuple(module.imports)
 
 
