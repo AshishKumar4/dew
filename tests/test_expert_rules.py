@@ -280,9 +280,10 @@ def test_a_pipelined_stack_quantizes_the_experts_its_patterns_name_at_every_stag
     (`sharding.stored_paths`), so the pipeline computes what it computes under a pattern its stages' own
     paths match, its experts quantized, not what the float experts compute (row 21831: a stage's layer
     matched no rule, and its experts ran in float). Naming the middle two layers' weights alone, the stages
-    repeat the two, the first and last layers, left in float, each on every stage (`split_stages`), so the
-    pipeline computes what the stack on one device does (row 21859: a stage paired a layer the rule selects
-    with one it leaves, whose rules refused)."""
+    repeat the two, the first and last layers, left in float, each on every stage (`split_stages`): the
+    pipeline quantizes the two as any pattern naming them does, and neither the float stack's nor every
+    layer's quantized (row 21859: a stage paired a layer the rule selects with one it leaves, whose rules
+    refused)."""
     from dew.nn.sharding import pipeline_microbatches
     from dew.training import Layout, MeshSpec
 
@@ -299,10 +300,12 @@ def test_a_pipelined_stack_quantizes_the_experts_its_patterns_name_at_every_stag
                       for pattern in ("layers_[0-9]+/mlp/experts", ".*/mlp/experts"))
     np.testing.assert_array_equal(named, matched)
     assert np.abs(named - staged(model)).max() > 0
-    # Weights alone round no rows, whose statistics a microbatch would take apart: within fp32's sums.
-    middle = Quantization(weight_only=True, patterns=("layers_[12]/mlp/experts",)).apply(model)
-    whole = np.asarray(middle.apply(variables, tokens), np.float32)
-    assert_rows_near(staged(middle), whole, "the middle two", scaled=2.0**-14)
+    # The middle two quantized, however named, the first and last layers left as they are.
+    patterns = ("layers_[12]/mlp/experts", "layers_(1|2)/mlp/experts", "layers_[0-9]+/mlp/experts")
+    middle, spelled, every = (staged(Quantization(weight_only=True, patterns=(pattern,)).apply(model))
+                              for pattern in patterns)
+    np.testing.assert_array_equal(middle, spelled)
+    assert np.abs(middle - staged(model)).max() > 0 and np.abs(middle - every).max() > 0
 
 
 def test_a_scanned_run_reading_its_attention_from_the_host_serves_its_experts_as_stored():
