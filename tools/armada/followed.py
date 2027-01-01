@@ -30,7 +30,7 @@ import sys
 import threading
 import time
 import types
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -354,14 +354,14 @@ def module_reads(code: types.CodeType, frame: types.FrameType, root: str) -> tup
             at += 1
             continue
         if (now.opname in MODULE_LOADS and at + 3 < len(instructions) and instructions[at + 1].opname == "LOAD_ATTR"
-                and instructions[at + 1].argval == "modules" and (held := frame.f_globals.get(now.argval)) is sys):
-            # `sys.modules[...]` by a key it gives (a constant, its own `__name__`): that module taken as a value.
-            key, then = instructions[at + 2], instructions[at + 3]
+                and instructions[at + 1].argval == "modules" and frame.f_globals.get(now.argval) is sys):
+            # `sys.modules[key]` or `sys.modules.get(key)` by a key it gives (a constant, its own `__name__`): that
+            # module taken as a value.
+            key, taking = _module_key(instructions, at + 1)
             named = (key.argval if key.opname == "LOAD_CONST" and isinstance(key.argval, str) else
                      frame.f_globals.get("__name__") if key.argval == "__name__" and key.opname in MODULE_LOADS
                      else None)
-            subscript = then.opname == "BINARY_SUBSCR" or (then.opname == "BINARY_OP" and then.argrepr == "[]")
-            if subscript and named and (module := _named(named, root)) is not None:
+            if taking and named and (module := _named(named, root)) is not None:
                 found.append(f"{module.path}{CODE}{BOUND}")
             at += 2
             continue
@@ -384,6 +384,17 @@ def module_reads(code: types.CodeType, frame: types.FrameType, root: str) -> tup
             continue
         at += 1
     return found, settled
+
+
+def _module_key(instructions: Sequence[dis.Instruction], at: int) -> tuple[dis.Instruction, bool]:
+    """Of `sys.modules` loaded at `at` (its `modules` attribute): the instruction after it, or after its `get`,
+    which loads the key a module is taken by, and whether a module is taken by it (`sys.modules[key]`,
+    `sys.modules.get(key)`), not stored or deleted under it."""
+    after = instructions[at + 1]
+    if after.opname == "LOAD_ATTR" and after.argval == "get" and at + 2 < len(instructions):
+        return instructions[at + 2], True
+    then = instructions[at + 2] if at + 2 < len(instructions) else after
+    return after, then.opname == "BINARY_SUBSCR" or (then.opname == "BINARY_OP" and then.argrepr == "[]")
 
 
 IMPORT_NAME = bytes([dis.opmap["IMPORT_NAME"]])
@@ -418,11 +429,23 @@ def taken_module(value: object, root: str) -> str | None:
     return None if (module := _loaded(value, root)) is None else f"{module.path}{CODE}{BOUND}"
 
 
+UNSETTLED: dict[int, set[types.CodeType]] = defaultdict(set)
+"""By recorder tool, the code objects whose imports were not all found as they started (`started_reads`), read
+again as they end (`watch_takes`): changed with the tool's unwinding watched or not under `_settling`, as code
+of several threads may start and end at once."""
+
+
 def started_reads(code: types.CodeType, frame: types.FrameType, root: str, tool: int) -> list[str]:
     """What `code` reads of the checkout's modules as it starts in `frame` (`module_reads`): its calls then
-    watched by recorder `tool` where it takes modules by key (`by_key`), and its return where an import it makes
-    was not found as it started (`module_taken` reads it again)."""
+    watched by recorder `tool` where it takes modules by key (`by_key`), and where an import it makes was not
+    found as it started, its end, by return or by an exception (a CLI's `SystemExit(helper.STATUS)`), as the
+    modules it imported are found (`watch_takes`). An exception's unwinding is an event of every code object at
+    once, so it is watched only while such code is running."""
     found, settled = module_reads(code, frame, root)
+    if not settled:
+        with _settling:
+            UNSETTLED[tool].add(code)
+            sys.monitoring.set_events(tool, sys.monitoring.get_events(tool) | sys.monitoring.events.PY_UNWIND)
     events = (sys.monitoring.events.CALL if by_key(code) else 0) | (
         0 if settled else sys.monitoring.events.PY_RETURN)
     if events:
@@ -430,22 +453,37 @@ def started_reads(code: types.CodeType, frame: types.FrameType, root: str, tool:
     return found
 
 
-def module_taken(root: str, tool: int, recorded: Callable[[str], None],
-                 settled: Callable[[types.CodeType, list[str]], None]) -> Callable[..., None]:
-    """Recorder `tool`'s callback for CALL and PY_RETURN (`started_reads`, `importlib.import_module`'s return):
-    a call's first argument, or the checkout module `import_module` returned, taken as a value (`taken_module`)
-    and passed to `recorded`; the return of code whose imports were not all found as it started, its reads read
-    again, the modules it imported found now, and passed to `settled`."""
+def watch_takes(root: str, tool: int, recorded: Callable[[str], None],
+                settled: Callable[[types.CodeType, list[str]], None]) -> None:
+    """Recorder `tool`'s watch of what code takes of the checkout's modules past its start (`started_reads`):
+    a call's first argument (CALL), or the checkout module `importlib.import_module` returned (PY_RETURN), taken
+    as a value (`taken_module`), or the one a call of `sys.modules.get` names, passed to `recorded`; and the end (PY_RETURN, PY_UNWIND) of code whose
+    imports were not all found as it started (`UNSETTLED`), its reads read again, the modules it imported found
+    now, and passed to `settled`."""
+    events, unsettled = sys.monitoring.events, UNSETTLED[tool]
 
     def taken(code, offset, value, *rest) -> None:
         if rest or code is importlib.import_module.__code__:
             if (item := taken_module(rest[0] if rest else value, root)) is not None:
                 recorded(item)
+            elif rest and getattr(value, "__self__", None) is sys.modules and isinstance(rest[0], str) and (
+                    module := _named(rest[0], root)) is not None:
+                # `sys.modules.get` held apart and called with the key (pytest's rewritten assert holds each
+                # step of its expression apart): the module its key names.
+                recorded(f"{module.path}{CODE}{BOUND}")
             return
+        if code not in unsettled:  # another code object's unwinding (a global event)
+            return
+        with _settling:
+            unsettled.discard(code)
+            if not unsettled:
+                sys.monitoring.set_events(tool, sys.monitoring.get_events(tool) & ~events.PY_UNWIND)
         settled(code, module_reads(code, sys._getframe(1), root)[0])
-        sys.monitoring.set_local_events(tool, code, sys.monitoring.events.CALL if by_key(code) else 0)
+        sys.monitoring.set_local_events(tool, code, events.CALL if by_key(code) else 0)
 
-    return taken
+    for event in (events.PY_RETURN, events.PY_UNWIND, events.CALL):
+        sys.monitoring.register_callback(tool, event, taken)
+    sys.monitoring.set_local_events(tool, importlib.import_module.__code__, events.PY_RETURN)
 
 
 @functools.cache
@@ -454,9 +492,9 @@ def by_key(code: types.CodeType) -> bool:
     `sys.modules.get(name)`): its calls' first arguments are then watched (`taken_module`), as the module it
     takes is passed to `vars` or `getattr` or kept; one it reads an attribute of directly is not."""
     instructions = _instructions(code)
-    return any(now.opname == "LOAD_ATTR" and now.argval == "modules" and before.argval == "sys"
-               and not (after.opname == "LOAD_CONST" or after.argval == "__name__")
-               for before, now, after in zip(instructions, instructions[1:], instructions[2:]))
+    return any(now.opname == "LOAD_ATTR" and now.argval == "modules" and instructions[at - 1].argval == "sys"
+               and not ((key := _module_key(instructions, at)[0]).opname == "LOAD_CONST" or key.argval == "__name__")
+               for at, now in enumerate(instructions[:-1]) if at)
 
 
 def code_unit(code: types.CodeType, root: str) -> str:
@@ -1149,11 +1187,13 @@ class Appended:
     its descriptor closed under it) is held, in order, and written ahead of the next: writing an event never
     fails the code whose event it is (2027-01-01: a checkpoint test's RLIMIT_FSIZE made the recorder's write the
     save's error). A line still held as the process ends leaves the log without its closing line (`CLOSED`),
-    and so its record without a key."""
+    and so its record without a key; and, while any is held, an empty file beside the log says so (`HELD`), as a
+    followed child's log is read whole though it never closed (a child killed mid-run, `gathered`)."""
 
     def __init__(self, path: Path) -> None:
         self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o666)
         self.held = bytearray()
+        self.marker, self.marked = f"{path}{HELD}", False
 
     def write(self, text: str) -> None:
         # One thread at a time (a run's threads each record: one resizing the lines another was writing raised
@@ -1167,19 +1207,37 @@ class Appended:
                     written += os.write(self.fd, lines[written:])
             except OSError:  # held for the next line, or none (above)
                 self.held[:0] = lines[written:]
+            if bool(self.held) != self.marked:
+                self.mark()
 
+    def mark(self) -> None:
+        # The marker made where lines are held, and gone once they are written. Making it needs no byte written,
+        # so a file-size limit, or a descriptor closed under the log, refuses none; where it is refused too (no
+        # inode left), the log cannot say it is short. Removing it, refused, leaves the log short: no key.
+        with contextlib.suppress(OSError):
+            if self.held:
+                os.close(os.open(self.marker, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o666))
+            else:
+                os.unlink(self.marker)
+            self.marked = bool(self.held)
+
+
+HELD = ".held"
+"""The suffix of the empty file beside a log (`Appended`) while lines it was given are held, not written."""
 
 _appending = threading.RLock()
-"""The lock of every record's log (`Appended`), made anew in a forked child, where the thread that held it is
-none."""
+"""The lock of every record's log (`Appended`)."""
+_settling = threading.Lock()
+"""The lock of `UNSETTLED` and the unwinding its code's end is watched by (`started_reads`, `watch_takes`)."""
 
 
-def _appending_forked() -> None:
-    global _appending
-    _appending = threading.RLock()
+def _locks_forked() -> None:
+    # Made anew in a forked child, where the thread that held one is none.
+    global _appending, _settling
+    _appending, _settling = threading.RLock(), threading.Lock()
 
 
-os.register_at_fork(after_in_child=_appending_forked)
+os.register_at_fork(after_in_child=_locks_forked)
 
 
 class Log:
@@ -1349,10 +1407,7 @@ def follow() -> None:
         for unit in found:
             recorded(unit)
 
-    taken = module_taken(root, FOLLOWER_TOOL, recorded, settled)
-    sys.monitoring.register_callback(FOLLOWER_TOOL, sys.monitoring.events.PY_RETURN, taken)
-    sys.monitoring.register_callback(FOLLOWER_TOOL, sys.monitoring.events.CALL, taken)
-    sys.monitoring.set_local_events(FOLLOWER_TOOL, importlib.import_module.__code__, sys.monitoring.events.PY_RETURN)
+    watch_takes(root, FOLLOWER_TOOL, recorded, settled)
     sys.addaudithook(audited)
     os.register_at_fork(after_in_parent=log.forked, after_in_child=log.begun)
 
@@ -1380,12 +1435,13 @@ def logged(path: Path) -> dict:
     """A child's log read back: whose it is, what process started it or launched uv for it, whether it is a
     helper's (`HELPERS`), the files it executed and read and the modules it imported, its reads of the
     backend, how many children it followed in turn, whether it started one no event sees or was not followed
-    itself, its life, its GPU pool, whether it closed, and whether it ended (`over`), asked before the log is
-    read, so nothing the child logged after is missed."""
+    itself, its life, its GPU pool, whether it closed, whether lines it logged were held, never written (`HELD`),
+    and whether it ended (`over`), asked before the log is read, so nothing the child logged after is missed."""
     record = {"over": over(int(path.stem)), "pid": int(path.stem), "parent": None, "launcher": None,
               "helper": False, "file": "", "files": set(), "reads": set(), "expected": 0, "launched": 0,
               "unfollowed": False, "why": [], "began": 0.0, "ended": None, "pool": None,
-              "peak": None, "inherited": False, "closed": False}
+              "peak": None, "inherited": False, "closed": False,
+              "held": os.path.exists(f"{path}{HELD}")}
     for line in path.read_text().splitlines():
         kind, _, value = line.partition("\t")
         if kind == "owner":
@@ -1437,17 +1493,20 @@ def gathered(directory: Path, expected: dict[str, int], launched: dict[str, int]
         own = [record for record in records if record["file"] == name]
         whole = [record for record in own if record["closed"]]
         running = [record for record in own if not record["closed"] and not record["over"]]
+        short = [record for record in own if record["held"]]
         pooled = [record for record in whole if record["pool"]]
         inherited = [record for record in pooled if record["inherited"]]
         lost = unmatched(own, roots, expected.get(name, 0), launched.get(name, 0))
         found[name] = {
             "files": {path for record in own for path in record["files"]},
             "reads": {site for record in own for site in record["reads"]},
-            "followed": not running and not lost and not any(r["unfollowed"] for r in own),
+            "followed": not running and not lost and not short and not any(r["unfollowed"] for r in own),
             "closed": len(whole) == len(own),
             # Why not, as its file's record says (`recorded`): no part of whether.
             "why": sorted({reason for record in own for reason in record["why"]} | set(lost)
-                          | ({f"{len(running)} of {len(own)} children still running"} if running else set())),
+                          | ({f"{len(running)} of {len(own)} children still running"} if running else set())
+                          | ({f"{len(short)} of {len(own)} children's logs short of lines they were refused"}
+                             if short else set())),
             "peak": max((record["peak"] for record in inherited if record["peak"] is not None), default=None),
             "shares": _most_at_once(inherited, lambda record: 1),
             "pools": _most_at_once([r for r in pooled if not r["inherited"]], lambda record: record["pool"])}

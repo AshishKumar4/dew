@@ -231,12 +231,15 @@ def unit(path: str, name: str) -> bytes:
 
 class Digested(NamedTuple):
     """What one parse of a Python text tells (`digested`): the digest of its code whole (`code_digest`), each
-    of its units' (`unit`), none where it does not compile, and each name its `from` imports take of a module,
-    which may be a submodule it loads (`submodule`): the import's level, its module and the name."""
+    of its units' (`unit`), none where it does not compile, each name its `from` imports take of a module,
+    which may be a submodule it loads (`submodule`): the import's level, its module and the name; and the names
+    its top level binds by a statement that always runs, which another module's `from` import of it surely
+    finds (`found`), none where it takes any name (`__getattr__`, `import *`)."""
 
     code: bytes
     units: dict[str, bytes] | None
     imports: tuple[tuple[int, str, str], ...] = ()
+    binds: frozenset[str] | None = None
 
 
 DIGESTS: dict[bytes, Digested] = {}
@@ -255,7 +258,8 @@ def table() -> dict[str, list]:
     (run_keys.py's `digest_table`, `read_tables`): by each text's digest, hex, its code's and its units',
     hex, None where it does not compile."""
     return {text.hex(): [held.code.hex(), None if held.units is None else
-                         {name: digest.hex() for name, digest in held.units.items()}, list(held.imports)]
+                         {name: digest.hex() for name, digest in held.units.items()}, list(held.imports),
+                         None if held.binds is None else sorted(held.binds)]
             for text, held in DIGESTS.items()}
 
 
@@ -263,16 +267,22 @@ def seeded(held: Mapping[str, Sequence]) -> int:
     """DIGESTS given what table `held` (`table`) holds of the texts they lack, each kept by its text's own
     digest, so an entry is read only for the very text it was made of: how many it added."""
     lacked = {text: made for text, made in held.items() if bytes.fromhex(text) not in DIGESTS}
-    for text, (code, units, imports) in lacked.items():
+    for text, (code, units, imports, binds) in lacked.items():
         DIGESTS[bytes.fromhex(text)] = Digested(bytes.fromhex(code), None if units is None else {
-            name: bytes.fromhex(digest) for name, digest in units.items()}, tuple(map(tuple, imports)))
+            name: bytes.fromhex(digest) for name, digest in units.items()}, tuple(map(tuple, imports)),
+            None if binds is None else frozenset(binds))
     return len(lacked)
+
+
+TEXTS: dict[str, bytes] = {}
+"""Each Python file's text's digest by its absolute path, as last read (`of_file`, a plan's reading): what a
+module importing from it is told of it (`found`) without reading it again."""
 
 
 def of_file(path: str) -> tuple[bytes, Digested]:
     """Python file `path`'s text's digest, and what that is digested to (`digested`), once a text."""
     data = Path(path).read_bytes()
-    text = hashlib.sha256(data).digest()
+    text = TEXTS[os.path.abspath(path)] = hashlib.sha256(data).digest()
     if text not in DIGESTS:
         DIGESTS[text] = digested(data, path)
     return text, DIGESTS[text]
@@ -289,12 +299,15 @@ def units(path: str) -> dict[str, bytes] | bytes:
 @functools.lru_cache(maxsize=8192)
 def finished(path: str, text: bytes) -> dict[str, bytes]:
     """Module `path`'s units (`digested`), its top level (`followed.TOP`) and every binding at once
-    (`followed.BOUND`) with the submodules its `from` imports load (`submodule`), read once a text and a
-    place."""
+    (`followed.BOUND`) with the submodules its `from` imports load (`submodule`) and the names they take that
+    may not be found (`found`), whose import then raises: read once a text and a place (a plan's reading clears
+    them, `planning.prepared`)."""
     held = DIGESTS[text]
     assert held.units is not None
     loads = [list(each) for each in held.imports if submodule(path, *each)]
-    top = hashlib.sha256(held.units[followed.TOP] + json.dumps(loads).encode()).digest()
+    unfound = [list(each) for each in held.imports if not found(path, *each)]
+    top = hashlib.sha256(held.units[followed.TOP] + json.dumps(loads).encode()
+                         + (json.dumps(unfound).encode() if unfound else b"")).digest()
     return {**held.units, followed.TOP: top,
             followed.BOUND: hashlib.sha256(top + held.units[followed.BOUND]).digest()}
 
@@ -322,6 +335,42 @@ def submodule(path: str, level: int, module: str, name: str) -> bool:
         if place.is_dir():
             return (place / f"{name}.py").is_file() or (place / name).is_dir() or any(place.glob(f"{name}.*.so"))
     return True
+
+
+def found(path: str, level: int, module: str, name: str) -> bool:
+    """Whether `from {level dots}{module} import {name}` in module `path` surely finds `name`: a module of the
+    checkout binding it at its top level by a statement that always runs (`Digested.binds`), or a package of it
+    holding a module or a package `name`. Where the module is not the checkout's (the environment's names are
+    none of its text), binds the name only under a condition, takes any name (`__getattr__`, `import *`) or
+    does not compile, it may not: the importer's top level then holds the name (`finished`), so a name added
+    that is not found reruns what imported it, where one found that no run reads reruns nothing."""
+    if name == "*":
+        return True
+    parts = [part for part in module.split(".") if part]
+    if level:
+        base = Path(path).parent
+        for _ in range(level - 1):
+            base = base.parent
+        places = [base.joinpath(*parts)]
+    else:
+        places = [Path(root, *parts) for root in ROOTS]
+    for place in places:
+        if (file := place.with_suffix(".py")).is_file():
+            return _binds(file, name)
+        if place.is_dir():
+            return ((place / "__init__.py").is_file() and _binds(place / "__init__.py", name)) or (
+                place / f"{name}.py").is_file() or (place / name).is_dir() or any(place.glob(f"{name}.*.so"))
+    return False
+
+
+def _binds(file: Path, name: str) -> bool:
+    """Whether checkout module `file` binds `name` at its top level by a statement that always runs: as the
+    plan or the task read it (`TEXTS`), or as it is now."""
+    text = TEXTS.get(os.path.abspath(file))
+    held = DIGESTS.get(text) if text is not None else None
+    if held is None:
+        held = of_file(str(file))[1]
+    return held.units is not None and held.binds is not None and name in held.binds
 
 
 def digested(source: bytes, path: str) -> Digested:
@@ -361,8 +410,8 @@ def digested(source: bytes, path: str) -> Digested:
     dynamic = any(isinstance(node, ast.Name) and node.id in followed.DYNAMIC for node in ast.walk(tree))
     hollow = Hollow().visit(tree)
     units = {name: hashlib.sha256("\n".join(dumps).encode()).digest() for name, dumps in found.items()}
-    top, bound, imports = bindings(hollow, shapes(code), declared, dynamic)
-    return Digested(whole, {**units, **bound, followed.TOP: top}, imports)
+    top, bound, imports, binds = bindings(hollow, shapes(code), declared, dynamic)
+    return Digested(whole, {**units, **bound, followed.TOP: top}, imports, binds)
 
 
 def compiled(source: bytes, path: str) -> tuple[ast.Module, types.CodeType] | str:
@@ -555,6 +604,9 @@ class _TopLevel:
         self.loaded: set[str] = set()
         self.imports: list[tuple[int, str, str]] = []
         self.whole = False
+        self.certain: set[str] = set()
+        """The names a statement that always runs binds (`Digested.binds`): not one under a condition, in a
+        loop or a `try`, nor an annotation alone."""
 
     def shape(self, name: str) -> list:
         return [each for each in self.held if each[0].partition(".")[0] == name]
@@ -611,6 +663,8 @@ class _TopLevel:
         if alone is None:
             return
         names, importing = _bound(node), isinstance(node, (ast.Import, ast.ImportFrom))
+        if isinstance(node, CERTAIN) and not (isinstance(node, ast.AnnAssign) and node.value is None):
+            self.certain |= names
         self.whole |= (isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
                        or bool(names & {"__getattr__", "__dir__"}))
         epoch = self.effects
@@ -662,17 +716,24 @@ class _TopLevel:
         return _digest([unbound, [placed[place] for place in sorted(placed)]])
 
 
+CERTAIN = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import,
+           ast.ImportFrom, ast.TypeAlias)
+"""The statements that bind their names wherever they run (`_TopLevel.certain`)."""
+
+
 def bindings(hollow: ast.Module, held: list[list], declared: frozenset[str],
-             dynamic: bool) -> tuple[bytes, dict[str, bytes], tuple]:
+             dynamic: bool) -> tuple[bytes, dict[str, bytes], tuple, frozenset[str] | None]:
     """A module's top level (`hollow`, every outermost function's body left out; `held`, its code's `shapes`;
     `declared`, the names its functions declare `global`; `dynamic`, whether it reads its namespace by name) as
     format 4 keys it: what importing it does beyond binding names (`followed.TOP`), each name it binds
-    (`followed.BIND`) and all of them at once (`followed.BOUND`), and each name its `from` imports take
-    (`Digested.imports`). A name bound once is bound alone by an import of it, by a function whose decorators,
-    defaults and evaluated annotations are pure (`_Purity`), or by an assignment or an alias of a pure value: its
-    unit is the statements binding it and, at every depth, those binding each name they read, in their order in
-    the module, each with its effect epoch (the statements before it doing more than binding and importing), so
-    a name read by no run is no run's input, and one moved past a statement that may change it is another unit.
+    (`followed.BIND`) and all of them at once (`followed.BOUND`), each name its `from` imports take
+    (`Digested.imports`), and the names it surely binds (`Digested.binds`): none deleted anywhere, nor one a
+    function declares `global`, which it may delete. A name bound once is bound alone by an import of it, by a
+    function whose decorators, defaults and evaluated annotations are pure (`_Purity`), or by an assignment or an
+    alias of a pure value: its unit is the statements binding it and, at every depth, those binding each name they
+    read, in their order in the module, each with its effect epoch (the statements before it doing more than
+    binding and importing), so a name read by no run is no run's input, and one moved past a statement that may
+    change it is another unit.
     The top level holds, in their order, the modules each import loads (the first import of each), every other
     statement (a class, a call, a compound statement, a binding by an impure call, a binding of a name bound
     again) and the statements binding what those read; a name bound again, or by a function (`declared`), is
@@ -688,7 +749,10 @@ def bindings(hollow: ast.Module, held: list[list], declared: frozenset[str],
     first = {name: min(place for place, _ in module.binders[name]) for name in module.binders}
     bound[followed.BOUND] = _digest([(name, bound[name].hex()) for name in sorted(
         bound, key=lambda name: (first.get(name.removeprefix(followed.BIND), (math.inf, 0)), name))])
-    return head, bound, tuple(module.imports)
+    deleted = {target.id for node in ast.walk(hollow) if isinstance(node, ast.Delete)
+               for target in node.targets if isinstance(target, ast.Name)}
+    binds = None if module.whole else frozenset(module.certain - deleted - declared)
+    return head, bound, tuple(module.imports), binds
 
 
 FIXTURES = Path("tests/fixtures")

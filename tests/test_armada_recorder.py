@@ -326,6 +326,7 @@ registered = []
 """
 
 BOUND = """from helper import one
+from os import sep
 LIMIT = 3
 
 
@@ -349,7 +350,8 @@ def test_a_name_a_module_binds_is_the_input_of_the_runs_that_read_it_alone(ci, t
     last two files'): an unused name imported beside one or an unused function added reruns no file but those
     that read them all, a name an unedited function reads changed or removed reruns that function's runs and
     theirs, and what importing it does beyond binding names (a module more imported, a call, a decorator that
-    registers) reruns every file that imported it."""
+    registers, a name imported that its module may not hold, which fails the import) reruns every file that
+    imported it."""
     edits = [
         ("an unused name imported beside one", ("from helper import one", "from helper import one, two"),
          [False, False, True, True]),
@@ -364,6 +366,12 @@ def test_a_name_a_module_binds_is_the_input_of_the_runs_that_read_it_alone(ci, t
         ("a call as it is imported", ("LIMIT = 3", "LIMIT = 3\nprint('imported')"), [True, True, True, True]),
         ("a function a decorator registers", ("def unused(x):", "from helper import register\n\n\n"
                                               "@register\ndef added():\n    return 0\n\n\ndef unused(x):"),
+         [True, True, True, True]),
+        ("a name imported beside one that its module does not bind", ("from helper import one",
+                                                                      "from helper import one, missing"),
+         [True, True, True, True]),
+        ("a name imported beside one of a module outside the checkout", ("from os import sep",
+                                                                         "from os import sep, missing"),
          [True, True, True, True]),
     ]
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
@@ -501,6 +509,7 @@ EFFECTS = {
     "pkg2/sub.py": "import pkg2\n\nSEEN = pkg2.__version__\n",
     "annotated.py": "import inspect\n\nLIMIT = 1\n\n\nclass C:\n    x: 'list[LIMIT]'\n\n\n"
                     "HINTS = inspect.get_annotations(C, eval_str=True)\n",
+    "got.py": "LIMIT = 1\n",
 }
 
 
@@ -511,13 +520,14 @@ def test_what_a_modules_import_does_is_the_input_of_the_runs_that_read_what_it_c
     own namespace by hand, a set hashing the module's own object, a property of an imported object read, and
     a call of a name that shadows an import, a call that may raise, an unpacking of a value no display gives,
     a top level's read of its own namespace by `globals()` or `inspect.get_annotations`, the order of its
-    names, and a binding moved past an import that reads it. A function added changes none of it, and a
-    dataclass made as its module is imported keeps its module's other names apart."""
+    names, a binding moved past an import that reads it, and a module taken by its name from `sys.modules` by
+    `get`. A function added changes none of it, and a dataclass made as its module is imported keeps its
+    module's other names apart."""
     readers = {"reg": "reg.REG == []", "snap": "snap.SNAPSHOT == 1", "keyed": "keyed.registry == []",
                "lent": "helper.registry == []", "shadow": "shadow.REG == []", "made": "made.LIMIT == 1",
                "pattern": "pattern.LIMIT == 1", "pair": "pair.LIMIT == 1", "spaced": "spaced.SNAP == 1",
                "names": "list(vars(names))[-2:] == ['A', 'B']", "pkg2": "pkg2.sub.SEEN == '1.0'",
-               "annotated": "annotated.HINTS == {'x': list[1]}"}
+               "annotated": "annotated.HINTS == {'x': list[1]}", "got": "sys.modules.get('got').LIMIT == 1"}
     (tmp_path / "src/pkg2").mkdir(parents=True)
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         f"test_{name}.py": f"{ON_SRC}import helper, {name}\ndef test_{name}():\n    assert {check}\n"
@@ -541,7 +551,8 @@ def test_what_a_modules_import_does_is_the_input_of_the_runs_that_read_what_it_c
              ("pkg2/__init__.py", "from pkg2 import sub\n__version__ = '1.0'\n", 10,
               "a binding moved past an import that reads it"),
              ("annotated.py", EFFECTS["annotated.py"].replace("LIMIT = 1", "LIMIT = 2"), 11,
-              "inspect.get_annotations at the top level")]
+              "inspect.get_annotations at the top level"),
+             ("got.py", "LIMIT = 2\n", 12, "a module sys.modules.get takes by its name")]
     for name, text, rerun, said in edits:
         (tmp_path / "src" / name).write_text(text)
         assert reused() == [index != rerun for index in range(len(readers))], said
@@ -593,6 +604,41 @@ def test_a_run_observes_no_frame_and_no_refused_write_of_the_recorders(
     assert reused() == [True, True], "a name no run read"
     (tmp_path / "src/n.py").write_text("X = 2\n")
     assert reused() == [True, False], "a name the limited run read"
+
+
+EXITING = """import subprocess, sys
+
+
+def test_exits():
+    program = "import sys; sys.path.insert(0, 'src'); import status; raise SystemExit(status.STATUS)"
+    assert subprocess.run([sys.executable, '-c', program]).returncode == 7
+"""
+SHORT = """import subprocess, sys
+
+
+def test_{name}():
+    program = ("import resource, sys; hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]; "
+               "resource.setrlimit(resource.RLIMIT_FSIZE, (1, hard)); sys.path.insert(0, 'src'); "
+               "import status; {lift}")
+    subprocess.run([sys.executable, '-c', program], check=True)
+"""
+
+
+def test_a_childs_reads_are_its_input_however_it_ends_and_a_child_short_of_them_keeps_none(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A child program that puts the checkout on its path, then imports from it, reads what it imported as
+    it ends, by return or by an exception (a CLI's `SystemExit(status.STATUS)`); and a child whose log was
+    refused lines it never wrote (a file-size limit it set and never lifted) leaves its file no key, where
+    one that lifted it before it ended keeps its."""
+    lift = "resource.setrlimit(resource.RLIMIT_FSIZE, (hard, hard))"
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        "test_exits.py": EXITING, "test_short.py": SHORT.format(name="short", lift="pass"),
+        "test_lifted.py": SHORT.format(name="lifted", lift=lift)}, {"status.py": "STATUS = 7\nSPARE = 1\n"})
+    assert reused() == [True, False, True]
+    (tmp_path / "src/status.py").write_text("STATUS = 7\nSPARE = 2\n")
+    assert reused() == [True, False, True], "a name no child read"
+    (tmp_path / "src/status.py").write_text("STATUS = 8\nSPARE = 1\n")
+    assert reused() == [False, False, True], "the name the exiting child read"
 
 
 def test_what_a_run_sees_of_code_it_never_entered_is_its_input(ci, tmp_path, monkeypatch, cache_worker):

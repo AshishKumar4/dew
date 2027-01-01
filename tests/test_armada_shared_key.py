@@ -304,7 +304,7 @@ def test_a_reading_is_seeded_from_its_commits_digest_table_else_its_mainlines(ci
         read()
         return ci.digests.table()
 
-    mainlines, heads = {"3" * 64: ["4" * 64, None, []]}, {"1" * 64: ["2" * 64, {"f": "5" * 64}, []]}
+    mainlines, heads = {"3" * 64: ["4" * 64, None, [], None]}, {"1" * 64: ["2" * 64, {"f": "5" * 64}, [], []]}
     store.put(ci.run_keys.digest_key("b" * 40), json.dumps(mainlines).encode())
     assert seeded() == mainlines
     store.put(ci.run_keys.digest_key("a" * 40), json.dumps(heads).encode())
@@ -321,7 +321,7 @@ def test_a_commits_table_is_kept_with_what_its_task_digested_before_it_read_one(
     monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "a" * 40)
     monkeypatch.setattr(ci.digests, "DIGESTS", {})
     store = ci.run_keys.store("token")
-    mainlines = {"3" * 64: ["4" * 64, None, []]}
+    mainlines = {"3" * 64: ["4" * 64, None, [], None]}
     store.put(ci.run_keys.digest_key("b" * 40), json.dumps(mainlines).encode())
     (tmp_path / "m.py").write_text("X = 1\n")
     code = ci.digests.code_of("m.py")
