@@ -992,6 +992,40 @@ def test_a_combined_dispatch_rounds_its_sums_once_to_the_dtype_asked_of_them(gat
     np.testing.assert_array_equal(np.asarray(narrow), np.asarray(wide).astype(np.float32))
 
 
+def test_a_wide_combined_dispatchs_gradients_read_its_cotangent_at_its_width():
+    """A combined dispatch over bf16 products asked its sums in float32 (`summed_dtype`), those sums its own
+    output, which no caller rounds (`Combined.deferred`): its rows' and its bank's gradients read the
+    output's float32 cotangent whole (`combined.read`, row 21855). Two tokens of one row routed to one
+    identity expert, their cotangents 1 + 2**-8 and -1, leave the bank 2**-8 of the row, where the
+    cotangents rounded to bf16 first cancel to none, and the first token's row 1 + 2**-8."""
+    from dew.nn import moe
+    from dew.nn.expert_parameters import EXPERT_AXES
+
+    experts, width = 2, 8
+    bank = jnp.broadcast_to(jnp.eye(width, dtype=jnp.bfloat16), (experts, width, width))
+    ids, weights = jnp.zeros((2, 1), jnp.int32), jnp.ones((2, 1), jnp.float32)
+    moved = jnp.asarray([[1 + 2.0**-8] * width, [-1.0] * width], jnp.float32)
+
+    def project(rows, sizes, experts, kernel):
+        return moe.expert_projection(rows, kernel, sizes, jnp.bfloat16, "auto", None), ()
+
+    def gathered_project(rows, sizes, experts, kernel):
+        out = moe.expert_projection(rows, kernel, sizes, jnp.bfloat16, "auto", None, scatter=rows.slots)
+        return out, ()
+
+    def dispatched(x, bank):
+        return moe.expert_dispatch(project, x, ids, bank, [EXPERT_AXES["gate_proj"]], num_experts=experts,
+                                   dispatch="global", output_dtype=jnp.bfloat16, input_weights=weights,
+                                   combined=True, summed_dtype=jnp.float32,
+                                   gathered_project=gathered_project)[0]
+
+    out, pull = jax.vjp(dispatched, jnp.ones((2, width), jnp.float32), bank)
+    assert out.dtype == jnp.float32, out.dtype
+    d_x, d_bank = pull(moved)
+    np.testing.assert_array_equal(np.asarray(d_bank[0], np.float32), np.full((width, width), 2.0**-8))
+    np.testing.assert_array_equal(np.asarray(d_x[0]), np.full((width,), 1 + 2.0**-8, np.float32))
+
+
 def test_an_adapted_expert_layers_routes_weights_take_no_grouped_product_of_their_own():
     """An expert layer adapting its down projections (`LoRA`) in bf16, its tokens' routes combined in one
     wide accumulator its caller rounds (`combined.deferred_wide`): the routes' weights take their gradient

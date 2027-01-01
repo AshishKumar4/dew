@@ -51,8 +51,8 @@ class Combined:
     rounds the accumulator to the products' dtype once its other terms join (`deferred_wide`: an adapter's
     update, the devices' own experts' sums), so its output's cotangent holds no more than that dtype does,
     which its reverse reads it in whole (`read`); else the accumulator is the dispatch's output
-    (`expert_dispatch`'s `summed_dtype`), its cotangent as wide, the part of it that reading drops taken into
-    the routes' weights' cotangent (`pulled`'s `dropped`)."""
+    (`expert_dispatch`'s `summed_dtype`), its cotangent as wide, which every gradient of the product reads
+    whole: the rows', the matrices' and the routes' weights'."""
 
     order: jax.Array
     table: jax.Array
@@ -196,20 +196,15 @@ def scaled_operand(multiplied: tuple, combined) -> tuple:
     return rows, formed, (*arrays, combined.scales), (*axes, ('rows',))
 
 
-def pulled(product: jax.Array, operand: jax.Array, combined: Combined, dropped: jax.Array | None = None
-           ) -> tuple[jax.Array, jax.Array]:
+def pulled(product: jax.Array, operand: jax.Array, combined: Combined) -> tuple[jax.Array, jax.Array]:
     """From the input gradient's `product` (each slot's token's cotangent through the matrix, `[slots,
     depth]`) and the forward's `operand` rows: the operand's cotangent, each row times its slot's weight,
     and each route's weight's cotangent (`[tokens, top_k]`), its slot's row of `product` against the
     operand's, both at the working width (at least fp32, the weights' where wider) and summed there, rounded
     once to the weights' dtype, as Dew's products sum: a CPU's over the fp32 terms widened exactly and
     rounded once (`precision.widened_reduction`), where its loop over the row rounded each step, a route
-    weight's cotangent past twice the plain formula's error; wider terms its plain sum on every platform.
-    `dropped`, the input gradient's product of the part of a wide combine's cotangent its reading narrowed
-    away (`Combined.deferred`), its slots' sums added into the routes' weights' alone at their width."""
+    weight's cotangent past twice the plain formula's error; wider terms its plain sum on every platform."""
     gradient, per_slot = slot_gradients(product, operand, combined.scales, combined.weights.dtype)
-    if dropped is not None:
-        per_slot = per_slot + slot_gradients(dropped, operand, combined.scales, combined.weights.dtype)[1]
     return gradient, routed_weights(per_slot, combined)
 
 
@@ -270,13 +265,15 @@ def read(cotangent, saved, scatter, *, epilogue, first, named, out_dtype=None) -
     through: read where its rows landed (row 1376), or gathered here for an epilogue's derivative, which
     reads it row by row, or a stack's layer's input gradient, whose launch reads no slots, no table then; a
     combined product's tokens' cotangent read through each slot's token (`Combined.rows`), of a call of no
-    epilogue and no stacked layer, whose reverse weighs the slots' rows (`pulled`, `scaled_operand`). When
-    `scatter.wide` deferred the single final round to `out_dtype`, restores the `out_dtype` cotangent so
-    backward GEMMs stay in the compute dtype."""
+    epilogue and no stacked layer, whose reverse weighs the slots' rows (`pulled`, `scaled_operand`). A
+    wide combine whose caller rounds it to `out_dtype` (`Combined.deferred`) has a cotangent that dtype holds,
+    read in it, so the backward products stay in the compute dtype; any other wide combine's, the dispatch's
+    own output's, read as it arrives, each gradient formed from it whole, its route weight applied before
+    any product rounds it (`_worked`, `weighed_at`)."""
     from dew.nn.kernels._gemm import hooks, quantized
 
     if isinstance(scatter, Combined):
-        if scatter.wide and out_dtype is not None and cotangent is not None:
+        if scatter.deferred and out_dtype is not None and cotangent is not None:
             cotangent = cotangent.astype(out_dtype)
         return cotangent, saved, scatter.rows
     if scatter is None:
