@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
 from etils import epath
+from orbax.checkpoint._src.path import atomicity_defaults
 
 from dew import _position
 from dew._coordination import (
@@ -59,16 +60,36 @@ PROGRESS_FIELDS = frozenset((COMMITTED_TOKENS, CONSUMED_COMMITTED, CONSUMED_EXAM
                              DISPATCHED_MICROBATCHES, *EARLIER_WINDOW))
 
 
-def stands(path: epath.Path) -> bool:
-    """Whether the step at `path` is a committed one: it holds its record, and Orbax finalized it (a bucket's,
-    by its commit marker). What a deletion cut short leaves of a step keeps its finalized name without its
-    record, and is none. The record's absence is read off the step's listing, which raises where its storage
-    fails: `exists` reads an I/O error as absence, and a step that holds none is one retention deletes."""
+def _held(path: epath.Path) -> frozenset[str]:
+    """What the directory at `path` holds, by name; nothing where none is there. Its storage's failure is
+    raised: `exists`, which Orbax judges a checkpoint by (`is_checkpoint_finalized`), reads an I/O error as
+    absence, and a step read as absent or unfinished is one its reader deletes or writes over."""
     try:
-        held = {entry.name for entry in path.iterdir()}
-    except FileNotFoundError:
-        return False
-    return "_CHECKPOINT_METADATA" in held and ocp.utils.is_checkpoint_finalized(path)
+        return frozenset(entry.name for entry in path.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return frozenset()
+
+
+def recorded(path: epath.Path) -> bool:
+    """Whether the directory at `path` holds the record Orbax writes as it begins a checkpoint there."""
+    return "_CHECKPOINT_METADATA" in _held(path)
+
+
+def unfinished(path: epath.Path) -> bool:
+    """Whether `path` is where a write Orbax never committed lies, or a step set aside to be deleted
+    (`dew.checkpoints._room.set_aside`): by its temporary name, or where Orbax commits by a marker, a bucket
+    that renames nothing, by the want of one."""
+    if ocp.path.atomicity_types.TMP_DIR_SUFFIX in path.name:
+        return True
+    commits = atomicity_defaults.get_default_temporary_path_class(path)
+    return (commits is ocp.path.atomicity.CommitFileTemporaryPath
+            and ocp.path.atomicity_types.COMMIT_SUCCESS_FILE not in _held(path))
+
+
+def stands(path: epath.Path) -> bool:
+    """Whether a committed step stands at `path`: a directory named as one that holds no record of Orbax's is
+    none, whoever made it, read by no run and deleted by none."""
+    return recorded(path) and not unfinished(path)
 
 
 def step_header(path: epath.Path):
@@ -153,7 +174,8 @@ def saved_metrics(step: str) -> Mapping[str, float] | None:
 
 
 def any_step(checkpoints: Checkpoints) -> tuple[int | None, bool]:
-    """The newest step `checkpoints` hold of either tier, whatever it holds, which a run started afresh
+    """The newest step `checkpoints` hold of either tier, whatever it holds, a directory only named as one
+    among them (`Checkpoints._newest`'s `taken`), which a run started afresh
     (`resume="never"`) never writes beside (`Checkpoints.resumed`), and whether its storage failed the
     persistent tier's listing, said, the local tier's step kept, which the run's first save checks again
     (`dew.checkpoints._room.fresh_confirmed`; row 21711: an unreadable directory ended a run that resumes
@@ -163,7 +185,7 @@ def any_step(checkpoints: Checkpoints) -> tuple[int | None, bool]:
 
     local = checkpoints._local_latest()
     try:
-        return checkpoints._newest(None, local), False
+        return checkpoints._newest(None, local, taken=True), False
     except Exception as unread:
         if not storage_failed(unread):
             raise
@@ -173,9 +195,9 @@ def any_step(checkpoints: Checkpoints) -> tuple[int | None, bool]:
 
 
 def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) -> tuple[int | None, bool]:
-    """The newest step a resume reads (`Checkpoints._newest`) of the persistent tier and this process's
-    `local` one, as every process agrees it (`agreed_same`), and whether it is the local one apart from the
-    persistent tier: where some process's storage fails the persistent tier's listing (`storage_failed`, a
+    """The newest step a resume reads (`Checkpoints._newest`, `taken`) of the persistent tier and this
+    process's `local` one, as every process agrees it (`agreed_same`), and whether it is the local one apart
+    from the persistent tier: where some process's storage fails that tier's listing (`storage_failed`, a
     bucket's transport's among it), every process's local step, where each holds that same one, said; the
     listing's failure raised on every process otherwise, the failing process's own, a peer's on the others,
     never read as a tier with no step (row 21711: an I/O error listing the persistent tier ended a run whose
@@ -186,7 +208,7 @@ def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) 
 
     unread: Exception | None = None
     try:
-        found = checkpoints._newest(RESUME, local)
+        found = checkpoints._newest(RESUME, local, taken=True)
     except Exception as failure:
         found, unread = local, failure
     kind = None if unread is None else "storage" if storage_failed(unread) else "program"

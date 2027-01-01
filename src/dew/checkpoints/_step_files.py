@@ -9,13 +9,12 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-import orbax.checkpoint as ocp
 from etils import epath
 
 from dew._coordination import agreed_from_process_zero
 from dew._records import JSON, json_value, listed, record, text
 from dew.checkpoints._payloads import MODEL, ONE_ITEM, _frozen_held, _held_payloads
-from dew.checkpoints._step_records import step_header
+from dew.checkpoints._step_records import step_header, unfinished
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
@@ -50,7 +49,7 @@ def frozen_swept(checkpoints: Checkpoints, recorded: set[str]) -> set[str]:
                                   checkpoints._payloads(kept.step))
             referenced.update(value for values in frozen.values() for value in values.values())
         for path in root.iterdir():
-            if path.name not in referenced or not ocp.utils.is_checkpoint_finalized(path):
+            if path.name not in referenced or unfinished(path):
                 path.rmtree()
         return [path.name for path in root.iterdir()]
 

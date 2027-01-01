@@ -6,7 +6,7 @@ handle, a permission, a read-only filesystem, a deadline), or a failure raised w
 that no bug raises (`BUGS`). Every process agrees what each process's save failed on (`agreed_fault`), so
 every process recovers together, a failure of the code, or an interrupt, ends every one alike. A save mid-run
 its storage fails is skipped, said with its cause, the processes it failed on and what fixes it, and the run
-trains on, its local copy written as ever; a fault other than room lets the store's manager go, so the
+trains on, its local copy written as ever; every fault lets the store's manager go, so the
 next save opens it again, its directory checked anew. A run's last save is tried again until it lands, its
 trained state held, up to the checkpoints' wait, or written to a directory its operator names instead
 (`waited`); a run's checkpoints are checked as it starts (`preflight`). Every recovery's clearing of what a
@@ -36,6 +36,7 @@ import errno
 import json
 import logging
 import os
+import secrets
 import select
 import signal
 import sys
@@ -48,6 +49,7 @@ import jax
 import numpy as np
 import orbax.checkpoint as ocp
 from etils import epath
+from orbax.checkpoint._src.path.deleter import StandardCheckpointDeleter
 
 from dew._coordination import (
     PeerFailure,
@@ -59,14 +61,14 @@ from dew._coordination import (
     from_every_process,
     participants,
 )
-from dew._files import written_once
+from dew._files import is_uri, written_once
 from dew._interrupts import HEARD, interrupts_firm, interrupts_held, interrupts_let
-from dew._records import JSON, integer, json_value, listed
+from dew._records import JSON, integer, listed
 from dew._waits import Notice, condition_waited
 from dew.checkpoints._payloads import RESUME
 from dew.checkpoints._run_record import RUN_FILE, ForeignRun, identified, record_text, run_record
 from dew.checkpoints._step_files import FROZEN_STORE
-from dew.checkpoints._step_records import UnsharedDirectory, _check_shared
+from dew.checkpoints._step_records import UnsharedDirectory, _check_shared, recorded, stands, unfinished
 from dew.checkpoints.submesh import unique_shards
 from dew.telemetry.records import CheckpointSkipped
 
@@ -276,20 +278,54 @@ def agreed_fault(checkpoints: Checkpoints, error: BaseException | None, size: in
 
 
 def cleared(directory: str) -> None:
-    """The partial writes in `directory` of saves that failed, or whose process was killed, removed while no
-    save is in flight, by the process that writes the directory: each step's, and each frozen collection's a
-    save stores beside them (`FROZEN_STORE`), whatever Orbax's commit protocol there left it as, a temporary
-    name, or on a store that renames nothing (a bucket) its own name with no commit marker."""
+    """The partial writes in `directory` of saves that failed, or whose process was killed, and the steps a
+    deletion set aside and did not finish (`set_aside`), removed while no save is in flight, by the process
+    that writes the directory (`unfinished`): each step's, and each frozen collection's a save stores beside
+    them (`FROZEN_STORE`). A directory whose whole name is a step's, a bucket's partial write among them, is
+    Orbax's only where it holds Orbax's record (`recorded`)."""
     root = epath.Path(directory)
     if not root.exists():
         # A first local save that found no room to make its directory wrote nothing.
         return
     store = root / FROZEN_STORE
     # A step is named by its number, a temporary one by its number and Orbax's suffix; no other entry is.
-    steps = [entry for entry in root.iterdir() if entry.name.partition(".")[0].isdigit()]
+    steps = [entry for entry in root.iterdir() if entry.name.partition(".")[0].isdigit()
+             and (not entry.name.isdigit() or recorded(entry))]
     for entry in [*steps, *(store.iterdir() if store.exists() else ())]:
-        if not ocp.utils.is_checkpoint_finalized(entry):
+        if unfinished(entry):
             entry.rmtree()
+
+
+DELETED = f"{ocp.path.atomicity_types.TMP_DIR_SUFFIX}-deleted-"
+"""What a step's directory is renamed with as its owner deletes it (`set_aside`), past its step: Orbax's
+temporary suffix, which no listing reads as a step and `cleared` removes."""
+
+
+def set_aside(step: epath.Path) -> epath.Path:
+    """The directory of a committed `step` its owner deletes, renamed in one call (`DELETED`), and where it
+    then lies, so what a deletion cut short leaves is never a directory named as a step. A bucket, which
+    renames nothing, has its step deleted where it lies."""
+    if is_uri(str(step)):
+        return step
+    gone = step.with_name(f"{step.name}{DELETED}{secrets.token_hex(4)}")
+    step.rename(gone)
+    return gone
+
+
+class StepDeleter(StandardCheckpointDeleter):
+    """Orbax's deletion of a step retention keeps for no reader, once the save past it has committed: the
+    step set aside first (`set_aside`), what its storage then fails to remove of it said and left to
+    `cleared`, as no step's and no failure of the save."""
+
+    def _delete_step_permanently(self, step: int, delete_target: epath.Path) -> None:
+        gone = set_aside(delete_target)
+        try:
+            super()._delete_step_permanently(step, gone)
+        except OSError as failed:
+            if gone == delete_target:
+                raise
+            _log.warning("step %d, kept no longer, was not removed whole (%r): what is left of it is in %s, "
+                         "which the next clearing of the run's directory removes", step, failed, gone)
 
 
 def by_owner(phase: str, delete: Callable[[], None]) -> None:
@@ -404,15 +440,15 @@ def recovered(checkpoints: Checkpoints, fault: Fault) -> None:
     (`cleared`, `by_owner`), best-effort (`maintained`), the steps committed before the save untouched; none
     where another run's record stood there, which the save never wrote into, every process alike (row 21728:
     the clearing deleted the other run's partial writes), or where a run started afresh has not yet read the
-    directory it saves to (`fresh_confirmed`). A fault other than room lets the store's manager go
-    (`reopened`)."""
+    directory it saves to (`fresh_confirmed`). The store's manager is let go whatever the fault
+    (`reopened`): one whose save failed past its commit lists the steps from before the save, and Orbax would
+    delete the step it committed to write it again."""
     if not fault.foreign and not checkpoints._unconfirmed:
         try:
             by_owner("a failed save's partial writes cleared", lambda: cleared(checkpoints.directory))
         except Exception as clearing:
             maintained(checkpoints, "a failed save's clearing", clearing)
-    if not fault.room:
-        reopened(checkpoints)
+    reopened(checkpoints)
 
 
 def fresh_confirmed(checkpoints: Checkpoints) -> None:
@@ -425,32 +461,32 @@ def fresh_confirmed(checkpoints: Checkpoints) -> None:
     if not checkpoints._unconfirmed:
         return
     with checkpoints._storage(seam=True):
-        held = listed(agreed_from_process_zero("a fresh run's directory listed",
-                                               lambda: json_value(checkpoints.committed(), "the steps")),
-                      "the steps a fresh run's directory holds", read=integer, what="a list of steps")
-    if held:
-        raise ValueError(f"resume='never' starts a run afresh here, and {checkpoints.directory} holds steps "
-                         f"{held}; give the new run a directory of its own")
+        held = agreed_from_process_zero("a fresh run's directory listed",
+                                        lambda: checkpoints._newest(None, None, taken=True))
+    if held is not None:
+        raise ValueError(f"resume='never' starts a run afresh here, and {checkpoints.directory} holds a step "
+                         f"at {held}; give the new run a directory of its own")
     checkpoints._unconfirmed = False
 
 
-def landed_held(checkpoints: Checkpoints, store: ocp.CheckpointManager, step: int, save: str | None,
-                payloads: Collection[str], provisional: bool) -> bool:
+def landed_held(checkpoints: Checkpoints, step: int, save: str | None, payloads: Collection[str],
+                provisional: bool) -> bool:
     """Whether a save of `step` under generation `save` (`Checkpoints.save`'s, one the pool agrees) has landed
-    already, taken as landed where it has: its store lists the step, as Orbax's refusal of a step it holds
-    reads it, under that generation, every one of the `payloads` it writes among the step's, one verdict every
-    process reaches together, its read its storage's (`Checkpoints._storage`); a pool whose stores list the
-    step apart refused on every process alike (`PoolDiffers`), a fault of its storage, the store reopened for
-    the next save (row 21851: a process whose store missed the step went on to the write its peer never came
-    to). So a resume's local copy, chosen as the persistent tier's listing failed, is one save with the
-    persistent write the store lists once it recovers, which the run's end, rolled back to the step, saves
+    already, taken as landed where it has: the step stands in its directory (`stands`) under that generation,
+    every one of the `payloads` it writes among its items, one verdict every process reaches together, its
+    read its storage's (`Checkpoints._storage`), never off the store's list, which misses a step committed
+    past a failed landing or one its storage failed to probe, and Orbax deletes a step its list misses to
+    write it again; a pool that reads the step apart refused on every process alike (`PoolDiffers`), a fault
+    of its storage. So a resume's local copy, chosen as the persistent tier's listing failed, is one save with
+    the persistent write the store lists once it recovers, which the run's end, rolled back to the step, saves
     again (row 21840: written again, Orbax refused it, `force` or not), the step held whole for its scores
     where `provisional`, as a save's write holds it, and lacking no longer, so they publish (row 21852)."""
     if save is None:
         return False
     with checkpoints._storage(seam=True):
-        held = agreed_same("a save's generation held", lambda: step in store.all_steps() and (
-            checkpoints._custom(step).get("save") == save
+        held = agreed_same("a save's generation held", lambda: (
+            stands(epath.Path(checkpoints.path(step)))
+            and checkpoints._custom(step).get("save") == save
             and set(payloads) <= set(checkpoints._payloads(step))))
     if held:
         checkpoints._provisional = step if provisional else None
@@ -626,7 +662,8 @@ def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> I
     for step in standing.older:
         if broadcast_from_process_zero(jax.process_index() == 0 and holds(checkpoints, size)):
             return
-        by_owner("a step deleted for room", epath.Path(checkpoints.path(step)).rmtree)
+        by_owner("a step deleted for room",
+                 lambda step=step: set_aside(epath.Path(checkpoints.path(step))).rmtree())
         agreed("the steps standing past a deletion for room", checkpoints._open().reload)
         checkpoints._committed.pop(step, None)
         checkpoints._metadata = None
@@ -762,7 +799,7 @@ def _claimed(checkpoints: Checkpoints, directory: str) -> str | None:
     root = epath.Path(directory)
     path = root / RUN_FILE
     steps = sorted(int(entry.name) for entry in (root.iterdir() if root.exists() else ())
-                   if entry.name.isdigit() and ocp.utils.is_checkpoint_finalized(entry))
+                   if entry.name.isdigit() and not unfinished(entry))
     if steps and not path.exists():
         return f"holds the checkpoints of steps {steps}, which no run's record owns"
     root.mkdir(parents=True, exist_ok=True)

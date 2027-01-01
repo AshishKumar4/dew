@@ -126,7 +126,7 @@ class RankedSteps(preservation.PreservationPolicy):
             owner._plan = None
             return [True] * len(checkpoints)
         held = _plan_read(told)
-        owner._plan = (max(checkpoint.step for checkpoint in checkpoints), held) if held else None
+        owner._plan = (max(held), held) if held else None
         deleting = owner._deleting
         # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
         # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
@@ -153,13 +153,10 @@ class RankedSteps(preservation.PreservationPolicy):
         def custom(step: int) -> dict:
             return records[step][1] if step in records else owner._custom(step)
 
-        # What a deletion cut short left of a step (`stands`) serves no reader: planned no items, it goes with
-        # the steps this save's retention deletes.
-        left: dict[int, frozenset[str]] = {checkpoint.step: frozenset() for checkpoint in checkpoints
-                                           if owner._known(checkpoint.step) is None}
+        # Orbax lists every directory named as a step: one that holds none (`stands`) is unplanned, and stays.
         checkpoints = [Retained(checkpoint.step, records[checkpoint.step][0], checkpoint.time)
                        if checkpoint.step in records else checkpoint for checkpoint in checkpoints
-                       if checkpoint.step not in left]
+                       if owner._known(checkpoint.step) is not None]
         ordered = sorted(checkpoints, key=lambda checkpoint: checkpoint.step)
         roles: dict[int, set[str]] = {checkpoint.step: set() for checkpoint in ordered}
 
@@ -217,8 +214,8 @@ class RankedSteps(preservation.PreservationPolicy):
                 roles[checkpoint.step].add(PROFILES)
             if checkpoint.step == owner._provisional:
                 roles[checkpoint.step].add(RESUME)
-        return {**left, **{step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
-                           for step, held in roles.items()}}
+        return {step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
+                for step, held in roles.items()}
 
 
 def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, float],
@@ -299,10 +296,9 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
                           if save.step in active], preservation.PreservationContext())
         candidates, context = inventory
         kept = [save for save in candidates if save.step in active]
-        newest = max((save.step for save in kept), default=None)
         inventories.append(inventory)
-        plan = None if newest is None else RankedSteps(checkpoints).plan(kept, context, store)
-        return None if plan is None else {"newest": newest, "plan": _plan_written(plan)}
+        plan = RankedSteps(checkpoints).plan(kept, context, store)
+        return {"newest": max(plan), "plan": _plan_written(plan)} if plan else None
 
     # Inventoried and planned by process 0, every process told its plan in one agreement, installed only once
     # it has passed on every one: whatever ends it anywhere, a failure or an interrupt, leaves every process

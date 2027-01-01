@@ -141,6 +141,7 @@ from dew.checkpoints._replicas import (
 from dew.checkpoints._room import (
     Deletion,
     Room,
+    StepDeleter,
     cleared,
     deletion_settled,
     fresh_confirmed,
@@ -947,7 +948,8 @@ class Checkpoints:
                 else epath.Path(self.path(step)))
         header = step_header(path)
         if header is None:
-            raise ValueError(f"checkpoint {step} in {self.directory} is no longer available")
+            raise ValueError(f"{path} holds no checkpoint: step {step} is no longer there, or the directory "
+                             "is none of the run's, which then needs a directory of its own")
         return header
 
     def _custom_of(self, step: int) -> Mapping[str, object]:
@@ -1092,6 +1094,7 @@ class Checkpoints:
         handlers = {name: _handler(self.codec) for name in (*ROLES, ONE_ITEM)}
         store = ocp.CheckpointManager(self.directory, options=options, item_handlers=handlers)
         self._commits.over(_commits.writer_of(store))
+        store._checkpoint_deleter = StepDeleter(store.directory, name_format=ocp.step.standard_name_format())
         return store
 
     def _step_metadata(self, step: int, *, local: bool = False) -> _StepFacts:
@@ -1189,13 +1192,20 @@ class Checkpoints:
             return self._reading_resume[0].step
         return self._newest(RESUME, self._local_latest())
 
-    def _newest(self, reads: str | None, local: int | None) -> int | None:
-        """Newest step holding `reads` among committed persistent saves and the local whole state."""
+    def _newest(self, reads: str | None, local: int | None, *, taken: bool = False) -> int | None:
+        """Newest step holding `reads` among committed persistent saves and the local whole state; `taken`, as
+        a run chooses where it starts, a directory named as a step newer than any that stands among them: the
+        run would come to write through it, and reading it as its step refuses it (`_header`)."""
         steps = (self._manager.all_steps() if self._manager is not None
                  else [found.step for found in ocp.step.standard_name_format().find_all(self.directory)])
-        found = (step for step in sorted(steps, reverse=True)
-                 if self._complete(step) and (reads is None or reads in self._roles_held(step)))
-        persistent = next(found, None)
+        persistent, stood = None, False
+        for step in sorted(steps, reverse=True):
+            standing = self._complete(step)
+            if (standing and (reads is None or reads in self._roles_held(step))) or (
+                    taken and not standing and not stood):
+                persistent = step
+                break
+            stood = stood or standing
         return max((s for s in (persistent, local) if s is not None), default=None)
 
     def resumed(self, resume: Resume = "auto") -> int | None:
@@ -1362,7 +1372,7 @@ class Checkpoints:
                   "primary": primary or (rankings[0].metric if rankings else None),
                   "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping),
                   **({"frozen_paths": paths} if paths else {})}
-        if landed_held(self, persistent, step, _save, payloads, provisional):
+        if landed_held(self, step, _save, payloads, provisional):
             return
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
