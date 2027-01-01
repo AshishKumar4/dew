@@ -120,7 +120,7 @@ from dew.nn.sharding import abstract, leading_row
 from dew.nn.stored_rules import stored_rule
 
 if TYPE_CHECKING:
-    from qwix import QArray, QtProvider, QuantizationProvider, QuantizationRule
+    from qwix import QtProvider, QuantizationProvider, QuantizationRule
     from qwix._src.core.qarray import HowToQuantize
 
     from dew.batch import Variables

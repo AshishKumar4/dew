@@ -545,12 +545,15 @@ def layer_structures(variables: Mapping[str, Mapping], layers: int, *, prefix: s
     return tuple((bank, layered[first]) for bank, first in zip(banks, read, strict=True))
 
 
+_Structure = tuple[jax.tree_util.PyTreeDef]
+"""A tree's structure in a one-element tuple: JAX declares `PyTreeDef` as a value, which a type admits only
+inside another (`dew.nn.host_memory._Structure`)."""
+
+
 def structure_scopes(structure: tuple) -> frozenset[tuple[str, ...]]:
     """The module scopes beneath a layer at which its `layer_structures` entry holds parameters: each
     parameter's module and every module above it, as the layer's own suffixes."""
-    # A tree's structure in a one-element tuple: JAX declares `PyTreeDef` as a value, which a type admits only
-    # inside another (`dew.nn.host_memory._Structure`).
-    def paths(node: tuple[jax.tree_util.PyTreeDef]) -> Iterator[tuple[str, ...]]:
+    def paths(node: _Structure) -> Iterator[tuple[str, ...]]:
         (tree,) = node
         held = tree.node_data()
         if held is None or not issubclass(held[0], Mapping):
