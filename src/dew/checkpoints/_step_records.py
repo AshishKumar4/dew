@@ -215,9 +215,16 @@ def saved_metrics(step: str) -> Mapping[str, float] | None:
     return json.loads(path.read_text()) if path.exists() else None
 
 
+def newest_taken(checkpoints: Checkpoints) -> int | None:
+    """The newest step a directory of the persistent tier is named for, whatever it holds but a write Orbax
+    never committed: what a run started afresh never writes beside."""
+    return next((step for step in sorted(checkpoints._named(), reverse=True)
+                 if place(epath.Path(checkpoints.path(step))) != "unfinished"), None)
+
+
 def any_step(checkpoints: Checkpoints) -> tuple[int | None, bool]:
     """The newest step `checkpoints` hold of either tier, whatever it holds, a directory only named as one
-    among them (`Checkpoints._taken`), which a run started afresh
+    among them (`newest_taken`), which a run started afresh
     (`resume="never"`) never writes beside (`Checkpoints.resumed`), and whether its storage failed the
     persistent tier's listing, said, the local tier's step kept, which the run's first save checks again
     (`dew.checkpoints._room.fresh_confirmed`; row 21711: an unreadable directory ended a run that resumes
@@ -227,7 +234,8 @@ def any_step(checkpoints: Checkpoints) -> tuple[int | None, bool]:
 
     local = checkpoints._local_latest()
     try:
-        return max((step for step in (checkpoints._taken(), local) if step is not None), default=None), False
+        found = newest_taken(checkpoints)
+        return max((step for step in (found, local) if step is not None), default=None), False
     except Exception as unread:
         if not storage_failed(unread):
             raise

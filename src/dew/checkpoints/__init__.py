@@ -206,7 +206,6 @@ from dew.checkpoints._step_records import (
     counted_processes,
     gather_positions,
     named_steps,
-    place,
     position_table,
     read_position,
     saved_metrics,
@@ -1197,12 +1196,6 @@ class Checkpoints:
         """The steps the persistent directory's entries are named for, whatever they hold: as the open store
         lists them, else as the directory does, which raises where its storage fails."""
         return self._manager.all_steps() if self._manager is not None else named_steps(self.directory)
-
-    def _taken(self) -> int | None:
-        """The newest step a directory there is named for, whatever it holds but a write Orbax never
-        committed: what a run started afresh never writes beside."""
-        return next((step for step in sorted(self._named(), reverse=True)
-                     if place(epath.Path(self.path(step))) != "unfinished"), None)
 
     def _newest(self, reads: str | None, local: int | None) -> int | None:
         """Newest step holding `reads` among committed persistent saves and the local whole state."""

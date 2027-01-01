@@ -72,6 +72,7 @@ from dew.checkpoints._step_records import (
     UnsharedDirectory,
     _check_shared,
     named_steps,
+    newest_taken,
     place,
     stands,
     unfinished,
@@ -480,7 +481,7 @@ def fresh_confirmed(checkpoints: Checkpoints) -> None:
     if not checkpoints._unconfirmed:
         return
     with checkpoints._storage(seam=True):
-        held = agreed_from_process_zero("a fresh run's directory listed", checkpoints._taken)
+        held = agreed_from_process_zero("a fresh run's directory listed", lambda: newest_taken(checkpoints))
     if held is not None:
         raise ValueError(f"resume='never' starts a run afresh here, and {checkpoints.directory} holds a step "
                          f"at {held}; give the new run a directory of its own")

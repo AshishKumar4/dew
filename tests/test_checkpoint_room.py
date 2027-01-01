@@ -547,13 +547,14 @@ def test_a_run_saves_in_a_bucket_beside_what_is_not_its_own(tmp_path, monkeypatc
     rename, and `lists` a directory that is not there as gcsfs or TensorFlow does for etils: over what a
     killed first save left, each of its saves lands, retention keeps the newest, a longer run resumes it, and
     the directories beside its steps named much as they are stay as they were (every save failed on
-    TensorFlow's error, and the clearing deleted each name that began with a number and a dot)."""
-    marked = ocp.path.atomicity.CommitFileTemporaryPath
+    TensorFlow's error, and the clearing deleted each name that began with a number and a dot). A step
+    TensorFlow does not find for a fault of the storage is none the run starts over beside."""
+    marked, faulted = ocp.path.atomicity.CommitFileTemporaryPath, set()
     for chosen in ("get_default_temporary_path_class", "get_item_default_temporary_path_class"):
         monkeypatch.setattr(atomicity_defaults, chosen, lambda *given, **asked: marked)
     if lists == "tensorflow":
         def listdir(path):
-            if not os.path.isdir(path):
+            if path in faulted or not os.path.isdir(path):
                 raise NotFoundError(f"Could not find directory {path}")
             return os.listdir(path)
 
@@ -565,6 +566,11 @@ def test_a_run_saves_in_a_bucket_beside_what_is_not_its_own(tmp_path, monkeypatc
     (tmp_path / "1" / "_CHECKPOINT_METADATA").write_text("{}")
     kept_run(tmp_path, 3, checkpoint_every=1, resume="never")
     assert named_steps(tmp_path) == [3]
+    if lists == "tensorflow":
+        faulted.add(str(tmp_path / "3"))
+        with pytest.raises(NotFoundError):
+            kept_run(tmp_path, 4)
+        faulted.clear()
     tracker = RecordingTracker()
     kept_run(tmp_path, 4, tracker=tracker)
     started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
