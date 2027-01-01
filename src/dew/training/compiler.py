@@ -2028,8 +2028,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                          split: int, gathered: int | None, rung: dict[str, JSON]) -> None:
         sites = tuple("/".join((*site.root, *site.namespace)) for site in stepping.staging.sites)
         self._last_pretrace = _PretraceInfo(
-            digest=self._pretrace_digest(stepping, state, batch, mesh, placement, split,
-                                         device_target(own_device(mesh.devices.flat))),
+            digest=self._pretrace_digest(stepping, state, batch, mesh, placement, split, gpu_target()),
             gathered=gathered,
             examples=stepping.shape.examples,
             inspection=stepping.settings.inspection is not None,
