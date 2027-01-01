@@ -423,6 +423,17 @@ def test_the_order_of_a_modules_bindings_and_a_name_its_package_lends_are_the_ru
     assert reused() == [True, False], "a release's version"
 
 
+CLASSED = """import sys
+import types
+
+
+class Lazy(types.ModuleType):
+    pass
+
+
+LIMIT = 5
+sys.modules[__name__].__class__ = Lazy
+"""
 REGISTERING = """registry = []
 
 
@@ -440,20 +451,24 @@ def test_a_value_the_checkouts_code_makes_and_a_module_pytest_rewrites_are_their
         ci, tmp_path, monkeypatch, cache_worker):
     """A builtin's call on a value the checkout's code made runs that code (an `__iter__` that registers):
     added, it reruns the run that reads what it changed. A module pytest rewrites (`register_assert_rewrite`),
-    loaded by pytest's own loader, records each name taken of it as any other does."""
+    loaded by pytest's own loader, and one that gives itself a class of its own, record each name taken of
+    them as any other does."""
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "conftest.py": ON_SRC + "import pytest\npytest.register_assert_rewrite('rewritten')\n",
         "test_registry.py": ON_SRC + "import registering\ndef test_registry():\n"
                                      "    assert registering.registry == []\n",
         "test_rewritten.py": ON_SRC + "import rewritten\ndef test_rewritten():\n"
-                                     "    assert rewritten.LIMIT == 3\n"},
-        {"registering.py": REGISTERING, "rewritten.py": "LIMIT = 3\n"})
-    assert reused() == [True, True]
+                                     "    assert rewritten.LIMIT == 3\n",
+        "test_classed.py": ON_SRC + "import classed\ndef test_classed():\n    assert classed.LIMIT == 5\n"},
+        {"registering.py": REGISTERING, "rewritten.py": "LIMIT = 3\n", "classed.py": CLASSED})
+    assert reused() == [True, True, True]
     (tmp_path / "src/registering.py").write_text(REGISTERING + "unused = list(adapter)\n")
-    assert reused() == [False, True], "a builtin's call that runs the checkout's code"
+    assert reused() == [False, True, True], "a builtin's call that runs the checkout's code"
     (tmp_path / "src/registering.py").write_text(REGISTERING)
     (tmp_path / "src/rewritten.py").write_text("LIMIT = 4\n")
-    assert reused() == [True, False], "a name of a module pytest rewrote"
+    assert reused() == [True, False, True], "a name of a module pytest rewrote"
+    (tmp_path / "src/classed.py").write_text(CLASSED.replace("LIMIT = 5", "LIMIT = 6"))
+    assert reused() == [True, True, False], "a name of a module of a class of its own"
 
 
 def test_what_a_run_sees_of_code_it_never_entered_is_its_input(ci, tmp_path, monkeypatch, cache_worker):

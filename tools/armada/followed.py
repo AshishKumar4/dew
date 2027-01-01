@@ -179,9 +179,13 @@ def code_units(code: types.CodeType, root: str) -> list[str]:
     return [unit, *(f"{path}{CODE}{BIND}{name}" for name in globals_read(code))]
 
 
+_WATCHING: dict[type, tuple[str, Callable[[str], None]]] = {}
+"""Each watched module class (`_watched`), by the module and the writer it watches for."""
+
+
 @functools.cache
-def _watched(path: str, write: Callable[[str], None]) -> type:
-    """The module class that passes each name taken of checkout module `path` to `write` (`watch`)."""
+def _watched(path: str, write: Callable[[str], None], base: type = types.ModuleType) -> type:
+    """The module class, over `base`, that passes each name taken of checkout module `path` to `write` (`watch`)."""
     own = frozenset(dir(types.ModuleType)) - WHOLE_NAMESPACE
 
     def whole(module: types.ModuleType) -> None:
@@ -194,7 +198,7 @@ def _watched(path: str, write: Callable[[str], None]) -> type:
             frame = frame.f_back
         write(f"{path}{CODE}{BOUND}")
 
-    class Watched(types.ModuleType):
+    class Watched(base):
         def __getattribute__(self, name):
             if name in WHOLE_NAMESPACE:
                 whole(self)
@@ -206,6 +210,14 @@ def _watched(path: str, write: Callable[[str], None]) -> type:
             whole(self)
             return super().__dir__()
 
+        def __setattr__(self, name, value):
+            # A module that gives itself a class (a lazy loader's) keeps its reads watched: this one over that one.
+            if (name == "__class__" and isinstance(value, type) and issubclass(value, types.ModuleType)
+                    and value not in _WATCHING):
+                value = _watched(path, write, value)
+            super().__setattr__(name, value)
+
+    _WATCHING[Watched] = (path, write)
     return Watched
 
 
@@ -215,18 +227,20 @@ def watch(code: types.CodeType, frame: types.FrameType, root: str, write: Callab
     class that passes each name taken of it to `write` as that name's unit (`BIND`), `from` imports, attributes,
     `getattr` of any name, a pickle's, however a run reaches it, and its whole namespace (`BOUND`) where the run
     reads `WHOLE_NAMESPACE` or lists it; where the import system holds no module of that namespace (a body run
-    into a namespace of its own) or it is of another class, every name it binds at once (`BOUND`), which a read of
-    any of them needs. A module type's own methods and what the import system keeps (`KEPT_BY_IMPORT`) say
-    nothing of what it binds."""
+    into a namespace of its own) or another module's or body's watch holds it, every name it binds at once
+    (`BOUND`), which a read of any of them needs. A module of a class of its own, given it then or later, keeps
+    that class under this one. A module type's own methods and what the import system keeps (`KEPT_BY_IMPORT`)
+    say nothing of what it binds."""
     name = os.path.basename(code.co_filename)
     if name.startswith("test_") or name == "conftest.py":
         return
     path = code.co_filename[len(root):]
     module = sys.modules.get(frame.f_globals.get("__name__", ""))
     held = module is not None and types.ModuleType.__getattribute__(module, "__dict__") is frame.f_globals
-    if held and type(module) is types.ModuleType:
-        module.__class__ = _watched(path, write)
-    elif not held or type(module) is not _watched(path, write):
+    watched = _WATCHING.get(type(module)) if held else None
+    if held and watched is None:
+        module.__class__ = _watched(path, write, type(module))
+    elif watched != (path, write):
         write(f"{path}{CODE}{BOUND}")
 
 
