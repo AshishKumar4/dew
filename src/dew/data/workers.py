@@ -128,19 +128,20 @@ class _Unpickled(cloudpickle.Pickler):
         self._flat: dict[int, object] = {}
 
     def persistent_id(self, pickled) -> int | None:
-        """None, which pickles `pickled`; an id where it holds atoms alone, sized here in one pass over them: a
-        call for each of a corpus's tokens would cost many times its pickling."""
-        kind = type(pickled)
-        if isinstance(pickled, (list, tuple, set, frozenset)) and (kinds := {*map(type, pickled)}) <= _ATOMS:
+        """None, which pickles `pickled`; an id where it holds atoms alone, sized here in one pass over
+        them: a call for each of a corpus's tokens would cost many times its pickling."""
+        boxed = isinstance(pickled, (list, tuple, set, frozenset))
+        if boxed and (kinds := {*map(type, pickled)}) <= _ATOMS:
             if id(pickled) not in self._flat:
                 self._flat[id(pickled)] = pickled  # Held, so no other object takes its id.
-                self.holds += sum(map(sys.getsizeof, pickled), sys.getsizeof(pickled)) + _ROUNDED * len(pickled)
+                self.holds += sum(map(sys.getsizeof, pickled), sys.getsizeof(pickled))
+                self.holds += _ROUNDED * len(pickled)
                 if kinds == {int}:
                     self.holds -= (sys.getsizeof(1) + _ROUNDED) * sum(map(_CACHED.__contains__, pickled))
             return 0
         if isinstance(pickled, pickle.PickleBuffer):
             self.holds += memoryview(pickled).nbytes  # An array's own data, or an Arrow table's.
-        elif kind in _ATOMS or isinstance(pickled, (dict, list, tuple, set, frozenset)):
+        elif boxed or isinstance(pickled, dict) or type(pickled) in _ATOMS:
             self.holds += sys.getsizeof(pickled) + _ROUNDED
         elif not isinstance(pickled, _NAMED):
             self.holds += object.__sizeof__(pickled) + 2 * _ROUNDED
