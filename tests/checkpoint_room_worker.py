@@ -458,6 +458,43 @@ def planned_save(args) -> dict:
     return report
 
 
+def unlisted_generation(args) -> dict:
+    """Two processes saving step 1 of a fit's state under one generation, then, through a fresh handle on the
+    run whose listing on process 1 misses the step, that step again under its generation and then step 2,
+    each as a run's save mid-run is taken (`Checkpoints.written`): reports whether each save was taken and the
+    steps committed."""
+    import dataclasses
+    import functools
+    from unittest import mock
+
+    import jax
+    import orbax.checkpoint as ocp
+
+    from dew.checkpoints import Checkpoints
+
+    state, run = _one_step(args)
+    with Checkpoints(run, keep=10) as saves:
+        saves.save(1, state, _save="generation-1")
+        saves.wait()
+    names = type(ocp.step.standard_name_format())
+    find_all = names.find_all
+
+    def listed(name_format, root):
+        found = list(find_all(name_format, root))
+        return [held for held in found if held.step != 1] if jax.process_index() == 1 else found
+
+    checkpoints, taken = Checkpoints(run, keep=10), []
+    with mock.patch.object(names, "find_all", listed):
+        for step, save in ((1, "generation-1"), (2, None)):
+            saved = dataclasses.replace(state, step=state.step + step - 1)
+            write = functools.partial(checkpoints.save, step, saved, _save=save)
+            taken.append(checkpoints.written(step, write, final=False, say=print))
+            checkpoints.wait()
+    report = {"taken": taken, "committed": checkpoints.committed()}
+    checkpoints.close()
+    return report
+
+
 def _one_step(args):
     """A fit's state after one step, and the run's directory beside `args.out`."""
     import jax
@@ -1613,7 +1650,8 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank,
          "blind_record": blind_rank, "signalled_wait": signalled_wait,
          "unopened_inventory": unopened_inventory, "named_resume": named_resume, "planned_save": planned_save,
-         "stale_plan": stale_plan, "unread_metrics": unread_metrics, "unlooked_root": unread_metrics}
+         "stale_plan": stale_plan, "unread_metrics": unread_metrics, "unlooked_root": unread_metrics,
+         "unlisted_generation": unlisted_generation}
 
 
 def main(argv=None) -> None:

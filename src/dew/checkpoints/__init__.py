@@ -144,8 +144,8 @@ from dew.checkpoints._room import (
     cleared,
     deletion_settled,
     fresh_confirmed,
-    held_already,
     landed,
+    landed_held,
     maintained,
     need,
     written,
@@ -1362,8 +1362,7 @@ class Checkpoints:
                   "primary": primary or (rankings[0].metric if rankings else None),
                   "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping),
                   **({"frozen_paths": paths} if paths else {})}
-        if held_already(self, persistent, step, _save, payloads):
-            self._provisional = step if provisional else None
+        if landed_held(self, persistent, step, _save, payloads, provisional):
             return
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
