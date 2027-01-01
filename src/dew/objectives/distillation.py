@@ -1158,7 +1158,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                 statistics, aux, student = self.student.predict(
                     student_variables, batch, student_step, train=step.training, layers=student_layers,
                     logits=whole, ce_gate=self.ce_gate, correct=correct)
-            with _teacher_numerics(in_recipe=self._teacher_in_recipe):
+            with _teacher_numerics(in_recipe=self._teacher_in_recipe), self.teacher.boxes():
                 _, _, teacher = self.teacher.predict(teacher_variables, taught, teacher_step, train=False,
                                                      layers=layers, logits=whole)
             if (student.logits is not None and teacher.logits is not None
@@ -1184,7 +1184,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         # language model's.
         from dew.objectives.lm.chunked import head_distillation
 
-        with _teacher_numerics(in_recipe=self._teacher_in_recipe):
+        with _teacher_numerics(in_recipe=self._teacher_in_recipe), self.teacher.boxes():
             final, states = self.teacher.final_states(teacher_variables, taught, teacher_step, layers=layers)
         # Where its final or a paired layer's states are not finite the teacher gives nothing there.
         kept = functools.reduce(jnp.logical_and, (jnp.all(jnp.isfinite(state), axis=-1) for state in states),

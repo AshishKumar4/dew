@@ -119,7 +119,7 @@ def snapshot_here(name: str) -> str:
     (`HUB_SNAPSHOT`), named as the pinned resolver finds it on any host: its repo at its commit
     (`repo@commit`, `pin_files`), which this host's hub cache holds or the hub hands down; any other name,
     or a directory this host holds, as it is. A run Dew saves now holds its tokenizer's files in itself
-    (`dew.inference.tasks.hold_sources`); this reads the runs saved before
+    (`dew.interop.saved_sources.hold_sources`); this reads the runs saved before
     (`dew.inference.tasks.earlier_shapes`)."""
     found = HUB_SNAPSHOT.search(name)
     if found is None or Path(name).is_dir():
@@ -1198,7 +1198,7 @@ the run's own directory, each under its files' digest (`held_place`)."""
 
 HELD_FILES = "files.json"
 """The file a held tokenizer's directory names its files and their hashes in, written last: a directory that
-holds it holds them whole (`dew.inference.tasks.hold_sources`)."""
+holds it holds them whole (`dew.interop.saved_sources.hold_sources`)."""
 
 
 def held_copy(run: str | None, files: Mapping[str, str] | None, *,
@@ -1316,7 +1316,7 @@ def copy_checked(source: epath.Path, target: epath.Path, files: Mapping[str, str
     """Each of a source's `files` (a tokenizer's, a media processor's) copied from the directory `source` into
     `target`, each read and checked against its hash before it is written: a path out of the directory
     (`confined_files`), a file missing, or one whose bytes differ, is refused, naming it. The one copier of
-    a source's files, into a run (`dew.inference.tasks.hold_sources`) and into this host's cache
+    a source's files, into a run (`dew.interop.saved_sources.hold_sources`) and into this host's cache
     (`cached_tokenizer`)."""
     for path, digest in confined_files(files).items():
         contents = (source / path).read_bytes()

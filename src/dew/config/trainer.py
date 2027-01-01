@@ -17,12 +17,16 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, overload
 
 import tyro
+from etils import epath
 
 from dew._builds import dew_cache_dir
 from dew._cache import untraced
+from dew._coordination import agreed_from_process_zero
 from dew._interrupts import interrupts_held_but
-from dew._records import duration, is_share, recorded_duration
-from dew.checkpoints import Checkpoints, Keep, Resume, location
+from dew._records import duration, is_share, recorded_duration, text
+from dew.checkpoints import RUN_FILE, Checkpoints, Keep, Resume, location
+from dew.checkpoints._room import storage_failed
+from dew.checkpoints._run_record import HELD_RUN
 from dew.checkpoints._step_records import Selected, chose
 from dew.data.dataset import Loader, Ramp
 from dew.data.plan import DataResume
@@ -201,14 +205,63 @@ class ResumeRead:
 
     checkpoints: Checkpoints
     selected: Selected
+    admitted: str | None = None
+    """The run's record at its directory's root (`RUN_FILE`) as the resume read it, the one a configured run
+    replaces (`Checkpoints.hold_run`); None where it read none (`of`)."""
+    held: str | None = None
+    """The run's record as the local step the resume chose recorded it (`HELD_RUN`), the one that step's run
+    is rebuilt from (`record`), and one more a configured run replaces: its own run's, where the root's was
+    unread (row 21783: a resume from the local tier, the persistent one failing, read it there; row 21812:
+    read in place of the root's, a record a run extended since was refused as another run's)."""
+
+    @classmethod
+    def of(cls, checkpoints: Checkpoints, selected: Selected, *, fresh: bool) -> ResumeRead:
+        """The read of a resume that chose `selected`: the run's record at the root as process 0 read it,
+        every process given its one text (row 21749: each process read it apart), where the resume chose a
+        step or, the run not started afresh (`fresh`), the directory holds steps it may be let beside, a
+        model's alone (row 21748: a run's model the resume read no record beside, the run's own refused its
+        record as another run's); none read for a run beside no step, which replaces a record only within its
+        fit's recovery (row 21726). Where the chosen local step records its own (`held`), a root its storage
+        fails to read is said and none read."""
+        local = selected.step is not None and selected.step == selected.local and HELD_RUN in selected.custom
+        held = text(selected.custom[HELD_RUN], "a local step's run record") if local else None
+
+        def read() -> str | None:
+            if selected.step is None and (fresh or not checkpoints.committed()):
+                return None
+            path = epath.Path(checkpoints.directory) / RUN_FILE
+            try:
+                return path.read_text() if path.exists() else None
+            except Exception as unread:
+                if held is None or not storage_failed(unread):
+                    raise
+                _log.warning("the run's record in %s could not be read (%s); the run resumes its local "
+                             "step %s as that step recorded it", checkpoints.directory, repr(unread),
+                             selected.step)
+                return None
+
+        found = agreed_from_process_zero("the run's record admitted", read)
+        return cls(checkpoints, selected, None if found is None else text(found, "the run's admitted record"),
+                   held)
+
+    @property
+    def accepted(self) -> tuple[str, ...]:
+        """The records a configured run replaces at its root (`Checkpoints.hold_run`): the one it read
+        there, and its chosen local step's own."""
+        return tuple(found for found in (self.admitted, self.held) if found is not None)
 
     @functools.cached_property
     def record(self) -> Mapping[str, object] | None:
+        """The record of the run whose step the resume chose (`held`, else `admitted`), which the run
+        resumes the fields, groups and source pins of; None where it chose none, a run let beside a model's
+        steps alone among them, which starts afresh (row 21782: such a run took the earlier run's groups and
+        pins for its fresh state)."""
         from dew.config import RunConfig
 
-        if self.selected.step is None:
+        rebuilt = self.held or self.admitted
+        if rebuilt is None or self.selected.step is None:
             return None
-        return RunConfig._saved_record(self.checkpoints.directory, self.memory_timing)
+        return RunConfig._read_record(rebuilt, self.memory_timing)
 
     def memory_timing(self) -> str | None:
         """The timing the selected step's looped memory ran at, read off the tier it was selected from
@@ -243,10 +296,10 @@ class TrainerConfig:
     """The seconds the run's last checkpoint, which its storage failed, is tried again, its trained state
     held (`Checkpoints`; checkpoints.md, when a save fails); 0 raises at once, its local copy written
     first."""
-    checkpoint_codec: Literal["plane", "planes", "blosc", "zstd"] = "plane"
-    """Lossless storage codec for checkpoint arrays (`Checkpoints.codec`): `"plane"` (default; alias
-    `"planes"`) writes ZipNN-style bit-plane Zarr arrays readable by Dew and `dew export`, while `"blosc"`
-    and `"zstd"` write stock-Orbax Zarr arrays readable directly by plain Orbax without Dew."""
+    checkpoint_codec: Literal["plane", "blosc", "zstd"] = "plane"
+    """Lossless storage codec for checkpoint arrays (`Checkpoints.codec`): `"plane"` (default) writes
+    ZipNN-style bit-plane Zarr arrays readable by Dew and `dew export`, while `"blosc"` and `"zstd"` write
+    stock-Orbax Zarr arrays readable directly by plain Orbax without Dew."""
     resume: Resume = "auto"
     """Whether the run continues its directory's latest checkpoint: where there is one, "require" for a
     job that must not start afresh, or "never" for one that must not continue another (`Trainer.fit`)."""
@@ -498,7 +551,8 @@ class TrainerConfig:
         with (interrupts_held_but() as let, checkpoints,
               chose(checkpoints, None if read is None else read.selected, fresh=self.resume == "never")
               as (scope, selected)):
-            reading = ResumeRead(checkpoints, selected) if read is None else read
+            reading = (ResumeRead.of(checkpoints, selected, fresh=self.resume == "never") if read is None
+                       else read)
             scope.callback(_READING.reset, _READING.set(reading))
             return let(lambda: work(reading))
 

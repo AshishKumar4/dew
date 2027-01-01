@@ -71,10 +71,17 @@ def _drawn(init: Initializer, drawn: tuple) -> Draw | jax.Array | None:
     where no statement holds it (`Unestablished`): a user's own code, or an array on a device, which stating
     would read whole (`own=False`)."""
     from dew._stated import Unestablished, stated
+    from dew.nn.derivatives import cached_statement
 
-    try:
-        key = (stated(init, "a parameter's initializer", own=False), drawn, _facts.x64())
-    except Unestablished as unstated:
-        _log.debug("an initializer no statement holds is traced by Flax at each read: %s", str(unstated))
-        return None
+    hit, statement = cached_statement(init, "a parameter's initializer")
+    if hit:
+        if statement is None:
+            return None
+    else:
+        try:
+            statement = stated(init, "a parameter's initializer", own=False)
+        except Unestablished as unstated:
+            _log.debug("an initializer no statement holds is traced by Flax at each read: %s", str(unstated))
+            return None
+    key = (statement, drawn, _facts.x64())
     return _cache.holding(_DRAWS, key, lambda: _abstract_draw(init, drawn), DRAWS_HELD)

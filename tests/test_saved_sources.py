@@ -541,8 +541,7 @@ def test_a_steps_release_carries_each_source_its_run_holds_a_copy_of(tmp_path):
     with its source gone (row 15512: they held the tokenizer's copy alone)."""
     from dew._records import JSON, record
     from dew.data.text import held_place, pin_files
-    from dew.inference.tasks import hold_sources
-    from dew.interop.saved_sources import step_records
+    from dew.interop.saved_sources import hold_sources, step_records
     from dew.interop.sources import SourceReference
     from dew.registry import to_record
 

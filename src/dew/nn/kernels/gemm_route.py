@@ -591,7 +591,7 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
 
     def apart(lhs, sizes, table, *cotangents):
         if (len(cotangents) >= 2 and not dense and table is not None and not interpret_on_cpu
-                and jnp.dtype(lhs.dtype) == jnp.dtype(first.dtype)
+                and jnp.dtype(lhs.dtype) == jnp.dtype(cotangents[0].dtype)
                 and (pre := grouped_matmul.gather_for_tgmm(lhs, table)) is not None):
             lhs, table = pre, None
         tables = None if table is None else (table, None)

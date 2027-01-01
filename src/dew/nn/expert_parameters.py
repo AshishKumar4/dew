@@ -328,14 +328,20 @@ def _expert_dim(axes: LogicalAxes | None, *, packed_plane: bool = False) -> int 
 
 def _expert_group(path) -> tuple[str, ...]:
     """Dispatch-group key for an `over_experts` parameter: its enclosing `experts` subtree across
-    `params`, `FROZEN`, and `QUANTIZATION`."""
+    `params`, `FROZEN`, and `QUANTIZATION`, including rooted subtrees such as a distillation teacher."""
     from dew.batch import FROZEN
 
     from .dense import QUANTIZATION
     from .sharding import parameter_path
 
+    collections = ('params', FROZEN, QUANTIZATION)
     names = parameter_path(path)
-    trimmed = names[1:] if names and names[0] in ('params', FROZEN, QUANTIZATION) else names
+    if names and names[0] in collections:
+        trimmed = names[1:]
+    elif len(names) > 1 and names[1] in collections:
+        trimmed = (names[0], *names[2:])
+    else:
+        trimmed = names
     at = next((index for index in range(len(trimmed) - 1, -1, -1) if trimmed[index] == 'experts'), None)
     return trimmed[:at + 1] if at is not None else trimmed[:-1]
 

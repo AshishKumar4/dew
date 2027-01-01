@@ -270,6 +270,21 @@ def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
     assert decode_tile(sm, 2, 1024, heads, kv_heads, 128, 128, "float32", 0, softcap=False, sinks=False) == 2
 
 
+def _gated_decode(lengths):
+    """A decode step on a B300 reading each row's first `lengths` keys, whose model gates its output
+    (`activations.Gated` sigmoid of a gate's values, as `mixers.attention` hooks it)."""
+    from dew.nn.kernels.hooks import Hook, Kind, Side
+    from dew.nn.mixers.attention import _gate_of
+
+    def gated(query, key, value, gate, **named):
+        hook = Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),))
+        with assumed("sm103"):
+            return scaled_dot_product_attention(query, key, value, key_value_seq_lengths=lengths,
+                                                output_hook=hook, **named)
+
+    return gated
+
+
 @pytest.mark.parametrize("rows", [1, 2], ids=["a row's gate", "a gate its rows share"])
 def test_a_gated_split_decode_gates_its_merge_in_f32_and_rounds_once(rows):
     """A bf16 decode step (one query of 16 heads over 4, a row's 1024 keys, 128 wide, by its key length)
@@ -282,19 +297,11 @@ def test_a_gated_split_decode_gates_its_merge_in_f32_and_rounds_once(rows):
     from reference_error import with_gradients
     from test_contracts_attention import _composites
 
-    from dew.nn.kernels.hooks import Hook, Kind, Side
-    from dew.nn.mixers.attention import _gate_of
     from dew.telemetry import derivations
 
-    lengths = jnp.full((rows,), 1024, jnp.int32)
     draw = normal_drawn(21402, (rows, 1, 16, 128), (rows, 1024, 4, 128), (rows, 1024, 4, 128),
                         (1, 1, 16, 128), (rows, 1, 16, 128), dtype=jnp.bfloat16)
-
-    def gated(query, key, value, gate, **named):
-        hook = Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),))
-        with assumed("sm103"):
-            return scaled_dot_product_attention(query, key, value, key_value_seq_lengths=lengths,
-                                                output_hook=hook, **named)
+    gated = _gated_decode(jnp.full((rows,), 1024, jnp.int32))
 
     with derivations.scope():
         program = jax.make_jaxpr(gated)(*draw(0)[:4])
@@ -306,6 +313,48 @@ def test_a_gated_split_decode_gates_its_merge_in_f32_and_rounds_once(rows):
     reference = functools.partial(gated, implementation="reference")
     assert_as_exact(with_gradients(gated), with_gradients(reference), draw, "a gated split decode step",
                     seeds=8)
+
+
+@pytest.mark.parametrize("gate_dtype", [jnp.bfloat16, jnp.float32], ids=["a bf16 gate", "an fp32 gate"])
+@pytest.mark.parametrize("keys", [16, 1024], ids=["a direct step", "a split step"])
+def test_a_gated_decode_gates_in_f32_in_the_launch_that_rounds_it_once(keys, gate_dtype):
+    """Rows 21547 and 21572: a bf16 decode step (one query of 16 heads over 4, a row's keys 128 wide, by its
+    key length) whose model gates its output (`activations.Gated` sigmoid, as `mixers.attention` hooks it)
+    in the gate's own dtype, bf16 or fp32 beside the bf16 queries, on a B300: the launch that rounds the
+    output once takes the gate in that dtype as its last operand and gates in f32 before rounding, the
+    direct launch a short row's plan makes (`rime.attention_decode_direct`), the merge where it splits a
+    long one (`rime.attention_decode_merge`), never a bf16 output gated past its rounding, as the step
+    compiled for the GPU launches it (its kernel call's gate operand in that dtype); on par with the
+    reference's gated call, forward and back."""
+    from kernel_compile import lowered_for
+    from reference_error import with_gradients
+    from test_contracts_attention import _composites
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    # The queries, keys, values and the output's cotangent in bf16, the gate drawn in its own dtype.
+    operands = normal_drawn(21547, (1, 1, 16, 128), (1, keys, 4, 128), (1, keys, 4, 128), (1, 1, 16, 128),
+                            dtype=jnp.bfloat16)
+    gates = normal_drawn(21572, (1, 1, 16, 128), dtype=gate_dtype)
+
+    def draw(seed):
+        query, key, value, cotangent = operands(seed)
+        return query, key, value, *gates(seed), cotangent
+
+    gated = _gated_decode(jnp.full((1,), keys, jnp.int32))
+
+    launches = {call["name"]: call for call in _composites(jax.make_jaxpr(gated)(*draw(0)[:4]),
+                                                             include_decode=True)}
+    rounding = launches["rime.attention_decode_direct" if keys == 16 else "rime.attention_decode_merge"]
+    stated = rounding["gate"], rounding["inputs"][-1].shape, rounding["inputs"][-1].dtype
+    assert stated == ("sigmoid", (1, 1, 16, 128), jnp.dtype(gate_dtype)), launches
+    lowered = lowered_for(gated, tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in draw(0)[:4]), "sm103")
+    launch, = [call for call in kernel_calls(lowered) if call.name == rounding["name"].removeprefix("rime.")]
+    assert ((1, 1, 16, 128), "f32" if gate_dtype == jnp.float32 else "bf16") in launch.signature[0], launch
+    lowered.compile()
+    reference = functools.partial(gated, implementation="reference")
+    assert_as_exact(with_gradients(gated), with_gradients(reference), draw,
+                    f"a decode step over {keys} keys gated in {jnp.dtype(gate_dtype).name}", seeds=8)
 
 
 def test_a_split_decode_fills_the_multiprocessors_of_the_gpu_it_is_placed_on():
