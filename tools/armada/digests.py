@@ -408,7 +408,9 @@ ANNOTATION_NAMES = re.compile(r"^(?:\s*(\w+)\s*\.)?\s*(\w+)")
 
 def _loads(node: ast.AST, annotations: bool) -> set[str]:
     """The names `node` reads where it runs: its loads, its annotations' where they are evaluated or read, those
-    of an annotation given as text among them (`ANNOTATION_NAMES`)."""
+    of an annotation given as text among them, as its evaluation reads them (`typing.get_type_hints`,
+    `inspect.get_annotations(eval_str=True)`), or, text no expression, as a dataclass reads it
+    (`ANNOTATION_NAMES`)."""
     found, pending = set(), [node]
     while pending:
         each = pending.pop()
@@ -418,9 +420,12 @@ def _loads(node: ast.AST, annotations: bool) -> set[str]:
             if field in ("annotation", "returns"):
                 if not annotations:
                     continue
-                if (isinstance(value, ast.Constant) and isinstance(value.value, str)
-                        and (named := ANNOTATION_NAMES.match(value.value)) is not None):
-                    found.update(name for name in named.groups() if name)
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    try:
+                        pending.append(ast.parse(value.value, mode="eval"))
+                    except SyntaxError:
+                        if (named := ANNOTATION_NAMES.match(value.value)) is not None:
+                            found.update(name for name in named.groups() if name)
             pending.extend(item for item in (value if isinstance(value, list) else [value])
                            if isinstance(item, ast.AST))
     return found

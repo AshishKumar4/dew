@@ -15,10 +15,10 @@ imports."""
 
 import atexit
 import contextlib
-import dataclasses
 import dis
 import functools
 import importlib.machinery
+import importlib.util
 import inspect
 import os
 import pathlib
@@ -30,6 +30,7 @@ import types
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 TOOLS = {"git", "nvidia-smi", "uname", "file", "ptxas", "nvdisasm", "ffmpeg", "ffplay", "sleep"}
 """The programs a test file may start and keep its key: git (a run's commit), nvidia-smi (the GPUs), uname and
@@ -186,77 +187,197 @@ def code_units(code: types.CodeType, root: str) -> list[str]:
     return [unit, *(f"{path}{CODE}{BIND}{name}" for name in globals_read(code))]
 
 
-def _making_a_dataclass(reader: types.FrameType) -> bool:
-    """Whether frame `reader` is the standard library's dataclasses making a class (the globals of the methods it
-    makes, an annotation given as text, `_is_type`), or `inspect.get_annotations` called by it: a read of a module's
-    namespace whole whose names are those of the class's annotations."""
-    caller = reader.f_back if reader.f_code is inspect.get_annotations.__code__ else reader
-    return caller is not None and caller.f_code.co_filename == dataclasses.__file__
-_WATCHING: dict[type, tuple[str, Callable[[str], None]]] = {}
-"""Each watched module class (`_watched`), by the module and the writer it watches for."""
+LOCAL_LOADS = frozenset({"LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_BORROW", "LOAD_FAST_LOAD_FAST",
+                         "LOAD_FAST_BORROW_LOAD_FAST_BORROW"})
+"""The instructions by which a function loads its locals, two at once in the pairs 3.13 and 3.14 fuse."""
+MODULE_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS", "LOAD_DEREF",
+                          "LOAD_FROM_DICT_OR_DEREF", *LOCAL_LOADS})
+"""The instructions by which code loads a value by name, a module among them (`module_reads`)."""
+STORES = frozenset({"STORE_NAME", "STORE_GLOBAL", "STORE_FAST", "STORE_DEREF"})
+"""The instructions by which an import binds the module it loads (`module_reads`)."""
+
+
+class _Module(NamedTuple):
+    """A checkout module a code object reaches (`module_reads`): its file, relative to the checkout, its name,
+    and the module itself where one is loaded."""
+
+    path: str
+    name: str
+    loaded: types.ModuleType | None
+
+
+def _namespace(module: types.ModuleType) -> dict:
+    """`module`'s own namespace, read as the interpreter reads it: no code of the module's runs (a `__getattr__`,
+    rime's watched class)."""
+    return types.ModuleType.__getattribute__(module, "__dict__")
+
+
+def _loaded(value: object, root: str) -> _Module | None:
+    """`value` as a checkout module (`_Module`), None where it is none."""
+    if not isinstance(value, types.ModuleType):
+        return None
+    held = _namespace(value)
+    file, name = held.get("__file__"), held.get("__name__")
+    if not isinstance(file, str) or not checkout(file, root):
+        return None
+    return _Module(file[len(root):], name if isinstance(name, str) else "", value)
+
+
+def _named(name: str, root: str) -> _Module | None:
+    """Checkout module `name`: loaded, or its file, found on the path without importing it (an import its code
+    makes as it runs, which has not yet run as it starts); None where the checkout holds none."""
+    if (loaded := sys.modules.get(name)) is not None:
+        return _loaded(loaded, root)
+    parts = name.split(".")
+    for entry in sys.path:
+        base = os.path.join(os.path.abspath(entry or os.curdir), *parts)
+        for file in (f"{base}.py", os.path.join(base, "__init__.py")):
+            if checkout(file, root) and os.path.isfile(file):
+                return _Module(file[len(root):], name, None)
+    return None
+
+
+def _below(module: _Module, name: str, root: str) -> _Module | None:
+    """What `module`'s `name` is where it is a checkout module (a submodule, one it imported), else None."""
+    if module.loaded is not None and (value := _namespace(module.loaded).get(name)) is not None:
+        return _loaded(value, root)
+    return _named(f"{module.name}.{name}", root) if module.name else None
 
 
 @functools.cache
-def _watched(path: str, write: Callable[[str], None], base: type = types.ModuleType) -> type:
-    """The module class, over `base`, that passes each name taken of checkout module `path` to `write` (`watch`)."""
-    own = frozenset(dir(types.ModuleType)) - WHOLE_NAMESPACE
-
-    def whole(module: types.ModuleType) -> None:
-        # But a dataclass's making as the module's body runs (`_making_a_dataclass`): the names it reads are those
-        # of the class's annotations, which the top level holding the class statement holds (digests.py's `_loads`).
-        reader = sys._getframe(2)
-        if _making_a_dataclass(reader):
-            namespace, frame = types.ModuleType.__getattribute__(module, "__dict__"), reader
-            while frame is not None:
-                if frame.f_code.co_name == TOP and frame.f_globals is namespace:
-                    return
-                frame = frame.f_back
-        write(f"{path}{CODE}{BOUND}")
-
-    class Watched(base):
-        def __getattribute__(self, name):
-            if name in WHOLE_NAMESPACE:
-                whole(self)
-            elif name not in KEPT_BY_IMPORT and name not in own:
-                write(f"{path}{CODE}{BIND}{name}")
-            return super().__getattribute__(name)
-
-        def __dir__(self):
-            whole(self)
-            return super().__dir__()
-
-        def __setattr__(self, name, value):
-            # A module that gives itself a class (a lazy loader's) keeps its reads watched: this one over that one.
-            if (name == "__class__" and isinstance(value, type) and issubclass(value, types.ModuleType)
-                    and value not in _WATCHING):
-                value = _watched(path, write, value)
-            super().__setattr__(name, value)
-
-    _WATCHING[Watched] = (path, write)
-    return Watched
+def _instructions(code: types.CodeType) -> tuple[dis.Instruction, ...]:
+    return tuple(dis.get_instructions(code))
 
 
-def watch(code: types.CodeType, frame: types.FrameType, root: str, write: Callable[[str], None]) -> None:
-    """As checkout module `code`'s body begins to run in `frame` (a test file and a conftest aside, which are read
-    whole), whatever loaded it (a finder's loader, pytest's rewriting, a file's spec run by hand): its module given a
-    class that passes each name taken of it to `write` as that name's unit (`BIND`), `from` imports, attributes,
-    `getattr` of any name, a pickle's, however a run reaches it, and its whole namespace (`BOUND`) where the run
-    reads `WHOLE_NAMESPACE` or lists it; where the import system holds no module of that namespace (a body run
-    into a namespace of its own) or another module's or body's watch holds it, every name it binds at once
-    (`BOUND`), which a read of any of them needs. A module of a class of its own, given it then or later, keeps
-    that class under this one. A module type's own methods and what the import system keeps (`KEPT_BY_IMPORT`)
-    say nothing of what it binds."""
-    name = os.path.basename(code.co_filename)
-    if name.startswith("test_") or name == "conftest.py":
-        return
-    path = code.co_filename[len(root):]
-    module = sys.modules.get(frame.f_globals.get("__name__", ""))
-    held = module is not None and types.ModuleType.__getattribute__(module, "__dict__") is frame.f_globals
-    watched = _WATCHING.get(type(module)) if held else None
-    if held and watched is None:
-        module.__class__ = _watched(path, write, type(module))
-    elif watched != (path, write):
-        write(f"{path}{CODE}{BOUND}")
+def module_reads(code: types.CodeType, frame: types.FrameType, root: str) -> list[str]:
+    """What checkout code object `code`, starting in `frame`, reads of the checkout's modules, read off its
+    instructions as it starts, so no code of the recorder's runs as it reads them (a module class's
+    `__getattribute__` ran at each read, where a profiler saw it and an interrupt landed, 2027-01-01): each name
+    it takes of one (`BIND`), by `from` or as an attribute, of a module a name of it holds or its own imports
+    load, down a chain of submodules; and a module's whole namespace (`BOUND`) where it takes the module itself
+    as a value (passes, stores, returns, tests it: `vars`, `getattr` and `dir` among them) or reads
+    `WHOLE_NAMESPACE`. A module it reaches no such way (a call's return, a container's item) is read where it is
+    passed (`module_arguments`) or passed on from its own (`by_key`, `taken_module`), and one
+    `importlib.import_module` returns as it returns (`taken_module`)."""
+    found: list[str] = []
+    bound: dict[str, _Module] = {}
+    package = frame.f_globals.get("__package__") or frame.f_globals.get("__name__", "")
+    instructions = _instructions(code)
+
+    def read(module: _Module, name: str) -> None:
+        if name in WHOLE_NAMESPACE:
+            found.append(f"{module.path}{CODE}{BOUND}")
+        elif name not in KEPT_BY_IMPORT:
+            found.append(f"{module.path}{CODE}{BIND}{name}")
+
+    def base(load: dis.Instruction, name: str) -> _Module | None:
+        if name in bound:
+            return bound[name]
+        if load.opname in LOCAL_LOADS:
+            return None  # an argument's, `module_arguments`; another local holds a module only as an import binds
+        held = frame.f_locals if load.opname in ("LOAD_DEREF", "LOAD_FROM_DICT_OR_DEREF") else frame.f_globals
+        return _loaded(held.get(name, frame.f_builtins.get(name)), root)
+
+    at = 0
+    while at < len(instructions):
+        now = instructions[at]
+        if now.opname == "IMPORT_NAME":
+            # Its level and its names taken (`from`'s, None for a plain import) the two constants before it.
+            level, taking = (each.argval for each in instructions[at - 2:at])
+            try:
+                name = importlib.util.resolve_name("." * level + now.argval, package) if level else now.argval
+            except (ImportError, ValueError):
+                name = ""
+            # What the import leaves: the module itself for `from`, else the top package (`import a.b` gives a).
+            target = (_named(name if taking is not None else name.partition(".")[0], root) if name else None)
+            after = instructions[at + 1]
+            if after.opname == "IMPORT_FROM":
+                # `from m import a, b` (each bound by a store), or `import a.b.c as d` (each package's next by a
+                # swap): each name taken of the module it is taken of.
+                at += 1
+                while instructions[at].opname == "IMPORT_FROM":
+                    taken, then = instructions[at].argval, instructions[at + 1]
+                    below = _below(target, taken, root) if target is not None else None
+                    if target is not None:
+                        read(target, taken)
+                    if then.opname == "SWAP":
+                        target, at = below, at + 3
+                    else:
+                        if then.opname in STORES and below is not None:
+                            bound[then.argval] = below
+                        at += 2
+                continue
+            if after.opname in STORES:
+                if target is not None:
+                    bound[after.argval] = target
+                at += 2
+                continue
+            if target is not None:
+                found.append(f"{target.path}{CODE}{BOUND}")  # `*`, or the module taken as a value
+            at += 1
+            continue
+        if (now.opname in MODULE_LOADS and at + 3 < len(instructions) and instructions[at + 1].opname == "LOAD_ATTR"
+                and instructions[at + 1].argval == "modules" and (held := frame.f_globals.get(now.argval)) is sys):
+            # `sys.modules[...]` by a key it gives (a constant, its own `__name__`): that module taken as a value.
+            key, then = instructions[at + 2], instructions[at + 3]
+            named = (key.argval if key.opname == "LOAD_CONST" and isinstance(key.argval, str) else
+                     frame.f_globals.get("__name__") if key.argval == "__name__" and key.opname in MODULE_LOADS
+                     else None)
+            subscript = then.opname == "BINARY_SUBSCR" or (then.opname == "BINARY_OP" and then.argrepr == "[]")
+            if subscript and named and (module := _named(named, root)) is not None:
+                found.append(f"{module.path}{CODE}{BOUND}")
+            at += 2
+            continue
+        if now.opname in MODULE_LOADS:
+            # A fused pair loads two locals: the first a value the next instructions do not read of.
+            *passed, last = now.argval if isinstance(now.argval, tuple) else (now.argval,)
+            for name in passed:
+                if (module := base(now, name)) is not None:
+                    found.append(f"{module.path}{CODE}{BOUND}")
+            if (subject := base(now, last)) is None:
+                at += 1
+                continue
+            at += 1
+            while subject is not None and at < len(instructions) and instructions[at].opname == "LOAD_ATTR":
+                read(subject, instructions[at].argval)
+                subject = _below(subject, instructions[at].argval, root)
+                at += 1
+            if subject is not None:
+                found.append(f"{subject.path}{CODE}{BOUND}")
+            continue
+        at += 1
+    return found
+
+
+def module_arguments(code: types.CodeType, frame: types.FrameType, root: str) -> list[str]:
+    """The whole namespace (`BOUND`) of each checkout module `code` is given as an argument as it starts in
+    `frame`, which it may read any way: a module its caller took as a value is its caller's read too
+    (`module_reads`), but not one the caller had of code outside the checkout."""
+    arguments = code.co_argcount + code.co_kwonlyargcount + bool(code.co_flags & inspect.CO_VARARGS) + bool(
+        code.co_flags & inspect.CO_VARKEYWORDS)
+    if not arguments:
+        return []
+    given = frame.f_locals
+    return [f"{module.path}{CODE}{BOUND}" for name in code.co_varnames[:arguments]
+            if (module := _loaded(given.get(name), root)) is not None]
+
+
+def taken_module(value: object, root: str) -> str | None:
+    """The whole namespace (`BOUND`) of checkout module `value` where code takes it as a value no instruction
+    names (`importlib.import_module`'s return, a call's first argument in code that takes modules by a key it
+    does not give, `by_key`): one its taker may read any way; None where it is none."""
+    return None if (module := _loaded(value, root)) is None else f"{module.path}{CODE}{BOUND}"
+
+
+@functools.cache
+def by_key(code: types.CodeType) -> bool:
+    """Whether `code` takes a module of `sys.modules` by a key it does not give itself (`sys.modules[name]`,
+    `sys.modules.get(name)`): its calls' first arguments are then watched (`taken_module`), as the module it
+    takes is passed to `vars` or `getattr` or kept; one it reads an attribute of directly is not."""
+    instructions = _instructions(code)
+    return any(now.opname == "LOAD_ATTR" and now.argval == "modules" and before.argval == "sys"
+               and not (after.opname == "LOAD_CONST" or after.argval == "__name__")
+               for before, now, after in zip(instructions, instructions[1:], instructions[2:]))
 
 
 def code_unit(code: types.CodeType, root: str) -> str:
@@ -479,20 +600,20 @@ their order among it (digests.py's `bindings`)."""
 BIND = "bind:"
 """The unit of one name a module's top level binds (digests.py's `bindings`): a run holds it where it read the
 name, a function of the module's loading it by name (`globals_read`) or any code taking it of the module
-(`watch`), and no other name the module binds."""
+(`module_reads`), and no other name the module binds."""
 BOUND = f"{BIND}*"
 """Every name a module binds at once: what a run holds that read the module's namespace whole (its `__dict__`,
-`__all__` or listing, `watch`), or whose function reads its globals by a name no instruction gives
+`__all__` or listing, `module_reads`), or whose function reads its globals by a name no instruction gives
 (`DYNAMIC`)."""
 DYNAMIC = frozenset({"globals", "vars", "eval", "exec"})
 """The builtins a function reads its module's names by at run time, whichever it reads."""
 WHOLE_NAMESPACE = frozenset({"__dict__", "__all__", "__annotations__"})
-"""A module's attributes that give every name it binds (`watch`)."""
+"""A module's attributes that give every name it binds (`module_reads`)."""
 KEPT_BY_IMPORT = frozenset({"__name__", "__qualname__", "__spec__", "__loader__", "__package__", "__path__",
                             "__file__", "__cached__", "__builtins__", "__class__", "__doc__", "__warningregistry__"})
 """A module's attributes the import system and the interpreter keep, which say nothing of what its code binds: a
 docstring's wording is no input (digests.py's `_without_wording`). Every other name taken of a module, a dunder
-its code binds among them (`__version__`), is that name's binding (`watch`)."""
+its code binds among them (`__version__`), is that name's binding (`module_reads`)."""
 WHOLE = "<file>"
 """The unit of a test file a run executed: its code whole, no comment, docstring or position of it (ci.py's
 `code_of`), as the run's tests are all of it; a read of its text, an `inspect` or a traceback's, is its
@@ -943,6 +1064,25 @@ def missed(write: Callable[[str], None], root: str):
     return Missed
 
 
+class Appended:
+    """A record's log at `path`, a line appended at a time as its event happens, so a process killed mid-run
+    leaves every line it wrote before. A line the file refuses (the process's own file-size limit, a full disk,
+    its descriptor closed under it) is held, in order, and written ahead of the next: writing an event never
+    fails the code whose event it is (2027-01-01: a checkpoint test's RLIMIT_FSIZE made the recorder's write the
+    save's error). A line still held as the process ends leaves the log without its closing line (`CLOSED`),
+    and so its record without a key."""
+
+    def __init__(self, path: Path) -> None:
+        self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o666)
+        self.held = bytearray()
+
+    def write(self, text: str) -> None:
+        self.held += text.encode()
+        with contextlib.suppress(OSError):  # held for the next line, or none (above)
+            while self.held:
+                del self.held[:os.write(self.fd, self.held)]
+
+
 class Log:
     """A followed child's log in `directory`, by its process's id: each line of a kind and its value once, as
     it happens (`follow`)."""
@@ -955,7 +1095,7 @@ class Log:
         self.open()
 
     def open(self) -> None:
-        self.file = (self.directory / f"{os.getpid()}.log").open("a", buffering=1)
+        self.file = Appended(self.directory / f"{os.getpid()}.log")
 
     def write(self, kind: str, value: object) -> None:
         line = f"{kind}\t{value}"
@@ -1043,10 +1183,12 @@ def follow() -> None:
             return None
         name = code.co_filename
         if checkout(name, root):
-            for unit in code_units(code, root):
+            frame = sys._getframe(1)
+            for unit in (*code_units(code, root), *module_reads(code, frame, root),
+                         *module_arguments(code, frame, root)):
                 recorded(unit)
-            if code.co_name == TOP:
-                watch(code, sys._getframe(1), root, recorded)
+            if by_key(code):
+                sys.monitoring.set_local_events(FOLLOWER_TOOL, code, sys.monitoring.events.CALL)
             if reads_backend(code):
                 write("read", f"{name[len(root):]}:{code.co_qualname}")
         return sys.monitoring.DISABLE
@@ -1101,6 +1243,15 @@ def follow() -> None:
     sys.monitoring.use_tool_id(FOLLOWER_TOOL, FOLLOWER)
     sys.monitoring.register_callback(FOLLOWER_TOOL, sys.monitoring.events.PY_START, started)
     sys.monitoring.set_events(FOLLOWER_TOOL, sys.monitoring.events.PY_START)
+
+    def taken(code, offset, value, *rest) -> None:
+        # `importlib.import_module`'s return (PY_RETURN), or a keyed module's call's first argument (CALL).
+        if (item := taken_module(rest[0] if rest else value, root)) is not None:
+            recorded(item)
+
+    sys.monitoring.register_callback(FOLLOWER_TOOL, sys.monitoring.events.PY_RETURN, taken)
+    sys.monitoring.register_callback(FOLLOWER_TOOL, sys.monitoring.events.CALL, taken)
+    sys.monitoring.set_local_events(FOLLOWER_TOOL, importlib.import_module.__code__, sys.monitoring.events.PY_RETURN)
     sys.addaudithook(audited)
     os.register_at_fork(after_in_parent=log.forked, after_in_child=log.begun)
 

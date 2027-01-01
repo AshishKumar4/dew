@@ -548,6 +548,53 @@ def test_what_a_modules_import_does_is_the_input_of_the_runs_that_read_what_it_c
         (tmp_path / "src" / name).write_text(EFFECTS[name])
 
 
+PROFILED = """import sys
+
+import m
+
+
+def reads():
+    return m.X + m.X
+
+
+def test_profiled():
+    seen = []
+    sys.setprofile(lambda frame, event, arg: seen.append(frame.f_code.co_name))
+    reads()
+    sys.setprofile(None)
+    assert set(seen) <= {"reads", "test_profiled"}, seen
+"""
+LIMITED = """import resource
+
+
+def test_limited():
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1, hard))
+    try:
+        import n
+        assert n.X == 1
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+"""
+
+
+def test_a_run_observes_no_frame_and_no_refused_write_of_the_recorders(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """What a run observes of itself is what it would unrecorded: a profiler sees no frame of the recorder's
+    as the run reads a module's names (a module class's `__getattribute__` was one at each read, and an
+    interrupt landed in it), and a file-size limit the run sets refuses none of its own calls for the
+    recorder's write (its log's refused line was a checkpoint's error). Both runs are kept, the limited
+    one's record closed once its limit is lifted."""
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        "test_profiled.py": ON_SRC + PROFILED, "test_limited.py": ON_SRC + LIMITED},
+        {"m.py": "X = 1\n", "n.py": "X = 1\n"})
+    assert reused() == [True, True]
+    (tmp_path / "src/n.py").write_text("X = 1\nY = 2\n")
+    assert reused() == [True, True], "a name no run read"
+    (tmp_path / "src/n.py").write_text("X = 2\n")
+    assert reused() == [True, False], "a name the limited run read"
+
+
 def test_what_a_run_sees_of_code_it_never_entered_is_its_input(ci, tmp_path, monkeypatch, cache_worker):
     """What a run sees of a function it never entered is its input as the code it ran is: the function
     value's kind (a generator's), its code object (`__code__`), the module's text it compiled itself, and

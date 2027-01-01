@@ -16,6 +16,7 @@ on the path."""
 
 import atexit
 import contextlib
+import importlib
 import os
 import runpy
 import subprocess
@@ -109,9 +110,16 @@ def kept(read: str | None) -> None:
         write(owner(), read)
 
 
-def taken(item: str) -> None:
-    """A name taken of a checkout module (followed.py's `watch`), its owner's as it is taken."""
-    write(owner(), item)
+module_reads: dict = {}
+"""Each checkout code object's reads of the checkout's modules (`followed.module_reads`), by the code object."""
+
+
+def taken(code, offset, value, *rest) -> None:
+    """sys.monitoring's PY_RETURN of `importlib.import_module` and CALL of code that takes modules by key
+    (`followed.by_key`): the checkout module it returned, or the call's first argument, taken as a value
+    (`followed.taken_module`), its owner's."""
+    if (item := followed.taken_module(rest[0] if rest else value, root)) is not None:
+        write(owner(), item)
 
 
 def started(code, offset):
@@ -138,10 +146,18 @@ def started(code, offset):
     # function reads (`followed.code_units`).
     for unit in followed.code_units(code, root):
         write(owner(), unit)
+    # What it reads of the checkout's modules (`followed.module_reads`), read off its code once, and of those it
+    # is given each time.
+    frame = sys._getframe(1)
+    if (reads := module_reads.get(code)) is None:
+        reads = module_reads[code] = followed.module_reads(code, frame, root)
+        if followed.by_key(code):
+            sys.monitoring.set_local_events(TOOL, code, sys.monitoring.events.CALL)
+    for item in (*reads, *followed.module_arguments(code, frame, root)):
+        write(owner(), item)
     if code.co_name == "<module>":
         # Each module body sees every reader it calls, however many bodies called it before.
         sys.monitoring.restart_events()
-        followed.watch(code, sys._getframe(1), root, taken)
     if followed.reads_backend(code):
         site = f"{READ}{name[len(root):]}:{code.co_qualname}"
         if readers:
@@ -229,7 +245,7 @@ def boot() -> None:
     for name in (followed.CHILDREN, "DEW_EXECUTED_ROOT", "DEW_EXECUTED_FOLLOWER", "DEW_EXECUTED_SHARE"):
         os.environ.pop(name, None)
     path = Path(os.environ[LOG])
-    log = path.open("a", buffering=1)
+    log = followed.Appended(path)
     atexit.register(closing)
     write(SHARED, f"{ROOT}{os.getpid()}")
     directory = path.with_name(f"{path.name}.children")
@@ -251,6 +267,9 @@ def boot() -> None:
     sys.monitoring.use_tool_id(TOOL, "dew-test-cache")
     sys.monitoring.register_callback(TOOL, sys.monitoring.events.PY_START, started)
     sys.monitoring.set_events(TOOL, sys.monitoring.events.PY_START)
+    sys.monitoring.register_callback(TOOL, sys.monitoring.events.PY_RETURN, taken)
+    sys.monitoring.register_callback(TOOL, sys.monitoring.events.CALL, taken)
+    sys.monitoring.set_local_events(TOOL, importlib.import_module.__code__, sys.monitoring.events.PY_RETURN)
     sys.addaudithook(audited)
     run(followed_children)
 
