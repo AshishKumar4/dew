@@ -469,12 +469,14 @@ class _Purity:
             elif isinstance(node, ast.ImportFrom):
                 self.origins.update({alias.asname or alias.name: f"{'.' * node.level}{node.module or ''}.{alias.name}"
                                      for alias in node.names})
-            for name in _bound(node):
-                # A plain assignment's value; None for any other binding (a function, a class, an import).
-                plain = isinstance(node, (ast.Assign, ast.AnnAssign)) and all(
+            # A plain assignment's value; None for any other binding (a function, a class, an import).
+            value = None
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and all(
                     isinstance(each, ast.Name) for each in (node.targets if isinstance(node, ast.Assign)
-                                                            else [node.target]))
-                self.values[name].append(node.value if plain else None)
+                                                            else [node.target])):
+                value = node.value
+            for name in _bound(node):
+                self.values[name].append(value)
         self.defined = set(self.values)
         self.resolving: set[str] = set()
 
