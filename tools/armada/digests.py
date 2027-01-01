@@ -451,16 +451,24 @@ def _digest(value: object) -> bytes:
     return hashlib.sha256(json.dumps(value).encode()).digest()
 
 
+OPERATING = (ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.Subscript, ast.Slice, ast.IfExp, ast.JoinedStr,
+             ast.FormattedValue, ast.Starred)
+"""The expressions that run their operands' methods (an operator's, `__getitem__`, `__bool__`, `__format__`, an
+unpacking's `__iter__`)."""
+
+
 class _Purity:
     """Which expressions of a module's top level make a value and do nothing else, by the names its imports give and
-    those it binds itself (`hollow`): a call of `HOLDING`'s on any operands, one of `TAKING`'s on inert ones
-    (`inert`), and an operator, a subscript, a test, a formatted value or an iteration on inert ones, as each runs
-    its operands' methods. An attribute read runs none (a property or a module's `__getattr__` that changes what
-    others read as it is read is out of contract)."""
+    those it binds itself (`hollow`): a call of `HOLDING`'s on any such operands and one of `TAKING`'s on inert ones
+    (`inert`), what `OPERATING` runs on inert ones, a lambda of such defaults, and a read of an attribute of what
+    the module imports or of an inert value. A read of one of an object the module made itself may run its class's
+    code (a property), and is the top level's; a name imported is taken as a module's or a class's, whose reads run
+    none that changes what others read (a module's `__getattr__` loading what it lends)."""
 
     def __init__(self, hollow: ast.Module) -> None:
         self.origins: dict[str, str] = {}
         self.values: dict[str, list] = collections.defaultdict(list)
+        self.made: set[str] = set()
         for node in hollow.body:
             if isinstance(node, ast.Import):
                 self.origins.update({alias.asname or alias.name.partition(".")[0]:
@@ -469,6 +477,8 @@ class _Purity:
             elif isinstance(node, ast.ImportFrom):
                 self.origins.update({alias.asname or alias.name: f"{'.' * node.level}{node.module or ''}.{alias.name}"
                                      for alias in node.names})
+            else:
+                self.made |= _bound(node)
             # A plain assignment's value; None for any other binding (a function, a class, an import).
             value = None
             if isinstance(node, (ast.Assign, ast.AnnAssign)) and all(
@@ -489,10 +499,11 @@ class _Purity:
         return None
 
     def inert(self, node: ast.AST | None) -> bool:
-        """Whether `node`'s value runs no code of the checkout's when operated on: a literal, a builtin, a display
-        of inert values, a `TAKING` call's value on inert operands, or a name the module binds to inert values
-        alone, every time it binds it."""
-        if node is None or isinstance(node, (ast.Constant, ast.expr_context, ast.operator, ast.unaryop)):
+        """Whether `node`'s value runs no code of the checkout's when operated on: a literal, a builtin, what
+        `OPERATING` makes of inert values, a display of them, an attribute of one, a `TAKING` call's value on
+        them, or a name the module binds to inert values alone, every time it binds it."""
+        if node is None or isinstance(node, (ast.Constant, ast.expr_context, ast.operator, ast.unaryop, ast.boolop,
+                                             ast.cmpop)):
             return True
         if isinstance(node, ast.Name):
             if node.id == "__name__" or (node.id not in self.defined and node.id not in self.origins):
@@ -504,28 +515,36 @@ class _Purity:
                 return all(value is not None and self.inert(value) for value in self.values[node.id])
             finally:
                 self.resolving.discard(node.id)
-        if isinstance(node, (ast.Tuple, ast.List, ast.Set, ast.Dict, ast.UnaryOp, ast.Starred)):
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set, ast.Dict, ast.Attribute, *OPERATING)):
             return all(self.inert(child) for child in ast.iter_child_nodes(node))
         return isinstance(node, ast.Call) and self.dotted(node.func) in TAKING and self.pure(node)
 
     def pure(self, node: ast.AST | None) -> bool:
         """Whether evaluating `node` as the module is imported makes a value and does nothing else."""
-        if node is None or isinstance(node, (ast.Constant, ast.Name, ast.Lambda, ast.expr_context)):
+        if node is None or isinstance(node, (ast.Constant, ast.Name, ast.expr_context)):
             return True
         if isinstance(node, ast.Call):
             called = self.dotted(node.func)
-            operands = [*node.args, *(each.value for each in node.keywords)]
-            return (called in HOLDING and all(map(self.pure, operands))
-                    or called in TAKING and all(map(self.inert, operands)))
-        if isinstance(node, (ast.Attribute, ast.Starred)):
-            return self.pure(node.value)
-        if isinstance(node, (ast.Tuple, ast.List, ast.Set, ast.Dict)):
-            return all(self.pure(child) for child in ast.iter_child_nodes(node))
-        if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.Subscript, ast.IfExp,
-                             ast.JoinedStr, ast.FormattedValue)):
-            return all(self.inert(child) for child in ast.iter_child_nodes(node)
-                       if not isinstance(child, (ast.operator, ast.unaryop, ast.boolop, ast.cmpop)))
-        return False
+            operands = [*node.args, *(each.value for each in node.keywords if each.arg is not None)]
+            # A `**` mapping's keys and items are read.
+            return all(self.inert(each.value) for each in node.keywords if each.arg is None) and (
+                called in HOLDING and all(map(self.pure, operands))
+                or called in TAKING and all(map(self.inert, operands)))
+        if isinstance(node, ast.Lambda):
+            return all(map(self.pure, [*node.args.defaults, *node.args.kw_defaults]))
+        if isinstance(node, ast.Attribute):
+            root = node.value
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            return self.pure(node.value) and (not isinstance(root, ast.Name) or self.inert(root)
+                                              or root.id in self.origins and root.id not in self.made)
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return all(map(self.pure, node.elts))
+        if isinstance(node, ast.Dict):
+            # A `**` mapping's keys and items are read.
+            return all(self.pure(key) and self.pure(value) if key is not None else self.inert(value)
+                       for key, value in zip(node.keys, node.values))
+        return isinstance(node, OPERATING) and self.inert(node)
 
     def decorator(self, node: ast.expr) -> bool:
         """Whether decorator `node` holds the function it is given and runs none of it (`HOLDING`)."""

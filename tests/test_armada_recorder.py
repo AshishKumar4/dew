@@ -442,6 +442,11 @@ class Adapter:
         registry.append(1)
         return iter(())
 
+    @property
+    def size(self):
+        registry.append(2)
+        return 0
+
 
 adapter = Adapter()
 """
@@ -449,10 +454,10 @@ adapter = Adapter()
 
 def test_a_value_the_checkouts_code_makes_and_a_module_pytest_rewrites_are_their_runs_inputs(
         ci, tmp_path, monkeypatch, cache_worker):
-    """A builtin's call on a value the checkout's code made runs that code (an `__iter__` that registers):
-    added, it reruns the run that reads what it changed. A module pytest rewrites (`register_assert_rewrite`),
-    loaded by pytest's own loader, and one that gives itself a class of its own, record each name taken of
-    them as any other does."""
+    """A builtin's call, an unpacking or an attribute's read of a value the checkout's code made runs that
+    code (an `__iter__` or a property that registers): added, it reruns the run that reads what it changed.
+    A module pytest rewrites (`register_assert_rewrite`), loaded by pytest's own loader, and one that gives
+    itself a class of its own, record each name taken of them as any other does."""
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "conftest.py": ON_SRC + "import pytest\npytest.register_assert_rewrite('rewritten')\n",
         "test_registry.py": ON_SRC + "import registering\ndef test_registry():\n"
@@ -464,9 +469,15 @@ def test_a_value_the_checkouts_code_makes_and_a_module_pytest_rewrites_are_their
     assert reused() == [True, True, True]
     (tmp_path / "src/registering.py").write_text(REGISTERING + "unused = list(adapter)\n")
     assert reused() == [False, True, True], "a builtin's call that runs the checkout's code"
+    for effect, said in (("[*adapter]", "an unpacking"), ("adapter.size", "a property's read")):
+        (tmp_path / "src/registering.py").write_text(REGISTERING)
+        assert reused() == [True, True, True], said
+        (tmp_path / "src/registering.py").write_text(f"{REGISTERING}unused = {effect}\n")
+        assert reused() == [False, True, True], said
     (tmp_path / "src/registering.py").write_text(REGISTERING)
     (tmp_path / "src/rewritten.py").write_text("LIMIT = 4\n")
     assert reused() == [True, False, True], "a name of a module pytest rewrote"
+    (tmp_path / "src/rewritten.py").write_text("LIMIT = 3\n")
     (tmp_path / "src/classed.py").write_text(CLASSED.replace("LIMIT = 5", "LIMIT = 6"))
     assert reused() == [True, True, False], "a name of a module of a class of its own"
 
