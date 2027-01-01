@@ -62,6 +62,7 @@ from ..moe import passed_with
 from ..pass_rules import (
     ActiveRows,
     MemoryBank,
+    MemoryReplay,
     PassRule,
     ResidualReads,
     SpanOffsets,
@@ -642,9 +643,11 @@ def _pass_entry(module, reads: ResidualReads, a, incoming, weights) -> _PassEntr
     point_in = (raw_in.slots() if isinstance(raw_in, SpanOffsets) and not reads.step_gate
                 else bank_point(incoming))
     point_sum = sum_slots(point_in) if isinstance(point_in, tuple) else jnp.sum(point_in, axis=0)
-    lanes = None
+    lanes = memory_read = None
     if banked and reads.memory_lanes:
-        if reads.memory_written:
+        if incoming.read is not None:
+            lanes, memory_read = incoming.lanes, incoming.read
+        elif reads.memory_written:
             lanes = incoming.lanes
         else:
             pending_total = point_sum if incoming.pending is None else incoming.pending[0]
@@ -657,7 +660,9 @@ def _pass_entry(module, reads: ResidualReads, a, incoming, weights) -> _PassEntr
     held = jnp.asarray(np.asarray(reads.previous_weight, stream), stream)
     last = (tuple(slot.astype(stream) for slot in point_in) if isinstance(point_in, tuple)
             else split_slots(point_in, stream))
-    if lanes is not None:
+    if memory_read is not None:
+        last += (memory_read.astype(stream),)
+    elif lanes is not None:
         last += (module.loop_memory.read(lanes, weights).astype(stream),)
     entered = shifted_anchor + held * point_sum.astype(stream)
     if reads.bridge_init is not None:
@@ -1026,8 +1031,13 @@ def _entered(model, x, bank, injected, *, stop: bool, normed=None, theta=None):
         return injected, _stopped(bank, stop)
     if residual_reads(loop) is not None:
         # The block's input, and the point it reads (the offsets the pass before left, cut where the cut
-        # stops them) with the pass's weights over its reads' rows (`_read_pass`).
-        return injected, (_stopped(bank, stop), theta)
+        # stops them) with the pass's weights over its reads' rows (`_read_pass`). A replayed `bank.read`
+        # already stopped its pre-cut lanes, so keep its gradient live into this pass's memory parameters.
+        if isinstance(bank, MemoryBank) and bank.read is not None:
+            bank = _stopped(bank._replace(read=None), stop)._replace(read=bank.read)
+        else:
+            bank = _stopped(bank, stop)
+        return injected, (bank, theta)
     return _preamble(model, loop, x, injected, stop=stop, normed=normed, theta=theta), None
 
 
@@ -2181,13 +2191,22 @@ class _Passes:
         model, loop = self.model, self.loop
         rows = _theta(model, loop, steps, rows=True)
         programs: dict[tuple[bool, bool, bool], Callable] = {}
+        replayer = MemoryReplay.for_once(
+            model, loop, bank, steps, train=self.train, last_apart=self.last_apart,
+            retained=(self.estimates is not None or self.mid_step is not None or self.refining is not None),
+            cut=cut)
         passed = []
         for index, step in enumerate(steps):
+            enter_stop = step == cut
             program = self.once_program(programs, self.exits_before(step),
-                                        exit_stop=cut is not None and step <= cut, enter_stop=step == cut)
+                                        exit_stop=cut is not None and step <= cut, enter_stop=enter_stop)
             theta = (_theta(model, loop, steps) if rows is None
                      else jax.tree.map(lambda row, index=index: row[index], rows))
-            (x, bank), exited = self.once_pass(program, (x, bank), step, theta)
+            pass_bank = bank
+            if replayer is not None:
+                assert isinstance(bank, MemoryBank) and isinstance(theta, (jax.Array, ActiveRows))
+                pass_bank = replayer.pass_bank(bank, theta, index=index, step=step, enter_stop=enter_stop)
+            (x, bank), exited = self.once_pass(program, (x, pass_bank), step, theta)
             passed.append(exited)
             self.remember(bank, step)
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading

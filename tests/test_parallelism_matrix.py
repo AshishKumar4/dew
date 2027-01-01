@@ -748,10 +748,32 @@ def _check_supplied_context_and_distill(layout) -> None:
                        tracker=None, layout=layout)
     first_state = sup_fit1.fit(sup_data, steps=1)
     assert first_state.compute is None and first_state.accumulation is not None
+    first_copy = jax.tree.map(lambda x: x.copy() if isinstance(x, jax.Array) else x, first_state)
     sup_fit2 = Trainer(sup_obj, optax.adam(1e-3), split=2, key=0, mesh=fsdp4, checkpoints=None,
                        tracker=None, layout=layout)
     second_state = sup_fit2.fit(sup_data, steps=2, state=first_state)
     assert int(second_state.step) == 2
+
+    # 21837: supplying a returned split=2 state (closed window) OR an occupied mid-accumulation state from
+    # 8-device `fsdp=4` (data=2) to `Trainer.fit` on 8-device `fsdp=2` (data=4) normalizes closed windows
+    # and folds occupied donor stacks on their donor mesh so destination validation and commit match.
+    from dew.state import occupied
+
+    fsdp2_8 = MeshSpec(fsdp=2).build(jax.devices()[:8])
+    xmesh_fit = Trainer(sup_obj, optax.adam(1e-3), split=2, key=0, mesh=fsdp2_8, checkpoints=None,
+                        tracker=None, layout=layout)
+    xmesh_closed = xmesh_fit.fit(sup_data, steps=2, state=first_copy)
+    assert int(xmesh_closed.step) == 2
+
+    occ_ref = Trainer(sup_obj, optax.sgd(0.1), accumulation=2, key=0, mesh=fsdp4, checkpoints=None,
+                      tracker=None, layout=layout).fit(sup_data, steps=2)
+    occ_half = Trainer(sup_obj, optax.sgd(0.1), accumulation=2, key=0, mesh=fsdp4, checkpoints=None,
+                       tracker=None, layout=layout).fit(sup_data, steps=1)
+    assert occupied(occ_half.window) == 1
+    occ_got = Trainer(sup_obj, optax.sgd(0.1), accumulation=2, key=0, mesh=fsdp2_8, checkpoints=None,
+                      tracker=None, layout=layout).fit(sup_data, steps=2, state=occ_half)
+    assert int(occ_got.updates) == 1
+    _assert_params_near(occ_got.variables["params"], occ_ref.variables["params"], "21837 occupied cross-mesh")
 
     # 21800: DecisionObjective(context_encoder='backbone', CrossAttention, Loop(gathered=True), MXFP8
     # exchange experts) binds stored_at('backbone') around _conditioned (context + schema-in-context).
@@ -824,9 +846,31 @@ def _check_odd_accum_and_banked_accounting(layout) -> None:
     odd_acc_batch = shard_batch(odd_mesh, next(repeated_token_batch(VOCAB, 16, 16)))
     _assert_handed_accum(odd_acc_run, odd_acc_state, odd_acc_batch, dense_lead=4, commit_op="all-reduce")
 
-    # 21808: banked distillation teacher (layers_0_1 repeated 16-expert layers on fsdp=2, sequence=2) sizes
-    # its 8-expert sequence gather consistently with unbanked layers (both with a plain student and a
-    # stage-local student), and Layout.validate reports sequence (not fsdp) for the exchange-owned bank.
+    # 21838: opening an accumulation window with `gathered='sharded'` on `fsdp=2, sequence=2, seq_len=15`
+    # and continuing with `gathered=True` triggers `relaid -> with_partials` with released `sequence`;
+    # assembling released axes before stacking must match uninterrupted `gathered='sharded'` exactly.
+    from dew.data.dataset import Loader
+    from dew.state import occupied
+
+    odd_data = Loader(train=lambda _part: repeated_token_batch(VOCAB, 16, 16), val=None,
+                      records=None, batch=16)
+    sharded_odd_obj = LMObjective(
+        odd_model.clone(loop=Loop(2, layers=(1, 3), gathered="sharded")), 15)
+    gathered_odd_obj = LMObjective(odd_model, 15)
+    odd_ref = Trainer(sharded_odd_obj, optax.sgd(0.1), accumulation=2, key=0, mesh=odd_mesh,
+                      checkpoints=None, tracker=None, layout=layout).fit(odd_data, steps=2)
+    odd_half = Trainer(sharded_odd_obj, optax.sgd(0.1), accumulation=2, key=0, mesh=odd_mesh,
+                       checkpoints=None, tracker=None, layout=layout).fit(odd_data, steps=1)
+    assert occupied(odd_half.window) == 1
+    odd_got = Trainer(gathered_odd_obj, optax.sgd(0.1), accumulation=2, key=0, mesh=odd_mesh,
+                      checkpoints=None, tracker=None, layout=layout).fit(odd_data, steps=2, state=odd_half)
+    assert int(odd_got.updates) == 1
+    _assert_params_near(odd_got.variables["params"], odd_ref.variables["params"],
+                        "21838 relaid released-axis")
+
+    # 21808, 21839: banked distillation teacher (layers_0_1 repeated 16-expert layers on fsdp=2, sequence=2)
+    # sizes its 8-expert sequence gather consistently with unbanked layers, and Layout.validate resolves
+    # physical bank rows so it charges sequence (not fsdp) for the exchange-owned banked teacher.
     seq_mesh = MeshSpec(fsdp=2, sequence=2).build(jax.devices()[:4])
     rep_teacher = tiny(num_layers=2, emb_features=32, mlp_features=64, loop=None, dtype="bfloat16",
                        mixture=Mixture(experts=16, top_k=4, layers=(0, 1), dispatch="exchange"))
@@ -835,6 +879,7 @@ def _check_odd_accum_and_banked_accounting(layout) -> None:
                       layout=Layout(min_shard=1, stage_local=False)).place()[0]
     unbanked_teacher_bytes = gathered_layer_bytes(t_only_obj, t_state.variables)
     assert unbanked_teacher_bytes is not None
+    rep_obj = rep_state = None
     for student_layers in (1, 2):
         rep_obj = DistillationObjective(
             LMObjective(tiny(num_layers=student_layers, emb_features=32, mlp_features=64, loop=None,
@@ -846,12 +891,30 @@ def _check_odd_accum_and_banked_accounting(layout) -> None:
             rep_state.variables["teacher"]["params"].keys())
         banked_bytes = gathered_layer_bytes(rep_obj, rep_state.variables)
         assert banked_bytes == unbanked_teacher_bytes, (student_layers, banked_bytes, unbanked_teacher_bytes)
+    assert rep_obj is not None and rep_state is not None
+    banked_exp = {"teacher": {"params": {"layers_0_1": {"mlp": {
+        "experts": rep_state.variables["teacher"]["params"]["layers_0_1"]["mlp"]["experts"]}}}}}
+    with rep_obj.boxes():
+        banked_val = layout.validate(seq_mesh, banked_exp)
+    assert "all-gather" in banked_val.collectives.get("sequence", ()) and "all-gather" not in (
+        banked_val.collectives.get("fsdp", ())), banked_val.collectives
     experts_tree = t_state.variables["params"]["layers_0"]["mlp"]["experts"]
     exp_only = {"params": {"layers_0": {"mlp": {"experts": experts_tree}}}}
     with t_only_obj.boxes():
         val = layout.validate(seq_mesh, exp_only)
     assert "all-gather" in val.collectives.get("sequence", ()) and "all-gather" not in val.collectives.get(
         "fsdp", ()), val.collectives
+
+
+def _assert_params_near(got_params, ref_params, label: str, *, scaled: float = 1e-3) -> None:
+    from reference_error import assert_rows_near
+
+    for (p_path, g_leaf), (_, r_leaf) in zip(
+            jax.tree_util.tree_leaves_with_path(got_params),
+            jax.tree_util.tree_leaves_with_path(ref_params), strict=True):
+        assert_rows_near(np.asarray(g_leaf, np.float64).reshape(-1, 1),
+                         np.asarray(r_leaf, np.float64).reshape(-1, 1),
+                         f"{label} {p_path}", scaled=scaled)
 
 
 @pytest.mark.mesh(devices=8)

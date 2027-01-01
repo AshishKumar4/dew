@@ -140,10 +140,10 @@ def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_p
         with stepping_whole(), _targeted(trainer, rows, what="step", platforms=(frozenset({"gpu"}),)) as at:
             trainer._compiled_plan(at.start.abstract, step_batch(trainer, rows), None,
                                    placed=at.start.placed_variables)
-        return sum(round(op.runs) * sum(len(shape) == 1 for shape in op.shapes)
+        return sum(round(op.runs) * sum(elem == "f32" and len(shape) == 1
+                                        for elem, shape in zip(op.arrays, op.shapes, strict=True))
                    for op in between_devices(trainer.executable)
-                   if collective(op.op) in ("all-reduce", "reduce-scatter") and not op.op.endswith("-start")
-                   and op.element == "f32")
+                   if collective(op.op) in ("all-reduce", "reduce-scatter") and not op.op.endswith("-start"))
 
     once, looped = reduced(1), reduced(4)
     assert once and looped == once, (once, looped)

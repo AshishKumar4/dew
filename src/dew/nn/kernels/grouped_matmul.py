@@ -452,7 +452,7 @@ def k_parts_eligible() -> bool:
 
 
 def k_parted_plan(a0, w0, a1, w1, group_sizes, *, out_dtype, first=None,
-                  precision=None) -> RimeLaunch | None:
+                  precision=None, summed_as: tuple = ()) -> RimeLaunch | None:
     """Plan `a0 @ w0^T + a1 @ w1^T` as one Blackwell TMA `rime.grouped_gmm(..., k_parts=2)` launch when the
     loaded Rime schema declares `k_parts` and Rime's planner admits it; else None."""
     from dew.nn.kernels.product import declared
@@ -469,7 +469,8 @@ def k_parted_plan(a0, w0, a1, w1, group_sizes, *, out_dtype, first=None,
         return None
     if not launched_whole(a0, w0, a1, w1, group_sizes, *(() if first is None else (first,))):
         return None
-    product = declared(a0.dtype, precision, outputs=(out_dtype,), operands=(a0.dtype, w0.dtype))
+    product = declared(a0.dtype, precision, outputs=summed_as or (out_dtype,),
+                       operands=(a0.dtype, w0.dtype))
     if product.refusal is not None or product.promoted:
         return None
 
