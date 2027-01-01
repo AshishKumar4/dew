@@ -21,7 +21,7 @@ import pytest
 from flax import linen as nn
 from interop_support import assert_restores
 from model_support import attending
-from reference_error import assert_as_exact, dew_path, with_gradients
+from reference_error import assert_as_exact, assert_rows_near, dew_path, with_gradients
 
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.nn.backbones.decoder_stack import Loop
@@ -530,6 +530,160 @@ def _check_gated_site_seam_numerics():
             eval_site(tiny_site, use_rime=True), dew_path(eval_site(tiny_site, use_rime=False)),
             draw_tiny, f"gated_site_seam injects={injects} branch={has_branch}",
             seeds=SPANNING_SEEDS, truth_fn=eval_site(truth_site, use_rime=False, widen=True))
+
+
+TINY_SITE = HyperConnections(head="gated", hc_mult=4, hc_lowrank=8)
+"""A gated site small enough to run on a CPU whose streams, four of 32, dwarf its rank of 8, as a wide model's
+do: where `GatedResidual` takes its fused seam (`joined.gated_site_seam`) past the streaming working set."""
+
+
+@contextlib.contextmanager
+def _on_the_seam():
+    """Rime's launches lowered to their meaning, on a target whose streaming working set the tiny site's
+    streams pass (`norm_swiglu.streaming_working_bytes`), its norm, read and products Rime's: the fused seam's
+    route, as a wide model takes it on a GPU."""
+    from dew._rime.composites import common as rime_common
+
+    with (rime_common.meaning(), generation.assumed(generation.gpu_target("sm103").replace(l2_bytes=4096)),
+          generation.chosen(rms_norm="rime", gated_read="rime", grouped_matmul="rime")):
+        yield
+
+
+def _seam_pulled(site, variables, operands: tuple, cotangents: tuple):
+    """`site`'s parameters', streams', branch output's and injection's gradients of `cotangents` (its read's,
+    injection's and streams'), on its fused seam: the one `bind` it takes, no rematerialized site beside it
+    (`nn.remat`'s checkpoint, the seam's fallback)."""
+    from dew.nn import programs
+    from dew.nn.norms import Injected
+
+    def update(params, streams, output, injection):
+        made = site.apply(params, streams, Injected(output, injection))
+        return made.read, made.injection, made.streams
+
+    def pulled(*arguments):
+        return jax.vjp(update, *arguments)[1](cotangents)
+
+    with _on_the_seam():
+        traced = jax.make_jaxpr(pulled)(variables, *operands)
+        assert not [eq for eq in programs.equations(traced.jaxpr) if eq.primitive.name == "checkpoint"]
+        return jax.jit(pulled)(variables, *operands)
+
+
+def test_a_gated_seams_gradients_read_its_norms_weight_as_its_forward_rounds_it():
+    """A bf16 `GatedResidual` on its fused seam (`joined.gated_site_seam`), its parameters bf16 as a bf16
+    model holds them, its norm's scale 1/256: its offset gain `1 + 1/256` rounds to one in bf16, as the
+    forward's launch adds it (`norms.rms_gain`), so the site computes a zero scale's forward, and every
+    gradient is bitwise a zero scale's (row 21870: the backward's replay of the normed rows took the gain in
+    fp32, 1.00390625, moving the projections' and the streams' gradients)."""
+    site = GatedResidual(TINY_SITE, 32, dtype=jnp.bfloat16)
+    rng = np.random.default_rng(21870)
+    operands = tuple(jnp.asarray(rng.normal(0.0, 0.5, shape), jnp.bfloat16)
+                     for shape in ((2, 16, 4, 32), (2, 16, 32), (2, 16, 4)))
+    cotangents = tuple(jnp.asarray(rng.normal(0.0, 1.0, shape), jnp.bfloat16)
+                       for shape in ((2, 16, 32), (2, 16, 4), (2, 16, 4, 32)))
+    variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                             nn.unbox(jax.jit(site.init)(jax.random.key(7), operands[0])))
+
+    def scaled(value: float):
+        def held(path, leaf):
+            return jnp.full_like(leaf, value) if "hc_norm" in jax.tree_util.keystr(path) else leaf
+
+        return jax.tree_util.tree_map_with_path(held, variables)
+
+    offset, zero = (_seam_pulled(site, scaled(value), operands, cotangents) for value in (1 / 256, 0.0))
+    for got, want in zip(jax.tree.leaves(offset), jax.tree.leaves(zero), strict=True):
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_split_gated_seam_sums_its_norms_weight_gradient_before_rounding_it():
+    """A bf16 `GatedResidual` on its fused seam over two data shards, each a row of 16 tokens, its parameters
+    bf16: its norm's scale's gradient is the one-device call's, each shard's partial summed in fp32 before
+    one rounding to bf16 (`sharding.widened_whole`). The second row repeats the first's tokens, its
+    cotangents the first's negated, the last eight's halved (exact in every rounding), so each shard's
+    partial is far larger than their sum (row 21871: each shard's partial rounded to bf16 before the map's
+    transpose summed them, its error that rounding of the partials, not of their sum)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.sharding import placing
+
+    site = GatedResidual(TINY_SITE, 32, dtype=jnp.bfloat16)
+    rng = np.random.default_rng(21871)
+    first = [rng.normal(0.0, 0.5, shape) for shape in ((1, 16, 4, 32), (1, 16, 32), (1, 16, 4))]
+    operands = tuple(jnp.asarray(np.concatenate([each, each]), jnp.bfloat16) for each in first)
+    # Large cotangents on the first eight tokens, small on the last eight: the partials cancel to the last's.
+    weights = np.where(np.arange(16) < 8, 64.0, 4.0)
+    turned = np.where(np.arange(16) < 8, -1.0, -0.5)
+
+    def cotangent(*shape):
+        drawn = rng.normal(0.0, 1.0, (1, 16, *shape)) * weights.reshape(1, 16, *(1,) * len(shape))
+        drawn = np.asarray(jnp.asarray(drawn, jnp.bfloat16), np.float64)
+        return jnp.asarray(np.concatenate([drawn, drawn * turned.reshape(1, 16, *(1,) * len(shape))]),
+                           jnp.bfloat16)
+
+    cotangents = (cotangent(32), cotangent(4), cotangent(4, 32))
+    variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                             nn.unbox(jax.jit(site.init)(jax.random.key(7), operands[0])))
+
+    def norm_gradient(gradients) -> np.ndarray:
+        found = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(gradients[0])
+                 if "hc_norm" in jax.tree_util.keystr(path)]
+        return np.asarray(found[0], np.float64).reshape(1, -1)
+
+    whole = norm_gradient(_seam_pulled(site, variables, operands, cotangents))
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    split, replicated = NamedSharding(mesh, PartitionSpec("data")), NamedSharding(mesh, PartitionSpec())
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)):
+        placed = tuple(jax.device_put(each, split) for each in (*operands, *cotangents))
+        params = jax.device_put(variables, replicated)
+        shards = norm_gradient(_seam_pulled(site, params, placed[:3], placed[3:]))
+    # One bf16 rounding of the fp32 total apart: the two calls' fp32 sums in their own orders.
+    assert_rows_near(shards.T, whole.T, "a split seam's norm weight gradient", scaled=2.0 ** -6)
+
+
+def test_a_gated_seam_on_a_mixed_mesh_takes_its_branch_as_its_map_places_it():
+    """A bf16 `GatedResidual`'s training step with a branch written into its streams on four B300s of
+    `MeshSpec(fsdp=2, explicit=("data",))`, four rows split on the Explicit data axis: the fused seam takes
+    it (one `row_norm_fwd`, one down projection), its map placing the branch as its rows' split on the
+    Explicit axis and leaving the Auto one to the partitioner (`sharding.placed_for_map`) (row 21872: the
+    seam compared the branch's type, placed on data alone, with its rows' split over data and fsdp, refused
+    every injected seam and rematerialized the whole site)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.norms import Injected
+    from dew.nn.sharding import placing
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(fsdp=2, explicit=("data",)).build(generation.compile_only_gpus("sm103", 4))
+    whole, split = NamedSharding(mesh, PartitionSpec()), NamedSharding(mesh, PartitionSpec("data"))
+    site = GatedResidual(HyperConnections(head="gated", hc_mult=4, hc_lowrank=256), 2048, dtype=jnp.bfloat16)
+    streams = jax.ShapeDtypeStruct((4, 8192, 4, 2048), jnp.bfloat16, sharding=split)
+    output = jax.ShapeDtypeStruct((4, 8192, 2048), jnp.bfloat16, sharding=split)
+    injection = jax.ShapeDtypeStruct((4, 8192, 4), jnp.bfloat16, sharding=split)
+    variables = jax.tree.map(lambda leaf: leaf.update(sharding=whole),
+                             nn.unbox(jax.eval_shape(site.init, jax.random.key(0), streams)))
+
+    def update(params, x, branch, weights):
+        return site.apply(params, x, Injected(branch, weights))
+
+    def step(*operands):
+        values, pull = jax.vjp(update, *operands)
+        return values, pull(jax.tree.map(jnp.ones_like, values))
+
+    # The mesh's Explicit axis typed on its concrete devices, as a run places its rows.
+    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)), compiling_for("sm103", mesh),
+          jax.set_mesh(mesh), generation.chosen(rms_norm="rime", gated_read="rime", grouped_matmul="rime")):
+        lowered = jax.jit(step).lower(variables, streams, output, injection)
+    calls = kernel_calls(lowered)
+    assert sum(call.name == "row_norm_fwd" for call in calls) == 1, calls
+    downs = [shape for call in calls if call.name == "gemm"
+             for shape, _ in call.signature[1] if shape[-1] == 260]
+    assert len(downs) == 1, downs
 
 
 @pytest.mark.parametrize("kind", ["direct", "dense", "train", "weights", "master", "experts", "one tile",

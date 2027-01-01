@@ -536,8 +536,8 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
         tables = (args[4] if len(args) > 4 else None) or (None, None)
         # Rime's kernel gradient loads rows that lie as they are by TMA, and rows a table gathers through its
         # staging threads' transpose of both operands, whose B300 rate is a small fraction of its tensor
-        # cores' (row 20063): each operand's rows a table gathers are gathered by XLA first, in one pass
-        # (`gemm_xla.gathered`, as XLA's program gathers them), and the launch takes both as they lie.
+        # cores' (row 20063): each operand's rows a table gathers are gathered before the launch, which takes
+        # both as they lie (`_rime_gathered`: Rime's `routed.gather_sum` where it takes them, else XLA's).
         rows, steps = jax.eval_shape(gemm_xla.gathered, (tokens, other), tables)
         # A bf16 or f16 gradient whose FP32 sums Rime's plan splits into parts takes them as FP32, which Rime
         # adds up alone, and rounds them once after (`tgmm_parts`). An epilogue program runs on whole sums

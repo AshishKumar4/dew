@@ -87,6 +87,48 @@ def test_a_rung_keeping_an_mx_chains_codes_codes_each_operand_once(form):
     _assert_rung_sums_alike(_pulled_step(chained(interpret=True)), shapes, retained=products)
 
 
+@pytest.mark.parametrize("form", ["projection", "dense", "experts"])
+def test_a_rung_keeping_mx_codes_keeps_them_where_the_kernel_gradient_decodes_its_rows(form):
+    """A rung keeping MX codes (`Residual.MX_CODES`) beside an MX projection's or chain's first products on
+    the portable route (`mxfp8="xla"`, whose kernel gradients decode their rows off the template): its
+    checkpoint saves the rows' codes transposed as the kernel gradient reads them, and its backward decodes
+    them, quantizing the rows again nowhere (row 19325: retention dropped for the whole chain where its
+    gradient plan was not tiled); its value and gradients bitwise a rung keeping none's."""
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    from dew.nn.residuals import Residual, recomputing
+
+    experts = form == "experts"
+    blocks = jnp.asarray([2, 1] if experts else [3], jnp.int32)
+    groups = len(blocks)
+    products = (Residual.GATE_PROJ, Residual.UP_PROJ)
+    width = 512 if form == "projection" else 128
+    shapes = ((384, 256), (groups, 256, 512), (groups, 256, 512), (groups, 512, 128), (384, width))
+
+    def step(rows, gate, up, down):
+        if form == "projection":
+            return projections.mxfp8_projection(rows, up, blocks, out_dtype=jnp.bfloat16,
+                                                interpret_on_cpu=True)
+        return projections._chained(
+            "mxfp8", rows, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=jnp.bfloat16, gate=gate,
+            live=rows.shape[0], interpret=True, names=products, grouped=experts, group_blocks=blocks)
+
+    def saved(kept: tuple) -> list:
+        retained = (*products, *kept)
+        with (recomputing((), retained=retained), generation.assumed("sm100", interpreted=True),
+              generation.chosen(mxfp8="xla")):
+            held = saved_residuals(_rung_checkpointed(step, retained),
+                                   *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes[:4]))
+        return [aval.shape for aval, source in held if isinstance(aval, ShapedArray)
+                and str(Residual.MX_CODES) in source and aval.dtype == jnp.float8_e4m3fn]
+
+    assert not saved(())
+    # The rows' codes transposed, `[depth, rows]`, as the kernel gradient contracts them over the rows.
+    assert (256, 384) in saved((Residual.MX_CODES,))
+    _assert_rung_sums_alike(_pulled_step(step), shapes, retained=products)
+
+
 def _pulled_step(function: Callable) -> Callable:
     """A step of `function`: its output, then its operands' cotangents of a cotangent, its last operand."""
     def step(*operands):
