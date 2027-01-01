@@ -1895,7 +1895,7 @@ class CausalSelfAttention(nn.Module):
                     if paged is not None and append.store.paged_of(paged) is not None:
                         return paged, None
                     return paged, dispatched_route(
-                        query, key, value, **self._decode_call(reads, given, sinks))
+                        query, key, value, **self._decode_call(reads, given, sinks, gate))
 
                 started, unstarted = step_route(starts), step_route(None)
                 if tuple(None if r is None else r.kernel for r in started) == tuple(
@@ -2174,22 +2174,23 @@ class CausalSelfAttention(nn.Module):
         return store.attend_rows(query, spans, sources, self.ctx.attn_logit_softcap, sinks, bias=bias,
                                  window=window)
 
-    def _decode_call(self, reads, starts, sinks) -> dict:
+    def _decode_call(self, reads, starts, sinks, gate) -> dict:
         """A decode call's arguments, its planned route's and its launch's alike: the attention its caller
-        names among them (`chosen_attention`, 'auto' the decode route's)."""
+        names among them (`chosen_attention`, 'auto' the decode route's), and its output gated by `gate`
+        (`_gated_hook`), so a route chosen ahead is chosen for the gate its launch takes (row 21848)."""
         return {"implementation": chosen_attention(), "dtype": self.ctx.dtype,
                 "precision": self.ctx.precision,
                 "force_fp32_for_softmax": self.ctx.force_fp32_for_softmax, "causal": False,
                 "softcap": self.ctx.attn_logit_softcap, "sinks": sinks,
-                "key_value_seq_lengths": reads, "key_value_seq_starts": starts}
+                "key_value_seq_lengths": reads, "key_value_seq_starts": starts,
+                "output_hook": self._gated_hook(gate)}
 
     def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None, gate=None):
         """One query per row over compact cache slots `[0..reads)` from optional `starts`, gated by `gate`
         (`_gated_hook`) where given, by the attention its caller names (`_decode_call`): no mask's route,
         which a compact read has none of."""
         attention = scaled_dot_product_attention(query, key, value, route=route,
-                                                 output_hook=self._gated_hook(gate),
-                                                 **self._decode_call(reads, starts, sinks))
+                                                 **self._decode_call(reads, starts, sinks, gate))
         return checkpoint_name(attention, Residual.CONTEXT)
 
     def _gated_hook(self, gate) -> Hook | None:
