@@ -7,6 +7,13 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A mixture quantized for serving serves: its router's logits stay in float (a product no layer projects,
+  whose top-k a rounded product reorders), where its kernel was stored quantized and no server of the model
+  started; a scanned run of like layers reads the rule that names each of its layers (`layers_[0-9]+/...`),
+  activations' rounding too, where the run's own name matched none and a float product read the banks stored
+  quantized (a run whose layers read different rules is refused); an expert bank stored quantized keeps its
+  rule's product wherever it is read; a layer the model calls twice reads the banks its first call stored; and
+  an adapter training experts whole serves them quantized by their bank's recipe, as its merge would be.
 - `quantize_for_serving` stores a mixture's experts quantized where its patterns name them, as it stores a
   Linear's kernel: each expert's matrix by its own columns (tiled along its depth where the spec tiles), each
   expert's rows multiplying it as a Linear's would, `ExpertMLP`'s banks, routed values' and GPT-OSS's alike.
