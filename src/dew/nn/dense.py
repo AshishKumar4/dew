@@ -60,7 +60,7 @@ from .kernels.formats import (
 from .numerics import LowPrecision, refuse_recipe
 from .parameters import drawn_types, stored_param
 from .precision import accumulated, biased, float32_dot_general, plainly_summed
-from .sharding import contracted_alike, declared
+from .sharding import contracted_alike, declared, whole_first
 
 QWIX = importlib.util.find_spec("qwix") is not None
 """Whether Qwix is installed (`dew.quantization`'s extra), whose rules a layer's product may fall under."""
@@ -440,11 +440,12 @@ def _summed(inputs: Array, kernel: Array, dimensions, precision, tensor_scale: A
     low-precision recipe's where it takes the projection (`projections.recipe_general`: its fp32 sums and its
     own gradients, its rows at `tensor_scale` under delayed scaling), else XLA's (`_widened`); with `columns`,
     of the columns it keeps of `kernel`, at the recipe's scales of the whole (`projections.kept_columns`);
-    the recipe's of the layer's `master` in `kernel`'s place (`_promoted_read`)."""
+    the recipe's of the layer's `master` (its kept columns) in `kernel`'s place (`_promoted_read`)."""
     kernel, whole = projections.kept_columns(kernel, columns)
-    recipe = projections.recipe_general(inputs, kernel if master is None else master, dimensions, jnp.float32,
+    read = master if master is None or columns is None else columns(master)
+    recipe = projections.recipe_general(inputs, kernel if read is None else read, dimensions, jnp.float32,
                                         tensor_scale=tensor_scale, **whole,
-                                        rounded_to=None if master is None else kernel.dtype)
+                                        rounded_to=None if read is None else kernel.dtype)
     return recipe if recipe is not None else _widened(inputs, kernel, dimensions, precision)
 
 
@@ -511,7 +512,7 @@ rows' largest magnitudes of its last steps, newest first; zeros until a step rec
 all-zero history is 1). The forward reads it alone; a training step rolls it once per committed update with
 the step's recorded largest (`rolled`), no optimizer seeing it."""
 NVFP4_AMAX = 'nvfp4_amax'
-"""The sown collection of each such projection's rows' largest magnitude a call (`projections.nvfp4_amax`,
+"""The sown collection of each such projection's rows' largest magnitude a call (`nvfp4_amax`,
 a float32 scalar, one a layer in a scanned stack), named and placed as its history (`NVFP4_HISTORY`), which
 a training step takes the largest of across its calls and microbatches and rolls in (`rolled`)."""
 
@@ -582,18 +583,42 @@ def delayed(shape: tuple[int, ...]) -> LowPrecision | None:
     return held[0]
 
 
+@whole_first
+def nvfp4_amax(x: jax.Array) -> jax.Array:
+    """`x`'s largest finite magnitude in fp32 (0 for none: an empty `x`, or one all NaN or infinite), no
+    gradient through it: the value a delayed-scaling NVFP4 run records in its amax history for the
+    projection `x` is the rows of (row 12721), the max over devices its state's to take."""
+    return jax.lax.stop_gradient(_finite_largest(jnp.abs(x.astype(jnp.float32))))
+
+
+@whole_first
+def delayed_tensor_scale(history: jax.Array) -> jax.Array:
+    """The NVFP4 tensor scale of an amax `history` (its last steps' largest magnitudes): the scale of their
+    largest finite one (`bits.nvfp4_tensor_scale`, 1 for none), as Transformer Engine's delayed scaling
+    takes it (row 12721): an empty history, or a step's NaN or infinite record, leaves the scale the other
+    steps' rather than infinite or reset to 1."""
+    from dew.nn.kernels import bits
+
+    return bits.nvfp4_tensor_scale(_finite_largest(jnp.asarray(history, jnp.float32)))
+
+
+def _finite_largest(values: jax.Array) -> jax.Array:
+    """The largest of `values`' finite entries and 0: an amax's reduction, defined on none."""
+    return jnp.max(jnp.where(jnp.isfinite(values), values, jnp.float32(0)), initial=jnp.float32(0))
+
+
 def history_scale(layer: nn.Module, name: str, shape: tuple[int, ...]) -> jax.Array | None:
     """The tensor scale `layer`'s projection `name` quantizes its rows at: its amax history's
-    (`amax_history`, `projections.delayed_tensor_scale`), None where it holds none. Its rows' largest
+    (`amax_history`, `delayed_tensor_scale`), None where it holds none. Its rows' largest
     magnitude the caller records (`recorded`)."""
     history = amax_history(layer, name, shape)
-    return None if history is None else projections.delayed_tensor_scale(history.value)
+    return None if history is None else delayed_tensor_scale(history.value)
 
 
 def recorded(layer: nn.Module, name: str, rows: Array) -> None:
-    """`rows`' largest magnitude (`projections.nvfp4_amax`) sown as `layer`'s projection `name`'s this call
+    """`rows`' largest magnitude (`nvfp4_amax`) sown as `layer`'s projection `name`'s this call
     (`noted_amax`)."""
-    noted_amax(layer, name, projections.nvfp4_amax(rows))
+    noted_amax(layer, name, nvfp4_amax(rows))
 
 
 def noted_amax(layer: nn.Module, name: str, amax: Array) -> None:
@@ -775,9 +800,10 @@ class Dense(_LinearEnvelope, nn.Dense):
     @nn.nowrap
     def _own_columns(self, inputs: Array, kernel, bias: Array | None,
                      spans: Sequence[tuple[int, int]]) -> jax.Array | None:
-        """`read_columns` of a layer whose product is its own: the template's, or the run's recipe's where it
-        takes the columns as it takes the whole (`projections.recipe_keeps`), its operands promoted whole and
-        its kernel placed and scaled as its whole product's (`projections.dot_general`'s `columns`)."""
+        """`read_columns` of a layer whose product is its own: the launch's, or the run's recipe's where it
+        takes the columns as it takes the whole (`projections.recipe_keeps`), its operands promoted whole,
+        its kernel placed and scaled as its whole product's (`projections.dot_general`'s `columns`) and
+        read as its master where the whole product reads it (`_promoted_read`)."""
         depth = jnp.shape(inputs)[-1]
         if (not _held(kernel, (depth, self.features))
                 or not projections.recipe_keeps(depth, self.features, spans)):
@@ -787,7 +813,7 @@ class Dense(_LinearEnvelope, nn.Dense):
             return columns_of(leaf, spans, -1)
 
         stored = None if bias is None else columns(bias)
-        inputs, kernel, bias = _promoted(self, inputs, kernel, bias)
+        inputs, kernel, bias, master = _promoted_read(self, inputs, kernel, bias)
         dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
         kept = None if bias is None else columns(bias)
         # Under a delayed-scaling NVFP4 recipe, its rows at its history's scale, this call's amax recorded
@@ -796,10 +822,10 @@ class Dense(_LinearEnvelope, nn.Dense):
         if delayed(kernel.shape) is not None:
             if not self.has_variable(NVFP4_HISTORY, 'amax_history'):
                 return None
-            scale = projections.delayed_tensor_scale(self.get_variable(NVFP4_HISTORY, 'amax_history'))
+            scale = delayed_tensor_scale(self.get_variable(NVFP4_HISTORY, 'amax_history'))
             recorded(self, 'amax_history', inputs)
         return _biased(self, inputs, kernel, dimensions, kept, lambda bias: bias, stored, tensor_scale=scale,
-                       columns=columns)
+                       columns=columns, master=master)
 
     def _linear(self, inputs: Array) -> jax.Array:
         width = jnp.shape(inputs)[-1]

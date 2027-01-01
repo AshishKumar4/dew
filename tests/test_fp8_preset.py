@@ -25,7 +25,7 @@ from dew.distributed.placement import MeshSpec
 from dew.nn import moe
 from dew.nn.activations import Situ, gated_product, ungated_activation
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, DenseGeneral
+from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, DenseGeneral, column_product, nvfp4_amax
 from dew.nn.derivative_kinds import Surrogate
 from dew.nn.kernels import generation, projections
 from dew.nn.mlp import GatedMLP
@@ -129,9 +129,10 @@ def test_the_experts_kernel_gradient_keeps_the_master_dtype():
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
 def test_a_dense_recipe_projections_kernel_gradient_keeps_the_master_dtype(recipe):
     """A bf16 layer's fp32 masters under a recipe, each projection reading its master rounded as its
-    quantization reads it, as an expert bank's (`dense._promoted_read`): a `Dense`'s product apart and an
-    MLP's one chain (row 19365) sum their kernels' gradients over 257 rows in fp32, the masters' dtype, never
-    rounded through bf16, which holds 257 as 256 and the MLP's 128 x 257 as 32,768."""
+    quantization reads it, as an expert bank's (`dense._promoted_read`): a `Dense`'s product apart, the
+    columns a packed one reads apart (`dense.column_product`) and an MLP's one chain (row 19365) sum their
+    kernels' gradients over 257 rows in fp32, the masters' dtype, never rounded through bf16, which holds 257
+    as 256 and the MLP's 128 x 257 as 32,768."""
     numerics = RECIPE_NUMERICS[recipe]
     rows = jnp.ones((257, WIDTH), jnp.bfloat16)
     dense = Dense(WIDTH, use_bias=False, dtype=jnp.bfloat16)
@@ -150,12 +151,32 @@ def test_a_dense_recipe_projections_kernel_gradient_keeps_the_master_dtype(recip
     products, apart = gradients(dense)
     assert products == 1 and apart["kernel"].dtype == jnp.float32, (products, apart)
     np.testing.assert_array_equal(np.asarray(apart["kernel"]), np.full((WIDTH, WIDTH), 257.0, np.float32))
+    # The first of a packed layer's two column spans, read apart; the second's gradient none.
+    reads, read = gradients(_FirstColumns())
+    assert reads == 1, reads
+    np.testing.assert_array_equal(
+        np.asarray(read["packed"]["kernel"]),
+        np.concatenate([np.full((WIDTH, WIDTH), 257.0), np.zeros((WIDTH, WIDTH))], axis=1).astype(np.float32))
     # One chain of the MLP's projections, its up and down reading rows of 128 over 257 tokens.
     chains, chained = gradients(mlp)
     assert chains == 1, chains
     for name in ("up_proj", "down_proj"):
         np.testing.assert_array_equal(np.asarray(chained[name]["kernel"]),
                                       np.full((WIDTH, WIDTH), 128.0 * 257, np.float32))
+
+
+class _FirstColumns(nn.Module):
+    """A packed bf16 layer two spans of `WIDTH` columns wide, its first span read apart
+    (`dense.column_product`)."""
+
+    @nn.compact
+    def __call__(self, x):
+        packed = Dense(2 * WIDTH, use_bias=False, dtype=jnp.bfloat16, name="packed")
+        if self.is_initializing():
+            return packed(x)[..., :WIDTH]
+        read = column_product(packed, x, [(0, WIDTH)])
+        assert read is not None
+        return read
 
 
 def _recipe_regions(graph) -> list:
@@ -398,7 +419,7 @@ def test_a_recipes_scales_are_computed_on_the_sum_of_partial_weights():
         mx = formats.MxFp8.quantized(w).decoded()
         nv = formats.NvFp4Block.quantized(w, slices=(0, 0, 1))
         return (product, factors, row_scales, mx, nv.decoded(), kept["weight_scale"],
-                projections.nvfp4_amax(w))
+                nvfp4_amax(w))
 
     with jax.set_mesh(mesh), generation.run_precision(NVFP4), projection_role("mlp"):
         whole = NamedSharding(mesh, P())

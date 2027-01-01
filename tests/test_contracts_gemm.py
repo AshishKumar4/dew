@@ -25,7 +25,7 @@ from reference_error import Rounded, assert_rows_near
 
 from dew.nn import precision
 from dew.nn.blocks import table_rows
-from dew.nn.dense import Dense
+from dew.nn.dense import Dense, delayed_tensor_scale, nvfp4_amax
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels._gemm import converted
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
@@ -824,7 +824,7 @@ def test_a_recipe_chain_holds_every_reverse_order(recipe, gated):
         rows, *firsts, _ = primals
         hidden = activation(*(rows @ matrix[0] for matrix in firsts))
         chained = functools.partial(chained, tensor_scales=tuple(
-            projections.delayed_tensor_scale(projections.nvfp4_amax(each)[None]) for each in (rows, hidden)))
+            delayed_tensor_scale(nvfp4_amax(each)[None]) for each in (rows, hidden)))
     assert_contract(chained, primals, direction, cotangent, f"a {recipe} chain", truth_fn=plain,
                     plain_fn=plain, without=FORWARD_ORDERS)
 
