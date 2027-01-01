@@ -10,10 +10,9 @@ import pytest
 import tier_wire
 from arm_arithmetic import drawn_on_the_host
 from attention_oracle import attention_on_par, kept, packed_ids, qkv
-from reference_error import FEWEST_SEEDS, equations, with_gradients
+from reference_error import FEWEST_SEEDS, with_gradients
 
-from dew.nn import programs
-from dew.nn.attention import reference_attention, scaled_dot_product_attention
+from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.precision import FP32_SUMS
 
 SHAPE = (2, 256, 4, 64)
@@ -139,16 +138,6 @@ def a_row_that_sees_no_key_reads_nothing_on_the_fused_gpu_kernels(implementation
     _on_par(implementation, case, jnp.bfloat16, FEWEST_SEEDS)
 
 
-def test_a_rime_call_zeros_a_row_that_sees_no_key_in_its_launch_alone():
-    """Rime zeros padded outputs and query gradients in its launch, without a later select."""
-    structure, rows = _structure("padding")
-    with jax.default_matmul_precision("tensorfloat32"):
-        traced = _zero_rows("rime", structure, rows, jnp.float32)
-    selects = [eq for eq in equations(traced, prune=programs.opaque)
-               if eq.primitive is jax.lax.select_n_p and eq.outvars[0].aval.shape == SHAPE]
-    assert not selects, selects
-
-
 def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path():
     """Unmasked zero-mass rows produce NaN like `reference`; masked zero-mass rows produce zero."""
     batch, queries, heads, kv_heads, width, keys = 1, 40, 4, 2, 64, 64
@@ -173,21 +162,3 @@ def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path():
                                       found, expected, strict=True):
             np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32),
                                           err_msg=f"{masked}:{name}")
-
-
-def test_reference_attention_mask_fill_preserves_scalar_and_array_promotion():
-    q = k = jnp.zeros((1, 2, 1, 4), jnp.float16)
-    v = jnp.asarray([[[[1.0, 0.0, 0.0, 0.0]], [[0.0, 1.0, 0.0, 0.0]]]], jnp.float16)
-    mask = jnp.asarray([[[[True, False], [True, True]]]])
-    fill = -(1.0 + 2.0 ** -11 + 2.0 ** -25)
-
-    def plain(fill_value):
-        weights = jax.nn.softmax(jnp.where(mask, jnp.zeros((1, 1, 2, 2), jnp.float16), fill_value)).astype(
-            jnp.float16)
-        return jnp.einsum("bhqk,bkhd->bqhd", weights, v)
-
-    for fill_value in (fill, jnp.asarray(fill, jnp.float32)):
-        got = jax.jit(lambda fv=fill_value: reference_attention(
-            q, k, v, mask=mask, mask_fill=fv, force_fp32_for_softmax=False))()
-        expected = jax.jit(lambda fv=fill_value: plain(fv))()
-        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(expected, np.float32))

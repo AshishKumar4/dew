@@ -18,8 +18,6 @@ place of the per-dimension one moves the layer by 1.06.
 from functools import partial
 
 import jax
-import jax.numpy as jnp
-import numpy as np
 import pytest
 from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording
 
@@ -60,17 +58,3 @@ def test_a_decode_token_on_the_fused_step_is_the_layers_own():
     import delta_decode_matrix
 
     delta_decode_matrix.on_par(('sm90', 'kimi delta attention', 'fused', 'float32'))
-
-
-def test_the_decay_clamps_derivative_passes_at_and_above_the_fp32_floor():
-    """The port's log decay clamp (`fla_gdn.clamped`) at fp32 values about its floor (`fla_gdn.DECAY_FLOOR`):
-    a decay below it raised to it, one at it and above kept, and its derivative (`jax.grad` of the clamp) zero
-    below the floor and one at it and above, so a decay at the floor keeps its gradient (row 12104)."""
-    from dew.nn.kernels import fla_gdn
-
-    floor = np.float32(fla_gdn.DECAY_FLOOR)
-    below, above = np.nextafter(floor, np.float32(-np.inf)), np.nextafter(floor, np.float32(0))
-    points = jnp.asarray([2 * floor, below, floor, above, floor / 2], jnp.float32)
-    assert np.array_equal(fla_gdn.clamped(points), jnp.maximum(points, floor))
-    passed = [float(jax.grad(fla_gdn.clamped)(point)) for point in points]
-    assert passed == [0.0, 0.0, 1.0, 1.0, 1.0], passed

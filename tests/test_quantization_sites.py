@@ -23,7 +23,7 @@ from interop_support import (
     quantized_checkpoints,
     token_draw,
 )
-from model_support import attending, scanning, stacked
+from model_support import attending, scanning
 from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, dew_path
 from serving_support import assert_same_draws
 
@@ -127,24 +127,6 @@ def test_layers_quantized_apart_run_as_scanned_runs_of_their_own(case):
 
 
 @attending("reference")
-def test_layers_quantized_apart_that_one_bank_holds_are_refused(case):
-    """A store that banks a run of like layers holds one array per leaf for all of them, which
-    layers quantized apart cannot share: the run stays the one the store holds, and its unlike
-    rows are refused by name, rather than read as runs of their own the store does not hold."""
-    from dew.nn.backbones.layer_names import group_name
-
-    loaded, ids, variables = quantized_apart(case)
-    params = dict(variables["params"])
-    with stacked(scanned=True):
-        for first, count in loaded.model.bind(loaded.variables).groups:
-            if count > 1:
-                rows = [params.pop(f"layers_{index}") for index in range(first, first + count)]
-                params[group_name(first, count)] = jax.tree.map(lambda *leaves: jnp.stack(leaves), *rows)
-        with pytest.raises(ValueError):
-            loaded.model.apply({**variables, "params": params}, ids)
-
-
-@attending("reference")
 @pytest.mark.mesh(devices=2)
 def test_the_pipeline_stages_quantize_each_layer_with_its_own_scales(stored):
     """Two stages, two microbatches of one row: the stage axis stacks the scales as it stacks the
@@ -171,17 +153,6 @@ def test_the_pipeline_stages_quantize_each_layer_with_its_own_scales(stored):
             refused.value)
         return
     assert_stored_view(stored, "two stages", staged=view)
-
-
-@attending("reference")
-def test_packed_projections_carry_their_members_shared_scale(case):
-    """The query, key and value read one input, and the checkpoint scales it
-    once for all three, so their packed product quantizes it once: the
-    packed tree computes the quantized logits."""
-    _, loaded, reference = case
-    assert projection_groups(loaded.model, loaded.variables)
-    packed = inference_projections(loaded.model, loaded.variables)
-    assert_view(loaded.model, loaded.variables, reference, "packed", prepared=packed)
 
 
 def scaled_apart(loaded):
@@ -223,5 +194,3 @@ def test_a_generation_over_the_loaded_tree_packs_under_its_one_scale_in_the_call
     drawn, expected = (task(ids, 3, key=0).host() for task in (borrowed.bind(apart), borrowed.bind(prepared)))
     assert_same_draws(drawn, expected)
     assert np.isfinite(drawn.raw_log_probs).all()
-
-

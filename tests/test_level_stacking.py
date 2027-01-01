@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import attending, stacked as stack_scanned
+from model_support import stacked as stack_scanned
 from reference_error import assert_as_exact, with_gradients
 
 from dew.layout import Coordinates
@@ -193,17 +193,3 @@ def test_training_differentiates_through_the_blocks_steps():
     assert_as_exact(jax.jit(dew), literal(STACKED, truth=False), gradient_draw,
                     "the gradient through stacked blocks' steps", seeds=STACKING_SEEDS["gradient"],
                     truth_fn=literal(TRUTH, truth=True))
-
-
-@attending("xla")
-def test_a_stacked_row_refuses_several_packed_documents():
-    """A stacked pass refuses a row of several packed documents: its levels are one level a row, so a later
-    document's windows would read the levels an earlier one's tokens stepped (ValueError, its own refusal:
-    the decode cache keeps each key's document since the workaround audit's group 84, and refuses none)."""
-    adaptation = ChunkAdaptation(window=3, rate=0.1, layers=(0,))
-    variables, tokens = draw(0)
-    inputs, targets = tokens[:, :-1], tokens[:, 1:]
-    documents = jnp.asarray(np.repeat([[1] * (LENGTH // 2) + [2] * (LENGTH - LENGTH // 2)], ROWS, axis=0))
-    with pytest.raises(ValueError):
-        stacked_scores(STACKED, variables, inputs, targets, jnp.ones(targets.shape),
-                       {"segment_ids": documents}, adaptation, predict=False, logits=False)

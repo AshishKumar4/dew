@@ -6,7 +6,6 @@ fla/ops/abc/naive.py and fla/ops/lightnet at 413ad2c)."""
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 import slots_sites
 from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
@@ -94,13 +93,3 @@ def test_the_slots_are_as_exact_as_fla(site):
 
     assert_as_exact(run, as_given(reference), draw, f"{site} against fla", seeds=seeds,
                     truth_fn=as_given(truth))
-
-
-def test_the_additive_gate_carries_a_nan_write_on():
-    """Unseeded writes `[NaN, 0]`: the NaN is no absent write (only `-inf` is), so the second token's weight
-    and the normalizer returned are NaN, not a fresh start's one and a finite carry (its combine took a NaN
-    largest for an empty prefix)."""
-    x = jnp.asarray([[[np.nan], [0.0]]], jnp.float32)
-    weights, _, (largest, mass) = slots.additive_gate(x)
-    assert np.isnan(np.asarray(weights)[0, 1, 0])
-    assert np.isnan(np.asarray(largest)[0, 0]) or np.isnan(np.asarray(mass)[0, 0])

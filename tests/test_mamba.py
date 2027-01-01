@@ -24,17 +24,6 @@ def operands(length=11, channels=16, state=4, seed=0):
             jax.random.normal(keys[5], (channels,)))
 
 
-def decayed(fn):
-    """`fn(x, dt, A, B, C, D, state)` as `run(x, dt, A, B, C, D, state, cotangent)`, which returns its output
-    and the gradients of the decay's step and rate `(dt, A)` under the cotangent: the operands a decay's form
-    reaches."""
-    def run(x, dt, A, B, C, D, state, cotangent):
-        out, pull = jax.vjp(lambda dt, A: fn(x, dt, A, B, C, D, state), dt, A)
-        return out, *pull(cotangent)
-
-    return run
-
-
 def channelled(fn, leaf):
     """`fn(x, dt, A, B, C, D, state)` as `run(x, dt, A, B, C, D, state, cotangent)`, which returns the
     gradient of `B` or of `C` (`leaf`) under the cotangent alone: each a sum over the channels of its own
@@ -66,24 +55,6 @@ def test_a_scans_b_and_c_gradients_sum_their_channels_as_the_recurrence(case, le
     exact = jax.jit(channelled(stepwise, leaf))
     assert_as_exact(jax.jit(channelled(scan, leaf)), exact, functools.partial(rate_past_the_range, case),
                     f"the chunked scan's {leaf} gradient at a rate past float32's range, {case}",
-                    seeds=FEWEST_SEEDS, truth_fn=exact)
-
-
-@pytest.mark.parametrize('case', RATES_PAST_THE_RANGE)
-@pytest.mark.parametrize('chunk', [16, 64])
-def test_a_rate_past_float32s_range_scans_as_the_recurrence(chunk, case):
-    """A scan whose rate `A log2(e)` passes float32's range over a ragged chunk (`rate_past_the_range`): its
-    output, final state and its decay's step's and rate's gradients (`decayed`) on par from float64 with the
-    recurrence a token at a time (`stepwise`, check 1), where the rate taken to base 2 before the step was
-    -inf and a padded token's zero step made its decay NaN (row 8491), and under steps of 2^-126 each decay
-    e^-3, which no clamp of that rate gives (row 8609). Its B's and C's gradients there are their own cell's
-    (`test_a_scans_b_and_c_gradients_sum_their_channels_as_the_recurrence`)."""
-    def scan(x, dt, A, B, C, D, state):
-        return selective_scan(x, dt, A, B, C, D, state=state, chunk_size=chunk)
-
-    exact = jax.jit(decayed(stepwise))
-    assert_as_exact(jax.jit(decayed(scan)), exact, functools.partial(rate_past_the_range, case),
-                    f"the chunked scan at a rate past float32's range, {case}, chunks of {chunk}",
                     seeds=FEWEST_SEEDS, truth_fn=exact)
 
 

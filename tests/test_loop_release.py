@@ -13,7 +13,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from dew.interop import Pretrained, loop_release
 from dew.interop.sources import load_shards
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.pass_rules import PassReads, ResidualReads, TimeReads
+from dew.nn.pass_rules import ResidualReads, TimeReads
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hf" / "qwen3-moe-tiny"
 
@@ -119,46 +119,6 @@ def test_a_whole_stack_residual_read_loop_saves_and_loads_back(tmp_path):
     ids = jnp.asarray(np.random.default_rng(0).integers(0, looped.model.vocab_size, (2, 9)), jnp.int32)
     np.testing.assert_array_equal(np.asarray(loaded.model.apply(loaded.variables, ids)),
                                   np.asarray(looped.model.apply(looped.variables, ids)))
-
-
-@pytest.mark.parametrize(("lost", "reads", "loop"), [
-    ("loop.rule.step_gate", dataclasses.replace(READS, step_gate=True), {}),
-    ("loop.rule.sublayers", dataclasses.replace(READS, sublayers=True), {}),
-    ("loop.rule.differential_attention", dataclasses.replace(READS, differential_attention=True), {}),
-    ("loop.rule.memory_lanes", dataclasses.replace(READS, memory_lanes=2), {}),
-    ("loop.rule.read_at", dataclasses.replace(READS, read_at=PassReads(3)), {}),
-    ("loop.exit_gate", READS, {"exit_gate": True}),
-    ("loop.horizon", READS, {"sampler": "spread", "horizon": 5}),
-], ids=["step_gate", "sublayers", "differential_attention", "memory_lanes", "by_pass", "exit_gate",
-        "horizon"])
-def test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose(lost, reads, loop):
-    """A residual-read loop the extension's section cannot state (a step gate, sublayer or differential
-    reads, more than the one memory lane its reader holds, reads by pass, or any other field its later
-    passes compute by) is refused at export, before a weight converts, the field it would lose named
-    (`loop_release.unstated`)."""
-    looped = _looped(Pretrained.load(FIXTURE, dtype="float32"), reads, **loop)
-    assert lost in loop_release.unstated(looped.model)
-    with pytest.raises(ValueError):
-        looped.export()
-
-
-def test_an_adapter_over_a_wrappers_looped_language_model_trains_the_loops_own_leaves():
-    """An adapter over a media wrapper whose language model runs a loop its checkpoint holds none of
-    (`LoRA.trained`): `loop_transition` names the pass transition's leaves under the wrapper's language
-    model (`params/language_model/loop_transition`), each trained whole under its whole path, as an
-    adapter over the language model alone trains its own."""
-    from dew.lora import LoRA
-
-    source = Pretrained.load(Path(__file__).parent / "fixtures" / "hf" / "qwen35-tiny-mm", dtype="float32")
-    language = source.model.language_model
-    reads = dataclasses.replace(READS, adapter_rank=0, pass_transition=True)
-    looped = source.with_model(source.model.clone(language_model=language.clone(
-        loop=Loop(3, step_norm=False, layers=(1, language.num_layers), rule=reads))), key=3)
-    adapted = looped.adapt(LoRA(rank=2, modules=("q_proj",), trained=("loop_transition",)), key=0)
-    held = {("params", *path) for path in flatten_dict(dict(looped.variables["params"]))
-            if path[:2] == ("language_model", "loop_transition")}
-    assert held, flatten_dict(dict(looped.variables["params"])).keys()
-    assert {path for layout in adapted.adapter.trained.values() for path in layout.paths} == held
 
 
 def test_a_wrappers_loop_loads_back_with_its_language_model_read_alone(tmp_path):

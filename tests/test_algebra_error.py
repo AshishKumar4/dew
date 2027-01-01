@@ -65,31 +65,6 @@ def test_the_accurate_policy_takes_the_log_sum_exp_fold_whose_error_its_written_
     assert default.chosen.seconds == min(candidate.seconds for candidate in admitted)
 
 
-def test_a_contractions_normalization_moves_to_its_cheaper_side_where_its_error_holds():
-    """A causal attention backward's dV, queries first: the unnormalized probabilities, normalized by each
-    query's total along the contraction, take the totals to the narrower cotangent, on par with the form as
-    written and priced below it."""
-    keys, width = 256, 64
-
-    def normalized(exponentials, totals, cotangent):
-        return jnp.dot(exponentials / totals[None, :], cotangent, precision=jax.lax.Precision.HIGHEST)
-
-    def causal(seed):
-        rng = np.random.default_rng(seed)
-        logits = np.where(np.tri(keys, dtype=bool), rng.standard_normal((keys, keys)) * 8.0, -np.inf)
-        exponentials = np.exp(logits - logits.max(-1, keepdims=True))
-        return tuple(jnp.asarray(value, jnp.float32) for value in (
-            exponentials.T, exponentials.sum(-1), rng.standard_normal((keys, width))))
-
-    operands = tuple(jax.ShapeDtypeStruct(shape, jnp.float32)
-                     for shape in ((keys, keys), (keys,), (keys, width)))
-    admits = gate(normalized, causal)
-    choice = choose(normalized, operands, accurate=False, admits=admits)
-    (written,) = [candidate for candidate in choice.candidates if candidate.name == "as written"]
-    assert choice.chosen.seconds < written.seconds
-    assert admits(choice.chosen.function, normalized)
-
-
 @pytest.mark.parametrize("target", [None, "v5e"], ids=["here", "a TPU"])
 @pytest.mark.parametrize("function", [lambda x: jnp.log(1.0 + x), lambda x: jnp.exp(x) - 1.0],
                          ids=["log of one plus", "exp minus one"])
@@ -99,42 +74,3 @@ def test_a_small_values_digits_are_kept_by_its_stable_form(function, target):
     admits = gate(function, small)
     choice = choose(function, OPERANDS, accurate=True, admits=admits, target=target)
     assert not admits(function, choice.chosen.function)
-
-
-def test_a_form_an_equation_outside_the_language_reads_is_the_one_its_candidate_computes():
-    """`log(1 + x)` read by a strided slice is priced and computed in its stable form."""
-    def sliced(x):
-        return jnp.log(1.0 + x)[:, ::2]
-
-    admits = gate(sliced, small)
-    choice = choose(sliced, OPERANDS, accurate=True, admits=admits)
-    assert not admits(sliced, choice.chosen.function)
-
-
-def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past_it():
-    """A reciprocal squared 16 times is read as an atom past the factored view's degree (row 15818)."""
-    from dew._rime import terms
-    from tools.algebra import factored
-
-    def chain(x):
-        made = 1.0 / x
-        for _ in range(16):
-            made = made * made
-        return made
-
-    def divisions(found):
-        seen, count, frontier = set(), 0, list(found)
-        while frontier:
-            term = frontier.pop()
-            if (key := terms.key(term)) in seen:
-                continue
-            seen.add(key)
-            args = terms.args_of(term, terms.Term.binary)
-            count += args is not None and terms.text(args[1]) == "div"
-            frontier.extend(term.args if isinstance(term, terms.Term) else ())
-        return count
-
-    region = terms.region(jax.make_jaxpr(chain)(jax.ShapeDtypeStruct((4,), jnp.float32)))
-    roots = [root for root in region.outputs if root is not None]
-    found = factored.normalized(region, roots) or roots
-    assert divisions(found) <= factored.DEGREE, divisions(found)

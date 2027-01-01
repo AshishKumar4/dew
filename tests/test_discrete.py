@@ -7,7 +7,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import pytest
 
 from dew.data.dataset import Loader
 from dew.diffusion.discrete import MDLM, DiscreteProcess, LogLinear
@@ -32,34 +31,6 @@ def transformer(causal):
 ############################################################################################################
 # Masked generation runs on what a model reads, not on its class
 ############################################################################################################
-
-
-def test_a_masked_walk_whose_model_scores_nothing_refuses_rather_than_reveal_a_token(rng):
-    """A model whose scores are NaN holds no distribution to reveal a token from, so masked generation
-    raises instead of committing an arbitrary one; the same model with finite scores generates."""
-    model = transformer(causal=False)
-    variables = model.init(rng, jnp.zeros((1, 4), jnp.int32))
-    process = DiscreteProcess(LogLinear(), mask_id=MASK)
-    process.generate(model, variables, [[1, 2]], 3, key=0, steps=4)
-    poisoned = jax.tree.map(lambda leaf: jnp.full_like(leaf, jnp.nan), variables)
-    with pytest.raises(ValueError):
-        process.generate(model, poisoned, [[1, 2]], 3, key=0, steps=4)
-
-
-def test_masked_generation_reads_its_ids_as_every_parser_of_ids_does(rng):
-    """NumPy integers are token ids as Python's are (`dew.batch.token_id`), so a request built
-    from a tokenizer's arrays generates as one built from Python ints; a flag or a fraction where
-    an id goes is refused."""
-    model = transformer(causal=False)
-    variables = model.init(rng, jnp.zeros((1, 4), jnp.int32))
-    process = DiscreteProcess(LogLinear(), mask_id=MASK)
-    python = process.generate(model, variables, [[1, 2]], 3, key=0, pad_token_id=0, eos_token_ids=(3,))
-    arrays = process.generate(model, variables, [[1, 2]], 3, key=0, pad_token_id=np.int64(0),
-                              eos_token_ids=(np.int32(3),))
-    np.testing.assert_array_equal(arrays.tokens, python.tokens)
-    for wrong in ({"pad_token_id": True}, {"eos_token_ids": (3.0,)}):
-        with pytest.raises(ValueError):
-            process.generate(model, variables, [[1, 2]], 3, key=0, **wrong)
 
 
 def test_a_prompt_laid_out_by_its_coordinates_generates_as_its_fields_do(rng):

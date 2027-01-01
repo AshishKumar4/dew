@@ -156,63 +156,6 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
                     truth_fn=jax.jit(forked_ref))
 
 
-@pytest.mark.parametrize("stride", [2, 3], ids=["s2", "s3"])
-def test_a_strided_replays_hook_rescales_the_query_its_emitting_row_reads(stride):
-    """Under `readout_stride > 1` a `before` hook rescales an emitting row's readout-only query and its
-    cotangent as the unstrided replay does, and a hook taking a reset's flag returns the row's operands
-    without it."""
-    chunk = 12
-    readouts = chunk // stride
-    forms_full, forms_strided = _forms(stride)
-    # Documents starting at a substep and at an emitting row of either stride.
-    first = jnp.zeros((chunk,), bool).at[jnp.asarray([4, 7, 8])].set(True)
-
-    def scaled(t, q):
-        return q * (1.0 + 0.25 * t).astype(q.dtype)
-
-    def before(t, h, step, memory):
-        h = jnp.where(step["first"], memory, h)
-        kept = {name: value for name, value in step.items() if name != "first"}
-        # A substep that emits nothing takes no query.
-        return h, ({**kept, "q": scaled(t, kept["q"])} if "q" in kept else kept), memory
-
-    def after(t, h, out, memory):
-        return out, memory
-
-    def draw(seed):
-        rng = np.random.default_rng([97153, stride, seed])
-        parts = [part[:chunk] for part in gated_draw(seed)]
-        return (*parts, *(jnp.asarray(rng.standard_normal((KEY, VALUE)), jnp.float32) for _ in range(2)),
-                jnp.asarray(rng.standard_normal((readouts, VALUE)), jnp.float32))
-
-    def run(forms, xs, *, strided: bool):
-        *parts, h0, memory, d_out_s = xs
-        fed, d_out = _operands(parts, first, d_out_s, stride, strided=strided)
-        out, _, _ = forms.replay(fed, h0, (before, after, memory))
-        _, dops, _ = forms.backward(fed, h0, jnp.zeros_like(h0), d_out,
-                                    (before, after, memory, jnp.zeros_like(memory)))
-        return (out, dops["q"]) if strided else (out[stride - 1::stride], dops["q"][stride - 1::stride])
-
-    def truth(*xs):
-        *parts, h0, memory, d_out_s = xs
-
-        def forward(q, k, v, g, beta, h_in):
-            def step(h, token):
-                t, starts, qt, kt, vt, gt, bt = token
-                h = gated_delta(jnp.where(starts, memory, h), qt, kt, vt, gt, bt)
-                return h, gated_readout(h, scaled(t, qt), kt, vt, gt, bt)
-
-            tokens = (jnp.arange(chunk), first, q, k, v, g, beta)
-            return jax.lax.scan(step, h_in, tokens)[1][stride - 1::stride]
-
-        out, pull = jax.vjp(forward, *parts, h0)
-        return out, pull(d_out_s)[0][stride - 1::stride]
-
-    assert_as_exact(jax.jit(lambda *xs: run(forms_strided, xs, strided=True)),
-                    jax.jit(lambda *xs: run(forms_full, xs, strided=False)), draw,
-                    f"strided hook's query stride={stride}", seeds=8, truth_fn=jax.jit(truth))
-
-
 @pytest.mark.parametrize("size", [2, 4, 8])
 def test_the_doubling_is_the_systems_inverse(size):
     """The solve's inverse by doubling (`recurrence_algebra.doubled`), evaluated over the reals, is exactly

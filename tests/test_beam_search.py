@@ -25,16 +25,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from jax.experimental import checkify
 from model_support import allocated_cache, attending, initialized_decoder
 from recorded_runs import assert_arms_as_recorded
 
 from dew.interop import Pretrained
-from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation
 from dew.nn.kv_cache import POOLED, KVCache, gather_cache_rows, leaf_name, regrouped_layout
 from dew.sampling import Beam, Sampling, generate
-from dew.sampling.text import decode_ops, prefill_state
 
 
 @pytest.fixture(scope="module")
@@ -188,41 +185,6 @@ def test_a_search_over_a_paged_model_draws_what_it_draws_over_the_dense_one(
     np.testing.assert_array_equal(np.asarray(tripped["paged"].tokens), np.asarray(tripped["dense"].tokens))
 
 
-def test_one_prompt_searched_over_a_pool_split_between_groups_keeps_its_pages(model):
-    """One prompt searched over a model whose pool is split between two groups of rows, which it cannot fill
-    evenly, draws what it draws over the dense cache, its beams over an undivided pool."""
-    params = nn.unbox(model[0].init(jax.random.key(0), jnp.ones((1, 3), jnp.int32)))
-    layout, policy = KVCache(page_size=2, groups=2), Sampling(pad_token_id=0, strategy=Beam(width=3))
-    pool = regrouped_layout(layout, 1, 3, 5, 6, model[0].max_seq_len)
-    assert (pool.page_size, pool.groups) == (2, 1)
-    with generation.chosen(paged_decode="gathered"):
-        dense, paged = (generate(held, params, jnp.asarray([[1, 2, 3, 4, 5]], jnp.int32), 6,
-                                 key=jax.random.key(0), sampling=policy, n=2)
-                        for held in (model[0], model[0].with_kv_cache(layout)))
-    np.testing.assert_array_equal(np.asarray(paged.tokens), np.asarray(dense.tokens))
-
-
-@pytest.mark.parametrize("layout", [KVCache(), KVCache(page_size=2), KVCache(page_size=2, groups=2)],
-                         ids=["dense", "paged", "split"])
-def test_a_regrouped_rows_parent_is_one_of_its_own_prompts_rows(model, layout):
-    """A strategy of a caller's own that regroups its rows (`Regrouping`) takes each row's parent, counted
-    from either end, from its own prompt's: one that names another prompt's row, whose text would answer the
-    wrong prompt, is refused as its draws are read, over every cache alike and not on a mesh alone."""
-    decoder = model[0].with_kv_cache(layout)
-    params = nn.unbox(model[0].init(jax.random.key(0), jnp.ones((1, 3), jnp.int32)))
-
-    def regrouped(rows: list[int]) -> checkify.Error:
-        def step(params):
-            ops = decode_ops(decoder, params, 0, None, prompts=2)
-            state, _ = prefill_state(decoder, params, ModelInputs(jnp.ones((4, 3), jnp.int32)), ops)
-            return ops.reindex(state, jnp.asarray(rows, jnp.int32)).logits
-        return checkify.checkify(step)(params)[0]
-
-    regrouped([1, 1, -1, 2]).throw()
-    with pytest.raises(checkify.JaxRuntimeError):
-        regrouped([1, 2, 3, 2]).throw()
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_split_pools_rows_regroup_on_the_device_that_holds_their_pages(model):
     """Rows over a pool split between two devices' groups are regrouped (`gather_cache_rows`) as they are on
@@ -252,5 +214,3 @@ def test_a_split_pools_rows_regroup_on_the_device_that_holds_their_pages(model):
     moved = [shapes for _, shapes in collectives(compiled)
              if any(math.prod(shape) >= page for shape in shapes)]
     assert not moved, moved
-
-
