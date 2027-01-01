@@ -246,7 +246,9 @@ def _below(module: _Module, name: str, root: str) -> _Module | None:
 
 @functools.cache
 def _instructions(code: types.CodeType) -> tuple[dis.Instruction, ...]:
-    return tuple(dis.get_instructions(code))
+    """`code`'s instructions, the `EXTENDED_ARG`s that widen the next one's argument aside: its argument is read
+    whole already, and none stands between a load and what takes its value."""
+    return tuple(each for each in dis.get_instructions(code) if each.opname != "EXTENDED_ARG")
 
 
 def module_reads(code: types.CodeType, frame: types.FrameType, root: str) -> list[str]:
