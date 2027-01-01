@@ -105,14 +105,14 @@ def test_a_steps_launches_take_pins_and_heuristics():
         taken(64)
     assert (refused.value.kernel, refused.value.config) == (kind.__name__, _Other(1))
     # A launch pinned by its key takes its pin at its own operands alone, before its kind's.
-    own, derived = (spaced.keyed.op, spaced.keyed.key), relief(spaced)[0]
+    own, other = (spaced.keyed.op, spaced.keyed.key), relief(spaced)[-1]
     near, far = configs(64, kind), configs(128, kind)
-    assert own in near and far and own not in far and derived != pin
+    assert own in near and far and own not in far and other not in (pin, *far.values())
     with tuning.pinned({own: pin}):
         assert configs(64, kind) == {**near, own: pin} and configs(128, kind) == far
-        with tuning.pinned({kind: derived}):
-            assert configs(64, kind) == {**dict.fromkeys(near, derived), own: pin}
-            assert configs(128, kind) == dict.fromkeys(far, derived)
+        with tuning.pinned({kind: other}):
+            assert configs(64, kind) == {**dict.fromkeys(near, other), own: pin}
+            assert configs(128, kind) == dict.fromkeys(far, other)
 
 
 def test_a_held_spans_replay_records_its_first_launches_again():
