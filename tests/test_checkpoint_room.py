@@ -421,24 +421,32 @@ def test_a_step_its_storage_fails_to_stat_as_the_run_saves_is_kept_whole(tmp_pat
     assert named_steps(directory) == [1, 2, 3] and digest(first) == held
 
 
+def another_run(directory: Path) -> dict[str, str]:
+    """Another run's whole directory made at `directory`, no checkpoint of Orbax's: its files' digest."""
+    (directory / "100").mkdir(parents=True)
+    (directory / "run.json").write_text("{}")
+    (directory / "100" / "weights").write_bytes(b"trained elsewhere")
+    return digest(directory)
+
+
 @pytest.mark.parametrize("resume", ["never", "auto"])
-def test_a_directory_named_as_a_step_that_holds_none_is_no_runs_to_write_beside_or_delete(tmp_path, resume):
-    """A directory named by a number that holds no checkpoint, another run's whole directory named for its
-    seed: a run starting where it lies is refused before it writes anything, started afresh or resuming where
-    it can; one older than the run's own newest step stays as it is through the saves and the retention of
-    the run that resumes there (each run deleted it as the remnant of a step it no longer kept)."""
-    runs = tmp_path / "runs"
-    (runs / "42" / "100").mkdir(parents=True)
-    (runs / "42" / "run.json").write_text("{}")
-    (runs / "42" / "100" / "weights").write_bytes(b"trained elsewhere")
-    held = digest(runs)
+def test_a_run_starting_where_a_directory_is_only_named_as_a_step_is_refused(tmp_path, resume):
+    """A run started afresh, or resuming what it finds, in a directory that holds another run's named for its
+    seed: refused before it writes anything there, as it would come to save a step of that name."""
+    held = another_run(tmp_path / "42")
     with pytest.raises(ValueError):
-        kept_run(runs, 2, resume=resume)
-    assert digest(runs) == held
-    kept_run(tmp_path / "run", 3)
-    shutil.copytree(runs / "42", tmp_path / "run" / "2")
-    kept_run(tmp_path / "run", 5)
-    assert named_steps(tmp_path / "run") == [2, 5] and digest(tmp_path / "run" / "2") == digest(runs / "42")
+        kept_run(tmp_path, 2, resume=resume)
+    assert named_steps(tmp_path) == [42] and digest(tmp_path / "42") == held
+
+
+def test_a_directory_only_named_as_a_step_is_left_by_a_runs_retention(tmp_path):
+    """A run keeping its newest step alone, resumed with another run's directory named for a step before that
+    one beside its own: the run trains on, its older step goes, and the directory stays as it was (it went
+    whole, as what a deletion had left of a step)."""
+    kept_run(tmp_path, 3)
+    held = another_run(tmp_path / "2")
+    kept_run(tmp_path, 5)
+    assert named_steps(tmp_path) == [2, 5] and digest(tmp_path / "2") == held
 
 
 @pytest.mark.parametrize("failure", ["io", "transport"])

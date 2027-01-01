@@ -324,8 +324,8 @@ class StepDeleter(StandardCheckpointDeleter):
         except OSError as failed:
             if gone == delete_target:
                 raise
-            _log.warning("step %d, kept no longer, was not removed whole (%r): what is left of it is in %s, "
-                         "which the next clearing of the run's directory removes", step, failed, gone)
+            _log.warning("step %d, kept no longer, was not removed whole (%s): what is left of it is in %s, "
+                         "which the next clearing of the run's directory removes", step, repr(failed), gone)
 
 
 def by_owner(phase: str, delete: Callable[[], None]) -> None:
