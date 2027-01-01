@@ -39,6 +39,7 @@ from dew.nn.precision import SumsNarrow, SumsWide, as_summed, asks_bf16, at_leas
 
 if TYPE_CHECKING:
     from dew.nn.activations import GatedActivation
+    from dew.nn.backbones.layer_names import StoredRow
     from dew.nn.kernels.formats import Fp8Bank
     from dew.nn.kernels.grouped_rows import Gather
 
@@ -529,33 +530,35 @@ def whole_fp8_shares(variables, *, shapes: bool = False):
     return jax.tree.map(as_whole, variables, is_leaf=_fp8_bank)
 
 
-def fp8_reloaded(incoming, served, held: Callable[[jax.Array], jax.Array] = lambda plane: plane) -> tuple:
+def fp8_reloaded(incoming, served,
+                 held: Callable[[jax.Array | np.ndarray | StoredRow], jax.Array | np.ndarray]) -> tuple:
     """A reload's weights `incoming` and the leaves they are placed onto, of `served` (the weights they
     replace, `engine.reloaded`): an FP8 release's bank laid alike on both sides (`Fp8Bank.laid`) placed plane
     for plane as it lies, however its planes are held (a row of a run's bank read only as it is read,
     `layer_names.StoredRow`; row 21773), and any other as it lies whole, `incoming`'s unlaid where it is
     laid, its planes read first, and `served`'s as its shapes (`Fp8Bank.whole_shapes`), which
     `fp8_laid_like` lays as the served one lies once placed (row 21771); every other leaf as it is. An
-    incoming bank's device planes are `held` (each where the reload's participants read it, `engine`) before
-    any is unlaid, so no program over a snapshot's devices runs past them (row 21824); a run's rows still to
-    stack (`layer_names.Stacked`) are unlaid a row at a time, stacked as they are placed (row 21820: the
-    stack's planes were unlaid whole, which reads no plane's dtype)."""
+    incoming bank's planes are `held` (each where the reload's participants read it, a run's row cut out of
+    its bank there, `engine`) before any is unlaid, so no program over a snapshot's devices runs past them
+    (rows 21824, 21847: a run's row was read whole off its bank); a run's rows still to stack
+    (`layer_names.Stacked`) are unlaid a row at a time, stacked as they are placed (row 21820: the stack's
+    planes were unlaid whole, which reads no plane's dtype)."""
     from dew.nn.backbones.layer_names import Stacked
 
     news, tree = jax.tree.flatten(incoming, is_leaf=_fp8_bank)
     olds, served_tree = jax.tree.flatten(served, is_leaf=_fp8_bank)
 
-    def read(plane):
-        return held(plane) if isinstance(plane, jax.Array) else plane
-
     def whole(bank):
-        if not isinstance(bank.codes, Stacked) or not isinstance(bank.scales, Stacked):
-            return dataclasses.replace(bank, codes=read(bank.codes), scales=read(bank.scales)).unlaid()
-        rows = [whole(dataclasses.replace(bank, codes=codes, scales=scales))
-                for codes, scales in zip(bank.codes.rows, bank.scales.rows, strict=True)]
-        return dataclasses.replace(bank, codes=Stacked(tuple(row.codes for row in rows), bank.codes.leading),
-                                   scales=Stacked(tuple(row.scales for row in rows), bank.scales.leading),
-                                   laid=None)
+        codes, scales = bank.codes, bank.scales
+        if isinstance(codes, Stacked) and isinstance(scales, Stacked):
+            rows = [whole(dataclasses.replace(bank, codes=each, scales=scale))
+                    for each, scale in zip(codes.rows, scales.rows, strict=True)]
+            return dataclasses.replace(bank, codes=Stacked(tuple(row.codes for row in rows), codes.leading),
+                                       scales=Stacked(tuple(row.scales for row in rows), scales.leading),
+                                       laid=None)
+        # A run's rows still to stack hold both planes so.
+        assert not isinstance(codes, Stacked) and not isinstance(scales, Stacked)
+        return dataclasses.replace(bank, codes=held(codes), scales=held(scales)).unlaid()
 
     def paired(new, old) -> tuple:
         if not _fp8_bank(old) or (_fp8_bank(new) and new.laid == old.laid):

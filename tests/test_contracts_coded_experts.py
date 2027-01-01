@@ -855,3 +855,66 @@ def test_an_fp8_release_serves_its_weights_as_its_own_codes(source, tmp_path):
         np.testing.assert_array_equal(np.asarray(written[name]), np.asarray(tensor), err_msg=name)
     alone = Pretrained.load(directory, dtype='bfloat16', packed_weights=True, unrounded_inputs=True)
     assert QUANTIZATION not in alone.variables
+
+
+@pytest.mark.mesh(devices=2)
+def test_unrounded_rows_through_an_fp8_matrix_laid_for_four_compute_on_two_as_it_whole():
+    """Rows no FP8 rounds (a model's unrounded down projection) through an FP8 release's experts laid for four
+    devices (a snapshot of another mesh) inside a step splitting their 384 inputs over two: the matrix is laid
+    for the two first (`expert_shares.laid_depth`), so each device's rows meet its planes, forward and back,
+    as the experts whole compute (row 21845: four's planes met rows two laid, and the product refused)."""
+    rng = np.random.default_rng(21845)
+    bank = _fp8_bank(rng, 384, 256, 4)
+    x = jnp.asarray(rng.standard_normal((12, 384)), jnp.float32)
+    moved = jnp.asarray(rng.standard_normal((12, 256)), jnp.float32)
+    sizes = jnp.asarray([5, 0, 4, 3], jnp.int32)
+
+    def both(x, bank):
+        out, pull = jax.vjp(lambda x: expert_projection(x, bank, sizes, jnp.float32, 'xla', None,
+                                                        weight_axes=EXPERT_AXES['down_proj']), x)
+        return out, pull(moved)[0]
+
+    whole = jax.jit(functools.partial(both, bank=bank))(x)
+    with jax.set_mesh(MeshSpec(tensor=2).build(jax.devices()[:2])), nn.logical_axis_rules(DEFAULT_RULES):
+        laid = jax.jit(functools.partial(both, bank=bank.laid_over(4)))(x)
+    for name, one, held in zip(('value', 'gradient'), whole, laid, strict=True):
+        assert_rows_near(np.asarray(held), np.asarray(one), f'laid for four, {name}', scaled=1e-5)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_reload_hands_a_runs_laid_rows_to_its_read_before_unlaying_them():
+    """A reload of FP8 matrices served whole from a scanned store's banks laid for two devices, each layer's
+    row read only as it is read (`layer_names.StoredRow`), alone or among a run's rows still to stack: each
+    row goes to the reload's read first (`engine`'s `_selected`, which cuts it where the reload's participants
+    read it) and is unlaid after, reading back as the store's layers (row 21847: the rows were unlaid off
+    their whole banks, over every device a snapshot lies on)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.nn.backbones.layer_names import Stacked, StoredRow
+    from dew.nn.coded_rows import fp8_reloaded, laid_fp8_shares
+
+    mesh = MeshSpec(tensor=2).build(jax.devices()[:2])
+    stack = jax.tree.map(lambda plane: plane.reshape(2, 3, *plane.shape[1:]),
+                         _fp8_bank(np.random.default_rng(21847), 384, 256, 6))
+    split, whole = (NamedSharding(mesh, spec) for spec in (PartitionSpec(None, None, None, 'tensor'),
+                                                           PartitionSpec()))
+    laid = laid_fp8_shares(dataclasses.replace(stack, codes=jax.device_put(stack.codes, split),
+                                               scales=jax.device_put(stack.scales, whole)))
+    codes, scales = ([StoredRow(plane, (layer,)) for layer in range(2)]
+                     for plane in (laid.codes, laid.scales))
+    incoming = {'layer': dataclasses.replace(laid, codes=codes[0], scales=scales[0]),
+                'run': dataclasses.replace(laid, codes=Stacked(tuple(codes), (2,)),
+                                           scales=Stacked(tuple(scales), (2,)))}
+    first = jax.tree.map(lambda plane: plane[0], stack)
+    handed = []
+
+    def read(plane):
+        handed.append(plane)
+        return plane.bank[plane.index] if isinstance(plane, StoredRow) else plane
+
+    reloaded, _ = fp8_reloaded(incoming, {'layer': first, 'run': stack}, read)
+    assert len(handed) == 6 and all(isinstance(plane, StoredRow) for plane in handed), handed
+    jax.tree.map(np.testing.assert_array_equal, reloaded['layer'], first)
+    rows = jax.tree.map(lambda plane: jnp.stack(plane.rows), reloaded['run'],
+                        is_leaf=lambda plane: isinstance(plane, Stacked))
+    jax.tree.map(np.testing.assert_array_equal, rows, stack)

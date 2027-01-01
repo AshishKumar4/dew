@@ -244,16 +244,20 @@ def _fp8_laid(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares, s
     is one), and whether each device lays its rows: a product reading its blocks itself (`Shares.blocks`,
     `coded_rows.fp8_share`) takes it as it lies where the split's are as many, and whole (`unlaid`) where they
     are another count, laid anew in each call (row 21772); any other product reads its planes as they lie
-    (`as_planes`), a bank of their whole steps, each device's share of the rows laid alike within the split
-    (`share_laid`), so each device's rows meet its planes, however many whole steps each holds (row 21776),
-    and no cut of a share an Explicit axis holds is split again (row 21822)."""
+    (`as_planes`), a bank of their whole steps, laid for the split's devices first where they are another
+    count (row 21845: a bank laid for four devices met rows two laid), each device's share of the rows laid
+    alike within the split (`share_laid`) where the bank is laid, so each device's rows meet its planes,
+    however many whole steps each holds (row 21776), and no cut of a share an Explicit axis holds is split
+    again (row 21822)."""
+    mesh = jax.sharding.get_abstract_mesh().shape
+    split = math.prod(mesh[axis] for axis in first.depth)
+    if first.blocks and shares == split:
+        return x, banks, False
     if first.blocks:
-        mesh = jax.sharding.get_abstract_mesh().shape
-        if shares == math.prod(mesh[axis] for axis in first.depth):
-            return x, banks, False
         held, lays = stack.unlaid(), False
     else:
-        held, lays = stack.as_planes(), True
+        laid = stack if shares == split else stack.unlaid().laid_over(split)
+        held, lays = laid.as_planes(), laid.laid is not None
     bank = banks[0]
     return x, (bank.replace(stack=held) if isinstance(bank, Layered) else held, *banks[1:]), lays
 

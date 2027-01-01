@@ -30,6 +30,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   and lays it for itself, rows split over an Explicit axis are laid by each device within its product (a
   matrix laid on the host entering the product's map placed as its share), and a checkpoint records a laid
   matrix where its restore asks for it.
+- An FP8 release's matrix laid for another count of devices than the step splitting it (a snapshot of
+  another mesh) is laid for the step's devices before unrounded rows meet it, where its planes met rows laid
+  otherwise; and a reload cuts each run's laid row where its participants read it before unlaying it, where
+  it read the row off the run's whole bank.
 - `quantize_for_serving` stores a mixture's experts quantized where its patterns name them, as it stores a
   Linear's kernel: each expert's matrix by its own columns (tiled along its depth where the spec tiles), each
   expert's rows multiplying it as a Linear's would, `ExpertMLP`'s banks, routed values' and GPT-OSS's alike.

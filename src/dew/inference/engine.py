@@ -548,9 +548,14 @@ def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
     matrix laid alike on both sides is placed plane for plane as it lies, and any other whole, then laid as
     the served one lies (`coded_rows.fp8_reloaded`, `fp8_laid_like`), so every program compiled over the
     served tree reads the reloaded one (row 21771), its planes on the participants' devices first where the
-    snapshot lies on others' too (`_local_copy`, row 21824)."""
-    incoming, targets = fp8_reloaded(
-        incoming, served, held=lambda plane: _local_copy(plane, pooled) if _outside(plane) else plane)
+    snapshot lies on others' too (`_local_copy`, row 21824), a run's row cut out of its bank there
+    (`_selected`, row 21847)."""
+    def held(plane: jax.Array | np.ndarray | StoredRow) -> jax.Array | np.ndarray:
+        if isinstance(plane, StoredRow):
+            return _selected(plane.bank, plane.index, pooled=pooled)
+        return _local_copy(plane, pooled) if _outside(plane) else plane
+
+    incoming, targets = fp8_reloaded(incoming, served, held=held)
     leaves, structure = jax.tree.flatten(targets)
     incoming_leaves = jax.tree.leaves(incoming)
     banks = spread = None
