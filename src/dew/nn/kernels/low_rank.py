@@ -131,8 +131,10 @@ def low_rank(lhs: jax.Array, kernel: jax.Array, a: jax.Array, b: jax.Array, scal
 
 
 def plus_prior(acc: jax.Array, prior: jax.Array) -> jax.Array:
-    """Add base `prior` to GEMM accumulator `acc` in `acc.dtype` before one rounding."""
-    return acc + prior.astype(acc.dtype)
+    """Add base `prior` to GEMM accumulator `acc` in the wider of the two before one rounding (a wide
+    combine's float64 accumulator its own)."""
+    wide = jnp.promote_types(acc.dtype, prior.dtype)
+    return acc.astype(wide) + prior.astype(wide)
 
 
 def prior_hook(prior: jax.Array) -> Hook:

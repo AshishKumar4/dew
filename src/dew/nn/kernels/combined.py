@@ -19,6 +19,7 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
+from jax.typing import DTypeLike
 
 from dew.nn.kernels._gemm.hooks import Parted
 from dew.nn.kernels.grouped_rows import Gather, rows_permuted, rows_taken_oob
@@ -28,8 +29,8 @@ from dew.nn.precision import at_least_fp32, widened_reduction
 
 @functools.partial(
     jax.tree_util.register_dataclass,
-    data_fields=("order", "table", "weights", "scales", "initial"),
-    meta_fields=("wide",),
+    data_fields=("order", "table", "weights", "scales", "initial", "places"),
+    meta_fields=("wide", "deferred"),
 )
 @dataclasses.dataclass(frozen=True)
 class Combined:
@@ -42,14 +43,29 @@ class Combined:
     sum before its rounding), its cotangent the tokens' own; `wide`, when True, keeps the combined token
     accumulator (`weighted_slots`': at least fp32, the weights' and the initial's dtype where wider) so
     linear terms (an adapter's down update, the devices' own experts' sums) share one final round to the
-    compute dtype. A call of no epilogue and no stacked layer."""
+    compute dtype. A call of no epilogue and no stacked layer. `places`, where the product's rows lie in an
+    order of their own (a device's own experts' rows among every device's, `own_experts.OwnExperts`): each
+    row's sorted route (`[rows]`, the routes' count for a row of none) and each sorted route's row
+    (`[slots]`, the rows' count for a route of no row of the product's, read as zeros), whose combine runs
+    after the product, never in its call (`expert_routes._sums_after`). `deferred`, where `wide`: its caller
+    rounds the accumulator to the products' dtype once its other terms join (`deferred_wide`: an adapter's
+    update, the devices' own experts' sums), so its output's cotangent holds no more than that dtype does,
+    which its reverse reads it in whole (`read`); else the accumulator is the dispatch's output
+    (`expert_dispatch`'s `summed_dtype`), its cotangent as wide, the part of it that reading drops taken into
+    the routes' weights' cotangent (`pulled`'s `dropped`)."""
 
     order: jax.Array
     table: jax.Array
     weights: jax.Array
     scales: jax.Array
     initial: jax.Array | None = None
+    places: tuple[jax.Array, jax.Array] | None = None
     wide: bool = False
+    deferred: bool = False
+
+    def accumulator(self, rows: DTypeLike) -> jnp.dtype:
+        """The dtype its sum of product rows in `rows` accumulates in (`combined_dtype`)."""
+        return combined_dtype(rows, self.weights.dtype, None if self.initial is None else self.initial.dtype)
 
     @property
     def rows(self) -> Gather:
@@ -58,10 +74,35 @@ class Combined:
         return Gather(self.order, self.table.shape[1], in_range=True)
 
 
-def combined_dtype(rows: jax.Array, weights: jax.Array, initial: jax.Array | None = None) -> jnp.dtype:
-    """The dtype a combine of `rows` weighed by `weights` after `initial` sums in: at least fp32, the weights'
-    and the initial's where wider (`weighted_slots`), which a wide combine (`Combined.wide`) keeps."""
-    return at_least_fp32(rows.dtype, weights.dtype, *(() if initial is None else (initial.dtype,)))
+def combined_dtype(rows: DTypeLike, weights: DTypeLike, initial: DTypeLike | None = None) -> jnp.dtype:
+    """The dtype a combine of rows in `rows` weighed by weights in `weights` after an initial term in
+    `initial` sums in: at least fp32, the weights' and the initial's where wider (`weighted_slots`), which a
+    wide combine (`Combined.wide`) keeps."""
+    return at_least_fp32(rows, weights, *(() if initial is None else (initial,)))
+
+
+def summed_first(landing: Combined, slots: int, dtype: DTypeLike) -> Combined | None:
+    """`landing`'s tokens as each device holding part of the sums of their routes' rows sums its part into
+    them, where a token's accumulator moves fewer bytes across the devices than its routes' rows would
+    (`slots` of them, of `dtype`): in the whole sum's accumulator (`weighted_slots`'), the weights widened to
+    it, a wider first term's width kept, and that term left out, added once after the devices' sums. None
+    where the rows move no more (a route a token, or two of a half-width product's), which the devices then
+    add, the tokens summed from them after. Own experts' rows (`own_experts.OwnExperts`) and a tensor axis's
+    shares of the down product's depth (`expert_shares.summed_landed`) take it."""
+    wide = landing.accumulator(dtype)
+    if landing.table.shape[0] * wide.itemsize >= slots * jnp.dtype(dtype).itemsize:
+        return None
+    return deferred_wide(dataclasses.replace(landing, weights=landing.weights.astype(wide), initial=None))
+
+
+def deferred_wide(landing: Combined, initial: jax.Array | None = None) -> Combined:
+    """`landing` kept in its accumulator (`Combined.wide`) until other terms join it, its rounding deferred to
+    its caller, who rounds it to the products' dtype where `landing` rounded (`Combined.deferred`), or keeps
+    it as the dispatch's own wide output where `landing` did (`expert_dispatch`'s `summed_dtype`); `initial`
+    in place of its first term where given."""
+    first = landing.initial if initial is None else initial
+    return dataclasses.replace(landing, initial=first, wide=True,
+                               deferred=landing.deferred or not landing.wide)
 
 
 def summed_routes(out: jax.Array, table: jax.Array, weights: jax.Array,
@@ -70,7 +111,8 @@ def summed_routes(out: jax.Array, table: jax.Array, weights: jax.Array,
     """`out` (`[slots, width]`) weighed and summed into each token (`[tokens, width]`) after `initial`:
     at least fp32 and the weights' and initial's width, rounded once to `out.dtype` (or kept in that
     accumulator when `wide`), on the routed sums' launch where its selector takes it."""
-    out_dtype = combined_dtype(out, weights, initial) if wide else None
+    first = None if initial is None else initial.dtype
+    out_dtype = combined_dtype(out.dtype, weights.dtype, first) if wide else None
     if routed_kernel(out, table, weights, initial=initial, output=out_dtype) == 'rime':
         return gather_sum(out, table, weights, initial=initial, dtype=out_dtype)
     return weighted(out, table, weights, initial, out_dtype=out_dtype, oob_fill=oob_fill)
@@ -101,7 +143,7 @@ def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | No
     dispatch's combine, a device's own slots' (`weighted`) and an exchange's landed back (`moe._dispatched`).
     The initial joins the reduction's output, where XLA forms it: joined to the terms before it, it had them
     all written out."""
-    wide = combined_dtype(slots, weights, initial)
+    wide = combined_dtype(slots.dtype, weights.dtype, None if initial is None else initial.dtype)
     summed = jnp.sum(slots.astype(wide) * weights.astype(wide)[..., None], axis=-2)
     return (summed if initial is None else initial.astype(wide) + summed).astype(
         slots.dtype if out_dtype is None else out_dtype)
@@ -154,15 +196,20 @@ def scaled_operand(multiplied: tuple, combined) -> tuple:
     return rows, formed, (*arrays, combined.scales), (*axes, ('rows',))
 
 
-def pulled(product: jax.Array, operand: jax.Array, combined: Combined) -> tuple[jax.Array, jax.Array]:
+def pulled(product: jax.Array, operand: jax.Array, combined: Combined, dropped: jax.Array | None = None
+           ) -> tuple[jax.Array, jax.Array]:
     """From the input gradient's `product` (each slot's token's cotangent through the matrix, `[slots,
     depth]`) and the forward's `operand` rows: the operand's cotangent, each row times its slot's weight,
     and each route's weight's cotangent (`[tokens, top_k]`), its slot's row of `product` against the
     operand's, both at the working width (at least fp32, the weights' where wider) and summed there, rounded
     once to the weights' dtype, as Dew's products sum: a CPU's over the fp32 terms widened exactly and
     rounded once (`precision.widened_reduction`), where its loop over the row rounded each step, a route
-    weight's cotangent past twice the plain formula's error; wider terms its plain sum on every platform."""
+    weight's cotangent past twice the plain formula's error; wider terms its plain sum on every platform.
+    `dropped`, the input gradient's product of the part of a wide combine's cotangent its reading narrowed
+    away (`Combined.deferred`), its slots' sums added into the routes' weights' alone at their width."""
     gradient, per_slot = slot_gradients(product, operand, combined.scales, combined.weights.dtype)
+    if dropped is not None:
+        per_slot = per_slot + slot_gradients(dropped, operand, combined.scales, combined.weights.dtype)[1]
     return gradient, routed_weights(per_slot, combined)
 
 
@@ -194,8 +241,8 @@ def weighed(scatter, live: set, start: int) -> bool:
 def leaves(scatter, weights: jax.Array | None, cotangent: jax.Array | None) -> tuple:
     """The cotangents of a product's `scatter`'s leaves: none for a permutation's, nor for a `Combined`'s
     tables and slots' weights (held), its routes' weights' `weights`, and its initial's the tokens'
-    `cotangent` (the sum's first term's: the tokens' own, in its dtype; zeros where no reverse pass reaches
-    the output)."""
+    `cotangent` as the output took it, before any narrowing its products read (`read`): the sum's first
+    term's, the tokens' own, in its dtype; zeros where no reverse pass reaches the output."""
     if not isinstance(scatter, Combined):
         return (zero_from_primal(scatter),)
     initial = scatter.initial

@@ -262,13 +262,16 @@ def _combined_routes(projected: jax.Array, weights: jax.Array, order: jax.Array,
 def _sums_after(scatter, refused: bool) -> bool:
     """Whether a down projection given `scatter` sums a `combined.Combined` after its product
     (`_combined_with`): where its product takes none in its call (`refused`: a packed or recipe's bank, a
-    stacked layer, a bias's epilogue)."""
-    return isinstance(scatter, Combined) and refused
+    stacked layer, a bias's epilogue), or its rows lie in an order of their own (`Combined.places`)."""
+    return isinstance(scatter, Combined) and (refused or scatter.places is not None)
 
 
 def _combined_with(projected: jax.Array, combine: Combined) -> jax.Array:
     """`projected`'s rows weighed and summed into their tokens as `combine` states them (`_combined_routes`),
-    after its `initial`: a down projection's that takes no `combined.Combined` in its own call."""
+    after its `initial`, each read at its place where they lie in an order of their own (`Combined.places`,
+    `_combined_padded_with`): a down projection's that takes no `combined.Combined` in its own call."""
+    if combine.places is not None:
+        return _combined_padded_with(projected, combine, *combine.places)
     return _combined_routes(projected, combine.weights, combine.order, combine.table.ravel(),
                             combine.initial, wide=combine.wide)
 
@@ -290,7 +293,8 @@ def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array
     del order
     place, initial = (rest[1], rest[2:]) if padded else (None, rest)
     table = _combined_table(projected, inverse, weights.shape, place)
-    out_dtype = combined_dtype(projected, weights, next(iter(initial), None)) if wide else None
+    out_dtype = (combined_dtype(projected.dtype, weights.dtype, *(each.dtype for each in initial)) if wide
+                 else None)
     return weighted(projected, table, weights, *initial, out_dtype=out_dtype, oob_fill=padded)
 
 
@@ -362,7 +366,9 @@ _combined_padded_wide = bind(
 
 def _combined_padded_with(projected: jax.Array, combine: Combined,
                           source: jax.Array, place: jax.Array) -> jax.Array:
-    """Combine block-padded expert outputs directly into tokens without materializing `layout.restored`."""
+    """`projected`'s rows, each at its sorted route `source` (the routes' count for a row of none), weighed
+    and summed into their tokens, each route read at its row `place` (the rows' count for a route of none,
+    read as zeros), no `[slots, width]` copy of them in the routes' order made (`Combined.places`)."""
     fn = _combined_padded_wide if combine.wide else _combined_padded
     return fn(projected, combine.weights, combine.order, combine.table.ravel(), source, place,
               *(() if combine.initial is None else (combine.initial,)))
@@ -442,7 +448,7 @@ class Gathered:
     summed back into each token wide (`gemm.gemm`'s `gathered`, `routed.routes_summed`), no scatter of its
     routes' rows into it (row 16705). `weights` are the rows' routing weights where the projection takes them
     into its hidden rows (`WeighsHidden`). `token_dtype`, when set, records the original narrow token dtype
-    after `expert_shares._widened` widens `tokens` for fp32 gradient reduction across shards."""
+    after `expert_shares.widened_rows` widens `tokens` for fp32 gradient reduction across shards."""
 
     tokens: jax.Array
     rows: jax.Array | Gather
@@ -468,6 +474,21 @@ class WeighsHidden[Parameters](Protocol):
 def weighs_hidden(project: Callable) -> bool:
     """Whether `project` takes its rows' routing weights into its hidden rows (`WeighsHidden`)."""
     return isinstance(project, WeighsHidden) and project.weighs_hidden
+
+
+@runtime_checkable
+class ZeroesUngrouped(Protocol):
+    """An expert projection whose rows in no group come back zeros, where `zeroes_ungrouped` (each device's
+    own rows laid among zeros, `own_experts.OwnExperts`): a combine reading a dropped slot's row (its id past
+    every expert's, a capacity's) adds nothing of it."""
+
+    @property
+    def zeroes_ungrouped(self) -> bool: ...
+
+
+def zeroes_ungrouped(project: Callable) -> bool:
+    """Whether `project`'s rows in no group come back zeros (`ZeroesUngrouped`)."""
+    return isinstance(project, ZeroesUngrouped) and project.zeroes_ungrouped
 
 
 def weighed_by(project: Callable, weights: jax.Array) -> tuple[jax.Array | None, jax.Array]:

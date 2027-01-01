@@ -486,6 +486,28 @@ def test_nvfp4_members_side_by_side_are_their_products_apart(kernel, grouped):
         dataclasses.replace(fused, scale=jnp.ones((7,), jnp.float32)).checked()
 
 
+@pytest.mark.parametrize("held", ["one column's block scales", "sixteen columns' block scales",
+                                  "block scales of half its depth", "int32 words", "uint8 block scales"])
+def test_an_nvfp4_matrix_whose_planes_describe_no_matrix_is_refused(held):
+    """`NvFp4.checked`, which every product reading its words passes (`admitted`): a matrix's words and block
+    scales of one matrix, its columns and its depth, in uint32 and E4M3, else refused before any product
+    reads them, as one column's block scales `[1, 32]`, which a decode broadcast across its 128 columns
+    (row 21756)."""
+    bank, _ = nvfp4_bank(21756, 1, 512, 128)
+    matrix = jax.tree.map(lambda leaf: leaf[0], bank)
+    assert matrix.checked() is matrix
+    other = {"one column's block scales": lambda: dataclasses.replace(matrix, scales=matrix.scales[:1]),
+             "sixteen columns' block scales": lambda: dataclasses.replace(matrix, scales=matrix.scales[:16]),
+             "block scales of half its depth": lambda: dataclasses.replace(matrix,
+                                                                         scales=matrix.scales[:, :16]),
+             "int32 words": lambda: dataclasses.replace(
+                 matrix, words=jax.lax.bitcast_convert_type(matrix.words, jnp.int32)),
+             "uint8 block scales": lambda: dataclasses.replace(
+                 matrix, scales=jax.lax.bitcast_convert_type(matrix.scales, jnp.uint8))}[held]()
+    with pytest.raises(ValueError):
+        other.checked()
+
+
 def a_gathered_packed_nvfp4_bank_is_its_values_product():
     """`gemm.gemm`'s `gather` (a mixture of experts' tokens read where they lie) on Hopper's packed NVFP4
     route, Rime's GEMM reading the bank's words where they lie (row 14111: a launch failed its layout's

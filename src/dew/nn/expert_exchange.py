@@ -9,7 +9,7 @@ them."""
 import functools
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import ClassVar, NamedTuple, Protocol, runtime_checkable
 
 import jax
@@ -20,7 +20,7 @@ from jax.custom_derivatives import zero_from_primal
 from jax.experimental.xla_metadata import set_xla_metadata
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import batch_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
+from dew.mesh import LogicalAxes, batch_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
 
 from .derivatives import (
     Realization,
@@ -31,7 +31,8 @@ from .derivatives import (
     zero_cotangent,
     zero_like,
 )
-from .expert_routes import ExpertOrder, _inverted, expert_order
+from .expert_parameters import admitted_banks
+from .expert_routes import EXPERT_DISPATCHES, ExpertOrder, _inverted, expert_order
 from .kernels import formats, generation, projections
 from .kernels.outputs import OUTPUT_DIMS
 from .programs import holes
@@ -83,6 +84,29 @@ moves an expert layer's rows as their codes and scales (`Wired`), which its proj
 rows again reads exactly: a row's codes times its scales quantize to the same values (a 1 x 128 tile's
 largest code 224 at half its scale, its codes doubled). NVFP4's tensor scale is every row's together, its
 rows moved as they are."""
+
+
+def checked_dispatch(x: jax.Array, indices: jax.Array, input_weights: jax.Array | None,
+                     initial: jax.Array | None, parameters, parameter_axes: Sequence[LogicalAxes], *,
+                     num_experts: int, dispatch: str, combined: bool, wire: str | None) -> None:
+    """Refuse an `expert_dispatch` its arguments do not describe: a wire no recipe names, a dispatch of no
+    known kind, routing of other tokens or weights, a combine without weights, an initial term of no
+    combined sum of these tokens, or a bank of `parameters` of other experts than its `num_experts`, or
+    packed in a form or planes that describe none (`expert_parameters.admitted_banks`)."""
+    admitted_banks(parameters, parameter_axes, num_experts)
+    if wire is not None and wire not in WIRES:
+        raise ValueError(f"an exchange's wire is a recipe of {WIRES}, whose quantization of a row is its "
+                         f"own, got {wire!r}")
+    if dispatch not in EXPERT_DISPATCHES:
+        raise ValueError(f"dispatch must be one of {EXPERT_DISPATCHES}, got {dispatch!r}")
+    if indices.shape[:-1] != x.shape[:-1] or (
+            input_weights is not None and input_weights.shape != indices.shape):
+        raise ValueError(f"routing {indices.shape} does not describe tokens {x.shape}")
+    if combined and input_weights is None:
+        raise ValueError("a combined dispatch sums each token's slots by their weights, `input_weights`")
+    if initial is not None and (not combined or initial.shape[:-1] != x.shape[:-1]):
+        raise ValueError(f"an initial term {initial.shape} starts a combined dispatch's sum of each of the "
+                         f"tokens {x.shape} (`combined`)")
 
 
 class Wired(NamedTuple):

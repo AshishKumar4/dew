@@ -1919,8 +1919,8 @@ def test_adapted_gated_experts_sm103_preserves_fusion_and_combine():
         assert sum(1 for s, _ in g_calls if s == ((slots, hidden), (slots, hidden))) == 2, g_calls
 
         # 3. k == 1 (expert_groups=1) lowers LoRA to dense rime.gemm, factoring Gathered & Combined onto T,
-        #    aliases gate/up B (`bf16`), fuses wide f32 base combine into down B's bf16 store, and keeps
-        #    backward `d_combined_mid` and `d_B` on native `bf16` operands.
+        #    aliases gate/up B (`bf16`), fuses wide f32 base combine into down B's f32 store (its caller's
+        #    one rounding after), and keeps backward `d_combined_mid` and `d_B` on native `bf16` operands.
         one_ad = LoRA(rank=rank, modules=("experts.gate_proj", "experts.up_proj", "experts.down_proj"),
                       expert_groups=1).apply(model, variables, key=3)
         d_low = lowered_for(lambda v, t: one_ad.model.apply(v, t),

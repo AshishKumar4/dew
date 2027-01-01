@@ -304,10 +304,17 @@ class NvFp4(_Packed):
     FACTORY: ClassVar[str] = "NvFp4.of"
 
     def checked(self) -> "NvFp4":
-        """Itself, its form this Dew's (`_Packed.checked`) and its tensor scale one a matrix or one a column
-        of each (`scale`)."""
+        """Itself, its form this Dew's (`_Packed.checked`), its words uint32 and its block scales E4M3 of the
+        same matrices, columns and depth (`scales` `[..., width, words / 2]`: sixteen depths a scale, eight a
+        word), and its tensor scale one a matrix or one a column of each (`scale`)."""
         super().checked()
-        *leading, width, _ = jnp.shape(self.words)
+        *leading, width, words = jnp.shape(self.words)
+        blocks = (*leading, width, words // 2)
+        if (jnp.dtype(self.words.dtype), jnp.dtype(self.scales.dtype), tuple(jnp.shape(self.scales))) != (
+                jnp.dtype(jnp.uint32), jnp.dtype(jnp.float8_e4m3fn), blocks) or words % 2:
+            raise ValueError(f"an NVFP4 matrix holds uint32 words under float8_e4m3fn block scales {blocks}, "
+                             f"got {self.words.dtype} {jnp.shape(self.words)} and {self.scales.dtype} "
+                             f"{jnp.shape(self.scales)}")
         if tuple(jnp.shape(self.scale)) not in (tuple(leading), (*leading, width)):
             raise ValueError(f"an NVFP4 matrix's tensor scale is one a matrix {tuple(leading)} or one a "
                              f"column {(*leading, width)}, not {tuple(jnp.shape(self.scale))}")

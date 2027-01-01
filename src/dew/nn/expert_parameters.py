@@ -146,7 +146,8 @@ def _parameter_specs(parameters, parameter_axes: Sequence[LogicalAxes], manual: 
                 leaf_specs = [spec(getattr(parameter.stack, name), leaf_ax)
                               for name, leaf_ax in leaf_map.items()]
                 stored += [*leaf_specs, P()]
-                experts.append(leaf_specs[0].update(partitions=leaf_specs[0].partitions[1:]))
+                # Each plane's experts, every one an expert's own: an exchange reads each at a device's own.
+                experts += [plane.update(partitions=plane.partitions[1:]) for plane in leaf_specs]
             else:
                 stack = spec(parameter.stack, (None, *axes))
                 stored += [stack, P()]
@@ -205,6 +206,15 @@ def own_split(spec: P, axes: tuple[str, ...]) -> tuple[str, ...] | None:
     return split if split == axes[:len(split)] and not elsewhere & set(whole) else None
 
 
+def at_layer(bank):
+    """`bank` as a bank of its own: a `Layered` read's layer of its stack sliced out, each plane of a packed
+    one alike (its form a static field); any other bank as it is."""
+    if not isinstance(bank, Layered):
+        return bank
+    return jax.tree.map(lambda plane: jax.lax.dynamic_index_in_dim(jnp.asarray(plane), bank.layer,
+                                                                   keepdims=False), bank.stack)
+
+
 def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | None, axes: tuple[str, ...]):
     """A parameter leaf of an expert dispatch as its projections read it on a device of its map, its spec
     there `spec` (a `Layered` kernel's its stack's and its layer's): gathered whole along each axis the spec
@@ -216,21 +226,19 @@ def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | Non
     replicated or its sum over them still to take, read at them, its gradient each device's own experts'
     part; None for a parameter of no expert's own (`over_experts`)."""
     if _layered(parameter) and isinstance(parameter.stack, formats.PACKED_BANKS):
-        planes, rebuilt = jax.tree.flatten(parameter.stack)
         read = [_own_read(plane_spec.update(partitions=plane_spec.partitions[1:]), own_experts, axes)
                 for plane_spec in jax.tree.leaves(spec.stack)]
         if not any(spec_axes(plane_spec) or held is not None for plane_spec, held in read):
             return parameter
-        return jax.tree.unflatten(rebuilt, [
-            _gathered(jax.lax.dynamic_index_in_dim(plane, parameter.layer, keepdims=False), plane_spec, held,
-                      None) for plane, (plane_spec, held) in zip(planes, read, strict=True)])
+        planes, rebuilt = jax.tree.flatten(at_layer(parameter))
+        return jax.tree.unflatten(rebuilt, [_gathered(plane, plane_spec, held, None)
+                                            for plane, (plane_spec, held) in zip(planes, read, strict=True)])
     if _layered(parameter):
         spec = spec.stack.update(partitions=spec.stack.partitions[1:])
     spec, held = _own_read(spec, own_experts, axes)
     if not spec_axes(spec) and held is None:
         return parameter
-    if _layered(parameter):
-        parameter = jax.lax.dynamic_index_in_dim(parameter.stack, parameter.layer, keepdims=False)
+    parameter = at_layer(parameter)
     narrow = (dtype if (isinstance(parameter, jax.Array) and jnp.issubdtype(parameter.dtype, jnp.floating)
                         and parameter.dtype.itemsize >= 2) else None)
     return _gathered(parameter, spec, held, narrow)
@@ -240,21 +248,75 @@ def expert_bank(axes: LogicalAxes | None) -> bool:
     """Whether a parameter of logical `axes` is an expert bank, `[experts, in, out]` (`EXPERT_AXES`, GPT
     OSS's, value experts'): what an expert dispatch reads, each projection rounding it to the dispatch's
     compute dtype as it reads it, so a gather of it moves that dtype's bits alone (`sharding.narrowly`);
-    its biases and a packed bank's scales keep their storage precision."""
+    its biases and a packed bank's planes keep their storage precision (`expert_leaves`)."""
     return axes is not None and len(axes) == 3 and axes[0] == 'exp'
+
+
+def _bank_whole(value) -> bool:
+    return _layered(value) or isinstance(value, formats.PACKED_BANKS)
+
+
+type _Entry = jax.Array | Layered | formats.PackedBank
+"""A bank of an expert dispatch's parameters whole (`_entries`): a leaf, a `Layered` read or a packed bank."""
+
+
+def admitted_banks(parameters, parameter_axes: Sequence[LogicalAxes], num_experts: int) -> None:
+    """An expert dispatch's `parameters` admitted whole, before any device reads its share of them, where a
+    leaf held whole beside ones the experts split reads as a share's on each device: each expert's own leaf
+    (`over_experts`, a stack's past its layers) of the dispatch's `num_experts`, where a device's read of its
+    own would clamp to those it holds; each packed bank's planes in its encoder's form, dtypes and shapes
+    (`formats._Packed.admitted`)."""
+    for entry, leaves in _entries(parameters, parameter_axes):
+        for leaf, axes in leaves:
+            if not over_experts(axes):
+                continue
+            held = leaf.stack.shape[1] if isinstance(leaf, Layered) else leaf.shape[0]
+            if held != num_experts:
+                raise ValueError(f"an expert dispatch of {num_experts} experts reads {held} of {axes}")
+        stack = entry.stack if isinstance(entry, Layered) else entry
+        if isinstance(stack, formats.PACKED_BANKS):
+            stack.admitted()
+
+
+def _entries(parameters, parameter_axes: Sequence[LogicalAxes]
+             ) -> list[tuple[_Entry, list[tuple[jax.Array | Layered, LogicalAxes]]]]:
+    """An expert dispatch's `parameters`, each bank whole (a leaf, a `Layered` read, or a packed bank,
+    `formats.PACKED_BANKS`), beside its leaves as the dispatch reads them (`jax.tree.leaves(parameters,
+    is_leaf=Layered)`: a packed bank's its planes) and their logical axes of `parameter_axes`."""
+    axes = iter(parameter_axes)
+    return [(entry, [(leaf, next(axes)) for leaf in jax.tree.leaves(entry, is_leaf=_layered)])
+            for entry in jax.tree.leaves(parameters, is_leaf=_bank_whole)]
+
+
+def expert_leaves(parameters, parameter_axes: Sequence[LogicalAxes]
+                  ) -> list[tuple[jax.Array | Layered, LogicalAxes, bool]]:
+    """Each leaf of an expert dispatch's `parameters` as it reads them (`_entries`), its logical axes, and
+    whether it is an expert bank itself (`expert_bank`), which its readers take in their compute dtype: a
+    packed bank's planes, whose axes `leaf_axes` states as their matrix's (an FP8 release's fp32 scales'
+    `[experts, steps, width]` too), are none, each kept in its storage dtype."""
+    return [(leaf, each, expert_bank(each) and not isinstance(entry, formats.PACKED_BANKS))
+            for entry, leaves in _entries(parameters, parameter_axes) for leaf, each in leaves]
+
+
+def expert_banks(parameters, parameter_axes: Sequence[LogicalAxes]) -> list[_Entry]:
+    """The expert banks among an expert dispatch's `parameters`, each once (`_entries`): a leaf of
+    `expert_bank`'s axes (a `Layered` read's its stack's), or a packed bank, its planes together."""
+    return [entry for entry, leaves in _entries(parameters, parameter_axes)
+            if isinstance(entry, formats.PACKED_BANKS) or expert_bank(leaves[0][1])]
 
 
 def _read_parameters[Parameters](parameters: Parameters, held, parameter_axes: Sequence[LogicalAxes],
                                   output_dtype: Dtype, own: int | None, axes: tuple[str, ...]) -> Parameters:
     """`parameters` as a device of a dispatch's map over the `axes` its experts split over reads them, placed
     there as `held` (`_parameter_specs`): each leaf by `_read_parameter`, a bank in the dispatch's compute
-    dtype (`expert_bank`), an expert's own at the device's `own` experts where it holds some (an exchange's,
-    or a global dispatch's over rows every device holds, `own_experts.OwnExperts`)."""
+    dtype, a packed bank's planes each in its own (`expert_leaves`), an expert's own at the device's `own`
+    experts where it holds some (an exchange's, or a global dispatch's over rows every device holds,
+    `own_experts.OwnExperts`)."""
     specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
-    leaves = jax.tree.leaves(parameters, is_leaf=_layered)
-    read = [_read_parameter(leaf, spec, output_dtype if expert_bank(each) else None,
+    leaves = expert_leaves(parameters, parameter_axes)
+    read = [_read_parameter(leaf, spec, output_dtype if bank else None,
                             own if own is not None and over_experts(each) else None, axes)
-            for leaf, spec, each in zip(leaves, specs, parameter_axes, strict=True)]
+            for (leaf, each, bank), spec in zip(leaves, specs, strict=True)]
     return jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered), read)
 
 
