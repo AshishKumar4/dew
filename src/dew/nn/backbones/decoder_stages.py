@@ -17,6 +17,7 @@ from flax import linen as nn
 from dew import _cache, _facts, _records
 from dew.mesh import LayoutRefused
 from dew.nn.protocols import StagedStacks
+from dew.nn.stored_rules import drawn_alike
 
 from ..attention_residuals import ReadBank, SpanReads
 from ..dense import QUANTIZATION, captures_any_method
@@ -475,8 +476,10 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
             keys = tuple(decoder.drawn_like(i) for i in range(first, end))
             view = StackView.planned(keys, ((0, len(keys)),), limit=decoder.bank_layers, base=first)
             if view.repeats:
-                return _mapped(decoder, view, x, train, decode, per_layer_input, attention_metadata,
-                               prior_bank, store, initialize=True)
+                # A fresh draw's runs read their first layer's quantization rules (`drawn_alike`).
+                with drawn_alike():
+                    return _mapped(decoder, view, x, train, decode, per_layer_input, attention_metadata,
+                                   prior_bank, store, initialize=True)
         return unrolled(x, first, end)
     if stages == 1 and not reading and not scanned(decoder):
         return unrolled(x, first, end)

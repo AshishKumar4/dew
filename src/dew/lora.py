@@ -1026,13 +1026,13 @@ def _target_at[T](targets: Mapping[Path, T], root: Path, path: Path) -> T | None
 
 
 def _stored_target[T](targets: Mapping[Path, T], root: Path, path: Path) -> T | None:
-    """The target of the module at `path` below `root`, a pipeline stage's layer standing for each
-    stored layer it runs (`stored_paths`), whose targets must agree, since the stages run one program
-    over one stacked factor pair."""
+    """The target of the module at `path` below `root`, a pipeline stage's layer or a scanned run's module
+    standing for each stored layer it runs (`stored_paths`), whose targets must agree, since they run one
+    program over one stacked factor pair."""
     found = {_target_at(targets, root, held) for held in stored_paths(path)}
     if len(found) > 1:
-        raise ValueError(f"{'/'.join(path)} runs the layers of every pipeline stage, whose adapter targets "
-                         f"differ; a pipeline stacks one factor pair over all of them")
+        raise ValueError(f"{'/'.join(path)} runs the layers of every pipeline stage or of a scanned run, "
+                         "whose adapter targets differ; one factor pair stacks over all of them")
     return found.pop()
 
 

@@ -51,7 +51,8 @@ from dew.nn.continuum import (
     with_level_parameters,
 )
 from dew.nn.dense import Dense, intercepted, pre_call_capture, uncached_flax_hooks
-from dew.quantization import LinearProducts, applied_at
+from dew.nn.stored_rules import applied_at, selected_at
+from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
 from ..attention_residuals import AttentionResiduals, shifted_input
@@ -148,6 +149,7 @@ from .layer_names import (
     stacked_by_stage,
     stacks_run,
     stage_count,
+    structure_scopes,
 )
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
 from .loop_gathering import gathered_reads, gathered_span, loop_gathers, summed_reads
@@ -904,13 +906,16 @@ class CausalTransformer(LinearProducts):
         block = functools.partial(self._block, specs, mixer_spec, (gated_mlp, routed, parallel), wiring)
 
         self.specs = specs
-        # What one scanned body shares: the layers' spec and how their variables are stored. A capture's
-        # outputs (`capture_intermediates`, whatever its filter keeps: a submodule a method returns among
-        # them) are no stored variable (row 11882).
+        # What one scanned body shares: the layers' spec, how their variables are stored and what a
+        # quantization's rules select of them (`selected_at`, row 21832: layers selected otherwise ran one
+        # program). A capture's outputs (`capture_intermediates`, whatever its filter keeps: a submodule a
+        # method returns among them) are no stored variable (row 11882).
         stored = {name: tree for name, tree in self.variables.items() if name != _INTERMEDIATES}
         structures = layer_structures(stored, self.num_layers)
+        selected = tuple(selected_at((*self.path, f'layers_{index}'), structure_scopes(structure))
+                         for index, structure in enumerate(structures))
         self.scan_keys = tuple(self.scanned_like(index, key)
-                               for index, key in enumerate(zip(specs, structures, strict=True)))
+                               for index, key in enumerate(zip(specs, structures, selected, strict=True)))
         self.block = block
         self.layers = [block(index, f'layers_{index}') for index in range(self.num_layers)]
         self.groups = (StackView.planned(self.scan_keys, self.loop_spans(), limit=self.bank_layers).groups

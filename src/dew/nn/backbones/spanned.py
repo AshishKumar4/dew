@@ -193,6 +193,8 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     rows = None if reading is None else rows
     ws = bank.writes if isinstance(bank, SpanReads) and bank.writes is not None else write_spec
     is_periodic = isinstance(run, _ChunkedStage)
+    # Each iteration's layers, a periodic run's one repeat of its period (`sharding.scanned_run`).
+    period = len(run.specs) if is_periodic else 1
     arrays, given_of, metadata_of, store_of = _span_operands(
         attention_metadata, None if store is None else passes.stripped(store))
     moving = tuple(place for place, leaf in enumerate(arrays) if differentiable(leaf))
@@ -223,7 +225,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         kv_in = _passed_in(kv_in, passes.given(passed_i, periodic=is_periodic))
         # Applied over its own row in the run's own scope (`applied_in_scope`), at its layers (`scanned_run`),
         # as `decoder_stack._updated_in_backward` applies a run's layer.
-        with _remat_scope(train_unroll), scanned_run(path, first), _cache.ambient_as(held):
+        with _remat_scope(train_unroll), scanned_run(path, first, period), _cache.ambient_as(held):
             (out, writes, published), sown_i = apply(
                 {"params": weights_i, **others_i}, rng_i, opened, train=True, decode=False, kv_store=kv_in,
                 per_layer_input=None, attention_metadata=metadata_of(given), prior_bank=reads)
@@ -243,7 +245,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
             run_block = None
             call_operands, hoisted, step_fwd, replayed = _chunked_step(
                 apply, slices, path, first, reading, moving, arrays, given_of, operands,
-                ws=ws, passes=passes, train_unroll=train_unroll)
+                ws=ws, passes=passes, train_unroll=train_unroll, period=period)
         return _bind_spanned(
             call_operands, arrays, hoisted, step_fwd, run_block, replayed, count, moving, pulled, row_groups,
             capture_bundle=bool(not pulled and reading is not None and reading.capture_bundle),
@@ -689,10 +691,11 @@ def _merge_sown(parts: tuple[dict, ...]) -> dict:
 
 def _chunk_program(apply, path: tuple[str, ...], first: int, reading: SpanReads | None,
                    moving: tuple[int, ...], given_of, start: int, running: tuple[tuple[int, int], ...],
-                   window: WriteSpec | None, passes: "RunPasses", *, train_unroll: bool = False):
+                   window: WriteSpec | None, passes: "RunPasses", *, period: int, train_unroll: bool = False):
     """A chunk of a period's sub-block, its layers from `start` (`_chunked_step`), as its forward stages it
     (`_in_forward`): reading the span's reads from `start`, its window of the write control and its layers'
-    rows of the passes' publications."""
+    rows of the passes' publications, each at its position of every repeat of `period` layers
+    (`sharding.scanned_run`)."""
     def chunk_fn(index, others_c, rng_i, metadata, weights_c, row_c, x_in, opened, finished, fixed_in,
                  weighing_in, read):
         rows_c, writes_c, passed_c = row_c
@@ -705,7 +708,7 @@ def _chunk_program(apply, path: tuple[str, ...], first: int, reading: SpanReads 
             given[place] = leaf
         metadata_c, store = given_of(given)
         kv_in = _passed_in(None if store is None else dict(store), passes.given(passed_c, periodic=True))
-        with _remat_scope(train_unroll), scanned_run(path, first), _cache.ambient_as(held):
+        with _remat_scope(train_unroll), scanned_run(path, first, period), _cache.ambient_as(held):
             (out, writes, published), sown_c = apply(
                 {"params": weights_c, **others_c}, rng_i, x_in, train=True, decode=False, kv_store=kv_in,
                 per_layer_input=None, attention_metadata=metadata_c, prior_bank=reads, running=running)
@@ -716,10 +719,12 @@ def _chunk_program(apply, path: tuple[str, ...], first: int, reading: SpanReads 
 
 def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], first: int,
                   reading: SpanReads | None, moving: tuple[int, ...], arrays: list,
-                  given_of, operands: tuple, *, passes: "RunPasses", ws: WriteSpec | None = None,
-                  train_unroll: bool = False) -> tuple[tuple, list, Callable, Callable]:
+                  given_of, operands: tuple, *, passes: "RunPasses", period: int,
+                  ws: WriteSpec | None = None, train_unroll: bool = False
+                  ) -> tuple[tuple, list, Callable, Callable]:
     """Chunked sub-block forward and serialized pullback helpers for the shared `spanned_run` scan/reverse:
-    `given_of` rebuilds the call's metadata and the publications its layers read (`spanned_run`'s)."""
+    `given_of` rebuilds the call's metadata and the publications its layers read (`spanned_run`'s), its
+    iterations each a repeat of `period` layers (`sharding.scanned_run`)."""
     weights, others, rngs, (rows, writes, passed), stream, initial, fixed, weighing = operands
     w_chunks = tuple(_slice_vars(weights, part.names) for part in slices)
     o_chunks = tuple(_slice_collections(others, part.names) for part in slices)
@@ -739,7 +744,7 @@ def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], firs
                       chunk_passed(part)) for part, window in zip(slices, windows, strict=True))
     opened_arg_sample = None if reading is None else stream
     make_chunk = functools.partial(_chunk_program, apply, path, first, reading, moving, given_of,
-                                   passes=passes, train_unroll=train_unroll)
+                                   passes=passes, period=period, train_unroll=train_unroll)
     programs, hoisted_chunks, sown_templates = [], [], []
     for part, w_c, o_c, r_c, window in zip(slices, w_chunks, o_chunks, r_chunks, windows, strict=True):
         sample = jax.eval_shape(lambda *stacked: jax.tree.map(lambda leaf: leaf[0], stacked),

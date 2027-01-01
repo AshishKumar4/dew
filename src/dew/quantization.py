@@ -61,7 +61,7 @@ import inspect
 import itertools
 import math
 import re
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
@@ -115,10 +115,12 @@ from dew.nn.precision import (
 )
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
+from dew.nn.served_weights import Annotated
 from dew.nn.sharding import abstract, leading_row
+from dew.nn.stored_rules import stored_rule
 
 if TYPE_CHECKING:
-    from qwix import QArray, QtProvider, QuantizationProvider
+    from qwix import QtProvider, QuantizationProvider, QuantizationRule
     from qwix._src.core.qarray import HowToQuantize
 
     from dew.batch import Variables
@@ -145,6 +147,9 @@ UNQUANTIZED = {
         "reorders (row 21810: a served mixture's router stored its kernel quantized, whose read refused it), "
         "a loop read's adapter's",
     "dew.nn.kv_cache.rotated": "the rotation a quantized cache applies before it rounds keys and values",
+    "dew.nn.kernels._gemm.served.served_product":
+        "a served expert bank's product read where its stack holds it: its codes and scales as stored, no "
+        "float matrix a rule quantizes",
     "dew.lora._updated": "an adapter's factor product merged into the kernel it updates, a weight and not an "
                          "activation",
     "dew.lora._low_rank": "an adapter's update beside its base's product, its factors trained in float and "
@@ -246,7 +251,8 @@ class Quantization:
             return next((index for index, pattern in enumerate(self.patterns) if re.fullmatch(pattern, path)),
                         None)
 
-        return stored_rule(first, "/".join(scope))
+        # Every pattern of a spec quantizes by its one recipe (`_rules`).
+        return stored_rule(first, "/".join(scope), lambda one, other: True)
 
     def apply(self, model: nn.Module) -> nn.Module:
         """Return a copy of `model` whose trunk matmuls train in this spec's dtype.
@@ -532,52 +538,9 @@ def _quantized_array() -> type | None:
     return None if qwix is None else qwix.QArray
 
 
-@functools.cache
-def stored_paths(path: str) -> tuple[str, ...]:
-    """The `/`-joined module paths a model stores the module at `path` under: a scanned run's (a stack's
-    module naming several layers or prediction depths, `layer_names.run_members`: `layers_3_7`) each of its
-    members' own (`layers_3` … `layers_7`), as its initialization calls them, a checkpoint holds them and a
-    rule names them; any other path itself."""
-    from dew.nn.backbones.layer_names import run_members
-
-    choices = []
-    for part in path.split("/"):
-        run = run_members(part)
-        choices.append((part,) if run is None or len(run[1]) < 2
-                       else tuple(f"{run[0]}{member}" for member in run[1]))
-    return tuple("/".join(parts) for parts in itertools.product(*choices))
-
-
-_APPLIED_AT: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("dew_rules_applied_at",
-                                                                             default=())
-
-
-@contextlib.contextmanager
-def applied_at(path: Sequence[str]) -> Iterator[None]:
-    """Within the block, a module applied afresh (its own root: a layer's shape probe,
-    `CausalTransformer.residual_dtype`) reads each rule beneath `path`, the scope its model holds it at, as
-    its products there do (`stored_rule`): from its own root a rule naming the layer matched nothing."""
-    token = _APPLIED_AT.set(tuple(path))
-    try:
-        yield
-    finally:
-        _APPLIED_AT.reset(token)
-
-
-def stored_rule(index: Callable[[str], int | None], path: str) -> int | None:
-    """The rule `index` gives the module at `path` as the model stores it (`stored_paths`, beneath the scope a
-    module applied afresh is held at, `applied_at`): a scanned run's its layers' one rule, which their
-    initialization quantized them by (row 21804: a rule naming layers by index matched none of a run's, whose
-    products then took none, a float product reading the banks stored quantized); a run whose layers read
-    different rules is refused, one program running them all."""
-    path = "/".join((*_APPLIED_AT.get(), *([path] if path else [])))
-    found = {index(each) for each in stored_paths(path)}
-    if len(found) > 1:
-        raise ValueError(f"the layers of the scanned run at {path} read different quantization rules "
-                         f"({', '.join(map(str, sorted(found, key=str)))}), where one program runs them all: "
-                         "select every layer of a run alike")
-    (rule,) = found
-    return rule
+def _recipe(rule: QuantizationRule) -> QuantizationRule:
+    """How `rule` quantizes what it matches, whatever module path it matches by."""
+    return dataclasses.replace(rule, module_path="")
 
 
 def quantized_in(tree, dtype):
@@ -916,23 +879,6 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
         for name, axes in bank.leaf_axes(dense).items():
             held[(*path, name)] = axes
     return held
-
-
-def expert_leaf_axes(
-    matrix: jax.Array | PackedBank | Annotated, axes: Sequence[str | None],
-) -> list[tuple[str | None, ...]]:
-    """The logical axes of each leaf of an expert bank's `matrix` (`dew.nn.dense.packed_matrix`), its own
-    `[experts, in, out]` being `axes`: one leaf, the matrix; a packed bank's as its format lays them out
-    (`formats.PACKED_BANKS`' `leaf_axes`); a served one's (stored quantized, `expert_rules.served_bank`, row
-    21493) its codes the matrix's, and each scale's dimension the matrix's where it holds more than one entry
-    along it (a column's, an expert's, a tile's), none where one."""
-    if isinstance(matrix, PACKED_BANKS):
-        return list(matrix.leaf_axes(axes).values())
-    if isinstance(matrix, Annotated):
-        _, *scales = jax.tree.leaves(matrix.array)
-        return [tuple(axes), *(tuple(name if extent != 1 else None for name, extent in zip(
-            axes, np.shape(scale), strict=True)) for scale in scales)]
-    return [tuple(axes)]
 
 
 def mxfp8_experts(variables: Variables, *, min_experts: int = 2) -> Variables:
@@ -2069,9 +2015,10 @@ def _complex_in_float() -> type:
 
         def _rule_index(self, op_name: str, module_path: str) -> int | None:
             # Every rule query, a product's and a read's (`get_rule_at`), at the scopes the model stores the
-            # module at: a scanned run's its layers' one rule (`stored_rule`, row 21804).
-            index = super()._rule_index
-            return stored_rule(lambda path: index(op_name, path), module_path)
+            # module at: a scanned run's its layers' rule, of one recipe (`stored_rule`, rows 21804, 21832).
+            index, rules = super()._rule_index, self._rules
+            return stored_rule(lambda path: index(op_name, path), module_path,
+                               lambda one, other: _recipe(rules[one]) == _recipe(rules[other]))
 
         def get_intercept_map(self):
             # A handler that calls its function again runs the original with this provider's
@@ -2250,15 +2197,6 @@ def _providers() -> tuple[type, type]:
             return ()
 
     return QtProvider, _serving_provider()
-
-
-@runtime_checkable
-class Annotated(Protocol):
-    """A serving tree's quantized kernel as Qwix's post-training quantization annotates it: the QArray
-    (`array`) with the recipe it was quantized by (`how`), a dataclass of those fields."""
-
-    array: QArray
-    how: HowToQuantize
 
 
 def stored_quantized(module: nn.Module, name: str, value: jax.Array, how: HowToQuantize) -> Annotated:

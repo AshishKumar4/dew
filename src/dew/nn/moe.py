@@ -123,7 +123,7 @@ from .expert_routes import (
     with_row_axes,
     zeroes_ungrouped,
 )
-from .expert_rules import held_places, placed_rows, ruled, ruled_map, ruled_product, slot_places
+from .expert_rules import held_places, placed_rows, ruled, ruled_map, ruled_product, slot_places, stored_bank
 from .expert_shares import bank_shares, gated_shares, on_shares, own_bias, summed_landed
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import down_plan, fuses_grouped, named_gated_product, separate_activation
@@ -146,6 +146,7 @@ from .precision import (
     widened,
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
+from .served_weights import expert_leaf_axes
 from .sharding import (
     constrained,
     declared,
@@ -788,8 +789,7 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
         with _named(implementation):
             owned = ruled((kernel,)) if owned is None else owned
         if owned:
-            matrices = ((kernel,) if isinstance(kernel, quantization.Annotated)  # served (`served_bank`)
-                        else _recipe_matrices((kernel,)))
+            matrices = (held,) if (held := stored_bank(kernel)) is not None else _recipe_matrices((kernel,))
             assert matrices is not None
             return _scattered(ruled_product(_whole_rows(x, compute), matrices[0], group_sizes, compute,
                                             precision, bias=bias, row_scales=row_scales, wide=wide), scatter)
@@ -2312,9 +2312,9 @@ class ExpertMLP(nn.Module):
         scales = delayed_scales(histories)
         joined = (initial if initial is not None and not self.scale_inputs
                   and initial.dtype == jnp.dtype(compute) else None)
-        # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
+        # Each leaf's axes: a packed bank's four its own (`served_weights.expert_leaf_axes`), a scale's none.
         axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
-                  for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales),
+                  for leaf in expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales),
                 *reads.axes(tuple(EXPERT_AXES[name] for name in names)))
         slots, observed = expert_dispatch(
             project, x, indices, (*kernels, *scales, *reads.leaves()), axes, num_experts=self.num_experts,

@@ -20,9 +20,9 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
-from dew import quantization
 from dew.nn.activations import silu
 from dew.nn.residuals import Residual
+from dew.nn.served_weights import expert_leaf_axes
 
 from .dense import noted_amax
 from .expert_parameters import VALUE_EXPERT_AXES
@@ -133,7 +133,7 @@ class RoutedValues(nn.Module):
                                   (history is not None,), reads.sites, reads.site, reads.each)
         slots, observed = expert_dispatch(
             project, x, indices, (*reads.kernels, *scales, *reads.leaves()),
-            (*quantization.expert_leaf_axes(reads.kernels[0], VALUE_EXPERT_AXES), *((),) * len(scales),
+            (*expert_leaf_axes(reads.kernels[0], VALUE_EXPERT_AXES), *((),) * len(scales),
              *reads.axes((VALUE_EXPERT_AXES,))),
             num_experts=self.spec.experts, dispatch=self.mixture.dispatch,
             capacity_factor=self.mixture.capacity_factor, initializing=self.is_initializing(),

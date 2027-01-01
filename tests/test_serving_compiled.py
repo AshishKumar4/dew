@@ -300,6 +300,39 @@ def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoder_
     assert alike == (None if scan == "plain" else []), alike
 
 
+@pytest.mark.parametrize("target", ["sm90", "sm103"])
+def test_a_servers_decode_step_reads_a_served_fp8_mixtures_experts_where_their_stacks_lie(target):
+    """A server of a mixture quantized for serving, FP8 weights alone (Qwix's post-training quantization),
+    its decode step compiled for `target`: Rime's launches read every layer's expert codes where their stacks
+    hold them (`expert_rules.ruled_product`), and nothing in the step makes a layer's bank or a stack of them
+    (row 1346's cost: a served decode's scan cut each layer's codes out of their stack and widened them into a
+    bfloat16 bank, every layer, every step)."""
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.quantization import Quantization
+
+    decoder = wide_decoder(num_layers=2, emb_features=256, mlp_features=512, num_heads=4, num_kv_heads=2,
+                           mixture=Mixture(experts=4, top_k=2))
+    loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
+    task = TextGeneration(decoder, loaded, sampling=GREEDY).quantized(
+        Quantization(dtype="fp8", weight_only=True, patterns=("layers_[0-9]+/mlp/experts",)))
+    server = Server.from_task(task, slots=32, capacity=256)
+    (module,) = hlo.compiled_modules(step_compiled(server, target, admitting=False))
+    every = list(hlo.instructions(module))
+    named = {each.name: each for each in every}
+    fused = {name for each in every if each.opcode == "fusion" for name in each.called}
+    # A layer's bank of each projection, `[experts, in, out]`, or the two layers' stack of them, made, as it
+    # stacks or as a launch reads it (`[layers * experts, in, out]`).
+    banks = {(4, 256, 512), (4, 512, 256), (8, 256, 512), (8, 512, 256)}
+    made = [each.name for each in every if each.computation not in fused
+            and each.opcode in ("copy", "copy-done", "dynamic-slice", "fusion", "async-done", "concatenate")
+            for part in each.proto.shape.tuple_shapes or [each.proto.shape]
+            if tuple(part.dimensions[-3:]) in banks]
+    assert not made, made
+    read = {tuple(named[operand].proto.shape.dimensions) for each in every
+            if each.custom_call_target == "__rime$kernel" for operand in each.operands if operand in named}
+    assert {(8, 256, 512), (8, 512, 256)} <= read, read
+
+
 def loaded_server(depths: int, cache: DenseKV | PagedKV | None = None) -> Server:
     """A server of a three-layer decoder whose weights lie on the host, as a load holds them, drafting blocks
     of eight where it has prediction `depths`, over `cache`, small pages where None."""

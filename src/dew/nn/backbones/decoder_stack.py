@@ -1046,6 +1046,12 @@ class PassStack:
 
 
 
+def run_period(run: nn.Module) -> int:
+    """The layers each iteration of a scanned run runs (`sharding.scanned_run`'s period): a periodic run's
+    body's (`PipelineStage`, `_run_module`), one for a run of like layers."""
+    return len(run.specs) if isinstance(run, PipelineStage) else 1
+
+
 def _run_module(block: Block, specs: Sequence[LayerSpec], first: int, count: int,
                 period: int | None) -> "DecoderBlock | PipelineStage":
     """The module a scanned run of `count` layers from `first` repeats: one layer for like layers,
@@ -1208,7 +1214,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
             x = residual_carry(x)
-            with scanned_run(run.path, first):
+            with scanned_run(run.path, first, run_period(run)):
                 carry = SpanCarry(x, layer_bank.state) if isinstance(layer_bank, SpanReads) else x
                 x, layer_writes, published = _scanned_run(
                     run, carry, stepped, store, inputs, count=count, periodic=periodic, fetching=fetching,
@@ -1485,10 +1491,12 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     # Qwen3-30B-A3B decode step on an H100 (row 1346). A training or non-decode run scans them on their layer
     # axis: broadcast whole as a scan constant, reverse mode accumulates full-stack cotangents per layer and
     # narrow copies never follow a scan's constants. A fetched run's kernels lie in host memory, of which each
-    # iteration fetches its layer's alone (`fetched`): handed whole, each would copy every layer's over.
+    # iteration fetches its layer's alone (`fetched`): handed whole, each would copy every layer's over. A
+    # served quantized run's banks too, read at the layer where their stack holds them
+    # (`expert_rules.ruled_product`): sliced, each layer's codes were cut out and widened every step.
     from dew.nn.dense import QUANTIZATION
 
-    experts = (decode and not train and not quantized and not fetching
+    experts = (decode and not train and not fetching
                and not run.is_mutable_collection('params')
                and holds_experts(run.variables.get('params', {}), run.variables.get(QUANTIZATION)))
     whole = tuple(name for name, held in ((LAYER_ROWS, rows), (BANKED_EXPERTS, experts)) if held)
@@ -1624,7 +1632,7 @@ def _updated_in_backward(run: nn.Module, x, attention_metadata, remat: RematPoli
             # (`scanned_run`, the layers from `first` of its `period`), under what the model's own context
             # held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies each
             # layer again after that context closed.
-            with scanned_remat(), scanned_run(run.path, first), ambient_as(held):
+            with scanned_remat(), scanned_run(run.path, first, run_period(run)), ambient_as(held):
                 return apply({"params": weights_i, **constants_i}, rng_i, carry, train=True, decode=False,
                              kv_store=None, per_layer_input=None, attention_metadata=metadata)[0]
 
@@ -1720,7 +1728,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
 
         # A run of several layers reads each layer's parameters where that layer is stored (`scanned_run`), as
         # `_scanned_runs`' scan's layers do: an adapter's targets at its layers among them.
-        with scanned_run(run.path, first) if count > 1 else contextlib.nullcontext():
+        with scanned_run(run.path, first, run_period(run)) if count > 1 else contextlib.nullcontext():
             x, changed, published, staged = applied_in_scope(run, through, method=_publishing)
         passes.update(store, {}, published, scanned=count > 1)
         for collection, tree in changed.items():
