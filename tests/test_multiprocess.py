@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 from lane_environment import MESH_DEVICES
 from model_support import attending
-from pool_records import served_image
+from pool_records import batch_records, indexed_loader, served_image
 from process_support import (
     ProcessGroup,
     Worker,
@@ -666,9 +666,9 @@ def told(pool: list[tuple[Worker, Path]], timeout: float = 600) -> list[int]:
 
 def first_batch_after(position: str) -> list[int]:
     """The records a fresh loader hands out next from a saved position."""
-    iterator = iter(worker.indexed_loader(RECORDS))
+    iterator = iter(indexed_loader(RECORDS))
     iterator.set_state(position.encode())
-    return worker.batch_records(next(iterator))
+    return batch_records(next(iterator))
 
 
 @pytest.mark.slow

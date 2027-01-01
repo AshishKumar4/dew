@@ -23,7 +23,6 @@ from matrix_support import MATRIX_RECORDS, matrix_prefix, published_matrix
 from pool_records import (
     BATCH,
     RES,
-    batch_records,
     elastic_loader,
     indexed_loader,
     mounted_loader,

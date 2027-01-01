@@ -31,7 +31,6 @@ from room_support import (
     Stated,
     TransportError,
     nospace,
-    quota,
     scheduled,
     uncommitted,
     wrapped,

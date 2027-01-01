@@ -11,7 +11,6 @@ import pytest
 from recording import RecordingTracker
 from test_run_budgets import PEAK, Pulled, records
 
-from dew._records import record
 from dew.config import RunConfig, TrainerConfig
 from dew.data import Memory
 from dew.data.compile import compile

@@ -18,7 +18,6 @@ import numpy as np
 import optax
 import process_support
 import pytest
-from jax.sharding import NamedSharding
 from kernel_compile import gate_generations
 from model_support import TINY_DECODER, attending, memory_limited_to
 from token_support import token_rows
