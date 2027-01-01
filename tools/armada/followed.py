@@ -457,7 +457,7 @@ def watch_takes(root: str, tool: int, recorded: Callable[[str], None],
                 settled: Callable[[types.CodeType, list[str]], None]) -> None:
     """Recorder `tool`'s watch of what code takes of the checkout's modules past its start (`started_reads`):
     a call's first argument (CALL), or the checkout module `importlib.import_module` returned (PY_RETURN), taken
-    as a value (`taken_module`) and passed to `recorded`; and the end (PY_RETURN, PY_UNWIND) of code whose
+    as a value (`taken_module`), or the one a call of `sys.modules.get` names, passed to `recorded`; and the end (PY_RETURN, PY_UNWIND) of code whose
     imports were not all found as it started (`UNSETTLED`), its reads read again, the modules it imported found
     now, and passed to `settled`."""
     events, unsettled = sys.monitoring.events, UNSETTLED[tool]
@@ -466,6 +466,11 @@ def watch_takes(root: str, tool: int, recorded: Callable[[str], None],
         if rest or code is importlib.import_module.__code__:
             if (item := taken_module(rest[0] if rest else value, root)) is not None:
                 recorded(item)
+            elif rest and getattr(value, "__self__", None) is sys.modules and isinstance(rest[0], str) and (
+                    module := _named(rest[0], root)) is not None:
+                # `sys.modules.get` held apart and called with the key (pytest's rewritten assert holds each
+                # step of its expression apart): the module its key names.
+                recorded(f"{module.path}{CODE}{BOUND}")
             return
         if code not in unsettled:  # another code object's unwinding (a global event)
             return

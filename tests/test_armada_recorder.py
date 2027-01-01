@@ -618,8 +618,8 @@ SHORT = """import subprocess, sys
 
 def test_{name}():
     program = ("import resource, sys; hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]; "
-               "resource.setrlimit(resource.RLIMIT_FSIZE, (1, hard)); sys.path.insert(0, 'src'); import status; "
-               "{lift}")
+               "resource.setrlimit(resource.RLIMIT_FSIZE, (1, hard)); sys.path.insert(0, 'src'); "
+               "import status; {lift}")
     subprocess.run([sys.executable, '-c', program], check=True)
 """
 
