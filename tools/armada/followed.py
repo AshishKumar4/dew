@@ -244,6 +244,19 @@ def _below(module: _Module, name: str, root: str) -> _Module | None:
     return _named(f"{module.name}.{name}", root) if module.name else None
 
 
+EXPLAINED = frozenset({"_saferepr", "_should_repr_global_name"})
+"""What pytest's assertion rewriting (`@pytest_ar`) passes a module it names in an assert to, to explain the
+assert's failure: each reads the module's repr, its name and file, which the import system keeps, no binding of
+its code's (`module_reads`)."""
+
+
+def _explained(instructions: tuple[dis.Instruction, ...], at: int) -> bool:
+    """Whether the load at `at` is a module a rewritten assert passes to `EXPLAINED`'s."""
+    return (at >= 2 and instructions[at - 2].opname in ("LOAD_GLOBAL", "LOAD_NAME")
+            and instructions[at - 2].argval == "@pytest_ar" and instructions[at - 1].opname == "LOAD_ATTR"
+            and instructions[at - 1].argval in EXPLAINED)
+
+
 @functools.cache
 def _instructions(code: types.CodeType) -> tuple[dis.Instruction, ...]:
     """`code`'s instructions, the `EXTENDED_ARG`s that widen the next one's argument aside: its argument is read
@@ -336,7 +349,7 @@ def module_reads(code: types.CodeType, frame: types.FrameType, root: str) -> lis
             for name in passed:
                 if (module := base(now, name)) is not None:
                     found.append(f"{module.path}{CODE}{BOUND}")
-            if (subject := base(now, last)) is None:
+            if (subject := base(now, last)) is None or _explained(instructions, at):
                 at += 1
                 continue
             at += 1
