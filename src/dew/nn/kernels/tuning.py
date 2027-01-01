@@ -583,8 +583,8 @@ def shaped(ba: BoundArguments) -> BoundArguments:
 def pinned(configs: Mapping[type[KernelOp] | tuple[KernelOp, Hashable], Hashable]) -> Iterator[None]:
     """Each launch of a kernel `configs` names, traced within, takes that config, its heuristic set aside: for
     the float64 gate at a config of its relief's and a lab timing one. A launch named by its key (`(op, key)`,
-    its `KernelOp.keyed` arguments' op and `key`) is pinned alone, before any pin of its kind, so two shapes of
-    one kind may take two configs. An enclosing block's pins of other kinds hold within it too, a kind it pins
+    its `KernelOp.keyed` arguments' op and `key`) is pinned alone, before any pin of its kind, so two
+    shapes of one kind may take two configs. An enclosing block's pins of other kinds hold within it too, a kind it pins
     again taking its own."""
     held = {**dict(_cache.KERNEL_PINS.value), **configs}
     # In one order whatever order `configs` names them, so equal pins are one trace context.
