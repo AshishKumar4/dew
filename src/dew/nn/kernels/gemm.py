@@ -473,16 +473,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
             rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *hook_sides.rows(
                         prologue_arrays, prologue_axes, group_sizes, pulled_lhs.shape[0]))
                     if callable(prologue) else tokens if rows_of is None else rows_taken(tokens, rows_of))
-            dropped = None
-            if (combined.weighed(scatter, wanted, tabled) and not scatter.deferred and arrived is not None
-                    and jnp.dtype(arrived.dtype) != jnp.dtype(cotangent.dtype)):
-                # The part of a wide combine's own output's cotangent its reading narrowed away, through the
-                # matrices as the input gradient's product is, into the routes' weights' alone.
-                rest, _ = _worked(((arrived - cotangent.astype(arrived.dtype)).astype(cotangent.dtype),),
-                                  narrow[:1], compute)
-                dropped = _input_cotangents(pulled_lhs, rest, read_matrices, group_sizes, None, (), (),
-                                            compute, read_options, wide_rows=True)[0]
-            d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter, dropped)
+            d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
             d_lhs, d_prologue = ((d_operand if gather is not None else d_operand.astype(tokens.dtype), ())
                                  if prologue is None else
                                  _prologue_cotangents(prologue, pulled_lhs, prologue_arrays, prologue_axes,
@@ -1850,12 +1841,11 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     return plan()
 
 
-def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
-                             epilogue, epilogue_arrays, epilogue_axes, dtypes, first, *, several: bool,
-                             transpose_rhs: bool, precision: PrecisionLike, dense: bool, summed_as: tuple,
-                             stages: tuple[generation.Choice, ...], derived: bool, paired=None,
-                             selected: generation.Route | None = None):
-    """Whether Rime's GEMMs take a single device's row-sharded slice of a product."""
+def _local_rime_row_case(split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
+                         epilogue, epilogue_arrays, epilogue_axes, dtypes, first, *, several: bool,
+                         transpose_rhs: bool, precision: PrecisionLike, dense: bool, summed_as: tuple,
+                         stages: tuple[generation.Choice, ...], derived: bool, paired=None):
+    """Build the single-device `GroupedCase` for a row-sharded product (`_local_rime_row_programs`)."""
     from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels.projections import device_rows as rows_held
 
@@ -1876,7 +1866,21 @@ def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_ar
         transpose_rhs=transpose_rhs, interpret=False, precision=precision, dense=dense,
         paired=device_share(paired), first=device_share(first), gather=None, scatter=None,
         summed_as=summed_as)
-    case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
+    return grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
+
+
+def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
+                             epilogue, epilogue_arrays, epilogue_axes, dtypes, first, *, several: bool,
+                             transpose_rhs: bool, precision: PrecisionLike, dense: bool, summed_as: tuple,
+                             stages: tuple[generation.Choice, ...], derived: bool, paired=None,
+                             selected: generation.Route | None = None):
+    """Whether Rime's GEMMs take a single device's row-sharded slice of a product."""
+    from dew.nn.kernels import grouped_matmul
+
+    case = _local_rime_row_case(
+        split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
+        epilogue_axes, dtypes, first, several=several, transpose_rhs=transpose_rhs, precision=precision,
+        dense=dense, summed_as=summed_as, stages=stages, derived=derived, paired=paired)
     return grouped_matmul.row_programs(case, lhs.shape[0], selected=selected)
 
 

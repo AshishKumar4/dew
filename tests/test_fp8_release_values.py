@@ -111,30 +111,39 @@ def test_an_expert_layer_over_an_fp8_releases_values_holds_its_codes_across_its_
     assert not held, held
 
 
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize('form', ['fp8_192', 'fp8_128', 'fp8'])
-def test_rows_an_explicit_axis_splits_inside_a_block_round_as_they_do_whole(form):
-    """Rows `[32, 2880]` whose depth an Explicit tensor axis splits in two, 1,440 inputs a device, inside
-    a block of 192 or 128 inputs or the row's one, whose largest magnitude lies on the second device: round
-    as the rows do whole (`coded_rows.coded_rows`), forward and along a direction, each block the split cuts
-    at its largest over both devices' parts, where JAX's Explicit types refuse the split rows cut into
-    blocks a device holds none of whole. Their values in fp32, each code times its block's scale in one
-    rounding, which a scale apart from the whole rows' would move."""
+@pytest.mark.parametrize('form, depth, rows', [
+    *(pytest.param(form, 2880, None, marks=pytest.mark.mesh(devices=2))
+      for form in ('fp8_192', 'fp8_128', 'fp8')),
+    pytest.param('fp8_128', 4096, None, marks=pytest.mark.mesh(devices=2)),
+    pytest.param('fp8_128', 2880, 'fsdp', marks=pytest.mark.mesh(devices=4))],
+    ids=['192-cut', '128-cut', 'row-cut', '128-whole-blocks', '128-cut-rows-split'])
+def test_rows_an_explicit_axis_splits_round_as_they_do_whole(form, depth, rows):
+    """Rows `[32, depth]` whose depth an Explicit tensor axis splits in two, beside an fsdp axis splitting
+    them (`rows`) or none: round as the rows do whole (`coded_rows.coded_rows`), forward and along a
+    direction. 2,880 inputs split inside a block of 192 or 128 inputs or the row's one, whose largest
+    magnitude lies on the second device, each block the split cuts at its largest over both devices' parts,
+    where JAX's Explicit types refuse the split rows cut into blocks a device holds none of whole; each
+    device's share laid in zeros placed as its rows lie over fsdp (row 21854). 4,096 split into whole blocks
+    of 128, each device's blocks' scales its own, no row's one scale read of them (row 21853). Their values in
+    fp32, each code times its block's scale in one rounding, which a scale apart from the whole rows' would
+    move."""
     from jax.sharding import AxisType, NamedSharding
 
     from dew.nn.coded_rows import coded_rows
 
     rng = np.random.default_rng(0x2880)
-    x = jnp.asarray(rng.standard_normal((32, 2880)), jnp.bfloat16).at[:, 1500].set(40)
-    moved = jnp.asarray(rng.standard_normal((32, 2880)), jnp.bfloat16)
+    x = jnp.asarray(rng.standard_normal((32, depth)), jnp.bfloat16).at[:, depth // 2 + 60].set(40)
+    moved = jnp.asarray(rng.standard_normal((32, depth)), jnp.bfloat16)
 
     def coded(x, moved):
         return jax.jvp(lambda x: coded_rows(x, form, jnp.float32), (x,), (moved,))
 
     whole = jax.jit(coded)(x, moved)
-    mesh = jax.make_mesh((2,), ('tensor',), devices=jax.devices()[:2], axis_types=(AxisType.Explicit,))
+    names = ('tensor',) if rows is None else (rows, 'tensor')
+    mesh = jax.make_mesh((2,) * len(names), names, devices=jax.devices()[:2 ** len(names)],
+                         axis_types=(AxisType.Explicit,) * len(names))
     with jax.set_mesh(mesh):
-        split = NamedSharding(mesh, jax.sharding.PartitionSpec(None, 'tensor'))
+        split = NamedSharding(mesh, jax.sharding.PartitionSpec(rows, 'tensor'))
         held = jax.jit(coded)(jax.device_put(x, split), jax.device_put(moved, split))
     jax.tree.map(lambda found, wanted: np.testing.assert_array_equal(np.asarray(found), np.asarray(wanted)),
                  held, whole)

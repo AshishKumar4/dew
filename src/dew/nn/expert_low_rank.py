@@ -330,7 +330,7 @@ class LowRank:
             placed = scatter if order is None else _reordered(scatter, order)
             if dense:
                 combined_mid = _combined_with(mid, dataclasses.replace(placed, initial=None, wide=True))
-                return product(combined_mid, _first(b), None, prior=out)
+                return product(combined_mid, _first(b), None, prior=out, deferred=placed.deferred)
             return product(mid, b, counts, dataclasses.replace(placed, initial=out))
         landed = scatter if order is None else order if scatter is None else scatter[order]
         if dense:
@@ -459,18 +459,19 @@ def _prior_operands(rows: jax.Array, factor: Factor, compute) -> tuple[jax.Array
 
 
 def prior_product(rows: jax.Array, factor: Factor, counts: jax.Array | None, prior: jax.Array, *,
-                  compute, precision) -> jax.Array:
+                  compute, precision, deferred: bool = True) -> jax.Array:
     """`rows @ factor + prior` in one GEMM store epilogue (`prior_hook`), stored in `prior`'s dtype: a wide
     combine's accumulator (`Combined.wide`) kept, its caller's one rounding after every term (the devices'
-    own experts' sums), whose cotangent its reverse reads in `compute`, as a wide combine's (`gemm`'s
-    `read_as`). Rows wider than the product's sums hold (float64 routing weights' rank sums, past the limbs
-    of `_prior_operands`) multiply at their own width."""
+    own experts' sums), whose cotangent its reverse reads in `compute` where that caller rounds it
+    (`deferred`, `Combined.deferred`), as a wide combine's (`gemm`'s `read_as`), else at its own width (a
+    dispatch's wide output). Rows wider than the product's sums hold (float64 routing weights' rank sums,
+    past the limbs of `_prior_operands`) multiply at their own width."""
     if jnp.finfo(rows.dtype).bits > jnp.finfo(at_least_fp32(compute)).bits:
         compute = rows.dtype
     rows_in, factor_in = _prior_operands(rows, factor, compute)
     return jnp.asarray(gemm.gemm(
         rows_in, factor_in, counts, compute=compute, out_dtype=prior.dtype, precision=precision,
-        epilogue=prior_hook(prior), read_as=compute))
+        epilogue=prior_hook(prior), read_as=compute if deferred else None))
 
 
 def prior_gated_product(rows: jax.Array, factor: Factor, counts: jax.Array | None, prior: jax.Array,

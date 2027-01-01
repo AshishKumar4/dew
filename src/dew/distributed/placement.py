@@ -44,7 +44,7 @@ from dew.mesh import (
     spec_axes,
     vocabulary_held,
 )
-from dew.nn.expert_parameters import NO_RETAINED, retained_expert_axes
+from dew.nn.expert_parameters import retained_expert_axes
 from dew.nn.host_memory import looked_up
 from dew.nn.sharding import (
     also_boxed,
@@ -381,6 +381,57 @@ def _variable_path(path) -> str:
 class _Variable:
     path: KeyPath
     collection: str
+
+
+def _bank_row_entries(path: tuple, leaf) -> list[tuple[tuple, tuple[int, ...], P, frozenset[str]]] | None:
+    """Expand a banked layer leaf (`layers_a_b`, uniform or periodic) into its physical per-layer row
+    entries `(row_path, row_shape, row_spec, lead_axes)` for `retained_expert_axes` (row 21839)."""
+    from dew.nn.backbones.layer_names import group_layers
+    from dew.nn.sharding import boxed_at, parameter_path
+
+    shape, spec = leaf.shape, leaf.sharding.spec
+    if not shape or boxed_at(parameter_path(path)) is not None:
+        return None
+    for pos, entry in enumerate(path):
+        if (isinstance(entry, jax.tree_util.DictKey)
+                and (run := group_layers(entry.key)) is not None and len(run) > 1):
+            lead_axes = frozenset(mesh_axes(spec_partitions(spec, leaf.ndim)[0]))
+            row_spec = P(*spec_partitions(spec, leaf.ndim)[1:])
+            if shape[0] == len(run):
+                return [((*path[:pos], jax.tree_util.DictKey(f"layers_{layer}"), *path[pos + 1:]),
+                         shape[1:], row_spec, lead_axes) for layer in run]
+            if (pos + 1 < len(path) and isinstance(path[pos + 1], jax.tree_util.DictKey)
+                    and path[pos + 1].key.isdigit() and len(run) % shape[0] == 0):
+                period = len(run) // shape[0]
+                sub = int(path[pos + 1].key)
+                if 0 <= sub < period:
+                    return [((*path[:pos], jax.tree_util.DictKey(f"layers_{layer}"), *path[pos + 2:]),
+                             shape[1:], row_spec, lead_axes) for layer in run[sub::period]]
+            return None
+    return None
+
+
+def _retained_for_validation(flat: Sequence, mesh: Mesh) -> dict[int, frozenset[str]]:
+    """Map each variable leaf index in `flat` on `mesh` to its exchange-owned axes, expanding banked layer
+    runs (`layers_a_b`) to their physical rows and intersecting ownership across rows (row 21839)."""
+    expanded: list[tuple[int, tuple, tuple[int, ...], P, frozenset[str]]] = []
+    for entry_index, (path, leaf) in enumerate(flat):
+        if leaf.sharding.mesh != mesh or _within_variables(path) is None:
+            continue
+        rows = _bank_row_entries(path, leaf)
+        if rows is not None:
+            for row_path, row_shape, row_spec, lead_axes in rows:
+                expanded.append((entry_index, row_path, row_shape, row_spec, lead_axes))
+        else:
+            expanded.append((entry_index, path, leaf.shape, leaf.sharding.spec, frozenset()))
+    resolved = retained_expert_axes(
+        [(row_path, row_shape, row_spec, False) for _, row_path, row_shape, row_spec, _ in expanded],
+        mesh, ())
+    retained: dict[int, frozenset[str]] = {}
+    for (entry_index, _, _, _, lead_axes), retained_axes in zip(expanded, resolved, strict=True):
+        owned = retained_axes.owned - lead_axes
+        retained[entry_index] = owned if entry_index not in retained else (retained[entry_index] & owned)
+    return retained
 
 
 def _within_variables(path: KeyPath) -> _Variable | None:
@@ -885,18 +936,11 @@ class Layout:
                         if (inner := _within_variables(path)) is not None
                         and _variable_path(inner.path[:1]) == "params"
                         and self._axes(path, leaf.ndim, self.axis_rules) is None}
-            var_idxs = [index for index, (path, leaf) in enumerate(flat)
-                        if leaf.sharding.mesh == mesh and _within_variables(path) is not None]
-            retained = dict(zip(
-                var_idxs,
-                retained_expert_axes(
-                    [(flat[i][0], flat[i][1].shape, flat[i][1].sharding.spec, False) for i in var_idxs],
-                    mesh, ()),
-                strict=True))
+            retained = _retained_for_validation(flat, mesh)
         for index, (path, leaf) in enumerate(flat):
             sharding = leaf.sharding
             if sharding.mesh == mesh and _within_variables(path) is not None:
-                apart = retained.get(index, NO_RETAINED).owned
+                apart = retained.get(index, frozenset())
                 split |= {axis for axis in spec_axes(sharding.spec) if axis not in apart}
             # A sharding that names no memory places in its devices' default, their own.
             kind = sharding.memory_kind or "device"
