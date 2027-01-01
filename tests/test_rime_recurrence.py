@@ -79,8 +79,9 @@ def _chunked_wy_forward(q, k, u, w, g, h0, *, spans, decay: str, delta_rule: boo
 
 # Every pair of a decay, a rule and a layout, each once.
 @pytest.mark.parametrize("decay, delta_rule, spans", [
-    ("per_head", False, PACKED_SPANS), ("per_head", True, ALIGNED_SPANS), ("per_key_dim", False, ALIGNED_SPANS),
-    ("per_key_dim", True, PACKED_SPANS), ("none", False, ALIGNED_SPANS), ("none", True, PACKED_SPANS)],
+    ("per_head", False, PACKED_SPANS), ("per_head", True, ALIGNED_SPANS),
+    ("per_key_dim", False, ALIGNED_SPANS), ("per_key_dim", True, PACKED_SPANS),
+    ("none", False, ALIGNED_SPANS), ("none", True, PACKED_SPANS)],
     ids=["per_head-linear-chunked-documents", "per_head-delta-aligned", "per_key_dim-linear-aligned",
          "per_key_dim-delta-chunked-documents", "none-linear-aligned", "none-delta-chunked-documents"])
 def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gradients(decay, delta_rule,
