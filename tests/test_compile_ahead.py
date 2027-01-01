@@ -415,6 +415,12 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
             plan={**own.plan, "autotuned": True}, links=links, copies=dict(plan.candidate.copies), mesh=mesh)
         (picks / "validation").write_bytes(b"a later program's pick")
         reaches_its_load(kept)
+    # It states what its programs need of a GPU, not the pool of the GPU that kept it: a peer whose pool is
+    # 4 GiB smaller, which the step fits, loads it as this one does (row 21836).
+    here = BuildTarget.of(list(mesh.devices.flat))
+    assert kept.built is not None and here.memory is not None
+    peer = dataclasses.replace(here, memory=here.memory - (4 << 30))
+    assert kept.built.differences(peer) == kept.built.differences(here)
 
     # Build one shared CPU pre-trace artifact through public `Trainer.fit` (`19002`), verifying
     # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`.

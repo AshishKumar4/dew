@@ -440,28 +440,32 @@ def stored_layers(model, variables: Variables, *, banks: bool = False, lazily: b
     view would read as runs of their own) and cut out of `variables`."""
     planning = variables if planned_from is None else planned_from
     stages = stage_count(variables)
+    passes: list[tuple[Sequence, Callable, Callable[[object], bool]]] = []
     if isinstance(model, StagedStacks) and stacked_by_stage(variables):
-        sites = model.stage_sites(planning, stages)
-        cut = functools.partial(stored_rows, by_stage=stages > 1) if lazily else array_rows
-
-        def held(node) -> bool:
-            return isinstance(node, Mapping) and 'stages' in node
-    elif banks and stages == 1 and isinstance(model, BankedStacks):
+        passes.append((
+            model.stage_sites(planning, stages),
+            functools.partial(stored_rows, by_stage=stages > 1) if lazily else array_rows,
+            lambda node: isinstance(node, Mapping) and 'stages' in node,
+        ))
+    if banks and stages == 1 and isinstance(model, BankedStacks):
         # The model plans its runs from the store whole, a trainer's split of its frozen leaves joined.
-        sites, cut = model.bank_sites(thaw(planning)), stored_rows
-
-        def held(node) -> bool:
-            return isinstance(node, Mapping) and any(len(group_layers(name) or ()) > 1 for name in node)
-    else:
+        passes.append((
+            model.bank_sites(thaw(planning)),
+            stored_rows,
+            lambda node: isinstance(node, Mapping) and any(
+                len(group_layers(name) or ()) > 1 for name in node),
+        ))
+    if not passes:
         return variables
     stored = dict(variables)
-    for site in sites:
-        def layered(node, view=site.view):
-            return on_layers(view, node, cut) if held(node) else node
+    for sites, cut, held in passes:
+        for site in sites:
+            def layered(node, view=site.view, cut=cut, held=held):
+                return on_layers(view, node, cut) if held(node) else node
 
-        def collections(tree, namespace=site.namespace, layered=layered):
-            return {name: _at(collection, namespace, layered) for name, collection in tree.items()}
-        stored = _at(stored, site.root, collections)
+            def collections(tree, namespace=site.namespace, layered=layered):
+                return {name: _at(collection, namespace, layered) for name, collection in tree.items()}
+            stored = _at(stored, site.root, collections)
     return stored
 
 

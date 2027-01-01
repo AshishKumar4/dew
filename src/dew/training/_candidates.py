@@ -59,7 +59,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.programs import calls_the_host, traced_as
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.residuals import keeping_gathered
-from dew.nn.sharding import Link, Schedule, spread_axes, spread_over, stacked_axes, stored_at
+from dew.nn.sharding import Link, Schedule, handed_spec, spread_axes, spread_over, stacked_axes, stored_at
 from dew.objectives.base import head_fused_of, head_tile_of
 from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
@@ -273,7 +273,8 @@ class Stepping[LossT, EffectsT]:
                            apart=separate, resting=self.resting(shardings), calls=self.sampled_passes,
                            tables=self.staging.tables,
                            placed=None if shardings is None else shardings.variables["params"],
-                           handed=None if shardings is None else handed_in(shardings.compute),
+                           handed=None if shardings is None else handed_in(shardings.compute,
+                                                                           shardings.variables["params"]),
                            copy_gradients=at_copies(once, copies or {}, window=split * settings.accumulation,
                                              scaled=settings.dynamic_scale, apart=separate))
 
@@ -895,13 +896,20 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
         compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
                                  state.variables) if copies or handed is not None else None
         if compute is not None and handed is not None and GATHERED_COPY in compute:
-            # Stamp stacking axes on abstract handed copies so Auto meshes preserve them (row 17651).
+            # Stamp stacking and released-axis placements on abstract handed copies so Auto/mixed meshes
+            # preserve both per-leaf stacking axes and storage-only released axes (rows 17651, 21802).
+            param_specs = {
+                dict_keys(p): sh.spec if isinstance(sh := getattr(leaf, "sharding", None), NamedSharding)
+                else None
+                for p, leaf in jax.tree_util.tree_leaves_with_path(view.variables["params"])
+            }
             stamped = jax.tree_util.tree_map_with_path(
-                lambda path, x: (
-                    x if isinstance(x.sharding, NamedSharding) and x.sharding.spec
-                    else jax.ShapeDtypeStruct(
-                        x.shape, x.dtype,
-                        sharding=NamedSharding(handed.mesh, P(handed.axes_for(dict_keys(path)))))),
+                lambda path, x: jax.ShapeDtypeStruct(
+                    x.shape, x.dtype,
+                    sharding=NamedSharding(
+                        handed.mesh,
+                        handed_spec(param_specs.get(key := dict_keys(path)), x.ndim - 1,
+                                    handed.axes_for(key), handed.released_for(key)))),
                 compute[GATHERED_COPY],
             )
             compute = {**compute, GATHERED_COPY: stamped}
@@ -977,17 +985,22 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
         retained = retained_expert_axes(leaf_info, stored_mesh, axes_set)
         paths: list[tuple[str, ...]] = []
         per_path: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+        released: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
         for (path, _), (_, _, spec, summed), owned in zip(entries, leaf_info, retained, strict=True):
-            if not summed or owned.release or (spec_axes(spec) & (state_only - owned.owned)):
+            if not summed:
                 continue
             leaf_axes = tuple(a for a in axes if a not in owned.owned)
             if not leaf_axes:
                 continue
+            rel_set = (spec_axes(spec) & (state_only - owned.owned)) | owned.release
+            leaf_rel = tuple(a for a in mesh.axis_names if a in rel_set)
             full = root + dict_keys(path)
             paths.append(full)
             if leaf_axes != axes:
                 per_path.append((full, leaf_axes))
-    return HandedCopies(tuple(paths), axes, mesh, tuple(per_path)) if paths else None
+            if leaf_rel:
+                released.append((full, leaf_rel))
+    return HandedCopies(tuple(paths), axes, mesh, tuple(per_path), tuple(released)) if paths else None
 
 
 def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,

@@ -575,6 +575,30 @@ class AsksFacts(Protocol):
         ...
 
 
+@runtime_checkable
+class CommitsFacts(Protocol):
+    """A store whose commitment (its manifest) states facts of its records, read with none of its records'
+    files opened (`committed_facts`)."""
+
+    def committed_facts(self) -> Mapping[str, object]:
+        """What its commitment states of its records (its `stated` facts, of a committed store); none where
+        it holds no commitment."""
+        ...
+
+
+def committed_facts(source: Source) -> Mapping[str, object]:
+    """What `source` states of its records from its commitment alone (`CommitsFacts`), none of its
+    records' files opened, through views whose rows are some of their source's as `View.stated` takes them;
+    none of any other (the facts a stream states of a member it draws only as it reads it,
+    `dew.data.compile._Facts.stated`; row 21818: a mix of committed stores read as a stream stated no
+    field's shape)."""
+    if isinstance(source, CommitsFacts):
+        return source.committed_facts()
+    if isinstance(source, View) and source.rows == "selected":
+        return _uncounted(committed_facts(source.source))
+    return {}
+
+
 def asked(source: Source, keys: Iterable[str]) -> Mapping[str, object]:
     """Those of `source`'s facts named by `keys`: as it states them where it can ask for them alone
     (`AsksFacts`), else off all of them (`Source.metadata`); the one read a compile asks some facts of a

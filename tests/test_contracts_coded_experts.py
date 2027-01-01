@@ -1754,16 +1754,25 @@ def test_a_placement_over_tensor_and_sequence_lays_an_fp8_matrix_for_the_shares_
     assert_rows_near(np.asarray(other), np.asarray(whole), 'a matrix laid for four read in two', scaled=1e-6)
 
 
-@pytest.mark.mesh(devices=2)
-def test_unrounded_rows_read_a_laid_fp8_banks_planes_where_they_lie():
+@pytest.mark.parametrize('split', [
+    pytest.param('two devices', marks=pytest.mark.mesh(devices=2)),
+    pytest.param('an Explicit axis of four', marks=pytest.mark.mesh(devices=4))])
+def test_unrounded_rows_read_a_laid_fp8_banks_planes_where_they_lie(split):
     """Rows no FP8 rounds (the down projection a model leaves unrounded beside its rounded gate and up,
     `CausalTransformer.with_expert_inputs`) through an FP8 release's experts laid for the two devices
     splitting their 384 inputs inside a step read each device's planes as they lie, the rows laid alike
     (`expert_shares.laid_depth`, row 21776: each device's share was read as the whole laid bank and
-    refused), and compute what the experts whole compute, forward and back."""
+    refused), and compute what the experts whole compute, forward and back. Their features split over an
+    Explicit tensor axis of four (MiniMax-M2's experts' 24 hidden features, a rounded gate's and up's
+    output), each device lays its own share of them within its product (`coded_rows.share_laid`, row 21822:
+    the rows were laid whole before the map, cut into shares of an Explicit axis's share, and refused)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    explicit = split != 'two devices'
+    depth, shares = (24, 4) if explicit else (384, 2)
     rng = np.random.default_rng(21776)
-    bank = _fp8(21776, 384, 256, 4)
-    x = jnp.asarray(rng.standard_normal((12, 384)), jnp.float32)
+    bank = _fp8(21776, depth, 256, 4)
+    x = jnp.asarray(rng.standard_normal((12, depth)), jnp.float32)
     moved = jnp.asarray(rng.standard_normal((12, 256)), jnp.float32)
     sizes = jnp.asarray([5, 0, 4, 3], jnp.int32)
 
@@ -1773,8 +1782,11 @@ def test_unrounded_rows_read_a_laid_fp8_banks_planes_where_they_lie():
         return out, pull(moved)[0]
 
     whole = jax.jit(functools.partial(both, bank=bank))(x)
-    with jax.set_mesh(MeshSpec(tensor=2).build(jax.devices()[:2])), nn.logical_axis_rules(DEFAULT_RULES):
-        laid = jax.jit(functools.partial(both, bank=bank.laid_over(2)))(x)
+    mesh = (jax.make_mesh((4,), ('tensor',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:4])
+            if explicit else MeshSpec(tensor=2).build(jax.devices()[:2]))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        rows = jax.device_put(x, NamedSharding(mesh, PartitionSpec(None, 'tensor'))) if explicit else x
+        laid = jax.jit(functools.partial(both, bank=bank.laid_over(shares)))(rows)
     for name, one, held in zip(('value', 'gradient'), whole, laid, strict=True):
         assert_rows_near(np.asarray(held), np.asarray(one), f'unrounded rows, {name}', scaled=1e-5)
 
@@ -1810,21 +1822,89 @@ def test_a_reload_from_a_scanned_stores_laid_fp8_rows_checks_their_shapes_and_pl
                      jax.tree.map(lambda plane, layer=layer: plane[layer], stack))
 
 
-@pytest.mark.mesh(devices=4)
-def test_a_prefill_meshs_copy_of_a_laid_fp8_matrix_lies_laid_for_its_own_devices():
+@pytest.mark.parametrize('tensor', [pytest.param(2, marks=pytest.mark.mesh(devices=4)),
+                                    pytest.param(8, marks=pytest.mark.mesh(devices=8))],
+                         ids=['two others', 'eight'])
+def test_a_prefill_meshs_copy_of_a_laid_fp8_matrix_lies_laid_for_its_own_devices(tensor):
     """A server's FP8 release's matrix laid for its two tensor devices is copied to its prefill mesh's two
     others laid for those once (`PrefillMesh.copied`), where each prefill laid its devices' shares anew (row
-    21778), and reads back as the server's."""
+    21778), and reads back as the server's. A prefill mesh of eight, splitting its 384 inputs into eight
+    shares, takes it whole and lays it for them once (`coded_rows.fp8_moved_to`, row 21821: its four rows of
+    scales were moved by their spec onto eight devices, which no placement takes)."""
     from dew.inference.serving_apart import PrefillMesh
     from dew.nn.coded_rows import laid_fp8_shares, whole_fp8_shares
 
-    decoding, prefill = (MeshSpec(tensor=2).build(jax.devices()[at:at + 2]) for at in (0, 2))
+    decoding = MeshSpec(tensor=2).build(jax.devices()[:2])
+    prefill = MeshSpec(tensor=tensor).build(jax.devices()[2:4] if tensor == 2 else jax.devices()[:8])
     bank = _fp8(21778, 384, 256, 3)
     served = {'kernel': laid_fp8_shares(_placed_fp8(bank, decoding, 'tensor'))}
     copied = PrefillMesh(prefill, decoding, served).variables['kernel']
-    assert isinstance(copied, formats.Fp8Bank) and copied.laid == (2, 384)
+    assert isinstance(copied, formats.Fp8Bank) and copied.laid == (tensor, 384)
     assert _named(_planes(copied)[0]).mesh == prefill
     jax.tree.map(np.testing.assert_array_equal, whole_fp8_shares(copied), bank)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_reload_of_a_laid_fp8_matrix_short_of_its_scales_is_refused_at_its_preflight():
+    """A reload of an FP8 release's matrix laid for two devices whose planes lack a share's last scales is
+    refused at its preflight by the shapes its laid planes hold (`engine.checked`, row 21819: they passed as
+    the whole shapes its statics made, and its placement padded the missing scales with zeros as a host
+    table's rows)."""
+    from dew.inference import engine
+    from dew.nn.coded_rows import laid_fp8_shares
+
+    mesh = MeshSpec(tensor=2).build(jax.devices()[:2])
+    served = {'kernel': laid_fp8_shares(_placed_fp8(_fp8(21819, 384, 256, 3), mesh, 'tensor'))}
+    laid = laid_fp8_shares(_placed_fp8(_fp8(21820, 384, 256, 3), mesh, 'tensor'))
+    _, scales = _planes(laid)
+    with pytest.raises(ValueError):
+        engine.checked({'kernel': dataclasses.replace(laid, scales=scales[:, :-1])}, served)
+
+
+@pytest.mark.mesh(devices=2)
+def test_whole_fp8_banks_reload_from_a_runs_rows_laid_for_their_devices_a_row_at_a_time():
+    """A scanned server's whole FP8 banks reloaded from a run's rows each laid for two devices, still to stack
+    (`layer_names.Stacked`): each row is read whole as it lies (`coded_rows.fp8_reloaded`, row 21820: the
+    stack's planes were unlaid whole, which read no plane's dtype and refused), the bank reading back as the
+    rows' matrices."""
+    from dew.inference import engine
+    from dew.nn.backbones.layer_names import Stacked
+    from dew.nn.coded_rows import laid_fp8_shares
+
+    mesh = MeshSpec(tensor=2).build(jax.devices()[:2])
+    banks = [_fp8(seed, 384, 256, 3) for seed in (21820, 21821)]
+    rows = [laid_fp8_shares(_placed_fp8(bank, mesh, 'tensor')) for bank in banks]
+    stack = jax.tree.map(lambda *planes: jnp.stack(planes), *banks)
+    incoming = {'kernel': dataclasses.replace(rows[0], codes=Stacked(tuple(row.codes for row in rows), (2,)),
+                                              scales=Stacked(tuple(row.scales for row in rows), (2,)))}
+    served = {'kernel': jax.tree.map(jnp.zeros_like, stack)}
+    reloaded = engine.reloaded(engine.checked(incoming, served), served)['kernel']
+    assert isinstance(reloaded, formats.Fp8Bank) and reloaded.laid is None
+    jax.tree.map(np.testing.assert_array_equal, reloaded, stack)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_laid_fp8_matrix_on_an_explicit_axis_is_recorded_where_its_restore_asks_for_it():
+    """A checkpoint's record of an FP8 release's matrix laid for an Explicit tensor axis's two devices lies
+    where a restore asks for it (`formats.record_of` of the matrix and of its template alike, `Fp8Bank.whole`,
+    row 21823: the save held its codes whole along the axis, the restore asked them split, and a local
+    restore's placement check refused it), and restores laid as the template lies."""
+    from jax.sharding import AxisType
+
+    from dew.nn.coded_rows import laid_fp8_shares
+
+    mesh = jax.make_mesh((2,), ('tensor',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    laid = laid_fp8_shares(_placed_fp8(_fp8(21823, 384, 256, 3), mesh, 'tensor'))
+    assert laid.laid == (2, 384)
+    template = jax.tree.map(
+        lambda plane: jax.ShapeDtypeStruct(plane.shape, plane.dtype, sharding=plane.sharding), laid)
+    record = formats.stored(laid)
+    asked = formats.record_of(template, jax.ShapeDtypeStruct(record.form.shape, np.uint8))
+    assert [plane.sharding for plane in (record.codes, record.scales)] == [
+        plane.sharding for plane in (asked.codes, asked.scales)]
+    restored = formats.restored(template, record)
+    assert isinstance(restored, formats.Fp8Bank) and restored.laid == laid.laid
+    jax.tree.map(np.testing.assert_array_equal, restored, laid)
 
 
 @pytest.mark.mesh(devices=2)

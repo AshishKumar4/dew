@@ -5,6 +5,7 @@ where JAX keeps its executables, under its size limit. A start that finds it adm
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import json
@@ -21,7 +22,7 @@ from dew._facts import Facts
 from dew._records import JSON
 from dew.nn.kernels import generation, refusals, restarts
 from dew.telemetry.instrumentation import compiled_memory
-from dew.training.ahead import AheadOfTime, AheadProgram, BuildTarget, Executable, filed
+from dew.training.ahead import AheadOfTime, AheadProgram, BuildTarget, Executable, filed, programs_need
 
 if TYPE_CHECKING:
     from jax.sharding import Mesh
@@ -98,7 +99,11 @@ def packaged(step: jax.stages.Compiled, companions: Mapping[str, jax.stages.Comp
 
     whole = program(step)
     beside = {role: program(companion) for role, companion in companions.items()}
-    built = BuildTarget.of(devices)
+    # What the step and its companions need of a device (`programs_need`), as a step compiled ahead states
+    # it, never this process's allocator limit: a peer's smaller pool admits a step that fits it (row 21836).
+    need = programs_need(generation.own_device(devices), [
+        (memory, 0, 0), *((compiled_memory(companion), 0, 0) for companion in companions.values())])
+    built = dataclasses.replace(BuildTarget.of(devices), memory=need)
     return AheadOfTime(
         built.generation, len(devices), {str(axis): int(size) for axis, size in mesh.shape.items()},
         whole.program, whole.executable, flops=None, argument_bytes=memory.argument,

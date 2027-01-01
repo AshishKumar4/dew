@@ -134,7 +134,7 @@ def relaid(window: Accumulation, sums: Variables, params: Variables, pending: Ac
     (`handed_in`), each matrix's sum added into a stack of none as a backward adds a matrix's own gradient
     beside its copy's (`with_partials`). Exact: the sums are the same, laid out otherwise, and every other
     leaf is as the window holds it."""
-    held, wanted = stacked_in(sums, params), handed_in(placement.compute)
+    held, wanted = stacked_in(sums, params), handed_in(placement.compute, placement.variables["params"])
     placed, laid = placement.variables["params"], placement.window
     paths = frozenset(() if wanted is None else wanted.paths)
 

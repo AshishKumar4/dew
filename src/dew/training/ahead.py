@@ -2331,7 +2331,7 @@ def started[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start: Start, pl
     from dew.training.narrow import handed_in, narrowing
 
     candidate, programs = planned.candidate, {}
-    handed = handed_in(candidate.shardings.compute)
+    handed = handed_in(candidate.shardings.compute, candidate.shardings.variables["params"])
     with compiled_together():
         if candidate.copies or handed is not None:
             variables = jax.tree.map(

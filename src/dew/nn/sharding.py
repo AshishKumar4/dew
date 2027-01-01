@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, overload
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 from flax import linen as nn, struct
 from flax.core import meta
@@ -814,17 +815,18 @@ def resharded_as(spec: jax.sharding.PartitionSpec | None, operands):
     """`operands` (a map's operand's leaves under one spec, `manual_map`'s and `dew.nn.moe`'s dispatch's),
     each placed at `spec`, its partitions padded to the operand's rank and its reductions kept: an Explicit
     placement resharded where its type places it otherwise, and an array its type places on no mesh (a
-    value the call closes over) placed there under a mesh in context with Explicit axes, whose map refuses
-    an operand off it. With no `spec`, each as it is."""
+    value the call closes over, a host array among them: an FP8 release's planes laid on the host, row
+    21822) placed there under a mesh in context with Explicit axes, whose map refuses an operand off it.
+    With no `spec`, each as it is."""
     def placed(x):
-        if spec is None or not isinstance(x, jax.Array):
+        if spec is None or not isinstance(x, (jax.Array, np.ndarray)):
             return x
-        held = explicit_placement(jax.typeof(x))
+        held = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
         wanted = spec.update(partitions=(*spec.partitions, *(None,) * (x.ndim - len(spec.partitions))))
         if held is None:
-            meshless = not jax.typeof(x).sharding.mesh.axis_names
+            meshless = not isinstance(x, jax.Array) or not jax.typeof(x).sharding.mesh.axis_names
             explicit = bool(jax.sharding.get_abstract_mesh().explicit_axes)
-            return jax.sharding.reshard(x, wanted) if meshless and explicit else x
+            return jax.sharding.reshard(jnp.asarray(x), wanted) if meshless and explicit else x
         given = held.spec.update(partitions=(*held.spec.partitions,
                                              *(None,) * (x.ndim - len(held.spec.partitions))))
         alike = (tuple(map(mesh_axes, given.partitions)) == tuple(map(mesh_axes, wanted.partitions))
@@ -1172,24 +1174,26 @@ class HandedLayout:
 
 
 def handed_layout(spec: jax.sharding.PartitionSpec, ndim: int,
-                  stacked: tuple[str, ...]) -> HandedLayout:
+                  stacked: tuple[str, ...], released: Collection[str] = ()) -> HandedLayout:
     """Derive the canonical aligned placement, stacked copy spec, split axes, and replica axes once."""
-    aligned = handed_aligned_spec(spec, stacked)
+    gathered = set(stacked) | set(released)
+    aligned = handed_aligned_spec(spec, gathered)
     assert aligned is not None
     splits = tuple((dim, tuple(mesh_axes(entry)))
                    for dim, entry in enumerate(spec_partitions(aligned, ndim)) if entry is not None)
-    handed_splits = tuple((dim, tuple(axis for axis in axes if axis in stacked)) for dim, axes in splits)
+    handed_splits = tuple((dim, tuple(axis for axis in axes if axis in gathered)) for dim, axes in splits)
     used = {axis for _, axes in splits for axis in axes}
     replicas = tuple(axis for axis in stacked if axis not in used)
-    return HandedLayout(aligned, handed_spec(spec, ndim, stacked), splits, handed_splits, replicas)
+    return HandedLayout(aligned, handed_spec(spec, ndim, stacked, released), splits, handed_splits, replicas)
 
 
 def handed_spec(spec: jax.sharding.PartitionSpec | None, ndim: int,
-                stacked: tuple[str, ...]) -> jax.sharding.PartitionSpec:
-    """Placement of a handed copy `[|stacked|, *leaf]` retaining every non-`stacked` axis (row 17651)."""
+                stacked: tuple[str, ...], released: Collection[str] = ()) -> jax.sharding.PartitionSpec:
+    """Placement of a handed copy `[|stacked|, *leaf]` retaining every non-`stacked`/`released` axis."""
     if spec is None:
         return jax.sharding.PartitionSpec(stacked)
-    kept = kept_axes(spec, lambda axis: axis not in set(stacked))
+    drop = set(stacked) | set(released)
+    kept = kept_axes(spec, lambda axis: axis not in drop)
     return jax.sharding.PartitionSpec(stacked, *spec_partitions(kept, ndim))
 
 

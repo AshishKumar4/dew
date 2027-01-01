@@ -34,6 +34,23 @@ PYTHON_RUN: dict[str, JSON] = {
 why its record cannot rebuild it (`Checkpoints.python_run`)."""
 
 
+class ForeignRun(FileExistsError):
+    """A run's own directory holding another run's record (`RUN_FILE`), made there since the run admitted it
+    (`identified`): a fault of the run's storage, past which the run writes nothing there, never clearing what
+    the other run wrote (`dew.checkpoints._room.recovered`; row 21728)."""
+
+
+HELD_RUN = "run_record"
+"""Where a local step's record holds the configured run's record as it saved it (`RUN_FILE`'s text), which a
+resume choosing that step reads in place of the persistent tier's (`dew.config.trainer.ResumeRead.of`; row
+21783: a resume from the local tier, the persistent one failing, read its record there)."""
+
+
+def held_record(checkpoints: Checkpoints) -> dict[str, JSON]:
+    """A local step's record of the configured run it saves (`HELD_RUN`), none of a run defined in Python."""
+    return {} if checkpoints._run_record is None else {HELD_RUN: record_text(checkpoints)}
+
+
 def run_record(checkpoints: Checkpoints) -> dict[str, JSON]:
     """The record the run `checkpoints` keep writes at its root (`RUN_FILE`): a configured run's own
     (`Checkpoints.hold_run`), else `PYTHON_RUN`, with why the run is not rebuildable
@@ -60,9 +77,12 @@ def identified(checkpoints: Checkpoints) -> None:
     held, path, text = checkpoints._run_record is not None, root / RUN_FILE, record_text(checkpoints)
     root.mkdir(parents=True, exist_ok=True)
     if held and not written_once(str(path), text) and (standing := path.read_text()) != text:
-        if standing != checkpoints._admitted:
-            raise FileExistsError(errno.EEXIST, f"{root} holds another run's record, which this run did not "
-                                                f"admit ({RUN_FILE})")
+        # The record the run admitted, or, a run started afresh, one no step stands beside (row 21726: the
+        # run read it outside every recovery as it started).
+        fresh = not checkpoints._admitted and checkpoints._newest(None, None) is None
+        if standing not in checkpoints._admitted and not fresh:
+            raise ForeignRun(errno.EEXIST, f"{root} holds another run's record, which this run did not admit "
+                                           f"({RUN_FILE})")
         write_atomically(path, text)
     elif not held:
         written_once(str(path), text)
