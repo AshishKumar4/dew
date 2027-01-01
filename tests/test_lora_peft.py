@@ -656,6 +656,32 @@ def _mixture(layers: int, experts: int, width: int, hidden: int):
     return model, variables, layouts
 
 
+def test_an_adapter_training_an_expert_whole_serves_quantized_as_its_merge_served_quantized():
+    """An adapter training one expert's gate whole over a mixture, quantized for serving (Qwix's PTQ): the
+    layer's gate bank, stored quantized, takes the trained expert quantized by the bank's own recipe where
+    the layer reads it, each expert's matrix by its own columns, so the adapter serves what its merge served
+    quantized serves (row 21803: the trained rows were set into the bank's annotation as into an array, which
+    refused)."""
+    from dew.quantization import Quantization, quantize_for_serving
+
+    model, variables, layouts = _mixture(1, 4, 64, 128)
+    adapter = LoRA(rank=2, modules=("lm_head",), trained=("experts.3.gate_proj",)).apply(
+        model, variables, key=0, layouts=layouts)
+    # The head's update none, so its quantized product is the merge's alike; the trained expert's moved.
+    trained = {**adapter.variables, "params": jax.tree_util.tree_map_with_path(
+        lambda path, leaf: jnp.zeros_like(leaf) if getattr(path[-1], "key", None) == "lora_B" else leaf,
+        _kept_moved(adapter.variables["params"]))}
+    tokens = jnp.asarray(np.random.default_rng(21803).integers(0, 64, (2, 6)), jnp.int32)
+    spec = Quantization(weight_only=True)
+    served = {"adapted": quantize_for_serving(adapter.model, trained, spec, tokens),
+              "merged": quantize_for_serving(model, adapter.merge(trained), spec, tokens),
+              "base": quantize_for_serving(model, variables, spec, tokens)}
+    logits = {name: np.asarray(jnp.asarray(made.apply(tree, tokens), jnp.float32))
+              for name, (made, tree) in served.items()}
+    np.testing.assert_array_equal(logits["adapted"], logits["merged"])
+    assert np.abs(logits["adapted"] - logits["base"]).max() > 0
+
+
 @attending("reference")
 @pytest.mark.parametrize("case", ["dropout", "current", "delayed"])
 def test_a_trained_expert_trains_as_a_bank_holding_it_does(case):

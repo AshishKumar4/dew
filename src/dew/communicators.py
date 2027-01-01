@@ -51,6 +51,7 @@ from dew import _pool, _xla_flags
 from dew._builds import dew_cache_dir
 from dew._cache import keep, kept_beside, read_kept
 from dew._code import code_digest
+from dew._coordination import agreed_values
 from dew._devices import (
     backend_open,
     cuda_driver_version,
@@ -598,6 +599,10 @@ def sized_pool(*, measure: Callable[[], Needs | None] = needs_of,
     if needs is None and processes == 1:
         return None
     memory = memories()
+    # A host whose driver answers no GPU's memory (`gpu_memory` None for each) sizes no pool, whatever its
+    # communicators need: its share is read of its GPUs' free bytes (row 21825).
+    if not memory:
+        return None
     if needs is None:
         if len(memory) != 1:
             return None
@@ -633,20 +638,39 @@ def held() -> Sizing | None:
 
 
 def joined(barrier: Callable[[], None]) -> None:
-    """Meet the pool's other processes: a sized process (`held`) by the process group's first collective on
-    CUDA's devices (`_across_processes`), whose communicators it measures, allocator growth excluded, and
-    holds; another by `barrier`, which JAX's default backend runs."""
-    sizing = _HELD
-    if sizing is None:
+    """Meet the pool's other processes on the backend every process names for it (`_join_backend`), agreed
+    on the coordination service before any enters a collective (row 21790): CUDA's, where each opened XLA's
+    CUDA client, by the process group's first collective on CUDA's devices (`_across_processes`), whose
+    communicators a sized process (`held`) measures, allocator growth excluded, and holds; another that every
+    process names, by `barrier` there (the default backend's, whose first collective, Gloo's on a CPU,
+    rendezvouses while the processes are together); none common to them all, by the agreement's own round,
+    which met them, and no device collective, which no backend runs across them. A process's own sizing,
+    which another may lack (a platform allocator, a GPU whose memory is unread), decides its accounting
+    alone, never the route."""
+    _, backends = agreed_values("the pool's join", _join_backend, str)
+    if len(set(backends)) > 1:
+        return
+    if backends[0] != "cuda":
         barrier()
         return
     # CUDA's devices, ordered by rank, the ones NCCL's groups join, whatever backend JAX opens first (a CPU
     # selected first runs `barrier` there and makes no communicator of them; row 21767).
     devices = jax.devices("cuda")
     local = [device for device in devices if device.process_index == jax.process_index()]
-    before = _free(local)
+    sizing, before = _HELD, _free(local)
     _across_processes(devices)
-    hold(_RESIDENT.joined(sizing, _assignment(devices), jax.process_count(), before, _free(local)))
+    if sizing is not None:
+        hold(_RESIDENT.joined(sizing, _assignment(devices), jax.process_count(), before, _free(local)))
+
+
+def _join_backend() -> str:
+    """The backend this process meets its pool on (`joined`), of the clients it opened, as a pool joins
+    after its process opens them: CUDA's where XLA's CUDA client is among them, whatever it opened first, else
+    its default, which `barrier` runs on. Never `opens_xla_gpu`'s prediction, which a CPU host's CUDA plugin
+    meets with no device to open (`jax_platforms` unset: JAX opens the CPU alone)."""
+    from jax.extend.backend import backends
+
+    return "cuda" if "cuda" in backends() else jax.default_backend()
 
 
 def _across_processes(devices: Sequence) -> None:

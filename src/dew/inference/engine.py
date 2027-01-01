@@ -62,7 +62,7 @@ from dew.distributed.regions import (
 )
 from dew.mesh import whole_along
 from dew.nn.backbones.layer_names import Stacked, StoredRow
-from dew.nn.coded_rows import laid_fp8_shares, whole_fp8_shares
+from dew.nn.coded_rows import fp8_laid_like, fp8_reloaded, whole_fp8_shares
 from dew.nn.host_memory import empty_for
 from dew.nn.projections import Members
 from dew.nn.sharding import drop_leading, leading_row, parameter_path, spec_partitions
@@ -128,15 +128,18 @@ def checked(variables: Variables, served: Variables, tables: HeldRows = NO_TABLE
     is handed in (its own, or a trainer's placement's padding of them, whose rows past its own are zeros),
     and a dtype it casts to (a float to a float). A leaf placed as it is cast is written once (`reloaded`),
     no cast of it formed first, a table padded or cut to the served rows as it is placed. An FP8 release's
-    matrix laid for its devices on either side is checked as it lies whole (`whole_fp8_shares`)."""
-    variables, served = whole_fp8_shares(variables), whole_fp8_shares(served, shapes=True)
-    if jax.tree.structure(_thawed(variables)) != jax.tree.structure(_thawed(served)):
+    matrix laid for its devices on either side is checked by the shapes it has as it lies whole, read off its
+    statics, no plane of it moved or traced before every process agrees on the reload (`admitted`, row
+    21774), however its planes are held (a run's row read only as it is read, row 21773)."""
+    whole = whole_fp8_shares(variables, shapes=True)
+    served = whole_fp8_shares(served, shapes=True)
+    if jax.tree.structure(_thawed(whole)) != jax.tree.structure(_thawed(served)):
         raise ValueError("reloaded variables must have the served tree's nodes, their static fields (a "
                          "packed matrix's form) among them")
-    for new, (path, old) in zip(jax.tree.leaves(variables), jax.tree_util.tree_flatten_with_path(served)[0],
-                                strict=True):
+    for new, shaped, (path, old) in zip(jax.tree.leaves(variables), jax.tree.leaves(whole),
+                                        jax.tree_util.tree_flatten_with_path(served)[0], strict=True):
         names = tuple(parameter_path(path))
-        own = tables.own_shape(names, np.shape(new))
+        own = tables.own_shape(names, np.shape(shaped))
         for kind in _dtypes(new):
             if own != tables.own_shape(names, old.shape) or (kind != old.dtype and not (
                     jnp.issubdtype(kind, jnp.floating) and jnp.issubdtype(old.dtype, jnp.floating))):
@@ -228,12 +231,14 @@ def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Va
     """`variables` (`checked`), once each host table among them handed at rows past its own (a placement's
     padding of them, the served one's among them) is found to hold zeros there (`held_past`), else refused
     (row 19596: one handed at the served rows went unread): read where they lie, each process its own shards,
-    so its server calls it where its processes agree (`admitted`)."""
+    so its server calls it where its processes agree (`admitted`). An FP8 release's matrix laid on either
+    side is compared by its shapes as it lies whole (`checked`)."""
     whole = whole_fp8_shares(served, shapes=True)
-    for new, (path, old) in zip(jax.tree.leaves(variables), jax.tree_util.tree_flatten_with_path(whole)[0],
-                                strict=True):
+    for new, shaped, (path, old) in zip(jax.tree.leaves(variables),
+                                        jax.tree.leaves(whole_fp8_shares(variables, shapes=True)),
+                                        jax.tree_util.tree_flatten_with_path(whole)[0], strict=True):
         own = tables.own_shape(tuple(parameter_path(path)), old.shape)
-        if np.shape(new) == own:
+        if np.shape(shaped) == own:
             continue
         # Each bank once, however many of its rows are read.
         lying = {}
@@ -540,9 +545,12 @@ def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
     written, once. A bank can be shared across rows only where every participant sees the same
     bank at those positions. Exchange the indices once in packed order: an alias specific to one
     rank cannot change how many exchanges it enters, or prevent sharing in other banks. An FP8 release's
-    matrix the served tree holds laid for its devices is placed whole and laid again (`laid_fp8_shares`)."""
-    leaves, structure = jax.tree.flatten(whole_fp8_shares(served, shapes=True))
-    incoming_leaves = jax.tree.leaves(whole_fp8_shares(incoming))
+    matrix laid alike on both sides is placed plane for plane as it lies, and any other whole, then laid as
+    the served one lies (`coded_rows.fp8_reloaded`, `fp8_laid_like`), so every program compiled over the
+    served tree reads the reloaded one (row 21771)."""
+    incoming, targets = fp8_reloaded(incoming, served)
+    leaves, structure = jax.tree.flatten(targets)
+    incoming_leaves = jax.tree.leaves(incoming)
     banks = spread = None
     if pooled:
         seen: dict[int, int] = {}
@@ -566,8 +574,8 @@ def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
             banks = zip(*identities, strict=True)
             spread = map(any, zip(*decisions, strict=True))
     reload = _Reload(pooled, banks, spread)
-    return laid_fp8_shares(structure.unflatten([_placed(new, old, borrowed, reload=reload) for new, old in
-                                                zip(incoming_leaves, leaves, strict=True)]))
+    return fp8_laid_like(structure.unflatten([_placed(new, old, borrowed, reload=reload) for new, old in
+                                              zip(incoming_leaves, leaves, strict=True)]), served)
 
 
 TURN = 1e-5

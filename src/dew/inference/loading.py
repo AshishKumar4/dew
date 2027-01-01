@@ -180,6 +180,7 @@ def _from_source(source: str, *, mesh: MeshSpec | Mesh | None, layout: Layout | 
                  revision: str | None, options: SourceOptions, precision: Numerics | str | None) -> SavedTask:
     from dew.distributed.placement import MeshSpec as DefaultMesh
     from dew.interop import Pretrained, PretrainedPipeline
+    from dew.nn.coded_rows import laid_fp8_shares
     from dew.nn.projections import packed_owned, staged_owned
 
     storage = "auto" if param_dtype is None else param_dtype
@@ -195,13 +196,14 @@ def _from_source(source: str, *, mesh: MeshSpec | Mesh | None, layout: Layout | 
               Pretrained.load(source, revision=revision, dtype=dtype, param_dtype=storage, mesh=placement,
                               layout=layout, **options.keywords()))
     if not isinstance(loaded, PretrainedPipeline):
-        # The task owns the weights it loaded: their projections pack once, where they were placed, and
-        # their runs stack as its decode's scan reads them (`staged_owned`).
+        # The task owns the weights it loaded: their projections pack once, where they were placed, their
+        # runs stack as its decode's scan reads them (`staged_owned`), and each FP8 release's matrix split
+        # inside its steps lies laid for its devices, the one copy it holds (`laid_fp8_shares`, row 21779).
         # (Public bundle.pipeline borrows weights; packing here may relinquish the unpacked device
         # buffers without invalidating a caller's tree.)
         with pinned_kernels(loaded.kernels):
-            loaded = replace(loaded, variables=staged_owned(
-                loaded.model, packed_owned(loaded.model, loaded.variables)))
+            loaded = replace(loaded, variables=laid_fp8_shares(staged_owned(
+                loaded.model, packed_owned(loaded.model, loaded.variables))))
     return loaded.pipeline()
 
 

@@ -1321,7 +1321,7 @@ class ExpertLinear(nn.Module):
 
     def served(self, kernel: jax.Array, how) -> quantization.Annotated:
         """Its `kernel` stored quantized by `how`, here where it is declared (`expert_rules.served_bank`)."""
-        return quantization.stored_quantized('kernel', kernel, how)
+        return quantization.stored_quantized(self, 'kernel', kernel, how)
 
     def stacked(self) -> _ExpertKernel | Layered:
         """The bank (`kept_slices.StackedLeaf`)."""

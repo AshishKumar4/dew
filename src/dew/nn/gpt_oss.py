@@ -155,7 +155,7 @@ class GptOssExperts(nn.Module):
             raise ValueError(f"routing {indices.shape} does not describe weights {weights.shape}")
         # Each bank as the serving rule over its products stores it, as `ExpertMLP`'s are where its dispatch
         # reads them (`expert_rules.served_bank`, `kept_slices.BankReads`, row 21493).
-        gate_up, down = (served_bank(bank, functools.partial(quantization.stored_quantized, name))
+        gate_up, down = (served_bank(bank, functools.partial(quantization.stored_quantized, self, name))
                          for name, bank in (("gate_up_proj", gate_up), ("down_proj", down)))
         parameters = (gate_up, gate_bias, down, down_bias)
         # Each unpacked bank's amax history under a delayed-scaling NVFP4 recipe that takes the experts

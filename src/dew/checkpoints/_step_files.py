@@ -92,7 +92,7 @@ def stored_memory_timing(step_directory: str, run_directory: str) -> str:
     collection it records (`frozen_entries`, in the store of `run_directory`, the run's persistent one, which
     a local copy's frozen collections lie in too) bears a name an earlier Dew gave a writer's tables
     (`legacy_named`), else 'reader'. What a record written before the timing was recorded reads its memory's
-    timing by (`dew.inference.tasks.with_record_memory_timing`, `Checkpoints.memory_timing`); read off the
+    timing by (`dew._records.with_record_memory_timing`, `Checkpoints.memory_timing`); read off the
     files alone, no array or device touched."""
     from dew.nn.pass_rules import MEMORY, legacy_named
 

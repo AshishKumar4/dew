@@ -182,6 +182,79 @@ def _drawn(layer, call):
                         nn.unbox(layer.init(jax.random.key(0), *call)))
 
 
+class _Twice(nn.Module):
+    """One bound mixture called on its own output: two routed passes over one layer's banks."""
+
+    @nn.compact
+    def __call__(self, x, weights, ids):
+        experts = _layer(name="experts")
+        return experts(experts(x, weights, ids), weights, ids)
+
+
+def test_a_mixture_called_twice_is_served_by_the_banks_its_first_call_stored():
+    """A model calling one bound mixture twice, quantized for serving: its first call stores each bank
+    quantized and its second reads the one stored, serving what the mixture served alone computes twice (row
+    21805: the second call stored its setup's float bank again over the annotation, which Qwix refused)."""
+    from dew.quantization import Annotated, quantize_for_serving
+
+    spec, call = Quantization(weight_only=True), _call()
+    params = _drawn(_Twice(), call)
+    model, stored = quantize_for_serving(_Twice(), params, spec, *call)
+    assert all(isinstance(stored["params"]["experts"][name]["kernel"], Annotated)
+               for name in ("gate_proj", "up_proj", "down_proj"))
+    alone, kept = quantize_for_serving(_layer(), {"params": params["params"]["experts"]}, spec, *call)
+    np.testing.assert_array_equal(model.apply(stored, *call),
+                                  alone.apply(kept, alone.apply(kept, *call), *call[1:]))
+
+
+@pytest.mark.parametrize("spec", [Quantization(patterns=("layers_[0-9]+/mlp/experts",)),
+                                  Quantization(weight_only=True, patterns=("layers_[0-9]+/mlp/experts",))],
+                         ids=["int8", "weights alone"])
+def test_a_scanned_run_of_layers_serves_the_rule_that_names_each_of_its_layers(spec):
+    """A stack of like mixtures quantized for serving under a rule naming its layers by index: its scanned run
+    of them (`layers_0_1`) reads the rule of the layers it holds, as the model stores them, its rows'
+    rounding too, and serves what the stack run a layer at a time serves (row 21804: the run's own path
+    matched no rule, and a float product read the banks stored quantized)."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.quantization import Annotated, quantize_for_serving
+
+    model = CausalTransformer(vocab_size=64, emb_features=64, num_layers=2, num_heads=4, mlp_features=128,
+                              max_seq_len=64, dtype=jnp.bfloat16, tie_embeddings=False,
+                              mixture=Mixture(experts=EXPERTS, top_k=2))
+    tokens = jnp.asarray(np.random.default_rng(21804).integers(0, 64, (2, 8)), jnp.int32)
+    variables = nn.unbox(model.init(jax.random.key(0), tokens))
+    served, stored = quantize_for_serving(model, variables, spec, tokens)
+    assert all(isinstance(stored["params"][f"layers_{layer}"]["mlp"]["experts"][name]["kernel"], Annotated)
+               for layer in range(2) for name in ("gate_proj", "up_proj", "down_proj"))
+    logits = {}
+    for scan in ("plain", "scanned"):
+        with generation.chosen(layer_scan=scan):
+            logits[scan] = np.asarray(jnp.asarray(served.apply(stored, tokens), jnp.float32))
+    np.testing.assert_array_equal(logits["scanned"], logits["plain"])
+
+
+def test_a_bfloat16_mixture_quantized_for_serving_routes_its_tokens_in_float():
+    """A mixture of bfloat16 weights, as a release's are, quantized for serving under a rule over every
+    product: its router's logits, whose top-k a rounded product reorders, stay in float, its kernel stored as
+    it was beside its experts' banks stored quantized, and the model serves (row 21810: its router's kernel
+    was stored quantized, whose read refused it, and no server of the model started)."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.quantization import Annotated, quantize_for_serving
+
+    model = CausalTransformer(vocab_size=64, emb_features=64, num_layers=1, num_heads=4, mlp_features=128,
+                              max_seq_len=64, dtype=jnp.bfloat16, mixture=Mixture(experts=EXPERTS, top_k=2))
+    tokens = jnp.asarray(np.random.default_rng(21810).integers(0, 64, (2, 8)), jnp.int32)
+    drawn = nn.unbox(model.init(jax.random.key(0), tokens))
+    variables = {**drawn, "params": jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), drawn["params"])}
+    served, stored = quantize_for_serving(model, variables, Quantization(weight_only=True), tokens)
+    mixture, drawn_mixture = (tree["params"]["layers_0"]["mlp"] for tree in (stored, variables))
+    np.testing.assert_array_equal(mixture["gate"]["kernel"], drawn_mixture["gate"]["kernel"])
+    assert isinstance(mixture["experts"]["gate_proj"]["kernel"], Annotated)
+    assert np.isfinite(np.asarray(jnp.asarray(served.apply(stored, tokens), jnp.float32))).all()
+
+
 def test_a_mixture_trained_quantized_launches_no_plain_product_of_its_experts():
     """On an H100 a mixture's experts under a rule over them are Qwix's int8 products, never the template's
     launch of the float ones, and with the experts left out of the patterns the launches of the unquantized

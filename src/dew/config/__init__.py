@@ -456,11 +456,9 @@ def _memory_timed(saved: JSON, timing: Callable[[], str | None] | None) -> Mappi
     """`saved`, a saved run's record as its file holds it, each residual read of memory lanes in it stating
     no timing (a record written before row 17554 recorded it) stating the one `timing` reads off its
     checkpoint, asked only where one is needed, where it gives one
-    (`dew.inference.tasks.with_record_memory_timing`); else as it is."""
-    from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
-
-    if timing is not None and record_needs_memory_timing(saved) and (read := timing()) is not None:
-        saved = with_record_memory_timing(saved, read)
+    (`dew._records.with_record_memory_timing`); else as it is."""
+    if timing is not None and _records.record_needs_memory_timing(saved) and (read := timing()) is not None:
+        saved = _records.with_record_memory_timing(saved, read)
     return _records.record(saved, "saved run")
 
 
@@ -1211,8 +1209,6 @@ class RunConfig:
         """Read the run a directory's `run.json` records, or the file itself,
         as the class it names, which must be this one or derive from it.
         `trust` names the packages outside Dew the record may import."""
-        from dew.inference.tasks import record_needs_memory_timing
-
         path = epath.Path(directory)
         named_file = str(directory).endswith(".json")
         # The steps beside its record say the timing its memory ran at where it states none (row 17554): a
@@ -1225,7 +1221,7 @@ class RunConfig:
         # A timing no committed step said, which its resume reads off the step it selects (`_timed_as`).
         held = _records.json_value({name: value for name, value in fields.items() if name not in CHAINS},
                                    "saved run")
-        return dataclasses.replace(run, _untimed=held) if record_needs_memory_timing(held) else run
+        return dataclasses.replace(run, _untimed=held) if _records.record_needs_memory_timing(held) else run
 
     def found(self, directory: str) -> Self:
         """This run as `dew train` finds its record in `directory`: where that holds a step the run saved and
@@ -1346,12 +1342,11 @@ class RunConfig:
         resume selected stored its tables at, on whichever tier (`ResumeRead.memory_timing`, row 17554),
         whatever else of the field an override changed (`_rebased`); a timing it states otherwise kept, as a
         run built stating its own is."""
-        from dew.inference.tasks import with_record_memory_timing
-
         if self._untimed is None or (timing := read.memory_timing()) is None:
             return self
+        timed_record = _records.with_record_memory_timing(self._untimed, timing)
         untimed, timed = (type(self)._from_saved(_records.record(fields, "saved run"))
-                          for fields in (self._untimed, with_record_memory_timing(self._untimed, timing)))
+                          for fields in (self._untimed, timed_record))
         return dataclasses.replace(_rebased(self, untimed, timed), _untimed=None)
 
     def _defaulted_as(self, recorded: Self) -> Self:
