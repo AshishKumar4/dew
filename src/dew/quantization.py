@@ -61,7 +61,7 @@ import inspect
 import itertools
 import math
 import re
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
@@ -548,11 +548,29 @@ def stored_paths(path: str) -> tuple[str, ...]:
     return tuple("/".join(parts) for parts in itertools.product(*choices))
 
 
+_APPLIED_AT: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("dew_rules_applied_at",
+                                                                             default=())
+
+
+@contextlib.contextmanager
+def applied_at(path: Sequence[str]) -> Iterator[None]:
+    """Within the block, a module applied afresh (its own root: a layer's shape probe,
+    `CausalTransformer.residual_dtype`) reads each rule beneath `path`, the scope its model holds it at, as
+    its products there do (`stored_rule`): from its own root a rule naming the layer matched nothing."""
+    token = _APPLIED_AT.set(tuple(path))
+    try:
+        yield
+    finally:
+        _APPLIED_AT.reset(token)
+
+
 def stored_rule(index: Callable[[str], int | None], path: str) -> int | None:
-    """The rule `index` gives the module at `path` as the model stores it (`stored_paths`): a scanned run's
-    its layers' one rule, which their initialization quantized them by (row 21804: a rule naming layers by
-    index matched none of a run's, whose products then took none, a float product reading the banks stored
-    quantized); a run whose layers read different rules is refused, one program running them all."""
+    """The rule `index` gives the module at `path` as the model stores it (`stored_paths`, beneath the scope a
+    module applied afresh is held at, `applied_at`): a scanned run's its layers' one rule, which their
+    initialization quantized them by (row 21804: a rule naming layers by index matched none of a run's, whose
+    products then took none, a float product reading the banks stored quantized); a run whose layers read
+    different rules is refused, one program running them all."""
+    path = "/".join((*_APPLIED_AT.get(), *([path] if path else [])))
     found = {index(each) for each in stored_paths(path)}
     if len(found) > 1:
         raise ValueError(f"the layers of the scanned run at {path} read different quantization rules "
@@ -589,6 +607,11 @@ def quantized_like(values: jax.Array, stored: Annotated) -> Annotated:
     # The annotation's one array node: its leaves in the order its array's are.
     leaves = zip(jax.tree.leaves(coded), jax.tree.leaves(stored), strict=True)
     return jax.tree.unflatten(jax.tree.structure(stored), [new.astype(old.dtype) for new, old in leaves])
+
+
+def dequantized(stored: Annotated) -> jax.Array:
+    """`stored`'s values, each code times its scale in the dtype it was quantized from (its scales')."""
+    return _qwix().dequantize(stored.array)
 
 
 def holds_quantized(params: Mapping) -> bool:
