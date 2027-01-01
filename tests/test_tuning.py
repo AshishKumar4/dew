@@ -54,6 +54,12 @@ def taken(rows: int) -> dict[str, list]:
     return {type(each.op).__name__: list(dataclasses.astuple(each.config)) for each in traced(rows)}
 
 
+def configs(rows: int, kind: type[tuning.KernelOp]) -> dict[tuple, Hashable]:
+    """The config each launch of `kind` takes at `rows` tokens, by its op and key, as a pin of it alone names
+    it."""
+    return {(each.keyed.op, each.keyed.key): each.config for each in traced(rows) if type(each.op) is kind}
+
+
 def relief(launch: tuning.Observed) -> tuple[Hashable, ...]:
     """The config `launch` takes, then each its relief steps it to (`Relieved.relief`), each one it takes as
     a pin; the config alone where its op states no relief."""
@@ -71,7 +77,8 @@ class _Other:
 def test_a_steps_launches_take_pins_and_heuristics():
     """A gated delta rule step's launches are recorded as it traces (`generation.seen`), each keyed at its
     operands' shapes. Each takes its heuristic; refused there, the next config its relief steps to, and
-    refused at each, its last, kept; and a pinned config of its type (another type raises, naming why)."""
+    refused at each, its last, kept; and a pinned config of its type (another type raises, naming why), the
+    one pinned at its own key before its kind's."""
     found, again = traced(64), traced(64)
     assert found and [each.keyed.key for each in found] == [
         each.keyed.key for each in again]
@@ -97,6 +104,15 @@ def test_a_steps_launches_take_pins_and_heuristics():
     with tuning.pinned({kind: _Other(1)}), pytest.raises(tuning.Unpinnable) as refused:
         taken(64)
     assert (refused.value.kernel, refused.value.config) == (kind.__name__, _Other(1))
+    # A launch pinned by its key takes its pin at its own operands alone, before its kind's.
+    own, derived = (spaced.keyed.op, spaced.keyed.key), relief(spaced)[0]
+    near, far = configs(64, kind), configs(128, kind)
+    assert own in near and far and own not in far and derived != pin
+    with tuning.pinned({own: pin}):
+        assert configs(64, kind) == {**near, own: pin} and configs(128, kind) == far
+        with tuning.pinned({kind: derived}):
+            assert configs(64, kind) == {**dict.fromkeys(near, derived), own: pin}
+            assert configs(128, kind) == dict.fromkeys(far, derived)
 
 
 def test_a_held_spans_replay_records_its_first_launches_again():

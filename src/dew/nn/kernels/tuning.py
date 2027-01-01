@@ -198,7 +198,7 @@ class KernelOp[C: Hashable]:
         keyed = self.keyed(ba) if config is None and collected is not None else None
         capture = None
         if config is None:
-            config = self.pinned()
+            config = self.pinned(ba)
             if config is None:
                 config, capture = self._certified(ba)
         else:
@@ -273,9 +273,14 @@ class KernelOp[C: Hashable]:
         The settle can ask after the trace that supplied the operands has ended."""
         return False
 
-    def pinned(self) -> Hashable | None:
-        """The pin a block holds for this launch's kind (`pinned`), None where none is held."""
-        config = dict(_cache.KERNEL_PINS.value).get(type(self))
+    def pinned(self, ba: BoundArguments) -> Hashable | None:
+        """The pin a block holds for the launch of `ba` (`pinned`): its own, else its kind's; None where none
+        is held. The launch is keyed, its hooks traced, only where some launch is pinned alone."""
+        pins = dict(_cache.KERNEL_PINS.value)
+        config = pins.get(type(self))
+        if any(isinstance(named, tuple) for named in pins):
+            keyed = self.keyed(ba)
+            config = pins.get((keyed.op, keyed.key), config)
         return None if config is None else self._checked(config)
 
     def _checked(self, config: Hashable) -> Hashable:
@@ -575,11 +580,21 @@ def shaped(ba: BoundArguments) -> BoundArguments:
 
 
 @contextlib.contextmanager
-def pinned(configs: Mapping[type[KernelOp], Hashable]) -> Iterator[None]:
+def pinned(configs: Mapping[type[KernelOp] | tuple[KernelOp, Hashable], Hashable]) -> Iterator[None]:
     """Each launch of a kernel `configs` names, traced within, takes that config, its heuristic set aside: for
-    the float64 gate at a config of its relief's and a lab timing one. An enclosing block's pins of other
-    kinds hold within it too, a kind it pins again taking its own."""
+    the float64 gate at a config of its relief's and a lab timing one. A launch named by its key (`(op, key)`,
+    its `KernelOp.keyed` arguments' op and `key`) is pinned alone, before any pin of its kind, so two shapes of
+    one kind may take two configs. An enclosing block's pins of other kinds hold within it too, a kind it pins
+    again taking its own."""
     held = {**dict(_cache.KERNEL_PINS.value), **configs}
     # In one order whatever order `configs` names them, so equal pins are one trace context.
-    with _cache.KERNEL_PINS(tuple(sorted(held.items(), key=lambda pin: class_name(pin[0])))):
+    with _cache.KERNEL_PINS(tuple(sorted(held.items(), key=lambda pin: _pin_name(pin[0])))):
         yield
+
+
+def _pin_name(named: type[KernelOp] | tuple[KernelOp, Hashable]) -> str:
+    """What orders a pin: its kind's name, a launch's op and key beside it where it pins one alone."""
+    if isinstance(named, tuple):
+        op, key = named
+        return f"{class_name(type(op))} {op!r} at {key!r}"
+    return class_name(named)
