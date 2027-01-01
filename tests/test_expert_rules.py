@@ -76,6 +76,92 @@ def test_an_expert_a_rule_quantizes_computes_as_a_dense_of_its_rows_and_matrix(s
     assert not grouped[0][start:].any() and not grouped[2][start:].any() and not grouped[1][1].any()
 
 
+@pytest.mark.parametrize("spec", [Quantization(), Quantization(dtype="fp8"), Quantization(weight_only=True),
+                                  Quantization(tile_size=16)], ids=["int8", "fp8", "weights alone", "tiled"])
+def test_an_expert_quantized_for_serving_computes_as_a_dense_of_its_rows_and_matrix_served(spec):
+    """Served (`quantize_for_serving`), the experts' matrices are stored quantized, as a Linear's kernel is,
+    and each expert's rows multiply its matrix as a Dense of that matrix served under the same spec computes
+    them, each expert's scales its own whatever magnitude another's matrix and rows have; rows past every
+    expert's give nothing (row 21493: the experts stayed in float)."""
+    from dew.quantization import quantize_for_serving
+
+    rng = np.random.default_rng(21493)
+    magnitudes = np.repeat([1.0, 1.0, 16.0, 0.125], SIZES)[:, None]
+    rows = np.concatenate([rng.standard_normal((sum(SIZES), 64)) * magnitudes, rng.standard_normal((8, 64))])
+    x, kernels = jnp.asarray(rows, jnp.bfloat16), jnp.asarray(
+        rng.standard_normal((4, 64, 32)) * np.array([0.125, 1, 1, 16])[:, None, None], jnp.float32)
+    model, stored = quantize_for_serving(_Grouped(), {"params": {"kernel": kernels}}, spec, x)
+    held = jax.tree.leaves(stored["params"]["kernel"])
+    assert any(jnp.dtype(leaf.dtype) == jnp.dtype(jnp.int8 if spec.dtype == "int8" else jnp.float8_e4m3fn)
+               for leaf in held), held
+    grouped = np.asarray(jnp.asarray(model.apply(stored, x), jnp.float32))
+    plain = np.asarray(jnp.asarray(_Grouped().apply({"params": {"kernel": kernels}}, x), jnp.float32))
+    alone = Dense(32, use_bias=False, dtype=jnp.bfloat16)
+    start = 0
+    for expert, size in enumerate(SIZES):
+        own = slice(start, start := start + size)
+        if not size:
+            continue
+        served, kept = quantize_for_serving(alone, {"params": {"kernel": kernels[expert]}}, spec, x[own])
+        expected = np.asarray(jnp.asarray(served.apply(kept, x[own]), jnp.float32))
+        scale = float(np.max(np.abs(expected)))
+        # Within a bf16 rounding of the Dense's: the scales multiply in another order before it.
+        assert_rows_near(grouped[own] / scale, expected / scale, f"expert {expert}'s output", scaled=2.0**-7)
+        assert np.abs(grouped[own] - plain[own]).max() > 0, expert
+    assert not grouped[start:].any()
+
+
+@pytest.mark.parametrize("spec", [Quantization(), Quantization(weight_only=True)],
+                         ids=["int8", "weights alone"])
+@pytest.mark.parametrize("kind", ["mixture", "gpt-oss"])
+def test_a_mixture_quantized_for_serving_holds_its_banks_quantized_and_serves_them(kind, spec):
+    """A mixture served (`quantize_for_serving`: `ExpertMLP`'s banks, each a module of its own, and
+    GPT-OSS's, its own parameters) holds each expert bank stored quantized, as the rule over its grouped
+    products stores it where the layer reads it (`expert_rules.served_bank`, row 21493: they stayed in
+    float), and serves what the mixture over those banks dequantized computes, its rows rounded where the
+    rule rounds them; one whose patterns leave its experts holds them in float."""
+    import qwix
+
+    from dew.nn.gpt_oss import GptOssExperts
+    from dew.quantization import Annotated, quantize_for_serving
+
+    if kind == "mixture":
+        layer, call, names = _layer(), _call(), ("gate_proj", "up_proj", "down_proj")
+    else:
+        layer, names = GptOssExperts(64, 64, EXPERTS, dtype=jnp.bfloat16), ("gate_up_proj", "down_proj")
+        call = (jnp.asarray(np.random.default_rng(4).standard_normal((16, 64)), jnp.bfloat16),
+                jnp.full((16, 2), 0.5, jnp.float32),
+                jnp.asarray(np.random.default_rng(5).integers(0, EXPERTS, (16, 2)), jnp.int32))
+    params = _drawn(layer, call)
+
+    def bank(tree, name):
+        return tree["params"][name]["kernel"] if kind == "mixture" else tree["params"][name]
+
+    def with_banks(banks: dict) -> dict:
+        held = {**params["params"]}
+        for name, value in banks.items():
+            held[name] = {**held[name], "kernel": value} if kind == "mixture" else value
+        return {**params, "params": held}
+
+    model, stored = quantize_for_serving(layer, params, spec, *call)
+    assert all(isinstance(bank(stored, name), Annotated)
+               and jnp.dtype(bank(stored, name).array.qvalue.dtype) == jnp.int8 for name in names)
+    served = np.asarray(jnp.asarray(model.apply(stored, *call), jnp.float32))
+    plain = np.asarray(jnp.asarray(layer.apply(params, *call), jnp.float32))
+    # Each bank's values as the served mixture reads them: its scales in the compute dtype, as a served
+    # Linear's kernel's are.
+    dequantized = with_banks({name: qwix.dequantize(bank(stored, name).array.astype(jnp.bfloat16))
+                              for name in names})
+    decoded = np.asarray(jnp.asarray(layer.apply(dequantized, *call), jnp.float32))
+    scale = float(np.max(np.abs(plain)))
+    assert np.abs(served - plain).max() > 0
+    # Weights alone: the banks' values; else their rows rounded too, within int8's rounding of them.
+    assert_rows_near(served / scale, decoded / scale, f"{kind} served",
+                     scaled=2.0**-7 if spec.weight_only else 2.0**-4)
+    _, kept = quantize_for_serving(layer, params, Quantization(patterns=("another",)), *call)
+    assert all(isinstance(bank(kept, name), jax.Array) for name in names)
+
+
 WIDTH, EXPERTS = 512, 4
 
 

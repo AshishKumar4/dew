@@ -260,8 +260,9 @@ def test_a_step_compiled_ahead_on_a_cpu_host_states_the_flags_its_gpu_run_holds(
     from types import SimpleNamespace
 
     from dew._devices import cuda_plugin
+    from dew._xla_flags import computation_flags
     from dew.nn.kernels.generation import built_target
-    from dew.training.ahead import BuildTarget, computation_flags
+    from dew.training.ahead import BuildTarget
 
     py_paths = [str(ROOT / "src")]
     if not cuda_plugin():
@@ -338,3 +339,30 @@ def test_a_list_flags_occurrences_hold_only_where_the_process_applied_them_in_tu
     ran = subprocess.run([sys.executable, "-c", ORDERED], env=env, capture_output=True, text=True, check=True,
                          timeout=120)
     assert ran.stdout.split() == ["False", "True"], ran.stderr
+
+
+SIZED = """
+import json
+from dew import communicators
+one = {0: (80 << 30, 80 << 30)}
+sized = communicators.sized_pool(measure=lambda: None, memories=lambda: one, opened=False, processes=2)
+print(json.dumps(sized is not None))
+"""
+
+
+@pytest.mark.parametrize(("platforms", "sized"), [("cpu", False), ("rime_cuda", False), ("cuda", True)])
+def test_a_pool_is_sized_for_nccl_where_its_process_opens_xla_cuda_alone(platforms, sized, tmp_path):
+    """A process of a pool of two, one GPU its own, JAX's CUDA plugin installed: its pool sized for the first
+    cross-process collective's communicators (`communicators.sized_pool`) where its live platform selection
+    opens XLA's CUDA backend, and none where it selects the CPU or Rime's plugin alone, whose join barrier
+    runs on its own backend (`joined`; row 21766)."""
+    from dew._devices import cuda_plugin
+
+    py_paths = [str(ROOT / "src")]
+    if not cuda_plugin():
+        stub = tmp_path / "jax_plugins" / "xla_cuda12"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text("")
+        py_paths.append(str(tmp_path))
+    env = {**os.environ, "JAX_PLATFORMS": platforms, "PYTHONPATH": os.pathsep.join(py_paths)}
+    assert _printed(SIZED, env) is sized

@@ -47,10 +47,11 @@ from dew._peaks import most
 from dew._records import JSON, integer, integers, json_value, listed, record, scoped
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
-from dew.distributed.placement import parameter_axes
-from dew.mesh import DILOCO_AXIS, LogicalAxes, logical_spec, mesh_axes
+from dew.distributed.placement import UNSPLIT_AXES, parameter_axes
+from dew.mesh import DILOCO_AXIS, STATE_AXES, axis_rules, logical_spec, mesh_axes, spec_axes
 from dew.nn.backbones.decoder_recompute import rung_of
-from dew.nn.backbones.layer_names import group_layers, stored_layers
+from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
+from dew.nn.backbones.loop_gathering import stream_axes
 from dew.nn.expert_parameters import over_experts
 from dew.nn.expert_routes import exchange_axes, expert_axes
 from dew.nn.kernels import compiling
@@ -140,13 +141,22 @@ step moved 51 of them out of its layers' scans (row 16816)."""
 GATHER_THRESHOLD = 'xla_gpu_all_gather_combine_threshold_bytes'
 """The bytes XLA combines a step's all-gathers up to (`COLLECTIVES`, `step_compiler_options`)."""
 
+def _released_axes(mesh: Mesh | AbstractMesh, rules) -> frozenset[str]:
+    """Mesh axes gathered before layer contractions: active row/reduction rules plus `STATE_AXES`, or
+    `parameter_axes` when `rules` binds no axis of a custom mesh."""
+    known = {axis for _, axes in rules for axis in mesh_axes(axes)}
+    candidates = (*STATE_AXES, *stream_axes(rules)) if known & set(mesh.axis_names) else parameter_axes(
+        mesh.axis_names)
+    return frozenset(axis for axis in candidates if mesh.shape.get(axis, 1) > 1)
+
+
 def gathered_layer_bytes(objective, variables: Variables, *,
                          copies: Mapping[tuple[str, ...], jnp.dtype] | None = None) -> int | None:
     """The bytes a device gathers for the largest layer's split parameters (`splits_parameter`), every
     collection's (a frozen split's too) but a table its layer reads rows of (`looked_up`, which no step
     gathers whole: row 16550, a layer's lookup table larger than every layer's weights had all of a step's
     layers' gathers combined into one) and a bank its dispatch exchanges rows over, split along its experts
-    alone (`_split_along_experts`, read where its experts lie: row 16509), sized at each leaf's canonical
+    alone (`retained_expert_axes`, read where its experts lie: row 16509), sized at each leaf's canonical
     gathered dtype: when `copies` gives the traced per-leaf compute-copy dtypes (`narrow.program_reads` /
     `Candidate.copies`), each copied leaf
     is sized at its narrowed copy dtype before `stored_layers` unfolds stacked layers, while leaves read as
@@ -159,15 +169,7 @@ def gathered_layer_bytes(objective, variables: Variables, *,
     Qwen3.5-4B's 1 GiB combined about 4.7 layers' 215 MiB each in its forward and held 5 GiB more at its
     peak than 128 MiB did, in the same time (IG-SCALING-2XH100), and a Llama-3.1-8B's 128 MiB split its 0.44
     GB layers and lost 2.6% (docs/performance.md)."""
-    def marked(path, leaf) -> jnp.dtype:
-        # uint8: no step gathers it (unsplit, or a table read by its rows); int16: a bank split along its
-        # experts alone over its exchange's axes; int32: split where its declared axes are unread (a run
-        # banked under a name no declaration holds), a bank among them read off the per-layer view
-        # (`exchanged_banks`); int8: gathered whole for each use.
-        if not splits_parameter(leaf) or looked_up(path, leaf.ndim):
-            return jnp.dtype(jnp.uint8)
-        laid = _split_along_experts(path, leaf)
-        return jnp.dtype(jnp.int32 if laid is None else jnp.int16 if laid else jnp.int8)
+    from dew.nn.expert_parameters import NO_RETAINED, retained_expert_axes
 
     def leaf_dtype(path, leaf) -> jnp.dtype:
         if copies:
@@ -176,17 +178,48 @@ def gathered_layer_bytes(objective, variables: Variables, *,
                 return jnp.dtype(narrowed)
         return jnp.dtype(leaf.dtype)
 
-    # Two trees cut alike: the leaves' canonical gathered dtypes (overlaying traced compute copies before
-    # `stored_layers` unfolds stacked layers, row 18762), and a mark of which a step gathers whole, read
-    # where each is stored, as its placement read its axes.
-    sized = jax.tree_util.tree_map_with_path(
-        lambda path, leaf: jax.ShapeDtypeStruct(leaf.shape, leaf_dtype(path, leaf)), variables)
+    rules = axis_rules()
+    flat_entries, treedef = jax.tree_util.tree_flatten_with_path(variables)
     with objective.boxes():
-        marks = jax.tree_util.tree_map_with_path(
-            lambda path, leaf: jax.ShapeDtypeStruct(leaf.shape, marked(path, leaf)), variables)
-    sized, marks = (stored_layers(objective, tree, banks=True, lazily=True) for tree in (sized, marks))
-    meshes = {leaf.sharding.mesh for leaf in jax.tree.leaves(variables)
-              if isinstance(getattr(leaf, "sharding", None), NamedSharding)}
+        by_mesh: dict[Mesh | AbstractMesh, list[int]] = {}
+        for index, (path, leaf) in enumerate(flat_entries):
+            if isinstance(getattr(leaf, "sharding", None), NamedSharding) and not looked_up(path, leaf.ndim):
+                by_mesh.setdefault(leaf.sharding.mesh, []).append(index)
+        retained_map = {}
+        released_by_mesh: dict[Mesh | AbstractMesh, frozenset[str]] = {}
+        for mesh, idxs in by_mesh.items():
+            released_by_mesh[mesh] = _released_axes(mesh, rules)
+            resolved = retained_expert_axes(
+                [(flat_entries[i][0], flat_entries[i][1].shape, flat_entries[i][1].sharding.spec, True)
+                 for i in idxs],
+                mesh, ())
+            retained_map.update(zip(idxs, resolved, strict=True))
+        sized_leaves = []
+        mark_leaves = []
+        div_by_id: dict[int, int] = {}
+        unsplit = frozenset(UNSPLIT_AXES)
+        for index, (path, leaf) in enumerate(flat_entries):
+            dt = leaf_dtype(path, leaf)
+            sized_leaves.append(jax.ShapeDtypeStruct(leaf.shape, dt))
+            if not splits_parameter(leaf) or looked_up(path, leaf.ndim):
+                mark_leaves.append(jax.ShapeDtypeStruct(leaf.shape, jnp.uint8))
+                continue
+            if declared_axes(path, leaf.ndim) is None:
+                mark_leaves.append(jax.ShapeDtypeStruct(leaf.shape, jnp.int32))
+                continue
+            owned = retained_map.get(index, NO_RETAINED).owned
+            spec, mesh = leaf.sharding.spec, leaf.sharding.mesh
+            active_released = spec_axes(spec) & (released_by_mesh[mesh] - owned)
+            if not active_released:
+                mark_leaves.append(jax.ShapeDtypeStruct(leaf.shape, jnp.int16))
+            else:
+                kept_in_layer = (spec_axes(spec) - active_released) - unsplit
+                mark = jax.ShapeDtypeStruct(leaf.shape, jnp.int8)
+                div_by_id[id(mark)] = math.prod(mesh.shape[a] for a in kept_in_layer)
+                mark_leaves.append(mark)
+    sized, marks = (stored_layers(objective, treedef.unflatten(leaves), banks=True, lazily=True)
+                    for leaves in (sized_leaves, mark_leaves))
+    meshes = set(by_mesh)
     exchanged = frozenset().union(*(exchanged_banks(objective, sized, mesh) for mesh in meshes))
     layers: dict[tuple[str, ...], int] = {}
     for (path, leaf), mark in zip(jax.tree_util.tree_flatten_with_path(sized)[0], jax.tree.leaves(marks),
@@ -195,8 +228,10 @@ def gathered_layer_bytes(objective, variables: Variables, *,
         found = [index for index, name in enumerate(names) if group_layers(name) is not None]
         if found and (mark.dtype == jnp.int8
                       or (mark.dtype == jnp.int32 and dict_keys(path) not in exchanged)):
+            source = mark.bank if isinstance(mark, StoredRow) else mark
+            div = div_by_id.get(id(source), 1)
             layer = tuple(names[:found[-1] + 1])
-            layers[layer] = layers.get(layer, 0) + math.prod(leaf.shape) * leaf.dtype.itemsize
+            layers[layer] = layers.get(layer, 0) + (math.prod(leaf.shape) * leaf.dtype.itemsize) // div
     return max(layers.values(), default=None)
 
 
@@ -207,37 +242,6 @@ def splits_parameter(leaf) -> bool:
     return isinstance(sharding, NamedSharding) and any(
         sharding.mesh.shape[axis] > 1 for assignment in spec_partitions(sharding.spec)
         for axis in parameter_axes(mesh_axes(assignment)))
-
-
-def _split_along_experts(path, leaf) -> bool | None:
-    """Whether `leaf`, a placed parameter a parameter axis splits, is a bank split along its experts alone
-    (its leading declared dimension past its stack's, `expert_parameters.over_experts`), over the axes its
-    dispatch exchanges rows over (`expert_routes.exchange_axes`, its mixture's stated dispatch,
-    `declared_dispatch`, resolved by its placement as the dispatch resolves it): its rows read where they lie,
-    none gathered. A bank the rules split on another dimension too (six experts on two expert devices by two
-    fsdp, its width over fsdp), or one its mixture dispatches globally (row 19577), is gathered for each use
-    (`dew.nn.expert_parameters._read_parameter`). None where its declared axes are unread here
-    (`declared_axes`, a run banked under a name no declaration holds)."""
-    axes = declared_axes(path, leaf.ndim)
-    if axes is None:
-        return None
-    stacked = _expert_dimension(axes)
-    if stacked is None:
-        return False
-    mesh, partitions = leaf.sharding.mesh, spec_partitions(leaf.sharding.spec, leaf.ndim)
-    split = [index for index, assignment in enumerate(partitions) if index >= stacked
-             and any(mesh.shape[axis] > 1 for axis in parameter_axes(mesh_axes(assignment)))]
-    placed = mesh_axes(partitions[stacked])
-    exchanged = exchange_axes(declared_dispatch(path), leaf.shape[stacked], placed, mesh)
-    return split == [stacked] and placed == exchanged
-
-
-def _expert_dimension(axes: LogicalAxes) -> int | None:
-    """The dimension of a parameter of declared `axes` that holds a bank's experts, its leading one past its
-    stack's (`declared_axes` names no stacked dimension; `expert_parameters.over_experts`), of a matrix's
-    two or more; None for any other parameter."""
-    stacked = next((index for index, axis in enumerate(axes) if axis is not None), len(axes))
-    return stacked if len(axes) - stacked >= 2 and over_experts(axes[stacked:]) else None
 
 
 def exchanged_banks(objective, layers: Variables, mesh: Mesh | AbstractMesh) -> frozenset[tuple[str, ...]]:

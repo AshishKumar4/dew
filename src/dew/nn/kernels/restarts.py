@@ -368,10 +368,11 @@ def _context() -> list:
             placement, [(variable.name, held) for variable, held in variables], rest]
 
 
-def surroundings() -> str | None:
+def surroundings(device) -> str | None:
     """What a trace here reads past what its caller states, as every process states it: its thread's
-    (`_context`), Dew's whole package, the releases it runs on, the target and XLA's flags; None where no
-    statement names some of it."""
+    (`_context`), Dew's whole package, the releases it runs on, and the target its programs on `device`
+    derive for and the XLA flags deciding what they compute (`generation.target_key`, `target_flags`; rows
+    21744, 21769); None where no statement names some of it."""
     if (releases := _releases()) is None:
         return None
     try:
@@ -379,8 +380,8 @@ def surroundings() -> str | None:
     except Unestablished as unstated:
         _log.info("what is traced here is traced again by each process: %s", str(unstated))
         return None
-    return _digest(held, _code.whole_digest(), releases, generation.target_key(),
-                   os.environ.get("XLA_FLAGS", ""))
+    return _digest(held, _code.whole_digest(), releases, generation.target_key(device),
+                   " ".join(generation.target_flags(device=device)))
 
 
 _ARGUMENTS: dict[tuple[int, bool], tuple[weakref.ref, _records.JSON]] = {}
@@ -454,8 +455,8 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
         return restart
     return dataclasses.replace(
         restart, kept=None if measured or generation.assumption() is not None else kept_here(),
-        key=_digest(call, _code.whole_digest(), releases, generation.target_key(),
-                    os.environ.get("XLA_FLAGS", "")))
+        key=_digest(call, _code.whole_digest(), releases, generation.target_key(first),
+                    " ".join(generation.target_flags(device=first))))
 
 
 def _exported_on(device) -> str:

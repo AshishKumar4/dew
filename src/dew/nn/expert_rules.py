@@ -6,14 +6,16 @@ from __future__ import annotations
 import contextlib
 import contextvars
 from collections.abc import Callable, Iterable, Iterator
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
 from flax.typing import Dtype, PrecisionLike
 
+from dew import quantization
 from dew.mesh import STAGE_AXIS
 
-from .dense import PACKED_OWNER, WRAPPER_OWNER, refuse_rule, trained_rule
+from .dense import PACKED_OWNER, WRAPPER_OWNER, refuse_rule, trained_rule, weight_rule
 from .expert_exchange import ExchangeRows
 from .expert_parameters import Layered
 from .expert_routes import RowPlacement, global_positions, rows_over
@@ -22,11 +24,15 @@ from .kernels.xla_products import ragged_placement
 from .numerics import projection_role, refuse_recipe
 from .precision import at_least_fp32, rounded_operand
 
+if TYPE_CHECKING:
+    from qwix._src.core.qarray import HowToQuantize
+
 
 def ruled(kernels: Iterable) -> bool:
-    """Whether a rule of the quantization training the expert layer calling forms its grouped products
-    (`dense.trained_rule`): Qwix then multiplies each of `kernels` on its own (`ruled_product`), and none by a
-    launch or a fusion of the template's, whose kernel is no quantized one. Refused where the run's
+    """Whether a rule of the quantization training or serving the expert layer calling forms its grouped
+    products (`dense.weight_rule`): Qwix then multiplies each of `kernels` on its own (`ruled_product`), a
+    served one stored quantized as a Linear's kernel is (row 21493), and none by a launch or a fusion of the
+    template's, whose kernel is no quantized one. Refused where the run's
     low-precision recipe takes the experts as well. A packed bank's product is its codes' own, a checkpoint's:
     a rule or a recipe over it would quantize a kernel, which they are not, so each is refused, as a Linear
     held as codes refuses them (`Dense._over_codes`). A grouped launch the run chooses by name
@@ -36,7 +42,7 @@ def ruled(kernels: Iterable) -> bool:
     packed = [matrix for matrix in matrices if isinstance(matrix, formats.PACKED_BANKS)]
     if packed:
         refuse_rule("an expert layer", "ragged_dot")
-    owned = not packed and trained_rule("ragged_dot")
+    owned = not packed and weight_rule("ragged_dot") is not None
     with projection_role("experts"):
         for matrix in packed or (matrices if owned else ()):
             refuse_recipe(PACKED_OWNER if packed else WRAPPER_OWNER, *matrix.shape[-2:])
@@ -99,10 +105,10 @@ def ruled_map[Out](mapped: Callable[..., Out], mesh: jax.sharding.AbstractMesh, 
     `out_specs`) as a rule's products take it: a rule's product states no placement, which JAX infers for no
     ragged dot over Explicit axes (`ruled_product`), and JAX differentiates no automatic region inside a
     partly manual map that reads an integer placed on Explicit axes (the groups' sizes), so where a rule
-    trains the layer the map runs with the Explicit axes it does not hold automatic, over the mesh it sees
-    there, its outputs placed by those it holds."""
+    forms the layer's products, training or serving it (`dense.weight_rule`), the map runs with the Explicit
+    axes it does not hold automatic, over the mesh it sees there, its outputs placed by those it holds."""
     free = tuple(axis for axis in mesh.explicit_axes if axis not in set(manual))
-    if not free or not trained_rule("ragged_dot"):
+    if not free or weight_rule("ragged_dot") is None:
         return mapped
     return jax.sharding.auto_axes(axes=free, out_sharding=out_specs)(
         lambda *operands: mapped(*operands, mesh=jax.sharding.get_abstract_mesh()))
@@ -142,17 +148,51 @@ def parted_rows(parts: int) -> Iterator[None]:
         yield
 
 
-def ruled_product(rows: jax.Array, matrices: jax.Array, group_sizes: jax.Array, compute: Dtype,
-                  precision: PrecisionLike, *, bias: jax.Array | None = None,
+def served_bank(bank, store: Callable[[jax.Array, HowToQuantize], quantization.Annotated]):
+    """`bank`, an expert layer's float matrices `[experts, in, out]` as its declaring module reads them, as
+    the serving rule over the expert layer calling stores them (Qwix's post-training quantization: a rule that
+    quantizes weights, `dense.weight_rule`, of no training, `trained_rule`), read where its products read
+    their rule, so the rule that stores a bank is the one that forms its products: `store(bank, how)`, the
+    bank stored quantized by Qwix's recipe `how` in its parameter's place where its module declares it
+    (`quantization.stored_quantized`, `moe.ExpertLinear.served`), each expert's matrix by its own columns,
+    tiled along its depth where the rule tiles, as Qwix 0.1.8.post13's grouped product stores one it finds
+    (`PtqProvider.ragged_dot`) and a Linear's product stores its kernel (row 21493: a served mixture's experts
+    stayed in float). `bank` itself elsewhere: no such rule, or a bank held otherwise (stored quantized
+    already, as a served layer reads it; packed; read in place, `Layered`)."""
+    rule = weight_rule("ragged_dot")
+    if not isinstance(bank, jax.Array) or rule is None or trained_rule("ragged_dot"):
+        return bank
+    from qwix._src.core import dot_general
+
+    # A group's matrix contracts its rows' depth: its group and its columns are channels.
+    return store(bank, dot_general.get_how_to_quantize(
+        dimension_numbers=(((1,), (1,)), ((), ())), ndims=(2, bank.ndim), for_lhs=False,
+        qtype=rule.weight_qtype, tile_size=rule.tile_size, calibration_method=rule.weight_calibration_method))
+
+
+def ruled_product(rows: jax.Array, matrices: jax.Array | quantization.Annotated, group_sizes: jax.Array,
+                  compute: Dtype, precision: PrecisionLike, *, bias: jax.Array | None = None,
                   row_scales: jax.Array | None = None, wide: bool = False) -> jax.Array:
     """`moe.expert_projection` of the expert-sorted `rows` `[rows, in]` through `matrices` `[experts, in,
     out]` as the rule over the layer quantizes it: each expert's rows and matrix as a Dense's under that rule,
     both quantized from `compute`, as a Dense's operands are, its sums, in at least fp32, times `row_scales`
     and plus `bias` before their one rounding. A row past the groups adds nothing, in the product or in a
-    statistic of it."""
+    statistic of it. A served bank (stored quantized, `served_bank`) is read as stored, its scales in
+    `compute`, as a served Linear's kernel's are (`quantization`'s serving provider's `promote_dtype`)."""
     work = at_least_fp32(compute)
+    if isinstance(matrices, jax.Array):
+        weights, values = jnp.asarray(matrices, compute), matrices
+    else:
+        from qwix import QArray
+
+        def coded(leaf) -> bool:
+            return isinstance(leaf, QArray)
+
+        weights = jax.tree.map(lambda leaf: leaf.astype(compute) if coded(leaf) else leaf, matrices,
+                               is_leaf=coded)
+        values = matrices.array.qvalue
     groups = jnp.searchsorted(jnp.cumsum(group_sizes), jnp.arange(rows.shape[0]), side='right')
-    held = (groups < matrices.shape[0])[:, None]
+    held = (groups < values.shape[0])[:, None]
     # The rows' places in the routed positions' order where they stand out of it (`placed_rows`), Qwix's
     # tiles of a group's rows taken in it.
     places = _PLACES.get()
@@ -164,16 +204,16 @@ def ruled_product(rows: jax.Array, matrices: jax.Array, group_sizes: jax.Array, 
     # whose devices hold other experts: each statistic over them all, as a Dense's over its batch.
     over = rows_over()
 
-    def product(rows: jax.Array, matrices: jax.Array, group_sizes: jax.Array,
+    def product(rows: jax.Array, matrices: jax.Array | quantization.Annotated, group_sizes: jax.Array,
                 *places: jax.Array) -> jax.Array:
         stated = {**({"row_ordinals": places[0]} if places else {}),
                   **({"rows_split_over": over} if over else {})}
         return intercepted(rows, matrices, group_sizes, precision=precision, preferred_element_type=work,
                            **stated)
 
-    operands = (jnp.where(held, jnp.asarray(rows, compute), 0), jnp.asarray(matrices, compute), group_sizes,
+    operands = (jnp.where(held, jnp.asarray(rows, compute), 0), weights, group_sizes,
                 *(() if places is None else (places,)))
-    placed = ragged_placement(((rows, 0), (matrices, -1)), group_sizes)
+    placed = ragged_placement(((rows, 0), (values, -1)), group_sizes)
     if placed is None:
         sums = product(*operands)
     else:
@@ -191,5 +231,5 @@ def ruled_product(rows: jax.Array, matrices: jax.Array, group_sizes: jax.Array, 
         sums = sums * row_scales[:, None]
     if bias is not None:
         added = jnp.asarray(rounded_operand(bias, compute)).astype(work)
-        sums = sums + added[jnp.minimum(groups, matrices.shape[0] - 1)]
+        sums = sums + added[jnp.minimum(groups, values.shape[0] - 1)]
     return jnp.where(held, sums, 0).astype(work if wide else compute)

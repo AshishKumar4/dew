@@ -690,16 +690,17 @@ TERMS_PROJECTIONS = frozenset({"q_proj", "k_proj", "v_proj", "relative", "sink_p
 """The projections an attention layer reading a relative bias and sinks of its own joins side by side."""
 
 
-def _attention_terms(dtype=jnp.bfloat16, *, packed: bool = False) -> CausalSelfAttention:
+def _attention_terms(dtype=jnp.bfloat16, *, packed: bool = False, gated: bool = False
+                     ) -> CausalSelfAttention:
     """An attention layer whose queries read a relative bias and sinks of their own (Inkling 2's), of 32
     heads, whose sinks and bias states, one a head, lie on MXFP8's 32-wide blocks; its query, key and value
-    one projection where `packed`."""
+    one projection where `packed`, its output gated by a projection of its own where `gated`."""
     from dew.nn.attention_terms import RelativeBias
 
     return CausalSelfAttention(MixerContext(emb_features=128, num_heads=32, num_kv_heads=4, head_dim=16,
-                                            max_seq_len=32, dtype=dtype),
+                                            max_seq_len=32, output_gate=gated, dtype=dtype),
                                projected_sinks=True, relative_bias=RelativeBias(rank=1, extent=8),
-                               packed=packed)
+                               packed=packed, gate_projection="own" if gated else "query")
 
 
 def _under_mxfp8(run):
@@ -709,39 +710,46 @@ def _under_mxfp8(run):
     return _under_mixer_recipe(Numerics(low_precision=LowPrecision(recipe="mxfp8", roles=("mixer",))), run)
 
 
-def test_an_attention_layers_relative_bias_and_sinks_project_beside_its_query_key_and_value():
+@pytest.mark.parametrize("packed, gated, saved", [(False, False, 4), (True, False, 2), (True, True, 3)],
+                         ids=["apart", "packed", "packed-gated"])
+def test_an_attention_layers_relative_bias_and_sinks_project_beside_its_query_key_and_value(
+        packed, gated, saved):
     """A layer whose queries read a relative bias and sinks of their own (Inkling 2's) projects the bias's
-    states and the sinks beside its query, key and value, one MXFP8 product of the five where the run joins
-    its projections (`CausalSelfAttention._query`), and computes and learns as with each projection apart, on
-    par from float64 (check 1)."""
-    layer, wide = _attention_terms(), _attention_terms(jnp.float64)
+    states and the sinks beside its query, key and value, one MXFP8 product of them all where the run joins
+    its projections (`CausalSelfAttention._query`), a packed layer's beside its one projection, its own
+    gate's too (rows 21696, 21737), and computes and learns as with each projection apart, on par from
+    float64 (check 1)."""
+    layer, wide = (_attention_terms(dtype, packed=packed, gated=gated)
+                   for dtype in (jnp.bfloat16, jnp.float64))
     params = nn.unbox(layer.init(jax.random.key(0), jnp.zeros((2, 32, 128), jnp.bfloat16)))
     draw = drawing(params, (2, 32, 128), jnp.bfloat16)
     with row_joins("qkv", joins=False):
         apart = recipe_products("mxfp8", _under_mxfp8(layer.apply), params, draw(0)[1])
     with row_joins("qkv"):
-        assert recipe_products("mxfp8", _under_mxfp8(layer.apply), params, draw(0)[1]) == apart - 4, apart
+        assert recipe_products("mxfp8", _under_mxfp8(layer.apply), params, draw(0)[1]) == apart - saved, apart
     assert_joined_as_exact("qkv", _under_mxfp8(with_gradients(layer.apply)), draw,
                            with_gradients(wide.apply), "a relative bias's states and sinks beside the query",
                            seeds=JOINED_SEEDS["recipe gates"])
 
 
-@pytest.mark.parametrize("form", ["apart", "packed", "packed-mxfp8"])
+@pytest.mark.parametrize("form", ["apart", "packed", "packed-mxfp8", "packed-gated", "packed-gated-mxfp8"])
 def test_an_attention_layers_relative_bias_and_sinks_join_its_query_as_a_b300_compiles_it(monkeypatch, form):
     """Traced and compiled for two B300s (`sm103`, compile-only: `kernel_compile.lowered_for`), forward and
     backward, its rows split over them, the layer of
     `test_an_attention_layers_relative_bias_and_sinks_project_beside_its_query_key_and_value` under MXFP8
     takes its query, key, value, relative bias states and sinks in one product side by side
-    (`joined._one_product`), as that GPU's kernels choose it. A packed layer's one projection, in bf16 or
-    under MXFP8, takes no join of theirs: beside it they would make one of their own, which Rime's grouped
-    GEMM refuses a bf16 run (row 21696)."""
+    (`joined._one_product`), as that GPU's kernels choose it; a packed layer's one projection takes them, its
+    own gate's too, where it is gated by one, in one MXFP8 product as well. In bf16 those ride its one
+    projection apart, a run naming its projections joined though Rime's grouped GEMM takes none of them
+    beside it (rows 21696, 21737)."""
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
 
-    layer = _attention_terms(packed=form != "apart")
+    layer = _attention_terms(packed=form != "apart", gated="gated" in form)
     x = jax.ShapeDtypeStruct((2, 32, 128), jnp.bfloat16)
     params = jax.eval_shape(lambda: nn.unbox(layer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype))))
-    run = with_gradients(layer.apply if form == "packed" else _under_mxfp8(layer.apply))
+    mxfp8 = form == "apart" or form.endswith("mxfp8")
+    run = with_gradients(_under_mxfp8(layer.apply) if mxfp8 else layer.apply)
     rows = Expected((("data", 2),), (None, PartitionSpec("data"), PartitionSpec("data")), frozenset())
 
     def compiled(function, *args):
@@ -749,7 +757,78 @@ def test_an_attention_layers_relative_bias_and_sinks_join_its_query_as_a_b300_co
 
     with row_joins("qkv"):
         products = side_by_side_products(monkeypatch, run, params, x, x, trace=compiled)
-    assert {names for names, _ in products} == ({TERMS_PROJECTIONS} if form == "apart" else set()), products
+    packed = frozenset({"qkv_proj", "relative", "sink_proj", *("gate_proj",) * ("gated" in form)})
+    joined = {"apart": TERMS_PROJECTIONS, "packed-mxfp8": packed, "packed-gated-mxfp8": packed}.get(form)
+    assert {names for names, _ in products} == ({joined} if joined else set()), products
+
+
+@pytest.mark.parametrize("kind", ["lightning", "gdn", "gdn_fused"])
+def test_a_mixers_one_projection_of_its_queries_keys_and_values_takes_its_gate_beside_it_where_a_launch_does(
+        monkeypatch, kind):
+    """A mixer whose query, key and value are one projection (Lightning's `qkv_proj`, a gated delta net's
+    `in_proj_qkv` or fused `in_proj_qkvz`) projects its gates beside it only where a launch or the run's
+    recipe takes them (`joined.BesideCase.core`): traced for a B300 in bf16, a run naming its projections
+    joined, each is its own call, where Rime's grouped GEMM, which takes no matrices side by side, refused
+    them (row 21737)."""
+    from dew.nn.inputs import MixerCall
+    from dew.nn.mixers.lightning import LightningAttention, lightning_slopes
+
+    x = jnp.zeros((2, 32, 128), jnp.bfloat16)
+    calls: tuple = ()
+    if kind == "lightning":
+        layer = LightningAttention(emb_features=128, num_heads=4, head_dim=32, layers=2,
+                                   slopes=lightning_slopes(4), dtype=jnp.bfloat16)
+        calls = (MixerCall(depth=jnp.zeros((2, 32), jnp.int32)),)
+    else:
+        layer = GatedDeltaNet(emb_features=128, num_k_heads=4, num_v_heads=4 if kind == "gdn" else 16,
+                              head_k_dim=32, head_v_dim=32, fused_in_proj=kind == "gdn_fused",
+                              dtype=jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(0), x, *calls))
+
+    def run(params, x):
+        return layer.apply(params, x, *calls)
+
+    with generation.assumed("sm103"), row_joins("qkv"):
+        products = side_by_side_products(monkeypatch, run, params, x)
+    # Its one projection of query, key and value joins nothing; a join of its own gates (a gated delta net's
+    # b and a, `Choice.DELTA_GATES`) is another choice's.
+    one = {"lightning": "qkv_proj", "gdn": "in_proj_qkv", "gdn_fused": "in_proj_qkvz"}[kind]
+    assert not [names for names, _ in products if one in names], products
+
+
+@pytest.mark.parametrize("lora, bias", [(True, False), (False, False), (False, True)],
+                         ids=["low-rank", "plain", "plain-biased"])
+def test_an_mla_layers_latent_keys_and_values_are_the_join_its_run_names_and_its_gate_rides_it(
+        monkeypatch, lora, bias):
+    """An MLA layer's query (or its low-rank one) and its latent keys and values are the join a run naming
+    its projections joined asks, its gate riding it (`joined.BesideCase.core`): traced for a B300 in bf16,
+    where Rime's grouped GEMM takes no matrices side by side, the run's named join is refused, both its query
+    forms alike (row 21768: a plain query's ran apart unsaid); biased latent keys and values
+    (`attention_bias`) beside a bias-free query are no part of it, and the gate beside the query alone runs
+    apart. Under an FP8 recipe each joins in one product, the biased latent apart."""
+    from dew.nn.kernels import selection
+    from dew.nn.mla import MultiHeadLatentAttention
+    from dew.nn.numerics import LowPrecision, Numerics
+
+    layer = MultiHeadLatentAttention(
+        emb_features=128, num_heads=4, max_seq_len=32, q_lora_rank=128 if lora else None, kv_lora_rank=96,
+        qk_nope_head_dim=32, qk_rope_head_dim=32, v_head_dim=32, output_gate=True, attention_bias=bias,
+        dtype=jnp.bfloat16)
+    x = jnp.zeros((2, 32, 128), jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(0), x))
+    # XLA's attention, which lowers on any host: the joins are the question, not B300's attention.
+    with generation.assumed("sm103"), generation.chosen(attention="xla"), row_joins("qkv"):
+        if bias:
+            assert not side_by_side_products(monkeypatch, layer.apply, params, x)
+        else:
+            with pytest.raises(selection.KernelRefused):
+                jax.eval_shape(layer.apply, params, x)
+    recipe = Numerics(low_precision=LowPrecision(recipe="blockwise_fp8", roles=("mixer",)))
+    with row_joins("qkv"):
+        products = side_by_side_products(monkeypatch, _under_mixer_recipe(recipe, layer.apply), params, x)
+    query = "q_a_proj" if lora else "q_proj"
+    joined = {query, "g_proj", *(("kv_a_proj_with_mqa",) * (not bias))}
+    assert {names for names, _ in products} == {frozenset(joined)}, products
 
 
 def test_extended_side_by_side_guards_qsa_dce_unaligned_width_and_mla_overrides():

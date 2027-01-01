@@ -41,7 +41,6 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.options import compiler_options
 from dew.nn.sharding import trace_context
 from dew.telemetry.instrumentation import StepFlops, counting
-from dew.training.ahead import computation_flags
 from dew.training.phase_passes import numerics_record
 
 _log = logging.getLogger(__name__)
@@ -137,7 +136,7 @@ def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], 
         code,
         [int(s) for s in splits],
         mesh_shape,
-        generation.target_key(),
+        generation.target_key(mesh.devices.flat[0]),
         runtime_versions,
         _pool_asked(mesh),
         remat,
@@ -159,8 +158,8 @@ def rung_names(
     limits = sorted({f"{device.device_kind}, limit {device_memory(device).get('bytes_limit')}"
                      for device in devices})
     devices_seen: list[JSON] = [*limits]
-    # Repeated XLA flags take their last value, so preserve order.
-    flags = computation_flags()
+    # Repeated XLA flags take their last value, so preserve order; XLA's GPU compiler's where it compiles.
+    flags = generation.target_flags(device=devices[0] if devices else None)
     key: dict[str, JSON] = {'program': digest, 'devices': devices_seen, 'xla_flags': ' '.join(flags)}
     return key, _rime.derive_rung_record_key(digest, limits, list(flags))
 

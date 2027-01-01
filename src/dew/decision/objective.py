@@ -725,6 +725,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         what each question's own row scores (`_forked_input_terms`)."""
         from dew.layout import coordinates, scored_targets
         from dew.nn.progress import progressed
+        from dew.nn.sharding import stored_at
         from dew.objectives.lm.chunked import chunked_tile, final_read, head_cross_entropy
 
         if batch_inputs.documents is not None:
@@ -734,14 +735,15 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         # The tokens that precede another, as a language model reads its inputs: all but the last.
         laid = coordinates(segments=segments[:, :-1], max_segments=batch_inputs.max_segments,
                            right_padded=True)
-        read = final_read(backbone, held, tokens[:, :-1], train=step.training, coordinates=laid,
-                          rngs=model_rngs(step.key, training=step.training),
-                          **progressed(backbone, self.progress(step)), **counted_passes(batch))
-        # A token's successor in its own row, as a language model scores its targets (`scored_targets`): none
-        # after a row's last token or on the padding.
-        scored = scored_targets(jnp, tokens, None, None, segments).astype(jnp.float32)
-        losses, _, _ = head_cross_entropy(backbone, held, read, tokens[:, 1:], 4, tile=chunked_tile(),
-                                          predict=False)
+        with stored_at("backbone"):
+            read = final_read(backbone, held, tokens[:, :-1], train=step.training, coordinates=laid,
+                              rngs=model_rngs(step.key, training=step.training),
+                              **progressed(backbone, self.progress(step)), **counted_passes(batch))
+            # A token's successor in its own row, as a language model scores its targets (`scored_targets`):
+            # none after a row's last token or on the padding.
+            scored = scored_targets(jnp, tokens, None, None, segments).astype(jnp.float32)
+            losses, _, _ = head_cross_entropy(backbone, held, read, tokens[:, 1:], 4, tile=chunked_tile(),
+                                              predict=False)
         return self.row_mean(losses, batch, weights=scored)
 
     def _forked_input_terms(self, variables: Variables, batch_inputs: DecisionInputs, batch: Batch,
@@ -755,22 +757,24 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         holds them (`asked_over`): the shared part's once a question it is asked, where one merged row
         scored them once and each question after its row's first from the question before it."""
         from dew.nn.progress import progressed
+        from dew.nn.sharding import stored_at
         from dew.objectives.lm.chunked import chunked_tile, final_read, head_cross_entropy
 
         backbone, held = self._causal_backbone(), thaw(part(variables, "backbone"))
         tokens, documents, parents = batch_inputs.tokens, batch_inputs.documents, batch_inputs.parents
         assert documents is not None and parents is not None, "a window's documents and what each continues"
         laid = batch_inputs.coordinates()
-        read = final_read(backbone, held, tokens, train=step.training, coordinates=laid,
-                          rngs=model_rngs(step.key, training=step.training),
-                          **progressed(backbone, self.progress(step)), **counted_passes(batch))
-        before = laid.predecessors()
-        states = jnp.take_along_axis(read, jnp.maximum(before, 0)[:, :, None], axis=1)
-        rows = jnp.take_along_axis(asked_over(documents, parents, batch_inputs.fork_depth),
-                                   jnp.maximum(documents - 1, 0), axis=1)
-        scored = jnp.where((before >= 0) & (documents > 0), rows, 0.0)
-        losses, _, _ = head_cross_entropy(backbone, held, states, tokens, 4, tile=chunked_tile(),
-                                          predict=False)
+        with stored_at("backbone"):
+            read = final_read(backbone, held, tokens, train=step.training, coordinates=laid,
+                              rngs=model_rngs(step.key, training=step.training),
+                              **progressed(backbone, self.progress(step)), **counted_passes(batch))
+            before = laid.predecessors()
+            states = jnp.take_along_axis(read, jnp.maximum(before, 0)[:, :, None], axis=1)
+            rows = jnp.take_along_axis(asked_over(documents, parents, batch_inputs.fork_depth),
+                                       jnp.maximum(documents - 1, 0), axis=1)
+            scored = jnp.where((before >= 0) & (documents > 0), rows, 0.0)
+            losses, _, _ = head_cross_entropy(backbone, held, states, tokens, 4, tile=chunked_tile(),
+                                              predict=False)
         return self.row_mean(losses, batch, weights=scored)
 
     def _pass_logits(self, variables: Variables, inputs: DecisionInputs, *, every: bool = False,

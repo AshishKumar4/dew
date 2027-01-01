@@ -2027,13 +2027,14 @@ class GatedDeltaNet(nn.Module):
                 b, a = jnp.moveaxis(checkpoint_name(joined, Residual.DELTA_IN_PROJ), -1, 0)
             else:
                 b, a = (projected(dense, HEADS[:3]) for dense in gates)
-            if (plan := side_by_side((self.in_proj_qkv, self.in_proj_z), x)) is not None:
+            # The output gate's projection rides the one of query, key and value (`joined.BesideCase.core`).
+            if (plan := side_by_side((self.in_proj_qkv, self.in_proj_z), x, core=1)) is not None:
                 mixed, z = (checkpoint_name(constrain(part, RESIDUAL), Residual.DELTA_IN_PROJ)
                             for part in plan())
                 return mixed, z, b, a
             return projected(self.in_proj_qkv), projected(self.in_proj_z), b, a
         else:
-            if (plan := side_by_side((self.in_proj_qkvz, self.in_proj_ba), x)) is not None:
+            if (plan := side_by_side((self.in_proj_qkvz, self.in_proj_ba), x, core=1)) is not None:
                 qkvz, ba = (checkpoint_name(constrain(part, RESIDUAL), Residual.DELTA_IN_PROJ)
                             for part in plan())
             else:

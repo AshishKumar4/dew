@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/qwix-0.1.8.post12/ca9302fb5ececd65/simple/
+--extra-index-url https://pypi.dewml.dev/staging/rime-0.2.23rc19/29152ec54dcf3993/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
@@ -2993,8 +2993,8 @@ pyzmq==27.2.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') 
     #   ipykernel
     #   jupyter-client
     #   jupyter-server
-qwix==0.1.8.post12 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:b6f10049b135d2480e58054d4002ea38b5525c42be0f98647f315bcd70a39d7c
+qwix==0.1.8.post13 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
+    --hash=sha256:2b7ffede3f8580f06be42cf1b688d0eb73e9f69cb25192b70e2469d93ff3cbc0
     # via
     #   -c locks/cpu.txt
     #   tokamax
@@ -3184,9 +3184,9 @@ rich==15.0.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') a
     #   dewml (pyproject.toml)
     #   flax
     #   typer
-rime==0.2.23rc18 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:4ad53a8a3b0ffd03466fce76b8acc13e6d5b4653fd7fc371f096aa1d93477d22 \
-    --hash=sha256:a8c013ad6625724068c271418f7a2bf3c6231a1194d02db97ef492c434cbeda6
+rime==0.2.23rc19 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
+    --hash=sha256:1bab92c6558f61493a910d62f2bddac447f1bf0b4e5d2717290bb12279ca5b8a \
+    --hash=sha256:3c3a31151d4f1dc3f62699a79a68cbf83aad1d29565b59711fb287e8be129438
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt

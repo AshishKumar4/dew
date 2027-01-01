@@ -648,10 +648,14 @@ class BesideCase:
     `dense._rounds_once`, which no launch takes); and whether a launch takes their product side by side
     (`route`: `gemm_route.side_by_side`'s forward route, of a device's own rows where a mesh splits them
     alone, `plan`), its forward and its input gradient independent choices (`gemm_route.side_by_side`). Its
-    `choice` the one a call may name them by, None where none does (`concatenated_dense`'s)."""
+    `choice` the one a call may name them by, None where none does (`concatenated_dense`'s). The first `core`
+    are the join the call asks of its own projections (all of them by default); those past them ride it
+    (`side_by_side_group`'s extras), so a join of one projection beside them is theirs alone to take."""
 
-    def __init__(self, projections: Sequence[Dense], x: jax.Array, choice: Choice | None):
+    def __init__(self, projections: Sequence[Dense], x: jax.Array, choice: Choice | None,
+                 core: int | None = None):
         self.projections, self.x, self.choice = projections, x, choice
+        self.core = len(projections) if core is None else core
         self.refused: KernelRefused | None = None
         """Why a kernel the call names refuses their forward side by side (`route`), where one does."""
 
@@ -757,6 +761,13 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
     Requirement('placement', lambda case: not case.found.recipe or case.same_placement,
                 "the projections' kernels or biases carry different mesh placements, which one concatenated "
                 "recipe operand cannot hold", row=INHERENT, kind='handoff'),
+    # One projection beside those riding it (an attention layer's gate, indexer, bias states and sinks beside
+    # a packed query, key and value) joins only where a launch or the run's recipe takes them: a run naming
+    # its projections joined names a join of several of its own, which one projection is already (rows
+    # 21696, 21737).
+    Requirement('ridden', lambda case: case.core > 1 or case.found.recipe or case.route is not None,
+                "one projection's product beside those that ride it, which no launch takes side by side",
+                row=INHERENT, kind='handoff'),
     Requirement('grouped',
                 lambda case: (case.found.recipe or not case.named
                               or forced(Choice.GROUPED_MATMUL) in (None, 'rime')),
@@ -876,23 +887,24 @@ def joinable_beside(base: Sequence[nn.Module], extras: Sequence[nn.Module], x: j
 def side_by_side_group(base: Sequence[nn.Module], extras: Sequence[nn.Module], x: jax.Array,
                        choice: Choice = Choice.QKV) -> dict[int, jax.Array] | None:
     """Run `joinable_beside(base, extras, x)` through `side_by_side` once, returning `{id(proj): out}` when
-    joined, else None."""
+    joined, else None: `base` the join the call asks, the `extras` riding it (`BesideCase.core`)."""
     projs = joinable_beside(base, extras, x)
-    if (plan := side_by_side(projs, x, choice)) is None:
+    if (plan := side_by_side(projs, x, choice, core=len(base))) is None:
         return None
     return {id(proj): out for proj, out in zip(projs, plan(), strict=True)}
 
 
-def side_by_side(projections: Sequence[nn.Module], x: jax.Array, choice: Choice = Choice.QKV
-                 ) -> BesidePlan | Callable[[], tuple[jax.Array, ...]] | None:
+def side_by_side(projections: Sequence[nn.Module], x: jax.Array, choice: Choice = Choice.QKV, *,
+                 core: int | None = None) -> BesidePlan | Callable[[], tuple[jax.Array, ...]] | None:
     """Several projections of `x` side by side as `choice`'s selector admits them (`BESIDES`, `BesidePlan`:
     called, their outputs), else None, each its own call: one projection, or initialization, which creates
     each one's parameters through its own call, takes none. Where the run's low-precision recipe takes them
     alike, one recipe product of their kernels side by side (`concatenated_dense`), their input quantized once
-    where each call apart quantized it again."""
+    where each call apart quantized it again. The first `core` are the join the call asks, all by default
+    (`BesideCase.core`)."""
     if len(projections) < 2 or projections[0].is_initializing() or not plain_denses(projections):
         return None
-    case = BesideCase(projections, x, choice)
+    case = BesideCase(projections, x, choice, core)
     if select(BESIDES[choice], case).kernel != 'joined':
         return None
     if case.found.recipe:

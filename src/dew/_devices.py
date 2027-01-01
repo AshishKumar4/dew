@@ -392,8 +392,18 @@ def compiles_cuda() -> bool:
     process opens no TPU (`opens_tpu`, whose libtpu reads no flag of XLA's GPU compiler), whatever else it
     opens: XLA's CUDA backend, the CPU alone, or Rime's PJRT plugin, each of which compiles for compile-only
     CUDA GPUs (a step compiled ahead on a CPU host, `compile_programs`, for the GPU a run loads it on;
-    row 21720). A Rime build's keys state none of XLA's GPU flags (`dew.training.ahead.xla_cuda`)."""
+    row 21720). A Rime build's keys state none of XLA's GPU flags
+    (`dew.nn.kernels.generation.target_flags`)."""
     return cuda_plugin() and not opens_tpu()
+
+
+def opens_xla_gpu() -> bool:
+    """Whether this process opens XLA's CUDA backend: JAX's CUDA plugin installed, and its live platform
+    selection (`platform_env`) naming none or one of XLA's GPU platforms (`cuda`, `gpu`), not the CPU or
+    Rime's plugin alone. Where NCCL's communicators are made, so where a pool is sized for them and its
+    join measured on CUDA's devices (`dew.communicators.sized_pool`, `needs_of`, `joined`; row 21766)."""
+    named = named_platforms(platform_env().get("JAX_PLATFORMS"))
+    return cuda_plugin() and (not named or bool(named & XLA_GPU_PLATFORMS))
 
 
 def graph_loops() -> None:

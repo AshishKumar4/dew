@@ -34,7 +34,7 @@ dependencies = [
     "jaxlib==0.12.2.post57",
     # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as
     # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64 by Dew's package index (pypi.dewml.dev).
-    "rime>=0.2.23rc18,<0.3",
+    "rime>=0.2.23rc19,<0.3",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -157,9 +157,11 @@ profile = ["xprof>=2.23.1,!=2.23.2,<3"]
 # float32, CUDA convolving int8 codes exactly in float32 chunks (post4),
 # thread-safe replacement original capture (post6), and what is active on a
 # thread by public names: its interceptions, pallas' rules at a module path and
-# the root of the current module's tree (post7 to post9), and its providers' rules
-# captured to answer at any module later (post10).
-quantization = ["qwix==0.1.8.post12"]
+# the root of the current module's tree (post7 to post9), its providers' rules
+# captured to answer at any module later (post10), a grouped product's split rows
+# an argument of its call (post12), and its serving provider's grouped product,
+# a mixture's experts stored quantized (post13).
+quantization = ["qwix==0.1.8.post13"]
 test = [
     "pytest",
     # tools/armada/ci.py's coverage report: branch coverage of src/dew over the suite on armada.

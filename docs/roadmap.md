@@ -69,7 +69,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
-- A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [21493]
 - RL: lossless records, composed methods and real publication. [729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 

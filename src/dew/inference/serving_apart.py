@@ -36,6 +36,7 @@ from dew.inference.serving_kernel import (
 from dew.inference.serving_moves import on_mesh, row_groups
 from dew.inference.serving_rows import PagedRows, Rows
 from dew.mesh import batch_axes
+from dew.nn.coded_rows import whole_fp8_shares
 from dew.nn.kernels.options import shapes_of
 from dew.nn.progress import Progress
 from dew.nn.sharding import FORWARD, placing, whole
@@ -74,8 +75,8 @@ class PrefillMesh:
 
     def copied(self, variables: Variables) -> Variables:
         """A copy of a server's `variables` on the mesh, each host table at the mesh's multiple of its rows
-        (`on_mesh`)."""
-        return on_mesh(variables, self.mesh, self.tables)
+        (`on_mesh`), an FP8 release's matrix laid for the server's devices whole, as the mesh's are."""
+        return on_mesh(whole_fp8_shares(variables), self.mesh, self.tables)
 
     def lending(self, model: nn.Module, weights: Variables, rows: Rows, slots: int, count: int
                 ) -> tuple[int, int | None, tuple | None]:

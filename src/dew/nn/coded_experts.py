@@ -156,8 +156,10 @@ def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _E
         del landed, bias
         tokens, rows = (x.tokens, gather_rows(x.rows)) if isinstance(x, Gathered) else (x, None)
         (held,) = kernels
-        if shares.cut and isinstance(held, Layered) and isinstance(held.stack, formats.Fp8Bank):
-            # A share laid anew (`fp8_share`): its own layer's matrices alone.
+        if (shares.cut and isinstance(held, Layered) and isinstance(held.stack, formats.Fp8Bank)
+                and held.stack.laid is None):
+            # A share laid anew (`fp8_share`): its own layer's matrices alone. A stack its placement laid
+            # (`Fp8Bank.laid`) is read at its layer where it lies.
             held = held.stack.layer(held.layer)
         bank, first = matrices(held, sizes.shape[0])
         own, codes, bank = fp8_share(tokens, rounded.form, compute, bank, depth)
