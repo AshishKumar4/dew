@@ -1,7 +1,7 @@
 """Rime's recurrence composites end to end (`dew._rime.composites`): the chunked delta rule's launches and the
 decompositions of their backward stages, the linear rule's rated scan and Mamba's
-selective walk training on Rime's routes, the staged decode step of a fused token, a verify and a fold, and
-the diagonal walk's spans planned on the device's own multiprocessors."""
+selective walk training on Rime's routes, a gated delta layer's wave verified and committed through its staged
+steps, and the channel walks on each device's own rows."""
 
 from __future__ import annotations
 

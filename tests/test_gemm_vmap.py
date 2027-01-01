@@ -1,5 +1,4 @@
-"""`gemm.gemm` under `jax.vmap`: batch dimensions folded into one launch's groups, singleton-group
-sides and named kernel kept, an unfolded call's named kernel lowered."""
+"""`gemm.gemm` under `jax.vmap`: a batched epilogue's reverse-only rule takes its own pullback."""
 
 
 import jax

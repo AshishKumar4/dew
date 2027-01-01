@@ -1,6 +1,5 @@
 """`dew.nn.kernels.tuning`: a step's launches recorded as it traces, keyed by bucketed shape, resolved from
-a pin, a stored pick or a heuristic, stored and read back in a fresh process, and measured on a GPU a
-process has to itself."""
+a pin, a stored pick or a heuristic, and stored and read back in a fresh process."""
 
 import dataclasses
 import json
