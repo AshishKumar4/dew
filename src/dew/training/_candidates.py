@@ -896,10 +896,12 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
                                  state.variables) if copies or handed is not None else None
         if compute is not None and handed is not None and GATHERED_COPY in compute:
             # Stamp stacking axes on abstract handed copies so Auto meshes preserve them (row 17651).
-            axes_sh = NamedSharding(handed.mesh, P(handed.axes))
-            stamped = jax.tree.map(
-                lambda x: (x if isinstance(x.sharding, NamedSharding) and x.sharding.spec
-                           else jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=axes_sh)),
+            stamped = jax.tree_util.tree_map_with_path(
+                lambda path, x: (
+                    x if isinstance(x.sharding, NamedSharding) and x.sharding.spec
+                    else jax.ShapeDtypeStruct(
+                        x.shape, x.dtype,
+                        sharding=NamedSharding(handed.mesh, P(handed.axes_for(dict_keys(path)))))),
                 compute[GATHERED_COPY],
             )
             compute = {**compute, GATHERED_COPY: stamped}
@@ -937,9 +939,11 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     mesh = settings.device_mesh
     if gathered_passes(decoder, variables, mesh, planned=settings.loop_gathered) is None:
         return None
-    # The decoder sees shifted, transformed inputs. A sequence axis may not divide this length.
-    shape = settings.objective.loop_input_shape(records)
-    tokens = () if shape is None else stream_axes(settings.layout.axis_rules, token_shape=shape, mesh=mesh)
+    # The decoder sees shifted, transformed inputs; refrain from handing a shared stack when the call's
+    # trunk geometry is unknown (such as chunk-stepped layer adaptation).
+    if (shape := settings.objective.loop_input_shape(records)) is None:
+        return None
+    tokens = stream_axes(settings.layout.axis_rules, token_shape=shape, mesh=mesh)
     gathered = gathered_axes(tokens)
     axes = stacked_axes(mesh, gathered)
     if not axes:
@@ -953,11 +957,14 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
         # A replayed loss may call the same decoder with different exits. Its readers need different
         # matrices. A window holding sums laid out otherwise is relaid as the step's (`_windows.relaid`).
         return None
-    # Read where the decoder's parameters are stored (`stored_at`), retaining non-`axes` shards (row 17651).
+    # Read where the decoder's parameters are stored (`stored_at`), retaining non-`axes` shards (row 17651)
+    # and per-leaf non-exchange handoff axes when exchange-owned axes stay in place.
+    from dew.mesh import STATE_AXES, spec_axes
     from dew.nn.expert_parameters import retained_expert_axes
     from dew.nn.sharding import stored_on
 
     stored_mesh, axes_set = stored_on(mesh), frozenset(axes)
+    state_only = frozenset(a for a in STATE_AXES if mesh.shape.get(a, 1) > 1 and a not in axes_set)
     prefix = tuple(jax.tree_util.DictKey(k) for k in ("params", *root))
     with stored_at(*root):
         entries = list(jax.tree_util.tree_leaves_with_path(params))
@@ -968,12 +975,19 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
             for path, leaf in entries
         ]
         retained = retained_expert_axes(leaf_info, stored_mesh, axes_set)
-        paths = tuple(
-            root + dict_keys(path)
-            for (path, _), (_, _, _, summed), owned in zip(entries, leaf_info, retained, strict=True)
-            if summed and not (owned & axes_set)
-        )
-    return HandedCopies(paths, axes, mesh) if paths else None
+        paths: list[tuple[str, ...]] = []
+        per_path: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+        for (path, _), (_, _, spec, summed), owned in zip(entries, leaf_info, retained, strict=True):
+            if not summed or owned.release or (spec_axes(spec) & (state_only - owned.owned)):
+                continue
+            leaf_axes = tuple(a for a in axes if a not in owned.owned)
+            if not leaf_axes:
+                continue
+            full = root + dict_keys(path)
+            paths.append(full)
+            if leaf_axes != axes:
+                per_path.append((full, leaf_axes))
+    return HandedCopies(tuple(paths), axes, mesh, tuple(per_path)) if paths else None
 
 
 def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,

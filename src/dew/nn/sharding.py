@@ -1745,7 +1745,7 @@ def contracted_alike(lhs: jax.Array, rhs: jax.Array, dimension_numbers
     return lhs, rhs, placed
 
 
-def rows_taken(table: jax.Array, index: jax.Array) -> jax.Array:
+def rows_taken(table: jax.Array, index: jax.Array, *, mode: str | None = None) -> jax.Array:
     """`table`'s rows at `index` (`jnp.take` on its first axis), composing disjoint Explicit placements
     from `index` on the leading axes and `table`'s trailing axes on the payload dimensions, which JAX's
     gather does not infer."""
@@ -1753,7 +1753,7 @@ def rows_taken(table: jax.Array, index: jax.Array) -> jax.Array:
     ids_placed = explicit_spec(ids)
     table_placed = explicit_spec(table)
     if ids_placed is None and table_placed is None:
-        return jnp.take(table, index, axis=0)
+        return jnp.take(table, index, axis=0, mode=mode)
     if ids_placed is not None:
         mesh, lead = ids_placed.mesh, ids_placed.spec.partitions
     else:
@@ -1764,7 +1764,7 @@ def rows_taken(table: jax.Array, index: jax.Array) -> jax.Array:
             else kept_axes(jax.sharding.PartitionSpec(*table_placed.spec.partitions[1:]),
                            lambda axis: axis not in used))
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*lead, *tail))
-    return table.at[index].get(out_sharding=placed)
+    return table.at[index].get(mode=mode, out_sharding=placed)
 
 
 def rows_read(table: jax.Array, index: tuple[jax.Array, ...]) -> jax.Array:
@@ -2309,11 +2309,14 @@ def _declared_keys(path) -> tuple[int, list[Suffix]]:
 
 
 def declared_dispatch(path) -> str:
-    """The dispatch the mixture of the expert bank at `path` states (`ExpertBox`), read from the run's table
-    (`boxed`) as its axes are (`declared_axes`): 'auto', the mixtures' default, for a bank no box names
-    one of (a held tree's, drawn by no module of the run)."""
-    return next((dispatch for key in _declared_keys(path)[1] if (dispatch := dispatched_at(key)) is not None),
-                "auto")
+    """Dispatch of the expert bank at `path` (`ExpertBox`), resolving packed planes via `dense_entry`."""
+    keys = _declared_keys(path)[1]
+    if (found := next((d for k in keys if (d := dispatched_at(k)) is not None), None)) is not None:
+        return found
+    if path and isinstance(path[-1], jax.tree_util.GetAttrKey):
+        from dew.nn.dense import dense_entry
+        found = next((d for k in keys if len(k) > 1 and (d := dense_entry(dispatched_at, k[:-1]))), None)
+    return "auto" if found is None else found
 
 
 # Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and launch.
@@ -2358,25 +2361,17 @@ def within_scanned_run() -> bool:
 
 
 def stored_path(path) -> tuple:
-    """The stored path of the parameter a module reads by its own scope's `path` (`('params', *scope,
-    'kernel')`), as a tree's path (`DictKey`s): under the location the module applied apart is stored at
-    (`stored_at`), and inside a decoder's scanned run (`scanned_run`) where the store holds it: in the run's
-    bank, under the run's own name, where the store holds one, else at the stored layer its iteration's
-    position in the run's period names (the run's like layers declare their axes alike); any other path is
-    its own. Read only where a per-shard map takes its weight (`dew.nn.kernels.projections.
-    shard_placement`), whose declared axes are then read at that one stored path, a missing declaration
-    missing: a stored leaf's own placement reads its own path (`declared_axes`), and no parameter takes
-    another's declaration. Read at the module's own scope, the map asked for each weight on its widest
-    dimension and the partitioner resharded it, a scanned run's whole bank on each iteration."""
-    return tuple(jax.tree_util.DictKey(name) for name in stored_names(parameter_path(path), _STORED_AT.get()))
+    """Stored path of a module's parameter as `DictKey`s under `stored_at` and active `scanned_run`s."""
+    names = parameter_path(path)
+    return (tuple(jax.tree_util.DictKey(name) for name in stored_names(names, _STORED_AT.get()))
+            if names else tuple(path))
 
 
 @_facts.traced_fact
 def stored_names(names: Suffix, at: Suffix) -> Suffix:
-    """`stored_path` by names: where the parameter at `names` (`parameter_path`'s, collection first) of a
-    module applied apart at `at` (`stored_at`, the question's own, so a trace held around it holds where its
-    caller takes it) is stored, a fact of the scanned runs in context (a run within another's layer first,
-    `_on_layers`) whose names a held program's record states for a restart to ask again."""
+    """`stored_path` by names under `stored_at` and active `scanned_run`s."""
+    if not names:
+        return ()
     tail = (*at, *names[1:])
     for run, first in reversed(_SCANNED_RUNS.get()):
         if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:

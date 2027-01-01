@@ -50,6 +50,9 @@ slice of the positions, stage the pipeline's stages that hand one batch's
 microbatches along, and tensor the widths of Megatron's split, so every
 tensor shard computes its share of the width for every row."""
 
+STATE_AXES = (EXPERT_AXIS, FSDP_AXIS, SEQUENCE_AXIS)
+"""The axes whose devices hold shares of persistent state (`Layout.state_spec`), in mesh order."""
+
 
 class LayoutRefused(ValueError):
     """Raised for a mesh layout that a model, an objective or a device set does not run, by design.

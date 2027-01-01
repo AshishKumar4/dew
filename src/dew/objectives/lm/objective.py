@@ -814,7 +814,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         return prepared.tokens, _with_columns(prepared, text_columns(batch))
 
     def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
-        if self.inputs is None or self.adaptation is not None:
+        if self.inputs is None or (self.adaptation is not None and self.adaptation.layers):
             return None
         if self.inputs.sample.key != TEXT_KEY:
             return self._input_shape(np.shape(batch[self.inputs.sample.key]), 1)
