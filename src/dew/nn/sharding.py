@@ -1167,6 +1167,7 @@ class HandedLayout:
     `with_partials`, and `folded_partials` (row 17651)."""
 
     aligned: jax.sharding.PartitionSpec
+    inserted: jax.sharding.PartitionSpec
     stack: jax.sharding.PartitionSpec
     splits: tuple[tuple[int, tuple[str, ...]], ...]
     handed_splits: tuple[tuple[int, tuple[str, ...]], ...]
@@ -1175,16 +1176,17 @@ class HandedLayout:
 
 def handed_layout(spec: jax.sharding.PartitionSpec, ndim: int,
                   stacked: tuple[str, ...], released: Collection[str] = ()) -> HandedLayout:
-    """Derive the canonical aligned placement, stacked copy spec, split axes, and replica axes once."""
-    gathered = set(stacked) | set(released)
-    aligned = handed_aligned_spec(spec, gathered)
+    """Derive aligned `(kept, stacked, released)`, `inserted`, stack, split, and replica specs."""
+    stacked_set, released_set = set(stacked), set(released)
+    aligned = handed_aligned_spec(spec, stacked_set, released_set)
     assert aligned is not None
+    inserted = kept_axes(aligned, lambda axis: axis not in released_set)
     splits = tuple((dim, tuple(mesh_axes(entry)))
                    for dim, entry in enumerate(spec_partitions(aligned, ndim)) if entry is not None)
-    handed_splits = tuple((dim, tuple(axis for axis in axes if axis in gathered)) for dim, axes in splits)
+    handed_splits = tuple((dim, tuple(axis for axis in axes if axis in stacked_set)) for dim, axes in splits)
     used = {axis for _, axes in splits for axis in axes}
-    replicas = tuple(axis for axis in stacked if axis not in used)
-    return HandedLayout(aligned, handed_spec(spec, ndim, stacked, released), splits, handed_splits, replicas)
+    return HandedLayout(aligned, inserted, handed_spec(spec, ndim, stacked, released), splits, handed_splits,
+                        tuple(axis for axis in stacked if axis not in used))
 
 
 def handed_spec(spec: jax.sharding.PartitionSpec | None, ndim: int,
@@ -1193,22 +1195,22 @@ def handed_spec(spec: jax.sharding.PartitionSpec | None, ndim: int,
     if spec is None:
         return jax.sharding.PartitionSpec(stacked)
     drop = set(stacked) | set(released)
-    kept = kept_axes(spec, lambda axis: axis not in drop)
+    kept = kept_axes(spec, lambda a: a not in drop)
     return jax.sharding.PartitionSpec(stacked, *spec_partitions(kept, ndim))
 
 
-def handed_aligned_spec(spec: jax.sharding.PartitionSpec | None,
-                        axes: Collection[str]) -> jax.sharding.PartitionSpec | None:
-    """`spec` with every dimension splitting both non-`axes` (retained) and `axes` (stacked) ordered
-    retained-first, stacked-second so gathering/scattering over `axes` leaves retained shards contiguous
-    (row 17651)."""
+def handed_aligned_spec(spec: jax.sharding.PartitionSpec | None, axes: Collection[str],
+                        released: Collection[str] = ()) -> jax.sharding.PartitionSpec | None:
+    """`spec` with every dimension ordered `(retained, stacked, released)` (rows 17651, 21838)."""
     if spec is None:
         return None
-    stacked = set(axes)
+    stacked, rel = set(axes), set(released)
+    gathered = stacked | rel
     parts = []
     for entry in spec_partitions(spec):
         names = mesh_axes(entry)
-        ordered = (*(a for a in names if a not in stacked), *(a for a in names if a in stacked))
+        ordered = (*(a for a in names if a not in gathered), *(a for a in names if a in stacked),
+                   *(a for a in names if a in rel and a not in stacked))
         parts.append(None if not ordered else ordered[0] if len(ordered) == 1 else ordered)
     return spec.update(partitions=tuple(parts))
 

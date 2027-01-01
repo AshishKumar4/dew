@@ -1850,12 +1850,11 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     return plan()
 
 
-def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
-                             epilogue, epilogue_arrays, epilogue_axes, dtypes, first, *, several: bool,
-                             transpose_rhs: bool, precision: PrecisionLike, dense: bool, summed_as: tuple,
-                             stages: tuple[generation.Choice, ...], derived: bool, paired=None,
-                             selected: generation.Route | None = None):
-    """Whether Rime's GEMMs take a single device's row-sharded slice of a product."""
+def _local_rime_row_case(split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
+                         epilogue, epilogue_arrays, epilogue_axes, dtypes, first, *, several: bool,
+                         transpose_rhs: bool, precision: PrecisionLike, dense: bool, summed_as: tuple,
+                         stages: tuple[generation.Choice, ...], derived: bool, paired=None):
+    """Build the single-device `GroupedCase` for a row-sharded product (`_local_rime_row_programs`)."""
     from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels.projections import device_rows as rows_held
 
@@ -1876,7 +1875,21 @@ def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_ar
         transpose_rhs=transpose_rhs, interpret=False, precision=precision, dense=dense,
         paired=device_share(paired), first=device_share(first), gather=None, scatter=None,
         summed_as=summed_as)
-    case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
+    return grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
+
+
+def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
+                             epilogue, epilogue_arrays, epilogue_axes, dtypes, first, *, several: bool,
+                             transpose_rhs: bool, precision: PrecisionLike, dense: bool, summed_as: tuple,
+                             stages: tuple[generation.Choice, ...], derived: bool, paired=None,
+                             selected: generation.Route | None = None):
+    """Whether Rime's GEMMs take a single device's row-sharded slice of a product."""
+    from dew.nn.kernels import grouped_matmul
+
+    case = _local_rime_row_case(
+        split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
+        epilogue_axes, dtypes, first, several=several, transpose_rhs=transpose_rhs, precision=precision,
+        dense=dense, summed_as=summed_as, stages=stages, derived=derived, paired=paired)
     return grouped_matmul.row_programs(case, lhs.shape[0], selected=selected)
 
 
