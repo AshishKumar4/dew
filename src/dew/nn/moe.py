@@ -314,8 +314,7 @@ def chosen_experts(selected: Callable[[], jax.Array], shape: tuple[int, ...],
     """The experts a router uses: `selected()`, or the replayed record.
 
     `shape` is `[..., top_k]`, what the router's own choice has. `selected`
-    is not traced when a record covers every token.
-    """
+    is not traced when a record covers every token."""
     if routes is None:
         return selected()
     replayed, covered = routes
@@ -378,8 +377,7 @@ class Router(nn.Module):
     and asserts whole ones, so a row's experts there depend on the rows beside
     it; Dew keeps each request's routing its own, which is the release's
     computation wherever a row is whole blocks of real tokens (one row, or
-    rows a whole number of blocks long).
-    """
+    rows a whole number of blocks long)."""
     num_experts: int
     in_features: int
     top_k: int
@@ -729,8 +727,7 @@ def _projection_dtype(x, *matrices, dtype):
     if dtype is None:
         rows = x.tokens if isinstance(x, Gathered) else x
         source = jnp.bfloat16 if isinstance(rows, formats.MxFp8) else rows
-        dtype = jnp.result_type(source, *(w.dtype if isinstance(w, (*_PACKED_EXPERTS, WideCopy)) else w
-                                           for w in matrices))
+        dtype = jnp.result_type(source, *(w if isinstance(w, jax.Array) else w.dtype for w in matrices))
         if not jnp.issubdtype(dtype, jnp.inexact):
             dtype = jnp.promote_types(dtype, jnp.float32)
     return canonicalize_dtype(dtype=dtype)
@@ -791,7 +788,8 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
         with _named(implementation):
             owned = ruled((kernel,)) if owned is None else owned
         if owned:
-            matrices = _recipe_matrices((kernel,))
+            matrices = ((kernel,) if isinstance(kernel, quantization.Annotated)  # served (`served_bank`)
+                        else _recipe_matrices((kernel,)))
             assert matrices is not None
             return _scattered(ruled_product(_whole_rows(x, compute), matrices[0], group_sizes, compute,
                                             precision, bias=bias, row_scales=row_scales, wide=wide), scatter)
@@ -1320,6 +1318,10 @@ class ExpertLinear(nn.Module):
     def low_rank(self) -> LowRank | None:
         """An adapter's update of this bank's products (`dew.lora`, `expert_low_rank`); None for none."""
         return None
+
+    def served(self, kernel: jax.Array, how) -> quantization.Annotated:
+        """Its `kernel` stored quantized by `how`, here where it is declared (`expert_rules.served_bank`)."""
+        return quantization.stored_quantized('kernel', kernel, how)
 
     def stacked(self) -> _ExpertKernel | Layered:
         """The bank (`kept_slices.StackedLeaf`)."""
@@ -2229,8 +2231,7 @@ class ExpertMLP(nn.Module):
     is not linear.
 
     `input_format` is the format each product's input rows round to, or each projection's own
-    (`coded_rows.expert_forms`, `coded_experts`), None as they are.
-    """
+    (`coded_rows.expert_forms`, `coded_experts`), None as they are."""
     num_experts: int
     hidden_features: int
     out_features: int
@@ -2348,8 +2349,7 @@ class SparseMLP(nn.Module):
     router reads the full width, `routed_expert_down_proj` narrows to the
     latent width the experts run at, and their weighted sum goes through
     `latent_norm` and `routed_expert_up_proj` back to `out_features`. The shared
-    branch reads the full width.
-    """
+    branch reads the full width."""
     num_experts: int
     top_k: int
     hidden_features: int

@@ -7,6 +7,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- `quantize_for_serving` stores a mixture's experts quantized where its patterns name them, as it stores a
+  Linear's kernel: each expert's matrix by its own columns (tiled along its depth where the spec tiles), each
+  expert's rows multiplying it as a Linear's would, `ExpertMLP`'s banks, routed values' and GPT-OSS's alike.
+  They stayed in float, Qwix's serving provider forming no grouped product; Qwix is pinned to 0.1.8.post13,
+  whose serving provider forms one.
 - A served FP8 release whose devices split a matrix's inputs inside its 128-deep blocks (Qwen3-30B-A3B's
   experts' 768 over four) lies laid for them once as it is placed (`Fp8Bank.laid`), each device's share of
   the codes and its blocks' scales as its launch reads them: every product laid them anew, its whole share of
