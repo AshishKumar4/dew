@@ -7,6 +7,13 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- An FP8 release's matrix laid for its devices keeps one layout at its edges: a reload's laid planes are
+  checked by the shapes they hold (one short of a share's scales was padded with zeros as a host table; only
+  a table the server holds is resized now), a scanned server's whole banks reload from a run's laid rows a
+  row at a time, a snapshot's planes come to the reload's own devices before they are read whole, a prefill
+  mesh splitting a matrix otherwise takes it whole and lays it for itself, rows split over an Explicit axis
+  are laid by each device within its product, and a checkpoint records a laid matrix where its restore asks
+  for it.
 - `quantize_for_serving` stores a mixture's experts quantized where its patterns name them, as it stores a
   Linear's kernel: each expert's matrix by its own columns (tiled along its depth where the spec tiles), each
   expert's rows multiplying it as a Linear's would, `ExpertMLP`'s banks, routed values' and GPT-OSS's alike.

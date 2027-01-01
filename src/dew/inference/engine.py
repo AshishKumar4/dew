@@ -304,7 +304,7 @@ def _selected(bank, index: tuple[int, ...], *, pooled: bool):
     return _local_copy(bank, pooled, index)
 
 
-def _placed(new, old, borrowed: bool, *, reload: _Reload):
+def _placed(new, old, borrowed: bool, *, reload: _Reload, table: bool = False):
     """Cast and take ownership in one write: a cast written straight into its placement (`_cast_into`) where
     the leaf lies on its devices (or on none it is committed to), else cast where it lies and moved across the
     device sets in the served dtype; a leaf of the served dtype copied there or, borrowed and placed so
@@ -329,9 +329,10 @@ def _placed(new, old, borrowed: bool, *, reload: _Reload):
         if len(arrays) < len(held) or (spread and target is None):
             parts = [_local_copy(leaf, reload.pooled) if _outside(leaf) else leaf for leaf in held]
             made = _made_on_host(on_every_host(parts, phase="reloaded weights"), making, dtype)
-            written = _placed(made, old, borrowed=True, reload=reload)
+            written = _placed(made, old, borrowed=True, reload=reload, table=table)
         elif making.shape != tuple(old.shape) or any(_apart(leaf, target) for leaf in arrays):
-            written = _placed(_cast_into(dtype, None, making)(*arrays), old, borrowed=True, reload=reload)
+            written = _placed(_cast_into(dtype, None, making)(*arrays), old, borrowed=True, reload=reload,
+                              table=table)
         else:
             written = _cast_into(dtype, target, making)(*arrays)
         # Waited for, so what one leaf was made of on its way is gone before the next one's is made.
@@ -341,7 +342,11 @@ def _placed(new, old, borrowed: bool, *, reload: _Reload):
     if np.shape(new) != tuple(old.shape):
         # A host table at its own rows or another placement's, which the served one holds padded or cut
         # (`checked`), made on its placement in the served dtype, a shard at a time from wherever it lies,
-        # the server's own (row 19475).
+        # the server's own (row 19475); no other leaf is resized (row 21819: an FP8 plane short of a
+        # share's scales was padded with zeros as a table).
+        if not table:
+            raise ValueError(f"a reloaded leaf of {list(np.shape(new))} is placed onto the served leaf of "
+                             f"{list(old.shape)}, which is no host table the server holds")
         new, borrowed = padded_leaf(new, tuple(old.shape), target, old.dtype, present=True), True
     if not isinstance(new, jax.Array):
         host = np.array(new, dtype=old.dtype, copy=None if borrowed else True)
@@ -540,16 +545,22 @@ def _cast(*arrays: jax.Array, making: _Making, dtype: np.dtype) -> jax.Array:
 
 
 def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
-             pooled: bool = False) -> Variables:
+             pooled: bool = False, tables: HeldRows = NO_TABLES) -> Variables:
     """Place a packed tree after its original layers were checked (`checked`), each leaf cast as it is
     written, once. A bank can be shared across rows only where every participant sees the same
     bank at those positions. Exchange the indices once in packed order: an alias specific to one
     rank cannot change how many exchanges it enters, or prevent sharing in other banks. An FP8 release's
     matrix laid alike on both sides is placed plane for plane as it lies, and any other whole, then laid as
     the served one lies (`coded_rows.fp8_reloaded`, `fp8_laid_like`), so every program compiled over the
-    served tree reads the reloaded one (row 21771)."""
-    incoming, targets = fp8_reloaded(incoming, served)
-    leaves, structure = jax.tree.flatten(targets)
+    served tree reads the reloaded one (row 21771), its planes on the participants' devices first where the
+    snapshot lies on others' too (`_local_copy`, row 21824). A leaf resized to the served one is a host
+    table the server holds (`tables`) alone (`_placed`)."""
+    incoming, targets = fp8_reloaded(
+        incoming, served, held=lambda plane: _local_copy(plane, pooled) if _outside(plane) else plane)
+    paths, structure = jax.tree_util.tree_flatten_with_path(targets)
+    leaves = [leaf for _, leaf in paths]
+    held_tables = [any(True for _ in tables.axes(tuple(parameter_path(path)), np.ndim(leaf)))
+                   for path, leaf in paths]
     incoming_leaves = jax.tree.leaves(incoming)
     banks = spread = None
     if pooled:
@@ -574,8 +585,9 @@ def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
             banks = zip(*identities, strict=True)
             spread = map(any, zip(*decisions, strict=True))
     reload = _Reload(pooled, banks, spread)
-    return fp8_laid_like(structure.unflatten([_placed(new, old, borrowed, reload=reload) for new, old in
-                                              zip(incoming_leaves, leaves, strict=True)]), served)
+    return fp8_laid_like(structure.unflatten([
+        _placed(new, old, borrowed, reload=reload, table=table)
+        for new, old, table in zip(incoming_leaves, leaves, held_tables, strict=True)]), served)
 
 
 TURN = 1e-5
