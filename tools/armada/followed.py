@@ -23,6 +23,8 @@ import importlib.util
 import inspect
 import os
 import pathlib
+import posix
+import stat
 import subprocess
 import sys
 import threading
@@ -233,9 +235,18 @@ def _named(name: str, root: str) -> _Module | None:
     for entry in sys.path:
         base = os.path.join(os.path.abspath(entry or os.curdir), *parts)
         for file in (f"{base}.py", os.path.join(base, "__init__.py")):
-            if checkout(file, root) and os.path.isfile(file):
+            if checkout(file, root) and _file(file):
                 return _Module(file[len(root):], name, None)
     return None
+
+
+def _file(path: str) -> bool:
+    """Whether `path` is a file, asked of the system itself (`posix.stat`): not through the probes a run's record
+    keeps (`PROBES`, `opening`), as the recorder's own looking is no read of the run's."""
+    try:
+        return stat.S_ISREG(posix.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
 
 
 def _below(module: _Module, name: str, root: str) -> _Module | None:
@@ -375,7 +386,7 @@ def module_reads(code: types.CodeType, frame: types.FrameType, root: str) -> tup
     return found, settled
 
 
-IMPORTING = bytes([dis.opmap["IMPORT_NAME"]])
+IMPORT_NAME = bytes([dis.opmap["IMPORT_NAME"]])
 
 
 def may_read_modules(code: types.CodeType, frame: types.FrameType, root: str) -> bool:
@@ -383,7 +394,7 @@ def may_read_modules(code: types.CodeType, frame: types.FrameType, root: str) ->
     name (`module_reads`): it imports, or a name it loads is one in its globals. One that does neither reads none,
     so its start is seen once; one that may is read as the checkout's code is, at each start."""
     held = frame.f_globals
-    return (IMPORTING in code.co_code[::2]
+    return (IMPORT_NAME in code.co_code[::2]
             or any(_loaded(held.get(name), root) is not None for name in code.co_names))
 
 
@@ -405,6 +416,36 @@ def taken_module(value: object, root: str) -> str | None:
     names (`importlib.import_module`'s return, a call's first argument in code that takes modules by a key it
     does not give, `by_key`): one its taker may read any way; None where it is none."""
     return None if (module := _loaded(value, root)) is None else f"{module.path}{CODE}{BOUND}"
+
+
+def started_reads(code: types.CodeType, frame: types.FrameType, root: str, tool: int) -> list[str]:
+    """What `code` reads of the checkout's modules as it starts in `frame` (`module_reads`): its calls then
+    watched by recorder `tool` where it takes modules by key (`by_key`), and its return where an import it makes
+    was not found as it started (`module_taken` reads it again)."""
+    found, settled = module_reads(code, frame, root)
+    events = (sys.monitoring.events.CALL if by_key(code) else 0) | (
+        0 if settled else sys.monitoring.events.PY_RETURN)
+    if events:
+        sys.monitoring.set_local_events(tool, code, events)
+    return found
+
+
+def module_taken(root: str, tool: int, recorded: Callable[[str], None],
+                 settled: Callable[[types.CodeType, list[str]], None]) -> Callable[..., None]:
+    """Recorder `tool`'s callback for CALL and PY_RETURN (`started_reads`, `importlib.import_module`'s return):
+    a call's first argument, or the checkout module `import_module` returned, taken as a value (`taken_module`)
+    and passed to `recorded`; the return of code whose imports were not all found as it started, its reads read
+    again, the modules it imported found now, and passed to `settled`."""
+
+    def taken(code, offset, value, *rest) -> None:
+        if rest or code is importlib.import_module.__code__:
+            if (item := taken_module(rest[0] if rest else value, root)) is not None:
+                recorded(item)
+            return
+        settled(code, module_reads(code, sys._getframe(1), root)[0])
+        sys.monitoring.set_local_events(tool, code, sys.monitoring.events.CALL if by_key(code) else 0)
+
+    return taken
 
 
 @functools.cache
@@ -1222,26 +1263,16 @@ def follow() -> None:
         name = code.co_filename
         if checkout(name, root):
             frame = sys._getframe(1)
-            for unit in (*code_units(code, root), *module_arguments(code, frame, root)):
+            for unit in (*code_units(code, root), *module_arguments(code, frame, root),
+                         *started_reads(code, frame, root, FOLLOWER_TOOL)):
                 recorded(unit)
-            read(code, frame)
             if reads_backend(code):
                 write("read", f"{name[len(root):]}:{code.co_qualname}")
         elif may_read_modules(code, frame := sys._getframe(1), root):
             # Code outside the checkout (a `-c` program, a library's) that may read a checkout module by name.
-            read(code, frame)
+            for unit in started_reads(code, frame, root, FOLLOWER_TOOL):
+                recorded(unit)
         return sys.monitoring.DISABLE
-
-    def read(code, frame) -> None:
-        # Its reads of the checkout's modules; its calls watched where it takes modules by key, and its return
-        # where an import it makes was not found as it started (`taken`).
-        found, settled = module_reads(code, frame, root)
-        for unit in found:
-            recorded(unit)
-        events = (sys.monitoring.events.CALL if by_key(code) else 0) | (
-            0 if settled else sys.monitoring.events.PY_RETURN)
-        if events:
-            sys.monitoring.set_local_events(FOLLOWER_TOOL, code, events)
 
     def held() -> None:
         memory = gpu_memory()
@@ -1294,17 +1325,11 @@ def follow() -> None:
     sys.monitoring.register_callback(FOLLOWER_TOOL, sys.monitoring.events.PY_START, started)
     sys.monitoring.set_events(FOLLOWER_TOOL, sys.monitoring.events.PY_START)
 
-    def taken(code, offset, value, *rest) -> None:
-        # A keyed module's call's first argument (CALL), `importlib.import_module`'s return (PY_RETURN), or the
-        # return of code whose imports were not all found as it started: its reads read again.
-        if rest or code is importlib.import_module.__code__:
-            if (item := taken_module(rest[0] if rest else value, root)) is not None:
-                recorded(item)
-            return
-        for unit in module_reads(code, sys._getframe(1), root)[0]:
+    def settled(code: types.CodeType, found: list[str]) -> None:
+        for unit in found:
             recorded(unit)
-        sys.monitoring.set_local_events(FOLLOWER_TOOL, code, sys.monitoring.events.CALL if by_key(code) else 0)
 
+    taken = module_taken(root, FOLLOWER_TOOL, recorded, settled)
     sys.monitoring.register_callback(FOLLOWER_TOOL, sys.monitoring.events.PY_RETURN, taken)
     sys.monitoring.register_callback(FOLLOWER_TOOL, sys.monitoring.events.CALL, taken)
     sys.monitoring.set_local_events(FOLLOWER_TOOL, importlib.import_module.__code__, sys.monitoring.events.PY_RETURN)

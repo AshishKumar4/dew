@@ -114,33 +114,19 @@ module_reads: dict = {}
 """Each checkout code object's reads of the checkout's modules (`followed.module_reads`), by the code object."""
 
 
-def taken(code, offset, value, *rest) -> None:
-    """sys.monitoring's CALL of code that takes modules by key (`followed.by_key`), and PY_RETURN of
-    `importlib.import_module`: the call's first argument, or the checkout module it returned, taken as a value
-    (`followed.taken_module`), its owner's. PY_RETURN of code whose imports were not all found as it started
-    (`read_modules`): its reads read again, the modules it imported found now."""
-    if rest or code is importlib.import_module.__code__:
-        if (item := followed.taken_module(rest[0] if rest else value, root)) is not None:
-            write(owner(), item)
-        return
-    found, _ = followed.module_reads(code, sys._getframe(1), root)
+def settled(code, found: list[str]) -> None:
+    """`code`'s reads of the checkout's modules read again as it returned, the imports it made found now
+    (`followed.module_taken`): kept for its later starts, its owner's now."""
     module_reads[code] = tuple(found)
     for item in found:
         write(owner(), item)
-    sys.monitoring.set_local_events(TOOL, code, sys.monitoring.events.CALL if followed.by_key(code) else 0)
 
 
 def read_modules(code, frame) -> tuple[str, ...]:
-    """What `code`, starting in `frame`, reads of the checkout's modules (`followed.module_reads`), read off it
-    once: its calls watched where it takes modules by key, and its return where an import it makes was not found
-    as it started (`taken`)."""
+    """What `code`, starting in `frame`, reads of the checkout's modules (`followed.started_reads`), read off it
+    once."""
     if (reads := module_reads.get(code)) is None:
-        found, settled = followed.module_reads(code, frame, root)
-        reads = module_reads[code] = tuple(found)
-        events = (sys.monitoring.events.CALL if followed.by_key(code) else 0) | (
-            0 if settled else sys.monitoring.events.PY_RETURN)
-        if events:
-            sys.monitoring.set_local_events(TOOL, code, events)
+        reads = module_reads[code] = tuple(followed.started_reads(code, frame, root, TOOL))
     return reads
 
 
@@ -293,6 +279,7 @@ def boot() -> None:
     sys.monitoring.use_tool_id(TOOL, "dew-test-cache")
     sys.monitoring.register_callback(TOOL, sys.monitoring.events.PY_START, started)
     sys.monitoring.set_events(TOOL, sys.monitoring.events.PY_START)
+    taken = followed.module_taken(root, TOOL, lambda item: write(owner(), item), settled)
     sys.monitoring.register_callback(TOOL, sys.monitoring.events.PY_RETURN, taken)
     sys.monitoring.register_callback(TOOL, sys.monitoring.events.CALL, taken)
     sys.monitoring.set_local_events(TOOL, importlib.import_module.__code__, sys.monitoring.events.PY_RETURN)
