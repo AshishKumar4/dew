@@ -17,7 +17,7 @@ from recording import RecordingTracker
 
 from dew.checkpoints import Checkpoints
 from dew.distributed.batches import shard_batch
-from dew.state import Open, TrainState, update_open
+from dew.state import Open, TrainState
 from dew.training import Layout, MeshSpec, Trainer, contest as contests
 from dew.training.budget import Pause
 from dew.training.contest import ORDER, Contest, Contestant, Settle, Settled, window

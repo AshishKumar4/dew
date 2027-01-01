@@ -31,7 +31,7 @@ from dew.data.images import CAPTIONS
 from dew.data.sources import source
 from dew.diffusion.presets import EDM, Flow
 from dew.eval.images import CLIPDistance
-from dew.inference import RunProcessor, TextGeneration, TextToImage
+from dew.inference import RunProcessor, TextToImage
 from dew.inputs import TextCondition
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.dit import SimpleDiT

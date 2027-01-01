@@ -18,7 +18,7 @@ from resumed_support import resumed_pass
 
 from dew import _position
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS
-from dew.data import Loading, Memory, WorkBalance, balance, concat, text
+from dew.data import Loading, Memory, WorkBalance
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Ramp
 from dew.data.pipeline import LAID_DOCUMENTS, Phases, Pipeline
