@@ -97,7 +97,9 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
     chunk's sums and the carry's; the second takes `dV_new` under the delta rule alone, as Rime's kernel
     does. A decay per key dimension's delta rule walks its state and carries its adjoint over the keys and
     queries its WY and output launches tape (`key_tape`, `query_tape`), the walk its entering states, `V_new`
-    and final state the recurrence's alike."""
+    and final state the recurrence's alike. The linear rule under a head's decay or none writes at a gate its
+    output launch and the second take themselves (`has_write_gate`), over its values as they come, the
+    output the recurrence's too."""
     rng = np.random.default_rng(19610)
     length, key_heads, heads, dk, dv = 150, 1, 2, 5, 6
     with jax.enable_x64(new_val=True):
@@ -115,7 +117,7 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         scale = np.float32(dk ** -0.5 if decay == "per_head" else 1.0)
         qv, kv = (jnp.repeat(x, heads // key_heads, axis=2) for x in (q * scale, k))
         forward = functools.partial(_chunked_wy_forward, spans=spans, decay=decay, delta_rule=delta_rule)
-        _, v_new, entering, last = forward(qv, kv, u, w, g, h0)
+        outs, v_new, entering, last = forward(qv, kv, u, w, g, h0)
 
         def loss(*operands):
             out, _, _, final = forward(*operands)
@@ -145,9 +147,17 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         exits, dh0, dv_new = rime_chunked.recurrence_chunk_bwd_dq_dh(
             q, k, dout, w if delta_rule else None, decayed, dfinal, table, decay=decay, delta_rule=delta_rule,
             q_scale=scale, taped=tuple(taped))
+        # `V_new` the values written at their gate: the values as they come where the launches take it.
+        gate = (None if delta_rule or decay == "per_key_dim"
+                else jnp.asarray(rng.uniform(0.25, 2.0, u.shape[:3])))
+        values = v_new if gate is None else v_new / gate[..., None]
         found = rime_chunked.recurrence_chunk_bwd_wy_key(
-            q * scale, k, v_new, dout, entering, exits, dv_new if delta_rule else None, decayed, table,
-            decay=decay, delta_rule=delta_rule)
+            q * scale, k, values, dout, entering, exits, dv_new if delta_rule else None, decayed, table,
+            beta=gate, decay=decay, delta_rule=delta_rule)
+        if gate is not None:
+            out = rime_chunked.recurrence_chunk_o(q * scale, k, values, entering, decayed, table, beta=gate,
+                                                  decay=decay)
+            walked = [(out, outs, "O")]
     pairs = [(dv_new, wanted[2], "dV_new"), (dh0, wanted[5], "dH_0"), (found[0], wanted[0], "dQ"),
              (found[1], wanted[1], "dK"), *([(found[2], wanted[3], "dW")] if delta_rule else []),
              *([(found[-1], dg, "dG")] if decay != "none" else []), *walked]
@@ -329,8 +339,30 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
         tape = ((1, length, heads, width), "bf16")
         assert read["recurrence_chunk_h"][0] == tape, read
         assert read["recurrence_chunk_bwd_dq_dh"][:2] == (tape, tape), read
+    # The linear rule's write gate: its states' launch scales its keys by it, and under a head's decay or none
+    # with no own write weighed its output and key backward launches its scores and values, in fp32.
+    launched = set() if delta else {"h", *(("o", "bwd_wy_key") if decay != "per_key_dim" and not own else ())}
+    assert _write_gated(lowered) == launched
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
     assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
+
+
+def _write_gated(lowered) -> set[str]:
+    """The chunked launches of a lowered program that take the linear rule's write gate themselves
+    (`has_write_gate`, false where a launch states none), by stage."""
+    from jax.extend.mlir import ir
+
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    def read(op):
+        name = rime_launch(op)
+        if name is None or "composite_attributes" not in op.attributes:
+            return None
+        stated = ir.DictAttr(op.attributes["composite_attributes"])
+        taken = "has_write_gate" in stated and ir.BoolAttr(stated["has_write_gate"]).value
+        return name.removeprefix("rime.recurrence_chunk_") if taken else None
+
+    return set(reached_operations(lowered, read))
 
 
 @COMPILES_ON_CPU
@@ -346,7 +378,8 @@ def test_rimes_linear_rule_trains_a_rated_scans_launches_natively(wide, head, st
     rule's launches' decay gradient is held to its release's on a GPU (ledger 21335), each of its forward's
     and backward's launches Rime's native chunked kernel, its decay's steps taken as they come (no prefix
     scan beside them, `rime_chunked._exponents`), a head's state smaller than a chunk's score tile among
-    them, none spilling, and no template launch beside them."""
+    them, none spilling, and no template launch beside them; its write gate, the step, taken by the states',
+    output and key backward launches themselves, in fp32."""
     from kernel_compile import lowered_for
     from ssd_support import rime_rated_scan
 
@@ -369,6 +402,7 @@ def test_rimes_linear_rule_trains_a_rated_scans_launches_natively(wide, head, st
     expected = [f"recurrence_chunk_{name}" for name in ("h", "o", "bwd_dq_dh", "bwd_wy_key")]
     assert names == sorted(expected), names
     assert not [call for call in calls if call.kind == "mosaic_gpu"]
+    assert _write_gated(lowered) == {"h", "o", "bwd_wy_key"}
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
     assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
 

@@ -36,19 +36,19 @@ LAYER_GEOMETRY = json.loads((FIXTURES / "config.json").read_text())
 """The layer fixture's geometry (tests/fixtures/mamba2/config.json)."""
 
 
-def rime_rated_scan(x, dt, A, B, C, D, held=None, *, starts=None, wide: bool = True):
+def rime_rated_scan(x, dt, A, B, C, D, held=None, *, starts=None, wide: bool = True, whole: bool = False):
     """Mamba-2's chunked scan on Rime's linear rule at its kernel boundary, as the rated scan's selector
     launches it (`recurrence_chunk._rated_scan`'s Rime kernel: `recurrence_chunk.rime_rule` without the delta
     rule over `x` read in fp32 beside the skip, the keys `B`, the queries `C`, the decay `A dt` and the
     write gate `dt`, the skip `D x` added after): the native path itself, whatever the selector takes (its
     training it refuses until Rime's launches give each step's decay gradient its own, ledger 21335). Its
     state `held` `[B, H, N, P]` as the recurrence holds it; returns the output in fp32 where `wide`, else in
-    the operands' dtype, and the final state."""
+    the operands' dtype, and the final state; its launches' states and scores fp32 where `whole`."""
     operand = jnp.result_type(x, B, C)
     work = at_least_fp32(operand)
     values, dt, A, D = (jnp.asarray(t, work) for t in (x, dt, A, D))
     out, final = recurrence_chunk.rime_rule(C, B, values, A * dt, dt, held, starts=starts, scale=1.0,
-                                            delta=False, wide=True, dtype=operand)
+                                            delta=False, wide=True, dtype=operand, whole=whole)
     return recurrence.skip_added(out, D, values, work).astype(work if wide else operand), final
 
 
