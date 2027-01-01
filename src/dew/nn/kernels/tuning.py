@@ -224,8 +224,8 @@ class Arguments(Mapping[str, Any]):
 
     __slots__ = ("_items",)
 
-    def __init__(self, named: Mapping[str, Any]) -> None:
-        self._items = dict(named)
+    def __init__(self, named: Mapping[str, object]) -> None:
+        self._items: dict[str, Any] = dict(named)
 
     def __getitem__(self, name: str):
         return self._items[name]
@@ -266,7 +266,7 @@ class BoundArguments:
         return inspect.BoundArguments(self.signature, collections.OrderedDict(self.arguments)).args
 
     @property
-    def kwargs(self) -> Mapping[str, Any]:
+    def kwargs(self) -> Mapping[str, object]:
         return inspect.BoundArguments(self.signature, collections.OrderedDict(self.arguments)).kwargs
 
     @property
@@ -386,7 +386,7 @@ class KernelOp[C: Hashable]:
                                                 Placement.current()))
             return self._captured(config, ba.args, ba.kwargs, hooks, capture)
 
-    def _captured(self, config: Hashable, args: tuple, kwargs: Mapping[str, Any], hooked: bool,
+    def _captured(self, config: Hashable, args: tuple, kwargs: Mapping[str, object], hooked: bool,
                   capture: Callable | None = None):
         """Name hooked kernels and certify the same program the launch executes."""
         from dew.nn.kernels import launch_names
