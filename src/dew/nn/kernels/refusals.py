@@ -253,6 +253,12 @@ def launch_tracing() -> bool:
     return _TRACING.get() is not None
 
 
+def called(kernel: KernelCall | Binary) -> Launch | None:
+    """The launch that traced `kernel`, a call or a binary (`launched`, the digest of the launch that traced
+    it); None where this process traced none."""
+    return None if kernel.launched is None else traced(kernel.launched)
+
+
 def traced(digest: str) -> Launch | None:
     """The launch this process traced under `digest`, its own or a kernel's identity within it (`named`, a
     report's `launch`), or None."""

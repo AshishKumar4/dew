@@ -40,6 +40,7 @@ from .call_scope import once_a_call
 from .hooks import Prepared, prepared
 from .value_json import class_name, held_key
 
+
 class Unpinnable(ValueError):
     """A config pinned for a kernel (`pinned`) that no launch of it takes: not one of its type."""
 
