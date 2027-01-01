@@ -667,6 +667,7 @@ def test_a_source_loads_with_its_token_table_in_host_memory():
     places it in pinned host memory and every other weight where a layout naming none does, and the task
     draws the same. A layer's own weights, which nothing in a loaded model fetches, are refused before any
     weight moves."""
+    from dew.inference import TextGeneration
     from dew.inference.loading import pipeline
 
     source = Path(__file__).parent / "fixtures" / "hf" / "llama-tiny"
@@ -675,6 +676,7 @@ def test_a_source_loads_with_its_token_table_in_host_memory():
     def served(*hosted: str):
         task = pipeline(str(source), mesh=MeshSpec(), dtype="float32",
                         layout=dataclasses.replace(DEVICE, host_parameters=hosted))
+        assert isinstance(task, TextGeneration)
         kinds = {jax.tree_util.keystr(path): leaf.sharding.memory_kind
                  for path, leaf in jax.tree_util.tree_leaves_with_path(task.variables)}
         return kinds, np.asarray(task(prompt, max_new_tokens=4, key=0).tokens)
@@ -694,14 +696,16 @@ def test_a_sources_options_state_the_dtype_its_task_stores_it_in():
     its options state, as a run's `--source.param-dtype` does and as `param_dtype` itself; the two stated
     apart are refused."""
     from dew.config import SourceOptions
+    from dew.inference import TextGeneration
     from dew.inference.loading import pipeline
 
     source = str(Path(__file__).parent / "fixtures" / "hf" / "llama-tiny")
     options = SourceOptions(param_dtype="bfloat16")
 
     def stored(**asked) -> set:
-        return {leaf.dtype for leaf in jax.tree.leaves(pipeline(source, dtype="float32", **asked).variables[
-            "params"])}
+        task = pipeline(source, dtype="float32", **asked)
+        assert isinstance(task, TextGeneration)
+        return {leaf.dtype for leaf in jax.tree.leaves(task.variables["params"])}
 
     assert stored(options=options) == stored(param_dtype=jnp.bfloat16) == {jnp.dtype(jnp.bfloat16)}
     assert stored() != stored(options=options)

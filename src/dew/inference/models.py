@@ -197,7 +197,7 @@ class ReleasedRun(SavedRun):
         from dew.distributed.host import host_cast
 
         host_or_placed(on_host, mesh, layout)
-        stored = unflatten(self._specs() if self.shapes else read_weights(self.directory))
+        stored = unflatten(self._specs()) if self.shapes else unflatten(read_weights(self.directory))
         variables = typed_tree(stored, {"packed": self.packed})
         stored_dtype = read_dtypes(param_dtype, parameter_roots)
         if self.shapes:

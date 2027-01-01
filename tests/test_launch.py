@@ -240,15 +240,17 @@ def test_a_launch_on_a_gpu_host_starts_one_process_that_drives_every_gpu(tmp_pat
 
 @pytest.mark.parametrize("split, started", [((), 0), (("--devices-per-process", "1"), 0), (None, 1)])
 def test_gpus_nothing_can_count_are_split_only_as_the_launch_states(tmp_path, split, started):
-    """On a GPU host whose GPUs neither the driver nor `nvidia-smi` counts, a launch of one process starts,
+    """On a GPU host reached over ssh, where `nvidia-smi` does not answer, a launch of one process starts,
     and one of several with the GPUs each takes; several with no split stated are refused, as each would open
     every GPU."""
+    (tmp_path / "ssh").write_text("#!/bin/sh\nexit 127\n")
+    (tmp_path / "ssh").chmod(0o755)
     uncounted = {name: value for name, value in GPU_HOST.items() if name != "CUDA_VISIBLE_DEVICES"}
     processes = () if split == () else ("--processes-per-host", "2", *(split or ()))
-    launch = launcher("--dry-run", "--hosts", "uncounted.invalid", *processes, "--", sys.executable, "-c",
-                      "pass", env={**uncounted, "PATH": str(tmp_path)})
+    launch = launcher("--dry-run", "--hosts", "uncounted", "--port", "1", *processes, "--", "program",
+                      env={**uncounted, "PATH": os.pathsep.join((str(tmp_path), os.defpath))})
     said = output(launch, timeout=120)
-    assert launch.returncode == started, said
+    assert launch.returncode == started and ("pool: " in said) == (started == 0), said
 
 
 def test_a_slurm_allocation_starts_one_task_a_node_with_the_nodes_cpus():

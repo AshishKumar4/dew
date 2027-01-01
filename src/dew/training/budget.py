@@ -136,7 +136,7 @@ class Plateau:
             raise ValueError("Plateau needs evals >= 1 and min_delta >= 0")
 
 
-def reads_passes(cadences: Iterable[object]) -> bool:
+def reads_passes(cadences: Iterable[Cadence | str | datetime.timedelta | None]) -> bool:
     """Whether one of a run's `cadences`, its evaluations', its checkpoints' or a split's, falls at a pass of
     its data (`EPOCH`, `PASSES`), which a run bounded otherwise than in epochs or examples then counts
     (`dew.data.compile`'s `count_passes`); a run whose cadences read none compiles its data without them."""

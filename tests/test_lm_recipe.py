@@ -290,7 +290,8 @@ def test_a_run_decodes_by_the_tokenizer_its_data_states(tmp_path):
     run = tiny(LMRunConfig(data=windows(tokens), max_new_tokens=2, trainer=TrainerConfig(
         name="read", checkpoint_dir=str(tmp_path), steps=1, multi_host=False, checkpoint_final=True)),
         '{"emb_features": 16, "num_layers": 1, "num_heads": 2}')
-    assert run.tokenizer is None and run.prepare().run.tokenizer == written
+    prepared = run.prepare().run
+    assert run.tokenizer is None and isinstance(prepared, LMRunConfig) and prepared.tokenizer == written
     assert int(run.run().step) == 1
     assert LMRunConfig.load(str(tmp_path / "read")).tokenizer == written
     assert int(dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, steps=2)).run().step) == 2

@@ -96,6 +96,7 @@ def test_a_dynamics_run_resumes_over_the_tokenizer_step_it_started_over(tmp_path
     dynamics(1).prepare().train("dynamics")
     tokenizer(TOKENIZER_STEPS + 2).prepare().train("tokenizer")
     resumed = dynamics(2).prepare()
+    assert isinstance(resumed.run, WorldModelRunConfig)
     assert resumed.run.tokenizer == TokenizerConfig(str(tmp_path / "tokenizer"), TOKENIZER_STEPS)
     assert int(resumed.train("dynamics").step) == 2
 

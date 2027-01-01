@@ -37,6 +37,7 @@ verification overlaps generation.
 
 from __future__ import annotations
 
+import functools
 import logging
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -48,14 +49,7 @@ from uuid import uuid4
 import jax
 
 from dew.inference.engine import settled
-from dew.inference.rollouts import (
-    INFRASTRUCTURE,
-    DatedDraws,
-    Draw,
-    RolloutServer,
-    SessionServer,
-    counted,
-)
+from dew.inference.rollouts import INFRASTRUCTURE, DatedDraws, Draw, RolloutServer, SessionServer, counted
 
 from .episodes import Environment, Episode, EpisodeId, EpisodeProgress, EpisodeStatus, session_of, step_action
 from .rollout import PromptTask, Reward, scored_draw
@@ -100,6 +94,8 @@ class _Handle:
     cancelled: bool = False
     first: Future[Draw] | None = None
     """The session's first call, None before it."""
+    binding: str = field(default_factory=lambda: uuid4().hex)
+    """What names the session: its record, and its calls' session on a server that keeps one."""
 
 
 class EnvironmentSource:
@@ -160,6 +156,7 @@ class EnvironmentSource:
             with self._lock:
                 self._handles[future] = handle
             future.add_done_callback(self._forget)
+            future.add_done_callback(functools.partial(self._ended, handle))
             futures.append(future)
         return futures
 
@@ -193,13 +190,17 @@ class EnvironmentSource:
             self._handles.pop(future, None)
 
     def _draw(self, context: tuple[int, ...], key: jax.Array, handle: _Handle,
-              stated: Mapping[str, int | str]) -> Future[Draw] | None:
-        """One call on the server, with the count of a looped model's passes `submit` admitted and the
-        session it goes on (`stated`), finished, or None when the session is cancelled while it runs."""
+              counted_by: Mapping[str, int]) -> Future[Draw] | None:
+        """One call on the server, with the count of a looped model's passes `submit` admitted
+        (`counted_by`), on the handle's session where the server keeps one, finished, or None when the session
+        is cancelled while it runs."""
         handle.wake.clear()
         if handle.cancelled:
             return None
-        pending = self.server.submit(context, self.max_new_tokens, key=key, **stated)
+        server, tokens = self.server, self.max_new_tokens
+        pending = (server.submit(context, tokens, key=key, session_id=handle.binding, **counted_by)
+                   if isinstance(server, SessionServer) else
+                   server.submit(context, tokens, key=key, **counted_by))
         handle.first = handle.first or pending
         pending.add_done_callback(lambda _: handle.wake.set())
         handle.wake.wait()
@@ -210,15 +211,15 @@ class EnvironmentSource:
         return pending
 
     def _play(self, episode: EpisodeProgress, environment: Environment, key: jax.Array,
-              handle: _Handle, stated: Mapping[str, int | str]) -> None:
-        """Run the episode's turns, each a draw on the server as `stated` (`_draw`) and an environment
-        step."""
+              handle: _Handle, counted_by: Mapping[str, int]) -> None:
+        """Run the episode's turns, each a draw on the server with its admitted count (`counted_by`) and an
+        environment step."""
         episode.begin(environment.reset())
         for turn in range(self.max_turns):
             context = episode.next_context(max_prompt_tokens=self.max_prompt_tokens)
             if context is None:
                 return
-            drawn = self._draw(context, jax.random.fold_in(key, turn), handle, stated)
+            drawn = self._draw(context, jax.random.fold_in(key, turn), handle, counted_by)
             if drawn is None:
                 episode.stop(EpisodeStatus.CANCELLED, "cancelled by the scheduler")
                 return
@@ -235,13 +236,12 @@ class EnvironmentSource:
     def _run(self, task: Task, identity: EpisodeId, version: int, key: jax.Array, handle: _Handle,
              counted_by: Mapping[str, int]) -> Session:
         episode = EpisodeProgress(identity, self.server.sampling)
-        binding = uuid4().hex
-        session = {"session_id": binding} if isinstance(self.server, SessionServer) else {}
+        binding = handle.binding
         broken = False
         try:
             with self.environment(task, identity) as environment:
                 try:
-                    self._play(episode, environment, key, handle, {**counted_by, **session})
+                    self._play(episode, environment, key, handle, counted_by)
                 except INFRASTRUCTURE:
                     raise
                 except BaseException:
@@ -256,19 +256,18 @@ class EnvironmentSource:
                 raise
             # The draw's, the environment's or the verifier's boundary failed: infrastructure, retried.
             episode.abort(EpisodeStatus.ERROR, _failure(error))
-        finally:
-            self._ended(binding)
         # Each call keeps its draw whole, the engine's routing and sampling support with it.
         return replace(session_of(episode.episode(version, binding), group=""), task=task.id)
 
-    def _ended(self, session: str) -> None:
-        """Let the server go of what it keeps for the `session` an episode drew on, where it keeps one. A
-        replica that cannot be told costs its cache and no episode: what was drawn is whole, and the next
-        draw there fails where the replica is gone."""
-        if not isinstance(self.server, SessionServer):
+    def _ended(self, handle: _Handle, future: Future[Session]) -> None:
+        """Let the server go of what it keeps for the session an episode drew on, where it drew and the server
+        keeps one: once its `future` is settled, which waits for no engine's answer to it. A replica that
+        cannot be told costs its cache and no episode: what was drawn is whole, and the next draw there fails
+        where the replica is gone."""
+        if handle.first is None or not isinstance(self.server, SessionServer):
             return
         try:
-            self.server.close_session(session)
+            self.server.close_session(handle.binding)
         except INFRASTRUCTURE as error:
             _log.warning("an episode's session was not ended on its server: %s", _failure(error))
 

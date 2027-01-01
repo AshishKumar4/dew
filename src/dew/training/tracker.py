@@ -24,13 +24,13 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TextIO
+from typing import TYPE_CHECKING, Protocol, TextIO
 
 import jax
 import numpy as np
 
 from dew._cleanup import attempted
-from dew._records import integer, record
+from dew._records import JSON, integer, record
 from dew.artifacts import (
     Artifact,
     Decisions,
@@ -354,7 +354,7 @@ class LocalTracker(_OwnedTracker):
         self._write('records.jsonl', {'type': type(value).__name__, 'step': step,
                                     'time': time.time(), 'files': [path.name for path in files]})
 
-    def records(self, kind: type) -> list[dict[str, Any]]:
+    def records(self, kind: type) -> list[Mapping[str, JSON]]:
         """The fields of each record of `kind` the journal holds (`artifact`), in the order they were
         reported, as `tracker_json` wrote them; none where no report wrote one yet."""
         self._check()

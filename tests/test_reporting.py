@@ -121,18 +121,23 @@ def test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_
     assert any(fresh.glob("*-cache")) and warned, caplog.records
 
 
-def test_a_run_record_states_every_package_dew_runs_on_that_is_installed():
-    """What a run's record says trained it is each dependency Dew declares that is installed here, its
-    extras' among them, at its release, beside the Python: no list of names kept apart from them."""
+def test_a_run_record_states_the_release_of_every_package_dew_requires():
+    """What a run's record says trained it is each package Dew's project file requires, at its installed
+    release, beside the Python: a requirement added there is recorded with no list of names kept apart."""
     import importlib.metadata
     import platform
+    import tomllib
+    from pathlib import Path
 
-    from dew import _stated
+    from packaging.requirements import Requirement
+
     from dew.telemetry.records import packages_installed
 
+    project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["project"]
+    required = [requirement for requirement in map(Requirement, project["dependencies"])
+                if requirement.marker is None or requirement.marker.evaluate()]
     held = packages_installed()
-    assert held["python"] == platform.python_version() and {"jax", "jaxlib", "flax", "numpy"} <= held.keys()
-    installed = {distribution.metadata["Name"].lower().replace("_", "-").replace(".", "-")
-                 for distribution in importlib.metadata.distributions()}
-    assert held.keys() - {"python", "dewml"} == _stated.dependencies() & installed
-    assert all(held[name] == importlib.metadata.version(name) for name in held if name != "python")
+    assert held["python"] == platform.python_version()
+    assert {requirement.name: held.get(requirement.name.lower().replace("_", "-"))
+            for requirement in required} == {
+        requirement.name: importlib.metadata.version(requirement.name) for requirement in required}

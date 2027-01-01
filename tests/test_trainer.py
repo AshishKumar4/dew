@@ -215,10 +215,11 @@ ENDINGS = {
     "best weights, local": Ending(
         {**LOCAL, "checkpoint_final": False, "best": Best("val/loss", mode="min", weights_only=True)},
         {"published": (True, True), "kept": "weights"}, saves=copied),
-    # A landed local copy is not written over by a save that then lands short, nor its step evaluated.
+    # A landed local copy is not written over by a save that then lands short, nor its step evaluated; the
+    # final evaluation's winner is written, whatever the run's saves are.
     "live, local, save short": Ending(
         {"steps": 3, "eval_every": 2, "checkpoint_final": False},
-        {"copied": [2], "scored": [3], "committed": []}, live=True,
+        {"copied": [2], "scored": [3], "committed": [3]}, live=True,
         saves=lambda root: saves(root, Copying, {2}, local=True, keep=10)),
     # A due save refused for room is not tried again for the evaluation, which waits for the next (row 17774);
     # a stream that ends on it lands it before a final validation that then fails.

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from dew._coordination import agreed, agreed_count, from_every_process
 from dew.telemetry import profile as telemetry_profile
 from dew.telemetry.instrumentation import BOUND_MARKS, logged_utilization
-from dew.telemetry.records import ProfileTraced, Record, StepCompiled, StepLaunched
+from dew.telemetry.records import ProfileTraced, Record, StepCompiled, StepLaunched, reported_number
 from dew.training._lowering import KernelRecord, kernel_summary
 from dew.training.tracker import LocalTracker
 
@@ -381,7 +381,7 @@ class ProfileReport:
         logged = {key: value for step, scalars in journal.scalars()
                   if step == warmup + steps for key, value in scalars.items()}
         compiled = journal.records(StepCompiled)
-        compiles = [entry["seconds"] for entry in compiled]
+        compiles = [reported_number(entry["seconds"], "seconds") for entry in compiled]
         # The program the window ran: the one its last step ran, by its batch signature's digest
         # (`ProfileTraced.signature`), compiled then or earlier, a signature read again after another's
         # reusing its program (row 6822).
@@ -392,6 +392,7 @@ class ProfileReport:
         launched = [entry["kernels"] for entry in journal.records(StepLaunched)
                     if entry["signature"] == program]
         kernels = launched[-1] if launched else plan.get("kernels") if isinstance(plan, dict) else None
+        assert kernels is None or isinstance(kernels, dict), "a step's kernels are recorded as their record"
         manifest = json.loads((capture / "manifest.json").read_text())
         reasons = manifest.get("capture_reasons") or []
         planes = {} if reasons else device_events(capture)[0]

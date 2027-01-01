@@ -174,8 +174,8 @@ def placed_abstract(mesh: Mesh, batch: Batch, *, whole: bool = False) -> Batch:
     if host:
         return with_host(placed_abstract(mesh, device, whole=whole), host)
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), jnp.result_type(leaf)), batch)
-    # The validity a pool's share is placed with (`shard_batch`), its shape alone.
-    shapes = filled_validity(shapes) if jax.process_count() > 1 and not whole else shapes
+    # The validity a pool's share is placed with (`shard_batch`), traced: no mask is made for its shape.
+    shapes = jax.eval_shape(filled_validity, shapes) if jax.process_count() > 1 and not whole else shapes
     placed = (lambda shape: shape) if whole else _placed_rows(mesh)
 
     def shape(leaf: jax.ShapeDtypeStruct, sharding: NamedSharding) -> jax.ShapeDtypeStruct:

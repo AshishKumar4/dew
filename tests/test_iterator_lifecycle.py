@@ -359,17 +359,15 @@ def test_a_killed_program_leaves_no_loading_worker_running():
 
 def test_a_pools_batch_is_planned_from_its_shapes_alone(monkeypatch):
     """What a pool plans its step from is the tree its share is placed as, validity included, whether the
-    share is read or its shapes are known alone: a tree of shapes gains its validity as a shape, no array made
-    for it."""
+    share is read or its shapes are known alone: no mask is made for its shape, no array reaching a device."""
     from dew.distributed.batches import placed_abstract
     from dew.nn.inputs import ModelInputs, filled_validity
 
     read = {"inputs": ModelInputs(np.zeros((BATCH, 4), np.int32))}
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), read)
-    filled = filled_validity(shapes)
-    assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(filled)), filled
-    assert jax.tree.structure(filled) == jax.tree.structure(filled_validity(read))
+    placed = jax.tree.structure(filled_validity(read))
     monkeypatch.setattr(jax, "process_count", lambda: 2)
     mesh = MeshSpec().build()
-    planned, known = (placed_abstract(mesh, batch) for batch in (read, shapes))
-    assert planned == known and jax.tree.structure(planned) == jax.tree.structure(filled)
+    with jax.transfer_guard_host_to_device("disallow_explicit"):
+        planned, known = (placed_abstract(mesh, batch) for batch in (read, shapes))
+    assert planned == known and jax.tree.structure(planned) == placed

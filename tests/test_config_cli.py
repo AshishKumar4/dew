@@ -121,23 +121,41 @@ def test_a_mapping_of_class_records_reads_from_one_flag_and_round_trips_its_reco
     assert parse(_Schedules, []).schedules == {}
 
 
-def test_a_python_files_run_is_encoded_once_before_it_trains(tmp_path, monkeypatch):
-    """`dew train file.py` reads the file's run back from one record of it: each chain is encoded once, since
-    encoding one prepares its sources, and a chain the record cannot describe trains as Python built it."""
-    from dew._cli.main import run_named
-    from dew.data import Memory, records
+def test_a_python_files_run_is_recorded_once_before_it_trains(tmp_path):
+    """`dew train file.py` reads the file's run back from one record of it. Recording a chain prepares it
+    again, its sources looked up and its configured steps called, so the file's run is prepared as often as
+    building it, recording it and reading the record back prepare it, each once; and a chain no record
+    describes trains as Python built it."""
+    import sys
 
-    encoded = []
-    encode = records.encode
-    monkeypatch.setattr(records, "encode", lambda chain: encoded.append(chain) or encode(chain))
-    (tmp_path / "recorded_run.py").write_text(
-        "from diffusion_support import images_of\nfrom dew.config import RunConfig\n"
-        "run = RunConfig(data=images_of('tfds://oxford_flowers102', 64))\n")
-    (tmp_path / "unrecorded_run.py").write_text(
-        "from dew.config import RunConfig\nfrom dew.data import Memory\n"
-        "run = RunConfig(data=Memory({'x': [1, 2]}).map(lambda row: row))\n")
-    run = run_named(str(tmp_path / "recorded_run.py"), ())
-    assert run.trainer.name == "recorded_run" and len(encoded) == 1
-    encoded.clear()
-    kept = run_named(str(tmp_path / "unrecorded_run.py"), ())
-    assert len(encoded) == 1 and isinstance(kept.data, type(Memory({"x": [1]}).map(len)))
+    from dew._cli.main import run_named
+
+    (tmp_path / "counted_run.py").write_text("""
+from dew.config import RunConfig
+from dew.data import Memory
+
+PREPARED = []
+
+
+def halves(rows):
+    PREPARED.append(rows)
+    return rows.batch(2)
+
+
+run = RunConfig(data=Memory({"x": [1, 2, 3, 4]}).pipe(halves))
+unrecorded = RunConfig(data=Memory({"x": [1, 2]}).map(lambda row: row))
+""")
+    read = run_named(str(tmp_path / "counted_run.py"), ())
+    held = sys.modules["counted_run"]
+    total = len(held.PREPARED)
+    held.PREPARED.clear()
+    record = held.run.record()
+    recorded = len(held.PREPARED)
+    again = RunConfig.read(record, trust=("counted_run",))
+    both = len(held.PREPARED)
+    assert read.trainer.name == "counted_run" and read.data == again.data
+    assert recorded > 0 and total == 1 + both, (total, recorded, both)
+
+    path = tmp_path / "unrecorded_run.py"
+    path.write_text("from counted_run import unrecorded as run\n")
+    assert run_named(str(path), ()).data is held.unrecorded.data

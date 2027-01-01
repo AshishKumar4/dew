@@ -165,7 +165,8 @@ def test_a_run_of_no_checkpoint_cadence_keeps_and_restores_the_best_model_it_sco
     step 3 of 5."""
     ran = trained(tmp_path, 1, checkpoint_every=None, eval_every=1, restore_best=True)
     assert ran.kept == [(3, "weights"), (5, "state")]
-    np.testing.assert_allclose(ran.state.variables["params"]["w"], 1 - 0.8 ** 3, rtol=1e-6)
+    third = trained(None, steps=3)
+    np.testing.assert_array_equal(ran.state.variables["params"]["w"], third.state.variables["params"]["w"])
 
 
 def test_a_pause_ranks_its_step_so_a_resume_restoring_the_best_restores_it(tmp_path):

@@ -646,6 +646,7 @@ def test_a_layouts_price_counts_its_commit_as_often_as_the_step_runs_it(gated):
     once a split where the devices gate it; the fields its commit moves over the host link go as often."""
     import types
 
+    from dew.nn.kernels import generation
     from dew.telemetry.instrumentation import step_flops
     from dew.training import streaming
     from dew.training.transaction import Committed
@@ -657,15 +658,17 @@ def test_a_layouts_price_counts_its_commit_as_often_as_the_step_runs_it(gated):
                    for field in dataclasses.fields(Committed)})
         return jax.jit(run).lower(jnp.ones((width, width), jnp.float32)).compile()
 
-    micro, commit = squared(8, last=True if gated else None), squared(16)
+    # A matrix of twice the width squares in eight times the work: with its commits, each of the two plans
+    # runs four microbatches' worth a batch, and every quotient below is a power of two's, exact.
+    micro, commit = squared(8, last=True if gated else None), squared(8 if gated else 16)
     plan = types.SimpleNamespace(executable=micro, split=2, prepare=None,
                                  commit=types.SimpleNamespace(executable=commit))
     step, update = step_flops(micro).hardware, step_flops(commit).hardware
-    assert update == 8 * step > 0
     commits = 2 if gated else 1 / 4
-    price, alone = (streaming.priced(plan, jnp.float32, 4, moved) for moved in (1 << 20, 0))
-    assert price.compute == pytest.approx(alone.compute)
-    whole = streaming.priced(types.SimpleNamespace(executable=micro, split=1, prepare=None, commit=None),
-                             jnp.float32, 1, 1 << 20)
-    assert price.compute == pytest.approx((2 * step + commits * update) / step * whole.compute)
-    assert price.host == pytest.approx(commits * whole.host) and alone.host == 0
+    assert update == (1 if gated else 8) * step > 0 and 2 * step + commits * update == 4 * step
+    alone = types.SimpleNamespace(executable=micro, split=1, prepare=None, commit=None)
+    with generation.assumed(generation.gpu_target("h100")):
+        whole = streaming.priced(alone, jnp.bfloat16, 1, 1 << 20)
+        price, resident = (streaming.priced(plan, jnp.bfloat16, 4, moved) for moved in (1 << 20, 0))
+    assert price.compute == resident.compute == 4 * whole.compute
+    assert price.host == commits * whole.host > 0 and resident.host == 0

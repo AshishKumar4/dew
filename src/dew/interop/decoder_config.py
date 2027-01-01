@@ -383,7 +383,7 @@ def rope_part(spelling: RopeSpelling, *, ramps: tuple[str, ...] | None = None,
     return ConfigPart(read, lambda model: written_ropes(model, spelling))
 
 
-def partial_rope_record(held: CausalTransformer | ResolvedKind) -> dict[str, object]:
+def partial_rope_record(held: CausalTransformer | ResolvedKind) -> Mapping[str, object]:
     """`partial_rope_entry` backwards: the rope record of a model's rotary, or of one layer kind's, its ramp's
     stated fields beside its base and the fraction of each head it turns."""
     ramp = held.rope_scaling

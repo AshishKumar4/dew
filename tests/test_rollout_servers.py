@@ -565,6 +565,10 @@ def token_route():
                 held.serves = int(request["new_version"])
                 self.answer(200, {"success": True})
                 return
+            if self.path == "/close_session":
+                # A token-only service serves none of vLLM's RL routes.
+                self.answer(404, {})
+                return
             first = 10 + held.serves
             held.arrived.put(self.path)
             if held.answers.get(timeout=60) == "hold":
@@ -922,7 +926,7 @@ def test_an_episodes_turns_go_to_one_replica_and_its_session_ends_with_it(fleet,
     from dew.sampling.text import Sampling
 
     for engine in fleet:
-        engine.state.update(version=1, generation_only=case == "token routes alone")
+        engine.state.update(version=1, passes=1, generation_only=case == "token routes alone")
     server = VLLMGenerateServer(tuple(engine.url for engine in fleet),
                                 Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)), lambda *_: None,
                                 version=1, workers=4, timeout=30.0)
@@ -935,7 +939,7 @@ def test_an_episodes_turns_go_to_one_replica_and_its_session_ends_with_it(fleet,
     assert [session.status for session in played] == [ended] * 4, played
     drawn = [[session for path, _, session in engine.calls if path == "/inference/v1/generate"]
              for engine in fleet]
-    assert None not in sum(drawn, [])
+    assert not any(None in calls for calls in drawn)
     assert all(calls.count(session) == 3 for calls in drawn for session in calls)
     sessions = set(drawn[0]) | set(drawn[1])
     assert len(sessions) == 4 and not set(drawn[0]) & set(drawn[1])

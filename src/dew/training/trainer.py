@@ -141,7 +141,7 @@ from dew.training._fit import (
 )
 from dew.training._windows import resumed_stepping
 from dew.training._written import read_taken, reported_outcome, saved_checkpoint, saved_programs, saves_landed
-from dew.training.budget import Horizon, Pause, Plateau, reads_passes
+from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
 from dew.training.contest import admitted, challenger_compiled, contested, contests_ended, placing, unproven
@@ -1368,16 +1368,12 @@ class Trainer(Generic[Loss, Effects]):
         startup = Startup() if startup is None else startup
         with startup.phase("target", "verifying the saved target", when=self._ahead_handed is not None):
             self._handed_ahead()
-        splits = handed_splits(validation)
         loader, held, tokens, steps, examples, self.accumulation = run_data(
-            self.objective, dataset, splits,
+            self.objective, dataset, handed_splits(validation),
             horizon=Horizon(steps=steps, epochs=epochs, tokens=tokens, examples=examples,
                             max_tokens=max_tokens),
             update=self.update,
-            startup=startup, resume=self.data_resume, count_passes=reads_passes((
-                eval_every, checkpoint_every,
-                *(split.every for split in (splits.values() if isinstance(splits, Mapping) else ())
-                  if isinstance(split, EvalSuite)))))
+            startup=startup, resume=self.data_resume, cadences=(eval_every, checkpoint_every))
         self._reading(loader, device_prefetch, examples=examples, steps=steps)
         self._horizon(None if steps is None else steps // self.accumulation)
         # Its cadences resolved against the run's length, its scores declared, its best and stop policies,
@@ -2204,9 +2200,8 @@ class Trainer(Generic[Loss, Effects]):
                            declared=plan.declared, objective=self.objective, implicit=ranked)
         if plan.held_best and evaluation_due:
             run.best.offer(ranking, dataclasses.replace(state, compute=None))
-        # A winner is written whatever cadence the periodic saves have, or none (`Keep.ranked`).
-        winners = ranked_candidates(checkpoints, ranking) if (
-            evaluation_due and checkpoints is not None) else ()
+        due = evaluation_due and checkpoints is not None
+        winners = ranked_candidates(checkpoints, ranking) if due else ()
         if not run.stopped and scores and scoring.stops and plan.plateaued(run, scores):
             self._take(plan, run, interval, state, unlogged=True)
             run.stopped = True

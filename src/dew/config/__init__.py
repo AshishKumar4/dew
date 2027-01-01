@@ -501,12 +501,12 @@ def unrecorded(record: Mapping[str, JSON]) -> list[str]:
     """Why each chain of a run's class `record` (`RunConfig.record`) is not recorded (`_chain_record`), none
     where the record rebuilds them all: a run built in Python with a step the record cannot describe trains
     as built, and its run.json, which says why, refuses to rebuild it."""
-    def reasons(chain: JSON) -> list[str]:
+    def reasons(chain: object) -> list[str]:
         if not isinstance(chain, Mapping):
             return []
         splits = chain.get("splits")
         if isinstance(splits, list):
-            return [reason for _, split in splits for reason in reasons(split)]
+            return [reason for named in splits if isinstance(named, list) for reason in reasons(named[1])]
         return [str(chain["unrecorded"])] if "unrecorded" in chain else []
 
     fields = _records.record(record["fields"], "a run's fields")

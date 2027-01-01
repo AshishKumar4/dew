@@ -153,7 +153,7 @@ def test_a_generations_row_index_grows_with_its_rows_alone(tmp_path):
     from dew.data.pipeline import Pipeline
 
     loading = Loading(workers=0, threads=1, read_buffer=1)
-    sizes = {}
+    sizes, named = {}, {}
     for outputs in (8, 64):
         chain = Pipeline(Memory([{"id": index} for index in range(4)])).flat_map(Split(outputs))
         generation = publish(chain, Cache(str(tmp_path / str(outputs))), read="indexed", loading=loading)
@@ -168,5 +168,6 @@ def test_a_generations_row_index_grows_with_its_rows_alone(tmp_path):
         whole = [{**held[json.dumps(index)], "output": value, **unstated}
                  for index in range(4) for value in range(outputs)]
         encoded = json.dumps(whole, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-        assert page["accepted"] == hashlib.sha256(encoded).hexdigest()
+        named[outputs] = page.get("accepted"), hashlib.sha256(encoded).hexdigest()
     assert sizes[64] < 2 * sizes[8], sizes
+    assert all(stated == digest for stated, digest in named.values()), named

@@ -581,26 +581,31 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
                                       layout: Layout | None, dtype: DTypeLike | None,
                                       param_dtype: DTypeLike | Literal["auto"] | None, on_host: bool,
                                       weights: bool, max_seq_len: int | None,
-                                      building: Mapping[str, object], hub: str = "") -> Loaded:
-    """The native release in `source`, of the Hub repository `hub` where it is one's snapshot, as the `kind`
-    of source a run starts from: its run's step (`dew.inference.models.ReleasedRun`) as the
-    bundle its record names (`saved_source`; a model in its native layout where no family's writes it, row
-    4785), placed on `mesh` under `layout`, or on the host (`on_host`), every tree of it, computing in `dtype`
-    and stored in `param_dtype` ("auto": as the release stores it), its weights read where `weights` asks,
-    else their shapes alone from the files' headers (`ReleasedRun.shapes`). The load's `max_seq_len` is the
-    cache the model is reloaded at, as every task sizes it (`dew.inference.tasks.cache_sized`: a learned
-    position table keeps its rows). A load option that builds a family's model another way (`building`, set
-    where neither None nor False, a 0 among them) is refused, as the release builds the model its run
-    recorded, and so is a bundle of another kind than `kind`."""
+                                      building: Mapping[str, object], revision: str | None = None,
+                                      commit: Path | None = None) -> Loaded:
+    """The native release in the directory `source`, or the Hub repository whose metadata snapshot `commit` is
+    (`release_snapshot`), as the `kind` of source a run starts from: its run's step
+    (`dew.inference.models.ReleasedRun`) as the bundle its record names (`saved_source`; a model in its native
+    layout where no family's writes it, row 4785), placed on `mesh` under `layout`, or on the host
+    (`on_host`), every tree of it, computing in `dtype` and stored in `param_dtype` ("auto": as the release
+    stores it), its weights read where `weights` asks, else their shapes alone from the files' headers
+    (`ReleasedRun.shapes`). The load's `max_seq_len` is the cache the model is reloaded at, as every task
+    sizes it (`dew.inference.tasks.cache_sized`: a learned position table keeps its rows). A load option that
+    builds a family's model another way (`building`, set where neither None nor False, a 0 among them) is
+    refused, as the release builds the model its run recorded, and so is a bundle of another kind than
+    `kind`."""
     from dataclasses import replace
 
     from dew.inference.models import ReleasedRun
 
-    given = [name for name, value in building.items() if value is not None and value is not False]
+    given = [name for name, value in {"revision": revision, **building}.items()
+             if value is not None and value is not False]
     if given:
         raise ValueError(f"{source} is a run's native release, which builds the model its run recorded; "
                          f"load it without {', '.join(given)}")
-    run = replace(ReleasedRun.of(str(source)), shapes=not weights, hub=hub)
+    directory = source if commit is None else release_snapshot(str(source), commit, weights=weights)
+    run = replace(ReleasedRun.of(str(directory)), shapes=not weights,
+                  hub="" if commit is None else str(source))
     # On the host, read into host arrays from storage, so no accelerator holds the weights on the way.
     return saved_source(run, kind, source, "load", dtype=dtype, max_seq_len=max_seq_len).loaded(
         run, ema=None, mesh=mesh, layout=layout, dtype=dtype,
