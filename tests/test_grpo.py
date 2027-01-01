@@ -69,7 +69,6 @@ from dew.telemetry.instrumentation import hlo_instructions
 from dew.training import Layout, MeshSpec, Trainer
 from dew.training.phase_passes import SampledPasses
 
-
 # --- the objective -------------------------------------------------------------
 
 
