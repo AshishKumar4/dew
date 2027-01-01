@@ -217,11 +217,12 @@ def cached_trunk(objective, params, prepared, inputs, *, train: bool, rngs, open
                  layers, progress, model, depths: bool, watched: bool):
     """Run `objective._trunk_raw` once per `(canonical model, inputs, context)` inside `caching_trunks`,
     replaying its closed jaxpr via `eval_jaxpr` so changing `head_tile` never retraces the backbone."""
+    raw = functools.partial(objective._trunk_raw, params, prepared, inputs, train=train, rngs=rngs,
+                            opened=opened, packing=packing, layers=layers, progress=progress, model=model,
+                            depths=depths, watched=watched)
     cache = _TRUNK_CACHE.get()
     if cache is None:
-        return objective._trunk_raw(params, prepared, inputs, train=train, rngs=rngs, opened=opened,
-                                    packing=packing, layers=layers, progress=progress, model=model,
-                                    depths=depths, watched=watched)
+        return raw()
     from dew.nn.backbones.decoder_block import forward_module_key
     from dew.nn.kernels import options as kernel_options
     from dew.nn.sharding import _SCHEDULE
@@ -229,9 +230,7 @@ def cached_trunk(objective, params, prepared, inputs, *, train: bool, rngs, open
     target_model = objective.model if model is None else model
     model_key = forward_module_key(target_model)
     if model_key is None:
-        return objective._trunk_raw(params, prepared, inputs, train=train, rngs=rngs, opened=opened,
-                                    packing=packing, layers=layers, progress=progress, model=model,
-                                    depths=depths, watched=watched)
+        return raw()
     leaves, in_tree = jax.tree.flatten((params, prepared, inputs, rngs, packing, progress))
     dyn_pos = tuple(i for i, leaf in enumerate(leaves) if isinstance(leaf, jax.Array))
     dyn_vals = [leaves[i] for i in dyn_pos]
@@ -243,9 +242,7 @@ def cached_trunk(objective, params, prepared, inputs, *, train: bool, rngs, open
         hash(key)
     except TypeError as unhashable:
         _log.debug("trunk replay key unhashable; tracing directly: %s", str(unhashable))
-        return objective._trunk_raw(params, prepared, inputs, train=train, rngs=rngs, opened=opened,
-                                    packing=packing, layers=layers, progress=progress, model=model,
-                                    depths=depths, watched=watched)
+        return raw()
     schedule = _SCHEDULE.get()
     fresh: dict[str, tuple] = {}
 
@@ -282,9 +279,7 @@ def cached_trunk(objective, params, prepared, inputs, *, train: bool, rngs, open
     held = _cache.holding(cache, key, made, 8)
     taken = fresh.get("traced") or held
     if taken is None:
-        return objective._trunk_raw(params, prepared, inputs, train=train, rngs=rngs, opened=opened,
-                                    packing=packing, layers=layers, progress=progress, model=model,
-                                    depths=depths, watched=watched)
+        return raw()
     closed, (out_tree, out_static, arr_pos), pipelined = taken
     if schedule is not None:
         schedule.pipelined = schedule.pipelined or pipelined

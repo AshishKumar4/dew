@@ -381,6 +381,14 @@ def _place_explicit(entry, assigned: tuple[str, ...], explicit: set[str]):
     return None if not combined else combined[0] if len(combined) == 1 else combined
 
 
+def _replaced(array: jax.Array, placed: jax.sharding.NamedSharding, parts: Sequence) -> jax.Array:
+    """`array`, which `placed` places, its dimensions split by `parts`; as it is where they already are."""
+    if list(parts) == list(spec_partitions(placed.spec, array.ndim)):
+        return array
+    return jax.sharding.reshard(array, jax.sharding.NamedSharding(
+        placed.mesh, with_partitions(placed.spec, tuple(parts))))
+
+
 def align_contracted_pair(
     lhs: jax.Array, rhs: jax.Array, dim_l: int, dim_r: int, *,
     only_if: frozenset[str] = frozenset(),
@@ -403,13 +411,7 @@ def align_contracted_pair(
         return lhs, rhs, ()
     lefts[dim_l] = _place_explicit(lefts[dim_l], common, explicit)
     rights[dim_r] = _place_explicit(rights[dim_r], common, explicit)
-    if lefts != list(spec_partitions(left.spec, lhs.ndim)):
-        lhs = jax.sharding.reshard(lhs, jax.sharding.NamedSharding(
-            left.mesh, with_partitions(left.spec, tuple(lefts))))
-    if rights != list(spec_partitions(right.spec, rhs.ndim)):
-        rhs = jax.sharding.reshard(rhs, jax.sharding.NamedSharding(
-            right.mesh, with_partitions(right.spec, tuple(rights))))
-    return lhs, rhs, common
+    return _replaced(lhs, left, lefts), _replaced(rhs, right, rights), common
 
 
 def contracted_placement(
@@ -489,15 +491,9 @@ def contracted_placement(
         rights[d] = _place_explicit(rights[d], tuple(
             n for n in _axes(rights[d]) if n in explicit and n in kept), explicit)
 
-    if lefts != list(spec_partitions(left.spec, lhs.ndim)):
-        lhs = jax.sharding.reshard(lhs, jax.sharding.NamedSharding(
-            left.mesh, with_partitions(left.spec, tuple(lefts))))
-    if rights != list(spec_partitions(right.spec, rhs.ndim)):
-        rhs = jax.sharding.reshard(rhs, jax.sharding.NamedSharding(
-            right.mesh, with_partitions(right.spec, tuple(rights))))
     out_placed = (jax.sharding.NamedSharding(left.mesh, jax.sharding.PartitionSpec(*owned))
                   if summed else None)
-    return lhs, rhs, out_placed, tuple(summed)
+    return _replaced(lhs, left, lefts), _replaced(rhs, right, rights), out_placed, tuple(summed)
 
 
 def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None = None) -> jax.Array:
