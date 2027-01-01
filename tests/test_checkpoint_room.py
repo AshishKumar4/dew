@@ -339,11 +339,11 @@ def test_a_run_ends_on_its_last_save_where_its_storage_deletes_no_older_step(
         return unlink(path, *given, **asked)
 
     def removed(path, *given, **asked):
-        if Path(str(path)) != older:
-            return rmtree(path, *given, **asked)
-        for file in [held for held in older.rglob("*") if left == "stripped" and held.is_file()]:
-            file.unlink()
-        refused(path)
+        if Path(str(path)) == older:
+            for file in [held for held in older.rglob("*") if left == "stripped" and held.is_file()]:
+                file.unlink()
+            refused(path)
+        return rmtree(path, *given, **asked)
 
     def run(steps: int, source=Counting, *, at: Path = directory, **asked):
         checkpoints = Checkpoints(str(at), keep=Keep(latest=1, ranked=False), wait=60.0)
