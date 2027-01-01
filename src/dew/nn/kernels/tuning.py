@@ -224,7 +224,7 @@ class Arguments(Mapping[str, Any]):
     where a kernel call's table holds what it built of them (`call_scope.once_a_call`: a launch's identity),
     so the table holds no trace's tracers past the trace."""
 
-    __slots__ = ("_items", "__weakref__")
+    __slots__ = ("__weakref__", "_items")
 
     def __init__(self, named: Mapping[str, object]) -> None:
         self._items: dict[str, Any] = dict(named)
