@@ -33,7 +33,7 @@ def _words(var, threads: int) -> int:
 def _tile(body: jcore.Jaxpr, target: targets.GpuTarget, threads: int,
           refs: Mapping[core.Atom, int]) -> tuple[facts.Work, int] | None:
     """One program's arithmetic and peak live words. Static scans issue their body once per
-    iteration. A data-dependent trip count or branch gives the sweep no analytical rank."""
+    iteration. A data-dependent trip count or branch has no analytical price."""
     flat, _, _ = programs.flattened(body)
     live = {var for var in flat.outvars if programs.computed(var)}
     words = peak = sum(_words(var, threads) for var in live)

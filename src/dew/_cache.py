@@ -278,7 +278,7 @@ def enable_compilation_cache(path: str):
 
     A bucket's cache (gs://, `is_uri`) is JAX's to read and write; XLA's picks and
     the lowerings, files of this host's, are kept where `_sidecars` says (row 15452),
-    Dew's kernels' picks and verdicts in the bucket (`records_root`).
+    Dew's kernels' verdicts in the bucket (`records_root`).
     JAX's settings the caller made are theirs (`_asked`, row 15453): a kernel
     cache they asked JAX for takes the picks' place, and a threshold they set
     is kept; one they left unset keeps every program (`_keep_every_program`).
@@ -1705,18 +1705,18 @@ same under any of them, as the persistent cache's key reads none."""
 
 
 def keeps_picks() -> bool:
-    """Whether this process reads and stores GPU picks, XLA's and the
-    kernels' alike: not under `--xla_gpu_deterministic_ops`, whose kernels
-    must stay the same between a run and its resumption while other runs
-    measure into the cache. There XLA takes the first configuration that
-    compiles (`enable_compilation_cache`) and Dew's kernels their heuristic
-    ones (`dew.nn.kernels.tuning`), the same in every process."""
+    """Whether this process reads and stores XLA's GPU picks: not under
+    `--xla_gpu_deterministic_ops`, whose kernels must stay the same between
+    a run and its resumption while other runs measure into the cache. There
+    XLA takes the first configuration that compiles
+    (`enable_compilation_cache`), the same in every process, as Dew's
+    kernels always derive theirs."""
     return not deterministic_ops_requested()
 
 
 def measures_picks() -> bool:
-    """Whether this process may measure GPU picks and store them, XLA's and
-    the kernels' alike: where it keeps picks at all (`keeps_picks`), and
+    """Whether this process may have XLA measure its GPU picks and store
+    them: where it keeps picks at all (`keeps_picks`), and
     not beside other work on its GPU, where `gpu-run -n 0.5` asks XLA to
     read its picks and write none (AUTOTUNE_CACHE_MODE_READ), since a
     measurement there is unfair."""

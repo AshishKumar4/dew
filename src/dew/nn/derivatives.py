@@ -1708,8 +1708,8 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
     """A marked span's program, its outputs' structure and its known zeros (`returned`, which `trace()` fills
     as it traces): held at `key` (`_SPANS`) with the facts its trace read while each answers alike, those
     read again wherever it is taken (`_cache.holding`, as every held trace of Dew's), its trace's
-    routes and launches reported again there (`Recorded.replay`: a held SwiGLU span's route and Pallas launch
-    reach the kernel report and the tuner, row 11002); traced afresh, as it is, where no key holds it
+    routes and launches reported again there (`Recorded.replay`: a held span's route and its Pallas launch
+    reach the kernel report, row 11002); traced afresh, as it is, where no key holds it
     (`_span_key`), and recorded afresh at each call where its program may not be held (`_holdable`, held as
     None)."""
     if key is None:

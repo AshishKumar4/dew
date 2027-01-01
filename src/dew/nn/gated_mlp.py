@@ -260,7 +260,7 @@ def _route(case) -> Route:
     """The GEMM selector's route for a grouped product's `case` (`grouped_matmul.grouped_case`), reported
     nowhere (`selection.decided`): the kernel it takes, the one it prefers and why that one refused, and the
     kernel the run names for grouped products."""
-    # Read at a call: a run configuration imports this module, whose domain imports no tuner (test_imports).
+    # Read at a call: a run configuration imports this module, whose domain imports no launch (test_imports).
     from dew.nn.kernels import grouped_matmul
 
     return selection.decided(grouped_matmul.GROUPED, case)
