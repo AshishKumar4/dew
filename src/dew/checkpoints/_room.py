@@ -47,7 +47,6 @@ from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
 import jax
 import numpy as np
-import orbax.checkpoint as ocp
 from etils import epath
 from orbax.checkpoint._src.path.deleter import StandardCheckpointDeleter
 
