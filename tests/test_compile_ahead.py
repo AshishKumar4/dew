@@ -356,10 +356,18 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     """Row 18761: verify compile-only `portable=True` to live `StepCompiler._try_pretrace_ahead`
     (`handed(ahead)`, `portable=False`) pre-trace key identity, XLA-flag mismatch refusal, and live
     zero-trace AOT cache hit."""
+    from dew.distributed.placement import placed_shapes
     from dew.nn.kernels import compiling
     from dew.nn.kernels.generation import assumed, device_target, gpu_target
     from dew.training import compiler as compiler_mod, kept_steps
-    from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for, step_batch
+    from dew.training.ahead import (
+        AheadOfTime,
+        BuildTarget,
+        Executable,
+        planned_need,
+        pretrace_key_for,
+        step_batch,
+    )
     from dew.training.distributed import trainer_scope
 
     archive = tmp_path / "gpu.dew-aot"
@@ -403,6 +411,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     picks.mkdir()
     with trainer_scope(own), own._compiler.recording_pretrace():
         plan = planned(own)
+        start = own._started()
     recorded, links = own._compiler._last_pretrace, own._compiler.links(mesh)
     assert recorded is not None
     with compiling.for_devices(), pytest.MonkeyPatch.context() as mp:
@@ -410,6 +419,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
                                f"--xla_gpu_per_fusion_autotune_cache_dir={picks}")
         kept = kept_steps.packaged(
             plan.executable, {role: program for role, program in plan.inventory() if role != "step"},
+            need=planned_need(plan, placed_shapes(start.abstract, start.shardings), mesh.devices.flat[0]),
             key=recorded.key(target=device_target(mesh.devices.flat[0]), mesh=mesh, links=links,
                              split=plan.split),
             plan={**own.plan, "autotuned": True}, links=links, copies=dict(plan.candidate.copies), mesh=mesh)
@@ -421,6 +431,10 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     assert kept.built is not None and here.memory is not None
     peer = dataclasses.replace(here, memory=here.memory - (4 << 30))
     assert kept.built.differences(peer) == kept.built.differences(here)
+    # What it states is what the step compiled ahead of the same run states, the bytes held and built beside
+    # each of its programs counted (`ahead.planned_need`: the prefetched batches, the prepare's resident
+    # model), never its programs' own memory alone (row 21843).
+    assert ahead.built is not None and kept.built.memory == ahead.built.memory, (kept.built, ahead.built)
 
     # Build one shared CPU pre-trace artifact through public `Trainer.fit` (`19002`), verifying
     # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`.

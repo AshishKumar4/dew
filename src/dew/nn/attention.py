@@ -475,6 +475,12 @@ def _hooked_output(output_hook: Hook | None, fill) -> bool:
             and declared_entrywise(output_hook.fn))
 
 
+def _launched_hook(output_hook: Hook | None, filled: bool) -> Hook | None:
+    """The output hook a call's launch takes (`_hooked_output`) where its mask is `filled` or not: what Rime's
+    planner is asked of (`_rime_declined`) and what its case states of the gate (`attention_case`)."""
+    return output_hook if _hooked_output(output_hook, 0.0 if filled else None) else None
+
+
 def _rime_declined(query, key, value, *, causal: bool, sliding_window, bias, dropout: bool, filled: bool,
                    in_key: bool, prologues, output_hook: Hook | None,
                    **operands) -> Callable[[str], str | None]:
@@ -488,7 +494,7 @@ def _rime_declined(query, key, value, *, causal: bool, sliding_window, bias, dro
     from dew._rime.composites import common as rime_common
 
     fill = 0.0 if filled else None
-    output = output_hook if _hooked_output(output_hook, fill) else None
+    output = _launched_hook(output_hook, filled)
     launched_bias = _kernel_bias(bias, key.shape[-3], 'rime')
     seed = jax.ShapeDtypeStruct((2,), jnp.uint32) if dropout else None
 
@@ -2186,7 +2192,8 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         quantized=quantized_rule(sinks is not None, dropout), filled=filled, in_key=in_key,
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
         launch=launched(query, key) if query.ndim == 4 else None,
-        gate=None if (gating := _rime_gate(output_hook)) is None else GateForm.of(gating))
+        gate=(None if (gating := _rime_gate(_launched_hook(output_hook, filled))) is None
+              else GateForm.of(gating)))
     if tpu and case.splash_mask:
         rows, heads, _ = case.launched
         grid = splash_grid(heads, causal, sliding_window, mask, segment_ids,

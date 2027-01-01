@@ -287,15 +287,19 @@ def test_a_run_saved_with_a_retired_trainer_setting_loads_and_resumes_as_one_now
         RunConfig.read(record).trainer.checkpoints("now")
 
 
-def test_a_saved_steps_and_a_releases_retired_indexer_pin_read_as_no_pin():
-    """The lightning indexer's Pallas Triton scores (`indexer_scores='triton'`, Rime's since), pinned by a
-    step or a release an earlier Dew saved: each reads as no pin (`_records.retired_kernels`:
-    `SavedRun.kernels`, `ReleaseTask.read`), every other pin as written."""
+@pytest.mark.parametrize("retired", [("indexer_scores", "triton"), ("attention", "triton")],
+                         ids=["the indexer's Pallas Triton scores", "the attention's Triton route"])
+def test_a_saved_steps_and_a_releases_retired_pin_read_as_no_pin(retired):
+    """A kernel since retired from its choice, pinned by a step or a release an earlier Dew saved: the
+    lightning indexer's Pallas Triton scores (`indexer_scores='triton'`, Rime's since) and the attention's
+    Triton route (`attention='triton'`, tokamax's kernel, retired with tokamax; row 21849). Each reads as no
+    pin (`_records.retired_kernels`: `SavedRun.kernels`, `ReleaseTask.read`), every other pin as written."""
     from dew.inference.tasks import SavedRun
     from dew.interop.release import ReleaseTask
 
-    pinned, kept = {"indexer_scores": "triton", "attention": "xla"}, {"attention": "xla"}
-    assert SavedRun("", {"kernels": pinned}, 0).kernels == (("attention", "xla"),)
+    kept = {"decode": "xla"}
+    pinned = {retired[0]: retired[1], **kept}
+    assert SavedRun("", {"kernels": pinned}, 0).kernels == (("decode", "xla"),)
     assert ReleaseTask.read({"kernels": pinned}) == ReleaseTask.read({"kernels": kept})
 
 
