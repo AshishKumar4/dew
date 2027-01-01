@@ -925,13 +925,13 @@ class Adapters(NamedTuple):
     def _project(self, rows, factor: jax.Array | WideCopy, counts: jax.Array | None,
                  scatter: jax.Array | Combined | None = None,
                  prior: jax.Array | None = None,
-                 partial: tuple[str, ...] = ()) -> jax.Array:
+                 partial: tuple[str, ...] = (), deferred: bool = True) -> jax.Array:
         if prior is not None:
             assert scatter is None and isinstance(rows, jax.Array)
             compute = _projection_dtype(rows, factor, dtype=self.dtype)
             with _named(self.implementation):
                 return _cache.unintercepted(expert_low_rank.prior_product)(
-                    rows, factor, counts, prior, compute=compute, precision=self.precision)
+                    rows, factor, counts, prior, compute=compute, precision=self.precision, deferred=deferred)
         # Trained in float, as QLoRA trains them, whatever rule quantizes the bank's own products.
         return _cache.unintercepted(expert_projection)(
             rows, factor, counts, self.dtype, self.implementation, self.precision, scatter=scatter,

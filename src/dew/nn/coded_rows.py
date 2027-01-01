@@ -170,16 +170,19 @@ def _fp8(x: jax.Array, form: str, compute: jnp.dtype, floor: float = AMAX_FLOOR)
     if over and depth // _size(x, over) % block:
         return _fp8_shares(x, block, power=power, per_row=per_row, compute=compute, floor=floor, over=over)
     codes, scales = fp8_rows(x, block, power_of_two=power, floor=floor)
-    return _fp8_rows(codes, jnp.repeat(scales, block, axis=-1)[..., :depth], scales[..., 0], per_row=per_row,
-                     power=power, compute=compute)
+    # A row's one scale where its block is the row, no block's read otherwise: an axis splitting the
+    # blocks splits their scales, of which no device holds every row's first (row 21853).
+    row = scales[..., 0] if per_row else None
+    by = jnp.repeat(scales, block, axis=-1)[..., :depth]
+    return _fp8_rows(codes, by, row, power=power, compute=compute)
 
 
-def _fp8_rows(codes: jax.Array, by: jax.Array, row: jax.Array, *, per_row: bool, power: bool,
+def _fp8_rows(codes: jax.Array, by: jax.Array, row: jax.Array | None, *, power: bool,
               compute: jnp.dtype) -> CodedRows:
     """FP8 rows' codes' values (`fp8_rows`'), each code under its block's scale `by`, as `coded_rows` hands
-    them: the codes apart from a row's one scale (`row`) where its block is the row (`per_row`), else the
-    values, and where `compute` holds no product of a code and an fp32 scale, the part it rounds off."""
-    if per_row:
+    them: the codes apart from a row's one scale (`row`) where its block is the row, else the values, and
+    where `compute` holds no product of a code and an fp32 scale, the part it rounds off."""
+    if row is not None:
         return CodedRows(codes.astype(compute), row)
     wide = codes * by
     if power or wide.dtype == compute:
@@ -218,8 +221,7 @@ def _fp8_shares(x: jax.Array, block: int, *, power: bool, per_row: bool, compute
     def local(x: jax.Array) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
         start = jax.lax.axis_index(over) * share
         first, offset = start // block, start % block
-        laid = jax.lax.dynamic_update_slice_in_dim(
-            jnp.zeros((*x.shape[:-1], spans * block), x.dtype), x, offset, axis=-1)
+        laid = laid_in(x, spans * block, offset)
 
         def agreed(peaks: jax.Array) -> jax.Array:
             return agreed_blocks(peaks[..., 0], first, cut, blocks, over)[..., None]
@@ -229,14 +231,26 @@ def _fp8_shares(x: jax.Array, block: int, *, power: bool, per_row: bool, compute
         def held(values: jax.Array) -> jax.Array:
             return jax.lax.dynamic_slice_in_dim(values, offset, share, axis=-1)
 
-        values, row, rest = _fp8_rows(held(codes), held(jnp.repeat(scales, block, axis=-1)), scales[..., 0],
-                                      per_row=per_row, power=power, compute=compute)
+        values, row, rest = _fp8_rows(held(codes), held(jnp.repeat(scales, block, axis=-1)),
+                                      scales[..., 0] if per_row else None, power=power, compute=compute)
         return values, row, rest
 
     split, whole = P(*(None,) * lead, over), P(*(None,) * lead)
     parted = not per_row and not power and at_least_fp32(x.dtype) != compute  # a rest beside the values
     return CodedRows(*manual_map(local, split, (split, whole if per_row else None, split if parted else None),
                                  over=over)(x))
+
+
+def laid_in(plane: jax.Array, width: int, offset: jax.Array) -> jax.Array:
+    """`plane` `[..., share]` laid at `offset` along its last axis in `width` zeros, the zeros placed as
+    `plane` lies over its other axes (`sharding.placed_zeros`, of its type's Explicit placement): a device's
+    share of a split depth laid where it lies in the blocks or steps it spans, inside a map holding that
+    split alone, the rows still split over any axis it leaves Explicit (row 21854)."""
+    from dew.nn.sharding import placed_zeros
+
+    placed = explicit_placement(jax.typeof(plane))
+    zeros = placed_zeros((*plane.shape[:-1], width), plane.dtype, placed, plane)
+    return jax.lax.dynamic_update_slice_in_dim(zeros, plane, offset, axis=-1)
 
 
 def cut_blocks(share: int, size: int, block: int) -> np.ndarray:
@@ -446,9 +460,8 @@ def share_laid(plane: jax.Array, axes: tuple[str, ...]) -> jax.Array:
     from dew.nn.kernels.formats import fp8_share_steps
 
     share = plane.shape[-1]
-    held = jnp.zeros((*plane.shape[:-1], fp8_share_steps(share) * SCALE_DEPTH), plane.dtype)
     start = jax.lax.axis_index(axes) * share
-    return jax.lax.dynamic_update_slice_in_dim(held, plane, start % SCALE_DEPTH, axis=-1)
+    return laid_in(plane, fp8_share_steps(share) * SCALE_DEPTH, start % SCALE_DEPTH)
 
 
 def laid_fp8_shares(variables):

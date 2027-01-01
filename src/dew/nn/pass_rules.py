@@ -39,8 +39,16 @@ from .._records import ADDED, scoped
 from ..batch import FROZEN
 from ..mesh import LOOP_ROWS, mesh_axes, spec_axes, spec_partitions, whole_along
 from .activations import logistic, silu
-from .derivative_kinds import Protected
-from .derivatives import contracted, declared_tangent
+from .derivative_kinds import KernelGlue, Protected
+from .derivatives import (
+    Realization,
+    Statement,
+    bind,
+    contracted,
+    declared_tangent,
+    with_cotangent_arrived,
+    with_gradients_formed_at,
+)
 from .kernels.norm_swiglu import streaming_row_chunk, streaming_working_bytes
 from .precision import accumulated, at_least_fp32, rms_statistics, widened
 from .sharding import (
@@ -439,6 +447,7 @@ class MemoryBank(NamedTuple):
     pending: jax.Array | None = None
     writes: tuple[jax.Array, ...] | None = None
     trajectory: jax.Array | None = None
+    read: jax.Array | None = None
 
 
 def bank_point(bank):
@@ -1159,14 +1168,10 @@ class CrossPassMemory(nn.Module):
         """The update rows it mixes at (`mixed`)."""
         return tuple(range(self.update_rows)) if self.mixed is None else tuple(self.mixed)
 
-    def read(self, lanes, weights):
-        if self.lanes == 1:
-            return lanes[0]
-        return _memory_read(lanes, weights, _whole(self.pre), _whole(self.pre_bias), self.norm_eps)
+    def _read_tensors(self):
+        return _whole(self.pre), _whole(self.pre_bias)
 
-    def update(self, lanes, total, weights):
-        """`lanes` moved toward the `total` `[..., D]` the pass before wrote, at the update row `weights`
-        `[..., update_rows]` of the pass about to read them."""
+    def _update_tensors(self):
         mixed = self.mixed_rows
         if self.lanes == 1 or not mixed:
             mix, mix_bias = None, None
@@ -1177,8 +1182,44 @@ class CrossPassMemory(nn.Module):
             mix = _whole(tuple(map(_whole, self.mix)))
             mix_bias = _whole(tuple(held.get(row, zero) for row in range(self.update_rows)))
         query = _whole(self.beta) if mixed else jnp.zeros((self.lanes, self.features), jnp.float32)
-        return _memory_update(lanes, total, weights, query, _whole(self.rate_bias), mix, mix_bias,
+        return query, _whole(self.rate_bias), mix, mix_bias
+
+    def read(self, lanes, weights):
+        if self.lanes == 1:
+            return lanes[0]
+        pre, pre_bias = self._read_tensors()
+        return _memory_read(lanes, weights, pre, pre_bias, self.norm_eps)
+
+    def update(self, lanes, total, weights):
+        """`lanes` moved toward the `total` `[..., D]` the pass before wrote, at the update row `weights`
+        `[..., update_rows]` of the pass about to read them."""
+        query, rate_bias, mix, mix_bias = self._update_tensors()
+        return _memory_update(lanes, total, weights, query, rate_bias, mix, mix_bias,
                               self.norm_eps, self.sinkhorn_iters)
+
+    def replayed_read(self, points: tuple[jax.Array | SpanOffsets, ...], mem_weights: tuple[RowWeights, ...],
+                      read_weights: RowWeights, dtype: jnp.dtype, lanes_ndim: int, *,
+                      stop_after: int | None = None) -> jax.Array:
+        """Replay updates from initial zero lanes across `points`/`mem_weights` inside fused checkpoints and
+        return only the final `read` summary so no `[lanes, ...]` bank is retained across passes."""
+        qb, bb, qm, bm = self._update_tensors()
+        pre, pre_bias = self._read_tensors()
+        dt = jnp.dtype(dtype)
+        body = functools.partial(
+            _replayed_memory_body, dtype=dt, eps=self.norm_eps, iterations=self.sinkhorn_iters,
+            lanes_ndim=lanes_ndim, stop_after=stop_after)
+        fwd = functools.partial(
+            _replayed_memory_forward, dtype=dt, eps=self.norm_eps, iterations=self.sinkhorn_iters,
+            lanes_ndim=lanes_ndim, stop_after=stop_after)
+        pull = functools.partial(
+            _replayed_memory_pulled, dtype=dt, eps=self.norm_eps, iterations=self.sinkhorn_iters,
+            lanes_ndim=lanes_ndim, stop_after=stop_after)
+        return bind(
+            Statement(
+                "test_replayed_cross_pass_memory_matches_forward_gradients_and_drops_carried_sm103_lanes",
+                meaning=body),
+            Realization(body, kind=KernelGlue(), forward=fwd, pulled=pull),
+        )(points, mem_weights, read_weights, qb, bb, qm, bm, pre, pre_bias)
 
 
 _TABLE = re.compile(r"update_(rate|mix)_(\d+)(_\d+)?")
@@ -1325,15 +1366,16 @@ def _lane_dots(lanes: jax.Array, queries: jax.Array, eps: float, *,
     return _local_lane_dots(lanes, queries, eps, chunk_bytes=chunk_bytes)
 
 
-@functools.partial(jax.checkpoint, static_argnums=(4,))
-def _memory_read(lanes, weights, query, bias, eps):
+def _memory_read_body(lanes, weights, query, bias, eps: float):
     weights = over_streams(weights, lanes.ndim - 1)
     logits = _lane_dots(lanes, query[:, None, :], eps)[..., 0] + mixed_table(weights, bias)
     return jnp.einsum('...h,h...d->...d', jax.nn.softmax(logits), lanes).astype(lanes.dtype)
 
 
-@functools.partial(jax.checkpoint, static_argnums=(7, 8))
-def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
+_memory_read = functools.partial(jax.checkpoint, static_argnums=(4,))(_memory_read_body)
+
+
+def _memory_update_body(lanes, total, weights, qb, bb, qm, bm, eps: float, iterations: int):
     from .hyper_connections import softmax_sinkhorn
 
     weights = over_streams(weights, lanes.ndim - 1)
@@ -1347,6 +1389,157 @@ def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
     axes = residual_axes(total)
     mixing = softmax_sinkhorn(logits, iterations, 1e-6, axes=(*axes[:-1], None, None))
     return _blended_lanes(lanes, mixing, rate, total, axes)
+
+
+_memory_update = functools.partial(jax.checkpoint, static_argnums=(7, 8))(_memory_update_body)
+
+
+def _point_total(point: jax.Array | SpanOffsets, lanes_ndim: int) -> jax.Array:
+    """Extract the `[B, *tokens, ..., D]` offset sum from a carried `SpanOffsets`/`[blocks, ...]` point or a
+    pre-summed `[B, ...]` total."""
+    if isinstance(point, SpanOffsets):
+        return point.total()
+    if point.ndim == lanes_ndim:
+        return point[0] if point.shape[0] == 1 else jnp.sum(point, axis=0)
+    return point
+
+
+def memory_history_entry(bank: MemoryBank, lanes_ndim: int, *, compact: bool,
+                         stop: bool) -> jax.Array | SpanOffsets:
+    """One history entry for `CrossPassMemory.replayed_read`: reuse `bank.point` directly when the next pass
+    already retains it (`not compact`), else collapse multi-block points to their summed total first."""
+    entry: jax.Array | SpanOffsets = (
+        (bank.pending[0] if bank.pending is not None else _point_total(bank.point, lanes_ndim))
+        if compact else bank.point)
+    return jax.tree.map(jax.lax.stop_gradient, entry) if stop else entry
+
+
+def _zero_lane_update(total: jax.Array, weights: RowWeights, bb: jax.Array, dtype: jnp.dtype) -> jax.Array:
+    """First-pass update from all-zero lanes: `_lane_dots(0, q)` and `mixing @ 0` are identically zero in
+    forward and reverse, so lane `i` is `logistic(bb_i) * total` cast to `dtype`."""
+    w = over_streams(weights, total.ndim)
+    rate = logistic(mixed_table(w, bb).astype(at_least_fp32(dtype)))
+    beta = jnp.moveaxis(rate, -1, 0).reshape(
+        rate.shape[-1], *(1,) * (total.ndim - rate.ndim), *rate.shape[:-1], 1)
+    return (beta * total[None]).astype(dtype)
+
+
+@functools.partial(jax.checkpoint, static_argnums=(8, 9, 10, 11, 12))
+def _memory_update_from_zero(p0, mw0, p1, mw1, qb, bb, qm, bm,
+                             dtype: jnp.dtype, eps: float, iterations: int, lanes_ndim: int,
+                             stop_after: int | None):
+    lanes = _zero_lane_update(_point_total(p0, lanes_ndim), mw0, bb, dtype)
+    if stop_after == 0:
+        lanes = jax.lax.stop_gradient(lanes)
+    lanes = _memory_update_body(lanes, _point_total(p1, lanes_ndim), mw1, qb, bb, qm, bm, eps, iterations)
+    if stop_after == 1:
+        lanes = jax.lax.stop_gradient(lanes)
+    return lanes
+
+
+@functools.partial(jax.checkpoint, static_argnums=(10, 11, 12, 13))
+def _memory_update_and_read(lanes, pt, mw, read_weights, qb, bb, qm, bm, pre, pre_bias,
+                            eps: float, iterations: int, lanes_ndim: int, stop_after_here: bool):
+    lanes = _memory_update_body(lanes, _point_total(pt, lanes_ndim), mw, qb, bb, qm, bm, eps, iterations)
+    if stop_after_here:
+        lanes = jax.lax.stop_gradient(lanes)
+    return _memory_read_body(lanes, read_weights, pre, pre_bias, eps)
+
+
+def _replayed_memory_body(points, mem_weights, read_weights, qb, bb, qm, bm, pre, pre_bias, *,
+                          dtype: jnp.dtype, eps: float, iterations: int, lanes_ndim: int,
+                          stop_after: int | None):
+    if len(points) == 1:
+        lanes = _zero_lane_update(_point_total(points[0], lanes_ndim), mem_weights[0], bb, dtype)
+        if stop_after == 0:
+            lanes = jax.lax.stop_gradient(lanes)
+        return _memory_read_body(lanes, read_weights, pre, pre_bias, eps)
+    if len(points) == 2:
+        lanes = _zero_lane_update(_point_total(points[0], lanes_ndim), mem_weights[0], bb, dtype)
+        if stop_after == 0:
+            lanes = jax.lax.stop_gradient(lanes)
+        lanes = _memory_update_body(
+            lanes, _point_total(points[1], lanes_ndim), mem_weights[1], qb, bb, qm, bm, eps, iterations)
+        if stop_after == 1:
+            lanes = jax.lax.stop_gradient(lanes)
+        return _memory_read_body(lanes, read_weights, pre, pre_bias, eps)
+    lanes = _memory_update_from_zero(points[0], mem_weights[0], points[1], mem_weights[1],
+                                     qb, bb, qm, bm, dtype, eps, iterations, lanes_ndim, stop_after)
+    for index in range(2, len(points) - 1):
+        total = _point_total(points[index], lanes_ndim)
+        lanes = _memory_update(lanes, total, mem_weights[index], qb, bb, qm, bm, eps, iterations)
+        if stop_after == index:
+            lanes = jax.lax.stop_gradient(lanes)
+    return _memory_update_and_read(lanes, points[-1], mem_weights[-1], read_weights,
+                                   qb, bb, qm, bm, pre, pre_bias, eps, iterations, lanes_ndim,
+                                   stop_after == len(points) - 1)
+
+
+def _replayed_memory_forward(*operands, dtype: jnp.dtype, eps: float, iterations: int,
+                             lanes_ndim: int, stop_after: int | None):
+    return _replayed_memory_body(*operands, dtype=dtype, eps=eps, iterations=iterations,
+                                 lanes_ndim=lanes_ndim, stop_after=stop_after), ()
+
+
+def _replayed_memory_pulled(_saved, operands, cotangent, live, *, dtype: jnp.dtype, eps: float,
+                            iterations: int, lanes_ndim: int, stop_after: int | None):
+    # Gate replay on incoming `cotangent` (`with_cotangent_arrived`) and release live point cotangents only
+    # after `loop_memory` parameter gradients (`operands[3:]`) finish (`with_gradients_formed_at`) so XLA
+    # neither hoists replay into the later pass nor defers its lane buffers across the earlier pass's peak,
+    # masking dead stopped cotangents out before the barrier so zero broadcasts are never materialized.
+    body = functools.partial(_replayed_memory_body, dtype=dtype, eps=eps, iterations=iterations,
+                             lanes_ndim=lanes_ndim, stop_after=stop_after)
+    cotangent, operands = with_cotangent_arrived(cotangent, operands)
+    _, back = jax.vjp(body, *operands)
+    leaves, treedef = jax.tree.flatten(tuple(back(cotangent)))
+    live_set = frozenset(live)
+    masked = jax.tree.unflatten(treedef, [leaf if i in live_set else None for i, leaf in enumerate(leaves)])
+    formed = with_gradients_formed_at(masked, (3, 4, 5, 6, 7, 8))
+    by_index = dict(zip(sorted(live_set), jax.tree.leaves(formed), strict=True))
+    return tuple(by_index[index] for index in live)
+
+
+class MemoryReplay:
+    """Per-pass cross-pass memory replayer for `_Passes.once`: retains only per-pass points and weights and
+    replays `CrossPassMemory.update -> read` inside fused checkpoints so `[lanes, ...]` banks are never kept
+    alive across passes."""
+
+    def __init__(self, memory: CrossPassMemory, reads: ResidualReads, lanes: jax.Array, cut: int | None):
+        self._memory = memory
+        self._reads = reads
+        self._empty_lanes = lanes[:0]
+        self._cut = cut
+        self._points: list[jax.Array | SpanOffsets] = []
+        self._weights: list[RowWeights] = []
+        self._stop_after: int | None = None
+
+    @classmethod
+    def for_once(cls, model, loop, bank, steps: range, *, train: bool, last_apart: bool,
+                 retained: bool, cut: int | None) -> MemoryReplay | None:
+        from .inspection import INSPECTED
+        from .protocols import REFINEMENT
+
+        reads = residual_reads(loop)
+        if (not train or last_apart or retained or model.is_initializing()
+                or (answers_refined(loop) and model.is_mutable_collection(REFINEMENT))
+                or model.is_mutable_collection('intermediates') or model.is_mutable_collection(INSPECTED)
+                or reads is None or reads.memory_lanes <= 1 or reads.memory_written
+                or not isinstance(bank, MemoryBank) or len(steps) > 4):
+            return None
+        return cls(model.loop_memory, reads, bank.lanes, cut)
+
+    def pass_bank(self, bank: MemoryBank, theta: RowWeights, *, index: int, step: int,
+                  enter_stop: bool) -> MemoryBank:
+        if enter_stop and index > 0:
+            self._stop_after = index - 1
+        self._points.append(memory_history_entry(
+            bank, self._empty_lanes.ndim, compact=self._cut is not None and step < self._cut,
+            stop=enter_stop))
+        self._weights.append(self._reads.memory_weights(theta))
+        mem_read = self._memory.replayed_read(
+            tuple(self._points), tuple(self._weights), theta, self._empty_lanes.dtype,
+            self._empty_lanes.ndim, stop_after=self._stop_after)
+        return bank._replace(lanes=self._empty_lanes, pending=None, read=mem_read)
 
 
 def mixed_lanes(lanes, mixing, rate, total):
