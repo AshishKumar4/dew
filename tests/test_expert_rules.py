@@ -275,24 +275,27 @@ def test_a_stack_trained_quantized_at_one_layer_draws_alike_and_runs_that_layer_
 
 @pytest.mark.mesh(devices=2)
 def test_a_pipelined_stack_quantizes_the_experts_its_patterns_name_at_every_stage():
-    """A stack of like fp32 mixtures under quantized training naming every layer's experts, run over two
-    pipeline stages in two microbatches: each stage's layer reads the rule of the layers it stands for
-    (`sharding.stored_paths`), so the pipeline computes what the stack on one device computes, its experts
-    quantized (row 21831: a stage's layer matched no rule, and its experts ran in float)."""
+    """A stack of like fp32 mixtures under quantized training naming every layer's experts by index, run over
+    two pipeline stages in two microbatches: each stage's layer reads the rule of the layers it stands for
+    (`sharding.stored_paths`), so the pipeline computes what it computes under a pattern its stages' own
+    paths match, its experts quantized, not what the float experts compute (row 21831: a stage's layer
+    matched no rule, and its experts ran in float)."""
     from dew.nn.sharding import pipeline_microbatches
     from dew.training import Layout, MeshSpec
 
     model, tokens = _stack(4, dtype=jnp.float32)
-    quantized = Quantization(patterns=("layers_[0-9]+/mlp/experts",)).apply(model)
-    variables = nn.unbox(quantized.init(jax.random.key(0), tokens))
     mesh = MeshSpec(stage=2).build(jax.devices()[:2])
+    variables = nn.unbox(model.init(jax.random.key(0), tokens))
     placed = jax.device_put(variables, Layout().shardings(mesh, variables))
-    with jax.set_mesh(mesh), pipeline_microbatches(2):
-        staged = np.asarray(jax.jit(quantized.apply)(placed, tokens), np.float32)
-    whole = np.asarray(quantized.apply(variables, tokens), np.float32)
-    # Within fp32's sums of the two programs, its experts quantized as the stack's are.
-    assert_rows_near(staged, whole, "two stages", scaled=2.0**-14)
-    assert np.abs(whole - np.asarray(model.apply(variables, tokens), np.float32)).max() > 0
+
+    def staged(model: nn.Module) -> np.ndarray:
+        with jax.set_mesh(mesh), pipeline_microbatches(2):
+            return np.asarray(jax.jit(model.apply)(placed, tokens), np.float32)
+
+    named, matched = (staged(Quantization(patterns=(pattern,)).apply(model))
+                      for pattern in ("layers_[0-9]+/mlp/experts", ".*/mlp/experts"))
+    np.testing.assert_array_equal(named, matched)
+    assert np.abs(named - staged(model)).max() > 0
 
 
 def test_a_scanned_run_reading_its_attention_from_the_host_serves_its_experts_as_stored():

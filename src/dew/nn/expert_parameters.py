@@ -215,12 +215,13 @@ def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | Non
     there `spec` (a `Layered` kernel's its stack's and its layer's): gathered whole along each axis the spec
     splits, a floating bank of 16 bits or more in its readers' `dtype` (`sharding.narrowly`), whose transpose
     reduces and scatters the master gradient before any rounding, a packed bank's planes (`Layered(NvFp4 |
-    MxFp8Bank)`) each in its own storage dtype. An exchange's over its `axes` (`own_experts`, the experts each
-    device holds) at this device's experts, which the exchange's axes gather none of: its shard where it
-    splits them over every axis, else, held whole over the axes past those it splits (`own_split`),
-    replicated or its sum over them still to take, read at them, its gradient each device's own experts'
-    part; None for a parameter of no expert's own (`over_experts`)."""
-    if _layered(parameter) and isinstance(parameter.stack, formats.PACKED_BANKS):
+    MxFp8Bank)`) and a served one's codes and scales (`Layered(Annotated)`) each in its own storage dtype,
+    the stack held whole beside its layer where no axis splits it. An exchange's over its `axes`
+    (`own_experts`, the experts each device holds) at this device's experts, which the exchange's axes gather
+    none of: its shard where it splits them over every axis, else, held whole over the axes past those it
+    splits (`own_split`), replicated or its sum over them still to take, read at them, its gradient each
+    device's own experts' part; None for a parameter of no expert's own (`over_experts`)."""
+    if _layered(parameter) and isinstance(parameter.stack, (*formats.PACKED_BANKS, Annotated)):
         planes, rebuilt = jax.tree.flatten(parameter.stack)
         read = [_own_read(plane_spec.update(partitions=plane_spec.partitions[1:]), own_experts, axes)
                 for plane_spec in jax.tree.leaves(spec.stack)]
