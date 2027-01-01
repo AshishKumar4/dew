@@ -143,38 +143,60 @@ def test_automatic_loading_sizes_its_workers_for_the_bytes_a_worker_holds():
 
 
 def noted(row, readers):
-    """`row`, its reading process named in the file `readers`."""
+    """`row` as arrays, its reading process named in the file `readers`."""
+    import numpy as np
+
     with open(readers, "a") as names:
         names.write(f"{os.getpid()}\n")
-    return row
+    return {name: np.asarray(value) for name, value in row.items()}
 
 
-@pytest.mark.parametrize(("corpora", "worked"), [(1, False), (16, True)], ids=["too large", "held"])
-def test_a_corpus_in_memory_starts_a_loading_worker_only_where_one_has_room_for_it(tmp_path, corpora, worked):
-    """A read of a corpus held in memory, whose workers are each sent the corpus and hold it again: where the
-    memory left beside what a worker imports holds the corpus once, no worker reads a record, its first
-    measured among them, and the run reads in its process; where it holds many, a worker does (row 19943: the
-    first worker, admitted by its imports alone, took a host out of memory as it unpickled the corpus)."""
-    import functools
-
+def _arrays():
     import numpy as np
+
+    return [{"x": np.full(2**20, index, np.uint8)} for index in range(64)]
+
+
+def _token_ids():
+    return [{"x": [index, *range(1000, 1000 + 2**14)]} for index in range(64)]
+
+
+@pytest.mark.parametrize(("corpus", "branch", "mebibytes", "worked"), [
+    (_arrays, "training", 32, False), (_arrays, "training", 1024, True),
+    (_token_ids, "training", 20, False), (_token_ids, "training", 1024, True),
+    (_arrays, "validation", 32, False), (_arrays, "validation", 1024, True)])
+def test_a_corpus_in_memory_starts_a_loading_worker_only_where_one_has_room_for_it(
+        tmp_path, corpus, branch, mebibytes, worked):
+    """A read of a corpus held in memory, a run's own or its validation's, whose workers are each sent the
+    corpus and hold it again: where the memory left beside what a worker imports does not hold the corpus as a
+    worker unpickles it (64 MiB of arrays; 40 MiB of token ids, sent in 3), no worker reads a record, its
+    first measured among them, and each pass reads in the process; where it holds many, workers do, a
+    validation's measured at its first pass alone (row 19943: the first worker, admitted by its imports and
+    then by the bytes it was sent, took a host out of memory as it unpickled the corpus)."""
+    import functools
+    import itertools
 
     from dew.data import Loading, Memory
     from dew.data.compile import compile
     from dew.data.dataset import DataPartition
 
-    rows = [{"x": np.full(2**20, index, np.uint8)} for index in range(64)]
     # Half a host's memory is its workers' budget (`Loading.resolved`).
-    host = Host(2, 2 * (workers.worker_start()[1] + corpora * 64 * 2**20), worker_start=1e-6)
+    host = Host(2, 2 * (workers.worker_start()[1] + mebibytes * 2**20), worker_start=1e-6)
     readers = tmp_path / "readers"
     # Past the shuffle, so each record's reader runs it, where the compile holds what a step before it made.
-    chain = Memory(rows).shuffle(0).map(functools.partial(noted, readers=str(readers))).repeat().batch(4)
-    loading = Loading(workers="auto", read_buffer=1, worker_buffer=1, host=host)
-    with contextlib.closing(compile(chain, read="memory", loading=loading, steps=16).train(DataPartition())
-                            ) as batches:
-        read = [int(row) for _ in range(16) for row in next(batches)["x"][:, 0]]
-    assert sorted(read) == list(range(64))
-    assert bool({*readers.read_text().split()} - {str(os.getpid())}) is worked
+    chain = Memory(corpus()).shuffle(0).map(functools.partial(noted, readers=str(readers)))
+    data = compile(chain.repeat().batch(4), validation=chain.batch(4), read="memory", steps=16,
+                   loading=Loading(workers="auto", read_buffer=1, worker_buffer=1, host=host))
+    opened, started = data.train if branch == "training" else data.val, []
+    assert opened is not None
+    for _ in range(2):
+        readers.write_text("")
+        with contextlib.closing(opened(DataPartition())) as batches:
+            read = [int(row) for batch in itertools.islice(batches, 16) for row in batch["x"][:, 0]]
+        assert sorted(read) == list(range(64))
+        started.append({*readers.read_text().split()} - {str(os.getpid())})
+    assert [bool(each) for each in started] == [worked] * 2
+    assert branch == "training" or not worked or len(started[1]) < len(started[0]), started
 
 
 def slowed(row):

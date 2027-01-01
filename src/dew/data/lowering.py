@@ -29,6 +29,7 @@ import math
 import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict, Unpack, overload, runtime_checkable
 
 import grain.experimental as gx
@@ -2206,19 +2207,16 @@ class _Build:
             # A global order is read by the batch, as an elastic read is, a batch's count of its inputs a
             # group (`_InputOrder`, `_StreamOrder`); any other order by the record (`batch_order`).
             grouped = self.global_order or self.elastic
-            with _closing(self._serial().batched(pipeline, DataPartition())[0]) as sampled:
+            with self.serially(pipeline, DataPartition()) as sampled:
                 loading = loading.resolved(sampled, reads=1 if grouped else self.batch, batches=batches)
         if loading.worker_count and (passed := self.pass_batches(pipeline)) is not None:
             loading = dataclasses.replace(loading, workers=min(loading.worker_count, passed))
         return self if loading is self.loading else dataclasses.replace(self, loading=loading)
 
-    def fitted(self, pipeline: Pipeline, partition: DataPartition, loading: Loading
-               ) -> tuple[Loading, dict[str, float]]:
-        """`loading`'s automatic workers as the memory holds this share's batches (`workers.fitted`)."""
-        from dew.data.workers import fitted
-
-        with _closing(self._serial().batched(pipeline, partition)[0]) as rows:
-            return fitted(loading, rows)
+    def serially(self, pipeline: Pipeline, partition: DataPartition
+                 ) -> AbstractContextManager[pygrain.IterDataset]:
+        """This share's batches, read in turn by the process that opens them."""
+        return _closing(self._serial().batched(pipeline, partition)[0])
 
     def _serial(self) -> _Build:
         # In the process, no worker (a pool's too) nor thread: a worker's read starts no process of its own.
