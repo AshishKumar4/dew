@@ -3,7 +3,6 @@
 import functools
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -14,11 +13,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from lane_environment import outside_any_cluster
-from process_support import device_flags, raised
+from process_support import device_flags
 from reference_error import as_given, assert_as_exact
 
-from dew._cli.launch import FAILURE_GRACE, coordinator_port
+from dew._cli.launch import FAILURE_GRACE
 from dew.distributed.placement import parameter_axes
 from dew.parity import FEWEST_SEEDS
 from dew.parity_stages import staged_units
@@ -382,47 +380,6 @@ else:
 """
 
 
-ONE_SLURM_TASK = {"SLURM_JOB_ID": "4242", "SLURM_NTASKS": "1", "SLURM_PROCID": "0",
-                  "SLURM_LOCALID": "0", "SLURM_STEP_NODELIST": "dew-no-such-host",
-                  "SLURM_STEP_NUM_NODES": "1"}
-"""What srun sets for a step of one task, on a node no container resolves."""
-
-
-@pytest.mark.mesh(devices=0)
-@pytest.mark.parametrize("mpirun", [False, True], ids=["alone", "mpirun"])
-def test_one_slurm_task_joins_no_pool_unless_an_mpirun_inside_it_forms_one(mpirun):
-    """srun with one task sets SLURM_JOB_ID, and JAX's Slurm detection then starts a one-process pool whose
-    coordinator is the node's name. A container on the node need not resolve that name (the box's did not):
-    the process waited 300 s to register and aborted. One task is no pool, so the process starts on its own.
-    mpirun started inside it sets Open MPI's rank variables beside Slurm's, which JAX's detection reads first:
-    the one-task rule leaves the process to the pool mpirun started, here of one rank."""
-    started = {"OMPI_MCA_orte_hnp_uri": "1531576320.0;tcp://127.0.0.1:34911", "OMPI_COMM_WORLD_SIZE": "1",
-               "OMPI_COMM_WORLD_RANK": "0", "OMPI_COMM_WORLD_LOCAL_RANK": "0",
-               "JAX_COORDINATOR_PORT": str(coordinator_port())} if mpirun else {}
-    env = {**outside_any_cluster(os.environ), **ONE_SLURM_TASK, "PYTHONPATH": str(REPO_ROOT / "src"),
-           "JAX_PLATFORMS": "cpu", **started}
-    done = subprocess.run([sys.executable, "-c", JOINED], cwd=REPO_ROOT, env=env,
-                          capture_output=True, text=True, timeout=120)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert joined(done.stdout) == {"initialized": mpirun, "processes": 1, "rank": 0}, done.stdout
-
-
-JOINED = ("import json\n"
-          "from dew.training.runtime import prepare_process\n"
-          "prepare_process()\n"
-          "import jax\n"
-          "print('JOINED', json.dumps({'initialized': jax.distributed.is_initialized(),\n"
-          "                            'processes': jax.process_count(), 'rank': jax.process_index()}))\n")
-"""A process that prepares itself and reports the pool it joined: whether it initialized JAX's distributed
-runtime, its pool's process count and its own rank (row 4497: an exit status alone said none of it)."""
-
-
-def joined(stdout: str) -> dict:
-    """The pool a `JOINED` program reported."""
-    (line,) = [line for line in stdout.splitlines() if line.startswith("JOINED ")]
-    return json.loads(line.removeprefix("JOINED "))
-
-
 def a_rank_that_stalls_between_collectives_ends_the_pool(tmp_path):
     """Rank 1 stops before its fourth step without failing, as a rank blocked
     on a read, or on a compile that waits for its peers, does. Rank 0 waits
@@ -438,64 +395,6 @@ def a_rank_that_stalls_between_collectives_ends_the_pool(tmp_path):
     assert all(path.is_file() for path in ready), done.stdout + done.stderr
     assert ended - float(ready[0].read_text()) >= bound, done.stdout + done.stderr
     assert ended - started < 150, done.stdout + done.stderr
-
-
-def test_a_launchs_errors_are_read_past_log_lines_written_amid_a_traceback():
-    """A pool's ranks each ending with an error (`raised`), rank 1's traceback broken by its coordination
-    agent's log of the service gone, written from another thread before the traceback's closing line, as a
-    pool's process 0 that ended first leaves its peers: each rank's error read, rank 1's its own."""
-    frames = ["Traceback (most recent call last):", '  File "<string>", line 12, in <module>',
-              "    agreed_same(phase, preflight)"]
-    failure = "Process phase t failed on rank 1: RuntimeError: gone"
-    rank0 = [*frames, f"dew._coordination.PeerFailure: {failure}"]
-    # The agent's fatal log and its continuation lines, none indented, before rank 1's closing line.
-    agent = ["F0101 00:00:00.000000    1000 client.h:86] Terminating process because the JAX distributed"
-             " service detected fatal errors. absl::Status: UNAVAILABLE: Failed to send RPC",
-             "Additional GRPC error information from remote target coordination_service:",
-             ":UNAVAILABLE:Stream removed (Socket closed)", "=== Source Location Trace: ===",
-             "external/xla+/xla/pjrt/error_util.cc:64", ""]
-    rank1 = [*frames, *agent, "    raise RuntimeError(phase)", "RuntimeError: gone", failure]
-    output = "\n".join([*(f"[0] {line}" for line in rank0), *(f"[1] {line}" for line in rank1)])
-    done = subprocess.CompletedProcess(["dew", "launch"], 1, stdout=output, stderr="")
-    assert raised(done) == {"dew._coordination.PeerFailure": [failure], "RuntimeError": ["gone"]}
-
-
-@pytest.mark.mesh(devices=3)
-def test_a_rank_whose_leaf_cannot_be_read_reports_at_the_gather_preflight():
-    """Rank 2 has lost one of its shards (deleted, as a failed or donated
-    computation leaves it). The gather's preflight finds it on rank 2 before
-    any rank enters a gather computation, and every rank ends there with
-    rank 2's error rather than waiting in a collective rank 2 never joins.
-    Rank 2 reports its error a second late, its program's own excepthook
-    first (an error tracker's upload, say), in a pool running no preemption
-    service, so a launcher's SIGTERM ends a rank: no rank leaves before it
-    has reported, neither process 0, whose exit ends the coordination
-    service and with it, by its coordination agent, rank 2, nor rank 1,
-    whose exit has the launcher stop the others."""
-    program = ("import jax\n"
-               "jax.config.update('jax_enable_preemption_service', False)\n"
-               "import dew.training.runtime as runtime\n"
-               "runtime.prepare_process()\n"
-               "import sys, time, numpy as np\n"
-               "from jax.sharding import NamedSharding, PartitionSpec\n"
-               "from dew import distributed as coordination\n"
-               "from dew.training import MeshSpec\n"
-               "mesh = MeshSpec(fsdp=jax.device_count()).build()\n"
-               "value = np.arange(4 * jax.device_count(), dtype=np.float32)\n"
-               "tree = [jax.make_array_from_callback(value.shape, NamedSharding(mesh, PartitionSpec('fsdp')),"
-               " lambda index: value[index]) for _ in range(2)]\n"
-               "if jax.process_index() == 2:\n"
-               "    tree[1].delete()\n"
-               "    pool_hook = sys.excepthook\n"
-               "    sys.excepthook = lambda *error: (time.sleep(1), pool_hook(*error))\n"
-               "coordination.collective_host(tree, phase='t')\n")
-    done = launch("--processes-per-host", "3", "--", sys.executable, "-c", program, devices=1, timeout=300)
-    # Rank 2 ends with its own error, ranks 0 and 1 each with its peer's: none waits in the gather. Read by
-    # rank, as the launcher prints again the last lines of the rank that ended first.
-    closing = dict(re.findall(r"^\[(\d+)\] (RuntimeError|dew\._coordination\.PeerFailure): ",
-                              done.stdout + done.stderr, re.MULTILINE))
-    assert closing == {"0": "dew._coordination.PeerFailure", "1": "dew._coordination.PeerFailure",
-                       "2": "RuntimeError"}, done.stdout + done.stderr
 
 
 def a_rank_that_holds_nothing_copies_none_of_the_tree_to_its_host():

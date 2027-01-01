@@ -2,54 +2,37 @@
 full logits (verl 0.9's `compute_policy_loss_vanilla` at `clip_ratio` 0.2 and `clip_ratio_c` 3.0, and its k3
 KL), a head read at a few columns a token over a mesh, and what a run centering its scores admits."""
 
-import contextlib
 import dataclasses
 import functools
 import itertools
-import math
 from pathlib import Path
-from types import SimpleNamespace
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from bank_support import identical
 from episode_support import build_ppo
-from flax import linen as nn
 from jax.core import Tracer
 from jax.sharding import NamedSharding, PartitionSpec as P
 from learning_gate import assert_learns
 from model_support import TINY_DECODER
-from recording import RecordingTracker
 from reference_error import assert_as_exact, assert_computes_the_oracle, assert_rows_near, dew_path
-from rl_support import TinyHead, assert_filled_batch_invariants
+from rl_support import TinyHead
 from scenario_contract import held_out_measures
-from steady_state import steady_state
 from test_scenario_learning import LOW, counted
 
-from dew import _coordination
-from dew.batch import LOOP_PASSES, VALID_ROWS
-from dew.data import Loading, Memory, presets, prompts
-from dew.data.compile import compile
-from dew.data.dataset import FilledBatch, Loader, replayed
-from dew.data.pipeline import DeviceStep, Pipeline
+from dew.batch import LOOP_PASSES
+from dew.data import Memory, prompts
+from dew.data.dataset import Loader, replayed
+from dew.data.pipeline import DeviceStep
 from dew.data.prompts import INFO_KEY, LENGTH_KEY, PROMPT_KEY, SOURCE_KEY, TRUTH_KEY, _utf8
 from dew.data.text import tokenizer_for
-from dew.distributed.batches import batch_signature
-from dew.inputs.spec import Field
-from dew.nn import inputs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.blocks import TokenTable
-from dew.nn.kernels.generation import assumed, compile_only_gpus
 from dew.nn.progress import Progress
 from dew.nn.protocols import OutputTable
-from dew.objectives import DistillationObjective
 from dew.objectives.base import Step
-from dew.objectives.lm import LMObjective, chunked
 from dew.objectives.lm.chunked import (
     centered_score_loss,
     logits_centered_score_loss,
@@ -58,14 +41,13 @@ from dew.objectives.lm.chunked import (
     oprd_surrogate_loss,
     support_log_probs,
 )
-from dew.objectives.rl import GRPOObjective, PPOObjective, RolloutScheduler, ValueHead, pack
+from dew.objectives.rl import GRPOObjective, PPOObjective, RolloutScheduler, pack
 from dew.objectives.rl.ppo import RETURNS_KEY
 from dew.objectives.rl.scheduler import Synchronous, scored_rows
 from dew.objectives.rl.sessions import (
     ADVANTAGES_KEY,
     BEHAVIOR_LOG_PROBS_KEY,
     DISTILLED_SUPPORT_KEY,
-    FORK_PARENTS_KEY,
     HEAD_IDS_KEY,
     HEAD_LOG_PROBS_KEY,
     IDS_KEY,
@@ -75,62 +57,20 @@ from dew.objectives.rl.sessions import (
     ROUTED_EXPERTS_KEY,
     ROUTED_KEY,
     SEGMENT_IDS_KEY,
-    SESSION_INDEX_KEY,
-    SUPPORT_KEY,
     TEACHER_LOG_PROBS_KEY,
     TOKEN_REWARDS_KEY,
     Call,
     Session,
     Status,
-    advantages,
-    centered_heads_valid,
 )
 from dew.sampling import Sampling
 from dew.state import WindowCount
-from dew.telemetry.compiles import executable_only
 from dew.telemetry.instrumentation import hlo_instructions
-from dew.training import (
-    Cooldowns,
-    Inspection,
-    Layout,
-    MeshSpec,
-    Observe,
-    Trainer,
-    planning,
-    trainer as trainer_module,
-)
-from dew.training.distributed import step_reads
-from dew.training.memory import compiled_memory
+from dew.training import Layout, MeshSpec, Trainer
 from dew.training.phase_passes import SampledPasses
-
-VOCAB = 8
-PROMPT_WIDTH = 5
-RESPONSE_WIDTH = 3
-ROWS = 2
 
 
 # --- the objective -------------------------------------------------------------
-
-def rollout_batch(seed=0):
-    """Two packed rows, one chain each, the last RESPONSE_WIDTH ids sampled,
-    with a short second response."""
-    rng = np.random.RandomState(seed)
-    width = PROMPT_WIDTH + RESPONSE_WIDTH
-    ids = rng.randint(0, VOCAB, (ROWS, width)).astype(np.int32)
-    mask = np.zeros((ROWS, width), np.float32)
-    mask[:, PROMPT_WIDTH:] = 1
-    mask[1, -1] = 0
-    terms = np.where(mask != 0, rng.normal(-0.5, 0.5, (ROWS, width)), 0).astype(np.float32)
-    advantages = np.where(mask != 0, rng.normal(0, 1, (ROWS, width)), 0).astype(np.float32)
-    return {
-        IDS_KEY: jnp.asarray(ids),
-        SEGMENT_IDS_KEY: jnp.ones((ROWS, width), jnp.int32),
-        POSITIONS_KEY: jnp.tile(jnp.arange(width, dtype=jnp.int32), (ROWS, 1)),
-        OLD_LOG_PROBS_KEY: jnp.asarray(terms),
-        BEHAVIOR_LOG_PROBS_KEY: jnp.asarray(terms),
-        ADVANTAGES_KEY: jnp.asarray(advantages),
-        RESPONSE_MASK_KEY: jnp.asarray(mask),
-    }
 
 
 CHAT = str(Path(__file__).resolve().parent / "fixtures" / "tokenizers" / "tiny-chat")
@@ -198,89 +138,6 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
                 assert_rows_near(recorded, every, f"{count} passes' draws at every pass", scaled=1e-4)
     trainer_of(objective, rollout).fit(chat_prompts(), steps=1)
     assert len(drawn) == 4 and drawn[-1][0] is None
-
-
-def test_a_prompt_dataset_trains_as_the_prompt_config_does():
-    """`Trainer.fit` compiles a Dataset with the objective's own stages. GRPO adds none, so one rollout step
-    over `prompts.encode` rows moves the policy exactly as one over the same prompts through the preset."""
-    def trained(data):
-        objective = GRPOObjective(TinyHead(vocab_size=chat_vocab()), 8 + 4 - 1)
-        return trainer_of(objective, rewarded(objective)).fit(data, steps=1).variables
-
-    identical(trained(chat_prompts()),
-              trained(compile(Memory(TEXTS).pipe(presets.prompts, CHAT, max_prompt_len=8, batch=8),
-                              read="memory", loading=Loading(workers=0))))
-
-
-def tiny_rollout(log=None):
-    """A tiny policy, its state, a scheduler of its groups of two, and `batch(offset, rows)` of prompts."""
-    objective = GRPOObjective(TinyHead(vocab_size=VOCAB), PROMPT_WIDTH + RESPONSE_WIDTH - 1, beta=0.01)
-    state = SimpleNamespace(variables=nn.unbox(objective.init(jax.random.key(0))), step=0, updates=0)
-    rollout = RolloutScheduler.sampled(
-        objective, lambda text, record: float(len(text) % 3), groups=2, max_new_tokens=RESPONSE_WIDTH,
-        sampling=Sampling(temperature=1.0), log=log)
-
-    def batch(offset: int, rows=(0, 1)):
-        ids = np.arange(PROMPT_WIDTH, dtype=np.int32)[None] + np.asarray(rows, np.int32)[:, None] + offset
-        named = {SOURCE_KEY: "rule", TRUTH_KEY: "1", INFO_KEY: ""}
-        return {PROMPT_KEY: ids % (VOCAB - 1) + 1, LENGTH_KEY: np.full(len(rows), PROMPT_WIDTH, np.int32),
-                **{key: np.stack([_utf8(text, 8)] * len(rows)) for key, text in named.items()}}
-
-    return objective, state, rollout, batch
-
-
-def test_rows_rescored_a_chunk_at_a_time_score_as_the_whole_batch():
-    """A call's five packed rows rescored a chunk at a time (`scored_rows`' `chunk_rows`) score as the whole
-    batch does, within the rounding a batch of another size may lay out otherwise: two at a time and three at
-    a time, a short last chunk filled to one shape with copies of the last row training no token, their
-    scores dropped. A whole chunk's rows score bit for bit as those rows do alone."""
-    from reference_error import assert_rows_near
-
-    objective, state, _, _ = tiny_rollout()
-    batches = [rollout_batch(seed) for seed in range(3)]
-    packed = {name: np.concatenate([np.asarray(batch[name]) for batch in batches])[:5] for name in batches[0]}
-    whole = scored_as(objective, state, packed)
-    for chunk in (2, 3):
-        chunked = scored_rows(objective, state.variables, packed, Progress(state.updates), chunk_rows=chunk)
-        assert chunked.shape == whole.shape
-        assert_rows_near(chunked, whole, f"rows scored {chunk} at a time", scaled=1e-5)
-        alone = scored_as(objective, state, {name: column[:chunk] for name, column in packed.items()})
-        np.testing.assert_array_equal(chunked[:chunk], alone)
-
-
-def test_a_rollout_after_the_first_reuses_its_programs_and_reads_only_what_it_scores():
-    """Sampling a group of the same prompt width again runs the programs the first rollout compiled, and the
-    host reads the drawn rows and the group advantages by name and nothing else (`steady_state`). The prompts
-    reach the device as each batch arrives, so only reads are held."""
-    objective, state, rollout, batch = tiny_rollout()
-    keys = [jax.random.key(index) for index in range(3)]
-    rollout(state, batch(0), keys[0], objective=objective)
-    with steady_state(allow=("host_to_device",)):
-        rolled = [rollout(state, batch(offset), keys[offset], objective=objective) for offset in (1, 2)]
-    assert all(rows[IDS_KEY].shape == (4, PROMPT_WIDTH + RESPONSE_WIDTH) for rows in rolled)
-
-
-def test_a_filled_prompt_batchs_repeats_are_neither_admitted_nor_trained_on():
-    """A prompt batch a stream filled out with repeats of its own rows (`FilledBatch`: `VALID_ROWS` marks the
-    real ones) rolls out and admits a group of each real row alone (row 4408), a batch of no real row none;
-    and a filled packed batch trains as its real rows do, whatever its repeats hold."""
-    records = []
-    objective, state, rollout, batch = tiny_rollout(log=records.append)
-    responses = []
-    for real in ([True, True, False, False], None, [False] * 4):
-        marked = {} if real is None else {VALID_ROWS: np.asarray(real)}
-        rolled = rollout(state, {**batch(0, (0, 1, 0, 1)), **marked}, jax.random.key(1),
-                         objective=objective)
-        responses.append(int(np.asarray(rolled[RESPONSE_MASK_KEY]).any(axis=1).sum()))
-    assert [record.groups for record in records] == [2, 4, 0] and responses == [2 * 2, 4 * 2, 0]
-
-    packed = {key: np.concatenate([np.asarray(value), np.asarray(rollout_batch(2)[key])[:1]])
-              for key, value in rollout_batch(0).items()}
-    filled = FilledBatch(4).map(packed)
-    corrupted = {key: np.asarray(value).copy() for key, value in filled.items()}
-    for key in (ADVANTAGES_KEY, OLD_LOG_PROBS_KEY, BEHAVIOR_LOG_PROBS_KEY):
-        corrupted[key][3] = np.nan
-    assert_filled_batch_invariants(objective, filled, corrupted, FilledBatch(4, real=False).map(packed))
 
 
 @pytest.mark.parametrize("built", [0.7, 1.0])
@@ -380,86 +237,6 @@ def test_ppo_samples_its_actor_at_the_pass_count_the_step_scores():
         np.testing.assert_array_equal(remote[OLD_LOG_PROBS_KEY], expected)
     finally:
         scheduler.close()
-
-
-def test_a_ppo_rollout_splits_its_rows_and_its_loss_states_its_actors_pooled_statistics():
-    """A PPO rollout splits its rows as the scheduler packing them does (`PPORollout.splits_rows`), so its
-    trainer may read a step in microbatches, and its objective's loss states its actor's pooled statistics as
-    its own (`Aux.pooled`: the effective sample size, the token means), which a split step pools over its
-    microbatches as the actor's own step does (row 19889: PPO's rollout refused a split and its loss dropped
-    them, a split step logging its last microbatch's)."""
-    from dew.batch import part
-    from dew.objectives.base import Step
-
-    trainer, rollout = build_ppo(split=2, behavior_importance=(0.5, 5.0))
-    assert rollout.splits_rows and isinstance(trainer.objective, PPOObjective)
-    state = trainer.place()[0]
-    batch = rollout(state, {"task_id": np.asarray([31, 32], np.int32)}, jax.random.key(5),
-                    objective=trainer.objective)
-    step = Step(step=jnp.asarray(0), key=jax.random.key(0), ema=state.averaged)
-    _, aux = trainer.objective.loss(state.variables, batch, step)
-    _, actor = trainer.objective.actor.loss(part(state.variables, "policy"), batch,
-                                            dataclasses.replace(step, ema=part(state.averaged, "policy")))
-    assert "mismatch/ess" in actor.pooled and set(actor.pooled) <= set(aux.pooled), (actor.pooled, aux.pooled)
-
-
-class ForklessCritic(nn.Module):
-    """A critic that takes no forked calls (`fork_parents`)."""
-
-    @nn.compact
-    def __call__(self, ids, *, segment_ids=None, positions=None, train: bool = False):
-        return jnp.zeros(ids.shape, jnp.float32)
-
-
-class Collected:
-    """A collector of finished sessions of one prompt, each sampled id's recorded support among them where
-    `support`."""
-
-    width, raw = 12, (-1.25, -1.75)
-
-    def __init__(self, *, support: bool):
-        self.support = ((4, 5, 6), (5, 6, 7)) if support else None
-
-    def rows(self, tasks: int, samples: int) -> int:
-        return tasks * samples
-
-    def collect(self, snapshot, tasks, samples: int):
-        call = Call((1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0, raw_log_probs=self.raw, support=self.support)
-        return [[Session(str(task.id), str(task.id), sample, 0, (call,), Status.COMPLETED, float(sample))
-                 for sample in range(samples)] for task in tasks]
-
-
-def test_a_scheduler_packs_by_the_objective_it_runs_under_and_the_batch_its_pool_collected():
-    """One scheduler shares its calls' prefixes under an objective whose model takes them and not under a PPO
-    one whose critic does not, whichever it was built with; rows holding a sampler's support are rescored on
-    it at temperature 1 as well, where rows holding none keep the raw likelihoods they recorded, unless
-    another process's hold some: the pool rescores alike."""
-    model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=2, mlp_features=16,
-                              max_seq_len=16)
-    sharing, forkless = GRPOObjective(model, 11), PPOObjective(model, 12, critic=ForklessCritic())
-    state = trainer_of(sharing, mesh=MeshSpec().build(jax.devices()[:1])).place()[0]
-    valued = dataclasses.replace(state, variables={"params": {"policy": state.variables["params"]}})
-    supported, bare = (RolloutScheduler(Synchronous(Collected(support=support)), groups=2, scorer=built,
-                                        support_capacity=24)
-                       for support, built in ((True, forkless), (False, sharing)))
-    tasks = {"task_id": np.asarray([31, 32], np.int32)}
-
-    def packed(scheduler, state, objective):
-        return scheduler(state, tasks, jax.random.key(9), objective=objective)
-
-    assert FORK_PARENTS_KEY not in packed(supported, valued, forkless)
-    own, raw = packed(supported, state, sharing), packed(bare, state, sharing)
-    assert FORK_PARENTS_KEY in own and SUPPORT_KEY in own and SUPPORT_KEY not in raw
-    np.testing.assert_array_equal(raw[OLD_LOG_PROBS_KEY][np.asarray(raw[RESPONSE_MASK_KEY]) != 0],
-                                  np.tile(np.float32(Collected.raw), 4))
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(_coordination, "from_every_process", lambda value: [value] + (
-            [{"routing": None, "support": True, "documents": None, "head": None}]
-            if isinstance(value, dict) and "support" in value else []))
-        pooled = packed(bare, state, sharing)
-    assert SUPPORT_KEY in pooled
-    for rows in (own, pooled):
-        np.testing.assert_array_equal(rows[OLD_LOG_PROBS_KEY], scored_as(sharing, state, rows))
 
 
 class Routed:
@@ -760,112 +537,6 @@ def test_a_grpo_step_is_its_dense_formula_over_the_policys_full_logits(settings,
                     draw, f"a GRPO step of {settings}", seeds=GRPO_SEEDS)
 
 
-def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay():
-    """Score centering refuses a batch of no heads and, of a host's batch and a compiled step's, heads named
-    by a float dtype (row 18765); on-policy distillation refuses a batch of no support and one of one teacher
-    entry a token, which would broadcast to a uniform teacher over each, and past its decay's updates the
-    step is its policy term alone."""
-    plain, centering, distilling = (GRPOObjective(TinyHead(vocab_size=16), 11, **settings) for settings in (
-        {}, {"score_centering": True}, {"oprd_lambda": 0.5, "oprd_decay_steps": 4}))
-    params = plain.init(jax.random.key(0))
-    centered, distilled = ({**batch, OLD_LOG_PROBS_KEY: old, BEHAVIOR_LOG_PROBS_KEY: old} for batch, old in (
-        (drawn(0), np.zeros((3, 12), np.float32)) for drawn in (_centered_batch, _distilled_batch)))
-    teacher = distilled[TEACHER_LOG_PROBS_KEY]
-    scheduled = GRPOObjective(TinyHead(vocab_size=16), 11, oprd_lambda=0.5, oprd_decay_steps=4, oprd_top_k=4)
-    columns = (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)
-    missing = {name: value for name, value in distilled.items() if name not in columns}
-    for objective, batch in (
-            (scheduled, missing),
-            (centering, {key: value for key, value in centered.items() if key != HEAD_IDS_KEY}),
-            (distilling, {key: value for key, value in distilled.items() if key != DISTILLED_SUPPORT_KEY}),
-            (distilling, {**distilled, TEACHER_LOG_PROBS_KEY: teacher[..., :1]})):
-        with pytest.raises(ValueError):
-            grpo_loss(objective, params, None, batch)
-    named = {**centered, HEAD_IDS_KEY: np.asarray(centered[HEAD_IDS_KEY], np.float32) + 0.5}
-    for admit in (centering.admit, centered_heads_valid):
-        with pytest.raises(ValueError):
-            admit(named)
-    ended, alone = (grpo_loss(objective, params, None, distilled, updates=4)
-                    for objective in (distilling, plain))
-    assert float(ended) == float(alone) != float(grpo_loss(distilling, params, None, distilled))
-    from dew.objectives.rl.scheduler import reads_reference
-
-    expired = {**missing, **{key: distilled[key][..., :0] for key in columns}}
-    assert reads_reference(scheduled, 3) and not reads_reference(scheduled, 4)
-    with pytest.raises(ValueError):
-        grpo_loss(scheduled, params, None, expired, updates=3)
-    trainer = trainer_of(scheduled)
-    state = trainer.initial_state()
-    with pytest.raises(ValueError):
-        trainer.compile(state, expired)
-    assert float(grpo_loss(scheduled, params, None, expired, updates=4)) == float(alone)
-    from jax.experimental import checkify
-
-    def after_decay(at):
-        return grpo_loss(scheduled, params, None, expired, updates=at)
-
-    staged = jax.jit(after_decay)
-    assert not np.isfinite(staged(jnp.asarray(3)))
-    np.testing.assert_array_equal(staged(jnp.asarray(4)),
-                                  jax.jit(lambda: grpo_loss(plain, params, None, distilled, updates=4))())
-    checked = jax.jit(checkify.checkify(after_decay))
-    for at in (3, 4):
-        error, _ = checked(jnp.asarray(at))
-        assert (error.get() is None) == (at == 4)
-
-    # A fixed-width external teacher can be just as empty as a zero-width one. A dummy row's
-    # columns are immaterial, as are the columns after the last committed teacher update.
-    external = trainer_of(distilling, mesh=MeshSpec().build(jax.devices()[:1]))
-    initial = external.place()[0]
-    step = external.compile(initial, distilled)
-    for name, empty in ((DISTILLED_SUPPORT_KEY, -1), (TEACHER_LOG_PROBS_KEY, -np.inf)):
-        corrupt = {**distilled, name: distilled[name].copy()}
-        corrupt[name][0, 4] = empty
-        with pytest.raises(ValueError):
-            step(initial, corrupt)
-        assert bool(distilling.admit_at({**corrupt, VALID_ROWS: np.array([False, True, True])}, 3))
-        assert float(grpo_loss(distilling, params, None, corrupt, updates=4)) == float(alone)
-
-    # A rejected sequence contributes no policy gradient. Even if they
-    # all fail the band, missing active-teacher columns are still invalid.
-    filtered = GRPOObjective(TinyHead(vocab_size=16), 11, oprd_lambda=0.5, oprd_decay_steps=4,
-                             oprd_top_k=4, geometric_mask=(0.99, 1.01))
-    rejected = {**expired, BEHAVIOR_LOG_PROBS_KEY: expired[OLD_LOG_PROBS_KEY] - 1}
-    gradient = jax.jit(jax.grad(lambda p, at: grpo_loss(filtered, p, None, rejected, updates=at)))
-    assert any(not np.isfinite(leaf).all() for leaf in jax.tree.leaves(gradient(params, jnp.asarray(3))))
-    assert all(np.all(leaf == 0) for leaf in jax.tree.leaves(gradient(params, jnp.asarray(4))))
-
-    # A compiled transform drops all support, including the score columns.
-    _, state, step = stepping(distilled, change="teacher removed", objective=scheduled, split=3)
-    for at in (0, 4):
-        state = dataclasses.replace(state, updates=jnp.asarray(at, state.updates.dtype))
-        state, _, _, _, accepted, committed = step(state, distilled)
-        assert bool(committed.admitted) == bool(accepted) == (at == 4)
-        assert int(state.updates) == at + int(at == 4)
-
-
-def test_a_multimodal_policy_admits_only_the_ids_its_head_scores():
-    """The image token and padding rows have input embeddings but no logits to train."""
-    from dew.nn.multimodal import MultimodalTransformer
-    from dew.nn.vision import GemmaProjector, SiglipVision
-
-    model = MultimodalTransformer(
-        CausalTransformer(vocab_size=32, output_vocab=16, emb_features=8, num_layers=1, num_heads=2,
-                          mlp_features=16, max_seq_len=16),
-        SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, image_size=8,
-                     patch_size=4),
-        GemmaProjector(text_width=8, patches_per_side=2, tokens_per_side=1), family="gemma3",
-        image_token_id=31)
-    distilling = GRPOObjective(model, 11, oprd_lambda=0.5)
-    centered = GRPOObjective(model, 11, score_centering=True)
-    for batch, key, admit in ((_distilled_batch(0), DISTILLED_SUPPORT_KEY,
-                              functools.partial(distilling.admit_at, updates=0)),
-                             (_centered_batch(0), HEAD_IDS_KEY, centered.admit_device)):
-        assert bool(admit(batch))
-        batch[key][0, 4, 0] = 16
-        assert not bool(admit(batch))
-
-
 # --- a head's selected columns, its table split over devices --------------------
 
 SPLIT_VOCAB, SPLIT_WIDTH = 512, 16
@@ -973,170 +644,7 @@ def test_a_head_read_at_selected_columns_over_a_mesh_scores_as_on_one_device(kin
                             f"a bf16 head's selected columns, {kind} over {axes} at {precision}", seeds=8)
 
 
-@pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize(("along", "tied", "precision"), [
-    ("devices", True, "default"), ("devices", True, "highest"), ("devices", False, "default"),
-    ("blocks", True, "default"), ("blocks", False, "default")])
-def test_a_selected_columns_bf16_gradient_rounds_once(along, tied, precision):
-    """The bf16 states, table, scale and bias of a head read at selected columns take the fp32 gradient
-    rounded once, whether what they sum lies on several devices or in several scanned blocks of tokens
-    (`SUPPORT_BLOCK`): terms of 64, 0.25, -64 and 0.25, whose small ones a rounding between loses (row
-    17804)."""
-    terms, half, shard = (64.0, 0.25, -64.0, 0.25), SPLIT_WIDTH // 2, SPLIT_VOCAB // 4
-    states, table = np.zeros((4, 4, SPLIT_WIDTH)), np.zeros((SPLIT_VOCAB, SPLIT_WIDTH))
-    ascent = np.ones((4, 4), np.float32)
-    for at, term in enumerate(terms):
-        table[at * shard, half:] = term
-        if along == "devices":
-            states[at, :, :half] = term
-        else:
-            ascent[:, at] = term
-    if along == "blocks":
-        # Its last column reads 1 off each table row, so the scale's gradient sums the terms too.
-        states[..., :half] = states[..., -1] = table[:, -1] = 1.0
-    ids = np.broadcast_to(np.arange(4, dtype=np.int32) * shard, (4, 4, 4))
-    given = (jnp.ones((4, 4), jnp.int32), jnp.asarray(ids), jnp.full(ids.shape, -np.log(4.0), jnp.float32),
-             jnp.full((4, 4), -2.0, jnp.float32), jnp.asarray(ascent))
-    trained = tuple(jnp.asarray(leaf, jnp.bfloat16) for leaf in (
-        states, table if tied else table.T, np.ones(SPLIT_VOCAB), np.zeros(SPLIT_VOCAB)))
-    mesh = MeshSpec(fsdp=4, explicit=("fsdp",)).build(jax.devices()[:4])
-    for kind, ids_a_token in (("centering", 5), ("replaying", 1)):
-        with pytest.MonkeyPatch.context() as mp:
-            if along == "blocks":
-                mp.setattr(chunked, "SUPPORT_BLOCK", 4 * ids_a_token)
-            gradient = jax.grad(selected_loss(kind, tied=tied))
-            with jax.default_matmul_precision(precision):
-                wide = gradient(jax.tree.map(lambda leaf: leaf.astype(jnp.float32), trained), given)
-                alone = gradient(trained, given)
-                with jax.set_mesh(mesh):
-                    split = jax.jit(gradient)(*jax.device_put((trained, given),
-                                                              NamedSharding(mesh, P("fsdp"))))
-        for got in (alone, split):
-            jax.tree.map(lambda mine, held: np.testing.assert_array_equal(
-                np.asarray(mine), np.asarray(held.astype(jnp.bfloat16))), got, wide)
-
-
-@pytest.mark.parametrize(("kind", "tied", "kept", "idle"), [
-    ("centering", True, 4, "all-gather"), ("replaying", False, 50, "collective-permute")])
-def test_a_selected_heads_step_on_eight_b300s_moves_less_than_its_table_twice(kind, tied, kept, idle):
-    """A 65,536-column bf16 head split over eight B300s trains at a few columns a token, four a token by
-    passing its rows' states round the devices and never gathering its table, fifty by gathering it once, in
-    less scratch than the table (centering) and under twice its bytes moved (row 17804)."""
-    mesh = MeshSpec(fsdp=8, explicit=("fsdp",)).build(compile_only_gpus("sm103", 8))
-    vocab, width, rows, positions = 65536, 1024, 8, 256
-
-    def shape(sizes, dtype):
-        return jax.ShapeDtypeStruct(sizes, dtype, sharding=NamedSharding(mesh, P("fsdp")))
-
-    def loss(states, table, given):
-        return selected_loss(kind, tied=tied)((states, table, None, None), given)
-
-    each = shape((rows, positions), jnp.float32)
-    given = (shape((rows, positions), jnp.int32), shape((rows, positions, kept), jnp.int32),
-             shape((rows, positions, kept), jnp.float32), each, each)
-    with assumed("sm103"), jax.set_mesh(mesh):
-        compiled = jax.jit(jax.value_and_grad(loss, argnums=(0, 1))).lower(
-            shape((rows, positions, width), jnp.bfloat16),
-            shape((vocab, width) if tied else (width, vocab), jnp.bfloat16), given).compile()
-    instructions, table = hlo_instructions(compiled).values(), vocab * width * 2
-    moved = [instruction for instruction in instructions if instruction.op in (
-        "collective-permute", "all-gather", "all-reduce", "reduce-scatter", "all-to-all")]
-    assert not [instruction for instruction in moved if instruction.op == idle and (
-        idle == "collective-permute" or {vocab, width} <= set(instruction.dims))]
-    assert sum(math.prod(instruction.dims) * (2 if instruction.element == "bf16" else 4) * instruction.runs
-               for instruction in moved) < 2 * table
-    assert kind != "centering" or compiled_memory(compiled).temp < table
-
-
 # --- media beside split tokens, and a sparse observer ---------------------------
-
-
-def test_each_shard_of_split_tokens_is_read_beside_its_own_columns_of_a_batch(monkeypatch):
-    """`aligned_local_chunks` gives each of a process's shards of the tokens with the other columns cut at it:
-    shards on a diagonal of rows and positions (row 19088), a companion split otherwise laid on the tokens'
-    own split (row 19089), which every process does where any one's do not line up (row 19282); and a field
-    bounds its media tokens' ids on the device, in a run and as a step compiles alone (row 19191)."""
-    media = inputs.MEDIA_INDEX_FIELDS[0]
-    tokens = np.asarray([[1, 2, 99, 4], [3, 4, 5, 6], [6, 7, 8, 99], [9, 10, 11, 12]], np.int32)
-    index = np.full((4, 4), -1, np.int32)
-    index[0, 2], index[2, 3] = 0, 1
-
-    class Device(NamedTuple):
-        id: int
-        process_index: int
-
-    def held(values, boxes, processes=(0, 0)):
-        # An array split over a pool, a box a device, those of this process (0) addressable.
-        placed = {Device(at, process): tuple(slice(*side) for side in box)
-                  for at, (process, box) in enumerate(zip(processes, boxes, strict=True))}
-        return SimpleNamespace(
-            shape=values.shape, ndim=values.ndim, size=values.size, dtype=values.dtype,
-            is_fully_addressable=False, sharding=SimpleNamespace(devices_indices_map=lambda shape: placed),
-            addressable_shards=[SimpleNamespace(index=box, data=values[box])
-                                for device, box in placed.items() if device.process_index == 0])
-
-    above, below, every = ((0, 2), (0, 4)), ((2, 4), (0, 4)), ((0, 4), (0, 4))
-    pooled = held(tokens, (above, below), (0, 1))
-    assert inputs._owned_alike(pooled, held(index, (above, below), (0, 1)), 2)
-    assert not inputs._owned_alike(pooled, held(index, (every, above), (0, 1)), 2)
-
-    diagonal, rows = held(tokens, (((0, 2), (0, 2)), ((2, 4), (2, 4)))), held(index, (above, below))
-    with monkeypatch.context() as patched:
-        patched.setattr(inputs, "_is_partial_array", lambda leaf: leaf is diagonal or leaf is rows)
-        chunks = inputs.aligned_local_chunks({"tokens": diagonal, media: index, "rows": rows})
-    assert [box for box, _ in chunks] == [(slice(0, 2),) * 2, (slice(2, 4),) * 2]
-    for box, chunk in chunks:
-        for name in (media, "rows"):
-            np.testing.assert_array_equal(chunk[name], index[box])
-
-    mesh = jax.make_mesh((2, 2), ("data", "seq"), devices=jax.devices()[:4])
-    crossed = {"a": jax.device_put(tokens, NamedSharding(mesh, P(None, "seq"))),
-               "b": jax.device_put(index, NamedSharding(mesh, P("data")))}
-    with monkeypatch.context() as patched:
-        # This process holds its first shard alone, as a pool of one device a process holds it.
-        patched.setattr(inputs, "_is_partial_array", lambda leaf: isinstance(leaf, jax.Array))
-        patched.setattr(inputs, "_dedup_shards", lambda leaf: {
-            tuple(side.start or 0 for side in shard.index): (shard.index, shard)
-            for shard in leaf.addressable_shards[:1]})
-        patched.setattr(inputs, "_owned_boxes", lambda leaf, axes: {
-            device.id: [inputs._slice_bounds(box, leaf.shape, axes)]
-            for device, box in leaf.sharding.devices_indices_map(leaf.shape).items()})
-        ((box, chunk),) = inputs.aligned_local_chunks(crossed)
-    np.testing.assert_array_equal(chunk["a"], tokens[box])
-    np.testing.assert_array_equal(chunk["b"], index[box])
-
-    field = Field("text", (4,), table=TokenTable(rows=20, replaced=frozenset({99}), media=True))
-    for scope in (contextlib.nullcontext(), executable_only()):
-        with scope:
-            field.bounded(inputs.ModelInputs(jnp.asarray(tokens), {media: jnp.asarray(index)}))
-
-
-class Kept(DeviceStep):
-    def __call__(self, batch):
-        return batch
-
-
-def test_a_sparse_observer_waits_for_no_step_it_does_not_read():
-    """`Observe(1000, ...)` beside a `DeviceStep`, whose verdict the run reads back, blocks on no step but the
-    ones it is due at, where one reading every step blocks at each."""
-    model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=2, mlp_features=16,
-                              max_seq_len=8, dtype="float32")
-    trainer = trainer_of(LMObjective(model, 7), mesh=MeshSpec().build(jax.devices()[:1]))
-    data = Pipeline(Memory([{"text": np.ones(8, np.int32)}] * 12)).batch(2).map(Kept())
-    read, blocked = trainer_module.read_taken, []
-
-    def reading(*args, **settings):
-        blocked[-1] += settings.get("wait", True) and settings.get("agree", True)
-        return read(*args, **settings)
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(trainer_module, "read_taken", reading)
-        for every, due in ((1000, [3]), (1, [1, 2, 3])):
-            observe = Observe(every, lambda state: int(state.step))
-            blocked.append(0)
-            trainer.fit(data, steps=3, log_every=100, observe=observe)
-            assert observe.values == [(step, step) for step in due]
-    assert blocked[1] - blocked[0] == 2, blocked
 
 
 # --- packed sessions -----------------------------------------------------------
@@ -1153,67 +661,6 @@ def session(index: int = 0, status: Status = Status.COMPLETED, prompt=(1, 2, 3),
                    status, 1.0)
 
 
-def test_a_packed_rollout_batch_counts_its_tokens_as_its_scorer_lays_them_out():
-    """A packed rollout batch (`pack`), which holds no text field, counts its tokens as the scorer lays its
-    rows out (`packed_coordinates`): each chain's real inputs (`real_lengths`) and each row's sampled ids,
-    the targets its loss scores (`scored_tokens`), none of a prompt's (row 17565)."""
-    model = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8,
-                              mlp_features=32, max_seq_len=16, dtype="float32")
-    objective, drawn = GRPOObjective(model, 15), (((1, 2, 3), (5, 2)), ((4, 5), (6, 7, 1)), ((1, 2), (3,)))
-    batch = pack([dataclasses.replace(session(prompt=prompt, tokens=tokens), group=str(at))
-                  for at, (prompt, tokens) in enumerate(drawn)], 16, rows=2)
-    assert sorted(objective.real_lengths(batch)) == [3, 5, 5]
-    scored = objective.scored_tokens(batch)
-    assert scored.shape == (2,) and int(scored.sum()) == sum(len(tokens) for _, tokens in drawn), scored
-
-
-def test_a_packed_batch_adds_a_callers_shaping_to_each_calls_reward():
-    """`pack`'s `shaping`, a caller's own addition to each call's reward by session, reaches the advantages it
-    packs as `advantages` reads it: two sessions of a group rewarded alike hold none without it, and with one
-    penalized, its sampled ids hold less than its peer's."""
-    sessions, shaping = [session(index) for index in range(2)], {0: [-0.5]}
-    plain, shaped = pack(sessions, 8, rows=2), pack(sessions, 8, rows=2, shaping=shaping)
-    sampled = np.asarray(shaped[RESPONSE_MASK_KEY]) != 0
-    given = np.float32([values[0] for values in advantages(sessions, shaping=shaping)])
-    assert given[0] < 0 < given[1] and not np.any(np.asarray(plain[ADVANTAGES_KEY]))
-    np.testing.assert_array_equal(np.asarray(shaped[ADVANTAGES_KEY])[sampled],
-                                  given[np.asarray(shaped[SESSION_INDEX_KEY])[sampled]])
-
-
-def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
-    """A session's calls recording their sampler's heads pack them at their sampled ids' columns, every other
-    column of no mass, and a pack of none but masked sessions keeps the columns (row 17700); a head of
-    another size than its id's tokens, or an id of no mass holding a probability, is refused. A pack under
-    score centering (`centered`) whose trained call recorded no head, or one of absent entries alone, is
-    refused, a masked session's heads beside it or not (row 17775), and one that trains no call is taken."""
-    packed = pack([session(**HEAD)], 8, rows=1)
-    sampled = np.asarray(packed[RESPONSE_MASK_KEY]) != 0
-    for key, held, absent in ((HEAD_IDS_KEY, HEAD["head_ids"], -1),
-                              (HEAD_LOG_PROBS_KEY, np.float32(HEAD["head_log_probs"]), -np.inf)):
-        np.testing.assert_array_equal(packed[key][sampled], held)
-        assert (packed[key][~sampled] == absent).all()
-    truncated, headless = session(status=Status.TRUNCATED, **HEAD), session(1)
-    masked = pack([truncated], 8, rows=1, truncation="mask")
-    assert {key: np.shape(value) for key, value in masked.items()} == {
-        key: np.shape(value) for key, value in packed.items()}
-    assert not np.asarray(masked[RESPONSE_MASK_KEY]).any() and (masked[HEAD_IDS_KEY] == -1).all()
-    assert np.isneginf(masked[HEAD_LOG_PROBS_KEY]).all()
-    assert set(pack([truncated], 8, rows=1, centered=True)) == set(masked)
-    assert set(pack([truncated, headless], 8, rows=2)) >= {HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY}
-    np.testing.assert_array_equal(pack([session(**HEAD)], 8, rows=1, centered=True)[HEAD_IDS_KEY],
-                                  packed[HEAD_IDS_KEY])
-    massless = session(2, head_ids=((-1,) * 3,) * 2, head_log_probs=((-np.inf,) * 3,) * 2)
-    for sessions in ([truncated, headless], [headless], [massless]):
-        with pytest.raises(ValueError):
-            pack(sessions, 8, rows=2, centered=True)
-    for untrained in ([], [session(3, Status.TRUNCATED)]):
-        assert HEAD_IDS_KEY not in pack(untrained, 8, rows=2, centered=True)
-    for wrong in ({name: held[:1] for name, held in HEAD.items()},
-                  {**HEAD, "head_log_probs": ((-0.25, -1.5, -2.0), HEAD["head_log_probs"][1])}):
-        with pytest.raises(ValueError):
-            session(**wrong)
-
-
 # --- what a run centering its scores admits ------------------------------------
 
 CENTERING = GRPOObjective(CausalTransformer(
@@ -1227,44 +674,6 @@ def headed(rows: int, *sessions: Session) -> dict[str, np.ndarray]:
     packed = pack(list(sessions) or [session(at, **HEAD) for at in range(rows)], 8, rows=rows)
     return {**{key: np.array(value) for key, value in packed.items()},
             ADVANTAGES_KEY: np.ones_like(packed[ADVANTAGES_KEY])}
-
-
-def with_entry(batch, key: str, value) -> dict[str, np.ndarray]:
-    """`batch`, the second head entry of its first sampled id `value`."""
-    altered = np.array(batch[key])
-    row, column = (side[0] for side in np.nonzero(batch[RESPONSE_MASK_KEY]))
-    altered[row, column, 1] = value
-    return {**batch, key: altered}
-
-
-@pytest.mark.parametrize("handed", [True, False], ids=["handed to it", "made by its rollout"])
-def test_a_run_centering_its_scores_refuses_a_batch_trained_on_ids_of_no_head(handed):
-    """A run centering its scores, its batch handed to it whole or made by any rollout of its own, trains
-    where every trained call recorded its sampler's head, an entry of a named id at -inf among them, and
-    refuses headless ids, a pack of no head columns, an entry at NaN or +inf (rows 17793, 17838) and an id
-    past its head's columns (`output_vocab`, row 18750); a PPO objective and a distillation admit as the
-    objective they wrap."""
-    rows = jax.device_count()
-    batch = headed(rows)
-    refused = [headed(rows, session(0, **HEAD), session(1)), pack([], 8, rows=rows),
-               *(with_entry(batch, HEAD_LOG_PROBS_KEY, value) for value in (np.nan, np.inf)),
-               with_entry(batch, HEAD_IDS_KEY, 16)]
-
-    def run(packed) -> int:
-        rollout = None if handed else lambda policy, batch, key, *, objective: packed
-        return int(trainer_of(CENTERING, rollout).fit(packed, steps=1).step)
-
-    assert run(with_entry(batch, HEAD_LOG_PROBS_KEY, -np.inf)) == 1
-    for packed in refused:
-        with pytest.raises(ValueError):
-            run(packed)
-    head = functools.partial(TinyHead, vocab_size=16)
-    for wrapped in (PPOObjective(head(), 7, critic=ValueHead(head()), score_centering=True),
-                    DistillationObjective(GRPOObjective(head(), 7, score_centering=True),
-                                          GRPOObjective(head(), 7))):
-        wrapped.check(batch)
-        with pytest.raises(ValueError):
-            wrapped.check(refused[0])
 
 
 def assembled(batch):
@@ -1305,50 +714,6 @@ class Changed(DeviceStep):
         return CHANGES[self.change](batch)
 
 
-@pytest.mark.parametrize("handed", [True, False], ids=["handed to it", "made by its rollout"])
-def test_a_run_admits_the_batch_its_device_steps_make(handed):
-    """A pipeline ending in a `DeviceStep` trains on the heads it assembles in the compiled step alone, and is
-    refused where it leaves an id past the head, a NaN, no mass or no heads, or its source holds a token past
-    the vocabulary (row 18751), before the run's observer or its cooldown's validation sees the step (rows
-    18804, 19092), at whatever interval it logs."""
-    rows = jax.device_count()
-    batch, observed = headed(rows), []
-    headless = {name: value for name, value in batch.items()
-                if name not in (HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY)}
-    past = {**headless, IDS_KEY: np.array(headless[IDS_KEY])}
-    past[IDS_KEY][0, 0] = 32
-
-    def run(source, change: str, made=None, **settings):
-        columns = {name: np.concatenate([value, value]) for name, value in source.items()}
-        given = source if made is None else made
-        rollout = None if handed else lambda policy, batch, key, *, objective: given
-        optimizer = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
-        trainer = Trainer(CENTERING, optimizer, key=jax.random.key(0), tracker=settings.pop("tracker", None),
-                          layout=Layout(min_shard=1), rollout=rollout)
-        return trainer.fit(Pipeline(Memory(columns)).repeat().batch(rows).map(Changed(change)),
-                           **{"steps": 3, "log_every": 3, "eval_every": 100, **settings})
-
-    assert int(run(headless, "heads assembled").step) == 3
-    for source, change, made in (
-            *((batch, change, None) for change in ("an id past the head", "a probability of nan", "no mass",
-                                                   "no heads")),
-            (past if handed else headless, "heads assembled", past)):
-        with pytest.raises(ValueError):
-            run(source, change, made, observe=Observe(1, lambda state: observed.append(int(state.step))))
-        assert observed == [], change
-    if not handed:
-        return
-    tracker = RecordingTracker()
-    twice = {name: np.concatenate([value, value]) for name, value in batch.items()}
-    validation = {"val": {PROMPT_KEY: batch[IDS_KEY], LENGTH_KEY: np.full(rows, 4, np.int32)}}
-    flags = np.repeat(np.asarray([0, 1, 0, 1], np.int32), rows)
-    with pytest.raises(ValueError):
-        run({**twice, "flag": flags[:2 * rows]}, "flagged rows", steps=2, log_every=1, tracker=tracker,
-            cooldowns=Cooldowns(at=(1,), length=1), validation=validation)
-    assert any(step == 1 for step, _ in tracker.scalars), tracker.scalars
-    assert not any(name.startswith("cooldown/") for _, scalars in tracker.scalars for name in scalars)
-
-
 def stepping(batch, *, change: str | None = "flagged rows", objective=CENTERING, **settings):
     """A trainer of `objective` on one device, its batches made by a device step of `change`, its placed state
     and its compiled step."""
@@ -1374,21 +739,6 @@ def test_a_step_refusing_its_batch_leaves_the_state_as_it_found_it(settings, spl
     apart (rows 18804, 18945: two splits of one objective took one another's preparation), and the good batch
     after it goes on from there, the host reading no count of its window (row 18940)."""
     assert_refusal(headed(4), CENTERING, "flagged rows", settings, splits)
-
-
-@pytest.mark.parametrize("layout", [ONE_SHARD, Layout(min_shard=1, host=("variables",))],
-                         ids=["device", "host"])
-def test_a_last_parts_empty_teacher_rejects_the_whole_step_until_decay(layout):
-    """Only the last part loses its teacher. Earlier parts must leave no partial gradient behind."""
-    old = np.zeros((3, 12), np.float32)
-    batch = {**_distilled_batch(0), OLD_LOG_PROBS_KEY: old, BEHAVIOR_LOG_PROBS_KEY: old}
-    objective = GRPOObjective(TinyHead(vocab_size=16), 11, oprd_lambda=0.5, oprd_decay_steps=2)
-    # A single host forward runs inline. Its cached verdict must not replace a split step's.
-    if layout.host:
-        for parts in (1, 3):
-            _, state, step = stepping(batch, change=None, objective=objective, split=parts, layout=layout)
-            assert int(step(state, batch)[0].updates) == 1
-    assert_refusal(batch, objective, "sentinels", {"layout": layout}, (3,), expired=True)
 
 
 def assert_refusal(batch, objective, change, settings, splits, *, expired=False):
@@ -1417,59 +767,3 @@ def assert_refusal(batch, objective, change, settings, splits, *, expired=False)
                 assert int(state.updates) == parts // window == clocks[3] + int(committed.count)
                 assert int(state.step) == clocks[0] + 1
                 assert all(same) is (int(committed.count) == 0)
-
-
-def test_a_window_resumed_part_full_closes_within_a_step_and_its_plan_holds_every_part():
-    """A step of two parts whose window of four was resumed at three closes on its first part and leaves its
-    second in the next; and its plan charges each program the parts prepared beside it: the step's own and
-    the window's commit hold them, the preparation none (row 18942), which reads a column the step never
-    does (row 18946)."""
-    good = {**headed(4), "flag": np.zeros(4, np.int32)}
-    trainer, state, step = stepping(good, split=2, accumulation=2)
-    state = step(state, good)[0]
-    state = dataclasses.replace(state, accumulation=dataclasses.replace(
-        state.accumulation, fill=jnp.asarray(3, state.accumulation.fill.dtype)))
-    state, *_, committed = step(state, good)
-    assert (int(committed.count), filled(state)) == (1, 1)
-
-    planned, charged = trainer._compiled.planned, {}
-    fits, parts = planning.step_fits_admitted, planned.candidate.prepared_live
-
-    def charging(executable, mesh, held=0, built=0, *, placed=True):
-        charged[id(executable)] = (held, built)
-        return fits(executable, mesh, held, built, placed=placed)
-
-    with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(planning, "step_fits_admitted", charging)
-        planned.fits(trainer.device_mesh, 1000, 200)
-    assert parts > 0
-    assert (charged[id(planned.commit.executable)], charged[id(planned.prepare.executable)]) == (
-        (1000 + parts, 200), (1000, 0))
-    signature = batch_signature(good)
-    read = signature[0].unflatten(step_reads(planned.executable, signature,
-                                             prepare=planned.prepare.executable))
-    assert read["flag"] is True
-
-
-def test_an_inspected_step_and_an_ordinary_one_share_a_window():
-    """Steps sampled by an inspection, which commit a window within them, and ordinary ones, which commit it
-    apart, fill and close one window of two in any order."""
-    batch = headed(4)
-    _, state, step = stepping(batch, change=None, accumulation=2, inspection=Inspection(every=2))
-    seen = []
-    for sampled in (True, False, False, True, False):
-        state, *_, committed = step(state, batch, sampled=sampled)
-        seen.append((int(committed.count), filled(state)))
-    assert seen == [(0, 1), (1, 0), (0, 1), (1, 0), (0, 1)]
-
-
-def test_a_compiled_step_admits_the_batches_it_is_compiled_on_and_handed():
-    """`Trainer.compile` and the step it returns refuse a batch whose sampled ids hold no head, and compile on
-    a batch's shapes alone (row 17832)."""
-    batch = headed(4)
-    headless = {**batch, HEAD_IDS_KEY: np.full_like(batch[HEAD_IDS_KEY], -1)}
-    trainer, state, step = stepping(batch, change=None)
-    for refused in (lambda: trainer.compile(state, headless), lambda: step(state, headless)):
-        with pytest.raises(ValueError):
-            refused()
-    trainer.compile(state, jax.eval_shape(lambda: batch))

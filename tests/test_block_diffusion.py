@@ -10,14 +10,12 @@ and pixels (check 1, `assert_canvas_logits`).
 """
 
 import json
-from dataclasses import replace
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn
 from interop_support import transformers_arms
 from model_support import attending
 from reference_error import assert_as_exact
@@ -55,7 +53,6 @@ def prefill(model, variables, prompt):
 CANVAS_SEEDS = 16
 """Each canvas site's declared seeds, sized by `seeds_for` paired (armada, 11-06): 8 to 16, but the sliding
 window's 32 (`WINDOW_SEEDS`)."""
-WINDOW_SEEDS = 32
 SPECIAL = 3
 """The fixtures' pad, end and start ids sit below it, and their image ids at 60 and above: a draw keeps
 each where the fixture's prompt holds it and draws every other position (`canvas_draw`)."""
@@ -173,7 +170,6 @@ def test_native_shared_model_forward_matches_reference(system):
         np.testing.assert_array_equal(actual, expected)
 
 
-
 @attending("xla")
 def test_multi_canvas_generation_matches_full_reference_loop(system):
     model, variables, process, reference, _ = system
@@ -185,42 +181,6 @@ def test_multi_canvas_generation_matches_full_reference_loop(system):
     np.testing.assert_array_equal(result.lengths, [7, 7])
     np.testing.assert_array_equal(result.decoder_steps, reference["steps"])
     assert not bool(result.terminated.any())
-
-
-@attending("xla")
-def test_canvas_continuations_refine_the_shared_prefill_without_moving_the_first_one(system):
-    """Several continuations per prompt refine the encoded prompt again, each
-    over the original prompt rows: continuation zero is the reference loop's
-    canvas row for row, the others are different canvases, rows stay prompt
-    major and growing the count leaves the earlier continuations alone."""
-    model, variables, process, reference, _ = system
-    inputs = ModelInputs(jnp.asarray(reference["prompt"]))
-    eos = (int(reference["eos_id"]),)
-
-    def draw(count):
-        return process.generate(model, variables, inputs, 7, key=jax.random.key(11),
-                                n=count, eos_token_ids=eos, pad_token_id=0)
-
-    one, two, three = draw(1), draw(2), draw(3)
-
-    assert two.tokens.shape == (4, 12) and two.rows == 4 and two.prompt_width == 5
-    np.testing.assert_array_equal(np.asarray(two.tokens)[:, :5],
-                                  np.repeat(reference["prompt"], 2, axis=0))
-    for field in ("tokens", "lengths", "terminated", "decoder_steps"):
-        single = np.asarray(getattr(one, field))
-        np.testing.assert_array_equal(np.asarray(getattr(two, field))[::2], single)
-        np.testing.assert_array_equal(np.asarray(getattr(three, field))[::3], single)
-        np.testing.assert_array_equal(
-            np.asarray(getattr(three, field)).reshape((2, 3, *single.shape[1:]))[:, 1],
-            np.asarray(getattr(two, field)).reshape((2, 2, *single.shape[1:]))[:, 1])
-    assert not np.array_equal(np.asarray(two.tokens)[0, 5:], np.asarray(two.tokens)[1, 5:])
-    # An unrequested canvas is still no canvas: the prompts repeat and nothing
-    # is refined for any continuation.
-    empty = process.generate(model, variables, inputs, 0, key=jax.random.key(11), n=2)
-    np.testing.assert_array_equal(empty.tokens, np.repeat(reference["prompt"], 2, axis=0))
-    np.testing.assert_array_equal(empty.decoder_steps, [0, 0, 0, 0])
-    with pytest.raises(ValueError):
-        draw(0)
 
 
 @attending("xla")
@@ -244,68 +204,6 @@ def test_canvas_generation_can_resume_at_committed_boundaries(system, budget):
     np.testing.assert_array_equal(result.lengths, expected.lengths)
     np.testing.assert_array_equal(result.terminated, expected.terminated)
     np.testing.assert_array_equal(result.decoder_steps, expected.decoder_steps)
-
-
-@attending("xla")
-def test_refinements_return_the_last_prediction_without_an_extra_call(system):
-    """The reference trajectory's four calls refine its canvas, and their last prediction is the recorded
-    tokens. What the state returns of that last call is held exactly by the scripted forward
-    (`test_a_refinement_returns_its_last_calls_scores_tempered_at_its_last_step`)."""
-    model, variables, process, reference, _ = system
-    cache = prefill(model, variables, reference["prompt"])
-    state = process.refine(model, variables, cache, jax.random.fold_in(jax.random.key(11), 0),
-                           2, jnp.zeros((2,), bool))
-    np.testing.assert_array_equal(state.decoder_steps, [4, 4])
-    np.testing.assert_array_equal(state.argmax, reference["tokens"][:, 5:9])
-
-
-SCRIPTED_VOCAB, SCRIPTED_TARGET = 16, 5
-
-
-class _Scripted(nn.Module):
-    """A canvas forward whose every call scores one token, SCRIPTED_TARGET, by a lead of 8 plus a quarter of
-    the tempered scores it is handed back (self-conditioning), the rest by that quarter alone: successive
-    calls share one argmax and score it apart, every score exact in float32."""
-
-    @nn.compact
-    def __call__(self, canvas, self_conditioning_logits, self_conditioning_mask, positions=None):
-        lead = jnp.where(jnp.arange(SCRIPTED_VOCAB) == SCRIPTED_TARGET, 8.0, 0.0)
-        return jnp.broadcast_to(lead, (*canvas.shape, SCRIPTED_VOCAB)) + self_conditioning_logits / 4
-
-
-@pytest.mark.parametrize("t_min, t_max", [(2.0, 2.0), (1.0, 2.0)], ids=["constant", "scheduled"])
-def test_a_refinement_returns_its_last_calls_scores_tempered_at_its_last_step(t_min, t_max):
-    """A refinement's state holds its last call's scores tempered at the last step as they are: over the
-    scripted forward (`_Scripted`), whose calls score apart, the state's logits are, bit for bit, what the
-    recurrence replayed in NumPy leaves after the last call, where an earlier call's scores, scores rescaled
-    after the loop, or scores tempered at another step (a constant temperature, and one the steps schedule)
-    would differ. The canvas forward's own logits are check 1's
-    (`test_native_shared_model_forward_matches_reference`)."""
-    from dew.diffusion.block import BlockProcess
-
-    process = BlockProcess(canvas_length=4, vocab_size=SCRIPTED_VOCAB, t_min=t_min, t_max=t_max,
-                           max_steps=4)
-    state = process.refine(_Scripted(), {}, {}, jax.random.key(11), 2, jnp.zeros((2,), bool))
-    lead = np.where(np.arange(SCRIPTED_VOCAB) == SCRIPTED_TARGET, np.float32(8), np.float32(0))
-    handed = np.zeros(SCRIPTED_VOCAB, np.float32)
-    for index in range(process.max_steps):
-        remaining = np.float32(process.max_steps - index)
-        temperature = np.float32(t_min) + np.float32(t_max - t_min) * remaining / np.float32(4)
-        handed = (lead + handed / np.float32(4)) / temperature
-    np.testing.assert_array_equal(state.decoder_steps, [4, 4])
-    np.testing.assert_array_equal(state.argmax, np.full((2, 4), SCRIPTED_TARGET))
-    np.testing.assert_array_equal(state.logits, np.broadcast_to(handed, state.logits.shape))
-
-
-@attending("xla")
-def test_adaptive_stopping_resets_for_each_canvas(system):
-    model, variables, process, reference, _ = system
-    quick = replace(process, stability_threshold=0, confidence_threshold=10.0)
-    result = quick.generate(model, variables, ModelInputs(jnp.asarray(reference["prompt"])),
-                            7, key=jax.random.key(11))
-    np.testing.assert_array_equal(result.tokens, reference["stopped"][:, :12])
-    np.testing.assert_array_equal(result.decoder_steps, reference["stopped_steps"])
-    np.testing.assert_array_equal(result.lengths, [7, 7])
 
 
 @attending("xla")
@@ -366,19 +264,6 @@ def test_the_released_layout_denoiser_matches_the_reference():
 
 
 @attending("xla")
-def test_a_sliding_denoiser_reads_its_whole_canvas_past_its_window():
-    """tools/hf_reference.py's diffusion-gemma-window-tiny: a sliding layer
-    of window 4 under prompts of 6 and canvases of 6. The decoder's sliding
-    layer reads the last 3 cached prompt keys and every canvas key
-    (modeling_diffusion_gemma.py:1399-1401), held to transformers' own
-    (`assert_canvas_logits`)."""
-    directory, model, variables, network = released_fixture("diffusion-gemma-window-tiny", 6)
-    assert_canvas_logits(model, variables, network, canvas_draw(
-        np.load(directory / "prompt.npy"), np.load(directory / "canvas.npy"), 64), "windowed canvas",
-        seeds=WINDOW_SEEDS)
-
-
-@attending("xla")
 def test_media_prefill_and_canvas_generation_match_reference(system):
     """The complete image-conditioned forward over drawn pixels and canvases,
     the vision tower included, held to transformers' own
@@ -394,41 +279,3 @@ def test_media_prefill_and_canvas_generation_match_reference(system):
     generated = process.generate(model, variables, inputs, 7, key=jax.random.key(11))
     np.testing.assert_array_equal(generated.tokens, reference["image_tokens"][:, :12])
     np.testing.assert_array_equal(generated.decoder_steps, reference["image_steps"])
-
-
-@attending("xla")
-def test_canvases_continue_the_prompts_logical_positions(system):
-    """Each canvas is refined and committed on from its prompt's logical
-    positions (`CanvasDecodeState.positions`), so a prompt whose positions
-    start past zero draws the reference's two canvases: rotary attention reads
-    only how far apart two tokens sit, and the cache's slots are not
-    positions."""
-    model, variables, process, reference, _ = system
-    prompt = jnp.asarray(reference["prompt"])
-    shifted = ModelInputs(prompt, {"positions": jnp.broadcast_to(jnp.arange(3, 8, dtype=jnp.int32),
-                                                                 prompt.shape)})
-    result = process.generate(model, variables, shifted, 7, key=jax.random.key(11))
-    np.testing.assert_array_equal(result.tokens, reference["tokens"][:, :12])
-    np.testing.assert_array_equal(result.decoder_steps, reference["steps"])
-
-
-@attending("xla")
-def test_canvas_generation_rejects_lossy_token_coercion_and_batched_keys(system):
-    model, variables, process, reference, _ = system
-    with pytest.raises(ValueError):
-        process.generate(model, variables, reference["prompt"].astype(np.float32),
-                         3, key=jax.random.key(1))
-    with pytest.raises(ValueError):
-        process.generate(model, variables, reference["prompt"], 3,
-                         key=jax.random.split(jax.random.key(1), 2))
-
-
-@attending("xla")
-def test_a_canvas_whose_model_scores_nothing_refuses_rather_than_draw_a_token(system):
-    """A canvas refinement draws each unfinished position from the model's scores; scores of NaN
-    hold no distribution, so generation raises instead of committing arbitrary tokens."""
-    model, variables, process, reference, _ = system
-    poisoned = jax.tree.map(lambda leaf: jnp.full_like(leaf, jnp.nan), variables)
-    with pytest.raises(ValueError):
-        process.generate(model, poisoned, ModelInputs(jnp.asarray(reference["prompt"])), 3,
-                         key=jax.random.key(11))

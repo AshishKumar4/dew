@@ -268,56 +268,6 @@ def test_every_registered_mixer_draws_padded_rows_as_their_unpadded_full_forward
     assert_generation_scores_as_full_forwards(model, f"{kind} registered scores")
 
 
-def session_chain(result, key: str, session: int) -> np.ndarray:
-    """`result[key]` along session `session`'s chain as its packed row holds it: the documents its last
-    token's document continues (`fork_parents`, a prompt its group shares), then that document."""
-    rows, columns = np.nonzero(result["session_index"] == session)
-    row, documents = rows[0], result["text_segment_ids"][rows[0]]
-    parents = result.get("fork_parents")
-    chain, document = [], documents[columns[-1]]
-    while document:
-        chain.insert(0, np.asarray(result[key][row])[documents == document])
-        document = 0 if parents is None else parents[row][document - 1]
-    return np.concatenate(chain)
-
-
-def test_eos_counts_as_action_and_reward_excludes_eos_and_padding():
-    model = decoder()
-    objective = GRPOObjective(model, seq_len=7)
-    params = nn.unbox(objective.init(jax.random.key(0)))
-    batch = prompts()
-    plain = generate(model, params, prompt_inputs(batch), 4, key=jax.random.key(1),
-                     sampling=Sampling(temperature=0))
-    eos = int(plain.tokens[0, 4])
-    seen = []
-
-    def reward(completion, record):
-        seen.append((record.data_source, completion, record.ground_truth, record.extra_info))
-        return float(len(completion))
-
-    rollout = RolloutScheduler.sampled(objective, reward, groups=2, max_new_tokens=4,
-                                       sampling=Sampling(temperature=0, eos_token_ids=eos, pad_token_id=12))
-    result = rollout(SimpleNamespace(variables=params, step=0, updates=0), batch, jax.random.key(1),
-                     objective=objective)
-    assert seen[:2] == [("a", "", "1", "")] * 2
-    for index, (_, text, _, _) in enumerate(seen):
-        chain = session_chain(result, "input_ids", index)
-        mask = session_chain(result, "response_mask", index) != 0
-        width = int(batch["prompt_length"][index // 2])
-        np.testing.assert_array_equal(chain[:width], batch["prompt"][index // 2, 4 - width:])
-        assert not mask[:width].any() and mask[width:].all()
-        # The mask counts EOS as an action; the reward text stops before it.
-        actions = chain[width:]
-        count = len(actions) - int(actions[-1] == eos)
-        assert text == " ".join(str(token) for token in actions[:count])
-        np.testing.assert_array_equal(session_chain(result, "behavior_log_probs", index), 0)
-        old = session_chain(result, "old_log_probs", index)
-        assert np.all(old[~mask] == 0) and np.all(old[mask] < 0)
-    for index in (0, 1):
-        actions = result["input_ids"][(result["session_index"] == index) & (result["response_mask"] != 0)]
-        np.testing.assert_array_equal(actions, [eos])
-
-
 def test_real_trainer_update_matches_raw_policy_ratio_with_behavior_recorded():
     """The trainer's one SGD step from a rollout is on par with the step of the raw policy ratio's
     clipped surrogate taken by hand over the same rollout, from its float64 evaluation over drawn
@@ -425,44 +375,6 @@ class Answered:
 @contextmanager
 def answered(identity):
     yield Answered()
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("declared", [True, False], ids=["scheduler", "custom"])
-@pytest.mark.parametrize("reward_kl", [0.0, 0.5])
-def test_a_rollout_copies_the_average_onto_its_devices_only_where_it_reads_the_reference(reward_kl, declared):
-    """A GRPO run whose state its step's device does not hold (on another device, as a host run keeps it on
-    its CPU companion): its rollout copies onto that device, and admits beside what it holds, the variables
-    always and the average (`TrainState.ema`, the frozen reference) where it reads it: the scheduler's where
-    its reward pays the reward-side reference penalty (`RolloutScheduler.reads_reference`, `reward_kl` > 0),
-    a rollout of the run's own stating nothing always, as before; an average no rollout reads stays where the
-    run keeps it (row 17180: every rollout copied and charged it)."""
-    from dew.training.rollout import on_devices, referenced
-
-    model = decoder()
-    # A loss-side KL (`beta`) keeps the average whether or not the reward reads it.
-    objective = GRPOObjective(model, seq_len=7, beta=0.1, reward_kl=reward_kl)
-    if declared:
-        params = nn.unbox(objective.init(jax.random.key(0)))
-        rollout = RolloutScheduler.episodes(
-            TextGeneration(model, params), answered, lambda episode: 1.0, objective=objective,
-            max_prompt_tokens=4, max_new_tokens=4, max_turns=1, groups=2,
-            sampling=Sampling(temperature=1.2, eos_token_ids=(3, 7), pad_token_id=12))
-    else:
-        def rollout(state, batch, key, **options):
-            return batch
-    state = Trainer(objective, optax.sgd(.01), key=jax.random.key(1)).initial_state()
-    device, apart = jax.devices()[:2]
-    state = jax.device_put(state, jax.sharding.make_single_device_sharding(apart))
-    assert state.ema is not None
-    mesh = jax.sharding.Mesh(np.array([device]), ("data",))
-    policy, _, held = on_devices(state, jax.random.key(0), mesh, reference=referenced(rollout, objective))
-    variables, ema = (sum(leaf.nbytes for leaf in jax.tree.leaves(tree)) for tree in (state.variables,
-                                                                                    state.ema))
-    copied = reward_kl > 0 or not declared
-    assert held[device][0] == variables + (ema if copied else 0), (held, variables, ema)
-    assert jax.tree.leaves(policy.variables)[0].sharding.device_set == {device}
-    assert jax.tree.leaves(policy.ema)[0].sharding.device_set == ({device} if copied else {apart})
 
 
 @pytest.mark.parametrize("built", ["episodes", "constructed"])

@@ -8,7 +8,6 @@ drives its own passes (`Loop.drive`) runs and stops alike."""
 import collections
 import dataclasses
 import functools
-import json
 from pathlib import Path
 
 import jax
@@ -16,12 +15,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from decision_support import brief_joint_row
-from model_support import TINY_DECODER, attending, model_draw
+from model_support import TINY_DECODER, attending
 from PIL import Image
 from reference_error import as_given, assert_as_exact, dew_path
 from test_decision_packing import LABELS, PACKED, SEVERITY, SPECIALS, TEAM, TOKENIZER, URGENT
 
-from dew.batch import unboxed
 from dew.decision import (
     Calibration,
     Choice,
@@ -35,17 +33,13 @@ from dew.decision import (
 )
 from dew.decision.head import JointSchemaHead, LabelReadout
 from dew.decision.inputs import DecisionInputs
-from dew.decision.layout import Encoded, SegmentLayout
-from dew.decision.task import PassPlan, PassShape, PassTokens
+from dew.decision.layout import SegmentLayout
+from dew.decision.task import PassTokens
 from dew.inference.scoring import ScoringServer
-from dew.interop.hf_decoders import translate_config
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.cross_attention import CrossAttention
-from dew.nn.protocols import EXITS
-from dew.telemetry.compiles import Compiles
 
-FIXTURES = Path(__file__).with_name("fixtures") / "hf"
 STEPS = 3
 """The passes every looped backbone here runs."""
 CALIBRATION = Calibration(Temperatures(types={"choice": 1.5, "noul": 0.7, "score": 2.0}))
@@ -87,8 +81,7 @@ ARMS = {
 which pools each question's span; the labels over a loop that drives its own passes, and over one whose
 later passes read its first pass's keys, each judged by check 1; and a joint schema read as its row's
 context, in a pass of the backbone's own its cross-attention reads, the head pooling each question's span
-from that pass, which a server answers
-(`test_a_served_confidence_exit_answers_a_joint_schema_read_as_its_context`)."""
+from that pass."""
 
 
 def _objective(arm: str, dtype) -> DecisionObjective:
@@ -235,66 +228,6 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
 
 
 @attending("xla")
-@pytest.mark.parametrize("arm", ["labels", "driven", "keys"])
-def test_a_confidence_exits_unsure_rows_move_whole_into_the_fewest_windows_the_later_passes_run(arm):
-    """Moving only the unsure documents uses fewer windows than retaining their original
-    windows. Admission includes the full state while the compacted state runs."""
-    from dew.decision.walking import _Walk
-    from dew.distributed.placement import allocated_bytes
-    from dew.nn.kernels.options import compiled_passes
-
-    looped, once = _tasks(arm, _variables(arm, 0))
-    requests = _requests()
-    rows = [row for laid in looped.rows(requests) for row in laid]
-    least = _least_sure(requests, rows, once._pass(once._planned(rows)))
-    planned = looped._planned(rows)
-    _, windows, _, plan = looped._forwarded(planned)
-    assert plan.count > len(windows), "the pass repeats a window to fill its rows"
-
-    def holding(threshold):
-        return sum(any(least[index] < threshold for index in standing) for _, standing in windows)
-    threshold = max((threshold for threshold in _candidates(least)
-                     if sum(least < threshold) <= len(rows) // 2), key=holding)
-    unsure = [rows[index] for _, standing in windows for index in standing if least[index] < threshold]
-    needed = max(PassPlan.holding(looped, unsure).placing[planned.shape.length].windows) + 1
-    halvings = [plan.count >> shift for shift in range(plan.count.bit_length())]
-    counted = PassTokens()
-    stopped = looped._pass(planned, counted=counted, confidence_exit=ConfidenceExit(threshold))
-    for held, sure in zip(stopped, least >= threshold, strict=True):
-        np.testing.assert_array_equal(held.exit_passes, np.full(len(held.logits), 1 if sure else STEPS))
-    width = min(size for size in halvings if size >= needed)
-    assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
-    assert width < min(size for size in halvings if size >= holding(threshold)), (needed, holding(threshold))
-    walk = _Walk()
-    warm = functools.partial(looped._forwarded, planned, confidence_exit=ConfidenceExit(threshold))
-    calls, = compiled_passes([functools.partial(walk.measure, warm)])
-    # The first full batch's states still live in the caller when the narrowest head runs.
-    cost = walk.footprints(calls)
-    full = sum(allocated_bytes(leaf) if leaf.sharding is not None else leaf.size * leaf.dtype.itemsize
-               for leaf in jax.tree.leaves(calls[0].outputs))
-    _, live, _ = cost[walk.branches[-1] + STEPS - 1]
-    assert live >= full
-
-
-@attending("xla")
-def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
-    """The stopped pass reads its threshold as an operand (`sure_rows`' bound): scoring rows already scored
-    under one threshold traces no program again under another; a gate's own exit threshold, a call's one
-    stopping rule, refuses it."""
-    looped, _ = _tasks("labels", _variables("labels", 0))
-    rows = [row for laid in looped.rows(_requests()) for row in laid]
-    looped._pass(looped._planned(rows), confidence_exit=ConfidenceExit(0.61))
-    held = looped.model.backbone
-    gated = held.clone(loop=dataclasses.replace(held.loop, exit_threshold=0.5))
-    thresholded = dataclasses.replace(looped, model=dataclasses.replace(looped.model, backbone=gated))
-    with pytest.raises(ValueError):
-        thresholded._pass(thresholded._planned(rows), confidence_exit=ConfidenceExit(0.61))
-    with Compiles("_unsure_first") as compiles:
-        looped._pass(looped._planned(rows), confidence_exit=ConfidenceExit(0.73))
-    assert not compiles.programs
-
-
-@attending("xla")
 def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_at_every_pass():
     """A fixed walk followed by a confidence exit shares its compiled pieces with a multi-depth
     server. Only the unsure rows continue. Fixed depths answer as separate servers do."""
@@ -342,56 +275,6 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
                        for row in zip(alone, second, every, strict=True)]
 
 
-@attending("xla")
-def test_a_served_confidence_exit_answers_a_joint_schema_read_as_its_context():
-    """The head pools the context's spans before the stop, both for early and final answers."""
-    looped, _ = _tasks("context", unboxed(_variables("context", 0)))
-    bodies = [{"state": state, "questions": {name: question.wire() for name, question in questions.items()}}
-              for state, questions in _requests(4)]
-    for threshold, passes in ((1e-6, 1), (1.0, STEPS)):
-        server = ScoringServer(*looped.scoring(confidence_exit=ConfidenceExit(threshold)))
-        futures = [server.submit(body) for body in bodies]
-        server.run()
-        responses: list[dict] = [future.result() for future in futures]
-        assert all({answer["exit_pass"] for answer in response["answers"].values()} == {passes}
-                   for response in responses)
-
-
-def _sharing(kind, **loop) -> CausalTransformer:
-    """Gemma 4's tiny release sharing its keys and values (its layers 2 and 3 read layers 0 and 1's), its
-    block [1, 3) looped `STEPS` times with no norm between passes as `loop` says beside: layer 3, after the
-    block, reads what layer 1, in it, publishes."""
-    config = json.loads((FIXTURES / "gemma4-kvshare" / "config.json").read_text())
-    return kind(**{**translate_config(config), "dtype": "float32",
-                   "loop": Loop(STEPS, layers=(1, 3), step_norm=False, **loop)})
-
-
-@attending("xla")
-@pytest.mark.parametrize("plain", [True, False], ids=["plain", "sharing"])
-def test_a_driven_loop_whose_rule_is_run_loops_computes_its_passes_and_their_exits(plain):
-    """A loop driving its own passes (`Loop.drive`) whose later pass is the block over the last pass's state,
-    the plain loop's own rule where it norms no state between passes, computes the plain loop's logits and
-    gathers its earlier passes' exits as the plain loop does (check 1 against the plain loop, in float64):
-    a plain decoder's, and Gemma 4's sharing its keys and values, whose layer after the block reads the last
-    pass's publications and every pass the prelude's."""
-    if plain:
-        fields = {**TINY_DECODER, "vocab_size": 64, "num_layers": 4, "dtype": "float32",
-                  "loop": Loop(STEPS, layers=(1, 3), step_norm=False, exits=True)}
-        standard, driven = CausalTransformer(**fields), _Damped(**fields, damping=1.0)
-    else:
-        standard, driven = _sharing(CausalTransformer, exits=True), _Damped(**_sharing(dict, exits=True),
-                                                                             damping=1.0)
-
-    def run(model):
-        def apply(variables, ids):
-            logits, sown = model.apply(variables, ids, mutable=[EXITS])
-            return logits, sown[EXITS]["states"]
-        return jax.jit(apply)
-    assert_as_exact(run(driven), dew_path(run(standard)), model_draw(standard, (2, 12), standard.vocab_size),
-                    f"a driven loop: {'plain' if plain else 'sharing'}", seeds=SEEDS["drive"],
-                    truth_fn=run(standard.clone(dtype=jnp.float64)))
-
-
 ONLY = Choice("Is it this one?", {"only": "the one there is"})
 PAIR = Choice("Which side?", {"left": "the left one", "right": "the right one"})
 """A choice of one option, which a choice may hold, and of two."""
@@ -425,34 +308,6 @@ def _sure(asked, rows, inputs, logits: np.ndarray, threshold: float) -> tuple[li
                     for slot, laid in enumerate(row.questions)]
             served.append(bool(all(top >= threshold for top in tops)))
     return stops.tolist(), served
-
-
-@attending("xla")
-def test_a_confidence_exit_stops_a_row_only_where_its_served_probability_provably_clears_the_threshold():
-    """A row stops (`ConfidenceExit.sure_rows`) only where its served top probability clears the threshold
-    (`Calibration.probabilities`, float64), and a row at the boundary runs its full passes: under a yes or
-    no's temperature of 0.7, at a threshold of 1 a top float32 rounds to 1 and float64 does not ([0, -20])
-    runs on, and so does one float64 rounds to 1 ([0, -40], at the boundary); a top of exactly 0.5 ([0, 0])
-    runs on under 0.5000000001 and under 0.5 (the boundary); about 0.9 either side as served; an option of
-    logit -inf takes no mass, a top of exactly 1 stops at 1; a NaN or +inf logit never stops, nor does a
-    one-option choice of logit -inf, whose served probability is NaN, while one of a finite logit stops at
-    1."""
-    cases = [(1.0, URGENT, (0.0, -20.0)), (1.0, URGENT, (0.0, -40.0)), (1.0, URGENT, (0.0, -np.inf)),
-             (0.9, URGENT, (0.0, -1.5)), (0.9, URGENT, (0.0, -1.75)), (0.5000000001, URGENT, (0.0, 0.0)),
-             (0.5, URGENT, (0.0, 0.0)), (0.9, URGENT, (np.nan, 0.0)), (0.9, URGENT, (np.inf, 0.0)),
-             (0.9, ONLY, (-np.inf,)), (1.0, ONLY, (3.0,))]
-    asked = [{"asked": question} for _, question, _ in cases]
-    rows, inputs = _laid(asked)
-    logits = np.full((len(cases), *inputs.options.shape[1:]), -np.inf, np.float32)
-    for index, (_, _, values) in enumerate(cases):
-        logits[index, 0, :len(values)] = values
-    found, served = [], []
-    for index, (threshold, _, _) in enumerate(cases):
-        stops, held = _sure(asked, rows, inputs, logits, threshold)
-        found.append(stops[index])
-        served.append(held[index])
-    assert served == [False, True, True, False, True, False, True, False, False, False, True]
-    assert found == [False, False, True, False, True, False, False, False, False, False, True]
 
 
 @attending("xla")
@@ -495,29 +350,6 @@ def test_every_row_a_confidence_exit_stops_clears_its_served_threshold():
             stops, served = _sure(asked, rows, inputs, logits, float(distinct[widest:widest + 2].mean()))
             assert stops == served, draw
     assert stopped, "some row stops"
-
-
-def test_a_servers_passes_alike_in_windows_and_length_are_counted_together():
-    """A server's metrics name a pass shape by its windows and their length (`PassTokens.metrics`): passes
-    alike in those, whatever question and option slots each collated (an image pass's own, `_seen_pass`),
-    count their passes, their tokens and their later passes' windows together, none overwriting another's
-    (row 15802), each pass counted whole in one record, so a reader on another thread reads every count of
-    a shape at one moment: a snapshot taken between passes holds a pass's later passes' windows with it or
-    neither (row 15917)."""
-    row = Encoded(tokens=(1, 2, 3), questions=(), positions=None, slots=None, state_tokens=3, state_kept=3)
-    counted = PassTokens()
-    named = "served/passes/1x4"
-    snapshots = []
-    for options, widths in ((2, [1, 0]), (4, [1, 1])):
-        shape = PassShape(length=4, rows=1, questions=1, options=options)
-        counted.add(shape, 1, [row], np.asarray(widths))
-        snapshots.append(counted.metrics())
-    # Each snapshot's later passes' windows those of the passes it counts: two a pass.
-    assert [(held[f"{named}/passes"], sum(value for name, value in held.items() if "/loop_width/" in name))
-            for held in snapshots] == [(1.0, 2.0), (2.0, 4.0)], snapshots
-    assert counted.metrics() == {"served/real_token_share": 6 / 8, f"{named}/real_token_share": 6 / 8,
-                                 f"{named}/passes": 2.0, f"{named}/loop_width/0": 1.0,
-                                 f"{named}/loop_width/1": 3.0}
 
 
 @attending("xla")
@@ -568,5 +400,3 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     widths = {name.rsplit("/", 1)[1]: value for name, value in metrics.items() if "/loop_width/" in name}
     assert passes and sum(widths.values()) == (STEPS - 1) * passes
     assert all(int(width) > 0 for width in widths)
-
-

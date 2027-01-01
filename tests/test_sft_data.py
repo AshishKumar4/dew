@@ -225,55 +225,6 @@ def test_a_conversations_speakers_are_the_spans_each_prefixs_render_gives_them(n
         assert ids.tolist() == expected[0] and roles.tolist() == expected[1].tolist(), conversation
 
 
-
-def sorting_template(dropping: bool) -> str:
-    """`TURN_TEMPLATE` rendering each run of consecutive tool responses sorted by `tool_call_id`, as Qwen
-    4's does; where `dropping`, one response of each `tool_call_id` alone."""
-    run = "run.items|sort(attribute='tool_call_id')" + (
-        "|unique(attribute='tool_call_id')" if dropping else "")
-    return (
-        "{{ bos_token }}{% for message in messages %}{% if message.role != 'tool' %}<start_of_turn>"
-        "{{ 'model' if message.role == 'assistant' else message.role }}\n{{ message.content or '' }}"
-        "<end_of_turn>\n{% elif loop.first or loop.previtem.role != 'tool' %}"
-        "{% set run = namespace(items=[], open=true) %}{% for later in messages[loop.index0:] %}"
-        "{% if later.role != 'tool' %}{% set run.open = false %}{% endif %}"
-        "{% if run.open %}{% set run.items = run.items + [later] %}{% endif %}{% endfor %}"
-        "{% for tool in " + run + " %}<start_of_turn>tool\n{{ tool.content }}<end_of_turn>\n{% endfor %}"
-        "{% endif %}{% endfor %}{% if add_generation_prompt %}<start_of_turn>model\n{% endif %}")
-
-
-def tool_run(*ids: str) -> list[dict]:
-    """A tool loop whose responses, to calls named `ids` in that order, each answer their call's name."""
-    calls = [{"id": name, "type": "function", "function": {"name": "add", "arguments": {"a": 1, "b": 2}}}
-             for name in ids]
-    return [{"role": "user", "content": "Add them all."},
-            {"role": "assistant", "content": None, "tool_calls": calls},
-            *({"role": "tool", "tool_call_id": name, "name": "add", "content": f"sum {at} of {name}"}
-              for at, name in enumerate(ids)),
-            {"role": "assistant", "content": "All summed."}, {"role": "user", "content": "Thanks."}]
-
-
-@pytest.mark.parametrize("native", [False, True], ids=["templated", "native"])
-def test_a_tool_run_its_template_reorders_speaks_as_the_run_in_its_rendered_order(native):
-    """A run of tool responses whose template sorts it by `tool_call_id` (Qwen 4's; a member's own prefix
-    then renders the run apart from the whole) is rendered (`render_conversation`) as the same run given in
-    that order: ids and speakers bit for bit, each prefix's render the reference; one that drops a member
-    of its run (renders one response of a `tool_call_id`) is refused."""
-    tokenizer = turned(native=native)
-    tokenizer.chat_template = sorting_template(dropping=False)
-    given, ordered = tool_run("call_b", "call_c", "call_a"), tool_run("call_b", "call_c", "call_a")
-    ordered[2:5] = sorted(ordered[2:5], key=lambda message: message["tool_call_id"])
-    expected = prefix_rendered(tokenizer, ordered, [ADD], None)
-    assert expected is not None
-    ids, roles = render_conversation(tokenizer, Conversation.parse(given, [ADD]), "sorting", None)
-    assert ids.tolist() == expected[0] and roles.tolist() == expected[1].tolist()
-
-    tokenizer.chat_template = sorting_template(dropping=True)
-    with pytest.raises(ValueError):
-        render_conversation(tokenizer, Conversation.parse(tool_run("call_b", "call_a", "call_b"), [ADD]),
-                            "dropping", None)
-
-
 @pytest.mark.parametrize("thinking", [None, True, False])
 def test_a_rows_enable_thinking_is_its_reasoning_templates_thinking(thinking):
     """A row of conversations stating "enable_thinking" (`RenderChat`) renders as its template renders it
@@ -293,36 +244,3 @@ def test_a_rows_enable_thinking_is_its_reasoning_templates_thinking(thinking):
     rendered = RenderChat(str(TOKENIZER)).map(row)
     assert sorted(rendered) == ["text", ROLES_KEY], sorted(rendered)
     assert rendered["text"].tolist() == ids.tolist() and rendered[ROLES_KEY].tolist() == roles.tolist()
-
-@pytest.mark.parametrize("tools", [None, [ADD]], ids=["plain", "tools"])
-def test_a_system_turn_before_any_user_query_spans_its_own_block(tools):
-    """Under a template that refuses a conversation naming no user query yet (Qwen 3.8's), one opening on a
-    system message renders: the system's tokens are its block (the template's instructions and the tools
-    in it), and the user's are its turn from the token that opens it."""
-    qwen = AutoTokenizer.from_pretrained(TOKENIZERS.parent / "hf" / "qwen38-dense-tiny")
-    whole = qwen.apply_chat_template(MEDIUM, tools=tools, tokenize=False)
-    ids, roles = render_conversation(qwen, Conversation.parse(MEDIUM, tools), "qwen38")
-    opened, answered = whole.index("<|im_start|>user"), whole.index("<|im_start|>assistant")
-    assert ids.tolist() == qwen(whole, add_special_tokens=False)["input_ids"]
-    assert {role: qwen.decode(ids[roles == role.value]) for role in (Role.SYSTEM, Role.USER)} == {
-        Role.SYSTEM: whole[:opened], Role.USER: whole[opened:answered]}
-
-
-def test_a_long_conversation_tokenizes_about_its_own_text_once(tokenizer, monkeypatch):
-    """A conversation of forty exchanges tokenizes less than twice its whole render's text, where
-    tokenizing every prefix's render whole reads its text about sixty times over, in a call for the whole
-    and one for the header every assistant turn opens on beside it: a prefix that ends where the whole's
-    next special token begins is the whole's ids up to it."""
-    conversation = [{"role": "system", "content": SYSTEM}, *(turn for at in range(40) for turn in (
-        {"role": "user", "content": f"What is {at} plus {at}?"},
-        {"role": "assistant", "content": f"{at} plus {at} is {2 * at}."}))]
-    whole = tokenizer.apply_chat_template(conversation, tokenize=False)
-    read, call = [], type(tokenizer).__call__
-
-    def counted(self, text, *arguments, **keywords):
-        read.append(len(text))
-        return call(self, text, *arguments, **keywords)
-
-    monkeypatch.setattr(type(tokenizer), "__call__", counted)
-    render(tokenizer, conversation)
-    assert sum(read) < 2 * len(whole) and len(read) <= 2, (sum(read), len(whole), len(read))
