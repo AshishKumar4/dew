@@ -1878,7 +1878,7 @@ class LaterPlans:
         # a one-phase fit over such a loader raised after its first step).
         first = phase_of(batch)
         if (not trainer.phase_passes.phased or first + 1 >= phases or jax.process_count() > 1
-                or trainer.host_master or trainer.rollout is not None or trainer._tune_kernels or pgle_runs()
+                or trainer.host_master or trainer.rollout is not None or pgle_runs()
                 or state.inner is not None):
             return None
         from dew.training._candidates import _shapes
@@ -2115,16 +2115,6 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     # facts as its run does (row 13252); a canonical GPU's stands for any of its generation.
     kind = None if on_tpus or not set(devices) <= _HOSTS_GPUS else host_kind(devices)
     stated = None if on_tpus else built_target(generation, devices[0].core_count, capacity, device_kind=kind)
-    if trainer._tune_kernels:
-        from dew.nn.kernels import tuning_run
-
-        if (
-            on_tpus
-            or tuning_run.tuning_mode(physical=False, target=stated) != "oracle"
-        ):
-            raise ValueError(
-                f"{what} cannot run kernel tuning on absent GPUs without a compatible nvgpu-lean oracle"
-            )
     on = generation if stated is None else stated
     # A canonical target's devices stand for any GPU of the generation; a host's own topology's, for its own.
     portable = not on_tpus and not set(devices) <= _HOSTS_GPUS

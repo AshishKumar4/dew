@@ -95,8 +95,8 @@ class Fused:
     larger of its pieces at the target's rates (`rime.facts_fused_pieces`) and its span's steps at the
     device's step latency (`rime.facts_fused_spanned`); no tie between two works of one time; the work no rate
     of the target prices (`fused_unpriced`). `calibrated` its target's fitted fused scale applied, as a
-    planner reads the price; else the analytic price alone, the one a calibration's rows are fitted against
-    (`tuning_run`), whatever scale the target ships."""
+    planner reads the price; else the analytic price alone, the one a calibration's rows are fitted against,
+    whatever scale the target ships."""
 
     facts: TargetLike
     calibrated: bool = True

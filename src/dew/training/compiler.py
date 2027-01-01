@@ -1364,7 +1364,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         placed acceptance (rows 18790, 18791, 18878)."""
         settings = stepping.settings
         if (settings.host_master or settings.lower_for is not None
-                or pgle_runs() or settings.tune_kernels):
+                or pgle_runs()):
             return None
         counted = self.counted(batch)
         mesh, stepping = settings.device_mesh, self._resolved(stepping, counted)
@@ -1544,7 +1544,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         # `self.ahead` together and never enter divergent `link_figure` collectives or cache rejected
         # artifact links into live planning (row 18878). A build that packages its step reads its lowering.
         untraced = (not frontier and not settings.host_master and settings.lower_for is None
-                    and not pgle_runs() and not settings.tune_kernels)
+                    and not pgle_runs())
         keeps = untraced and not self._recording_pretrace
         candidates = splits(stepping.shape.cut, batch, mesh, settings.microbatches, stepping.shape.split)
         # Each program's reads (its modules, its memory analysis) made once within the plan, whichever entry
@@ -1960,7 +1960,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
-            pipelined=self.pipelined, tuned=settings.tune_kernels, accumulation=settings.accumulation,
+            pipelined=self.pipelined, accumulation=settings.accumulation,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
             frontier=frontier, links=self._calibrated[mesh], known=self._known)
         self._known = {}
@@ -2114,7 +2114,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         (rows 18761, 18790, 18875, 18878, 18879)."""
         ahead = self.ahead
         settings = stepping.settings
-        if frontier or pgle_runs() or settings.tune_kernels:
+        if frontier or pgle_runs():
             return None
         if not agreed_ready and not self._agreed_pretrace_ready(stepping):
             return None

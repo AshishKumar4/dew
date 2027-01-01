@@ -53,7 +53,7 @@ def is_uri(path: str) -> bool:
 class Publisher(Protocol):
     """A store's conditional writes of an object by its URL (`is_uri`), the data layer's
     (`dew.data.storage`, which registers its own, `published_by`), read by the modules below that layer
-    (`dew._cache.records_root`, `dew.nn.kernels.tuning`'s records), which import none of it."""
+    (`dew._cache.records_root`, `dew.nn.kernels.verdict_store`'s), which import none of it."""
 
     def versioned(self, url: str) -> tuple[bytes, str] | None:
         """The object at `url` read whole as one version of it, and that version; None where none is."""

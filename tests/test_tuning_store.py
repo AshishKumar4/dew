@@ -1,11 +1,10 @@
-"""dew.nn.kernels.tuning's picks in Dew's own JSON: every launch a step traces, its op, its arguments and
-its timings, written and read back equal."""
+"""A launch's identity (`dew.nn.kernels.tuning`): keyed by what its hooks compute, each traced once while it
+lives, and its kernels named by it."""
 
 import dataclasses
 import functools
 import gc
 import itertools
-import json
 import weakref
 
 import jax
@@ -13,14 +12,8 @@ import jax.numpy as jnp
 import numpy as np
 from reference_error import assert_computes_the_oracle
 
-from dew.nn.kernels import generation, launch_names, pick_store, refusals, tuning
+from dew.nn.kernels import generation, launch_names, refusals, tuning
 from dew.telemetry import compiles
-
-
-def stored(launches: list) -> list:
-    """`launches` written as JSON as the picks store writes each (`pick_store._launch_json`), and read
-    back."""
-    return [pick_store._launch(json.loads(json.dumps(pick_store._launch_json(ba)))) for ba in launches]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,7 +30,7 @@ TILE = jax.ShapeDtypeStruct((8, 16), jnp.float32)
 @dataclasses.dataclass(frozen=True)
 class _HookedKernel(tuning.KernelOp):
     """A launch whose op holds a traced function, and whose argument `hooks` holds another, each traced
-    at its tile for its picks' key."""
+    at its tile for its key."""
 
     HOOKS = ("prologue", "hooks")
     name = "hooked"
@@ -50,9 +43,6 @@ class _HookedKernel(tuning.KernelOp):
     def _get_heuristics_config(self, ba):
         return 1
 
-    def _get_autotuning_configs(self, ba):
-        return {1, 2}
-
     def traced(self, name, value):
         if value is None or isinstance(value, str):
             return value
@@ -61,12 +51,11 @@ class _HookedKernel(tuning.KernelOp):
         return dataclasses.replace(value, epilogue=self.traced("prologue", value.epilogue))
 
 
-def test_a_hooked_launch_keys_by_what_its_hooks_compute_and_round_trips():
-    """A template's traced functions, closures among them, key its picks by what they compute (their
-    traced programs): two closures over equal values key alike and store and read back as the same
-    launch; a closure over another value, another computation of one layout (a sum against a product,
-    as two fused epilogues differ), hooks whose other fields differ (axes), and a launch without the
-    function key apart."""
+def test_a_hooked_launch_keys_by_what_its_hooks_compute():
+    """A launch's traced functions, closures among them, key it by what they compute (their traced programs):
+    two closures over equal values key alike; a closure over another value, another computation of one layout
+    (a sum against a product, as two fused epilogues differ), hooks whose other fields differ (axes), and a
+    launch without the function key apart."""
     def closure(scale):
         return lambda tile: tile * scale
 
@@ -75,21 +64,12 @@ def test_a_hooked_launch_keys_by_what_its_hooks_compute_and_round_trips():
         return op.keyed(op.bind(TILE, _Hooks(epilogue, axes)))
 
     def key(launch):
-        return tuning._identity(launch.op), launch.autotuning_cache_key
+        return tuning._identity(launch.op), launch.key
 
     first, again_alike = keyed(closure(2.0), closure(3.0), (0,)), keyed(closure(2.0), closure(3.0), (0,))
     assert key(first) == key(again_alike)
     assert isinstance(first.op, _HookedKernel)
     assert isinstance(first.op.prologue, str) and first.op.prologue.startswith("traced:v2:")
-    [again] = stored([first])
-    assert (again.op, again.autotuning_cache_key) == key(first)
-    # Warm-store coexistence: a pre-existing legacy `traced:` entry stays intact while `traced:v2:` loads.
-    legacy = json.loads(json.dumps(pick_store._entry(pick_store._described(first), tuning.Timings())))
-    legacy["op"]["fields"]["prologue"] = "traced:0000000000000000"
-    current = pick_store._entry(pick_store._described(first), tuning.Timings())
-    raw = json.dumps({"device_kind": "test", "data": [legacy, current]}).encode()
-    ours, foreign = pick_store._partitioned("test.json", raw)
-    assert not foreign and len(ours) == 2 and pick_store._stored_key(first) in ours
     added = functools.partial(lambda combine, tile: combine(tile, tile), jnp.add)
     multiplied = functools.partial(lambda combine, tile: combine(tile, tile), jnp.multiply)
     assert key(keyed(closure(2.0), added, (0,))) != key(keyed(closure(2.0), multiplied, (0,)))
@@ -232,12 +212,11 @@ def test_a_hook_is_traced_once_while_it_lives_under_one_configuration():
     whole = refusals._identity(hooked, hooked.bind(TILE, _Hooks(shared, (0,))), target)
     assert whole == refusals._identity(hooked, hooked.bind(TILE, _Hooks(shared, (0,))), target)
     assert whole != refusals._identity(hooked, hooked.bind(TILE, _Hooks(scaling(4.0), (0,))), target)
-    # A tuning run reads the same identities, traced no more: the op its picks name it by, its launch's
-    # pick key and stored entry, each hook argument among them (row 14185: each retraced every reached
-    # launch's hooks).
+    # The op its launches name and its key read the same identities, traced no more (row 14185: each retraced
+    # every reached launch's hooks).
     launch = hooked.keyed(hooked.bind(TILE, _Hooks(shared, (0,))))
     with compiles.Compiles(None) as again:
-        read = (tuning._identity(hooked), launch.autotuning_cache_key, pick_store._launch_json(launch))
+        read = tuning._identity(hooked), launch.key
     assert _traced(again) == 0 and read[0] == tuning._identity(hooked)
 
     def drawing(tile):

@@ -2003,7 +2003,7 @@ class Start:
         A resume has its own read already under way."""
         from dew.nn.kernels.begun import attempting
 
-        if (self.resume is not None or step.tune_kernels or jax.process_count() > 1
+        if (self.resume is not None or jax.process_count() > 1
                 or not any(s.memory_kind == "pinned_host" for s in jax.tree.leaves(self.shardings))):
             yield self
             return

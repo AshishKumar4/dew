@@ -166,9 +166,6 @@ class Programs:
             passes=model.loop.steps if isinstance(model, Looped) and model.loop is not None else 0)
         """`row_fields` of the server's rows, `context` a cross-attention decoder's length, width and dtype
         (`carries`)."""
-        from dew.nn.kernels import tuning_run
-
-        self._tuned_picks = generation.triton_runs() or tuning_run._on_its_tpu()
         self.reads_history = True
         """Whether the policy reads the tokens its rows hold in a step of any count of rows the server runs
         (`decoding.reads_history`), as taken until `open` finds it does not."""
@@ -412,7 +409,7 @@ class Programs:
             lies, self._admitted, self.transforms,
             self.stopping, self.grammar, self.progress, self.head, pooled=self.pooled,
             bindings=self.bindings)
-        step, admitting = (Dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled,
+        step, admitting = (Dispatched(program, agreed=self.pooled and generation.triton_runs(),
                                       bindings=self.bindings)
                            for program in decode_programs(formats, self._admitted, compiler_options()))
         # The compile that chose the layout is the decoding step: compiling it again at the

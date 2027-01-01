@@ -621,7 +621,7 @@ def batched_launched(lhs: jax.Array | jax.ShapeDtypeStruct, rhs: jax.Array | jax
                      out_dtype, trans_rhs: bool,
                      product: Product, whole: bool, interpret: bool) -> Callable | None:
     """Native `rime.batched_gemm` launch for plain 3D `[B, M, K] @ [B, N, K]^T` products
-    (`templates.gemm.batched`), or None when the call should fold through `grouped_gmm` or XLA instead."""
+    (`_gemm.batched`), or None when the call should fold through `grouped_gmm` or XLA instead."""
     if (interpret or generation.draws() or not trans_rhs or not whole
             or product.refusal is not None or product.promoted):
         return None
@@ -834,14 +834,13 @@ def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_oper
     of one dtype, with its hooks (`gemm.gemm`). `promoted`, the declared product's
     (`product.Product`), adds each depth step's partial apart (`exact_sums`), which an unpromoted
     fp32 output leaves to its launch (`_summed`); `dense`, one group of every row (a dense product);
-    `paired`, a second matrix of `kernel`'s shape multiplied by the same
-    rows (Mosaic GPU's launch alone takes it); `first`, an int32 scalar, the matrix of `kernel`, a stack of
-    more matrices than `sizes` has groups, that the first group reads, group `g` reading `first + g` where it
-    lies (a banked layer's experts, `gemm.gemm`'s `layer`); `gather`, int32 `[rows]`, the rows of `tokens` the
-    product's rows are, in order (a mixture of experts' tokens read where they lie, row 1376); `scatter`,
-    int32 `[rows]` a permutation, the output row each product row lands at (its slots written in token order);
-    `beside`, matrices of `kernel`'s groups and depth side by side with it, each its own output (row 6794),
-    which its products apart take."""
+    `paired`, a second matrix of `kernel`'s shape multiplied by the same rows; `first`, an int32 scalar, the
+    matrix of `kernel`, a stack of more matrices than `sizes` has groups, that the first group reads, group
+    `g` reading `first + g` where it lies (a banked layer's experts, `gemm.gemm`'s `layer`); `gather`, int32
+    `[rows]`, the rows of `tokens` the product's rows are, in order (a mixture of experts' tokens read where
+    they lie, row 1376); `scatter`, int32 `[rows]` a permutation, the output row each product row lands at
+    (its slots written in token order); `beside`, matrices of `kernel`'s groups and depth side by side with
+    it, each its own output (row 6794), which its products apart take."""
     optional = (paired, first, gather, scatter, tuple(beside) or None)
     last = max((place for place, value in enumerate(optional) if value is not None), default=-1)
     arguments = (tokens, kernel, sizes, tuple(prologue_operands), tuple(epilogue_operands),
@@ -871,13 +870,12 @@ def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: t
     (`gemm.gemm_t`); `promoted` and `dense` as `gmm_call`'s; `gather`, a table for either operand
     (`(tokens_table, cotangent_table)`, int32 `[rows]` or None), that operand's rows at its entries
     (`gmm_call`'s `gather`: a mixture of experts' tokens and a scattered product's cotangent, read where
-    they lie), Mosaic GPU's launch's alone; an empty pair of them none (`tgmm_gather`), so the call routes,
-    keys and binds as one with none; `beside`, further cotangents of the same rows and dtype side by side
-    with `cotangent`, each one's gradient an output of the one launch (`mosaic_tgmm.tgmm`'s `beside`: a gated
-    MLP's gate and up kernel gradients reading the rows once), Mosaic GPU's launch's alone; `summed_as`, the
-    dtype its sums are stored as where an epilogue rounds them before `out_dtype` (`gemm.gemm_t`'s), which
-    its exact sums follow (`_summed`); `epilogue_operands`, its epilogue's side operands (`hooks`' axes over
-    the gradient's `groups`, depth `rows` and width `columns`), Mosaic GPU's launch's alone."""
+    they lie); an empty pair of them none (`tgmm_gather`), so the call routes, keys and binds as one with
+    none; `beside`, further cotangents of the same rows and dtype side by side with `cotangent`, each one's
+    gradient an output of the one launch (a gated MLP's gate and up kernel gradients reading the rows once);
+    `summed_as`, the dtype its sums are stored as where an epilogue rounds them before `out_dtype`
+    (`gemm.gemm_t`'s), which its exact sums follow (`_summed`); `epilogue_operands`, its epilogue's side
+    operands (`hooks`' axes over the gradient's `groups`, depth `rows` and width `columns`)."""
     gather = tgmm_gather(gather)
     # Positional as the launch binds them: each past the last one given, the ones before it given as none.
     later = (*((tuple(beside),) if beside or epilogue_operands else ()),

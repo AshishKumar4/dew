@@ -376,8 +376,8 @@ assert int(jax.jit(lambda x: x + 1)(1)) == 2
 CACHED = """
 import concurrent.futures, json, sys, threading
 import fsspec, jax
-from dew._cache import enable_compilation_cache, kernel_picks_path, records_root
-from dew.nn.kernels import pick_store, tuning, verdict_store
+from dew._cache import enable_compilation_cache, records_root
+from dew.nn.kernels import verdict_store
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 5.0)
 jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
 enable_compilation_cache(sys.argv[1])
@@ -387,9 +387,8 @@ print(jax.config.jax_compilation_cache_dir, jax.config.jax_persistent_cache_min_
 on_the_host = "://" not in records_root()
 import dew.data.storage
 print(on_the_host, records_root().startswith(sys.argv[1]))
-# A certification verdict and measured GPU picks share the bucket.
+# A certification verdict is kept in the bucket.
 verdict_store.store_verdict("sm90", "a launch", ())
-pick_store._store("NVIDIA H100", {})
 print(verdict_store.stored_verdict("sm90", "a launch") == ())
 print(len(fsspec.filesystem("memory").find(sys.argv[1].split("://")[1])))
 # Two nodes keeping one record at once, a third reading it: the first's is kept, read whole or not at all, and
@@ -408,20 +407,10 @@ with concurrent.futures.ThreadPoolExecutor(3) as pool:
 kept = record()
 verdict_store._write_record(directory, "raced", "a key", "key", "value", "c" * 65536)
 print(kept in ("a" * 65536, "b" * 65536), all(read in (None, kept) for read in seen), record() == kept)
-# A writer of picks whose read another node's write outdated merges again, keeping the other's entry.
-picks, versioned = kernel_picks_path("NVIDIA H100"), tuning._versioned
-def outdated(path):
-    found, tuning._versioned = versioned(path), versioned
-    tuning._published(path, json.dumps({"data": ["another's"]}).encode(), found[1])
-    return found
-tuning._versioned = outdated
-pick_store._store("NVIDIA H100", {})
-print(pick_store._stored(picks, tuning._contents(picks)))
 """
 """A process that set two of JAX's cache settings naming its cache (`enable_compilation_cache`), printing
 JAX's cache directory and its settings after, then keeping Dew's own records of the cache and printing
-whether its certification reads back, how many objects an in-memory bucket's cache holds, a raced record's
-and a raced store of picks'."""
+whether its certification reads back, how many objects an in-memory bucket's cache holds, a raced record's."""
 
 
 def _uncached_environment(tmp_path) -> dict[str, str]:
@@ -443,14 +432,13 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     the settings its caller made of JAX's are kept, a compile-time threshold and a kernel cache asked of JAX,
     where a named cache's set every program cached and took JAX's kernel caches off (row 15453); a threshold
     it left unset keeps every program, its size threshold below every program's. Dew's own records of the
-    cache, its kernels' verdicts and measured picks, are kept in the bucket beside its
-    executables and read back, so a node new to the cache reads them (they were kept on each host apart, a
-    pool's new node certifying every kernel again), none under the bucket's URL in the working directory (row
-    15528). Two nodes keeping one record at once keep the first's whole, the store making an object only where
-    none is, and every read sees it whole or none; a store of picks another node replaced since it was read is
-    merged again. fsspec's in-memory filesystem stands for the bucket, as gcsfs stands for a gs:// one. The
-    records are kept on the host until the data layer, which registers the bucket's store
-    (`dew._files.publisher`), is imported: the modules below it import none of it."""
+    cache, its kernels' verdicts, are kept in the bucket beside its executables and read back, so a node new
+    to the cache reads them (they were kept on each host apart, a pool's new node certifying every kernel
+    again), none under the bucket's URL in the working directory (row 15528). Two nodes keeping one record at
+    once keep the first's whole, the store making an object only where none is, and every read sees it whole
+    or none. fsspec's in-memory filesystem stands for the bucket, as gcsfs stands for a gs:// one. The records
+    are kept on the host until the data layer, which registers the bucket's store (`dew._files.publisher`), is
+    imported: the modules below it import none of it."""
     import subprocess
     import sys
 
@@ -459,8 +447,8 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     ran = subprocess.run([sys.executable, "-c", CACHED, "memory://a-bucket/cache"], cwd=work,
                          env=_uncached_environment(tmp_path), capture_output=True, text=True, timeout=120)
     assert ran.returncode == 0, ran.stderr
-    assert ran.stdout.split() == ["memory://a-bucket/cache", "5.0", "-1", "all", "True", "True", "True", "2",
-                                  "True", "True", "True", '["another\'s"]']
+    assert ran.stdout.split() == ["memory://a-bucket/cache", "5.0", "-1", "all", "True", "True", "True", "1",
+                                  "True", "True", "True"]
     assert not any(work.iterdir())
 
 

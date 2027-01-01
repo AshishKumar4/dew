@@ -9,17 +9,18 @@ import json
 import logging
 import os
 import re
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
 import jax
 
 from dew import _builds, _cache, _records
 from dew._code import provenance_code
-from dew._files import is_uri, written_once
+from dew._files import Publisher, is_uri, publisher, written_once
 from dew._records import JSON
 
-from . import tuning, value_json
+from . import value_json
 
 if TYPE_CHECKING:
     from dew.nn.kernels import assembled
@@ -29,6 +30,7 @@ _log = logging.getLogger(__name__)
 
 _RECORDS: dict[tuple[str, str, str], _records.JSON] = {}
 """Immutable records by directory, kind and key. A miss is never cached."""
+_LOADING = threading.Lock()
 
 ACCEPTED, REFUSED = "accepted", "refused"
 _VERDICT = ("certified", "verdict")
@@ -43,9 +45,49 @@ def verdicts_kept_in(directory: str) -> contextlib.AbstractContextManager[None]:
     return _records.scoped(_KEPT_IN, directory)
 
 
+def _contents(path: str) -> bytes | None:
+    """The bytes at `path`, read whole, None where none are: a file's, written once, or a bucket's object
+    (`dew._files.is_uri`, the cache's records there, `dew._cache.records_root`) as one version of it."""
+    if is_uri(path):
+        with _bucket_failures(path):
+            held = _publisher(path).versioned(path)
+        return None if held is None else held[0]
+    with contextlib.suppress(FileNotFoundError), open(path, "rb") as file:
+        return file.read()
+    return None
+
+
+def _published(path: str, payload: bytes) -> bool:
+    """`payload` written as the bucket's object at `path` where its store holds none
+    (`dew._files.Publisher.published`: GCS's if-generation-match, S3's If-None-Match); whether it was."""
+    with _bucket_failures(path):
+        return _publisher(path).published(path, payload, None)
+
+
+def _publisher(path: str) -> Publisher:
+    """The data layer's store (`dew._files.publisher`); a bucket's records with none are a store this process
+    cannot read or write (`dew._cache.records_root` keeps them on the host where it registers none)."""
+    if (store := publisher()) is None:
+        raise OSError(f"no store reads the bucket at {path}: the data layer is not imported")
+    return store
+
+
+@contextlib.contextmanager
+def _bucket_failures(path: str) -> Iterator[None]:
+    """A bucket's store's failure, past its transport's own retries, raised as an OSError, the failure each
+    reader and writer of the records takes as a store it cannot read or write, as JAX takes any of its cache's
+    (`jax._src.compiler`): gcsfs's refused request (a 503 on its last retry), google-auth's, aiohttp's and
+    botocore's are none, and would end the compile that asked."""
+    try:
+        yield
+    except OSError:
+        raise
+    except Exception as failed:
+        raise OSError(f"the store at {path} failed: {failed!r}") from failed
+
+
 def _records_dir(target: str) -> str:
-    """Keep certifications per JAX stack and target. Unlike GPU timings, they
-    apply under deterministic ops too. Each record is written once, avoiding lock contention and
+    """Keep certifications per JAX stack and target. Each record is written once, avoiding lock contention and
     stale file handles on shared filesystems."""
     if (kept := _KEPT_IN.get()) is not None:
         return os.path.join(kept, f"certified {target}")
@@ -61,7 +103,7 @@ def _record_path(directory: str, kind: str, key: str) -> str:
 def _read_record(directory: str, kind: str, key: str, key_field: str, value_field: str) -> _records.JSON:
     """The payload the record of `kind` for `key` holds, None where none is written (a record is never
     removed, so one there is read); value_json.Unreadable where the record is not one of `key`'s."""
-    held = tuning._contents(_record_path(directory, kind, key))
+    held = _contents(_record_path(directory, kind, key))
     if held is None:
         return None
     try:
@@ -80,7 +122,7 @@ def _write_record(directory: str, kind: str, key: str, key_field: str, value_fie
     `_published`), none replaced."""
     path, record = _record_path(directory, kind, key), json.dumps({key_field: key, value_field: payload})
     if is_uri(path):
-        tuning._published(path, record.encode(), None)
+        _published(path, record.encode())
         return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     written_once(path, record)
@@ -89,13 +131,13 @@ def _write_record(directory: str, kind: str, key: str, key_field: str, value_fie
 def _stored_record(directory: str, kind: str, key: str) -> JSON:
     """Only immutable hits are shared. Check for a new refusal even after an acceptance."""
     address = directory, kind, key
-    with tuning._LOADING:
+    with _LOADING:
         if address in _RECORDS:
             return _RECORDS[address]
     found = _read_record(*address, *_VERDICT)
     if found is None:
         return None
-    with tuning._LOADING:
+    with _LOADING:
         return _RECORDS.setdefault(address, found)
 
 

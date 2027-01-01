@@ -1792,7 +1792,7 @@ class RunConfig:
             local = _local_tracker(checkpoints.directory, name)
             tracker = Trackers(local, *(() if wandb_tracker is None else (wandb_tracker,)))
             # The trainer (`built`) holds mesh, layout, update, fit policy, loss scaling,
-            # profile, tune_kernels and any step compiled ahead; prepare_process read the process fields,
+            # profile and any step compiled ahead; prepare_process read the process fields,
             # and the rest are fit's arguments or built the checkpoints and the tracker.
             ahead = _ahead_of(trainer.ahead)
             built = self.built(objective, trainer.mesh, rollout, checkpoints=checkpoints, tracker=tracker,
@@ -2053,7 +2053,7 @@ class RunConfig:
             microbatches=trainer.microbatches, layout=trainer.layout,
             numerics=self.trained_numerics(objective), rollout=rollout, data_resume=trainer.data_resume,
             skip_nonfinite=trainer.skip_nonfinite, inspection=trainer.inspection, diloco=trainer.diloco,
-            links=resources.pop("links", self.diagnostics.links), _tune_kernels=self.diagnostics.tune_kernels,
+            links=resources.pop("links", self.diagnostics.links),
             _stated=stated, **resources)
 
     def compute_dtype(self) -> str:

@@ -224,25 +224,6 @@ def routed[Made, *Arguments](lower: Callable[[*Arguments], Made], *arguments: *A
     return lowered, found
 
 
-class Routed:
-    """A step's lowering, `lower()`, that keeps the routes and program of its last call (`routed`): a
-    tuning run lowers again where a config moved (`tuning_run.tune`), and the last is the one compiled."""
-
-    def __init__(self, lower: Callable[[], jax.stages.Lowered]):
-        self._lower = lower
-        self._last: tuple[jax.stages.Lowered, list[Route]] | None = None
-
-    def __call__(self) -> jax.stages.Lowered:
-        self._last = routed(self._lower)
-        return self._last[0]
-
-    def report(self) -> KernelReport:
-        """The last lowering's `KernelReport`."""
-        assert self._last is not None, "a report reads a lowering the step made"
-        lowered, found = self._last
-        return kernel_report(found, lowered)
-
-
 PROGRAM_SUFFIX = ".mlirbc"
 """A lowered program's file's suffix (`Lowered.write`): StableHLO bytecode."""
 

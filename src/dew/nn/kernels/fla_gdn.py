@@ -538,8 +538,6 @@ def _dhu_kernel(span_ref, q_ref, k_ref, w_ref, decay_refs, dht_ref, do_ref, dv_r
 class ChunkBwdDhu(_Launch):
     """`chunk_bwd_dhu`'s launch (tuning.KernelOp)."""
 
-    revision: int = 3
-
     NAME = "chunk_bwd_dhu"
     KEYS, VALUES = 'k', 'do'
     # 0/64/4/3 the fastest on an A100 and an H100 at Qwen3.5-0.8B's shape. One stage for fp32, three

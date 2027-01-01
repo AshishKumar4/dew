@@ -160,7 +160,7 @@ def _traced(body: Callable, interpret) -> Callable:
 
 def priced_trace(function: Callable, *operands, **keywords) -> jax_core.Jaxpr:
     """`function` traced at `operands`, one device's own, to price the launches it takes (a derivation's
-    candidates, `tuning_run._priced`), with no mesh in context (`programs.meshless`): each launch
+    candidates), with no mesh in context (`programs.meshless`): each launch
     traces as inside the `manual_map` that runs it, never at the caller's mesh, whose automatic axes it
     refuses (`per_shard`: a derivation pricing a gated delta net's chunks under an eight-device FSDP mesh
     raised there). It is priced for the caller's GPU, which only that mesh may name (a compile-only GPU's, on

@@ -1494,7 +1494,7 @@ def meshless[T](work: Callable[[], T], mesh: jax.sharding.Mesh | None = None, *,
     set on it takes it (`jax.set_mesh`: its jits record it as theirs). `jax.set_mesh` does the mesh's swaps
     but refuses to run under a trace. Each of `within` makes a block that `work` runs in too, made and entered
     in its order once the meshes are swapped (a GPU target named against the facts of no mesh,
-    `generation.unplaced`'s; a placement's abstract mesh and assumed target, `tuning_run`'s).
+    `generation.unplaced`'s; a placement's abstract mesh and assumed target).
 
     A call, not a block: the meshes and axes are swapped and `within` entered with interrupts held, and all
     of it put back with them held (`dew._interrupts.interrupts_let_within`), so none leaves this thread

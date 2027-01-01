@@ -8,9 +8,8 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
-from types import MappingProxyType
 from typing import NamedTuple
 
 import jax
@@ -31,7 +30,7 @@ from dew.data.sources.tokens import TokenFiles
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.base import Aux, Objective
 from dew.objectives.lm import LMObjective
-from dew.training import Best, Checkpoints, Cooldowns, Layout, MeshSpec, Plateau, Trainer
+from dew.training import Best, Checkpoints, Cooldowns, Layout, MeshSpec, Plateau, ProfileWindow, Trainer
 
 
 def make_trainer(tmp_path=None, objective=None, optimizer=None, keep=3, **kwargs):
@@ -187,14 +186,13 @@ class Ending(NamedTuple):
     fit: dict
     left: dict
     objective: type[Regression] = Regression
-    settings: Mapping = MappingProxyType({})
     saves: Callable[[Path], Checkpoints] | None = None
     train: Callable = Counting
+    live: bool = False
+    """Whether the run asks for a profile window, whose run compiles no validation program beside training:
+    the first evaluation compiles them on the live path."""
 
 
-TUNED = {"_tune_kernels": True}
-"""Kernels tuned, as a GPU's autotuned launches are, no warm compiles the validation programs beside training:
-the first evaluation compiles them on the live path."""
 MIDWAY = {"steps": 6, "log_every": 1, "eval_every": 2}
 FINAL = {"steps": 4, "log_every": 1, "eval_every": 100}
 LOCAL = {"steps": 3, "eval_every": 2, "stop": Plateau("loss", evals=10, split="val")}
@@ -203,9 +201,9 @@ WARM_FIRST = {"steps": 4, "log_every": 1, "eval_every": 3}
 ENDINGS = {
     # No step is held for programs no warm compiles, saved before the first evaluation or not (row 17286: a
     # run's step 1 waited on a live validation pass, out of the memory its collectives' buffers had left).
-    "tuned": Ending(WARM_FIRST, {"warmed": [], "scored": [3, 4]}, settings=TUNED),
-    "tuned, saved first": Ending({**WARM_FIRST, "checkpoint_every": 1}, {"warmed": [], "scored": [3, 4]},
-                                 settings=TUNED, saves=saves),
+    "live": Ending(WARM_FIRST, {"warmed": [], "scored": [3, 4]}, live=True),
+    "live, saved first": Ending({**WARM_FIRST, "checkpoint_every": 1}, {"warmed": [], "scored": [3, 4]},
+                                 live=True, saves=saves),
     "cooldown fails": Ending({**FINAL, "cooldowns": Cooldowns(at=(2,), length=2)}, {
         "at": 4, "failed": [2], "failures": [1.0], "cooled": [], "scored": [4]}, FailingOnce, saves=saves),
     "final fails": Ending(FINAL, {"at": 4, "failed": [4], "failures": [1.0], "scored": []}, FailingOnce),
@@ -213,20 +211,20 @@ ENDINGS = {
     "warm fails": Ending(MIDWAY, {"at": 6, "failures": [1.0], "scored": [2, 4, 6]}, FailingWarm),
     # The step's local copy and its persistent save are one, so the late scores and stopping state published
     # for the one are what a resume from the other reads, a best step's weights kept alone too (row 17772).
-    "tuned, local": Ending(LOCAL, {"published": (True, True)}, settings=TUNED, saves=copied),
+    "live, local": Ending(LOCAL, {"published": (True, True)}, live=True, saves=copied),
     "best weights, local": Ending(
         {**LOCAL, "checkpoint_final": False, "best": Best("val/loss", mode="min", weights_only=True)},
         {"published": (True, True), "kept": "weights"}, saves=copied),
     # A landed local copy is not written over by a save that then lands short, nor its step evaluated.
-    "tuned, local, save short": Ending(
+    "live, local, save short": Ending(
         {"steps": 3, "eval_every": 2, "checkpoint_final": False},
-        {"copied": [2], "scored": [3], "committed": []}, settings=TUNED,
+        {"copied": [2], "scored": [3], "committed": []}, live=True,
         saves=lambda root: saves(root, Copying, {2}, local=True, keep=10)),
     # A due save refused for room is not tried again for the evaluation, which waits for the next (row 17774);
     # a stream that ends on it lands it before a final validation that then fails.
-    "tuned, save refused": Ending(
+    "live, save refused": Ending(
         {"steps": 5, "eval_every": 2, "checkpoint_every": 2},
-        {"refused": [2], "committed": [4, 5], "scored": [4, 5]}, settings=TUNED,
+        {"refused": [2], "committed": [4, 5], "scored": [4, 5]}, live=True,
         saves=lambda root: saves(root, Quoted, scheduled({2: 1}), nospace, keep=10)),
     "final fails, last save refused": Ending(
         {"steps": 6, "checkpoint_every": 2, "eval_every": 4}, {"at": 2, "committed": [2]}, FailingOnce,
@@ -256,11 +254,13 @@ def test_a_run_trains_past_an_evaluation_or_the_save_before_it_failing(tmp_path,
     """A run trains past an evaluation that fails, or a warm of its programs beside training, counted to its
     tracker (`Evaluator.survived`), as every run does (row 21655), losing no training: a checkpoint due there
     lands before a live compile that could fail, and a step whose save a full disk refused goes unscored."""
-    fit, left, objective, settings, saved, train = ENDINGS[case]
+    fit, left, objective, saved, train, live = ENDINGS[case]
     FailingOnce.failed = False
     tracker, held = RecordingTracker(), saved and saved(tmp_path)
+    # A window past the run's end, which opens no capture.
+    window = ProfileWindow(str(tmp_path / "trace"), steps=1, warmup=1000, reports=False) if live else None
     trainer = Trainer(objective(), rated(), key=jax.random.key(0), checkpoints=held, tracker=tracker,
-                      **LOOSE, **settings)
+                      profile=window, **LOOSE)
     try:
         at = int(trainer.fit(dataset(train=train, val=val_batches(3)), **fit).step)
     except RuntimeError as failure:

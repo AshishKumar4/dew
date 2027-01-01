@@ -11,7 +11,6 @@ scheduler in `serving` only feeds and reads them.
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import math
@@ -30,6 +29,8 @@ from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 
 from dew._cache import donated_state
+from dew._coordination import agreed_values
+from dew._records import JSON
 from dew.batch import Variables
 from dew.inference.pages import NULL_PAGE
 from dew.inference.tasks import merge_sized
@@ -1596,14 +1597,19 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     program = _compiled(automatic(resident), automatic(carried), rows, compiler_options() or None)
     arguments = (model, params, pad_id, placement, steps, abstract(resident), abstract(carried), None,
                  transforms, stopping, grammar, progress, head)
-    from dew.nn.kernels import tuning_run
-
-    # Compile the settled tuned lowering directly at the agreed boundary (`collective=pooled` so single-
-    # process servers under jax.distributed never enter a pool-wide collective; row 18968).
     with making() as program_made, inference_exchanges():
-        compiled = tuning_run.tuned_compiled(program, *arguments, collective=pooled)
+        # A server of one process under jax.distributed enters no pool-wide collective (row 18968).
+        compiled = (program.compiled_agreed(arguments, _from_every_rank) if pooled
+                    else program.compiled(*arguments))
     formats = joined(*compiled.output_formats[1][:2])
     return formats, _reusable(program, compiled, formats, bindings), program_made.seconds
+
+
+def _from_every_rank(value: JSON) -> list[JSON]:
+    """Every rank's `value` in one round, which a rank that failed before it reaches takes too: its failure is
+    raised on each (`_coordination.agreed_values`), where a plain exchange would read it as its value and
+    leave the rest at a round it never joins, as a compile behind a server's steps goes on past a failure."""
+    return agreed_values("a program's refused launches", lambda: value, lambda own: own)[1]
 
 
 type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Told]]]
@@ -1999,10 +2005,9 @@ class Dispatched:
     arguments at `varying` take, a static one by itself and another as a lowering reads it
     (`options.abstract_signature`: its tree, and each leaf's shape, dtype and placement), and each trace
     context it runs in. The rest, a server's weights, cache and policies, keep their shapes and placements
-    from call to call, so no step's Python walks them to build jit's dispatch key. When `read_picks` is set,
-    local servers (`pooled=False`) lower under `tuning.reading()` with zero pool collective, while pooled
-    servers (`pooled=True`) settle every admission/count bucket's picks across the pool in lockstep. An
-    executable compiles at its first call, or before it (`prepared`)."""
+    from call to call, so no step's Python walks them to build jit's dispatch key. A pool's processes
+    compile each in lockstep, agreeing what certification refuses of its launches (`agreed`). An executable
+    compiles at its first call, or before it (`prepared`)."""
 
     STEP: ClassVar[tuple[int, ...]] = (3, 4, 7, 9, 12)
     """What varies of a step (`_stepped`): its placement (a decoding step's reach, `Dense.reach`; a count of
@@ -2012,9 +2017,9 @@ class Dispatched:
     """What varies of a prefill on a mesh of its own (`_prefilled_apart`): its placement, which says whether
     its rows are lent any state, the slots it runs over, and its admission."""
 
-    def __init__(self, program: OuterProgram, *, varying: tuple[int, ...] = STEP, read_picks: bool = False,
-                 pooled: bool = False, bindings: Bindings | None = None):
-        self.program, self.varying, self.read_picks, self.pooled = program, varying, read_picks, pooled
+    def __init__(self, program: OuterProgram, *, varying: tuple[int, ...] = STEP, agreed: bool = False,
+                 bindings: Bindings | None = None):
+        self.program, self.varying, self.agreed = program, varying, agreed
         self.bindings = bindings
         self._executables: dict[Hashable, jax.stages.Compiled] = {}
 
@@ -2035,7 +2040,7 @@ class Dispatched:
         (`options.compiled_together`), beside the block's others, else traced for them alone."""
         if (held := self._executables.get(self._key(arguments))) is not None:
             return held.out_info
-        with self._reading(), inference_exchanges():
+        with inference_exchanges():
             return self.program(*arguments) if compiling_together() else self.program.shapes(*arguments)
 
     def lowered(self, *arguments) -> None:
@@ -2044,23 +2049,13 @@ class Dispatched:
         Nothing where it is compiled already. A pool's processes compile in turn (`Programs.compile`)."""
         if self._key(arguments) in self._executables:
             return
-        with self._reading(), inference_exchanges():
+        with inference_exchanges():
             self.program(*arguments)
-
-    def _reading(self) -> contextlib.AbstractContextManager[None]:
-        """The scope a server of one process lowers its steps in: under the picks stored for their launches,
-        where it reads them."""
-        from dew.nn.kernels import tuning
-
-        return tuning.reading() if self.read_picks else contextlib.nullcontext()
 
     def is_kept(self, *arguments) -> bool:
         """Whether an earlier process kept the step a call with `arguments` runs, so its compile is a read
         (`OuterProgram.is_kept`): asked in what `_compiled` lowers it in."""
-        from dew.nn.kernels import tuning_run
-
-        with (tuning_run.lowering(collective=True) if self.read_picks and self.pooled else self._reading(),
-              inference_exchanges()):
+        with inference_exchanges():
             return self.program.is_kept(*arguments)
 
     def dropped(self, *arguments) -> None:
@@ -2070,13 +2065,10 @@ class Dispatched:
             self.program.forgotten(held)
 
     def _compiled(self, arguments: tuple) -> jax.stages.Compiled:
-        from dew.nn.kernels import tuning_run
-
         with inference_exchanges():
-            if self.read_picks and self.pooled:
-                return tuning_run.tuned_compiled(self.program, *arguments, collective=True)
-            with self._reading():
-                return self.program.executable(*arguments)
+            if self.agreed:
+                return self.program.compiled_agreed(arguments, _from_every_rank)
+            return self.program.executable(*arguments)
 
     def __call__(self, *arguments):
         return _invoke(self.program, self.prepared(*arguments), self.bindings, arguments)

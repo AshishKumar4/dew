@@ -37,7 +37,7 @@ from dew._records import JSON
 from dew.batch import TOKENS, TRAINING_FLOPS, Batch, Variables, at_path, owned_dicts, placed_at, unboxed
 from dew.checkpoints import Checkpoints, Resume
 from dew.checkpoints._room import ranked_candidates
-from dew.checkpoints._step_records import scope_closed, selecting
+from dew.checkpoints._step_records import selecting
 from dew.data.dataset import (
     Checkpointable,
     DataPartition,
@@ -284,12 +284,9 @@ class Trainer(Generic[Loss, Effects]):
 
     A run's launcher alone sets the rest: `_lower_for`, a CUDA generation the first step is lowered for
     in place of compiling it (`_lowering.Lowered`; `dew lower`'s check), or a GPU's own target
-    (`generation.gpu_target()`, `tools/kernel_picks.py`); `_tune_kernels`, measuring each of Dew's own
-    launches that declares variants to time (`dew.nn.kernels.tuning_run.tune`,
-    `--diagnostics.tune-kernels`), else each launch takes its derived config; `_record`, each step
-    returning in its metrics what each evaluation sampled or passed (`taken_record`,
-    `tools/layout_parity.py`); and `_stated`, what a run config's record states of its model's dtypes
-    (`Stated`), which `numerics` are read at where its modules establish no one compute
+    (`generation.gpu_target()`); `_record`, each step returning in its metrics what each evaluation sampled or
+    passed (`taken_record`, `tools/layout_parity.py`); and `_stated`, what a run config's record states of its
+    model's dtypes (`Stated`), which `numerics` are read at where its modules establish no one compute
     (`numerics_read`).
 
     """
@@ -336,7 +333,6 @@ class Trainer(Generic[Loss, Effects]):
         ahead: AheadOfTime | None = None,
         links: Mapping[str, Link] | None = None,
         _lower_for: str | GpuTarget | None = None,
-        _tune_kernels: bool = False,
         _record: bool = False,
         _stated: Stated | None = None,
     ):
@@ -379,7 +375,7 @@ class Trainer(Generic[Loss, Effects]):
         self._record = _record
         self.records: list[Recorded] = []
         self.profile = profile
-        self._lower_for, self._tune_kernels = _lower_for, _tune_kernels
+        self._lower_for = _lower_for
         self.inspection, self.diloco = inspection, diloco
         self.phase_passes = PhasePasses.of(objective, phase_passes, sampled_passes)
         # The key each state a placement or a compiled step made draws its pass counts under
@@ -442,7 +438,7 @@ class Trainer(Generic[Loss, Effects]):
         compile reads them from."""
         return StepSettings(self.objective if objective is None else objective, self._optimizer, self.layout,
                             self.device_mesh, self.accumulation, self.step, self.dynamic_scale, self.diloco,
-                            self._tune_kernels, self.inspection, self.microbatches, self._record,
+                            self.inspection, self.microbatches, self._record,
                             self._lower_for, self._state_mesh, self.skip_nonfinite, self._compiler.ns_group,
                             self._config if self._config is not None else self._given,
                             gathered=self._compiler.gathered, loop_gathered=self._compiler.loop_gathered)
@@ -626,12 +622,12 @@ class Trainer(Generic[Loss, Effects]):
         decorator's callable, so a trainer given one traced its step at every fit and every plan's rung
         again); its links the candidate's key's (row 6022). None where a value states none of it: an
         objective that states no trace, a custom step, a device step or a setting compared by identity
-        (`frozen_value`), stated links, a run measuring its kernels' configs, or a
-        key that hashes by nothing (a module whose field holds a mapping)."""
+        (`frozen_value`), stated links, or a key that hashes by nothing (a module whose field holds a
+        mapping)."""
         from dew.objectives.base import UNKEYED, frozen_value, stated_trace
 
         stated = stated_trace(objective)
-        if stated is None or self.step is not None or compiler.stated_links or self._tune_kernels:
+        if stated is None or self.step is not None or compiler.stated_links:
             return None
         settings = frozen_value((self._config, compiler.phase_passes.device, self.layout, self.inspection,
                                  self._drawn, self._masters is None, self.diloco))
@@ -1054,7 +1050,7 @@ class Trainer(Generic[Loss, Effects]):
             run.other += time.perf_counter() - began
         background = (jax.process_count() == 1 and self.rollout is None
                       and active_profile() is None and not self.phase_passes.phased
-                      and not self._tune_kernels and not pgle_runs() and self.profile is None)
+                      and not pgle_runs() and self.profile is None)
         if background and plan.evaluates_midway and (batches := run.validation_shapes) is not None:
             began = time.perf_counter()
             evaluated = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
@@ -1431,7 +1427,7 @@ class Trainer(Generic[Loss, Effects]):
             return interval, position, self._opened(
                 plan, run, interval, current, position, placed, abstract,
                 resumed=initial is None and interval.resumable is not None, fresh=fresh)
-        interval, position, placed_state = scope_closed(scope, started)
+        interval, position, placed_state = interrupts_let_within(scope, started)
         # The fit's states draw their pass counts as the checkpoint it resumes drew them, else under this
         # trainer's key: a state it was handed starts its run afresh (`PhasePasses.began`).
         run.passes_words = self._placed_words(

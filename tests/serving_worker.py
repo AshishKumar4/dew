@@ -362,16 +362,30 @@ def mode_lone_store(args) -> dict:
     return {"shared": server.prefix_hits, "directories": len(directories), "refused": refused}
 
 
-def mode_measured_server(args) -> dict:
-    """`pooled_server`, the last process's run measuring the launches its traces make, as a tuning run's
-    first alone does (`tuning_run.tuned`): it keeps no program and reads none."""
+def _own_cache(args) -> Path:
+    """This process's compilation cache from here on one of its own, a copy of the one it was given."""
+    import shutil
+    import tempfile
+
+    import jax
+    from jax._src import compilation_cache
+
+    own = Path(tempfile.mkdtemp(dir=args.out.parent))
+    shutil.copytree(jax.config.jax_compilation_cache_dir, own, dirs_exist_ok=True)
+    jax.config.update("jax_compilation_cache_dir", str(own))
+    compilation_cache.reset_cache()
+    return own
+
+
+def mode_bare_server(args) -> dict:
+    """`pooled_server`, its last process's cache one of its own that holds no program kept for a restart: it
+    reads none."""
     import jax
 
-    from dew.nn.kernels import generation, tuning_evidence
-
-    last = jax.process_index() == jax.process_count() - 1
-    with tuning_evidence.measuring(generation.gpu_target("sm90") if last else None):
-        return mode_pooled_server(args)
+    if jax.process_index() == jax.process_count() - 1:
+        for kept in _own_cache(args).glob("dew-program-*"):
+            kept.unlink()
+    return mode_pooled_server(args)
 
 
 def mode_unread_server(args) -> dict:
@@ -379,11 +393,7 @@ def mode_unread_server(args) -> dict:
     directories, and once more where the programs are: a read of one fails there alone, which JAX is asked to
     raise. What each process raises, each time; and `alone`, before them, as it prepares a server of its own
     that no other takes part in, the first process's kept for the last to read."""
-    import shutil
-    import tempfile
-
     import jax
-    from jax._src import compilation_cache
     from jax.experimental.multihost_utils import sync_global_devices
     from model_support import serving_task
 
@@ -392,13 +402,10 @@ def mode_unread_server(args) -> dict:
     whole, last = jax.config.jax_compilation_cache_dir, jax.process_index() == jax.process_count() - 1
 
     def unread(kind: str) -> None:
-        own = Path(tempfile.mkdtemp(dir=args.out.parent))
-        shutil.copytree(whole, own, dirs_exist_ok=True)
-        for kept in own.glob(f"dew-{kind}-*"):
+        jax.config.update("jax_compilation_cache_dir", whole)
+        for kept in _own_cache(args).glob(f"dew-{kind}-*"):
             kept.unlink()
             kept.mkdir()
-        jax.config.update("jax_compilation_cache_dir", str(own))
-        compilation_cache.reset_cache()
 
     def alone() -> str | None:
         try:
@@ -461,7 +468,7 @@ def mode_crossed_loads(args) -> dict:
 
 
 MODES = {"pooled_server": mode_pooled_server,
-         "measured_server": mode_measured_server,
+         "bare_server": mode_bare_server,
          "unread_server": mode_unread_server,
          "lone_store": mode_lone_store, "crossed_loads": mode_crossed_loads}
 

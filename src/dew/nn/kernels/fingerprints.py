@@ -1,7 +1,5 @@
-"""Stored tuning fingerprints and the scope in which placement must be observed afresh."""
+"""The structural fingerprint a launch's traced hooks are keyed by (`tuning.program`)."""
 
-import contextlib
-import contextvars
 import hashlib
 from collections.abc import Hashable
 
@@ -12,11 +10,8 @@ import numpy as np
 import rime as _rime
 from jax.extend import core as jax_core
 
-from dew import _cache
 from dew._keys import StatedFunctions, Unstated, equation_configs
-from dew._records import scoped
 from dew.nn import programs
-from dew.nn.kernels import targets
 
 _FINGERPRINT_DOMAIN = "dew.tuning_evidence.v1"
 
@@ -87,8 +82,6 @@ def fingerprint(closed) -> str:
 
     constants(closed.consts)
     walk(closed.jaxpr)
-    # Explicit v2 prefix for Rime-canonicalized parameter digests so legacy Python-walker `traced:` entries
-    # in shared pick stores never collide and stay intact for older checkouts (`pick_store._partitioned`).
     return "traced:v2:" + digest.hexdigest()[:16]
 
 
@@ -108,16 +101,3 @@ def _held_dtype(value) -> np.dtype:
     if isinstance(value, jax.Array):
         return value.dtype
     return jax.dtypes.canonicalize_dtype(np.asarray(value).dtype)
-
-
-_MEASURING = _cache.untraced(contextvars.ContextVar("measuring_kernels", default=False))
-
-
-def measuring(target: targets.GpuTarget | None) -> contextlib.AbstractContextManager[None]:
-    """A measurement needs a fresh trace of every launch, including those in cached stages."""
-    return scoped(_MEASURING, target is not None)
-
-
-def captures() -> bool:
-    """Whether placement observes launches for measurement in this scope."""
-    return _MEASURING.get()

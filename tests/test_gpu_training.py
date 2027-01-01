@@ -6,13 +6,11 @@ directory, rung records and data cache of its own:
   trains from it, refusing another program's; a run on two GPUs traces with the links it was compiled with;
   a live run takes the saved offline split before it loads the executable; a watched run handed its step and
   sampled step compiles neither (test_compile_ahead).
-- A recorded plan settles its kernel launches without lowering the step for them; a step guided by its
-  profile is the step the run takes, as exact; a step under its room without recomputation plans a step
-  that fits there (test_plan).
+- A recorded plan lowers the step once; a step guided by its profile is the step the run takes, as exact; a
+  step under its room without recomputation plans a step that fits there (test_plan).
 - A CUDA LM repeats and resumes bit for bit under deterministic ops; a convolution model trains to the bit
   again after another run measured kernels into its cache (test_trainer).
 - An accumulating step updates the optimizer in its commit alone (test_training_transactions).
-- An LM run measures its kernel launches as set (test_run_option_matrix).
 - A clocked run with a cooldown trains from its step compiled ahead, compiling no other (test_compile_ahead);
   the attention forms a run names on its command line reach its step (option_witness, ledger 2639).
 - A program on this GPU is admitted against the room its pool left outside XLA's pool (test_communicators).
@@ -33,7 +31,6 @@ import test_compile_ahead as compile_ahead
 import test_diffusion_run_sources as diffusion_runs
 import test_plan as plan
 import test_quantization as quantization
-import test_run_option_matrix as run_option_matrix
 import test_staging as staging
 import test_trainer as trainer
 import test_training_transactions as transactions
@@ -57,8 +54,8 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
         compile_ahead.a_clocked_run_with_a_cooldown_trains_from_its_step_compiled_ahead_compiling_no_other,
         compile_ahead.a_watched_run_handed_its_steps_compiled_ahead_compiles_neither,
         compile_ahead.a_run_handed_an_untuned_file_by_its_command_compiles_its_own)
-    settled, guided, half, failed = (
-        plan.a_recorded_plan_settles_its_kernel_launches_without_lowering_the_step_for_them,
+    once, guided, half, failed = (
+        plan.a_recorded_plan_lowers_the_step_once,
         plan.a_step_guided_by_its_profile_is_the_step_the_run_takes_and_trains_as_exactly,
         plan.a_step_under_its_room_without_recomputation_plans_a_step_that_fits_there,
         plan.a_step_that_fails_on_its_first_run_states_the_room_outside_xla_s_pool)
@@ -74,8 +71,7 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
              in_own(split, "split"), at_run=AT_RUN),
         Cell("a watched run handed its steps compiled ahead compiles neither",
              in_own(watched, "watched"), at_run=AT_RUN),
-        Cell("a recorded plan settles its kernel launches without lowering the step for them",
-             in_own(settled, "settled"), at_run=AT_RUN),
+        Cell("a recorded plan lowers the step once", in_own(once, "once"), at_run=AT_RUN),
         Cell("a step guided by its profile is the step the run takes and trains as exactly",
              in_own(guided, "guided")),
         Cell("a step under its room without recomputation plans a step that fits there",
@@ -90,9 +86,6 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
              at_run=AT_RUN),
         Cell("an accumulating step updates the optimizer in its commit alone",
              in_own(transactions.an_accumulating_step_updates_the_optimizer_in_its_commit_alone, "commit"),
-             at_run=AT_RUN),
-        Cell("an LM run measures its kernel launches as set",
-             in_own(run_option_matrix.an_lm_run_measures_its_kernel_launches_as_set, "launches"),
              at_run=AT_RUN),
         Cell("a clocked run with a cooldown trains from its step compiled ahead, compiling no other",
              in_own(clocked, "clocked"), at_run=AT_RUN),
