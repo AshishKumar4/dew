@@ -115,7 +115,8 @@ def flow_task(kind: str) -> TextGeneration:
     recurrent and attention layers too (`looped hybrid`, whose rows a stop ends). Not speculative, among the
     rest: attention under a relative bias and each query's own sinks (`biased`), as Inkling 2's. Its weights
     lie on the host, as a load's do, so its decode scans each run of like layers (`tasks.resident`), of which
-    every stack holds one."""
+    every stack holds one; a kind's first word `int8` or `fp8` quantizes them for serving, a mixture's
+    (`int8 experts`) its experts' banks among them."""
     from model_support import decoder, initialized
     from speculative_support import longrope_drafter
 
@@ -154,6 +155,7 @@ def flow_task(kind: str) -> TextGeneration:
                                       mixer=AttentionMixer(projected_sinks=True, relative_bias=RelativeBias(
                                           rank=3, extent=5, clip=2.0)))}
     models["priced"] = models["depths"]
+    models["int8 experts"] = lambda: plain.clone(mixture=Mixture(experts=4, top_k=2, dispatch="global"))
     model = models.get(kind, lambda: plain)()
     plan = {"depths": {}, "hybrid depths": {}, "drafter": {}, "ring drafter": {}, "experts": {},
             "wide depths": {}, "sunk depths": {}, "hybrid bf16 depth": {},
@@ -171,7 +173,8 @@ def flow_task(kind: str) -> TextGeneration:
     rng, drawn = np.random.default_rng(1), jax.device_get(initialized(model, jnp.ones((1, 4), jnp.int32)))
     task = TextGeneration(model, jax.tree.map(lambda leaf: (
         leaf + 0.3 * rng.standard_normal(leaf.shape)).astype(leaf.dtype), drawn), sampling=policy)
-    return (task.quantized(Quantization(dtype=kind, weight_only=True)) if kind in ("int8", "fp8") else task)
+    dtype = kind.split()[0]
+    return task.quantized(Quantization(dtype=dtype, weight_only=True)) if dtype in ("int8", "fp8") else task
 
 
 def padded(prompt: Sequence[int], width: int = 8) -> ModelInputs:

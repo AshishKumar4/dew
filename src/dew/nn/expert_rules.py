@@ -37,12 +37,16 @@ def ruled(kernels: Iterable) -> bool:
     a rule or a recipe over it would quantize a kernel, which they are not, so each is refused, as a Linear
     held as codes refuses them (`Dense._over_codes`). A grouped launch the run chooses by name
     (`generation.chosen`, `dew.kernels.use`) over experts a rule owns is refused, as a launch that does not
-    take a call is (`selection.KernelRefused`), XLA's excepted, which the rule's product is."""
+    take a call is (`selection.KernelRefused`), XLA's excepted, which the rule's product is. A bank stored
+    quantized (`served_bank`) is the serving rule's wherever its products are read, a rule matching there or
+    not: its product multiplies by the recipe it records (the serving provider's `_recorded`, as a served
+    Linear's kernel does), never a float launch's (row 21804)."""
     matrices = [kernel.stack if isinstance(kernel, Layered) else kernel for kernel in kernels]
     packed = [matrix for matrix in matrices if isinstance(matrix, formats.PACKED_BANKS)]
     if packed:
         refuse_rule("an expert layer", "ragged_dot")
-    owned = not packed and weight_rule("ragged_dot") is not None
+    owned = not packed and (weight_rule("ragged_dot") is not None
+                            or any(isinstance(matrix, quantization.Annotated) for matrix in matrices))
     with projection_role("experts"):
         for matrix in packed or (matrices if owned else ()):
             refuse_recipe(PACKED_OWNER if packed else WRAPPER_OWNER, *matrix.shape[-2:])
@@ -183,14 +187,7 @@ def ruled_product(rows: jax.Array, matrices: jax.Array | quantization.Annotated,
     if isinstance(matrices, jax.Array):
         weights, values = jnp.asarray(matrices, compute), matrices
     else:
-        from qwix import QArray
-
-        def coded(leaf) -> bool:
-            return isinstance(leaf, QArray)
-
-        weights = jax.tree.map(lambda leaf: leaf.astype(compute) if coded(leaf) else leaf, matrices,
-                               is_leaf=coded)
-        values = matrices.array.qvalue
+        weights, values = quantization.quantized_in(matrices, compute), matrices.array.qvalue
     groups = jnp.searchsorted(jnp.cumsum(group_sizes), jnp.arange(rows.shape[0]), side='right')
     held = (groups < values.shape[0])[:, None]
     # The rows' places in the routed positions' order where they stand out of it (`placed_rows`), Qwix's

@@ -261,6 +261,8 @@ FLOWS = {
                                          {"cache": held(8, prefix_states=1, host_pages=2)}, **ONE_SLOT),
     # What the weights and the cache are held as.
     "int8 weights": Flow("int8", (SHORT,)), "fp8 weights": Flow("fp8", (SHORT,)),
+    # A served mixture's experts quantized.
+    "int8 expert weights": Flow("int8 experts", (SHORT,)),
     "past the default cache": Flow("context", (SHORT,)),
     "offloaded": Flow("hybrid", (SHORT,), {"cache": DenseKV(KVCache(offloaded=True))}, chosen=SCANNED),
     "offloaded, drafted": Flow("depths", (SHORT,), {"cache": PagedKV(
