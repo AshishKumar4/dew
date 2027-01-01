@@ -1094,7 +1094,7 @@ def v4_routes(layers: Table, dspark: Leaves, *trunk: Routes, depth: Leaves | Non
 
 def v4_depth(name: str, config: Mapping[str, object]) -> int | None:
     """The prediction depth or DSpark stage of a V4 tensor, the `{index}` of its `mtp.{index}.*`, or
-    None for the trunk's (`_deepseek_v4_path`, `dspark_path`)."""
+    None for the trunk's."""
     parts = name.split('.')
     return int(parts[1]) if parts[0] == 'mtp' and len(parts) >= 3 and parts[1].isdigit() else None
 

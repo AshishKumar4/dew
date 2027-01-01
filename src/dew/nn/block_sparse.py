@@ -528,7 +528,7 @@ class BlockSparseSelfAttention(CausalSelfAttention):
 
     def _attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
                   prologues=None, gate=None):
-        """`_selection_attended`'s attention, its output gate (`CausalSelfAttention._gated_here`) applied
+        """`_selection_attended`'s attention, its output gate applied
         after it (`mixers.attention.gated`), as no attention call of its own takes it."""
         attention = self._selection_attended(masking, positions, append, sinks, train, bias=bias,
                                              hidden=hidden, prologues=prologues)

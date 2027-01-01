@@ -11,7 +11,7 @@ as the token enters it,
     o_t = Q_t^T h_t + R_t,
 
 `alpha = exp(g)`, `mu = exp(log_mu)` and `lam = -beta` scalars, `B` the keys, `U` the values negated and `C`
-its erase keys (`_token_parts`): a 2x2 triangular transition on the pair beside the input's rank one. Over a
+its erase keys: a 2x2 triangular transition on the pair beside the input's rank one. Over a
 chunk from the pair `(h_0, m_0)` entering it, the inputs `w_t = U_t + C_t^T h_{t-1}` solve the unit
 lower-triangular system
 

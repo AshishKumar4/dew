@@ -344,7 +344,7 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     """A program's fingerprint across processes, what a program handed an executable another process compiled
     is held to before it runs (`taken`): its text's digest beside its arguments' and results' trees and its
     arguments' types (as `program_key`), its stated XLA options (`options`), and the constants JAX hoisted
-    out of it by content (`constants`, `_constants_digest`), since its text takes them by place alone and its
+    out of it by content (`constants`), since its text takes them by place alone and its
     serialized executable holds them compiled (`jax.experimental.serialize_executable`), and what its text
     leaves untold (`_untold`). Lowerings of one program over any devices of one target agree; two agreeing
     only as JAX prunes an argument neither reads do not. Refused (`dew._stated.Unestablished`) where a tree

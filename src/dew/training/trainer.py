@@ -280,7 +280,7 @@ class Trainer(Generic[Loss, Effects]):
     (`dew.training.ahead`), run as the first step where it is that program; one compiled without its
     GPU kind's tuned choices (`AheadOfTime.tuned`) is not run: the run compiles its step as without
     it, said once (`AheadOfTime.runnable`). `links` states an axis's `Link` by name in place of
-    measuring it (`_links`): for devices no peak table names, or to decide as another machine would.
+    measuring it (`links`): for devices no peak table names, or to decide as another machine would.
 
     A run's launcher alone sets the rest: `_lower_for`, a CUDA generation the first step is lowered for
     in place of compiling it (`_lowering.Lowered`; `dew lower`'s check), or a GPU's own target
@@ -1996,7 +1996,7 @@ class Trainer(Generic[Loss, Effects]):
                            f"{run.clock.read} committed tokens")
         # An update pools one stage's batches: a window a rejection left part filled at the commit the
         # stage begins after is dropped as a ramp's stage drops it (`_staged`), and laid out for the
-        # stage's batches, which may be shaped as no earlier stage's were (`_runner`).
+        # stage's batches, which may be shaped as no earlier stage's were (`StepCompiler.runner`).
         self._shape = dataclasses.replace(self._shape, stage_starts=self._shape.stage_starts | {run.current})
         run.train = self._prefetched(plan, run, source, state)
         run.source = None  # Lifetime transferred to the prefetch worker.

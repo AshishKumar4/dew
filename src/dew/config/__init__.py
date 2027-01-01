@@ -884,7 +884,7 @@ class RunConfig:
     `resumed` resolves on every path a run trains by and its record holds (`BUILT`): this Dew's, where the
     run resumes none or one of its version; another version is refused resumed exactly and started again
     relaxed. A saved run that recorded none read by version 8, and one that recorded a
-    `data_plan` of None by 9 (`earlier_data_plan`)."""
+    `data_plan` of None by 9."""
     source: SourceOptions = dataclasses.field(default_factory=SourceOptions)
     """What the run builds of the source it starts from (`--source.text-only`,
     `--source.prediction-depths`), where it starts from one (`pretrained`)."""

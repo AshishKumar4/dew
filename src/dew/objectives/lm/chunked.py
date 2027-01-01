@@ -157,7 +157,7 @@ def _head_product(head: OutputTable, states) -> jax.lax.PrecisionLike:
 def cotangent_operand_bytes(product: jax.lax.PrecisionLike, logits: jnp.dtype) -> int:
     """The bytes per logit a tiled head holds its `logits`' cotangent in for its backward's products where
     they take it in bf16 parts: the exact float32 products of the lowering's rule (`gemm_route.part_counts`,
-    three parts at IEEE float32), each part two bytes (`dew.nn.kernels.gemm._in_parts`), and its float32
+    three parts at IEEE float32), each part two bytes, and its float32
     form, which the product the partitioner takes whole reads; none where the head's `product`
     takes its operands whole (the bf16 algorithm's, a float32 one at the default precision) or its logits
     are float64, whose cotangent is the logits' own width. `product` is the one a step's trace took

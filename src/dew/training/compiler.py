@@ -2435,7 +2435,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         # A state of shapes alone (a build host's, warming the shared cache: `dew.training.ahead
         # .prepare_host_step`) holds its window's shapes.
         concrete = not isinstance(jax.tree.leaves(state.variables)[0], jax.ShapeDtypeStruct)
-        # The window a run's first step builds (`builds_window`), built here, with the step: its first
+        # The window a run's first step builds, built here, with the step: its first
         # step reads it as built, compiling and tracing nothing (`executable_only`).
         empty = None
         if prepared.window is not None and state.window is None:

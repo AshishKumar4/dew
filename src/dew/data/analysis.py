@@ -366,7 +366,7 @@ def _preferred_read(pipelines: Sequence[Pipeline], *, provision: bool) -> Read:
     that wraps one), indexed for a store that reads by index or can provision
     only that read, and streamed otherwise, and a mixture takes the least eager
     of its corpora's preferences. The run reads by the first read, from that preference toward
-    the more eager ones, that it can take (`_takes`).
+    the more eager ones, that it can take.
 
     A source that cannot take the preferred read until it is provisioned
     stops the walk there, so the preparation refuses it and names
@@ -529,7 +529,7 @@ def same_stage(made: Stage, held: Stage) -> bool:
     step by its fields), or they are equal as values; a step a plan names by its kind alone (a partial,
     a closure) is the same only as the same object. A plan's identity names what a stage runs, and two
     kinds of stage may run one step (a map and a filter over one function), so it alone does not say a
-    stage is the one a call made (`Pipeline._remade`)."""
+    stage is the one a call made."""
     stated = _identity(made)
     if type(made) is not type(held) or stated != _identity(held):
         return False

@@ -1113,7 +1113,7 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
     (a custom derivative's `nondiff_argnums`, arrays among them, which its rule takes as constants) bound in,
     so a constant still splits where it is known; a call of no array, `function` itself. A rule `saving`
     residuals is marked so (`marked`). A value of its arguments (`_BoundSpan`), not a closure: a lowering
-    keyed by a hook of it holds, and a worker process takes it (`tuning.lowered_once`, `dew-certify`)."""
+    keyed by a hook of it holds, and a worker process takes it (`dew.nn.kernels.lowering_workers`)."""
     return _BoundSpan(kind, function, _static_places(static), saving)
 
 
@@ -1756,8 +1756,8 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     enclosing trace among its reads) or within a launch's trace, whose span is traced at every call."""
     unestablished, library_fn, stated, options, refusals, *_ = _span_key_deps()
     if refusals.launch_tracing() or any(variable.get() is not None for variable in _cache.UNHELD):
-        # Within a launch's trace (a Mosaic kernel's body): the launch's own, which its held trace holds
-        # (`tuning.lowered_once`); keyed here, its pending launch would miss at every launch and pin its
+        # Within a launch's trace (a Pallas kernel's body): the launch's own, which its held trace holds;
+        # keyed here, its pending launch would miss at every launch and pin its
         # frames (row 11002's review, F4). Asked without the launch's digest, whose identity traces the
         # launch's body, this span within it among its steps (a norm's activation glue recursed without end).
         return None

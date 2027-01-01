@@ -83,7 +83,7 @@ class GroupedCase:
     target: targets.GpuTarget
     kind: Kind
     extents: tuple[int, int, int]
-    """Its product's rows, depth and width (`_extents_of`): a kernel gradient's rows the ones it sums over, a
+    """Its product's rows, depth and width: a kernel gradient's rows the ones it sums over, a
     product's those it walks (`walked_rows`)."""
     paired: bool = False
     """Whether it is several products in one launch: a pair's (`gmm_call`'s `paired`) or matrices side by side

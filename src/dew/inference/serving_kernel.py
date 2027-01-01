@@ -351,7 +351,7 @@ def rows_prefilled(model: nn.Module, params: Variables, pad_id: int, admission: 
 def _checked(model: nn.Module, plan: Speculative | None, counts: jax.Array) -> CheckedPasses:
     """The rows' `counts` of a looped model's passes where a step runs each at its own (`Dense.counted`):
     each its request's, the server's checked no fewer than a decode under `plan` runs (`passes_floor`,
-    `Server._own_passes`), or the loop's own."""
+    `serving_requests.own_passes`), or the loop's own."""
     return CheckedPasses(counts, passes_floor(model, plan)[0])
 
 

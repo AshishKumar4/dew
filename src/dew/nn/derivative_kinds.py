@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 class FieldHook:
     """A hook whose call reads its class's code and its frozen dataclass fields alone, which its type
-    promises by subclassing this: one rebuilt each call with equal fields (a softcap's `Capped`) shares its
+    promises by subclassing this: one rebuilt each call with equal fields (`dew.nn.norms.RowNorm`) shares its
     analysis by its class and fields (`value_json.held_key`). Any other callable keys by its identity,
     whatever its layout: a class's slots, constructor or init-only values may hold state its fields do not."""
 

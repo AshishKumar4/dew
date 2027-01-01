@@ -1175,7 +1175,7 @@ def bind_port(keyed: KeyDecay | None = None):
         words, rounded = prefix_limbs(g, q.dtype, chunk, decay_bound), fast_rounding(q.dtype)
         # Where the call takes the fast forms' numbers its prefix is one word summed and scaled in fp32
         # (`prefix_limbs`), its decays each one fp32 exponent of the prefix's differences, as fla's; else its
-        # words separated, each exponent exact (`algebra.decay_form`), one word's too.
+        # words separated, each exponent exact, one word's too.
         form = "fp32" if rounded else "compensated" if words == 2 else "float64"
         prefix = checkpoint_name(recurrence.cumulated(g, scale=RCP_LN2, chunk=chunk, spans=spans, form=form,
                                                       interpret=interpret),

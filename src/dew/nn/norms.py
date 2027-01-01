@@ -1,7 +1,7 @@
 """The normalizations Dew's modules share: RMS (`rms_normalized`, a residual stream's
 `stream_rms_normalized`, a gated one), group, L2 and unweighted RMS forms, and their modules (`RMSNorm`,
-`LayerNorm`, `GroupNorm`); a gated RMS norm's forms (`OutputNorm`), their arithmetic (`gated_norm_rows`),
-a launch's row epilogue of them (`norm_row_hook`) and their portable application (`output_normed`), the
+`LayerNorm`, `GroupNorm`); a gated RMS norm's forms (`OutputNorm`), their arithmetic (`gated_norm_rows`)
+and their portable application (`output_normed`), the
 recurrences' and the layers' alike. The RMS and group forms take their statistics in at least float32 by
 default (`normalized_in_fp32`), the RMS ones in the input's dtype where a caller asks; L2 computes in its
 input's.
@@ -985,8 +985,7 @@ class OutputNorm:
     """The value heads a norm group spans: one, each head's values normalized alone (Qwen3-Next's, Kimi's,
     Mamba-2's where its groups are its heads), or several, the group's heads' values together
     (`MambaRMSNormGated` over `n_groups` groups of `heads` heads each: Nemotron-H 4B's eight groups of twelve
-    80-value heads). An output launch running a program a head takes several's statistics apart from their
-    norm: it emits each head's (`norm_row_hook`) and the norm takes them up after it (`grouped_finished`)."""
+    80-value heads)."""
 
     @property
     def form(self) -> str:
@@ -1012,8 +1011,8 @@ def weighted_rows(norm: OutputNorm, rows, inverse, weight, dtype):
 def gated_norm_rows(norm: OutputNorm, rows, inverse, gate, weight, dtype, *, activate):
     """`norm`'s arithmetic past its statistics, in `dtype`: its weighted rows (`weighted_rows`), then where
     the gate comes after, times `activate(gate)` in the rows' dtype, rounded once to `dtype`. The one form
-    the recurrence's norm after its launches, its output launch's epilogue (`norm_row_hook`) and its decode
-    step's take; `MambaRMSNormGated` takes its `weighted_rows` over its groups, its gate broadcast after."""
+    the recurrence's norm after its launches and its decode step's take; `MambaRMSNormGated`
+    takes its `weighted_rows` over its groups, its gate broadcast after."""
     normed = weighted_rows(norm, rows, inverse, weight, dtype)
     if not norm.gate_first:
         normed = normed.astype(rows.dtype) * activate(gate)

@@ -186,7 +186,7 @@ def _erases_laid(hooks: recurrence.Hooks, query, key, value, g, beta, given: dic
     """A call erasing with vectors of its own (`recurrence.Hooks.erase` 'read', 'untied' or 'additive'): an
     additive one (RWKV7's) as it is, one token a token of the algebra's erase along its own vector reading the
     state the token enters (`recurrence_forms`' erased form, `D h + a (c^T h)^T + beta k v^T`, reader
-    `c = -b`); a read one so too, its keys' write corrected along its read (`corrected_by` 'after', `D h +
+    `c = -b`); a read one so too, its keys' write corrected along its read (`D h +
     beta k (v + c^T D h)^T`); an untied one (GDN-2's, Comba's) as two such a token: the decay and erase, keys
     `a`, values zero, gate `beta`, reader `c = -b`, then the write, keys `k`, values `v`, gate `beta`, no
     decay or correction, its query on the second, a packed document from its first. The erase vectors each key

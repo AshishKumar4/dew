@@ -516,7 +516,7 @@ def without_window(state: TrainState) -> TrainState:
     checkpoint lands where an update commits, which clears every field of the window but its gradient sum and
     batch statistics, and the next window's first microbatch replaces those unread
     (`dew.training.transaction`),
-    so the empty window a resume allocates (`dew.training._windows.empty_window`) is the same window, and
+    so the empty window a resume allocates (`dew.training._windows.allocated_window`) is the same window, and
     the sum, a trainable-size float32 tree, is no checkpoint's (row 4309: ~36 GB of a 9B run's ~112 GB).
     Refused inside its window's update (`Open.attempts`), which no checkpoint holds (`last_commit`); an input
     its optimizer holds is the optimizer state's, saved whole (`Open.held`)."""
@@ -561,7 +561,7 @@ what `restore_best` returns of the best step and a weights-only snapshot keeps."
 def held_fields(*, weights_only: bool = False) -> tuple[str, ...]:
     """The fields a checkpoint holds, by their names: its model alone (`MODEL_STATE`) where `weights_only`,
     else every field a checkpoint holds (`CHECKPOINTED`). The one selection a save stages
-    (`dew.checkpoints._laid.stored_fields`) and writes (`Checkpoints._item`)."""
+    (`dew.checkpoints._laid.stored_fields`) and writes (`Checkpoints._stage_item`)."""
     return MODEL_STATE if weights_only else CHECKPOINTED
 
 

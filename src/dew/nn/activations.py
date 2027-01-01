@@ -352,7 +352,7 @@ class _Gated:
     """`gated_product`'s arithmetic of a gate and an up projection: `activate(gate) * up` at fp32 and wider,
     else rounded where torch rounds it, each rounding `rounding`'s (`rounded_to`, or a kernel's
     `cast_rounded`). A value, not a closure, as each gated hook of it is: a lowering keyed by it holds, and a
-    worker process takes it (`tuning.lowered_once`, `dew-certify`)."""
+    worker process takes it (`dew.nn.kernels.lowering_workers`)."""
 
     activate: Callable[[jax.Array], jax.Array]
     rounding: Callable = rounded_to

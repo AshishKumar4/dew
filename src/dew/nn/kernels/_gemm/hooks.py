@@ -251,8 +251,7 @@ class ColumnLocal:
     columns (and its side tiles' same columns) it computes that slice of its result, its extents read
     nowhere, and so does its pullback where a reverse pass forms it (`gemm_route.prologue_pulled`, which
     declares its prologue's VJP only where the prologue is declared; `activations.gated_hook`, entrywise). A
-    launch reads such an epilogue's tile out a chunk of columns at a time (`read_out`, `pricing.hook_chunk`);
-    any other its issuer's own read-out (a register accumulator's whole, tcgen05's 64 columns)."""
+    launch may read such an epilogue's tile out a chunk of columns at a time."""
 
     hook: Callable
     rows_local: bool = False
@@ -272,7 +271,7 @@ class PulledPrologue:
     rounded to `dtype`, one output each, and the operand it formed where `emit_operand`; a grouped call's
     unrouted rows (`grouped`: its last tile, each row's mask) zeros, since no prologue formed them even where
     their sides hold NaN. A value, not a closure: a lowering keyed by it holds, and a worker process takes it
-    (`tuning.lowered_once`, `dew-certify`)."""
+    (`lowering_workers`)."""
 
     meaning: Callable
     dtype: jnp.dtype
@@ -322,8 +321,7 @@ def local_unit(hook) -> int | None:
     proven via `locality.local_basis`), None where it is not
     local, as a launch holds it: through the form every launch takes it in (`Prepared`'s source; the
     algebra's rewrite computes its function) and its side tiles' dimensions of one given back
-    with their logical singleton dimensions. A launch's read-out reads it a chunk of whole units
-    at a time (`read_out`, `pricing.hook_stagings`)."""
+    with their logical singleton dimensions. A launch may read it out a chunk of whole units at a time."""
     from .quantized import QuantizedRows
 
     while not isinstance(hook, ColumnLocal):

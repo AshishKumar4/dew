@@ -178,8 +178,8 @@ def reading(entries: tuple, *, frozen: bool = False) -> Iterator[Reading]:
 
 
 class Exhausted(ValueError):
-    """A derivation that finds no config left for a launch (`base.Unfitted`): a relowering after a spill
-    that ends so refuses the program (`compiled`), which no compile keeps spilling."""
+    """A derivation that finds no config left for a launch (`tuning.KernelOp.exhausted`): a relowering
+    after a spill that ends so refuses the program (`compiled`), which no compile keeps spilling."""
 
 
 @dataclasses.dataclass(frozen=True)

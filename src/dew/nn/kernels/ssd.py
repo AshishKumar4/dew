@@ -345,7 +345,7 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     wc = (c_live * ef2[:, None]) * ef3[:, None]
     step = 8 if dy_f1.shape[0] % 8 == 0 else dy_f1.shape[0]
     # The chunk's reads summed among themselves first, the decayed carry added after, as the GPU's reverse
-    # walk takes them (`recurrence_algebra.reverse_carried`): seeded with the carry, reads cancelling at
+    # walk takes them: seeded with the carry, reads cancelling at
     # +-2^127 overflowed against it (row 15306).
     last = dy_f1.shape[0] - step
 

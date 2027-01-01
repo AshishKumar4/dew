@@ -1022,7 +1022,7 @@ scores)."""
 
 BOUNDED = "dew_bounded"
 """The frontend attribute ("1") a kernel's launch declares where the work it states is the most its data
-takes, not its count (a grouped GEMM's, whose groups' sizes are data, `mosaic.model_declared`): its hardware
+takes, not its count (a grouped GEMM's, whose groups' sizes are data): its hardware
 FLOPs counted as a bound's (`StepFlops.bounded`, row 14274)."""
 
 RIME_COMPOSITES = "rime."

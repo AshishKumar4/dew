@@ -1438,8 +1438,8 @@ def cumulative(primitive: jcore.Primitive) -> bool:
 
 def manual_spec(shape: Sequence[int], dtype, manual: jax_core.ManualAxisType,
                 held: jax.sharding.AbstractMesh, *, weak_type: bool) -> jax.ShapeDtypeStruct:
-    """An operand's spec of `shape`, `dtype` and `weak_type`, which a kernel's name reads
-    (`tuning.lowered_once`), as a map's body types it: of the manual axis type `manual`
+    """An operand's spec of `shape`, `dtype` and `weak_type`, which a kernel's name reads,
+    as a map's body types it: of the manual axis type `manual`
     (the manual axes of the map's mesh `held` it varies over, is reduced or unreduced along, which its type
     names); the plain spec where it is of none. The one construction of an operand a certification types as
     its call's map did (`report.lowered_launch`; `tuning.KernelOp.lowering`, `lowering_workers._Array`)."""

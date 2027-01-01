@@ -658,7 +658,7 @@ class _ConcatPacking(pygrain.DatasetIterator[Batch]):
         """A position Grain's concatenating packer saved (`ConcatThenSplitIterDataset`'s, before row 9059):
         its documents' position before the remainder it held, where the remainder starts in its document,
         and the windows emitted since, which a restore emits again. Where the pack overlaps its cuts, its
-        documents were those cuts written out (`_OverlappedCuts` then, saving the room its window had left
+        documents were those cuts written out (saving the room its window had left
         beside their position), and the remainder starts in that document, at a cut: past the pieces before
         it, the first that room long and each after a window's, each next one starting `overlap` tokens
         before the last one's end in the document itself."""

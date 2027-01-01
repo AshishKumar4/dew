@@ -678,7 +678,7 @@ class TrainerConfig:
         return self.interval(self.checkpoint_every, dataset, "--trainer.checkpoint-every")
 
     def interval(self, value, dataset: Loader, option: str) -> int | str | Counted | AtSteps | None:
-        """A cadence (`eval_every`, `checkpoint_every`, a split's `RunConfig.val_every`) the command
+        """A cadence (`eval_every`, `checkpoint_every`, a split's `Suite.every`) the command
         line's `option` (`--trainer.eval-every`) sets, resolved against `dataset`: steps for `epoch`, or
         the source examples a pass holds where the run reads its epochs as passes over them
         (`Loader.epochs`, `Loader.pass_examples`); for `passes`, the same where the run counts its data's

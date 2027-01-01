@@ -857,12 +857,12 @@ COLLECTING: dict[Hashable, Collecting] = {}
 """The contexts a trace collects into for the block around it (a weighing's selected calls, a pricing's
 regions, a discovery's fusible products), each beside how it collects (`Collecting`). A trace held apart
 from its block (a marked span's, `dew.nn.derivatives._span_key`) keys on whether each collects, never on
-its collection (`collecting_as_stated`), and collects apart (`collected_apart`), each entry's receipt
+its collection (`unrecorded_trace_context`), and collects apart (`collected_apart`), each entry's receipt
 collected again wherever its held trace is taken (`collect_again`, `dew.nn.derivatives.Recorded.replay`),
 its first time too: no held trace keeps another trace's values."""
 
 COLLECTS = "collecting"
-"""What a context collecting holds in a held trace's key (`collecting_as_stated`)."""
+"""What a context collecting holds in a held trace's key (`unrecorded_trace_context`)."""
 
 
 def _fresh[Collection](held: Collection) -> Collection:

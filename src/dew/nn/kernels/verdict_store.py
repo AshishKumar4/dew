@@ -242,7 +242,7 @@ _UNREAD_XLA_FLAGS = re.compile(
 
 
 def _keyed_environment() -> dict[str, str]:
-    """The environment a stored decision is keyed by (`_sealed_key`): each variable naming a backend or a
+    """The environment a stored decision is keyed by: each variable naming a backend or a
     compiler (`_KEYED_VARIABLES`) but those no lowering or compile reads (`_UNREAD_VARIABLES`), XLA's flags
     but its cache files and dumps (`_UNREAD_XLA_FLAGS`), so processes alike in all a compile reads share a
     stored decision whatever their jobs' directories, GPU shares and dumps."""

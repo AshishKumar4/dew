@@ -223,7 +223,7 @@ class EnvRunConfig(RunConfig):
         dataclasses.field(default_factory=dict))
     """The episodes each validation flies, a split of each (`EpisodesConfig`) by its name, one JSON value
     on the command line: `--episodes '{"episodes": {"steps": 1000}}'`; at `trainer.eval_every`, or a
-    split's own cadence in `val_every`."""
+    split's own cadence in `suites` (`dew.config.Suite.every`)."""
 
     def build_run(self) -> Prepared:
         """The agent the record names, acting in its environment through its rollout, on the loader the

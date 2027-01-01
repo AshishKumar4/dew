@@ -88,7 +88,7 @@ class _StreamIterator[Rows: Iterator[Batch]](grain.DatasetIterator):
     """The iterator `factory` makes, read as the stream `label` names, its position the iterator's
     own (`state`, restored by `load_state`), its replay (`Replayed`), or for neither the count of
     records read, from which it cannot resume: an iterator store's (`Iterated`) and a Hugging Face
-    stream's (`hf._Streamed`)."""
+    stream's."""
 
     def __init__(self, factory: Callable[[], Rows], label: str, *,
                  state: Callable[[Rows], Value] | None = None,

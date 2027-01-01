@@ -40,8 +40,7 @@ class WindowLayout:
     depths) holds two byte blocks of 64 depths and a window of 15 binades, and its escapes two 16-bit values
     a meta word, low half first. Its meta's placement is its choice: `meta_words` words a group, its base at
     `base_word`, its escapes at `escape_words` (`window_bits` takes the two words), the rest zero. Every
-    field is the stored form's (`fingerprint`): the depths a stage decodes are the kernel's schedule, its
-    derivation's (`weight_format`'s steps)."""
+    field is the stored form's (`fingerprint`): the depths a stage decodes are the kernel's schedule."""
     meta_words: int = 4
     base_word: int = 0
     escape_words: tuple[int, ...] = (1, 2)
@@ -122,7 +121,7 @@ def ternary_staged_depth(group, word, code):
 
 
 def _staged_rows(depth: int, group: int, code_width: int, depth_fn, label: str) -> np.ndarray:
-    """Shared staged-depth permutation for packed weight matrices (`staged_rows`, `ternary_staged_rows`)."""
+    """Shared staged-depth permutation for packed weight matrices (`ternary_staged_rows`)."""
     if depth % group:
         raise ValueError(f"a {label} matrix's depth is whole {group}-deep groups, not {depth}")
     groups, within = np.divmod(np.arange(depth), group)
@@ -1333,7 +1332,7 @@ def window_planes(weights: jax.Array | np.ndarray, layout: WindowLayout = WINDOW
                   site: str = "a matrix") -> tuple[np.ndarray, np.ndarray]:
     """The `Bf16Window` codec's planes of `weights` (`[..., depth, width]` bfloat16, `depth` whole
     `layout.group`s) at `layout` (this Dew's, the one served; another's a geometry's witness, which its
-    `window_weights` and its stage reader, `packed.weight_format`, are given): its words and its meta, each
+    `window_weights` is given): its words and its meta, each
     group's base its largest normal exponent less 14; refused where a group of `site`'s holds more than
     `layout.escapes` nonzeros below its window."""
     source = np.asarray(weights)
