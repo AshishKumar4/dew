@@ -1103,20 +1103,26 @@ def _check_tp_scale_inputs_preserves_gathered_prologue():
     assert any((32, FEATURES) in shapes for shapes in all_shapes), all_shapes
     assert all((64, FEATURES) not in shapes for shapes in all_shapes), all_shapes
     # Inside `shard_map`, `_streamed` hands `x.tokens, x.rows` + `ScaledRows` directly to `gemm` without
-    # pre-materializing `[64, FEATURES]`. When Rime exposes `routed_prologue_a` (rc19+), `top_k=2` lowers
-    # natively with zero nested `[64, FEATURES]` gather anywhere; on older Rime wheels, `gathered_rows` +
+    # pre-materializing `[64, FEATURES]` before `gemm`'s platform dispatch. When Rime exposes
+    # `routed_prologue_a`, verify the lowered `sm103` call emits `routed_prologue_a = true` and the
+    # compiled `sm103` HLO contains zero `[64, FEATURES]` `gather` (excluding the dead CPU branch that
+    # `jax.make_jaxpr` retains inside `platform_dependent`); on older Rime wheels, `gathered_rows` +
     # `prologue_a` is declined rather than silently misindexing `weights[gather[slot]]` on `top_k=1`.
     for e in shard_eqns:
-        inner = e.params["jaxpr"]
-        eqs = programs.equations(inner) if rime_gemm.ROUTED_PROLOGUE_A else inner.eqns
-        bad = [eq for eq in eqs if eq.primitive.name == "gather"
+        bad = [eq for eq in e.params["jaxpr"].eqns if eq.primitive.name == "gather"
                and any(isinstance(v.aval, ShapedArray) and v.aval.shape == (64, FEATURES)
                        for v in eq.outvars)]
         assert not bad, bad
     gmm2 = [c for c in kernel_calls(low2, unrun=True) if c.kind == "rime" and c.name == "grouped_gmm"]
     if rime_gemm.ROUTED_PROLOGUE_A:
+        from dew.telemetry import hlo
+
         assert any('gather_mode = "gathered_rows"' in c.config and 'prologue_a =' in c.config
                    and 'routed_prologue_a = true' in c.config for c in gmm2), gmm2
+        compiled_mod, = hlo.compiled_modules(low2.compile())
+        hlo_gathers = [op for op in hlo.instructions(compiled_mod)
+                       if op.opcode == "gather" and tuple(op.proto.shape.dimensions) == (64, FEATURES)]
+        assert not hlo_gathers, hlo_gathers
     else:
         gmm1 = [c for c in kernel_calls(low1, unrun=True) if c.kind == "rime" and c.name == "grouped_gmm"]
         assert not any('gather_mode = "gathered_rows"' in c.config and 'prologue_a =' in c.config
