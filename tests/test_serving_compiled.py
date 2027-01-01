@@ -320,8 +320,9 @@ def test_a_servers_decode_step_reads_a_served_fp8_mixtures_experts_where_their_s
     every = list(hlo.instructions(module))
     named = {each.name: each for each in every}
     fused = {name for each in every if each.opcode == "fusion" for name in each.called}
-    # A layer's bank of each projection, `[experts, in, out]`, or the two layers' stack of them, made.
-    banks = {(4, 256, 512), (4, 512, 256)}
+    # A layer's bank of each projection, `[experts, in, out]`, or the two layers' stack of them, made, as it
+    # stacks or as a launch reads it (`[layers * experts, in, out]`).
+    banks = {(4, 256, 512), (4, 512, 256), (8, 256, 512), (8, 512, 256)}
     made = [each.name for each in every if each.computation not in fused
             and each.opcode in ("copy", "copy-done", "dynamic-slice", "fusion", "async-done", "concatenate")
             for part in each.proto.shape.tuple_shapes or [each.proto.shape]
