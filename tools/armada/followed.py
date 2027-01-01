@@ -431,7 +431,8 @@ def taken_module(value: object, root: str) -> str | None:
 
 UNSETTLED: dict[int, set[types.CodeType]] = defaultdict(set)
 """By recorder tool, the code objects whose imports were not all found as they started (`started_reads`), read
-again as they end (`watch_takes`)."""
+again as they end (`watch_takes`): changed with the tool's unwinding watched or not under `_settling`, as code
+of several threads may start and end at once."""
 
 
 def started_reads(code: types.CodeType, frame: types.FrameType, root: str, tool: int) -> list[str]:
@@ -442,8 +443,9 @@ def started_reads(code: types.CodeType, frame: types.FrameType, root: str, tool:
     once, so it is watched only while such code is running."""
     found, settled = module_reads(code, frame, root)
     if not settled:
-        UNSETTLED[tool].add(code)
-        sys.monitoring.set_events(tool, sys.monitoring.get_events(tool) | sys.monitoring.events.PY_UNWIND)
+        with _settling:
+            UNSETTLED[tool].add(code)
+            sys.monitoring.set_events(tool, sys.monitoring.get_events(tool) | sys.monitoring.events.PY_UNWIND)
     events = (sys.monitoring.events.CALL if by_key(code) else 0) | (
         0 if settled else sys.monitoring.events.PY_RETURN)
     if events:
@@ -467,9 +469,10 @@ def watch_takes(root: str, tool: int, recorded: Callable[[str], None],
             return
         if code not in unsettled:  # another code object's unwinding (a global event)
             return
-        unsettled.discard(code)
-        if not unsettled:
-            sys.monitoring.set_events(tool, sys.monitoring.get_events(tool) & ~events.PY_UNWIND)
+        with _settling:
+            unsettled.discard(code)
+            if not unsettled:
+                sys.monitoring.set_events(tool, sys.monitoring.get_events(tool) & ~events.PY_UNWIND)
         settled(code, module_reads(code, sys._getframe(1), root)[0])
         sys.monitoring.set_local_events(tool, code, events.CALL if by_key(code) else 0)
 
@@ -1218,16 +1221,18 @@ HELD = ".held"
 """The suffix of the empty file beside a log (`Appended`) while lines it was given are held, not written."""
 
 _appending = threading.RLock()
-"""The lock of every record's log (`Appended`), made anew in a forked child, where the thread that held it is
-none."""
+"""The lock of every record's log (`Appended`)."""
+_settling = threading.Lock()
+"""The lock of `UNSETTLED` and the unwinding its code's end is watched by (`started_reads`, `watch_takes`)."""
 
 
-def _appending_forked() -> None:
-    global _appending
-    _appending = threading.RLock()
+def _locks_forked() -> None:
+    # Made anew in a forked child, where the thread that held one is none.
+    global _appending, _settling
+    _appending, _settling = threading.RLock(), threading.Lock()
 
 
-os.register_at_fork(after_in_child=_appending_forked)
+os.register_at_fork(after_in_child=_locks_forked)
 
 
 class Log:
