@@ -640,11 +640,11 @@ class FitRun:
     window: Profiler | None = None
     """The profiler whose capture the open profile window writes (`open_window`), none once it closes."""
     window_paused: bool = False
+    """Whether the open window's capture is stopped for work beside the steps (`outside_window`), to start
+    again before the next step's read."""
     unexported: str | None = None
     """Why its window's capture was not exported whole (`dew.training.profiling.waited_export`), None
     where it was or nothing was captured: the window's outcome reports the failure, not a profile written."""
-    """Whether the open window's capture is stopped for work beside the steps (`outside_window`), to start
-    again before the next step's read."""
     window_waits: bool = False
     """Whether the open window's stops convert its reports as they stop (`ProfileWindow.wait`)."""
     other: float = 0.0
@@ -675,6 +675,9 @@ class FitRun:
     """The step this fit's latest checkpoint saved between steps and the scores it recorded, which a stream
     ending past it publishes the rest of at the run's last step (`Checkpoints.scored`, row 15994); None
     before its first, a resumed step among them."""
+    save_id: tuple[int, str] | None = None
+    """The step this fit's latest persistent save wrote and its id (`dew.checkpoints._published.generation`),
+    under which the run writes the step again where its storage failed it."""
     ahead: tuple[Batch | None, _position.Place] | None = None
     """The next batch, or None for the stream's end, read before the step that takes it, where a
     save had to know whether the run ends there (`ends_here`), with the stream's position before it."""

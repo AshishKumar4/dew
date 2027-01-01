@@ -58,7 +58,8 @@ def saved_checkpoint[L, E](
     """Hold prefetch once for a step's writes. Both tiers use the same gathered cursor,
     rollout and checked state unless the persistent write keeps only weights. A persistent write of a step
     whose local copy another save wrote is one save with that copy, under its save id (`linked`,
-    `Checkpoints.local_save`), the copy as it stands, the scores it carries published for both."""
+    `Checkpoints.local_save`), the copy as it stands, the scores it carries published for both; one of a step
+    the run wrote there before is that save again, under its id (`FitRun.save_id`)."""
     began = time.perf_counter()
     trainer._display.status("writing a checkpoint" if persistent else "writing a local checkpoint")
     metadata = dict(scores or {})
@@ -69,10 +70,15 @@ def saved_checkpoint[L, E](
     with run.outside_window(), run.held():
         envelope = checkpoint_envelope(trainer, state, position, interval, run,
                                         weights_only=weights_only and not local)
-        # Both tiers' writes of the step are one save, the scores published for it each's, a persistent one
-        # beside the step's local copy another save wrote under that copy's id; a write alone is its own (rows
-        # 16520, 17772).
-        paired = linked if linked is not None else generation() if persistent and local else None
+        # One id across every attempt at the step's persistent save, so a retry finds a commit whose landing
+        # failed past it (`_room.landed_held`), and its local copy's, so the scores published for it reach
+        # both tiers; a local write alone is its own save.
+        paired = None
+        if persistent:
+            if run.save_id is not None and run.save_id[0] == step:
+                linked = run.save_id[1]
+            paired = linked or generation()
+            run.save_id = step, paired
 
         def write() -> None:
             if local and not weights_only:

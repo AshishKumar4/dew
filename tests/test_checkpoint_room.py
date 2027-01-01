@@ -43,13 +43,14 @@ from test_multiprocess import (
     local_flags,
 )
 
-from dew.checkpoints import Checkpoints, _step_records
+from dew.checkpoints import Checkpoints, Keep, _step_records
 from dew.checkpoints._published import SCORES
 from dew.checkpoints._room import MARGIN
 from dew.checkpoints._step_records import step_header
 from dew.data.dataset import Loader
 from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitStarted
 from dew.training import Layout, Trainer
+from dew.training.runtime import Preempted
 
 ROOM_WORKER = Path(__file__).with_name("checkpoint_room_worker.py")
 
@@ -147,20 +148,21 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
             np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 
 
+class Terminated(Counting):
+    """`Counting`, the process preempted (SIGTERM) as its third batch is read."""
+
+    def __next__(self):
+        batch = super().__next__()
+        if self.index == 3:
+            signal.raise_signal(signal.SIGTERM)
+        return batch
+
+
 def test_a_preempted_run_writes_its_stop_step_again_where_its_save_landed_short_of_room(tmp_path):
     """A run saving no final step and no step at its cadence, preempted (SIGTERM) mid-run: its stop step's
     save, in flight as the run winds down, lands short of room (`Landing`); the stop step is owed whole until
     its save lands, so the run writes it again and stops on it, the step a resume reads (row 17293: the run
     reported its preemption with no checkpoint at the step)."""
-    from dew.training.runtime import Preempted
-
-    class Terminated(Counting):
-        def __next__(self):
-            batch = super().__next__()
-            if self.index == 3:
-                signal.raise_signal(signal.SIGTERM)
-            return batch
-
     checkpoints = Landing(str(tmp_path / "run"), set(range(1, 9)), keep=10)
     trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
     with pytest.raises(Preempted) as stopped:
@@ -310,6 +312,45 @@ def test_a_runs_last_save_its_storage_fails_holds_its_state_and_lands_on_sigusr1
             Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=2)
     assert int(state.step) == 4 and checkpoints.refused == [4] and taken == [(4, False)], taken
     assert checkpoints.committed() == [2, 4] and checkpoints.skipped == []
+
+
+@pytest.mark.parametrize("ending", ["budget", "preempted"])
+def test_a_run_ends_on_its_last_save_where_deleting_the_step_before_it_fails_past_its_commit(
+        tmp_path, monkeypatch, ending):
+    """A run keeping its newest step alone in one persistent tier, whose last save commits and then fails once
+    with an I/O error deleting the step before it: a save held at the run's budget, or a preemption's in
+    flight as the run winds down. The run takes the committed step as its last save and ends as it would have,
+    and a longer run resumes from it onto the parameters of a run nothing failed, its own save leaving no
+    older step (tried again under an id of its own, Orbax refused the step it held, which ended the run)."""
+    directory, failed = tmp_path / "run", []
+    paths = type(epath.Path(directory))
+    rmtree = paths.rmtree
+
+    def deleted(path, *given, **asked):
+        if Path(str(path)) == directory / "1" and not failed:
+            failed.append(str(path))
+            raise OSError(errno.EIO, f"Input/output error deleting {path}")
+        return rmtree(path, *given, **asked)
+
+    def run(steps: int, source=Counting, *, at: Path = directory, **asked):
+        checkpoints = Checkpoints(str(at), keep=Keep(latest=1, ranked=False), wait=60.0)
+        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+        return trainer.fit(Loader(lambda partition: source(), None, None, BATCH), steps=steps,
+                           **{"checkpoint_every": 100, **asked})
+
+    run(1)
+    with monkeypatch.context() as patched, lifted(lambda: bool(failed), lambda: None, threading.Event()):
+        patched.setattr(paths, "rmtree", deleted)
+        if ending == "budget":
+            ended = int(run(2).step)
+        else:
+            with pytest.raises(Preempted) as stopped:
+                run(8, Terminated, checkpoint_final=False)
+            ended = stopped.value.step
+    assert failed and committed_steps(directory)[-1] == ended, (failed, ended)
+    resumed, whole = run(8), run(8, at=tmp_path / "whole")
+    assert committed_steps(directory) == [8]
+    jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
 
 
 @pytest.mark.parametrize("failure", ["io", "transport"])
