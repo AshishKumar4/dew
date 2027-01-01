@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Mapping
 from typing import ClassVar
 
@@ -20,6 +21,7 @@ from dew.mesh import LogicalAxes
 from dew.nn.activations import quick_gelu, swiglu_clamped
 from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
+from dew.nn.expert_rules import served_bank
 from dew.nn.flops import MissingFlopsCount, projection_flops
 from dew.nn.gated_mlp import named_gated_product
 from dew.nn.kernels.formats import MxFp8, NvFp4
@@ -151,6 +153,10 @@ class GptOssExperts(nn.Module):
                          for name, bank in (("gate_up_proj", gate_up), ("down_proj", down)))
         if weights.shape != indices.shape:
             raise ValueError(f"routing {indices.shape} does not describe weights {weights.shape}")
+        # Each bank as the serving rule over its products stores it, as `ExpertMLP`'s are where its dispatch
+        # reads them (`expert_rules.served_bank`, `kept_slices.BankReads`, row 21493).
+        gate_up, down = (served_bank(bank, functools.partial(quantization.stored_quantized, name))
+                         for name, bank in (("gate_up_proj", gate_up), ("down_proj", down)))
         parameters = (gate_up, gate_bias, down, down_bias)
         # Each unpacked bank's amax history under a delayed-scaling NVFP4 recipe that takes the experts
         # (`dense.amax_history`, row 12721), declared here, where the module's variables are; a packed bank,

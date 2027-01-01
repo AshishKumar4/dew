@@ -42,7 +42,7 @@ from dew.nn.inputs import (
     document_reach,
 )
 from dew.nn.inspection import INDEXER_COLLECTION, QK
-from dew.nn.joined import projected_output, side_by_side_group
+from dew.nn.joined import joinable_beside, projected_output, side_by_side_group
 from dew.nn.kv_cache import (
     CURSOR,
     KVCache,
@@ -805,8 +805,11 @@ class MultiHeadLatentAttention(LinearProducts):
                     q_raw, kv_raw = joined[id(self.q_a_proj)], joined[id(self.kv_a_proj_with_mqa)]
                     g_raw = joined.get(id(self.g_proj)) if can_gate else None
             elif place == RESIDUAL:
-                extras = (self.kv_a_proj_with_mqa, *((self.g_proj,) if can_gate else ()))
-                joined = side_by_side_group((self.q_proj,), extras, placed_x)
+                # The latent keys and values are the join the call asks beside the query wherever they agree
+                # with it (`joinable_beside`: a biased one beside a bias-free query stays apart), as beside a
+                # low-rank query; the gate rides it (`joined.BesideCase.core`, row 21768).
+                base = joinable_beside((self.q_proj,), (self.kv_a_proj_with_mqa,), placed_x)
+                joined = side_by_side_group(base, (self.g_proj,) if can_gate else (), placed_x)
                 if joined is not None:
                     q_raw = joined[id(self.q_proj)]
                     kv_raw = joined.get(id(self.kv_a_proj_with_mqa))

@@ -424,13 +424,14 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         `Step.sown`: its attention logit maxima, its watched activations), at the run's `progress` where the
         critic reads it."""
         from dew.nn.scatter import slice_sequence
+        from dew.nn.sharding import stored_at
 
         ids = jnp.asarray(batch[IDS_KEY], jnp.int32)
         inputs = slice_sequence(ids, None, -1)
         # The rollout's packed columns laid out once (`Coordinates`), the layout the backbone reads, its
         # groups' shared prompts among them (`packed_coordinates`).
         laid = packed_coordinates(batch, -1)
-        with component("critic"), planned_gathering(gathered=False):
+        with component("critic"), stored_at("critic"), planned_gathering(gathered=False):
             values = self.critic.apply(part(variables, "critic"), inputs, coordinates=laid,
                                        mutable=list(opened) or False, **progressed(self.critic, progress))
         values, sown = values if opened else (values, {})
@@ -452,8 +453,10 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         for column in (OLD_VALUES_KEY, RETURNS_KEY):
             if column not in batch or jnp.shape(batch[column]) != jnp.shape(batch[RESPONSE_MASK_KEY]):
                 raise ValueError(f"PPO requires response-aligned {column} from the rollout")
+        from dew.nn.sharding import stored_at
+
         policy_step = replace(step, ema=None if step.ema is None else part(step.ema, "policy"))
-        with component("policy"):
+        with component("policy"), stored_at("policy"):
             pg, aux = self.actor.loss(part(variables, "policy"), batch, policy_step)
         raw_mask = jnp.asarray(batch[RESPONSE_MASK_KEY])
         real = self.real_rows(batch, raw_mask.shape[0])[:, None]
@@ -495,15 +498,21 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         policy = self.actor.apply_effects(part(variables, "policy"), effects)
         return {name: {**variables[name], "policy": tree} for name, tree in policy.items()}
 
+    def _policy_eval(self, fn: Callable, variables: Variables, batch, step: Step):
+        from dew.nn.sharding import stored_at
+
+        with stored_at("policy"):
+            return fn(part(variables, "policy"), batch, replace(step, ema=None))
+
     def validation_loss(self, variables: Variables, batch, step: Step):
         """Score source prompts under the live actor, without rollout targets or the critic."""
-        return self.actor.validation_loss(part(variables, "policy"), batch, replace(step, ema=None))
+        return self._policy_eval(self.actor.validation_loss, variables, batch, step)
 
     def _validation_scores(self, params: Variables, batch, step: Step):
-        return self.actor._validation_scores(part(params, "policy"), batch, replace(step, ema=None))
+        return self._policy_eval(self.actor._validation_scores, params, batch, step)
 
     def evaluate(self, params: Variables, batch, step: Step):
-        return self.actor.evaluate(part(params, "policy"), batch, replace(step, ema=None))
+        return self._policy_eval(self.actor.evaluate, params, batch, step)
 
     @property
     def draws_preview(self) -> bool:

@@ -796,6 +796,41 @@ def test_a_mixers_one_projection_of_its_queries_keys_and_values_takes_its_gate_b
     assert not [names for names, _ in products if one in names], products
 
 
+@pytest.mark.parametrize("lora, bias", [(True, False), (False, False), (False, True)],
+                         ids=["low-rank", "plain", "plain-biased"])
+def test_an_mla_layers_latent_keys_and_values_are_the_join_its_run_names_and_its_gate_rides_it(
+        monkeypatch, lora, bias):
+    """An MLA layer's query (or its low-rank one) and its latent keys and values are the join a run naming
+    its projections joined asks, its gate riding it (`joined.BesideCase.core`): traced for a B300 in bf16,
+    where Rime's grouped GEMM takes no matrices side by side, the run's named join is refused, both its query
+    forms alike (row 21768: a plain query's ran apart unsaid); biased latent keys and values
+    (`attention_bias`) beside a bias-free query are no part of it, and the gate beside the query alone runs
+    apart. Under an FP8 recipe each joins in one product, the biased latent apart."""
+    from dew.nn.kernels import selection
+    from dew.nn.mla import MultiHeadLatentAttention
+    from dew.nn.numerics import LowPrecision, Numerics
+
+    layer = MultiHeadLatentAttention(
+        emb_features=128, num_heads=4, max_seq_len=32, q_lora_rank=128 if lora else None, kv_lora_rank=96,
+        qk_nope_head_dim=32, qk_rope_head_dim=32, v_head_dim=32, output_gate=True, attention_bias=bias,
+        dtype=jnp.bfloat16)
+    x = jnp.zeros((2, 32, 128), jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(0), x))
+    # XLA's attention, which lowers on any host: the joins are the question, not B300's attention.
+    with generation.assumed("sm103"), generation.chosen(attention="xla"), row_joins("qkv"):
+        if bias:
+            assert not side_by_side_products(monkeypatch, layer.apply, params, x)
+        else:
+            with pytest.raises(selection.KernelRefused):
+                jax.eval_shape(layer.apply, params, x)
+    recipe = Numerics(low_precision=LowPrecision(recipe="blockwise_fp8", roles=("mixer",)))
+    with row_joins("qkv"):
+        products = side_by_side_products(monkeypatch, _under_mixer_recipe(recipe, layer.apply), params, x)
+    query = "q_a_proj" if lora else "q_proj"
+    joined = {query, "g_proj", *(("kv_a_proj_with_mqa",) * (not bias))}
+    assert {names for names, _ in products} == {frozenset(joined)}, products
+
+
 def test_extended_side_by_side_guards_qsa_dce_unaligned_width_and_mla_overrides():
     """`joinable_beside` preserves short-sequence QSA DCE, keeps QKV joined when an extra projection has
     unaligned recipe width, and preserves custom `MultiHeadLatentAttention._output` overrides."""

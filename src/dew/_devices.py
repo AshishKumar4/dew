@@ -397,6 +397,15 @@ def compiles_cuda() -> bool:
     return cuda_plugin() and not opens_tpu()
 
 
+def opens_xla_gpu() -> bool:
+    """Whether this process opens XLA's CUDA backend: JAX's CUDA plugin installed, and its live platform
+    selection (`platform_env`) naming none or one of XLA's GPU platforms (`cuda`, `gpu`), not the CPU or
+    Rime's plugin alone. Where NCCL's communicators are made, so where a pool is sized for them and its
+    join measured on CUDA's devices (`dew.communicators.sized_pool`, `needs_of`, `joined`; row 21766)."""
+    named = named_platforms(platform_env().get("JAX_PLATFORMS"))
+    return cuda_plugin() and (not named or bool(named & XLA_GPU_PLATFORMS))
+
+
 def graph_loops() -> None:
     """Have XLA's GPU compiler run a while loop as a CUDA command buffer's node (`WHILE` beside XLA's default
     kinds) wherever it may compile the process's programs (`compiles_cuda`), unless the run named the kinds:

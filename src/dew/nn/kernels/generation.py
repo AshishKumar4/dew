@@ -20,7 +20,7 @@ import inspect
 import itertools
 import logging
 import math
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -364,23 +364,44 @@ def priced_target(named: str | None = None) -> GpuTarget:
     return gpu_target(named)
 
 
-def target_key() -> str:
-    """What a trace here derives its launches for, as a key across processes states it: a GPU's facts, this
-    process's or an assumed one's, by their digest; any other backend by its name."""
+def destination(device=None) -> GpuTarget:
+    """The target a program on `device` derives its launches for: an assumed one where `assumed` holds, else
+    `device`'s own (`device_target`) where one is given, whatever JAX's default backend (a CUDA device under
+    `jax_platforms="cpu,cuda"`), else this process's (`gpu_target`). What its key and flags state (row
+    21769)."""
+    return gpu_target() if device is None or assumption() is not None else device_target(device)
+
+
+def own_device(devices: Iterable):
+    """The first of `devices` (a mesh's, a call's) this process holds, else their first: the device a key
+    every process of a pool shares resolves its target from (`target_key`, `target_flags`), each process its
+    own, whose facts its own driver reports (`runtime_facts`), never one process its device's and the others
+    the table's of a device another holds (row 21791)."""
     import jax
 
-    if assumption() is not None or is_gpu(jax.default_backend()):
-        return gpu_target()._rime_handle.semantic_key()
-    return jax.default_backend()
+    rank, held = jax.process_index(), tuple(devices)
+    return next((device for device in held if device.process_index == rank), held[0])
+
+
+def target_key(device=None) -> str:
+    """What a trace here, or one on `device`, derives its launches for, as a key across processes states it:
+    a GPU's facts (`destination`'s), its own or an assumed one's, by their digest; any other platform by its
+    name (JAX's default backend's where no `device` is given)."""
+    import jax
+
+    platform = jax.default_backend() if device is None else device.platform
+    if assumption() is not None or is_gpu(platform):
+        return destination(device)._rime_handle.semantic_key()
+    return platform
 
 
 def target_flags(target: GpuTarget | None = None, device=None) -> tuple[str, ...]:
-    """The XLA flags deciding what `target`'s programs (this process's, `gpu_target`, where None) on `device`
+    """The XLA flags deciding what `target`'s programs (`device`'s, `destination`, where None) on `device`
     compute (`dew._xla_flags.computation_flags`), XLA's GPU compiler's where it compiles them (no Rime
     plugin's, `dew._cache.rime_build`; XLA's where `device` is None): what a build and its pretrace key, a
     rung, a kept step and a program kept for a restart state, alike on hosts with and without JAX's CUDA
-    plugin and its loop default (rows 21720, 21744)."""
-    target = gpu_target() if target is None else target
+    plugin and its loop default (rows 21720, 21744, 21769)."""
+    target = destination(device) if target is None else target
     xla = capability(target.generation) is not None and (device is None or _cache.rime_build(device) is None)
     return _xla_flags.computation_flags(gpu=xla)
 

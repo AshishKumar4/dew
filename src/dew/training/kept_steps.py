@@ -48,7 +48,7 @@ def name(digest: str, mesh: Mesh, rung: JSON, *, run: str) -> str | None:
     trace may ask others. The memory its devices had left is no part of it, which each process of a run
     finds its own: a start that takes the step checks it against its devices'. None where no statement names
     some of that."""
-    around = restarts.surroundings(mesh.devices.flat[0])
+    around = restarts.surroundings(mesh.devices.flat)
     assignment = [(device.device_kind, device.id) for device in mesh.devices.flat]
     return None if around is None else hashlib.sha256(
         json.dumps([digest, assignment, rung, around, run], sort_keys=True).encode()).hexdigest()

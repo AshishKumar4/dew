@@ -72,6 +72,7 @@ from dew.interop.sources import SourceReference
 from dew.interop.weights import Storage, decodes_products, decoding_storage, for_products
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.nn.backbones.layer_names import scanned_store, stacked_by_stage
+from dew.nn.coded_rows import laid_fp8_shares
 from dew.nn.host_memory import fetched_with_layers
 from dew.nn.inputs import (
     Media,
@@ -1173,106 +1174,6 @@ def _depth_norm(fields: Mapping[str, object], defaulted: Mapping[str, object]) -
     return {**fields, "mtp_final_norm": stated.get("final_norm", True)}
 
 
-_RESIDUAL_READS = "dew.nn.pass_rules:ResidualReads"
-"""A residual-read rule's import path, as a loop's record names it (`Loop.rule`, a union's member)."""
-
-
-def _memory_rule(held: dict[str, JSON]) -> dict[str, JSON] | None:
-    """The fields of the residual-read rule `held` records (`dew.nn.pass_rules.ResidualReads`), by its class
-    record or by its fields alone (every record of one holds its block size, its reads and the previous
-    estimate's weight, which no messaged loop's `CrossPass` holds), where it reads memory lanes
-    (`memory_lanes` past zero); None for any other mapping."""
-    from dew.registry import class_record
-
-    named, inner = class_record(held), held.get("fields")
-    if named is not None:
-        fields = inner if named[0] == _RESIDUAL_READS and isinstance(inner, dict) else None
-    else:
-        fields = held if {"block_size", "read_at", "previous_weight"} <= held.keys() else None
-    if fields is None:
-        return None
-    lanes = fields.get("memory_lanes", 0)
-    return None if isinstance(lanes, bool) or not isinstance(lanes, int) or lanes < 1 else fields
-
-
-def _memory_rule_paths(value: JSON) -> Iterator[tuple[tuple[int | str, ...], dict[str, JSON], bool]]:
-    """Yield `(path, fields, wrapped)` for every residual-read rule of memory lanes in `value`, in order,
-    without allocating intermediate containers. Wrapped class records recurse into their field values rather
-    than re-yielding `fields` as a second bare rule."""
-    stack: list[tuple[tuple[int | str, ...], JSON]] = [((), value)]
-    while stack:
-        path, node = stack.pop()
-        if isinstance(node, list):
-            stack.extend(((*path, index), node[index]) for index in range(len(node) - 1, -1, -1))
-        elif isinstance(node, dict):
-            fields = _memory_rule(node)
-            if fields is not None and fields is not node:
-                yield path, fields, True
-                for key, entry in reversed(list(node.items())):
-                    if key == "fields":
-                        for inner_key, inner_entry in reversed(list(fields.items())):
-                            stack.append(((*path, "fields", inner_key), inner_entry))
-                    else:
-                        stack.append(((*path, key), entry))
-            else:
-                if fields is not None:
-                    yield path, fields, False
-                for key, entry in reversed(list(node.items())):
-                    stack.append(((*path, key), entry))
-
-
-def stated_memory_timing(value: JSON) -> str | None:
-    """The timing the first residual-read rule of memory lanes in `value` (a saved record's JSON, a step's
-    inference declaration) states, None where none states one (a record before row 17554's): what a step
-    this Dew saved says of its memory's timing before its tables' names are read (`Checkpoints.memory_timing`,
-    row 17554's review: a writer resumed and saved under its modern names read as a reader)."""
-    timing = next((fields["memory_timing"] for _, fields, _ in _memory_rule_paths(value)
-                   if "memory_timing" in fields), None)
-    return timing if isinstance(timing, str) else None
-
-
-def record_needs_memory_timing(value: JSON) -> bool:
-    """Whether `value`, a saved record's JSON (a run's, a model's, a loop's, a rule's), holds a residual-read
-    rule of memory lanes stating no `memory_timing` (`dew.nn.pass_rules.ResidualReads`, whose field a record
-    before row 17554's predates): one its checkpoint says the timing of (its memory's tables' names,
-    `dew.nn.pass_rules.legacy_named`), which `with_record_memory_timing` states; the first one found ends the
-    walk."""
-    return any("memory_timing" not in fields for _, fields, _ in _memory_rule_paths(value))
-
-
-def with_record_memory_timing(value: JSON, timing: str) -> JSON:
-    """`value`, a saved record's JSON, with each residual-read rule of memory lanes in it that states no
-    `memory_timing` (`record_needs_memory_timing`) stating `timing` ('reader' or 'writer'), by its class
-    record or by its fields alone; a rule stating one, and anything else, as it is, rebuilding only ancestors
-    of changed rules."""
-    if timing not in ("reader", "writer"):
-        raise ValueError(f"a memory's timing is 'reader' or 'writer', got {timing!r}")
-    targets = {path: wrapped for path, fields, wrapped in _memory_rule_paths(value)
-               if "memory_timing" not in fields}
-    if not targets:
-        return value
-    ancestors = {path[:depth] for path in targets for depth in range(len(path))}
-
-    def rebuild(node: JSON, path: tuple[int | str, ...]) -> JSON:
-        if path in ancestors:
-            if isinstance(node, list):
-                node = [rebuild(entry, child) if (child := (*path, index)) in ancestors or child in targets
-                        else entry for index, entry in enumerate(node)]
-            elif isinstance(node, dict):
-                node = {key: rebuild(entry, child) if (child := (*path, key)) in ancestors or child in targets
-                        else entry for key, entry in node.items()}
-        if (wrapped := targets.get(path)) is None:
-            return node
-        assert isinstance(node, dict)
-        if wrapped:
-            inner = node["fields"]
-            assert isinstance(inner, dict)
-            return {**node, "fields": {**inner, "memory_timing": timing}}
-        return {**node, "memory_timing": timing}
-
-    return rebuild(value, ())
-
-
 _LIGHTNING = "dew.nn.mixers.lightning:LightningAttentionMixer"
 """MiniMax's lightning attention mixer's import path, as a layer kind's mixer record names it (by it or by
 its alias, `dew.registry.mixers`)."""
@@ -1752,7 +1653,9 @@ class _Held:
                  restored: _Restored | None = None) -> None:
         self.model, self.variables, self.split = model, variables, split
         self._placed = {} if placed is None else placed
-        """The device copies placed, by the layout each is laid out in (`_layout`)."""
+        """The device copies placed, by the layout each is laid out in (`_layout`), each FP8 release's matrix
+        split inside its steps laid for its devices (`coded_rows.laid_fp8_shares`), a load's as it restores
+        (`_NativeTextTask._restored`, row 21771)."""
         self.restored = restored
         """How a load placed the device copy apart from the tree it holds on the host, its run's saved
         weights wider than it decodes from (`_NativeTextTask._restored`); None where the device copy is the
@@ -1793,8 +1696,6 @@ class _Held:
         (`_whole`), so a program over either traces one structure: a load's placed from the host weights it
         holds, where it placed them (`restored`), any other from the tree held (`resident`); an FP8 release's
         matrices split inside their steps laid for their devices once (`coded_rows.laid_fp8_shares`)."""
-        from dew.nn.coded_rows import laid_fp8_shares
-
         layout = _layout(self.model, self.variables, split=self.split)
         if layout not in self._placed:
             self._placed[layout] = laid_fp8_shares(
@@ -2011,7 +1912,9 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
         # onto the devices.
         if not _narrowed(run.stored(ema=ema), served, saved):
             values = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=served)
-            placed = _owned(self.model, stored, values, served, stacking(self.model))
+            # The task's own device copy, each FP8 release's matrix laid for its devices once: the one copy
+            # it holds, an export and a checkpoint reading it whole (rows 21771, 21779).
+            placed = laid_fp8_shares(_owned(self.model, stored, values, served, stacking(self.model)))
             return replace(self, variables=placed,
                            _held=_Held(self.model, placed, placed={_layout(self.model, placed): placed}))
         host = _whole(run.variables(ema=ema, param_dtype=saved, on_host=True))
@@ -2020,7 +1923,8 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
         restored = _Restored(saved, served, run.placement(mesh=mesh, layout=layout).projected(thaw), stored)
         read = stacking(self.model)
         return replace(self, variables=host, _held=_Held(
-            self.model, host, placed={read: restored.placed(self.model, host, read)}, restored=restored))
+            self.model, host, placed={read: laid_fp8_shares(restored.placed(self.model, host, read))},
+            restored=restored))
 
     def _task_inputs(self, request: Request, max_new_tokens: int | None, images: Media | None,
                      key: int | jax.Array) -> tuple[ModelInputs, int, jax.Array]:

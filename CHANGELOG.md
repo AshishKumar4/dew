@@ -7,11 +7,22 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- `quantize_for_serving` stores a mixture's experts quantized where its patterns name them, as it stores a
+  Linear's kernel: each expert's matrix by its own columns (tiled along its depth where the spec tiles), each
+  expert's rows multiplying it as a Linear's would, `ExpertMLP`'s banks, routed values' and GPT-OSS's alike.
+  They stayed in float, Qwix's serving provider forming no grouped product; Qwix is pinned to 0.1.8.post13,
+  whose serving provider forms one.
 - A served FP8 release whose devices split a matrix's inputs inside its 128-deep blocks (Qwen3-30B-A3B's
   experts' 768 over four) lies laid for them once as it is placed (`Fp8Bank.laid`), each device's share of
   the codes and its blocks' scales as its launch reads them: every product laid them anew, its whole share of
   the codes copied into zeros a decode step, and a scanned stack's layer copied out first. A checkpoint, a
-  decode of the matrix whole and a reload read it as it lies whole.
+  decode of the matrix whole and a reload read it as it lies whole. It is laid for the devices a server's run
+  splits it over, never over a sequence axis it reads whole, and every device copy a task holds lies laid:
+  a run's load and a source's hold that one copy, a reload lays it as the weights it replaces lie and places
+  one laid alike as it lies, a prefill mesh's copy lies laid for its own devices, and a checkpoint asked for
+  it laid restores it so. A reload checks it by its shapes before any process moves a byte; rows no FP8 rounds
+  read its planes as they lie, their rows laid alike; and a matrix short of a block's scale is refused as it
+  is laid or read whole, never padded with a zero scale.
 - A run's numerics are its one statement of its loss scaling and its parameters' storage:
   `Trainer(dynamic_scale=)` and `Trainer(param_dtype=)` are removed. `Trainer(numerics=Numerics(...))` scales
   the loss where its `loss_scaling` says so (`"dynamic"`, or `"auto"` at a float16 compute), at Flax's
@@ -33,7 +44,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   value: beside a packed layer's one projection, or a query read alone, they join it where a launch or the
   run's recipe takes them, and are each their own call where none does, a run naming its projections joined
   too, which refused a bf16 run on a B300. So do Lightning's and a gated delta net's gates beside their one
-  projection of query, key and value.
+  projection of query, key and value. An MLA layer's plain query and its latent keys and values, where they
+  agree, are the join a run names, as its low-rank query's are, its gate riding it: a run naming its
+  projections joined ran them apart unsaid where no launch took them.
 - A trainer stores every parameter it draws fresh as its numerics state (`dtypes.params`) whatever compute
   its modules establish, a backbone stating its own storage beside a head stating none among them, and reads
   numerics naming their compute by an alias (`'f4'`) as the dtype it names, at a resume too. A resume that

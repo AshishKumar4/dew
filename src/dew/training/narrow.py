@@ -127,11 +127,20 @@ class HandedCopies(NamedTuple):
     """A looped block's matrices a window holds a whole copy of on each device of `axes` (the step's gathered
     axes of more than one device, `sharding.stacked_axes`, in `mesh`'s order) by their `paths` under `params`
     (`loop_gathering.summed_reads`'): made once a window (`forward_copies`), their gradients each device's
-    partial sum until its commit reduces them (`dew.training.transaction.folded_partials`)."""
+    partial sum until its commit reduces them (`dew.training.transaction.folded_partials`). `per_path` records
+    subsets of `axes` for leaves whose exchange-owned axes stay split in place."""
 
     paths: tuple[tuple[str, ...], ...]
     axes: tuple[str, ...]
     mesh: jax.sharding.Mesh
+    per_path: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()
+
+    def axes_for(self, path: tuple[str, ...]) -> tuple[str, ...]:
+        """Stacking axes for `path` (`self.axes` unless `per_path` narrows it)."""
+        for entry_path, entry_axes in self.per_path:
+            if entry_path == path:
+                return entry_axes
+        return self.axes
 
     def apart(self, whole: frozenset[tuple[str, ...]]) -> Self | None:
         """The copies but those of `whole`, matrices no handed copy can serve: those the loss reads beside
@@ -140,7 +149,8 @@ class HandedCopies(NamedTuple):
         stored value a stack would be: the gathered region reads them whole, as it reads every matrix
         where none is handed. None where none is left."""
         paths = tuple(path for path in self.paths if path not in whole)
-        return self._replace(paths=paths) if paths else None
+        per_path = tuple((path, entry) for path, entry in self.per_path if path not in whole)
+        return self._replace(paths=paths, per_path=per_path) if paths else None
 
 
 def dict_keys(path) -> tuple[str, ...]:
@@ -178,67 +188,96 @@ def stored_root(variables: Variables, within: Variables) -> tuple[str, ...] | No
     return roots[0] if len(roots) == 1 else None
 
 
+def _lead_axes(sharding, mesh: jax.sharding.Mesh, lead_size: int) -> tuple[str, ...] | None:
+    """Leading stacking axes carried by `sharding` on `mesh` when its product matches `lead_size`."""
+    from dew.mesh import mesh_axes
+
+    if not isinstance(sharding, jax.sharding.NamedSharding) or sharding.mesh != mesh:
+        return None
+    parts = spec_partitions(sharding.spec)
+    if not parts or parts[0] is None:
+        return None
+    cand = mesh_axes(parts[0])
+    return cand if math.prod(mesh.shape[a] for a in cand) == lead_size else None
+
+
 def handed_shardings(mesh: jax.sharding.Mesh, handed: Variables | None, param_shardings: Variables,
                      rules) -> tuple[Variables | None, tuple[str, ...]]:
-    """Placements for `compute[GATHERED_COPY]` and its exact stacking axes, retaining every non-stacked
-    parameter axis (such as `tensor`) and respecting active token axes (row 17651)."""
-    from dew.mesh import FSDP_AXIS, mesh_axes
+    """Placements for `compute[GATHERED_COPY]` and its stacking axes, retaining non-stacked parameter axes
+    (row 17651) and honoring per-leaf non-exchange stacking subsets."""
+    from dew.mesh import FSDP_AXIS
     from dew.nn.backbones.loop_gathering import gathered_axes, stream_axes
     from dew.nn.sharding import handed_spec, stacked_axes
 
-    axes = stacked_axes(mesh, gathered_axes(stream_axes(rules)))
-    if handed is not None:
-        first_leaf = next(iter(jax.tree.leaves(handed)), None)
-        if first_leaf is not None:
-            existing = getattr(first_leaf, "sharding", None)
-            if isinstance(existing, jax.sharding.NamedSharding) and existing.mesh == mesh:
-                parts = spec_partitions(existing.spec)
-                if parts and parts[0] is not None:
-                    cand = mesh_axes(parts[0])
-                    if math.prod(mesh.shape[a] for a in cand) == first_leaf.shape[0]:
-                        axes = cand
-            if math.prod(mesh.shape[a] for a in axes) != first_leaf.shape[0]:
-                fsdp = stacked_axes(mesh, (FSDP_AXIS,))
-                if math.prod(mesh.shape[a] for a in fsdp) == first_leaf.shape[0]:
-                    axes = fsdp
-        by_path = {dict_keys(path): sh for path, sh in jax.tree_util.tree_leaves_with_path(param_shardings)}
-        copies = jax.tree_util.tree_map_with_path(
-            lambda path, leaf: jax.sharding.NamedSharding(
-                mesh,
-                handed_spec(by_path[dict_keys(path)].spec, leaf.ndim - 1, axes)
-                if dict_keys(path) in by_path else jax.sharding.PartitionSpec(axes),
-                memory_kind=(by_path[dict_keys(path)].memory_kind if dict_keys(path) in by_path else None),
-            ),
-            handed,
+    default_axes = stacked_axes(mesh, gathered_axes(stream_axes(rules)))
+    if handed is None:
+        return None, default_axes
+    fsdp = stacked_axes(mesh, (FSDP_AXIS,))
+    leaves = jax.tree.leaves(handed)
+    found_axes: set[str] = set()
+    for leaf in leaves:
+        if (cand := _lead_axes(getattr(leaf, "sharding", None), mesh, leaf.shape[0])) is not None:
+            found_axes.update(cand)
+    axes = tuple(a for a in mesh.axis_names if a in found_axes) if found_axes else default_axes
+    if (not found_axes and leaves and math.prod(mesh.shape[a] for a in axes) != leaves[0].shape[0]
+            and math.prod(mesh.shape[a] for a in fsdp) == leaves[0].shape[0]):
+        axes = fsdp
+    by_path = {dict_keys(path): sh for path, sh in jax.tree_util.tree_leaves_with_path(param_shardings)}
+
+    def leaf_sharding(path, leaf):
+        leaf_axes = _lead_axes(getattr(leaf, "sharding", None), mesh, leaf.shape[0])
+        if leaf_axes is None:
+            leaf_axes = (axes if math.prod(mesh.shape[a] for a in axes) == leaf.shape[0]
+                         else fsdp if math.prod(mesh.shape[a] for a in fsdp) == leaf.shape[0] else axes)
+        key = dict_keys(path)
+        return jax.sharding.NamedSharding(
+            mesh,
+            handed_spec(by_path[key].spec, leaf.ndim - 1, leaf_axes)
+            if key in by_path else jax.sharding.PartitionSpec(leaf_axes),
+            memory_kind=(by_path[key].memory_kind if key in by_path else None),
         )
-        return copies, axes
-    return None, axes
+
+    return jax.tree_util.tree_map_with_path(leaf_sharding, handed), axes
 
 
 def handed_gradient_shardings(mesh: jax.sharding.Mesh, param_shardings, gradient, params,
-                              axes: tuple[str, ...]):
-    """Placements for accumulated gradients, stacking handed-copy partials over `axes` while retaining every
-    non-stacked parameter axis (row 17651)."""
+                              axes: tuple[str, ...], *, copies: Variables | None = None):
+    """Placements for accumulated gradients, stacking handed-copy partials over each leaf's stacking axes
+    while retaining every non-stacked parameter axis (row 17651)."""
     from dew.nn.sharding import handed_spec
 
     if gradient is None:
         return None
-    return jax.tree.map(
-        lambda spec, held, param: (
-            jax.sharding.NamedSharding(mesh, handed_spec(spec.spec, param.ndim, axes),
-                                       memory_kind=spec.memory_kind)
-            if held.ndim == param.ndim + 1 else spec),
-        param_shardings, gradient, params,
-    )
+    copy_specs = ({dict_keys(path): sh for path, sh in jax.tree_util.tree_leaves_with_path(copies)}
+                  if copies is not None else {})
+
+    def placed(path, spec, held, param):
+        if held.ndim != param.ndim + 1:
+            return spec
+        key = dict_keys(path)
+        leaf_axes = (_lead_axes(copy_specs.get(key), mesh, held.shape[0])
+                     or _lead_axes(getattr(held, "sharding", None), mesh, held.shape[0])
+                     or axes)
+        return jax.sharding.NamedSharding(mesh, handed_spec(spec.spec, param.ndim, leaf_axes),
+                                          memory_kind=spec.memory_kind)
+
+    return jax.tree_util.tree_map_with_path(placed, param_shardings, gradient, params)
 
 
-def _handed_over(paths: tuple[tuple[str, ...], ...], spec: jax.sharding.PartitionSpec,
+def _handed_over(entries: list[tuple[tuple[str, ...], jax.sharding.PartitionSpec]],
                  mesh: jax.sharding.Mesh) -> HandedCopies:
-    """`paths`' copies stacked as a stack placed by `spec` on `mesh` lies, over its leading dimension's
-    axes."""
-    parts = spec_partitions(spec)
-    lead = parts[0] if parts else None
-    return HandedCopies(paths, (lead,) if isinstance(lead, str) else tuple(lead or ()), mesh)
+    """`HandedCopies` from `(path, spec)` entries, recording per-leaf stacking subsets in `per_path`."""
+    leads: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    seen: set[str] = set()
+    for path, spec in entries:
+        parts = spec_partitions(spec)
+        lead = parts[0] if parts else None
+        leaf_axes = (lead,) if isinstance(lead, str) else tuple(lead or ())
+        leads.append((path, leaf_axes))
+        seen.update(leaf_axes)
+    axes = tuple(a for a in mesh.axis_names if a in seen)
+    per_path = tuple((path, leaf_axes) for path, leaf_axes in leads if leaf_axes != axes)
+    return HandedCopies(tuple(path for path, _ in leads), axes, mesh, per_path)
 
 
 def stacked_in(gradient: Variables | None, params: Variables) -> HandedCopies | None:
@@ -253,8 +292,7 @@ def stacked_in(gradient: Variables | None, params: Variables) -> HandedCopies | 
         if held.ndim == matrix.ndim + 1]
     if not stacked:
         return None
-    sharding = stacked[0][1].sharding
-    return _handed_over(tuple(path for path, _ in stacked), sharding.spec, sharding.mesh)
+    return _handed_over([(path, held.sharding.spec) for path, held in stacked], stacked[0][1].sharding.mesh)
 
 
 def handed_in(placement: Variables | None) -> HandedCopies | None:
@@ -266,7 +304,7 @@ def handed_in(placement: Variables | None) -> HandedCopies | None:
     leaves = jax.tree_util.tree_leaves_with_path(held)
     if not leaves:
         return None
-    return _handed_over(tuple(dict_keys(path) for path, _ in leaves), leaves[0][1].spec, leaves[0][1].mesh)
+    return _handed_over([(dict_keys(path), sh.spec) for path, sh in leaves], leaves[0][1].mesh)
 
 
 def forward_copies(variables: Variables, copies: dict[tuple[str, ...], jnp.dtype],
@@ -286,7 +324,8 @@ def forward_copies(variables: Variables, copies: dict[tuple[str, ...], jnp.dtype
         return narrow
     cast = {path: dtype for path, dtype in copies.items() if path in paths}
     params = merge(variables["params"], narrowed(variables, cast)["params"]) if cast else variables["params"]
-    block = handed_copies(params, handed.axes, handed.mesh, lambda path, _: path in paths, scope=("params",))
+    block = handed_copies(params, handed.axes, handed.mesh, lambda path, _: path in paths, scope=("params",),
+                          per_path=handed.axes_for if handed.per_path else None)
     return {**narrow, GATHERED_COPY: block}
 
 

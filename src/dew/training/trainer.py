@@ -744,7 +744,7 @@ class Trainer(Generic[Loss, Effects]):
             return jax.tree.map(lambda s: prefix_whole(s, keep_memory=False), layout)
         pending = dataclasses.replace(pending,
             gradient=handed_gradient_shardings(mesh, placed.variables["params"], accumulation.gradient,
-                                               state.variables["params"], axes),
+                                               state.variables["params"], axes, copies=copies),
             batches=buffered_shardings(accumulation.batches, batches=True),
             variables=buffered_shardings(accumulation.variables, batches=False))
         if pending.started is not None and accumulation.started is not None and accumulation.started.mutable:
