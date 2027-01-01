@@ -282,11 +282,11 @@ def units(path: str) -> dict[str, bytes] | bytes:
     holds too the modules its `from` imports load beside the one named (`submodules`), which its text alone
     does not say."""
     text, held = of_file(path)
-    return text if held.units is None else _loading(os.path.abspath(path), text)
+    return text if held.units is None else finished(os.path.abspath(path), text)
 
 
 @functools.lru_cache(maxsize=8192)
-def _loading(path: str, text: bytes) -> dict[str, bytes]:
+def finished(path: str, text: bytes) -> dict[str, bytes]:
     """Module `path`'s units (`digested`), its top level (`followed.TOP`) and every binding at once
     (`followed.BOUND`) with the submodules its `from` imports load (`submodule`), read once a text and a
     place."""

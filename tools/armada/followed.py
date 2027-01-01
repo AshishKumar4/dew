@@ -1205,6 +1205,13 @@ def visited(lines: list[list[str]]) -> list[str]:
     return [name for name, item in lines if item == VISIT and name != SHARED]
 
 
+def _mirrored(item: str, mirrored: Collection[str]) -> bool:
+    """Whether `item`, a unit `SHARED` ran, is one of `mirrored` (`recorded`): the unit, its module, or, a name its
+    module binds (`BIND`), where its module's top level is."""
+    module, _, unit = item.partition(CODE)
+    return item in mirrored or module in mirrored or (unit.startswith(BIND) and f"{module}{CODE}{TOP}" in mirrored)
+
+
 def recorded(path: Path, owners: Mapping[str, Sequence[str]],
              mirrored: Collection[str] = ()) -> dict[str, dict]:
     """Each test file's record in the log at `path` and its children's (followed.py's `gathered`): the files
@@ -1217,8 +1224,7 @@ def recorded(path: Path, owners: Mapping[str, Sequence[str]],
     split file's collection, re-keyed 109,000 seconds of rows a train though the group's members, which the
     key holds, stood). A file's own run of the harness's code (a test of it) is its input whole."""
     lines = [[name, item] for name, item in log_events(path)
-             if name != SHARED or CODE not in item
-             or (item not in mirrored and item.partition(CODE)[0] not in mirrored)]
+             if name != SHARED or CODE not in item or not _mirrored(item, mirrored)]
     # A row run past a recycle (recycle.py) is several processes', one after another, each with its own end.
     roots = [int(item[len(ROOT):]) for _, item in lines if item.startswith(ROOT)]
     closed = lines.count([SHARED, CLOSED]) == max(len(roots), 1)
