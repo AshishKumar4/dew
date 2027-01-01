@@ -599,6 +599,10 @@ def sized_pool(*, measure: Callable[[], Needs | None] = needs_of,
     if needs is None and processes == 1:
         return None
     memory = memories()
+    # A host whose driver answers no GPU's memory (`gpu_memory` None for each) sizes no pool, whatever its
+    # communicators need: its share is read of its GPUs' free bytes (row 21825).
+    if not memory:
+        return None
     if needs is None:
         if len(memory) != 1:
             return None

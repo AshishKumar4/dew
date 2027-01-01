@@ -104,7 +104,7 @@ def packaged(step: jax.stages.Compiled, companions: Mapping[str, jax.stages.Comp
         whole.program, whole.executable, flops=None, argument_bytes=memory.argument,
         output_bytes=memory.output, alias_bytes=memory.alias, temp_bytes=memory.temp,
         code_bytes=memory.generated_code, live_bytes=memory.live, links=dict(links),
-        target=generation.device_target(devices[0]), plan=plan, built=built,
+        target=generation.device_target(generation.own_device(devices)), plan=plan, built=built,
         refusals=refusals.refused_launches(), sampled=beside.get("sampled"),
         prepare=beside.get("prepare"), commit=beside.get("commit"), pretrace_key=key,
         copies=tuple(sorted((tuple(path), jax.numpy.dtype(dtype).name) for path, dtype in copies.items())))
