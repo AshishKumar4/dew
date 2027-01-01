@@ -709,14 +709,7 @@ def logical_spec(axes: LogicalAxes, shape: tuple[int, ...], *,
     """
     rules = axis_rules() if rules is None else rules
     mesh = jax.sharding.get_abstract_mesh() if mesh is None else mesh
-    # A run kept whole places no operand over the sequence axis (an attention map's queries, keys and
-    # values among them), as its attention exchanges no sequence (row 17061).
     whole = _cache.WHOLE.value
-
-    def splitting(assignment: MeshAxes) -> tuple[str, ...]:
-        return tuple(axis for axis in mesh_axes(assignment)
-                     if axis not in mesh.manual_axes and mesh.shape.get(axis, 1) > 1
-                     and not (whole and axis == SEQUENCE_AXIS))
 
     # A rule of None keeps its name whole and stands; one whose axes all
     # split nothing is dropped. `stored` names those whose first rule left
@@ -724,7 +717,7 @@ def logical_spec(axes: LogicalAxes, shape: tuple[int, ...], *,
     left: list[tuple[str, MeshAxes]] = []
     stored: set[str] = set()
     for name, assignment in rules:
-        used = splitting(assignment)
+        used = splitting_axes(assignment, mesh, whole=whole)
         if assignment is not None and not used:
             continue
         if all(name != kept for kept, _ in left) and mesh_axes(assignment) == (FSDP_AXIS,):
@@ -749,6 +742,18 @@ def logical_spec(axes: LogicalAxes, shape: tuple[int, ...], *,
     while entries and entries[-1] is None:
         entries.pop()
     return jax.sharding.PartitionSpec(*entries)
+
+
+def splitting_axes(assignment: MeshAxes, mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh, *,
+                   whole: bool) -> tuple[str, ...]:
+    """The axes of `assignment` that split a dimension on `mesh`: none manual (a `shard_map`'s in context),
+    each of more than one device, and in a run kept `whole` (`dew.nn.sharding.whole`) not the sequence axis,
+    as its attention exchanges no sequence and no operand of it is placed over that axis (row 17061): the
+    rule table's reading of an assignment (`logical_spec`), and a served FP8 bank's of where its depth lies
+    (`dew.nn.coded_rows.laid_fp8_shares`, row 21772)."""
+    return tuple(axis for axis in mesh_axes(assignment)
+                 if axis not in mesh.manual_axes and mesh.shape.get(axis, 1) > 1
+                 and not (whole and axis == SEQUENCE_AXIS))
 
 
 def row_axes(batch: int, *, mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None
