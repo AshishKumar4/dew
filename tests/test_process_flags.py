@@ -366,3 +366,50 @@ def test_a_pool_is_sized_for_nccl_where_its_process_opens_xla_cuda_alone(platfor
         py_paths.append(str(tmp_path))
     env = {**os.environ, "JAX_PLATFORMS": platforms, "PYTHONPATH": os.pathsep.join(py_paths)}
     assert _printed(SIZED, env) is sized
+
+
+
+JOINED = """
+import json, os
+from dew import _coordination, communicators
+needs = communicators.Needs({}, {}, {}, {}, {}, 0.)
+communicators.hold(communicators.Sizing(needs, 0.95, 0.9, {}, {}))
+met = []
+with _coordination.round_through(lambda phase, word: [word, os.environ["DEW_TEST_PEER"] or word]):
+    communicators.joined(lambda: met.append("barrier"))
+print(json.dumps(met))
+"""
+
+
+@pytest.mark.parametrize(("platforms", "peer", "met"), [
+    ("cpu", "cpu", ["barrier"]), ("cpu", "cuda", []), (None, None, ["barrier"])])
+def test_a_sized_process_meets_its_pool_on_the_backend_every_process_names(platforms, peer, met, tmp_path):
+    """A pool's join route is agreed before any process enters a collective (`communicators.joined`), each
+    process naming a backend it opened: a process holding a sizing, selecting the CPU, meets a peer (its word
+    stated) naming the CPU at the CPU's barrier, and one that opened XLA's CUDA client, no backend common to
+    them, by the agreement's round alone, entering no CUDA collective and no barrier on its own backend the
+    peer would never meet; a pool of processes whose CUDA plugin found no GPU to open (no platform selected;
+    its peer this process's like) at the CPU's barrier, never CUDA's collective (row 21790)."""
+    from dew._devices import cuda_plugin
+
+    py_paths = [str(ROOT / "src")]
+    if not cuda_plugin():
+        stub = tmp_path / "jax_plugins" / "xla_cuda12"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text("")
+        py_paths.append(str(tmp_path))
+    env = {name: value for name, value in os.environ.items() if name != "JAX_PLATFORMS"}
+    env |= {"PYTHONPATH": os.pathsep.join(py_paths),
+            "DEW_TEST_PEER": "" if peer is None else f"= {json.dumps(peer)}",
+            **({} if platforms is None else {"JAX_PLATFORMS": platforms})}
+    assert _printed(JOINED, env) == met
+
+def test_a_shared_keys_target_is_read_of_this_processs_own_device():
+    """A key every process of a pool shares (a restart's, a kept step's, a rung's) resolves its target from
+    the device this process holds among a mesh's (`generation.own_device`), whichever is first: over two
+    hosts' compile-only H100s laid the second host's first, this process's (row 21791)."""
+    from dew.nn.kernels import generation
+
+    first, second = generation.compile_only_gpus("sm90", 2, hosts=2)
+    assert (first.process_index, second.process_index) == (0, 1)
+    assert generation.own_device((second, first)) is first

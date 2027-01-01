@@ -368,11 +368,12 @@ def _context() -> list:
             placement, [(variable.name, held) for variable, held in variables], rest]
 
 
-def surroundings(device) -> str | None:
+def surroundings(devices: Iterable) -> str | None:
     """What a trace here reads past what its caller states, as every process states it: its thread's
-    (`_context`), Dew's whole package, the releases it runs on, and the target its programs on `device`
-    derive for and the XLA flags deciding what they compute (`generation.target_key`, `target_flags`; rows
-    21744, 21769); None where no statement names some of it."""
+    (`_context`), Dew's whole package, the releases it runs on, and the target its programs on `devices`
+    derive for and the XLA flags deciding what they compute, read of this process's own of them
+    (`generation.own_device`, `target_key`, `target_flags`; rows 21744, 21769, 21791); None where no
+    statement names some of it."""
     if (releases := _releases()) is None:
         return None
     try:
@@ -380,8 +381,9 @@ def surroundings(device) -> str | None:
     except Unestablished as unstated:
         _log.info("what is traced here is traced again by each process: %s", str(unstated))
         return None
-    return _digest(held, _code.whole_digest(), releases, generation.target_key(device),
-                   " ".join(generation.target_flags(device=device)))
+    own = generation.own_device(devices)
+    return _digest(held, _code.whole_digest(), releases, generation.target_key(own),
+                   " ".join(generation.target_flags(device=own)))
 
 
 _ARGUMENTS: dict[tuple[int, bool], tuple[weakref.ref, _records.JSON]] = {}
@@ -433,6 +435,8 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
     around = mesh_lib.get_concrete_mesh()
     unplaced = not devices and not around.empty and around.is_multi_process
     first = devices[0] if devices else get_default_device()
+    # The device the key's target is this process's own of them, as each process's key reads its own.
+    own = generation.own_device(devices or [first])
     processes = tuple(sorted({device.process_index for device in devices or [first]}))
     alone = len(processes) == 1
     alike: list[_records.JSON] = [program.called, *processes, *sorted({device.id for device in devices}), [
@@ -455,8 +459,8 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
         return restart
     return dataclasses.replace(
         restart, kept=None if measured or generation.assumption() is not None else kept_here(),
-        key=_digest(call, _code.whole_digest(), releases, generation.target_key(first),
-                    " ".join(generation.target_flags(device=first))))
+        key=_digest(call, _code.whole_digest(), releases, generation.target_key(own),
+                    " ".join(generation.target_flags(device=own))))
 
 
 def _exported_on(device) -> str:
