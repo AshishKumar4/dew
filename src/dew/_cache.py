@@ -712,26 +712,37 @@ program and its kernels' names hold; counted in a price's context, a tuned cold
 start kept every body under names its warm restart never read (a B300 step walking
 its 450 bodies again before each compile-cache hit)."""
 
+class IdentityCache[K, V]:
+    """Weak identity-keyed cache mapping live objects `K` to values `V` outside `__dict__` without invoking
+    `K.__hash__`, evicting entries automatically when `K` is garbage-collected."""
+
+    def __init__(self) -> None:
+        self._entries: dict[int, tuple[weakref.ref[K], V]] = {}
+
+    def _evict(self, key: int, ref: weakref.ref[K]) -> None:
+        if (held := self._entries.get(key)) is not None and held[0] is ref:
+            self._entries.pop(key, None)
+
+    def get_or_set(self, owner: K, compute: Callable[[], V]) -> V:
+        key = id(owner)
+        held = self._entries.get(key)
+        if held is not None and held[0]() is owner:
+            return held[1]
+        value = compute()
+        self._entries[key] = (weakref.ref(owner, lambda dead, k=key: self._evict(k, dead)), value)
+        return value
+
+
 def cached_hash[T](cls: type[T]) -> type[T]:
     """Cache `__hash__` on an immutable frozen dataclass outside `__dict__` so `vars()`, `__getstate__()`,
     `dataclasses.fields()`, and canonical rung/program digests see only declared fields."""
     orig_hash = cls.__hash__
     if orig_hash is None:
         raise TypeError(f"{cls.__qualname__} is unhashable")
-    cache: dict[int, tuple[weakref.ref[T], int]] = {}
-
-    def _evict(key: int, ref: weakref.ref[T]) -> None:
-        if (held := cache.get(key)) is not None and held[0] is ref:
-            cache.pop(key, None)
+    cache: IdentityCache[T, int] = IdentityCache()
 
     def hashed(self: T) -> int:
-        key = id(self)
-        held = cache.get(key)
-        if held is not None and held[0]() is self:
-            return held[1]
-        value = orig_hash(self)
-        cache[key] = (weakref.ref(self, lambda dead, k=key: _evict(k, dead)), value)
-        return value
+        return cache.get_or_set(self, lambda: orig_hash(self))
 
     dunder = "__hash__"
     setattr(cls, dunder, hashed)

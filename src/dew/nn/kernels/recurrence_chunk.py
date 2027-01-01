@@ -933,7 +933,8 @@ def _delta_launches(query, key, value, g, beta, state, starts, reads, firsts, lo
     operands = (query, key, value, g, beta, state, reads, entries, own)
     if not training:
         return ruled(*operands)
-    return jax.vjp(ruled, *operands)[1](ruled(*operands))
+    out, pull = jax.vjp(ruled, *operands)
+    return out, pull(out)
 
 
 def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tuple[int, int],
@@ -1218,10 +1219,15 @@ def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chun
     batch, _, heads, columns = value.shape
     width = key.shape[-1]
     wide = at_least_fp32(value.dtype)
+    shards = jax.lax.axis_size(axis)
     shard = jax.lax.axis_index(axis)
     begins = (jnp.zeros((batch,), bool) if starts is None else jnp.asarray(starts[:, 0], bool)) & (shard > 0)
     zero = rows_like(jnp.zeros((batch, heads, width, columns), wide), value)
     _, write = rule(query, key, value, g, beta, zero, starts=starts)
+    if shards == 2 and state is None:
+        # Two shards with zero initial state: E_0 = 0 and E_1 = F_0 @ 0 + Z_0 = Z_0 (no transfer F).
+        memory = jax.lax.ppermute(write.astype(wide), axis, [(0, 1)])
+        return jnp.where(begins[:, None, None, None], 0.0, memory)
     span = algebra.Span(transferred(query, key, value, g, beta, starts, chunk_size=chunk_size),
                         write.astype(wide))
     memory = algebra.entering(span, axis, None if state is None else state.astype(wide))

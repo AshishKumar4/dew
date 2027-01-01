@@ -2093,10 +2093,12 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
     barrier for both, each gradient formed where `placed` places its parameter (the kernel where the layout
     places it, `shard_placement`), so the partitioner reduce-scatters it there as a map's gather's
     transpose does (`on_shards`), never summing it whole on every device first (row 15877)."""
+    extra = tuple(kwargs.items())
+
     def portable(lhs, parameters):
         rhs, *bias = parameters
         out = xla(lhs, rhs, dimension_numbers, precision=precision,
-                  preferred_element_type=preferred_element_type, **kwargs)
+                  preferred_element_type=preferred_element_type, **dict(extra))
         return marked(Protected(), biased_value)(out, *bias) if bias else out
 
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),

@@ -117,6 +117,78 @@ def test_streams_over_a_range_spanning_the_stack_compute_the_whole_stacks(name):
     assert_as_exact(jax.jit(over_the_range), dew_path(over_the_stack(whole)), _drawn(loaded),
                     f"{name} over a spanning range", seeds=SPANNING_SEEDS,
                     truth_fn=over_the_stack(whole.clone(dtype=jnp.float64)))
+    if name == "qwen4-exp-tiny":
+        _check_deferred_write_observations_and_mixed_scan(loaded)
+
+
+def _check_deferred_write_observations_and_mixed_scan(loaded: Pretrained):
+    """Observed/intercepted `DecoderBlock` boundaries materialize `DeferredWrite` instead of leaking
+    pre-FFN streams, and mixed-storage (bf16 embeddings + fp32 `dtype=None` layers) scanned runs keep
+    uniform carry dtypes matching the plain stack bit for bit."""
+    from dew.nn import inspection
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.base import Step
+    from dew.objectives.lm.objective import LMObjective
+
+    whole = loaded.model
+    text = jnp.asarray(np.random.default_rng(7).integers(0, whole.vocab_size, (2, 17)), jnp.int32)
+    step = Step(jnp.asarray(0), jax.random.key(0), None)
+    objective = LMObjective(whole, 16)
+    _, (layer1, last) = jax.jit(
+        lambda v: objective.final_states(v, {"text": text}, step, layers=(1, -1)))(loaded.variables)
+    expected_shape = (2, 16, whole.hyper_connections.hc_mult, whole.emb_features)
+    assert isinstance(layer1, jax.Array) and layer1.shape == expected_shape, type(layer1)
+    assert isinstance(last, jax.Array) and last.shape == expected_shape, type(last)
+    with inspection.watching(("DecoderBlock",)):
+        _, watched = jax.jit(
+            lambda v: whole.apply(v, text[:, :-1], mutable=[inspection.INSPECTED]))(loaded.variables)
+    seen = watched[inspection.INSPECTED]["layers_1"][inspection.SOWN]
+    expected_stats = jax.jit(inspection.statistics)(layer1)
+    for field in expected_stats:
+        np.testing.assert_array_equal(np.asarray(seen[field]), np.asarray(expected_stats[field]),
+                                      err_msg=f"layers_1 watched {field}")
+
+    mixed = CausalTransformer(
+        vocab_size=64, emb_features=32, num_layers=4, num_heads=2, mlp_features=64, max_seq_len=32,
+        dtype=None, pre_norms=False,
+        hyper_connections=HyperConnections(head="gated", hc_mult=4, hc_lowrank=8))
+    truth_model = mixed.clone(dtype=jnp.float64)
+    init_mixed = jax.jit(mixed.init)
+
+    def draw_mixed(seed: int):
+        ids = np.random.default_rng(seed + 11).integers(0, 64, (2, 16)).astype(np.int32)
+        raw = nn.unbox(init_mixed(jax.random.key(seed + 3), ids))
+        params = dict(raw["params"])
+        params["embed_tokens"] = {**params["embed_tokens"],
+                                  "embedding": params["embed_tokens"]["embedding"].astype(jnp.bfloat16)}
+        return {**raw, "params": params}, ids
+
+    def mixed_step(model, scan_mode: str, *, widen: bool = False):
+        def run(variables, ids):
+            used = jax.tree.map(lambda leaf: leaf.astype(jnp.float64), variables) if widen else variables
+
+            def loss(p):
+                logits = model.apply({**used, "params": p}, ids, train=True)
+                assert isinstance(logits, jax.Array)
+                return jnp.mean(jnp.sin(logits.astype(jnp.float64 if widen else jnp.float32)))
+
+            with generation.chosen(layer_scan=scan_mode):
+                return jax.value_and_grad(loss)(used["params"])
+
+        return jax.jit(run)
+
+    assert_as_exact(
+        mixed_step(mixed, "scanned"), dew_path(mixed_step(mixed, "plain")), draw_mixed,
+        "mixed-storage scanned gated streams", seeds=SPANNING_SEEDS,
+        truth_fn=mixed_step(truth_model, "plain", widen=True))
+    mixed_vars, _ = draw_mixed(0)
+    tiny_ids = jnp.asarray(np.random.default_rng(11).integers(0, 64, (2, 17)), jnp.int32)
+    mixed_obj = LMObjective(mixed, 16)
+    with generation.chosen(layer_scan="scanned"):
+        _, (scan_l1, scan_last) = jax.jit(
+            lambda v: mixed_obj.final_states(v, {"text": tiny_ids}, step, layers=(1, -1)))(mixed_vars)
+    assert isinstance(scan_l1, jax.Array) and scan_l1.shape == (2, 16, 4, 32), type(scan_l1)
+    assert isinstance(scan_last, jax.Array) and scan_last.shape == (2, 16, 4, 32), type(scan_last)
 
 
 class _Launch(NamedTuple):
@@ -249,6 +321,77 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
         # The weight pullback reduces over tokens.
         assert any(each.inputs[1] == joint and (1, 8192, 260) in each.outputs and takes_streams(each, 0)
                    for each in launches), launches
+        # `d_normed_down + d_normed_gated` folds into `down_inject_proj` backward's GEMM epilogue.
+        from dew.telemetry import hlo
+
+        mod = hlo.walked_module(compiled)
+        assert mod is not None
+        wide_adds = [
+            ins.name for ins in hlo.instructions(mod)
+            if ins.entry and ins.opcode == "fusion"
+            and tuple(ins.proto.shape.dimensions) == streams_shape
+            and "add_any" in (ins.proto.metadata.op_name or "")
+        ]
+        assert not wide_adds, wide_adds
+        if mode == "training":
+            _check_plain_seam_and_deferred_write_on_sm103(site, variables, streams, mesh, whole, split, rows)
+
+
+def _check_plain_seam_and_deferred_write_on_sm103(site, variables, streams, mesh, whole, split, rows):
+    """Plain (`branch=None`) `GatedResidual` seams fuse `d_stream` inside `rime.row_norm_bwd`, and
+    adjacent gated decoder layers defer FFN writes into the next layer's `RMSNorm.seam` (`DeferredWrite`)."""
+    from kernel_compile import compiling_for
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.sharding import placing
+    from dew.telemetry import hlo
+
+    def plain_step(params, x):
+        values, pull = jax.vjp(lambda p, s: site.apply(p, s, None), params, x)
+        return values, pull(jax.tree.map(jnp.ones_like, values))
+
+    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)), compiling_for("sm103", mesh),
+          generation.chosen(rms_norm="rime", gated_read="rime", grouped_matmul="rime")):
+        plain_compiled = jax.jit(plain_step).lower(variables, streams).compile()
+    plain_mod = hlo.walked_module(plain_compiled)
+    assert plain_mod is not None
+    plain_adds = [
+        ins.name for ins in hlo.instructions(plain_mod)
+        if ins.entry and ins.opcode == "fusion"
+        and tuple(ins.proto.shape.dimensions) in ((rows, 8192), (1, rows, 4, 2048))
+        and "add_any" in (ins.proto.metadata.op_name or "")
+    ]
+    assert not plain_adds, plain_adds
+    loaded = _loaded("qwen4-exp-tiny")
+    gated_model = loaded.model.clone(dtype=jnp.bfloat16)
+    tiny_ids = jax.ShapeDtypeStruct((1, 16), jnp.int32, sharding=split)
+    tiny_vars = jax.tree.map(lambda leaf: leaf.update(sharding=whole),
+                             nn.unbox(jax.eval_shape(gated_model.init, jax.random.key(0), tiny_ids)))
+
+    def gated_mean_loss(v, tok):
+        out = gated_model.apply(v, tok, train=True)
+        assert isinstance(out, jax.Array) and out.ndim == 3
+        return jnp.mean(jnp.sin(out.astype(jnp.float32)))
+
+    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)), compiling_for("sm103", mesh),
+          generation.chosen(rms_norm="rime", gated_read="rime", grouped_matmul="rime")):
+        stack_exe = jax.jit(
+            jax.value_and_grad(gated_mean_loss, allow_int=True)).lower(tiny_vars, tiny_ids).compile()
+    stack_mod = hlo.walked_module(stack_exe)
+    assert stack_mod is not None
+    # `qwen4-exp-tiny` has 1-indexed `ple_layer_ids=[2]` (engram on `layers_1`), so `layers_0` must
+    # materialize before `layers_1`'s engram while `layers_1 -> layers_2 -> layers_3 -> hc_head` defer.
+    eager_writes = [
+        ins.proto.metadata.op_name for ins in hlo.instructions(stack_mod)
+        if ins.entry and "._write/" in (ins.proto.metadata.op_name or "")
+    ]
+    assert any("layers_0._write/" in op for op in eager_writes), eager_writes
+    deferred_leaks = [
+        op for op in eager_writes
+        if any(f"layers_{i}._write/" in op for i in (1, 2, 3))
+    ]
+    assert not deferred_leaks, deferred_leaks
 
 
 @pytest.mark.parametrize("kind", ["direct", "dense", "train", "weights", "master", "experts", "one tile",

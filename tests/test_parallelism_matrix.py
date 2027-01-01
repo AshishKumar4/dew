@@ -892,8 +892,14 @@ def _check_odd_accum_and_banked_accounting(layout) -> None:
         banked_bytes = gathered_layer_bytes(rep_obj, rep_state.variables)
         assert banked_bytes == unbanked_teacher_bytes, (student_layers, banked_bytes, unbanked_teacher_bytes)
     assert rep_obj is not None and rep_state is not None
-    banked_exp = {"teacher": {"params": {"layers_0_1": {"mlp": {
-        "experts": rep_state.variables["teacher"]["params"]["layers_0_1"]["mlp"]["experts"]}}}}}
+    banked_exp = {"teacher": {"params": {
+        "layers_0_1": {"mlp": {
+            "experts": rep_state.variables["teacher"]["params"]["layers_0_1"]["mlp"]["experts"]}},
+        "indexed": {0: jax.device_put(
+            jnp.zeros((2, 4), jnp.float32),
+            jax.sharding.NamedSharding(seq_mesh, jax.sharding.PartitionSpec()),
+        )},
+    }}}
     with rep_obj.boxes():
         banked_val = layout.validate(seq_mesh, banked_exp)
     assert "all-gather" in banked_val.collectives.get("sequence", ()) and "all-gather" not in (

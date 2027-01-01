@@ -1301,8 +1301,10 @@ def test_per_token_write_control_and_pass_transition_avoid_knot_width_intermedia
 
 def _check_memory_update_joined_query_on_sm103() -> None:
     """Verify `CrossPassMemory.update` fuses `qb` (`[H, D]`) and `qm` (`[H, H, D]`) into a single
-    `[H, 1 + H, D]` contraction on `sm103` (zero separate `[H, D]` `qb` dot/reduce) and holds float64
-    forward/backward parity."""
+    elementwise-fused `_fused_lane_dots` pass on `sm103` (zero `while` loops, zero FP32 cuBLAS
+    materialization of `[H, B, S, D]` lanes) and holds float64 forward/backward parity."""
+    import math
+
     from kernel_compile import lowered_for
 
     from dew.nn.activations import logistic
@@ -1311,6 +1313,7 @@ def _check_memory_update_joined_query_on_sm103() -> None:
     from dew.nn.pass_rules import CrossPassMemory, _lane_last, _rows_and_inverse, mixed_lanes, mixed_table
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import hlo_module
+    from dew.training.live_buffers import assignment_of
 
     b, s, lanes_n, knots, width = 2, 1024, 4, 3, 2048
     memory = CrossPassMemory(rows=knots, update_rows=knots, lanes=lanes_n, features=width)
@@ -1333,14 +1336,23 @@ def _check_memory_update_joined_query_on_sm103() -> None:
         exe = lowered_for(jax.value_and_grad(mem_loss, argnums=(0, 1, 2, 3)),
                           (*specs, params), "sm103").compile()
     walked = hlo.walk(hlo_module(exe))
+    insts = list(hlo.instructions(walked))
+    assert not any(ins.entry and ins.opcode == "while" for ins in insts), [
+        ins.name for ins in insts if ins.entry and ins.opcode == "while"
+    ]
     dot_shapes = [
         tuple((inst.proto.shape.tuple_shapes[0] if inst.proto.shape.tuple_shapes
                else inst.proto.shape).dimensions)
-        for inst in hlo.instructions(walked)
+        for inst in insts
         if inst.opcode == "dot" or (
             inst.opcode == "custom-call" and inst.proto.custom_call_target.startswith("__cublas"))
     ]
-    assert any(lanes_n + 1 in dims and lanes_n in dims for dims in dot_shapes), dot_shapes
+    assert not any(lanes_n + 1 in dims and lanes_n in dims for dims in dot_shapes), dot_shapes
+    wide_f32_lanes = [
+        (iv.shape, iv.op_name) for iv in assignment_of(exe).intervals()
+        if iv.dtype == "f32" and math.prod(iv.shape) >= lanes_n * b * s * width
+    ]
+    assert not wide_f32_lanes, wide_f32_lanes
 
     rng = np.random.default_rng(20922)
     sm = CrossPassMemory(rows=knots, update_rows=knots, lanes=lanes_n, features=32)

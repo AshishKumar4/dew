@@ -80,7 +80,10 @@ def _raw_word(x: jax.Array) -> jax.Array:
     return jax.lax.bitcast_convert_type(x, jnp.dtype(f"uint{jnp.finfo(x.dtype).bits}"))
 
 
-@nested
+# Multi-output bit extractors whose callers drop unused fields inline into callers so
+# `pe._dce_jaxpr`'s `WeakrefLRUCache` cannot vary private `@raw_fields_*` function counts
+# across repeated lowerings of the same traced step.
+@functools.partial(nested, inline=True)
 def raw_fields(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """A float `x`'s bits as the unsigned integer of its width (a format a byte or wider), and its raw fields
     in that type: its sign bit in place (0 in a format with none, E8M0), its biased exponent shifted down
@@ -153,7 +156,7 @@ def split_bits(dtype) -> tuple[type, int, int]:
     return unsigned, ~((1 << low) - 1) & np.iinfo(unsigned).max, low
 
 
-@nested
+@functools.partial(nested, inline=True)
 def float_bits(x: jax.Array) -> tuple[jax.Array, ...]:
     """A float `x` of IEEE's binary formats (fp16, bfloat16, fp32, float64) from its bits, each a signed
     integer of its width: its sign bit, its biased exponent, its fraction, its fraction normalized as a

@@ -244,6 +244,23 @@ def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_c
     assert run(4.0, 3) == ((48.0, 24.0), {})
     assert run(4.0, 2) == ((32.0, 16.0), {"scaled": 1})
 
+    # Cyclic `bind` (`_Calling` <-> `differentiated`), hashed `Protected`, and zero-closure `<locals>`
+    # closures must guard cleanly in `_SpanStatementCache` without mutating `Protected.__dict__`.
+    from dew.nn import activations
+    from dew.nn.derivative_kinds import Protected
+
+    prot = Protected(declared=derivatives.Statement("test_silu_holds_every_order", meaning=activations.silu))
+    assert hash(prot) == hash(prot) and "keyed" not in vars(prot)
+    bound = derivatives.bind(
+        derivatives.Statement("test_silu_holds_every_order", meaning=activations.silu),
+        derivatives.Realization(activations.silu),
+    )
+    info_before = derivatives._cached_span_statement.cache_info()
+    jax.make_jaxpr(jax.value_and_grad(lambda x: jnp.sum(bound(x))))(jnp.ones((4,), jnp.float32))
+    jax.make_jaxpr(jax.value_and_grad(lambda x: jnp.sum(bound(x))))(jnp.ones((8,), jnp.float32))
+    info_after = derivatives._cached_span_statement.cache_info()
+    assert info_after.hits > info_before.hits, (info_before, info_after)
+
 
 def test_a_symbolic_reverse_saves_only_the_factor_its_gradient_reads():
     """With the same argument types either factor can be frozen. The forward must see which one."""

@@ -530,7 +530,10 @@ def _rows_at(x: jax.Array | Gathered | formats.MxFp8, order: jax.Array, slots: j
     placed = _inverted(order)
     if not isinstance(x, Gathered):
         return Gathered(x, order, slots, by_token=placed[:, None])
-    return Gathered(x.tokens, gather_rows(x.rows)[order], slots,
+    reordered = gather_rows(x.rows)[order]
+    next_rows = (Gather(reordered, 1, in_range=True)
+                 if isinstance(x.rows, Gather) and x.rows.in_range else reordered)
+    return Gathered(x.tokens, next_rows, slots,
                     None if x.scales is None else x.scales[order],
                     None if x.by_token is None else placed[x.by_token],
                     None if x.weights is None else x.weights[order], token_dtype=x.token_dtype)

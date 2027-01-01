@@ -241,7 +241,7 @@ def is_dynamic_epsilon(epsilon) -> bool:
 def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, fp32_statistics=True,
               activation=None, inject=None, supplied_total: bool = False, form: str = 'gate after',
               weight_offset: bool = False, after_cast: bool = False, inverse_rounded: bool = False,
-              weight_first: bool = False, epsilon=None) -> NormCase:
+              weight_first: bool = False, epsilon=None, stream_out: bool = False) -> NormCase:
     """Build `NormCase` for a plain, stream, injected, collapsed, or gated RMSNorm call."""
     dynamic_eps = is_dynamic_epsilon(epsilon)
     dynamic_total = (dynamic_eps and branch is None and inject is None
@@ -274,13 +274,14 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
             x, scale, dtype, branch, gate, epilogue, inject, activation=activation, form=form,
             weight_offset=weight_offset, after_cast=after_cast, inverse_rounded=inverse_rounded,
             weight_first=weight_first, supplied_total=supplied_total or dynamic_total,
-            epilogue_info=None if epilogue_info is None else epilogue_info())))
+            epilogue_info=None if epilogue_info is None else epilogue_info(), stream_out=stream_out)))
 
 
 def _norm_launch(x, scale, dtype, branch, gate, epilogue, inject, *, activation, form: str,
                  weight_offset: bool, after_cast: bool, inverse_rounded: bool, weight_first: bool,
                  supplied_total: bool,
-                 epilogue_info: _rime_rows.Epilogue | None = None) -> rime_common.Launch | None:
+                 epilogue_info: _rime_rows.Epilogue | None = None,
+                 stream_out: bool = False) -> rime_common.Launch | None:
     """A norm call's launches as Rime's planner is asked of them (`NormCase.launch`, `_norm_launches`), its
     epsilon, an attribute no plan reads, fp32's; None where the activation after it is no element program
     of its entry (`rows_dispatch.norm_rime_desc`)."""
@@ -292,10 +293,11 @@ def _norm_launch(x, scale, dtype, branch, gate, epilogue, inject, *, activation,
         inverse_rounded=inverse_rounded, weight_first=weight_first, epilogue=epilogue,
         gate_first=form.startswith('gate first'), rounded=form.endswith('rounded'))
     total = jax.ShapeDtypeStruct((*x.shape[:-1], 1), jnp.float32) if supplied_total else None
-    return rime_common.launch(_norm_launches, x, branch, scale, gate, inject, total, norm=norm)
+    return rime_common.launch(_norm_launches, x, branch, scale, gate, inject, total, norm=norm,
+                              stream_out=stream_out)
 
 
-def _norm_launches(x, branch, scale, gate, inject, total, *, norm: "_Norm"):
+def _norm_launches(x, branch, scale, gate, inject, total, *, norm: "_Norm", stream_out: bool = False):
     """A norm's launches as its dispatch makes them, forward then reverse, every cotangent given: a
     hyper-connection's collapsed read's (`collapsed_rms_norm`), a seam's (`stream_rms_norm`, an injected
     branch's included) or a plain, projected or gated one's (`_normed`)."""
@@ -304,7 +306,8 @@ def _norm_launches(x, branch, scale, gate, inject, total, *, norm: "_Norm"):
         (read, y), mean_square = _collapsed_with_mean_square(x, weights, scale, norm)
         return _collapsed_backward_call(x, weights, scale, mean_square, y, read, norm)
     (stream, y), mean_square = _rms_with_mean_square(x, branch, scale, gate, norm, inject=inject, total=total)
-    return _rms_backward_call(stream, scale, gate, mean_square, y, None if branch is None else stream, norm,
+    ds = stream if (branch is not None or stream_out) else None
+    return _rms_backward_call(stream, scale, gate, mean_square, y, ds, norm,
                               branch=None if inject is None else branch)
 
 
@@ -368,12 +371,13 @@ NORM: Op[NormCase] = Op(
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *, branch=None, axes=None,
                epilogue=None, inject=None, supplied_total: bool = False, weight_offset: bool = False,
                after_cast: bool = False, inverse_rounded: bool = False, weight_first: bool = False,
-               epsilon=None) -> str:
+               epsilon=None, stream_out: bool = False) -> str:
     """Resolve RMSNorm (`rime` or `xla`) without changing its arithmetic."""
     case = norm_case(x, scale, dtype, axes, branch=branch, epilogue=epilogue,
                      fp32_statistics=fp32_statistics, inject=inject, supplied_total=supplied_total,
                      weight_offset=weight_offset, after_cast=after_cast,
-                     inverse_rounded=inverse_rounded, weight_first=weight_first, epsilon=epsilon)
+                     inverse_rounded=inverse_rounded, weight_first=weight_first, epsilon=epsilon,
+                     stream_out=stream_out)
     return _selected(NORM, case, implementation)
 
 
@@ -606,15 +610,44 @@ class _Stored:
         return self.portable(*operands[:self.at], stored, *operands[self.at + 1:])
 
 
+@dataclasses.dataclass(frozen=True)
+class _PlainSeam:
+    """Two-argument `(x, scale)` wrapper around a seam's `(x, None, scale)` portable reference."""
+
+    portable: Callable
+
+    def __call__(self, x, scale):
+        return self.portable(x, None, scale)
+
+
 def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *,
-                    inject=None, axes=None, weight_first: bool = False, epilogue=None):
+                    inject=None, axes=None, weight_first: bool = False, epilogue=None,
+                    stream_out: bool = False):
     """The pre-norm seam fused: `(stream, y)`, Rime's launches."""
-    if branch is None:
+    if branch is None and not stream_out:
         return x, rms_norm(x, scale, epsilon, dtype, offset, after_cast,
                            lambda x, scale: portable(x, None, scale)[1], axes=axes, weight_first=weight_first,
                            epilogue=epilogue)
     norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(weight_first=weight_first,
                                                                     epilogue=epilogue)
+    if branch is None:
+        operands = (x, scale)
+
+        def forward_plain(x, scale):
+            outputs, mean_square = _rms_with_mean_square(x, None, scale, None, norm)
+            return outputs, (mean_square,)
+
+        def backward_plain(saved, operands, cotangents):
+            (mean_square,) = saved
+            x, scale = operands
+            ds, dy = map(_cotangent, cotangents)
+            dx, _, dscale, _ = _rms_backward_call(x, scale, None, mean_square, dy, ds, norm)
+            return dx, dscale
+
+        local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
+                               meaning=_Stored(_PlainSeam(portable), norm, 1)),
+                     _realized(forward_plain, _typed(backward_plain, parameters=1)))
+        return _per_shard(local, axes, operands, (False, True), _norm_whole(scale, None))
     operands = (x, branch, scale) if inject is None else (x, branch, inject, scale)
 
     def forward(x, branch, *rest):
@@ -1030,7 +1063,10 @@ def streaming_row_chunk(local_rows: int, row_bytes: int, *, chunk_bytes: int | N
 
 def _mix_rate_gradients(flat, flat_lanes, flat_mixing, flat_rate, flat_total, size: int, width: int, *,
                         chunk_bytes: int | None = None):
-    """Mixing and rate cotangents for `memory_blend` in FP32, scanning over `streaming_row_chunk` slices."""
+    """Mixing and rate cotangents for `memory_blend` in FP32, contracting `dot_fl = <f, l>` and
+    `dot_ft = <f, t>` directly (`drate = dot_ft - sum_j mixing_ij * dot_fl_ij`) so no `[H, T, D]` FP32
+    intermediate is materialized; streams over `streaming_row_chunk` only when `declares_fp32_products`
+    widens narrow operands or `chunk_bytes` is explicitly supplied."""
     precision = exact_float32(None)
     wide = functools.partial(jnp.einsum, precision=precision, preferred_element_type=jnp.float32)
     matrices = flat_mixing.reshape(-1, size, size).astype(jnp.float32)
@@ -1041,13 +1077,17 @@ def _mix_rate_gradients(flat, flat_lanes, flat_mixing, flat_rate, flat_total, si
         # The mixing gradient contracts two narrow operands. An fp32 result alone still lets
         # a GPU sum a bf16 dot in tensor-core order when the run requests fp32 products.
         if fp32_inputs:
-            f_c, l_c = f_c.astype(jnp.float32), l_c.astype(jnp.float32)
-        dmix_c = (1 - r_c)[..., None] * wide('itd,jtd->tij', f_c, l_c)
-        mixed_c = wide('tij,jtd->itd', m_c, l_c)
-        drate_c = wide('itd,itd->ti', f_c, t_c.astype(jnp.float32)[None] - mixed_c)
+            f_c, l_c, t_c = f_c.astype(jnp.float32), l_c.astype(jnp.float32), t_c.astype(jnp.float32)
+        dot_fl = wide('itd,jtd->tij', f_c, l_c)
+        dot_ft = wide('itd,td->ti', f_c, t_c)
+        dmix_c = (1 - r_c)[..., None] * dot_fl
+        drate_c = dot_ft - jnp.sum(m_c * dot_fl, axis=-1)
         return dmix_c, drate_c
 
     rows_n = flat_total.shape[0]
+    widens = fp32_inputs and any(jnp.dtype(op.dtype) != jnp.float32 for op in (flat, flat_lanes, flat_total))
+    if not widens and chunk_bytes is None:
+        return mix_rate_chunk(flat, flat_lanes, matrices, rates_f32, flat_total)
     chunk_rows = streaming_row_chunk(rows_n, size * width * 4, chunk_bytes=chunk_bytes)
     if rows_n <= chunk_rows:
         return mix_rate_chunk(flat, flat_lanes, matrices, rates_f32, flat_total)

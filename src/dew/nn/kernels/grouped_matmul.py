@@ -62,8 +62,9 @@ class RimeLaunch(NamedTuple):
 
     @classmethod
     def planned(cls, sm: str, launch: Callable, operands: tuple) -> RimeLaunch:
-        """Keep the price with the exact callable and operands that earned it."""
-        return cls(launch, operands, rime_common.quote(sm, launch, launch, *operands))
+        """Keep the price with the exact callable and operands that earned it, probing unplaced types."""
+        probed = jax.tree.map(rime_common.unplaced, operands)
+        return cls(launch, operands, rime_common.quote(sm, launch, launch, *probed))
 
 
 type HookPrograms = tuple[Program | None, Program | None] | str
@@ -430,9 +431,11 @@ def _rime_gemv(case: GroupedCase, sm: str) -> RimeLaunch:
     return paired if paired.quote.beats(single.quote) else single
 
 
-def gather_for_tgmm(op: jax.Array, tbl) -> jax.Array | None:
+def gather_for_tgmm(op: jax.Array, tbl, *, after: jax.Array | None = None) -> jax.Array | None:
     """Gather 2D `op` along an in-range `Gather` table via `routed.gather_sum` (`rime.gather_row`,
-    `routes=1`) when `routed_kernel` selects Rime and grouped matmuls are not forced portable; else None."""
+    `routes=1`) when `routed_kernel` selects Rime and grouped matmuls are not forced portable; else None.
+    When `after` (a backward cotangent) is given, ties `op` to `after` via `optimization_barrier` so XLA
+    cannot hoist the 8x-wider gathered tensor into the forward pass and pin it across layers."""
     from dew.nn.kernels import routed
 
     if names_portable() or not (isinstance(tbl, Gather) and tbl.in_range):
@@ -441,6 +444,8 @@ def gather_for_tgmm(op: jax.Array, tbl) -> jax.Array | None:
     if op.ndim == 2 and op.shape[0] > 0 and op.shape[1] > 0 and rows.ndim == 1 and rows.shape[0] > 0:
         table = rows[:, None]
         if routed.routed_kernel(op, table) == 'rime':
+            if after is not None:
+                op, _ = jax.lax.optimization_barrier((op, after))
             return routed.gather_sum(op, table)
     return None
 
@@ -517,12 +522,13 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
 
     if plan is rime_gemm.gemm:
         b_layout = 'nk' if options['trans_rhs'] else 'kn'
+        explicit = case.explicit
 
         def dense(tokens, other, paired_b, sides):
             return as_stated(plan(tokens, other[0], *sides,
                                   b1=None if paired_b is None else paired_b[0],
                                   epilogue=ep_mode, output_dtype=out_dtype, b_layout=b_layout,
-                                  hook=hook, prologue_a=prologue_a, explicit=case.explicit))
+                                  hook=hook, prologue_a=prologue_a, explicit=explicit))
 
         return dense, (tokens, other, paired, sides)
 
@@ -542,18 +548,21 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
 
         def _rime_gathered(operands: tuple, tbls: tuple) -> tuple:
             out = []
-            for op, tbl in zip(operands, tbls, strict=True):
+            for pos, (op, tbl) in enumerate(zip(operands, tbls, strict=True)):
                 if tbl is None:
                     out.append(op)
-                elif (fast := gather_for_tgmm(op, tbl)) is not None:
+                elif (fast := gather_for_tgmm(
+                        op, tbl, after=operands[1] if pos == 0 else None)) is not None:
                     out.append(fast)
                 else:
                     out.append(gemm_xla.gathered((op,), (tbl,))[0])
             return tuple(out)
 
+        whole = case.kind.dense
+
         def gradient(tokens, cotangent, sizes, tables, ep_sides):
             made = plan(*_rime_gathered((tokens, cotangent), tables), group_offsets(sizes), *ep_sides,
-                        output_dtype=jnp.float32 if summed else out_dtype, hook=hook, whole=case.kind.dense)
+                        output_dtype=jnp.float32 if summed else out_dtype, hook=hook, whole=whole)
             return as_stated(made.astype(out_dtype))
 
         return gradient, (tokens, other, args[2], tables, sides)

@@ -50,6 +50,7 @@ from dew.nn.precision import (
     widened,
 )
 from dew.nn.scatter import DROPPED, gather_positions
+from dew.nn.sharding import declared
 from dew.registry import Record, component, from_record, import_path, record_fields
 
 
@@ -661,8 +662,12 @@ class CodeReadout(_TypedHead):
         """The `[B, Q, K]` scores of each question's codes, its answer state read in the row's `states`;
         `tied`, the backbone's own label logits a tied readout reads, is none of its."""
         width = inputs.options.shape[-1]
-        rows = self.param("rows", nn.initializers.normal(self.features ** -0.5),
-                          (len(self.label_ids), self.features), _wide(jnp.float32, self.dtype))
+        rows = self.param(
+            "rows",
+            declared(nn.initializers.normal(self.features ** -0.5), ("output", "embed")),
+            (len(self.label_ids), self.features),
+            _wide(jnp.float32, self.dtype),
+        )
         answers = answer_states(states, inputs)
         wide = _wide(jnp.result_type(answers, rows), self.dtype)
         scores = jnp.einsum("bqd,kd->bqk", answers.astype(wide), rows[:width].astype(wide),

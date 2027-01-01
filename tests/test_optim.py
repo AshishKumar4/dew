@@ -339,6 +339,16 @@ def test_each_matrix_of_a_stack_newton_schulz_orthogonalizes_is_as_near_float64_
 
     assert_as_exact(lambda stack: newton_schulz(stack, NEWTON_SCHULZ, 5, 1e-8), optax_stack, draw,
                     f"a {'x'.join(map(str, shape))} stack's Newton-Schulz", seeds=NEWTON_SCHULZ_SEEDS)
+    # Frobenius norm derives from the Gram diagonal (`trace(X X^H)`), never sweeping the full matrix stack.
+    from dew.nn import programs
+
+    traced = jax.make_jaxpr(lambda stack: newton_schulz(stack, NEWTON_SCHULZ, 5, 1e-8))(
+        jax.ShapeDtypeStruct(shape, jnp.float32))
+    full_matrix_reduces = [
+        eq for eq in programs.equations(traced.jaxpr)
+        if eq.primitive.name == "reduce_sum" and len(eq.params.get("axes", ())) >= 2
+    ]
+    assert not full_matrix_reduces, full_matrix_reduces
 
 
 def test_a_clipped_run_of_bfloat16_parameters_keeps_its_parameter_typed_moments_over_a_window():
@@ -367,3 +377,23 @@ def test_a_clipped_run_of_bfloat16_parameters_keeps_its_parameter_typed_moments_
         state, loss, *_ = step(state, batch)
     moments = {jnp.dtype(leaf.dtype) for leaf in jax.tree.leaves(state.opt_state) if np.ndim(leaf) >= 2}
     assert moments == {jnp.dtype(jnp.bfloat16)} and np.isfinite(float(loss)), (moments, loss)
+    # With FP32 master parameters, a clipped step reuses the already-computed gradient global norm via
+    # `held(norm)` instead of launching a second full-parameter reduction pass inside `dew_update`.
+    from dew.nn.protocols import UPDATE_SCOPE
+    from dew.telemetry import hlo
+
+    fp32_trainer = Trainer(LMObjective(model, seq_len=8), OptimConfig(optimizer=AdamW(), lr=1e-3, clip=1.0),
+                           key=jax.random.key(0), mesh=MeshSpec(), checkpoints=None, tracker=None)
+    fp32_trainer._horizon(2)
+    fp32_state = fp32_trainer.initial_state()
+    fp32_step = fp32_trainer.compile(fp32_state, batch)
+    fp32_state, fp32_loss, *_ = fp32_step(fp32_state, batch)
+    assert np.isfinite(float(fp32_loss)), fp32_loss
+    assert fp32_trainer.executable is not None
+    mod = hlo.walked_module(fp32_trainer.executable)
+    assert mod is not None
+    update_reduces = [
+        (ins.name, ins.proto.metadata.op_name) for ins in hlo.instructions(mod)
+        if ins.opcode == "reduce" and UPDATE_SCOPE in (ins.proto.metadata.op_name or "")
+    ]
+    assert not update_reduces, update_reduces

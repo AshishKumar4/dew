@@ -201,7 +201,7 @@ def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_af
     """
     return stream_rms_normalized(x, None, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                  fp32_statistics, implementation=implementation, axes=axes,
-                                 weight_first=weight_first)[1]
+                                 weight_first=weight_first, stream_out=False)[1]
 
 
 def _xla_norm[T](implementation: str, call: Callable[..., T],
@@ -235,7 +235,8 @@ def _xla_bound_norm(implementation: str, portable: Callable, inputs: tuple, epsi
 @rows_weighed_first
 def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset: bool,
                           scale_after_cast: bool, fp32_statistics: bool, *, implementation: str = 'auto',
-                          axes=None, activation=None, weight_first: bool = False):
+                          axes=None, activation=None, weight_first: bool = False,
+                          stream_out: bool = True):
     """A pre-norm block's seam: the residual stream `x` plus `branch` (None
     adds nothing) and that stream's `rms_normalized`, as `(stream, normed)`.
 
@@ -268,11 +269,13 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
             output = output.astype(x.dtype)
         if jnp.result_type(x, injection) != x.dtype:
             injection = rounded_to(injection, x.dtype).astype(x.dtype)
+    plain_seam = (stream_out and branch is None and total is None
+                  and not norm_swiglu.is_dynamic_epsilon(epsilon))
     chosen = norm_swiglu.rms_kernel(implementation, x, scale, dtype, fp32_statistics, branch=output,
                                     inject=injection, axes=axes, epilogue=activation,
                                     supplied_total=total is not None and branch is None,
                                     weight_offset=scale_offset, after_cast=scale_after_cast,
-                                    weight_first=weight_first, epsilon=epsilon)
+                                    weight_first=weight_first, epsilon=epsilon, stream_out=plain_seam)
 
     n_inj = 0 if injection is None else 1
 
@@ -304,7 +307,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
         return norm_swiglu.stream_rms_norm(
             x, output, scale, epsilon, dtype, scale_offset, scale_after_cast,
             lambda *args: portable(*args[:-1], epsilon, args[-1]), inject=injection, axes=axes,
-            weight_first=weight_first, epilogue=activation)
+            weight_first=weight_first, epilogue=activation, stream_out=plain_seam)
     stream_dt = (x.dtype if output is None or injection is not None
                  else jnp.result_type(x.dtype, output.dtype))
     act_fn, act_consts = _lift_activation(

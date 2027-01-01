@@ -50,6 +50,36 @@ def test_a_delta_rule_split_over_the_sequence_runs_its_rows_as_whole_ones(name, 
                           width=WIDTH)
 
 
+@pytest.mark.mesh
+@pytest.mark.parametrize("row", ["packed", "empty_shard_packed"])
+def test_two_shard_delta_rule_skips_unused_transfer_walk(row):
+    """Under a 2-way sequence axis with zero initial state, E_0 = 0 and E_1 = Z_0 require no slice transfer
+    matrix: packed rows match one-device outputs and gradients while lowering with only the conv-halo and
+    write `ppermute`s and without `transferred()`'s extra transfer scan."""
+    from dew.distributed.placement import MeshSpec
+    from dew.nn import programs
+
+    module = MIXERS["gated delta net"]
+    hidden = jnp.zeros((1, 32, WIDTH), jnp.float32)
+    variables = jax.tree.map(lambda leaf: np.asarray(leaf), module.init(jax.random.key(7), hidden))
+    assert_split_as_whole(module, variables, row, SEEDS[row], f"gdn two-shard sequence split, {row}",
+                          width=WIDTH, shards=2)
+    if row != "packed":
+        return
+    mesh = MeshSpec(sequence=2).build(jax.devices("cpu")[:2])
+    sample = jnp.ones((1, 32, WIDTH), jnp.float32)
+    with jax.set_mesh(mesh):
+        def fwd_bwd(params, x):
+            out, pull = jax.vjp(lambda p, y: module.apply(p, y, MixerCall()), params, x)
+            return out, pull(jnp.ones_like(out))
+        closed = jax.make_jaxpr(fwd_bwd)(variables, sample)
+    eqs = list(programs.equations(closed.jaxpr))
+    ppermutes = [eq for eq in eqs if eq.primitive.name == "ppermute"]
+    scans = [eq for eq in eqs if eq.primitive.name == "scan"]
+    assert len(ppermutes) == 4, len(ppermutes)
+    assert len(scans) == 8, len(scans)
+
+
 DECODE_MIXERS = {
     **MIXERS,
     "mamba": Mamba(emb_features=WIDTH, intermediate_size=16, state_size=4, time_step_rank=2, chunk_size=4),

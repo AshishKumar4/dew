@@ -1052,3 +1052,9 @@ def test_replayed_cross_pass_memory_matches_forward_gradients_and_drops_carried_
     peak_mem_updates = [(sz, cnt, op) for sz, cnt, op, _ in live.heaviest(40)
                         if "loop_memory" in op and sz >= lane_bytes]
     assert not peak_mem_updates, peak_mem_updates
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    mem_loops = [ins.op for ins in hlo_instructions(comp).values()
+                 if ins.op in ("while", "dynamic-update-slice")
+                 and any("loop_memory" in tr.op_name for tr in ins.traced)]
+    assert not mem_loops, mem_loops

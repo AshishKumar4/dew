@@ -30,6 +30,7 @@ from jax.typing import DTypeLike
 from numpy.lib.array_utils import normalize_axis_tuple
 from typing_extensions import TypeIs
 
+from dew import _cache
 from dew._records import scoped
 from dew.mesh import explicit_placement
 from dew.nn.kernels.formats import CodedRows
@@ -309,7 +310,8 @@ def _moved(parameter: jax.Array, update: jax.Array) -> jax.Array:
     return jnp.asarray(parameter + update).astype(jnp.asarray(parameter).dtype)
 
 
-_HELD: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("held_norm", default=None)
+_HELD: contextvars.ContextVar[jax.Array | None] = _cache.outside_launch(
+    contextvars.ContextVar("held_norm", default=None))
 """The whole gradient's norm a step holds while its optimizer's update reads part of its leaves (`held`)."""
 
 

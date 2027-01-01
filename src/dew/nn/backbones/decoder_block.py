@@ -22,7 +22,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew import _cache
 from dew._model_types import LAYER_SCALAR_COLLECTIONS
 from dew._records import ADDED, JSON, scoped
-from dew.nn.dense import Dense
+from dew.nn.dense import Dense, intercepting, observed
 from dew.nn.dropout import Dropout
 
 from ..activations import GatedActivation, gated_product, logistic
@@ -46,14 +46,17 @@ from ..gemma4_moe import Gemma4Experts
 from ..gpt_oss import GptOssMLP
 from ..hyper_connections import (
     Carried,
+    DeferredWrite,
     GatedResidual,
     HyperConnection,
     HyperConnections,
     carried_parts,
     collapse_streams,
+    deferred_write,
     enter_streams,
     gated_write,
     leave_streams,
+    materialize_streams,
     mix_streams,
     stream_head,
 )
@@ -108,7 +111,7 @@ from ..residuals import (
     recomputing,
     with_gathered,
 )
-from ..sharding import RESIDUAL, STREAMS, constrain, declared, residual_axes
+from ..sharding import RESIDUAL, STREAMS, constrain, declared, residual_axes, within_scanned_run
 from ..short_conv_site import ShortConvSite
 
 if TYPE_CHECKING:
@@ -1544,16 +1547,63 @@ class DecoderBlock(nn.Module):
     @overload
     def __call__(self, x: jax.Array, train: bool = False, decode: bool = False, kv_store=None,
                  per_layer_input=None, attention_metadata=None,
-                 prediction_phase: PredictionPhase = "ordinary", prior_bank=None) -> jax.Array: ...
+                 prediction_phase: PredictionPhase = "ordinary", prior_bank=None,
+                 *, defer_write: Literal[False] = False) -> jax.Array: ...
+
+    @overload
+    def __call__(self, x: jax.Array, train: bool = False, decode: bool = False, kv_store=None,
+                 per_layer_input=None, attention_metadata=None,
+                 prediction_phase: PredictionPhase = "ordinary", prior_bank=None,
+                 *, defer_write: bool) -> jax.Array | DeferredWrite: ...
 
     @overload
     def __call__(self, x: Carried, train: bool = False, decode: bool = False, kv_store=None,
                  per_layer_input=None, attention_metadata=None,
-                 prediction_phase: PredictionPhase = "ordinary", prior_bank=None) -> Carried: ...
+                 prediction_phase: PredictionPhase = "ordinary", prior_bank=None,
+                 *, defer_write: bool = False) -> Carried: ...
 
-    def __call__(self, x: jax.Array | Carried, train: bool = False, decode: bool = False, kv_store=None,
+    @overload
+    def __call__(self, x: DeferredWrite, train: bool = False, decode: bool = False, kv_store=None,
                  per_layer_input=None, attention_metadata=None,
-                 prediction_phase: PredictionPhase = "ordinary", prior_bank=None) -> jax.Array | Carried:
+                 prediction_phase: PredictionPhase = "ordinary", prior_bank=None,
+                 *, defer_write: Literal[False] = False) -> jax.Array: ...
+
+    @overload
+    def __call__(self, x: DeferredWrite, train: bool = False, decode: bool = False, kv_store=None,
+                 per_layer_input=None, attention_metadata=None,
+                 prediction_phase: PredictionPhase = "ordinary", prior_bank=None,
+                 *, defer_write: bool) -> jax.Array | DeferredWrite: ...
+
+    @nn.nowrap
+    def defers_gated_write(self) -> bool:
+        """Whether this block can leave its FFN gated write deferred (`DeferredWrite`) for the next site."""
+        return (self.hyper_connections is not None and self.hyper_connections.gated
+                and self.feedforward is not None and not self.streams_at_ends[1]
+                and not (self.prediction_target and self.prediction_site == 'output')
+                and not self.wiring.parallel_residual and not self.is_initializing()
+                and not observed(self) and not intercepting(self))
+
+    @nn.nowrap
+    def accepts_deferred_write(self) -> bool:
+        """Whether this block consumes a `DeferredWrite` directly in its attention `RMSNorm.seam`."""
+        return (self.hyper_connections is not None and self.hyper_connections.gated
+                and not self.streams_at_ends[0] and self.engram is None and self.cross is None
+                and not (self.prediction_target and self.prediction_site in ('input', 'visits'))
+                and self.cross_pass is None)
+
+    @nn.nowrap
+    def defers_scanned_carry(self, x) -> bool:
+        """Whether a scanned run of this block can carry `DeferredWrite` across iterations from `x`."""
+        return (self.defers_gated_write() and self.accepts_deferred_write()
+                and (isinstance(x, DeferredWrite)
+                     or (isinstance(x, jax.Array)
+                         and (self.dtype is None or jnp.dtype(self.dtype) == x.dtype)
+                         and self.wiring.branch_scale is None)))
+
+    def __call__(self, x: jax.Array | Carried | DeferredWrite, train: bool = False, decode: bool = False,
+                 kv_store=None, per_layer_input=None, attention_metadata=None,
+                 prediction_phase: PredictionPhase = "ordinary", prior_bank=None,
+                 *, defer_write: bool = False) -> jax.Array | Carried | DeferredWrite:
         """The residual the next block reads, in the form `x` came in: an array (the plain stream,
         AltUp's copies, mHC's streams, the depth state), or single-pass mHC's `Carried`. `prior_bank` is
         the bank of block summaries the looped pass before left (`cross_pass`), None in a first pass."""
@@ -1576,16 +1626,17 @@ class DecoderBlock(nn.Module):
                 retained = (Residual.GATED_PRODUCT,)
         remat = (None if policy is None or policy.recompute or spanned or self.is_initializing() or decode
                  else policy)
+        defer = defer_write and self.defers_gated_write()
         with (recomputing(recomputed_inside(policy), retained=retained, offloaded=offloaded),
               jax.named_scope(RUNG_SCOPE)):
             if remat is None:
                 return self._forward(x, train, decode, kv_store, per_layer_input, attention_metadata,
-                                     prediction_phase, prior_bank)
+                                     prediction_phase, prior_bank, defer_write=defer)
             return self._rematted(remat, x, train, kv_store, per_layer_input, attention_metadata,
-                                  prediction_phase, prior_bank)
+                                  prediction_phase, prior_bank, defer_write=defer)
 
     def _rematted(self, remat: RematPolicy, x, train: bool, kv_store, per_layer_input, attention_metadata,
-                  prediction_phase: PredictionPhase, prior_bank=None):
+                  prediction_phase: PredictionPhase, prior_bank=None, *, defer_write: bool = False):
         """`__call__` under a rung that keeps named residuals (`RematPolicy.save`, `offload`): the block's
         forward recomputed in its backward but for those."""
 
@@ -1597,7 +1648,7 @@ class DecoderBlock(nn.Module):
             out = module._forward(
                 x, train, decode=False, kv_store=store, per_layer_input=per_layer_input,
                 attention_metadata=attention_metadata, prediction_phase=prediction_phase,
-                prior_bank=prior_bank)
+                prior_bank=prior_bank, defer_write=defer_write)
             changed = {} if kv_store is None or store is None else {
                 name: value for name, value in store.items()
                 if value is not kv_store.get(name)}
@@ -1626,6 +1677,8 @@ class DecoderBlock(nn.Module):
         attention_metadata,
         prediction_phase: PredictionPhase = "ordinary",
         prior_bank=None,
+        *,
+        defer_write: bool = False,
     ):
         """The block's one forward over whichever residual form it runs.
 
@@ -1724,7 +1777,7 @@ class DecoderBlock(nn.Module):
                 # GPT-NeoX adds the two branches first, then the residual;
                 # both norms read the block's original stream.
                 mlp_branch = mlp_branch + attention_branch
-            state = self._write(state, "mlp", mlp_branch, site)
+            state = self._write(state, "mlp", mlp_branch, site, defer=defer_write)
             state = _unshifted_by(state, applied)
         return self._leave(state, train, per_layer_input)
 
@@ -1823,6 +1876,14 @@ class DecoderBlock(nn.Module):
     def _enter(self, residual, train: bool, attention_metadata, decode: bool = False) -> _BlockState:
         """The residual the block received, as the state its sublayers read."""
         if self.hyper_connections is not None:
+            written = None
+            if isinstance(residual, DeferredWrite):
+                if (self.streams_at_ends[0] or self.engram is not None or self.cross is not None
+                        or (self.prediction_target and self.prediction_site in ('input', 'visits'))
+                        or self.cross_pass is not None or not self.hyper_connections.gated):
+                    residual = materialize_streams(residual)
+                else:
+                    residual, written = residual.streams, (residual.output, residual.injection)
             if self.streams_at_ends[0]:
                 residual = enter_streams(residual, self.hyper_connections)
             streams, pre = carried_parts(residual, self.hyper_connections)
@@ -1838,7 +1899,7 @@ class DecoderBlock(nn.Module):
                 # V4.1's DSpark reads each target layer's attention input,
                 # after its engram (V4.1 inference/model.py:1264-1266).
                 self._record_prediction(streams)
-            return _Streams(constrain(streams, STREAMS), pre)
+            return _Streams(constrain(streams, STREAMS), pre, written)
         if self.residual_site is not None:
             if self.prediction_site == 'visits':
                 # The partial block the layer is handed, as Inkling 2's drafter reads a visit (vLLM's
@@ -1920,7 +1981,7 @@ class DecoderBlock(nn.Module):
             if spec.gated:
                 gated = self.attn_gated if site == "attention" else self.ffn_gated
                 taken = gated(state.streams, None if state.written is None else Injected(*state.written))
-                streams = state.streams if state.written is None else constrain(taken.streams, STREAMS)
+                streams = constrain(taken.streams, STREAMS)
                 return _Streams(streams, state.pre), taken.read, taken.injection
             held, by, mapping, mapped = self._stream_site(state, site)
             return held, mapped.read(by, state.streams), mapping
@@ -1975,7 +2036,8 @@ class DecoderBlock(nn.Module):
         if self.feedforward is not None:
             self.mlp_alpha = self.param('mlp_alpha', start, (self.emb_features,), jnp.float32)
 
-    def _write(self, state: _BlockState, site: Literal["attention", "mlp"], output, mapping) -> _BlockState:
+    def _write(self, state: _BlockState, site: Literal["attention", "mlp"], output, mapping, *,
+               defer: bool = False) -> _BlockState:
         """The state after the sublayer at `site` adds `output` to it."""
         if isinstance(state, _Plain) and self.wiring.ngpt is not None:
             alpha = self.attn_alpha if site == "attention" else self.mlp_alpha
@@ -1993,8 +2055,8 @@ class DecoderBlock(nn.Module):
         if isinstance(state, _Streams):
             assert self.hyper_connections is not None
             if self.hyper_connections.gated:
-                if site == "attention" and self.feedforward is not None:
-                    # The feed-forward's site adds it in its norm (`_read`), which reads the streams once.
+                if (site == "attention" and self.feedforward is not None) or (site == "mlp" and defer):
+                    # The next gated site adds it in its norm (`_read`), which reads the streams once.
                     return state._replace(written=(output, mapping))
                 return state._replace(streams=constrain(gated_write(state.streams, mapping, output), STREAMS))
             post, comb = mapping
@@ -2009,6 +2071,14 @@ class DecoderBlock(nn.Module):
         if isinstance(state, _Streams):
             spec = self.hyper_connections
             assert spec is not None
+            if state.written is not None:
+                if (self.prediction_target and self.prediction_site == 'output') or self.streams_at_ends[1]:
+                    written_out, written_map = state.written
+                    streams = constrain(gated_write(state.streams, written_map, written_out), STREAMS)
+                    state = state._replace(streams=streams, written=None)
+                else:
+                    return deferred_write(state.streams, state.written[0], state.written[1],
+                                          match_streams=within_scanned_run())
             if self.prediction_site == 'output':
                 # V4-Flash-0731's DSpark reads each target layer's output
                 # (V4-Flash-0731 inference/model.py:918-921).

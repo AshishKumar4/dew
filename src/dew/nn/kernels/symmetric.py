@@ -21,6 +21,16 @@ stacks of 5 x 256 x 256 and smaller each mapped a matrix at a time, cut into row
 some 200 product launches an H100 step (row 16711), for a square of 1.3 MB."""
 
 
+def _chunked_from() -> int:
+    """Byte threshold above which a narrow symmetric polynomial chunks its wide FP32 square: `CHUNKED_FROM`
+    on CPU or targets without a known HBM size, or `memory // 256` (< 0.4% of HBM) on large-memory GPUs so
+    expert-bank squares do not emit unnecessary `while`/`dynamic_update_slice` loops."""
+    from dew.nn.kernels.generation import gpu_target
+
+    memory = gpu_target().memory
+    return CHUNKED_FROM if memory is None else max(CHUNKED_FROM, memory // 256)
+
+
 def _on_rime(dtype, precision: PrecisionLike, out_dtype) -> bool:
     """Whether a real symmetric square of `dtype` operands into `out_dtype` is the product Rime's symmetric
     kernel multiplies: 16-bit or fp32 operands (TF32 products, the default precision's), its fp32 sums
@@ -109,7 +119,7 @@ def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: boo
         return jnp.concatenate(parts, axis=b_row)
 
     count = int(np.prod(operand.shape[:-2], dtype=np.int64)) if batch else 1
-    if out_dtype.itemsize >= wide.itemsize or count * side * side * wide.itemsize < CHUNKED_FROM:
+    if out_dtype.itemsize >= wide.itemsize or count * side * side * wide.itemsize < _chunked_from():
         return _poly_whole(operand)
     placed = explicit_spec(operand)
     batch_sharded = placed is not None and any(entry is not None

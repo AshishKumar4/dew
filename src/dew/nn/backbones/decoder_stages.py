@@ -461,13 +461,20 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
     first, end = (0, decoder.num_layers) if span is None else span
     store = kv_store if kv_store is not None else ({} if decoder.opens_store else None)
 
-    def unrolled(x, start, stop):
+    defer_head = (
+        span is None and prior_bank is None and not decoder.is_initializing()
+        and decoder.hyper_connections is not None and decoder.hyper_connections.gated
+        and decoder.streams_end_stack and decoder.hyper_connections.head == 'gated'
+        and decoder.altup is None and decoder.attention_residuals is None
+    )
+
+    def unrolled(x, start, stop, *, defer_exit: bool = False):
         if start == stop:
             return x
         return run_stack(decoder.layers, decoder.block, decoder.specs,
                          StackView.plain(start, stop).groups, x, train=train, decode=decode, kv_store=store,
                          per_layer_input=per_layer_input, attention_metadata=attention_metadata,
-                         prior_bank=prior_bank)
+                         prior_bank=prior_bank, defer_exit=defer_exit)
 
     # A seeded initialization, including PTQ annotation, must read rather than redraw its tree.
     if decoder.is_initializing():
@@ -481,7 +488,7 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
                                    prior_bank, store, initialize=True)
         return unrolled(x, first, end)
     if stages == 1 and not reading and not scanned(decoder):
-        return unrolled(x, first, end)
+        return unrolled(x, first, end, defer_exit=defer_head)
     staged = stored_by_stage(decoder.variables)
     banked = () if staged else decoder.banked_collections(span)
     if 'params' not in banked:
@@ -495,7 +502,7 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
     if stages == 1:
         if (chosen := _one_stage(decoder, staged, banked, first, end, span, decode, reading=reading,
                                  period=period)) is None:
-            return unrolled(x, first, end)
+            return unrolled(x, first, end, defer_exit=defer_head)
         view, split = chosen
     else:
         if prior_bank is not None:
@@ -514,17 +521,20 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
     if isinstance(prior_bank, SpanReads):
         # Its first sub-block opens at the stream its layers read, which the scan carries alike.
         prior_bank = dataclasses.replace(prior_bank, state=dataclasses.replace(prior_bank.state, opened=x))
-    x = unrolled(x, 0, split.prefix)
-    x = _mapped(decoder, view, x, train, decode, per_layer_input, attention_metadata, prior_bank, store)
-    return unrolled(x, decoder.num_layers - split.suffix, decoder.num_layers)
+    x = unrolled(x, 0, split.prefix,
+                 defer_exit=stages == 1 and (bool(view.groups) or split.suffix > 0 or defer_head))
+    x = _mapped(decoder, view, x, train, decode, per_layer_input, attention_metadata, prior_bank, store,
+                defer_exit=stages == 1 and (split.suffix > 0 or defer_head))
+    return unrolled(x, decoder.num_layers - split.suffix, decoder.num_layers, defer_exit=defer_head)
 
 
 def _mapped(decoder, view, x, train, decode, per_layer_input, metadata, prior_bank, store, *,
-            initialize=False):
+            initialize=False, defer_exit: bool = False):
     """Map one stack through Linen, restoring mutable collections and any KV publications."""
     run = nn.map_variables(stacked, mapped_collections=True, trans_in_fn=view.stack,
                            trans_out_fn=view.unstack, init=initialize, mutable=True)
-    x, left = run(decoder, view, x, train, decode, per_layer_input, metadata, prior_bank, store)
+    x, left = run(decoder, view, x, train, decode, per_layer_input, metadata, prior_bank, store,
+                  defer_exit=defer_exit)
     if store is not None and left is not None:
         store.update(left)
     return x
@@ -532,7 +542,7 @@ def _mapped(decoder, view, x, train, decode, per_layer_input, metadata, prior_ba
 
 @nn.compact
 def stacked(decoder: CausalTransformer, view: StackView, x, train: bool, decode: bool, per_layer_input,
-            attention_metadata=None, prior_bank=None, kv_store=None):
+            attention_metadata=None, prior_bank=None, kv_store=None, *, defer_exit: bool = False):
     """Run the mapped stack. Return the publications the transform made in its rebuilt store."""
     if view.stages == 1:
         store = kv_store if kv_store is not None else ({} if decoder.opens_store else None)
@@ -540,7 +550,8 @@ def stacked(decoder: CausalTransformer, view: StackView, x, train: bool, decode:
             decoder.layers, decoder.block, decoder.specs, view.groups, x,
             train=train, decode=decode, kv_store=store,
             per_layer_input=per_layer_input, attention_metadata=attention_metadata,
-            banked='params' in view.banked, periods=view.periods, prior_bank=prior_bank), store
+            banked='params' in view.banked, periods=view.periods, prior_bank=prior_bank,
+            defer_exit=defer_exit), store
     return run_pipeline(
         decoder,
         view,

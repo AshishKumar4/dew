@@ -670,10 +670,12 @@ def _knot_partials(weights_rows: jax.Array, cotangent: jax.Array, groups: int) -
     """Each knot's table cotangent `[groups, r, X]` from its rows' (`cotangent` `[R, X]`, each row's table
     the knots mixed by `weights_rows` `[R, r]`), a partial sum a group of rows strided over them, as the
     launch's persistent programs sum theirs."""
+    from dew.nn.kernels.mixed_sources import knot_precision
+
     pad = (-weights_rows.shape[0]) % groups
     laid = (jnp.pad(each, ((0, pad), (0, 0))).reshape(-1, groups, each.shape[-1])
             for each in (weights_rows, cotangent))
-    return jnp.einsum("jgr,jgx->grx", *laid)
+    return jnp.einsum("jgr,jgx->grx", *laid, precision=knot_precision())
 
 
 def _mixed_sources_decomp(*operands: jax.Array, kind: str, sources: int, scaled: bool, backward: bool = False,
@@ -702,8 +704,10 @@ def _mixed_sources_decomp(*operands: jax.Array, kind: str, sources: int, scaled:
     rows = next(each.shape[0] for each in (src, state) if each is not None)
     weights_rows = jnp.repeat(weights.astype(jnp.float32), rows // weights.shape[0], axis=0)
 
+    from dew.nn.kernels.mixed_sources import knot_mix, knot_precision
+
     def mixed(table: jax.Array) -> jax.Array:
-        return weights_rows @ table.astype(jnp.float32)
+        return knot_mix(weights_rows, table.astype(jnp.float32))
 
     read = functools.partial(_mixed_read, valid=valid, explicit=explicit, anchored=anchored, shifted=shifted,
                              stream=emit_stream, eps=eps, scaled=scaled)
@@ -728,10 +732,11 @@ def _mixed_sources_decomp(*operands: jax.Array, kind: str, sources: int, scaled:
     if anchor is not None:
         rets.append(d_anchor)
     if want_dweights:
-        found = d_q @ query.astype(jnp.float32).T
+        prec = knot_precision()
+        found = jnp.matmul(d_q, query.astype(jnp.float32).T, precision=prec)
         for cotangent, table in ((d_bias, bias), (d_known, known)):
             if table is not None:
-                found = found + cotangent @ table.astype(jnp.float32).T
+                found = found + jnp.matmul(cotangent, table.astype(jnp.float32).T, precision=prec)
         rets.append(found)
     return tuple(rets)
 

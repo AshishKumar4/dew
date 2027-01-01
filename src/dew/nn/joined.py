@@ -462,6 +462,172 @@ def mapped_with(projection: Dense, x: jax.Array, before: Callable[[jax.Array], j
     return _biased(projection, inputs, kernel, dimensions, None, lambda bias: bias, taken=taken)
 
 
+def _add_side(acc: jax.Array, other: jax.Array) -> jax.Array:
+    """Add a row/column-aligned cotangent side directly into the GEMM accumulator before final rounding."""
+    return acc + other.astype(acc.dtype)
+
+
+def _gated_site_pulled(
+    saved, operands, cotangent, live, *,
+    rows: int, width: int, hc: int, compute: jnp.dtype, precision: PrecisionLike, injects: bool,
+) -> tuple:
+    """Reverse pass of `gated_site_projections`: runs `rime.gated_read(backward)` first to obtain
+    `d_x_gated`, backprops through `up_proj`, `silu`, and injection logits, then folds
+    `d_x_down + d_x_gated` directly into `down_inject_proj` backward's `rime.gemm` epilogue."""
+    from .activations import logistic, silu
+    from .kernels import gated_read, norm_swiglu
+    from .kernels.hooks import Hook, Side
+
+    x_b, wd, wu = operands
+    x_flat = x_b.reshape(rows, hc * width)
+    if injects:
+        down, inj_raw, act, up = saved
+        d_read_raw, d_inj_raw_in = cotangent
+    else:
+        down, act, up = saved
+        inj_raw, d_inj_raw_in = None, None
+        (d_read_raw,) = cotangent
+    d_read = norm_swiglu._cotangent(d_read_raw)
+    d_injected = None if d_inj_raw_in is None else norm_swiglu._cotangent(d_inj_raw_in)
+    want_x, want_wd, want_wu = 0 in live, 1 in live, 2 in live
+    need_down = want_x or want_wd
+
+    if d_read is not None:
+        d_up, d_x_gated = gated_read._pulled(up, x_flat, d_read.reshape(rows, width), hc)
+        d_wu = (gemm.gemm_t(act, d_up, None, out_dtype=wu.dtype, precision=precision, derived=True)[0]
+                if want_wu else None)
+        if need_down:
+            d_act = gemm.gemm(d_up, wu, None, transpose_rhs=True, out_dtype=compute, precision=precision)
+            _, pull_silu = jax.vjp(lambda d: silu(d / hc), down)
+            (d_down,) = pull_silu(d_act)
+        else:
+            d_down = None
+    else:
+        d_x_gated = None
+        d_wu = jnp.zeros_like(wu) if want_wu else None
+        d_down = jnp.zeros_like(down) if need_down else None
+
+    if need_down:
+        assert d_down is not None
+        if injects:
+            assert inj_raw is not None
+            if d_injected is not None:
+                _, pull_inj = jax.vjp(lambda z: 2 * logistic(z / hc), inj_raw)
+                (d_inj_raw,) = pull_inj(d_injected.reshape(rows, hc))
+            else:
+                d_inj_raw = jnp.zeros_like(inj_raw)
+            d_down_inj = jnp.concatenate([d_down, d_inj_raw], axis=-1)
+        else:
+            d_down_inj = d_down
+        d_wd = (gemm.gemm_t(x_flat, d_down_inj, None, out_dtype=wd.dtype,
+                            precision=precision, derived=True)[0] if want_wd else None)
+        if want_x:
+            epilogue = (Hook(_add_side, (Side(d_x_gated, ("rows", "columns")),))
+                        if d_x_gated is not None else NO_HOOK)
+            d_x = gemm.gemm(d_down_inj, wd, None, transpose_rhs=True, epilogue=epilogue,
+                            out_dtype=x_b.dtype, precision=precision).reshape(x_b.shape)
+        else:
+            d_x = None
+    else:
+        d_x = d_wd = None
+    grads = (d_x, d_wd, d_wu)
+    return tuple(grads[i] for i in live)
+
+
+def gated_site_projections(
+    down_projs: Sequence[Dense], up_proj: Dense, normed: jax.Array, *,
+    rank: int, hc: int, injects: bool,
+) -> tuple[jax.Array, jax.Array | None] | None:
+    """Fused Qwen4-Exp gated-residual body (`down_inject_proj` + `silu` + `up_proj` + `rime.gated_read`):
+    folds `d_normed_down + d_normed_gated` directly into `down_inject_proj` backward's `rime.gemm` epilogue
+    so no separate `[tokens, hc * width]` `add_any` buffer or kernel is emitted. Returns `(read, injected)`
+    or `None` when initializing, quantized, biased, or outside a plain GEMM + Rime gated-read site."""
+    from .activations import logistic, silu
+    from .derivatives import Realization, Statement, bind
+    from .kernels import gated_read
+
+    if not normed.size or any(proj.use_bias for proj in (*down_projs, up_proj)):
+        return None
+    if not isinstance(down_plan := _concatenation(down_projs, normed), tuple):
+        return None
+    down_leaves, down_recipe = down_plan
+    if down_recipe:
+        return None
+    down_promos = down_leaves.promotions(normed)
+    compute = down_promos[0][0].dtype
+    if compute != normed.dtype or any(p[0].dtype != compute or p[1].dtype != compute for p in down_promos):
+        return None
+    act_shape = jnp.broadcast_to(normed[..., :1], (*normed.shape[:-1], rank))
+    if not isinstance(up_plan := _concatenation((up_proj,), act_shape), tuple):
+        return None
+    up_leaves, up_recipe = up_plan
+    if up_recipe:
+        return None
+    up_promo, = up_leaves.promotions(act_shape)
+    if up_promo[0].dtype != compute or up_promo[1].dtype != compute:
+        return None
+    precision = down_projs[0].precision
+    if up_proj.precision != precision or any(p.precision != precision for p in down_projs):
+        return None
+    all_kernels = (*tuple(p[1] for p in down_promos), up_promo[1])
+    all_paths = (*(kernel_path(layer) for layer in down_leaves.layers), kernel_path(up_leaves.layers[0]))
+    shards = mapped_shards(normed, all_kernels, all_paths, compute, precision)
+    if shards is None and not launched_whole(normed, (*down_leaves.kernels, *up_leaves.kernels), ()):
+        return None
+
+    down_ops = prepared(normed, down_leaves)
+    x_in = down_ops.inputs[0]
+    up_ops = prepared(jnp.zeros((), compute), up_leaves)
+    kernels = (*down_ops.kernels, up_ops.kernels[0])
+    width = x_in.shape[-1] // hc
+
+    def _run_local(x_local: jax.Array, *ks: jax.Array):
+        down_ks, w_up = ks[:-1], ks[-1]
+        w_down = down_ks[0] if len(down_ks) == 1 else jnp.concatenate(down_ks, axis=-1)
+        lead = x_local.shape[:-1]
+        rows = math.prod(lead)
+
+        def meaning(x_m: jax.Array, wd: jax.Array, wu: jax.Array):
+            down_inj = float32_dot_general(
+                x_m, wd, (((x_m.ndim - 1,), (0,)), ((), ())), precision=precision).astype(compute)
+            down = down_inj[..., :rank]
+            up = float32_dot_general(
+                silu(down / hc), wu, (((down.ndim - 1,), (0,)), ((), ())),
+                precision=precision).astype(compute)
+            streams = (*up.shape[:-1], hc, width)
+            read = jnp.mean(logistic(up).reshape(streams) * x_m.reshape(streams), axis=-2)
+            if not injects:
+                return (read,)
+            return read, 2 * logistic(down_inj[..., rank:] / hc)
+
+        def forward(x_f: jax.Array, wd: jax.Array, wu: jax.Array):
+            x_flat = x_f.reshape(rows, hc * width)
+            down_inj = gemm.gemm(x_flat, wd, None, out_dtype=compute, precision=precision)
+            down = down_inj[:, :rank]
+            inj_raw = down_inj[:, rank:] if injects else None
+            act = silu(down / hc)
+            up = gemm.gemm(act, wu, None, out_dtype=compute, precision=precision)
+            read = gated_read._launched(up, x_flat, hc).reshape(*lead, width)
+            if not injects:
+                return (read,), (down, act, up)
+            assert inj_raw is not None
+            injected = (2 * logistic(inj_raw / hc)).reshape(*lead, hc)
+            return (read, injected), (down, inj_raw, act, up)
+
+        def value(x_v: jax.Array, wd: jax.Array, wu: jax.Array):
+            return forward(x_v, wd, wu)[0]
+
+        pulled = functools.partial(
+            _gated_site_pulled, rows=rows, width=width, hc=hc, compute=compute, precision=precision,
+            injects=injects)
+        bound = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=meaning),
+                     Realization(value, forward=forward, pulled=pulled, zero_cotangents=True))
+        return bound(x_local, w_down, w_up)
+
+    made = _mapped(_run_local, x_in, kernels, shards)
+    return (made[0], made[1]) if injects else (made[0], None)
+
+
 def _mapped[R](product: Callable[..., R], inputs: jax.Array, kernels: tuple,
                shards: tuple[jax.sharding.PartitionSpec, dict] | None) -> R:
     """`product(inputs, *kernels)`, or, with `shards` (a split and the kernels' placements, `mapped_shards`'

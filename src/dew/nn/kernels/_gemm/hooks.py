@@ -3,14 +3,43 @@ its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace
 
 import dataclasses
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from typing import Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
+from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.kernels.hooks import Prepared
+
+_PLAIN_KEYS = ("transpose_rhs", "interpret_on_cpu", "precision", "dense")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PlainOptions(Mapping[str, bool | PrecisionLike]):
+    """Immutable mapping of `gemm`'s plain options so `_Call` and `gemm` closures cache in `_SPANS`."""
+    transpose_rhs: bool
+    interpret_on_cpu: bool
+    precision: PrecisionLike
+    dense: bool
+
+    def __getitem__(self, key: str) -> bool | PrecisionLike:
+        if key == "transpose_rhs":
+            return self.transpose_rhs
+        if key == "interpret_on_cpu":
+            return self.interpret_on_cpu
+        if key == "precision":
+            return self.precision
+        if key == "dense":
+            return self.dense
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(_PLAIN_KEYS)
+
+    def __len__(self) -> int:
+        return 4
 
 
 @dataclasses.dataclass(frozen=True)

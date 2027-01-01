@@ -1367,6 +1367,14 @@ def _row_form(equation, held: int, stacked: set[int], shapes: Sequence) -> Mappi
         if stacked != {0} or any(tuple(int(edge) for edge in axis) != (0, 0, 0) for axis in config[:held]):
             return None
         return {**params, "padding_config": config[held:]}
+    if primitive is jax.lax.slice_p:
+        starts, limits = tuple(params["start_indices"]), tuple(params["limit_indices"])
+        strides = None if params["strides"] is None else tuple(params["strides"])
+        if (stacked != {0} or starts[:held] != (0,) * held or limits[:held] != tuple(rows)
+                or (strides is not None and strides[:held] != (1,) * held)):
+            return None
+        return {**params, "start_indices": starts[held:], "limit_indices": limits[held:],
+                "strides": None if strides is None else strides[held:]}
     if primitive is jax.lax.dot_general_p:
         (lhs_c, rhs_c), (lhs_b, rhs_b) = params["dimension_numbers"]
         if stacked == {0, 1}:

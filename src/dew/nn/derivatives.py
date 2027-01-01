@@ -1246,7 +1246,7 @@ def _immutable_dataclass(
     library_fn: Callable[[types.FunctionType], bool] | None,
     library_mod: Callable[[str | None], bool] | None,
     live_mod: Callable[..., types.ModuleType | None] | None,
-    active: set[int],
+    seen: dict[int, int],
 ) -> tuple[bool, Hashable]:
     """Guard for frozen library dataclasses with deeply immutable fields and no extra instance attributes."""
     ok_cls, mod_ref = _live_class_ref(kind, library_mod, live_mod)
@@ -1258,7 +1258,7 @@ def _immutable_dataclass(
         return False, None
     dc_parts = []
     for field in fields:
-        ok_f, f_key = _immutable_guard(getattr(value, field.name), library_fn, library_mod, live_mod, active)
+        ok_f, f_key = _immutable_guard(getattr(value, field.name), library_fn, library_mod, live_mod, seen)
         if not ok_f:
             return False, None
         dc_parts.append((field.name, f_key))
@@ -1270,7 +1270,7 @@ def _immutable_pytreedef(
     library_fn: Callable[[types.FunctionType], bool] | None,
     library_mod: Callable[[str | None], bool] | None,
     live_mod: Callable[..., types.ModuleType | None] | None,
-    active: set[int],
+    seen: dict[int, int],
 ) -> tuple[bool, Hashable]:
     """Guard for PyTreeDefs whose node types are non-walked library classes with immutable aux data."""
     node = tree.node_data()
@@ -1281,12 +1281,12 @@ def _immutable_pytreedef(
             or library_mod is None or not library_mod(node_type.__module__)):
         return False, None
     raw_aux = tuple(aux) if node_type is dict and type(aux) is list else aux
-    ok_aux, aux_key = _immutable_guard(raw_aux, library_fn, library_mod, live_mod, active)
+    ok_aux, aux_key = _immutable_guard(raw_aux, library_fn, library_mod, live_mod, seen)
     if not ok_aux:
         return False, None
     child_keys = []
     for child in tree.children():
-        ok_c, c_key = _immutable_guard(child, library_fn, library_mod, live_mod, active)
+        ok_c, c_key = _immutable_guard(child, library_fn, library_mod, live_mod, seen)
         if not ok_c:
             return False, None
         child_keys.append(c_key)
@@ -1298,15 +1298,16 @@ def _immutable_custom_derivative(
     library_fn: Callable[[types.FunctionType], bool] | None,
     library_mod: Callable[[str | None], bool] | None,
     live_mod: Callable[..., types.ModuleType | None] | None,
-    active: set[int],
+    seen: dict[int, int],
 ) -> tuple[bool, Hashable]:
-    """Live-field guard for `jax.custom_jvp` / `jax.custom_vjp` preserving exact `vars(value)` order."""
+    """Live-field guard for `jax.custom_jvp` / `jax.custom_vjp` / `jax.custom_batching.custom_vmap`
+    preserving exact `vars(value)` order."""
     parts: list[tuple[str, Hashable]] = []
     for name, attr in vars(value).items():
         if name == "__annotations__" and type(attr) is dict:
-            ok, key = _immutable_guard(tuple(attr.items()), library_fn, library_mod, live_mod, active)
+            ok, key = _immutable_guard(tuple(attr.items()), library_fn, library_mod, live_mod, seen)
         else:
-            ok, key = _immutable_guard(attr, library_fn, library_mod, live_mod, active)
+            ok, key = _immutable_guard(attr, library_fn, library_mod, live_mod, seen)
         if not ok:
             return False, None
         parts.append((name, key))
@@ -1319,9 +1320,9 @@ def _immutable_compound(
     library_fn: Callable[[types.FunctionType], bool] | None,
     library_mod: Callable[[str | None], bool] | None,
     live_mod: Callable[..., types.ModuleType | None] | None,
-    active: set[int],
+    seen: dict[int, int],
 ) -> tuple[bool, Hashable]:
-    """Guard for NamedTuples, frozen dataclasses, PyTreeDefs, types, and library callables."""
+    """Guard for NamedTuples, frozen dataclasses, PyTreeDefs, and library callables."""
     if isinstance(value, tuple) and (kind is tuple or "_fields" in kind.__dict__):
         mod_ref = None
         if kind is not tuple:
@@ -1332,7 +1333,7 @@ def _immutable_compound(
                 return False, None
         parts = []
         for element in value:
-            ok, key = _immutable_guard(element, library_fn, library_mod, live_mod, active)
+            ok, key = _immutable_guard(element, library_fn, library_mod, live_mod, seen)
             if not ok:
                 return False, None
             parts.append(key)
@@ -1340,16 +1341,64 @@ def _immutable_compound(
     if kind is frozenset:
         fparts = []
         for element in value:
-            ok, key = _immutable_guard(element, library_fn, library_mod, live_mod, active)
+            ok, key = _immutable_guard(element, library_fn, library_mod, live_mod, seen)
             if not ok:
                 return False, None
             fparts.append(key)
         return True, (frozenset, tuple(fparts))
     if isinstance(value, jax.tree_util.PyTreeDef):
-        return _immutable_pytreedef(value, library_fn, library_mod, live_mod, active)
+        return _immutable_pytreedef(value, library_fn, library_mod, live_mod, seen)
     if (dataclasses.is_dataclass(value) and not isinstance(value, type)
             and (params := kind.__dict__.get("__dataclass_params__")) is not None and params.frozen):
-        return _immutable_dataclass(value, kind, library_fn, library_mod, live_mod, active)
+        return _immutable_dataclass(value, kind, library_fn, library_mod, live_mod, seen)
+    if library_fn is not None and isinstance(value, (types.FunctionType, functools.partial)):
+        fn_guard = _pure_function_guard(value, library_fn, allow_sealed=True, seen=seen)
+        if fn_guard is not None:
+            return True, ("fn", fn_guard)
+    if library_fn is not None and kind in (
+            jax.custom_jvp, jax.custom_vjp, jax.custom_batching.custom_vmap):
+        return _immutable_custom_derivative(value, library_fn, library_mod, live_mod, seen)
+    return False, None
+
+
+def _immutable_guard(
+    value,
+    library_fn: Callable[[types.FunctionType], bool] | None = None,
+    library_mod: Callable[[str | None], bool] | None = None,
+    live_mod: Callable[..., types.ModuleType | None] | None = None,
+    seen: dict[int, int] | None = None,
+) -> tuple[bool, Hashable]:
+    """Return `(True, key)` iff `value` is deeply immutable and hashable (so its `_stated.stated` digest
+    cannot mutate in place), distinguishing types (`1` vs `True`), float NaN/signed zero, and cyclic/shared
+    immutable graph topology."""
+    if value is None:
+        return True, None
+    kind = type(value)
+    if kind in _GUARD_ATOMS or isinstance(value, np.dtype):
+        return True, (kind, repr(value) if kind in (float, complex) else value)
+    if kind is tuple and not value:
+        return True, (tuple, ())
+    if kind is frozenset and not value:
+        return True, (frozenset, ())
+    if isinstance(value, jax.sharding.PartitionSpec):
+        return True, (jax.sharding.PartitionSpec, value.partitions, tuple(value.unreduced),
+                      tuple(value.reduced), value.unreduced_kind)
+    if kind is jax.ShapeDtypeStruct and value.sharding is None:
+        return True, (jax.ShapeDtypeStruct, value.shape, value.dtype, value.weak_type)
+    if kind is SymbolicZero and type(value.aval) is ShapedArray:
+        sharding = value.aval.sharding
+        if sharding is None:
+            return True, (SymbolicZero, value.aval.shape, value.aval.dtype, value.aval.weak_type,
+                          tuple(value.aval.mat.varying), None)
+        if (isinstance(sharding, jax.sharding.NamedSharding)
+                and isinstance(sharding.mesh, jax.sharding.AbstractMesh)):
+            spec = sharding.spec
+            return True, (SymbolicZero, value.aval.shape, value.aval.dtype, value.aval.weak_type,
+                          tuple(value.aval.mat.varying), sharding.mesh, spec.partitions,
+                          tuple(spec.unreduced), tuple(spec.reduced), spec.unreduced_kind)
+    if isinstance(value, enum.Enum):
+        ok_cls, mod_ref = _live_class_ref(kind, library_mod, live_mod)
+        return (True, (enum.Enum, kind, mod_ref, value.name)) if ok_cls else (False, None)
     if isinstance(value, types.ModuleType):
         if (library_mod is not None and live_mod is not None
                 and library_mod(value.__name__) and live_mod(value) is value):
@@ -1361,51 +1410,13 @@ def _immutable_compound(
             if ok_cls:
                 return True, (type, value, mod_ref)
         return False, None
-    if library_fn is not None and isinstance(value, (types.FunctionType, functools.partial)):
-        fn_guard = _pure_function_guard(value, library_fn, allow_sealed=True, active=active)
-        if fn_guard is not None:
-            return True, ("fn", fn_guard)
-    if library_fn is not None and kind in (jax.custom_jvp, jax.custom_vjp):
-        return _immutable_custom_derivative(value, library_fn, library_mod, live_mod, active)
-    return False, None
-
-
-def _immutable_guard(
-    value,
-    library_fn: Callable[[types.FunctionType], bool] | None = None,
-    library_mod: Callable[[str | None], bool] | None = None,
-    live_mod: Callable[..., types.ModuleType | None] | None = None,
-    active: set[int] | None = None,
-) -> tuple[bool, Hashable]:
-    """Return `(True, key)` iff `value` is deeply immutable and hashable (so its `_stated.stated` digest
-    cannot mutate in place), distinguishing types (`1` vs `True`) and float NaN/signed zero."""
-    if value is None:
-        return True, None
-    kind = type(value)
-    if kind in _GUARD_ATOMS or isinstance(value, np.dtype):
-        return True, (kind, repr(value) if kind in (float, complex) else value)
-    if isinstance(value, jax.sharding.PartitionSpec):
-        return True, (jax.sharding.PartitionSpec, value.partitions, tuple(value.unreduced),
-                      tuple(value.reduced), value.unreduced_kind)
-    if kind is jax.ShapeDtypeStruct and value.sharding is None:
-        return True, (jax.ShapeDtypeStruct, value.shape, value.dtype, value.weak_type)
-    if (kind is SymbolicZero and type(value.aval) is ShapedArray
-            and value.aval.sharding is None):
-        return True, (SymbolicZero, value.aval.shape, value.aval.dtype, value.aval.weak_type,
-                      tuple(value.aval.mat.varying))
-    if isinstance(value, enum.Enum):
-        ok_cls, mod_ref = _live_class_ref(kind, library_mod, live_mod)
-        return (True, (enum.Enum, kind, mod_ref, value.name)) if ok_cls else (False, None)
-    if active is None:
-        active = set()
+    if seen is None:
+        seen = {}
     obj_id = id(value)
-    if obj_id in active:
-        return False, None
-    active.add(obj_id)
-    try:
-        return _immutable_compound(value, kind, library_fn, library_mod, live_mod, active)
-    finally:
-        active.discard(obj_id)
+    if (prior := seen.get(obj_id)) is not None:
+        return True, ("seen", prior)
+    seen[obj_id] = len(seen)
+    return _immutable_compound(value, kind, library_fn, library_mod, live_mod, seen)
 
 
 def _function_dict_key(
@@ -1413,14 +1424,29 @@ def _function_dict_key(
     library_fn: Callable[[types.FunctionType], bool],
     library_mod: Callable[[str | None], bool],
     live_mod: Callable[..., types.ModuleType | None],
-    active: set[int],
+    seen: dict[int, int],
 ) -> tuple[bool, Hashable]:
     """Guard for a library function's `__dict__`: empty, or `{"__wrapped__": immutable_target}`."""
     if not function.__dict__:
         return True, None
     if set(function.__dict__) != {"__wrapped__"}:
         return False, None
-    return _immutable_guard(function.__dict__["__wrapped__"], library_fn, library_mod, live_mod, active)
+    return _immutable_guard(function.__dict__["__wrapped__"], library_fn, library_mod, live_mod, seen)
+
+
+def _guard_subcallable(
+    target: Callable,
+    library_fn: Callable[[types.FunctionType], bool],
+    *,
+    allow_sealed: bool,
+    seen: dict[int, int],
+) -> Hashable | None:
+    """Guard a nested callable while recording/checking `seen` so cyclic references terminate cleanly."""
+    obj_id = id(target)
+    if (prior := seen.get(obj_id)) is not None:
+        return ("seen", prior)
+    seen[obj_id] = len(seen)
+    return _pure_function_guard(target, library_fn, allow_sealed=allow_sealed, seen=seen)
 
 
 def _pure_function_guard(
@@ -1428,27 +1454,27 @@ def _pure_function_guard(
     library_fn: Callable[[types.FunctionType], bool],
     *,
     allow_sealed: bool = False,
-    active: set[int] | None = None,
+    seen: dict[int, int] | None = None,
 ) -> Hashable | None:
     """Return an immutable guard key iff `function` is a library function (zero-closure or with deeply
     immutable closure cells, a sealed composite when `allow_sealed=True`, or a `functools.partial` over one)
     with deeply immutable defaults/arguments and at most an immutable `__wrapped__` target whose canonical
     `_stated.stated` digest cannot silently mutate."""
     _, _, _, _, _, library_mod, live_mod, closed_over = _span_key_deps()
-    if active is None:
-        active = set()
+    if seen is None:
+        seen = {id(function): 0}
     if isinstance(function, functools.partial) and type(function) is functools.partial:
         if function.__dict__:
             return None
-        inner = _pure_function_guard(function.func, library_fn, allow_sealed=allow_sealed, active=active)
+        inner = _guard_subcallable(function.func, library_fn, allow_sealed=allow_sealed, seen=seen)
         if inner is None:
             return None
-        ok_args, args_key = _immutable_guard(function.args, library_fn, library_mod, live_mod, active)
+        ok_args, args_key = _immutable_guard(function.args, library_fn, library_mod, live_mod, seen)
         if not ok_args:
             return None
         kw_parts: list[tuple[str, Hashable]] = []
         for name, bound in function.keywords.items():
-            ok_bound, bound_key = _immutable_guard(bound, library_fn, library_mod, live_mod, active)
+            ok_bound, bound_key = _immutable_guard(bound, library_fn, library_mod, live_mod, seen)
             if not ok_bound:
                 return None
             kw_parts.append((name, bound_key))
@@ -1457,15 +1483,17 @@ def _pure_function_guard(
         return None
     if (allow_sealed and not function.__dict__ and (deps := _SEALED_SPANS.get(function)) is not None
             and function.__defaults__ is None and function.__kwdefaults__ is None):
-        dep_guards = tuple(_pure_function_guard(dep, library_fn, active=active) for dep in deps)
-        if all(dep_guard is not None for dep_guard in dep_guards):
-            return ("sealed", weakref.ref(function), function.__code__, dep_guards)
+        dep_guards = tuple(
+            _guard_subcallable(dep, library_fn, allow_sealed=False, seen=seen) for dep in deps)
+        if any(dep_guard is None for dep_guard in dep_guards):
+            return None
+        return ("sealed", weakref.ref(function), function.__code__, dep_guards)
     if not library_fn(function):
         return None
-    ok_dict, wrapped_key = _function_dict_key(function, library_fn, library_mod, live_mod, active)
+    ok_dict, wrapped_key = _function_dict_key(function, library_fn, library_mod, live_mod, seen)
     if not ok_dict:
         return None
-    ok_def, def_key = _immutable_guard(function.__defaults__, library_fn, library_mod, live_mod, active)
+    ok_def, def_key = _immutable_guard(function.__defaults__, library_fn, library_mod, live_mod, seen)
     if not ok_def:
         return None
     if function.__kwdefaults__ is None:
@@ -1473,17 +1501,16 @@ def _pure_function_guard(
     else:
         kwdef_parts: list[tuple[str, Hashable]] = []
         for name, default in function.__kwdefaults__.items():
-            ok_default, default_key = _immutable_guard(default, library_fn, library_mod, live_mod, active)
+            ok_default, default_key = _immutable_guard(default, library_fn, library_mod, live_mod, seen)
             if not ok_default:
                 return None
             kwdef_parts.append((name, default_key))
         kwdef_key = tuple(kwdef_parts)
     if function.__closure__ is None and wrapped_key is None:
         source = live_mod(function)
-        if source is None:
-            return None
-        return ("pure", weakref.ref(function), weakref.ref(source), function.__module__,
-                function.__qualname__, function.__code__, def_key, kwdef_key)
+        if source is not None:
+            return ("pure", weakref.ref(function), weakref.ref(source), function.__module__,
+                    function.__qualname__, function.__code__, def_key, kwdef_key)
     source = live_mod(function, allow_local=True)
     if source is None or function.__globals__ is not source.__dict__:
         return None
@@ -1493,7 +1520,7 @@ def _pure_function_guard(
         if type(cell_value) is object:
             cell_keys.append((name, "sentinel"))
             continue
-        ok_cell, cell_key = _immutable_guard(cell_value, library_fn, library_mod, live_mod, active)
+        ok_cell, cell_key = _immutable_guard(cell_value, library_fn, library_mod, live_mod, seen)
         if not ok_cell:
             return None
         cell_keys.append((name, cell_key))

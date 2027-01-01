@@ -735,9 +735,11 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
 
     def _is_a_grad(ops: Sequence[tuple[tuple[int, ...], str]],
                    res: Sequence[tuple[tuple[int, ...], str]]) -> bool:
-        """Unambiguous `dA` `dot_general` (`normed [T, width]` x `d_low [T, depth]` -> `(width, depth)` or
-        3D `(knots, width, rank)` permutation), mathematically disjoint from `dB` `grouped_tgmm`."""
-        a_shapes = ((width, depth), (knots, width, rank), (width, knots, rank), (knots, rank, width))
+        """Unambiguous `dA` `dot_general` or `grouped_tgmm` (`normed [T, width]` x `d_low [T, depth]` ->
+        `(width, depth)`, `(1, width, depth)`, or 3D `(knots, width, rank)` permutation), mathematically
+        disjoint from `dB` `grouped_tgmm`."""
+        a_shapes = ((width, depth), (1, width, depth), (knots, width, rank), (width, knots, rank),
+                    (knots, rank, width))
         if not any(sh in a_shapes for sh, _ in res):
             return False
         x_rows = {math.prod(sh[:-1]) for sh, dt in ops
@@ -750,6 +752,8 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
         return bool(x_rows & low_rows)
 
     gmm = [c for c in launched_calls if c.kind == "rime" and c.name in ("gemm", "grouped_gmm")]
+    tgmm = [c for c in launched_calls
+            if c.kind == "rime" and c.name in ("gemm", "grouped_gmm", "grouped_tgmm")]
     fwd_a = any(any(sh in ((width, depth), (knots, width, rank)) and dt == "bf16" for sh, dt in ops)
                 and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "bf16"
                         for sh, dt in ops)
@@ -761,7 +765,8 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
                  and any(_is_low(sh, dt) for sh, dt in ops) for ops, _ in dots)
              or any(any(_is_low(sh, dt) for sh, dt in c.signature[0])
                     and any(_is_b(sh) and dt == "bf16" for sh, dt in c.signature[0]) for c in gmm))
-    rev_a = any(_is_a_grad(ops, res) for ops, res in dots)
+    rev_a = (any(_is_a_grad(ops, res) for ops, res in dots)
+             or any(_is_a_grad(c.signature[0], c.signature[1]) for c in tgmm))
     assert fwd_a and fwd_b and rev_a, (
         fwd_a, fwd_b, rev_a,
         [(ops, res) for ops, res in dots

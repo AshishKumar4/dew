@@ -68,10 +68,12 @@ from ..gemma3n import AltUp, clamped_predictions, rescale_to
 from ..host_memory import bank_row
 from ..hyper_connections import (
     Carried,
+    DeferredWrite,
     HyperConnections,
     collapse_streams,
     enter_streams,
-    leave_streams,
+    leave_streams_with_streams,
+    materialize_streams,
     stream_head,
 )
 from ..inputs import LayerInputs, PredictionPhase, coordinates_of
@@ -1246,11 +1248,14 @@ class CausalTransformer(LinearProducts):
             copies = [x[0]] + [rescale_to(project(copy), x[0])
                                for project, copy in zip(self.altup_unembed_projections, x[1:], strict=True)]
             x = jnp.mean(jnp.stack(copies), axis=0)
-        streams = x
         # Streams over a range of layers the stack does not end in left it plain (`leave_streams`).
         hc = self.hyper_connections
         if hc is not None and self.streams_end_stack:
-            x = leave_streams(x, hc, self.hc_head if hc.head in ('weighted', 'gated') else None)
+            head = self.hc_head if hc.head in ('weighted', 'gated') else None
+            streams, x = leave_streams_with_streams(x, hc, head)
+        else:
+            x = materialize_streams(x)
+            streams = x
         if self.attention_residuals is not None:
             # Every block is finished after the last layer, so the whole state,
             # the blocks and the last partial, is what the output site mixes
@@ -1715,7 +1720,8 @@ class CausalTransformer(LinearProducts):
             # The last layer's output as the stack returns it whatever runs it (`layer_state`),
             # before a model that carries several residual copies collapses them; it costs
             # nothing unless a caller opens the collection.
-            self.sow(_FINAL, 'states', residual, reduce_fn=lambda _, value: value, init_fn=lambda: None)
+            sown = materialize_streams(residual)
+            self.sow(_FINAL, 'states', sown, reduce_fn=lambda _, value: value, init_fn=lambda: sown)
         streams, x = self._collapse(residual)
         normed = self.exit_states(x)
         if (self.block_draft is not None and not self.is_initializing()
@@ -1729,7 +1735,7 @@ class CausalTransformer(LinearProducts):
         if (self.mtp_hyper_connections is not None and not self.is_initializing()
                 and self.is_mutable_collection('prediction_inputs')):
             self.sow('prediction_inputs', 'states', prediction,
-                     reduce_fn=lambda _, value: value, init_fn=lambda: None)
+                     reduce_fn=lambda _, value: value, init_fn=lambda: prediction)
         return hidden, prediction
 
     def looped(self, x, **stack):
@@ -1770,7 +1776,7 @@ class CausalTransformer(LinearProducts):
         `[B, S, M, D]` collapsed to the one residual as the stack's end collapses them (`_collapse`), then
         through the final norm (`normed_output`), placed as the stream is. A loop's every exit leaves so
         (`looping.run_loop`), the last pass's through `_exited`."""
-        if self.streams_end_stack and x.ndim == 4:
+        if self.streams_end_stack and (isinstance(x, DeferredWrite) or x.ndim == 4):
             x = self._collapse(x)[1]
         return constrain(residual_normed(self.norm, x) if self.normed_output else x, RESIDUAL)
 

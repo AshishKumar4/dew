@@ -1098,6 +1098,20 @@ def placed_as_rows(index: jax.Array | jax.ShapeDtypeStruct, batch: Batch) -> jax
     return jax.sharding.reshard(index, placed)
 
 
+def _held_norm_context(optimizer, native, stored, applied, opt_state, tables, norm, native_finite,
+                       *, gated: bool):
+    """Hold `norm` for `_widened_clip` whenever clipping runs first over the exact same widened leaves."""
+    if (not widens(optimizer) or applied is not None or tables.pads_parameters
+            or holds_back(opt_state) or any(host_tables.hosted(stored))):
+        return contextlib.nullcontext()
+    g_leaves, p_leaves = jax.tree.leaves(native), jax.tree.leaves(stored)
+    if len(g_leaves) != len(p_leaves) or not all(
+            jnp.promote_types(g.dtype, p.dtype) == at_least_fp32(g.dtype)
+            for g, p in zip(g_leaves, p_leaves, strict=True)):
+        return contextlib.nullcontext()
+    return held(jnp.where(native_finite, norm, jnp.zeros_like(norm)) if gated else norm)
+
+
 class Transaction:
     """Turn one or more microbatches into one optimizer update.
 
@@ -1550,8 +1564,9 @@ class Transaction:
             # (`Objective.projected`), and the step stores them projected again.
             stored = self.objective.projected(current.variables["params"], updated=False)
             progress = None if self.bound is None else self.progress(current)
-            # Muon's spread over the links of the mesh the update lies on (`spread_on`).
-            with spread_on(self.placed):
+            with (spread_on(self.placed), _held_norm_context(
+                    self.optimizer, native, stored, applied, current.opt_state, self.tables, norm,
+                    native_finite, gated=gated)):
                 update, opt_state = optimizer_update(self.optimizer, native, current.opt_state, stored,
                                                      qk=qk, statistics=statistics, progress=progress,
                                                      tables=self.tables)

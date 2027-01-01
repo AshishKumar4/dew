@@ -993,10 +993,13 @@ def test_adapted_shift_sm103_contracts_2d_without_trk_reductions():
             if any(len(dims) >= 3 and (set(dims) & {knots, rank}) and width in dims for dims in shapes):
                 rank3_adapter_dots.append((op.name, op.opcode, op.custom_call_target, shapes))
         assert not rank3_adapter_dots, rank3_adapter_dots
+        assert any(bin_info.kernel.startswith("rime_rows_mixed_sources_") for bin_info in vg_rime), vg_rime
         loops = [(op.proto.metadata.op_name, hlo.while_trips(op.proto.backend_config))
                  for op in ops if op.opcode == "while"]
-        assert all(trips is not None and trips.steps <= 4 for _, trips in loops), loops
-        _check_adapted_shift_pullback_ir(loss, specs, width=width, knots=knots, grouped=(at_shape[1] == 1))
+        assert not loops, loops
+        with generation.chosen(mixed_sources="xla"):
+            _check_adapted_shift_pullback_ir(
+                loss, specs, width=width, knots=knots, grouped=(at_shape[1] == 1))
 
 
 def _assert_leaves_near(got, ref, label: str, *, scaled: float) -> None:

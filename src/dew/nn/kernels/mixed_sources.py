@@ -252,6 +252,15 @@ def _stream_pullback(dn_w: jax.Array, stream: jax.Array, sri: jax.Array) -> jax.
     return inv * dn_w - (stream_dot * (inv ** 2)) * stream
 
 
+def _normed_stream_pullback(dn: jax.Array, normed: jax.Array, sri: jax.Array) -> jax.Array:
+    """Pull back `dn` through RMS normalization using already-normalized rows `normed = stream * sri`
+    so the widened FP32 `stream` need not remain live across surrounding adapter GEMMs."""
+    wide = jnp.result_type(dn.dtype, normed.dtype, sri.dtype, jnp.float32)
+    dn_w, n_w = dn.astype(wide), normed.astype(wide)
+    inv = sri.astype(wide)[..., None]
+    return inv * (dn_w - n_w * jnp.mean(dn_w * n_w, axis=-1, keepdims=True))
+
+
 def _adapted_forward(read: "_Read", dtype, *operands) -> tuple[tuple[jax.Array, jax.Array], tuple]:
     """Factored forward pass for `adapter_inputs` (rows 18759, 18792, 18794, 18901): delegates scoring and
     normalization to `_factored_read` (keeping `Partial` sources unformed to avoid extra `[R, D]` temps)
@@ -883,11 +892,17 @@ def _factored_tile(
     score_from: int, norm_eps: float, wide, dtype,
 ) -> tuple:
     """Single-pass tile evaluator for `_factored_read`: reads each source once to score `pos >= score_from`
-    against `q_rows` (`dots` and `rms_inv`) before updating `stream_c` (freeing each widened source early),
-    then normalizes `stream_c` once when `starts is not None`."""
+    against `q_rows` (`dots` and `rms_inv`) before updating `stream_c` (freeing each widened source early
+    and skipping concrete zero-weight starts), then normalizes `stream_c` once when `starts is not None`."""
     dots_t: list[jax.Array] = []
     rms_t: list[jax.Array] = []
     stream_c: jax.Array | None = None
+    static_starts = isinstance(starts, tuple)
+    single_pos: int | None = None
+    if static_starts:
+        nonzero = [(pos, w) for pos, w in enumerate(starts) if w != 0.0]
+        if len(nonzero) == 1 and nonzero[0][1] == 1.0:
+            single_pos = nonzero[0][0]
     for pos, src in enumerate(tile_sources):
         v_c = wide_source(src, wide)
         if pos >= score_from:
@@ -895,14 +910,24 @@ def _factored_tile(
             dots_t.append(jnp.sum(v_c * q_rows, axis=-1))
             rms_t.append(rms_statistics(v_c, norm_eps)[1][..., 0])
         if starts is not None:
-            term = jnp.asarray(starts[pos], wide) * v_c
+            if static_starts:
+                w = starts[pos]
+                if w == 0.0:
+                    continue
+                term = v_c if w == 1.0 else jnp.asarray(w, wide) * v_c
+            else:
+                term = jnp.asarray(starts[pos], wide) * v_c
             stream_c = term if stream_c is None else stream_c + term
     out_dots = jnp.stack(dots_t, axis=-1) if dots_t else None
     out_rms = jnp.stack(rms_t, axis=-1) if rms_t else None
     if starts is None:
         return out_dots, out_rms
-    assert stream_c is not None
-    inv = rms_statistics(stream_c, norm_eps)[1]
+    if stream_c is None:
+        stream_c = jnp.zeros_like(wide_source(tile_sources[0], wide))
+    if single_pos is not None and single_pos >= score_from:
+        inv = rms_t[single_pos - score_from][..., None]
+    else:
+        inv = rms_statistics(stream_c, norm_eps)[1]
     normed = normalized_stream_tile(stream_c, inv, dtype=dtype)
     return out_dots, out_rms, normed, inv[..., 0]
 
@@ -932,35 +957,18 @@ def _factored_read(
     if not need_scores and starts is None:
         dots_out, rms_out, normed, stream_rms_inv = None, None, None, None
     elif per == 1 and rows_a > knots:
-        def pull_tok(rowed):
-            tile_sources, w_c = rowed if need_scores else (rowed, None)
-            q_rows = None if w_c is None else knot_mix(w_c, q_wide)
-            return (), _factored_tile(tile_sources, q_rows, starts, score_from=score_from,
-                                      norm_eps=norm_eps, wide=wide, dtype=dtype)
-
-        rowed_tok = (active, w_wide) if need_scores else active
-        _, packed = over_row_tiles(pull_tok, rowed_tok, zero=())
+        q_rows = knot_mix(w_wide, q_wide) if need_scores else None
+        packed = _factored_tile(active, q_rows, starts, score_from=score_from,
+                                norm_eps=norm_eps, wide=wide, dtype=dtype)
         dots_out, rms_out, normed, stream_rms_inv = (
             (*packed, None, None) if starts is None else packed)
     else:
         q_mix = _knots_mixed(w_wide, q_wide, device_rows) if need_scores else None
-        if rows_a == 1:
-            def pull_1d(tile_sources):
-                return (), _factored_tile(tile_sources, q_mix, starts, score_from=score_from,
-                                          norm_eps=norm_eps, wide=wide, dtype=dtype)
-
-            _, packed = over_row_tiles(pull_1d, active, zero=())
-            dots_out, rms_out, normed, stream_rms_inv = (
-                (*packed, None, None) if starts is None else packed)
-        elif per > 1:
+        if rows_a > 1 and per > 1:
             q_batch = None if q_mix is None else q_mix[:, None, :]
             batched = tuple(_reshape_source(src, (rows_a, per, width)) for src in active)
-
-            def pull_batch(tile_sources):
-                return (), _factored_tile(tile_sources, q_batch, starts, score_from=score_from,
-                                          norm_eps=norm_eps, wide=wide, dtype=dtype)
-
-            _, packed = over_row_tiles(pull_batch, batched, axis=1, zero=())
+            packed = _factored_tile(batched, q_batch, starts, score_from=score_from,
+                                    norm_eps=norm_eps, wide=wide, dtype=dtype)
             dots_b, rms_b, normed_b, sri_b = (*packed, None, None) if starts is None else packed
             dots_out = None if dots_b is None else dots_b.reshape(total_rows, -1)
             rms_out = None if rms_b is None else rms_b.reshape(total_rows, -1)

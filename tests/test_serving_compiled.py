@@ -262,7 +262,9 @@ def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoder_
               if (*part.dimensions[-2:],) in matrices]
     assert not copied, copied
     alike = launched_alike(every, decoder.num_layers)
-    assert alike == (None if scan == "plain" else []), alike
+    # Device-resident CUDA decode unrolls short scans (`S <= 8`, `repeats <= 8`) for monolithic graph
+    # capture, while admitting prompts (`S > 8`) keep the rolled scan loop with zero invariant work inside.
+    assert alike == (None if scan == "plain" or not admitting else []), alike
 
 
 @pytest.mark.parametrize("target", ["sm90", "sm103"])

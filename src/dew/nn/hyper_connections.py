@@ -62,7 +62,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from typing import NamedTuple
+from typing import NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -73,7 +73,7 @@ from flax.typing import Dtype, PrecisionLike
 from dew.nn.activations import logistic, silu
 from dew.nn.dense import Dense
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.joined import concatenated_dense, concatenates, mapped_with
+from dew.nn.joined import concatenated_dense, concatenates, gated_site_projections, mapped_with
 from dew.nn.protocols import ProjectionGroup
 
 from .flops import projection_flops
@@ -88,9 +88,10 @@ from .precision import (
     float32_matmul,
     quantized,
     rms_of_total,
+    rounded_to,
     widened,
 )
-from .sharding import RESIDUAL, STREAMS, residual_axes, sums_first
+from .sharding import RESIDUAL, STREAMS, constrain, residual_axes, sums_first
 
 __all__ = ["HyperConnections"]
 
@@ -183,6 +184,47 @@ class Carried(NamedTuple):
     pre: jax.Array
 
 
+class DeferredWrite(NamedTuple):
+    """A gated hyper-connection's streams `[B, S, H, D]` beside the previous sublayer's unwritten
+    `(output, injection)` (`norms.Injected`), folded into the next `GatedResidual`'s `RMSNorm.seam`
+    so the streams are read once instead of written by standalone `gated_write` and read back immediately."""
+
+    streams: jax.Array
+    output: jax.Array
+    injection: jax.Array
+
+
+def deferred_write(streams: jax.Array, output: jax.Array, injection: jax.Array, *,
+                   match_streams: bool = False) -> DeferredWrite:
+    """Build a `DeferredWrite` matching `gated_write` and `stream_rms_normalized` rounding: wider
+    operands narrow to `streams.dtype` (preserving `rounded_to` on `injection`), and scanned carries
+    (`match_streams=True`) also match narrower operands to `streams.dtype` so carry dtypes stay uniform."""
+    dtype = streams.dtype
+    if jnp.result_type(streams, output) != dtype or (match_streams and output.dtype != dtype):
+        output = output.astype(dtype)
+    if jnp.result_type(streams, injection) != dtype:
+        injection = rounded_to(injection, dtype).astype(dtype)
+    elif match_streams and injection.dtype != dtype:
+        injection = injection.astype(dtype)
+    return DeferredWrite(streams, output, injection)
+
+
+@overload
+def materialize_streams(residual: jax.Array | DeferredWrite) -> jax.Array: ...
+
+
+@overload
+def materialize_streams(residual: Carried) -> Carried: ...
+
+
+def materialize_streams(residual: jax.Array | Carried | DeferredWrite) -> jax.Array | Carried:
+    """Apply any deferred gated write (`DeferredWrite`) into its streams (`gated_write`), leaving
+    ordinary arrays and `Carried` untouched."""
+    if isinstance(residual, DeferredWrite):
+        return gated_write(residual.streams, residual.injection, residual.output)
+    return residual
+
+
 def enter_streams(x: jax.Array, spec: HyperConnections) -> jax.Array | Carried:
     """The residual `[B, S, D]` entering the streams: copied into every one, `[B, S, H, D]`, with
     Single-Pass's first collapse, the first stream's (`Carried`). An mHC site's streams are stored as such:
@@ -203,9 +245,25 @@ def carried_parts(residual, spec: HyperConnections) -> tuple[jax.Array, jax.Arra
     return streams, pre
 
 
+def leave_streams_with_streams(residual, spec: HyperConnections,
+                               head: HyperHead | GatedResidual | None) -> tuple[jax.Array, jax.Array]:
+    """Return `(uncollapsed_streams, collapsed)` for `CausalTransformer._collapse`, folding any
+    `DeferredWrite` directly into a gated `head`'s `RMSNorm.seam` so MTP gets the materialized streams
+    without a standalone `gated_write`."""
+    if isinstance(residual, DeferredWrite) and spec.head == 'gated' and isinstance(head, GatedResidual):
+        taken = head(residual.streams, Injected(residual.output, residual.injection))
+        return constrain(taken.streams, STREAMS), taken.read
+    materialized = materialize_streams(residual)
+    return materialized, leave_streams(materialized, spec, head)
+
+
 def leave_streams(residual, spec: HyperConnections, head: HyperHead | GatedResidual | None):
     """The streams, or Single-Pass's `Carried`, collapsed back to `[B, S, D]` by `spec.head`: the carried
     `pre`, the learned `head` (V4's, Qwen4-Exp's gated read), or their mean."""
+    if isinstance(residual, DeferredWrite):
+        if spec.head == 'gated' and isinstance(head, GatedResidual):
+            return head(residual.streams, Injected(residual.output, residual.injection)).read
+        residual = materialize_streams(residual)
     streams, pre = carried_parts(residual, spec)
     if spec.head == 'carried':
         assert pre is not None
@@ -539,7 +597,7 @@ class GatedResidual(nn.Module):
         return self.model_flops(lengths)
 
     @nn.compact
-    def __call__(self, streams, branch: Injected | None = None) -> GatedRead:
+    def _apply_site(self, streams, branch: Injected | None, rime_read: bool) -> GatedRead:
         from dew.nn.kernels import gated_read
 
         batch, length, hc, width = streams.shape
@@ -549,20 +607,31 @@ class GatedResidual(nn.Module):
                                  name='hc_norm').seam(streams.reshape(batch, length, hc * width), branch,
                                                       axes=RESIDUAL)
         up_proj = dense(hc * width, name='input_mix_weight_up')
+        rank = self.projections()['input_mix_weight_down'][1]
         # Down and injection read the same stream rows regardless of whether a row
         # launch or the up projection consumes the gate below.
         if self.injects and self.has_variable('params', 'down_inject_proj'):
             group = self._down_group()
-            down, injected = group.split(dense(sum(group.widths), name=group.packed)(normed))
+            packed_down = dense(sum(group.widths), name=group.packed)
+            down_projs: tuple[Dense, ...] = (packed_down,)
         else:
-            down_proj = dense(self.projections()['input_mix_weight_down'][1], name='input_mix_weight_down')
+            down_proj = dense(rank, name='input_mix_weight_down')
             inject_proj = dense(hc, name='block_inject_weight') if self.injects else None
-            if inject_proj is None:
-                down, injected = down_proj(normed), None
-            elif concatenates((down_proj, inject_proj), normed):
-                down, injected = concatenated_dense(normed, (down_proj, inject_proj))
-            else:
-                down, injected = down_proj(normed), inject_proj(normed)
+            down_projs = (down_proj,) if inject_proj is None else (down_proj, inject_proj)
+
+        if rime_read and (fused := gated_site_projections(
+                down_projs, up_proj, normed, rank=rank, hc=hc, injects=self.injects)) is not None:
+            read, injected = fused
+            return GatedRead(read, injected, summed.reshape(streams.shape))
+
+        if len(down_projs) == 1 and self.injects:
+            down, injected = self._down_group().split(down_projs[0](normed))
+        elif len(down_projs) == 1:
+            down, injected = down_projs[0](normed), None
+        elif concatenates(down_projs, normed):
+            down, injected = concatenated_dense(normed, down_projs)
+        else:
+            down, injected = down_projs[0](normed), down_projs[1](normed)
 
         def gates(rows):
             return silu(rows / hc)
@@ -570,8 +639,7 @@ class GatedResidual(nn.Module):
         # Keep the gate producers beside their products. A row walk reads adjacent
         # streams in place, while an elementwise program stays inside the map.
         gated = functools.partial(_gated_read, hc)
-        if (not self.is_initializing()
-                and gated_read.implementation(normed, hc, self.dtype, axes=RESIDUAL) == "rime"):
+        if rime_read:
             up = mapped_with(up_proj, down, gates, lambda value: value)
             if up is None:
                 up = up_proj(gates(down))
@@ -589,6 +657,29 @@ class GatedResidual(nn.Module):
                 read = gated(up_proj(gates(down)), normed)
         return GatedRead(read, None if injected is None else 2 * logistic(injected / hc),
                          summed.reshape(streams.shape))
+
+    def __call__(self, streams, branch: Injected | None = None) -> GatedRead:
+        from dew.nn.kernels import gated_read
+
+        batch, length, hc, width = streams.shape
+        flat_streams = streams.reshape(batch, length, hc * width)
+        rime_read = (not self.is_initializing()
+                     and gated_read.implementation(flat_streams, hc, self.dtype, axes=RESIDUAL) == "rime")
+        rank = self.projections()['input_mix_weight_down'][1]
+        up_bytes = batch * length * hc * width * jnp.dtype(self.dtype or streams.dtype).itemsize
+        # When the expanded stream activations (`normed` + `up`, `[B, S, H * D]`) exceed the
+        # streaming working-set budget and dwarf the low-rank bottleneck, recompute the cheap
+        # site during backward instead of pinning 2 * H * D activations across every layer.
+        if (not self.is_initializing() and rime_read and hc * width > rank * 4
+                and up_bytes > norm_swiglu.streaming_working_bytes()):
+            def run(module: GatedResidual, streams_in, branch_in) -> GatedRead:
+                return module._apply_site(streams_in, branch_in, rime_read=True)
+
+            return nn.remat(
+                run,
+                policy=jax.checkpoint_policies.nothing_saveable,
+            )(self, streams, branch)
+        return self._apply_site(streams, branch, rime_read=rime_read)
 
 
 def _gated_read(hc: int, up: jax.Array, normed: jax.Array) -> jax.Array:
@@ -626,6 +717,10 @@ def collapse_streams(streams, head: HyperHead | GatedResidual | None):
     Without a head that is their mean (modeling_glm5_next.py:301-302), and
     with one it is the head's weighted sum, or Qwen4-Exp's gated read.
     """
+    if isinstance(streams, DeferredWrite):
+        if isinstance(head, GatedResidual):
+            return head(streams.streams, Injected(streams.output, streams.injection)).read
+        streams = materialize_streams(streams)
     if head is None:
         return jnp.mean(streams, axis=2)
     collapsed = head(streams)

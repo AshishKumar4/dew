@@ -437,3 +437,51 @@ def test_recomputed_pipeline_preserves_updates_and_sown_values(shape, scan):
         assert_as_exact(as_given(placed(rerun)), as_given(placed(run)), draw,
                         f"a recomputed {shape} pipeline's step, scan {scan}", seeds=STEP_SEEDS,
                         truth_fn=placed(wide_step(plain)))
+
+
+def test_cuda_decode_scan_unrolls_short_resident_scans():
+    """Device-resident CUDA decode unrolls short scans (`S <= 8`, `repeats <= 8`) directly without a caller
+    ContextVar and matches the scanned decode logits, while prefill (`S > 8`), forced
+    `layer_scan='scanned'`, and CPU stay rolled."""
+    from dew.nn.backbones import decoder_stages, layer_names
+    from dew.nn.kernels import generation
+    from dew.nn.programs import equations
+
+    ids = batch()["text"][:, :-1]
+    short_dense = model_for("dense", num_nextn_predict_layers=0, remat="minimal", dropout_rate=0.0).clone(
+        num_layers=3)
+    dec_vars = nn.unbox(jax.jit(short_dense.init)(jax.random.key(3), ids))
+    with decoder_stages.decoding(short_dense):
+        stacked_vars = layer_names.scanned_store(short_dense, dec_vars)
+    with generation.chosen(attention="xla"):
+        _, dec_cache = short_dense.apply(stacked_vars, ids[:, :4], decode=True, mutable=["cache"])
+    dec_store = {**stacked_vars, **dec_cache}
+
+    def _decode_unrolls(seq_len: int, *, target: str = "sm103", forced_scan: bool = False) -> list[int]:
+        step_ids = jnp.zeros((ids.shape[0], seq_len), jnp.int32)
+        scan_ctx = generation.chosen(layer_scan="scanned") if forced_scan else contextlib.nullcontext()
+        with scan_ctx, generation.assumed(target), generation.chosen(attention="xla"):
+            jaxpr = jax.make_jaxpr(
+                lambda store, x: short_dense.apply(store, x, decode=True, mutable=["cache"])
+            )(dec_store, step_ids).jaxpr
+        return [e.params.get("unroll", 1) for e in equations(jaxpr)
+                if e.primitive.name == "scan" and e.params.get("length") == 3]
+
+    dec_cuda = _decode_unrolls(1, target="sm103")
+    dec_prefill = _decode_unrolls(16, target="sm103")
+    dec_forced = _decode_unrolls(1, target="sm103", forced_scan=True)
+    dec_cpu = _decode_unrolls(1, target="cpu")
+    assert dec_cuda and all(u == 3 for u in dec_cuda), dec_cuda
+    assert dec_prefill and all(u == 1 for u in dec_prefill), dec_prefill
+    assert dec_forced and all(u == 1 for u in dec_forced), dec_forced
+    assert dec_cpu and all(u == 1 for u in dec_cpu), dec_cpu
+    step_ids = ids[:, 4:5]
+    with generation.assumed("sm103"), generation.chosen(attention="xla"):
+        unrolled_out, _ = jax.jit(
+            lambda store, x: short_dense.apply(store, x, decode=True, mutable=["cache"])
+        )(dec_store, step_ids)
+    with generation.assumed("sm103"), generation.chosen(layer_scan="scanned", attention="xla"):
+        scanned_out, _ = jax.jit(
+            lambda store, x: short_dense.apply(store, x, decode=True, mutable=["cache"])
+        )(dec_store, step_ids)
+    np.testing.assert_array_equal(np.asarray(unrolled_out), np.asarray(scanned_out))

@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 
 from jax.extend.core import create_call_primitive
 
+from dew._cache import IdentityCache
+
 if TYPE_CHECKING:
     from dew.nn.derivatives import Statement
 
@@ -57,11 +59,11 @@ class Protected:
         read once a kind at its first comparison."""
         if self.declared is None:
             return (self.computes,)
-        held = self.__dict__.get("keyed")
-        if held is None:
-            held = (self.computes, self.declared.key())
-            object.__setattr__(self, "keyed", held)
-        return held
+        declared = self.declared
+        return _PROTECTED_KEYS.get_or_set(self, lambda: (self.computes, declared.key()))
+
+
+_PROTECTED_KEYS: IdentityCache[Protected, tuple] = IdentityCache()
 
 
 def stated_operation(equation) -> Callable | None:

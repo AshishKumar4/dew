@@ -192,7 +192,7 @@ class FixedRouters:
     balanced: set[tuple[str, ...]] = dataclasses.field(default_factory=set)
 
 
-_FIXED: contextvars.ContextVar[FixedRouters | None] = _cache.collecting(_cache.outside_pricing(
+_FIXED: contextvars.ContextVar[FixedRouters | None] = _cache.collecting(_cache.outside_launch(
     contextvars.ContextVar("dew_fixed_routers", default=None)), "trained")
 """The open `fixed_routers` block's findings, None outside one: a collection a trace adds its trained routers
 to (`_cache.collecting`), so a held span taken in another block adds the routers it found to that block's,
@@ -1800,10 +1800,10 @@ def _sorted_locally[Parameters](
                 # slot's row its zeros (`ZeroesUngrouped`), the devices' own experts' summed first.
                 slot_weights = jax.lax.stop_gradient(weights.ravel()[order])
                 combine = Combined(order, table, weights, slot_weights, first, wide=summed is not None)
-                rows = Gathered(tokens, slot_tokens(order, top_k), combine, by_token=table, weights=by)
+                rows = Gathered(tokens, combine.rows, combine, by_token=table, weights=by)
                 out, observed = gathered_project(rows, sizes, ordered.ids, parameters)
                 return _summed_as(out, summed).reshape(*x.shape[:-1], out.shape[-1]), observed
-            rows = Gathered(tokens, slot_tokens(order, top_k), None, by_token=table, weights=by)
+            rows = Gathered(tokens, Gather(order, top_k, in_range=True), None, by_token=table, weights=by)
             if gathered_project is None:
                 projected, observed = project(gathered(rows), sizes, ordered.ids, parameters)
             else:
@@ -1813,7 +1813,7 @@ def _sorted_locally[Parameters](
             return _summed_as(out, summed).reshape(*x.shape[:-1], out.shape[-1]), observed
         weights = None if input_weights is None else _permute(input_weights.ravel(), order, inverse())
         if gathered_project is not None:
-            rows = Gathered(tokens, slot_tokens(order, top_k), order, weights,
+            rows = Gathered(tokens, Gather(order, top_k, in_range=True), order, weights,
                             by_token=inverse().reshape(-1, top_k))
             projected, observed = gathered_project(rows, sizes, ordered.ids, parameters)
             projected = kept(projected, experts)

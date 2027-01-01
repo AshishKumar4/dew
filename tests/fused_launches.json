@@ -3316,7 +3316,7 @@
      }
     },
     "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/shard_map/dot_general": {
-     "bf16 bf16 f32 -> bf16": {
+     "bf16 f32 f32 -> bf16": {
       "sm103": 9
      }
     },
@@ -3391,7 +3391,7 @@
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.one_pass/CausalTransformer.stack/jvp()/shard_map/dot_general": {
-     "bf16 bf16 f32 -> bf16": {
+     "bf16 f32 f32 f32 -> bf16": {
       "sm103": 6
      }
     },
@@ -3400,11 +3400,6 @@
       "sm103": 6
      },
      "bf16 f32 -> bf16": {
-      "sm103": 6
-     }
-    },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.one_pass/CausalTransformer.stack/shard_map/while/body/dot_general": {
-     "bf16 f32 f32 f32 -> f32 f32": {
       "sm103": 6
      }
     },
@@ -3450,11 +3445,6 @@
       "sm103": 2
      },
      "bf16 f32 -> bf16": {
-      "sm103": 2
-     }
-    },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/loop_read_4.shifted/CausalTransformer.one_pass/loop_read_4.shifted/shard_map/while/body/dot_general": {
-     "bf16 f32 f32 f32 -> f32 f32": {
       "sm103": 2
      }
     },

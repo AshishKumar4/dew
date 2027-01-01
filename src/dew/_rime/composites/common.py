@@ -216,14 +216,18 @@ class Launch:
                        *self.operands)
 
 
+def unplaced(operand):
+    """An array or abstract value as Rime's planner reads it: shape, dtype, and weak type alone."""
+    return _unplaced(jax.typeof(operand) if isinstance(operand, _ARRAYS) else operand)
+
+
 def launch(run: Callable, *operands, **attrs) -> Launch:
     """`run(*operands, **attrs)`'s launches as Rime's planner is asked of them (`Launch`), each array operand
-    (a tracer, an abstract value) at its shape, dtype and weak type alone (`_unplaced`): a dispatch launches
+    (a tracer, an abstract value) at its shape, dtype and weak type alone (`unplaced`): a dispatch launches
     a shard's whole rows each (a rows family's map), whose launches a planner reads at their rows' widths
     and dtypes, so they are planned unplaced, never traced under a mesh's placement of the call's (an
     Explicit axis splitting its rows, which a launch's flattening of them cannot keep)."""
-    return Launch(run, tuple(_unplaced(jax.typeof(operand) if isinstance(operand, _ARRAYS) else operand)
-                             for operand in operands), tuple(sorted(attrs.items())))
+    return Launch(run, tuple(unplaced(operand) for operand in operands), tuple(sorted(attrs.items())))
 
 
 def _unplaced(operand):
@@ -407,7 +411,7 @@ def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
         return "held", id(leaf)
 
     keyed = value_json.held_key(jax.tree.map(abstract, asked), held)
-    return (sm, options.trace_context(launch=True), keyed), tuple(held)
+    return (sm, options.trace_context(facts_apart=True, launch=True), keyed), tuple(held)
 
 
 _ARRAYS = (jax.Array, np.ndarray)

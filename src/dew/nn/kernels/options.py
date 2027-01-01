@@ -1008,7 +1008,8 @@ def _accepted(kept_from: list[jax.stages.Lowered], lowered: jax.stages.Lowered, 
     return _Accepted(None, refused, reads, _visible_outputs(lowered))
 
 
-_PASSING: contextvars.ContextVar[bool] = contextvars.ContextVar("outer_program_passing", default=False)
+_PASSING: contextvars.ContextVar[bool] = _cache.outside_launch(
+    contextvars.ContextVar("outer_program_passing", default=False))
 """Whether an `OuterProgram`'s trace encloses the current call."""
 
 

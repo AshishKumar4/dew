@@ -493,19 +493,21 @@ def _declared[**Question, Answer](reader: Callable[Question, Answer], scope: Sco
         answer = reader(*question, **named)
         if not (recordings := _reaching(scope)):
             return answer
-        held = stated(answer)
+        held = answer if type(answer) in _PLAIN else stated(answer)
         if located is None:
             if not question and not named:
                 key, ask = zero_key, zero_ask
             else:
-                key = _key(name, question, named)
+                key = ((name, (question, ()))
+                       if not named and len(question) == 1 and type(question[0]) in _PLAIN
+                       else _key(name, question, named))
 
                 def ask() -> Hashable:
-                    return stated(reader(*question, **named))
+                    return stated(raw_reader(*question, **named))
             already = True
             for each in recordings:
                 prev = each.reads.get(key)
-                if prev is None or not alike(held, prev[1]):
+                if prev is None or (prev[1] is not held and not alike(held, prev[1])):
                     already = False
                     break
             if already:

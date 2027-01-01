@@ -1292,12 +1292,76 @@ def _lane_last(inverse):
     return jnp.moveaxis(inverse[..., 0], 0, -1)
 
 
+def _fused_lane_dots(lanes: jax.Array, queries: jax.Array, *, eps: float) -> jax.Array:
+    """Normalized dot products `[*lead, H, J]` of local `lanes` `[H, *lead, D]` against `queries` `[H, J, D]`
+    with small `J <= 8`: factors scalar `inv_rms` out of the matmul and uses a bound custom pullback that
+    retains only `(inv, dots)` (`~6 MiB`), unrolling the tiny `J`-term cotangent sum so XLA fuses it with the
+    norm term into one `bf16` kernel with zero `[H, R, D]` FP32 buffer and zero `while`/`DUS` chunk loops."""
+    count, width = lanes.shape[0], lanes.shape[-1]
+    lead = lanes.shape[1:-1]
+    local_rows = math.prod(lead)
+    num_q = queries.shape[1]
+    wide = at_least_fp32(lanes.dtype, queries.dtype)
+    inv_sqrt_d = width ** -0.5
+
+    def meaning(lanes_in: jax.Array, queries_in: jax.Array) -> jax.Array:
+        rows, inverse = _rows_and_inverse(lanes_in, eps)
+        return (jnp.einsum('h...d,hjd->...hj', rows, queries_in.astype(wide))
+                * _lane_last(inverse)[..., None] * inv_sqrt_d)
+
+    def forward(lanes_in: jax.Array, queries_in: jax.Array):
+        l3 = lanes_in.reshape(count, local_rows, width)
+        rows_w = l3.astype(wide)
+        inv = rms_statistics(rows_w, eps)[1]
+        q_w = queries_in.astype(wide)
+        raw = jnp.stack([jnp.sum(rows_w * q_w[:, j:j + 1, :], axis=-1) for j in range(num_q)], axis=-1)
+        dots = raw * (inv * jnp.asarray(inv_sqrt_d, wide))
+        out = jnp.moveaxis(dots, 0, -2).reshape(*lead, count, num_q)
+        return out, (inv, dots)
+
+    def pulled(saved, operands, cotangent, live):
+        inv, dots = saved
+        lanes_in, queries_in = operands
+        l3 = lanes_in.reshape(count, local_rows, width)
+        rows_w = l3.astype(wide)
+        g = jnp.moveaxis(cotangent.reshape(local_rows, count, num_q), -2, 0).astype(wide)
+        g_scaled = g * (inv * jnp.asarray(inv_sqrt_d, wide))
+        outs: list[jax.Array] = []
+        for operand in live:
+            if operand == 0:
+                q_w = queries_in.astype(wide)
+                acc = g_scaled[:, :, 0:1] * q_w[:, 0:1, :]
+                for j in range(1, num_q):
+                    acc = acc + g_scaled[:, :, j:j + 1] * q_w[:, j:j + 1, :]
+                norm_term = (inv * inv) * (
+                    jnp.sum(g * dots, axis=-1, keepdims=True) * jnp.asarray(1.0 / width, wide))
+                outs.append((acc - rows_w * norm_term).astype(lanes_in.dtype).reshape(lanes_in.shape))
+            else:
+                outs.append(jnp.stack(
+                    [jnp.sum(g_scaled[:, :, j:j + 1] * rows_w, axis=1) for j in range(num_q)],
+                    axis=1,
+                ).astype(queries_in.dtype))
+        return tuple(outs)
+
+    def value(lanes_in: jax.Array, queries_in: jax.Array) -> jax.Array:
+        return forward(lanes_in, queries_in)[0]
+
+    return bind(
+        Statement("test_replayed_cross_pass_memory_matches_forward_gradients_and_drops_carried_sm103_lanes",
+                  meaning=meaning),
+        Realization(value, kind=KernelGlue(), forward=forward, pulled=pulled),
+    )(lanes, queries)
+
+
 def _local_lane_dots(lanes: jax.Array, queries: jax.Array, eps: float, *,
                      chunk_bytes: int | None = None) -> jax.Array:
     """Normalized dot products `[*lead, H, J]` of local `lanes` `[H, *lead, D]` against `queries` `[H, J, D]`
     under the shared `streaming_working_bytes` / `streaming_row_chunk` working-set policy."""
-    count, *lead, width = lanes.shape
+    count, width = lanes.shape[0], lanes.shape[-1]
+    lead = lanes.shape[1:-1]
     local_rows = math.prod(lead)
+    if chunk_bytes is None and 0 < queries.shape[1] <= 8:
+        return _fused_lane_dots(lanes, queries, eps=eps)
     elem_bytes = max(4, jnp.dtype(lanes.dtype).itemsize)
     budget = streaming_working_bytes() if chunk_bytes is None else chunk_bytes
     chunk_rows = streaming_row_chunk(local_rows, width * elem_bytes, chunk_bytes=budget)

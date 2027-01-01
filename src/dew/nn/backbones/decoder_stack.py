@@ -43,7 +43,7 @@ from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..expert_parameters import BANKED_EXPERTS, at_iteration, experts_apart, holds_experts
 from ..host_memory import Index, fetched_at, fetched_layer, fetched_row, fetched_with_layers, on_host
-from ..hyper_connections import Carried
+from ..hyper_connections import Carried, DeferredWrite, deferred_write, materialize_streams
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
 from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, pooled_as, regrouped_rows
@@ -1065,7 +1065,7 @@ def _run_module(block: Block, specs: Sequence[LayerSpec], first: int, count: int
                          name=group_name(first, count))
 
 
-def layer_boundary(x: jax.Array, following: nn.Module) -> tuple[jax.Array, Mapping[str, object]]:
+def layer_boundary[Hidden](x: Hidden, following: nn.Module) -> tuple[Hidden, Mapping[str, object]]:
     """`x`, the input of a layer `following` runs next to, and `following`'s parameters, through one tie
     (`formed_together`: identity forward, so the forward's weight gathers schedule as before, its reverse
     holding their cotangents together): `x`'s cotangent leaves
@@ -1092,8 +1092,8 @@ def tied_runs(groups: Sequence[tuple[int, int]]) -> frozenset[int]:
                      if groups[position - 1][1] == 1 and groups[position][1] == 1)
 
 
-def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Module, x: jax.Array,
-                  per_layer_input, store, given) -> tuple:
+def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Module,
+                  x: jax.Array | DeferredWrite, per_layer_input, store, given) -> tuple:
     """`step` of a run of one, its parameters the boundary before it `held` where it tied them
     (`layer_boundary`), traced as a tied layer (`sharding.tied_at_layer`); as it is where none did."""
     if held is None:
@@ -1104,12 +1104,72 @@ def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Mod
         return tied(run, x, per_layer_input, store, given)
 
 
-def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[LayerSpec], x: jax.Array, *,
+def _defer_gated_run(run: "DecoderBlock | PipelineStage", following: "DecoderBlock | PipelineStage | None",
+                     x: jax.Array | DeferredWrite, *, count: int, periodic: bool, layer_bank, run_writes,
+                     fetching: bool, train: bool, decode: bool, store, inputs,
+                     body_specs: Sequence[LayerSpec], defer_exit: bool) -> bool:
+    """Whether `run` should leave its FFN gated write deferred (`DeferredWrite`) for the next site."""
+    if layer_bank is not None or fetching:
+        return False
+    if count == 1:
+        return run.defers_gated_write() and ((following is not None and following.accepts_deferred_write())
+                                             or (following is None and defer_exit))
+    if periodic or not run.defers_scanned_carry(x):
+        return False
+    return not (run_writes is None and _updates_in_backward(
+        run, body_specs, train=train, decode=decode, fetching=fetching, store=store, inputs=inputs))
+
+
+def _carry_deferred(x: jax.Array | DeferredWrite) -> jax.Array | DeferredWrite:
+    """Apply `residual_carry` to streams (and matching placement to a `DeferredWrite`'s output/injection)."""
+    if not isinstance(x, DeferredWrite):
+        return residual_carry(x)
+    from ..sharding import RESIDUAL, logical_spec, placed_back
+
+    return deferred_write(
+        residual_carry(x.streams),
+        residual_carry(x.output),
+        placed_back(logical_spec((*RESIDUAL[:-1], None), x.injection.shape), x.injection),
+        match_streams=True,
+    )
+
+
+def _make_run_step(*, bank, run_writes, passes, defer_layer: bool, train: bool, decode: bool,
+                   attention_metadata) -> Callable:
+    """Build the per-iteration `step` callable for `_scanned_runs`, preserving its `step` scope name."""
+    def step(layer, carry, per_layer_input, store, given, *, row=None, write_row=None):
+        written = None if store is None else {**passes.stripped(store), **given}
+        writes = None if run_writes is None or write_row is None else run_writes.at(*write_row)
+        stage = isinstance(layer, PipelineStage)
+        step_bank, carry, applied, span = _iteration_bank(bank, carry, row, writes, stage=stage)
+        slot = None if writes is None or stage or span is not None else writes.slot(0)
+        if slot is not None:
+            written = {**(written or {}), WRITE_CONTROL_KEY: slot}
+        read = {} if step_bank is None else {"prior_bank": step_bank}
+        defer_kw = {"defer_write": True} if defer_layer and not stage else {}
+        out = layer(carry, train=train, decode=decode, kv_store=written, per_layer_input=per_layer_input,
+                    attention_metadata=attention_metadata, **read, **defer_kw)
+        layer_writes = None
+        if isinstance(out, WriteCarry):
+            out, layer_writes = out.stream, out.writes
+        elif slot is not None and written is not None:
+            layer_writes = written.pop(WRITE_CONTROL_KEY).written
+        if applied is not None:
+            out = applied.unshifted(out)
+        out = out if span is None else span.carried(out)
+        return out, passes.changes(written, store), layer_writes, passes.of(written, given)
+
+    return step
+
+
+def _scanned_runs(runs: "Sequence[DecoderBlock | PipelineStage]", groups: Sequence[tuple[int, int]],
+                  specs: Sequence[LayerSpec], x: jax.Array | DeferredWrite, *,
                   fetching: bool, train: bool, decode: bool, kv_store, per_layer_input, attention_metadata,
                   remats: Sequence[RematPolicy | None],
                   prior_bank: (jax.Array | ReadBank | PeriodReads | SpanReads | PassRead | WriteSpec
                                | None) = None,
-                  publishes: bool = True) -> jax.Array | SpanCarry | WriteCarry:
+                  publishes: bool = True,
+                  defer_exit: bool = False) -> jax.Array | DeferredWrite | SpanCarry | WriteCarry:
     """`run_stack` without the inference prefetch: each run of one layer called as the plain loop calls it,
     and each longer run under flax's scan, a periodic run's (a `PipelineStage` of its period) over its
     repeats. Training, or a forward that keeps intermediates, through host-resident banks scans with
@@ -1130,6 +1190,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
     base_layer = groups[0][0] if groups else 0
     collected_writes: list[jax.Array] = []
     for position, (run, (first, count), remat) in enumerate(zip(runs, groups, remats, strict=True)):
+        if layer_bank is not None:
+            x = materialize_streams(x)
         if (layer_bank is not None and not decode
                 and not isinstance(layer_bank, ReadBank | PeriodReads | SpanReads | PassRead)):
             # `x`'s cotangent leaves each run only with the bank's formed (`formed_together`): the bank's
@@ -1145,33 +1207,13 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
         run_writes, write_rows = _run_writes(write_spec, pass_slot, layer_bank, first - base_layer, count,
                                              len(body_specs))
         passes = _run_passes(store, body_specs, first, count)
-        def step(layer, carry, per_layer_input, store, given, *, row=None, bank=layer_bank, write_row=None,
-                 run_writes=run_writes, passes=passes):
-            # A provider writes its keys and values into the store it is given; inside a lifted
-            # transform the writes come back explicitly, as `DecoderBlock.__call__`'s remat returns
-            # them, so no tracer of the transform leaks through the dict; its own rows of pass publications.
-            written = None if store is None else {**passes.stripped(store), **given}
-            # The iteration's write control: its layers' priors and tables of the run's.
-            writes = None if run_writes is None or write_row is None else run_writes.at(*write_row)
-            stage = isinstance(layer, PipelineStage)
-            bank, carry, applied, span = _iteration_bank(bank, carry, row, writes, stage=stage)
-            # A layer of its own reads its control from its store, which it leaves its write in.
-            slot = None if writes is None or stage or span is not None else writes.slot(0)
-            if slot is not None:
-                written = {**(written or {}), WRITE_CONTROL_KEY: slot}
-            read = {} if bank is None else {"prior_bank": bank}
-            out = layer(carry, train=train, decode=decode, kv_store=written, per_layer_input=per_layer_input,
-                        attention_metadata=attention_metadata, **read)
-            layer_writes = None
-            if isinstance(out, WriteCarry):
-                out, layer_writes = out.stream, out.writes
-            elif slot is not None and written is not None:
-                layer_writes = written.pop(WRITE_CONTROL_KEY).written
-            if applied is not None:
-                out = applied.unshifted(out)
-            out = out if span is None else span.carried(out)
-            return out, passes.changes(written, store), layer_writes, passes.of(written, given)
-
+        following = runs[position + 1] if position + 1 < len(runs) else None
+        defer_layer = _defer_gated_run(
+            run, following, x, count=count, periodic=periodic, layer_bank=layer_bank, run_writes=run_writes,
+            fetching=fetching, train=train, decode=decode, store=store, inputs=inputs,
+            body_specs=body_specs, defer_exit=defer_exit)
+        step = _make_run_step(bank=layer_bank, run_writes=run_writes, passes=passes, defer_layer=defer_layer,
+                              train=train, decode=decode, attention_metadata=attention_metadata)
         stepped = (functools.partial(step, row=_first_read_row(layer_bank, read_rows), write_row=write_rows)
                    if count == 1 and (read_rows is not None or write_rows is not None) else step)
         if fetching:
@@ -1185,7 +1227,6 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # 19419).
             stepped = nn.remat(fixed_remat(nn.map_variables(
                 stepped, mapped_collections=True, trans_in_fn=fetched_layer, init=False, mutable=True)))
-        following = runs[position + 1] if position + 1 < len(runs) else None
         held, tied = tied, None
         if ties and position + 1 in tying and following is not None and weights_apart(following):
             x, tied = layer_boundary(x, following)
@@ -1199,9 +1240,11 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 run, body_specs, train=train, decode=decode, fetching=fetching, store=store, inputs=inputs):
             # A run reading a pass's bank scans as below: the in-backward run applies a layer on its weights
             # and the call's metadata alone (`_updated_in_backward`), its carry placed as below's.
-            x = _updated_in_backward(run, residual_carry(x), attention_metadata, remat, first)
-        elif len(runs) == 1 and _spans_alone(layer_bank, run, x, periodic=periodic, train=train,
-                                             decode=decode, fetching=fetching, inputs=inputs):
+            x = _updated_in_backward(run, residual_carry(materialize_streams(x)), attention_metadata,
+                                     remat, first)
+        elif len(runs) == 1 and _spans_alone(layer_bank, run, materialize_streams(x), periodic=periodic,
+                                             train=train, decode=decode, fetching=fetching, inputs=inputs):
+            x = materialize_streams(x)
             kept = _kept_without_a_rung(remat) if remat is None or remat.recompute else None
             spanned, published = spanned_run(
                 run, x if layer_bank is None else SpanCarry(x, layer_bank.state), layer_bank, read_rows,
@@ -1213,16 +1256,27 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
-            x = residual_carry(x)
+            if defer_layer:
+                if isinstance(x, jax.Array):
+                    x = DeferredWrite(x, jnp.zeros_like(x[:, :, 0, :]), jnp.zeros_like(x[..., 0]))
+                x = _carry_deferred(x)
+            else:
+                x = residual_carry(materialize_streams(x))
             with scanned_run(run.path, first, run_period(run)):
-                carry = SpanCarry(x, layer_bank.state) if isinstance(layer_bank, SpanReads) else x
+                carry = (SpanCarry(materialize_streams(x), layer_bank.state)
+                         if isinstance(layer_bank, SpanReads) else x)
                 x, layer_writes, published = _scanned_run(
                     run, carry, stepped, store, inputs, count=count, periodic=periodic, fetching=fetching,
                     train=train, decode=decode, remat=remat, read_rows=read_rows, write_rows=write_rows,
                     passes=passes, body_specs=body_specs)
             collected_writes.extend(layer_writes or ())
             passes.update(store, {}, published, scanned=True)
-    return WriteCarry(x, tuple(collected_writes)) if collected_writes else x
+            if (following is not None and not following.accepts_deferred_write()) or (
+                    following is None and not defer_exit):
+                x = materialize_streams(x)
+    if collected_writes:
+        return WriteCarry(materialize_streams(x), tuple(collected_writes))
+    return x if defer_exit else materialize_streams(x)
 
 
 type _LayerBank = jax.Array | ReadBank | PeriodReads | SpanReads | PassRead | None
@@ -1510,9 +1564,27 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     entering = {'cache': run.variables['cache']} if carried else {}
 
     policy = _rows_recomputed(remat)
-    unroll = (scan_unroll(body_specs, repeats)
-              if train and not decode and not fetching and not carried and not run.is_initializing() else 1)
-    train_unroll = unroll > 1
+    train_unroll_n = (
+        scan_unroll(body_specs, repeats)
+        if train and not decode and not fetching and not carried and not run.is_initializing() else 1
+    )
+    train_unroll = train_unroll_n > 1
+    # Unroll short device-resident CUDA decode scans (`S <= 8`, `repeats <= 8`) straight-line so
+    # XLA captures the full decode pass into one monolithic CUDA graph (`CommandBufferThunk`),
+    # keeping stacked weights/caches in place while respecting explicit `layer_scan="scanned"`.
+    stream_leaves = jax.tree.leaves(x.stream if isinstance(x, SpanCarry) else x)
+    stream_leaf = stream_leaves[0] if stream_leaves else None
+    decode_unroll = (
+        decode and carried and not train and not fetching and not run.is_initializing()
+        and generation.capability(generation.device_generation()) is not None
+        and generation.kernel_named(generation.Choice.LAYER_SCAN) != "scanned"
+        and repeats <= 8
+        and isinstance(stream_leaf, jax.Array) and stream_leaf.ndim >= 2
+        and stream_leaf.shape[1] <= 8
+        and not on_host(run.variables.get('cache', {}))
+    )
+    unroll = repeats if decode_unroll else train_unroll_n
+    unrolled_scan = unroll == repeats
 
     def scanned(layer, carry, operands):
         return _scanned_step(
@@ -1539,7 +1611,7 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
         scanning = nn.map_variables(scanning, moved_cols, init=False, mutable=False,
                                     trans_in_fn=experts_apart)
     # What a decode's layers compute alike, their tokens' places and angles, is computed once.
-    if decode and not run.is_initializing():
+    if decode and not run.is_initializing() and not unrolled_scan:
         scanning = staged_scan(scanning, hoisted)
     # It counts its layers in the carry, which XLA takes for the loop's own counter, so a kernel reads its
     # layer's keys and values where the bank holds them (`DynamicSliceFusionRewriterV2`), not a copy (row
@@ -1651,7 +1723,8 @@ def _updated_in_backward(run: nn.Module, x, attention_metadata, remat: RematPoli
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],
               groups: Sequence[tuple[int, int]], x, *, train: bool, decode: bool,
               kv_store, per_layer_input, attention_metadata=None, banked: bool = False,
-              periods: Sequence[int | None] = (), prior_bank=None, publishes: bool = True):
+              periods: Sequence[int | None] = (), prior_bank=None, publishes: bool = True,
+              defer_exit: bool = False):
     """Run resident layers through the same boundary regardless of period. Providers publish
     into `kv_store` from singleton runs, and a run reading it is handed it (`_run_store`); a period's
     layers (`publishes` False) read it alone. Training, and a pass reading its bank a row a layer
@@ -1674,7 +1747,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
                              kv_store=kv_store, per_layer_input=per_layer_input,
                              attention_metadata=attention_metadata,
                              remats=[layers[first].remat for first, _ in groups], prior_bank=prior_bank,
-                             publishes=publishes)
+                             publishes=publishes, defer_exit=defer_exit)
 
     # Split each collection once, before the first prefetch. Reads of the first row and
     # the remaining rows then agree on which leaves stay on device.
@@ -1926,6 +1999,22 @@ class PipelineStage(nn.Module):
     def _block(self, index: int, name: str):
         """The stack's block for this stage's layer `index`, the stored layer `offset + index`."""
         return self.block(self.offset + index, name)
+
+    @nn.nowrap
+    def defers_gated_write(self) -> bool:
+        """Pipeline stages materialize gated writes at stage exit."""
+        return False
+
+    @nn.nowrap
+    def accepts_deferred_write(self) -> bool:
+        """Pipeline stages accept plain stream arrays at stage entry."""
+        return False
+
+    @nn.nowrap
+    def defers_scanned_carry(self, x) -> bool:
+        """Periodic pipeline stages do not carry `DeferredWrite` across periods."""
+        del x
+        return False
 
     def setup(self):
         self.layers = [self._block(index, f'layers_{index}') for index in range(len(self.specs))]

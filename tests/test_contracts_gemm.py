@@ -488,6 +488,42 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order():
         (dx_big,) = pull(big_dy)
         np.testing.assert_array_equal(np.asarray(dx_big), np.asarray([[[2.0 ** 126]]], jnp.float32))
 
+    # On `sm103`, large expert banks iterate in place without concatenating across layers (`_joins`), and
+    # `symmetric_polynomial` over a 256-expert `[512, 512]` bank stays unchunked (zero `while` loops).
+    from dew import newton_schulz
+    from dew.nn import programs
+
+    with generation.assumed("sm103"):
+        assert not newton_schulz._joins(536_870_912, 1, 5)
+        assert newton_schulz._joins(1_048_576, 1, 5)
+        bank_spec = jax.ShapeDtypeStruct((256, 512, 512), jnp.bfloat16)
+        poly_spec = jax.ShapeDtypeStruct((3,), jnp.float32)
+        traced = jax.make_jaxpr(
+            lambda m, c: symmetric_polynomial(m, c, out_dtype=jnp.bfloat16)
+        )(bank_spec, poly_spec)
+        assert not any(eq.primitive.name == "scan" for eq in programs.equations(traced.jaxpr))
+        # Planning a dense `product_cases` launch with `ShapeDtypeStruct`s and tracing `gemm.gemm` of the
+        # same shape reuse one cached Rime verdict (unplaced operands, no closure over `GroupedCase`).
+        from dew._rime.composites import common as rime_common
+        from dew.nn.kernels import grouped_matmul
+        from dew.nn.kernels.product import declared
+
+        a_spec = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16)
+        b_spec = jax.ShapeDtypeStruct((2048, 512), jnp.bfloat16)
+        product = declared(jnp.bfloat16, None, outputs=(jnp.bfloat16,))
+        fwd_case, _, _ = grouped_matmul.product_cases(a_spec, b_spec, jnp.bfloat16, product, whole=True)
+        _ = fwd_case.rime
+        entries_after_plan = sum(len(v) for v in rime_common._VERDICTS.values())
+        jax.make_jaxpr(lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16))(a_spec, b_spec)
+        assert sum(len(v) for v in rime_common._VERDICTS.values()) == entries_after_plan
+        # Loop/router ambient and outer-trace contexts (`facts_apart=True`, `outside_launch`) reuse the
+        # same cached Rime verdict instead of re-probing every pass.
+        from dew.nn import moe
+
+        with moe.fixed_routers(), moe.passed_with(jnp.ones((2,), jnp.float32)):
+            jax.make_jaxpr(lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16))(a_spec, b_spec)
+        assert sum(len(v) for v in rime_common._VERDICTS.values()) == entries_after_plan
+
 
 def test_a_ternary_weight_product_holds_every_order():
     """`gemm.ternary_weight_product`: 2-bit packed BitNet b1.58 weights decoded inline, `linear_tangent`
@@ -1165,6 +1201,24 @@ def test_an_exchanges_slot_sums_hold_every_order(kernel):
             argnums=(0, 1))(oob_rows, oob_ag)
         np.testing.assert_array_equal(np.asarray(dr_dot, np.float32), np.zeros((2, 2), np.float32))
         np.testing.assert_array_equal(np.asarray(da_dot, np.float32), np.zeros((1, 2), np.float32))
+        # On `sm103`, unweighted, weighted, and initial `gather_sum` route to Rime once tokens fill an SM
+        # wave, while tiny counts and `against` weight-gradient dots stay on XLA by default.
+        with generation.assumed("sm103"):
+            r_s = jax.ShapeDtypeStruct((2048, 256), jnp.bfloat16)
+            t_big = jax.ShapeDtypeStruct((1024, 2), jnp.int32)
+            t_tiny = jax.ShapeDtypeStruct((1, 2), jnp.int32)
+            w_big = jax.ShapeDtypeStruct((1024, 2), jnp.float32)
+            init_big = jax.ShapeDtypeStruct((1024, 256), jnp.bfloat16)
+            against_big = jax.ShapeDtypeStruct((1024, 256), jnp.bfloat16)
+            assert routed.routed_kernel(r_s, t_big, output=jnp.bfloat16) == "rime"
+            assert routed.routed_kernel(r_s, t_tiny, output=jnp.bfloat16) == "xla"
+            assert routed.routed_kernel(r_s, t_big, w_big, output=jnp.bfloat16) == "rime"
+            assert routed.routed_kernel(r_s, t_big, w_big, initial=init_big, output=jnp.bfloat16) == "rime"
+            assert routed.routed_kernel(
+                r_s, t_tiny, jax.ShapeDtypeStruct((1, 2), jnp.float32), output=jnp.bfloat16) == "xla"
+            assert routed.routed_kernel(r_s, t_big, against=against_big, output=jnp.float32) == "xla"
+            with generation.chosen(routed_sum="rime"):
+                assert routed.routed_kernel(r_s, t_big, against=against_big, output=jnp.float32) == "rime"
 
 
 COMBINED_FORMS = ("rows", "gathered", "named", "initial")

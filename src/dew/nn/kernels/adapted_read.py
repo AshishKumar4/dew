@@ -586,11 +586,172 @@ def _pull_token_shift(
     return list(s_bars), a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar
 
 
+def _rime_shift_inputs(
+    srcs, ws, st_arr, qs, bs, kn, va, d_out_narrow, d_stream, *,
+    tokens: int, per: int, knots: int, norm_eps: float, src_dtype: jnp.dtype,
+    cfg: _ShiftTileConfig,
+) -> tuple[tuple, dict, bool, jax.Array, jax.Array, jax.Array | None, jax.Array | None]:
+    """Assemble `rime.mixed_sources(..., backward=True)` operands and attrs for `_pull_rime_shift`,
+    collapsing scalar-time (`per == tokens`, `ws.shape[0] == 1`) knot tables to `table_rows=1`."""
+    from . import mixed_sources
+
+    n = len(srcs)
+    partial = srcs[-1] if isinstance(srcs[-1], mixed_sources.Partial) else None
+    explicit = srcs[:-1] if partial is not None else srcs
+    scalar_time = per == tokens and ws.shape[0] == 1 and knots > 1
+    ws_f = ws.astype(jnp.float32)
+    qs_f = qs.astype(jnp.float32)
+    bs_f = None if bs is None else bs.astype(jnp.float32).reshape(knots, -1)
+    kn_f = None if kn is None else kn.astype(jnp.float32)
+    if scalar_time:
+        ws_in = jnp.ones((1, 1), jnp.float32)
+        q_in = mixed_sources.knot_mix(ws_f, qs_f)
+        b_in = None if bs_f is None else mixed_sources.knot_mix(ws_f, bs_f)
+        k_in = None if kn_f is None else mixed_sources.knot_mix(ws_f, kn_f)
+        table_r, want_dw = 1, False
+    else:
+        ws_in, q_in, b_in, k_in = ws_f, qs_f, bs_f, kn_f
+        table_r, want_dw = knots, cfg.weighed
+    out_ms_dtype = src_dtype if cfg.shifted_partial else jnp.float32
+    d_out_ms = d_out_narrow.astype(out_ms_dtype)
+    d_stream_ms = None if d_stream is None else d_stream.astype(out_ms_dtype)
+    operands = (
+        *(() if not explicit else (jnp.concatenate(explicit, axis=1),)),
+        ws_in, q_in, st_arr[0].astype(jnp.float32),
+        *(() if b_in is None else (b_in,)),
+        *(() if k_in is None else (k_in,)),
+        *(() if va is None else (va.astype(jnp.float32),)),
+        *(() if partial is None else (partial.state, partial.anchor)),
+        d_out_ms,
+        *(() if d_stream_ms is None else (d_stream_ms,)),
+    )
+    attrs = {
+        "kind": "anchored" if bs is not None else "mixture",
+        "sources": n,
+        "table_rows": table_r,
+        "scaled": cfg.scaled,
+        "backward": True,
+        "last_partial": partial is not None,
+        "emit_stream": d_stream_ms is not None,
+        "want_dweights": want_dw,
+        "has_known": kn is not None,
+        "has_valid": va is not None,
+        "shifted": cfg.shifted_partial,
+        "groups": mixed_sources._groups(tokens),
+        "eps": norm_eps,
+    }
+    return operands, attrs, scalar_time, ws_f, qs_f, bs_f, kn_f
+
+
+def _pull_rime_shift(
+    srcs, ws, st_arr, qs, bs, kn, va, a_flat, d_out_narrow, stream_rms_inv, d_low, *,
+    tokens: int, per: int, knots: int, norm_eps: float, src_dtype: jnp.dtype, cfg: _ShiftTileConfig,
+    folded_starts: tuple[float, ...] | None = None,
+) -> tuple | None:
+    """Fused full-row Rime pullback for `adapted_shift_bound` (when `fx is None` and Rime admits the launch):
+    runs adapter-A contractions once over all `tokens` rows and delegates the multi-source epilogue, scoring,
+    RMSNorm, and partial-offset cotangents to one `rime.mixed_sources(..., backward=True)` launch."""
+    from dew._rime.composites import common as rime_common, rows as composite_rows
+
+    from . import mixed_sources
+    from .selection import select
+
+    partial = srcs[-1] if isinstance(srcs[-1], mixed_sources.Partial) else None
+    explicit = srcs[:-1] if partial is not None else srcs
+    if d_low is not None:
+        stream_c: jax.Array | None = None
+        for pos, src in enumerate(srcs):
+            if folded_starts is not None:
+                w = folded_starts[pos]
+                if w == 0.0:
+                    continue
+                v_c = mixed_sources.wide_source(src, cfg.wide)
+                term = v_c if w == 1.0 else jnp.asarray(w, cfg.wide) * v_c
+            else:
+                term = st_arr[0, pos] * mixed_sources.wide_source(src, cfg.wide)
+            stream_c = term if stream_c is None else stream_c + term
+        if stream_c is None:
+            stream_c = jnp.zeros((tokens, cfg.width), cfg.wide)
+        normed_c = mixed_sources.normalized_stream_tile(stream_c, stream_rms_inv[:, None], dtype=cfg.compute)
+        d_low_w = d_low.astype(cfg.compute).astype(cfg.wide)
+        w_exp = mixed_sources._expanded_rows(per, ws)
+        d_low_raw = (d_low_w * w_exp[..., None]).astype(cfg.compute)
+        d_low_flat = d_low_raw.reshape(tokens, knots * cfg.rank)
+        a_flat_c = a_flat.astype(cfg.compute)
+        a_bar_w = (gemm.gemm_t(normed_c, d_low_flat, None, out_dtype=cfg.compute, derived=True)[0]
+                   if cfg.need_a else None)
+        d_normed = gemm.gemm(
+            d_low_flat, a_flat_c, None, transpose_rhs=True, out_dtype=cfg.compute)
+        d_stream = mixed_sources._normed_stream_pullback(d_normed, normed_c, stream_rms_inv)
+        if cfg.weighed:
+            low_raw = computed_dot(normed_c, a_flat_c, dtype=cfg.compute).reshape(tokens, knots, cfg.rank)
+            w_low = jnp.sum(d_low_w * low_raw, axis=-1)
+            w_low_bar = jnp.sum(w_low.reshape(ws.shape[0], per, knots), axis=1) if per > 1 else w_low
+        else:
+            w_low_bar = None
+    else:
+        a_bar_w = d_stream = w_low_bar = None
+
+    operands, attrs, scalar_time, ws_f, qs_f, bs_f, kn_f = _rime_shift_inputs(
+        srcs, ws, st_arr, qs, bs, kn, va, d_out_narrow, d_stream,
+        tokens=tokens, per=per, knots=knots, norm_eps=norm_eps, src_dtype=src_dtype, cfg=cfg)
+    case = mixed_sources.MixedCase(
+        frozenset({jnp.dtype(src_dtype)}),
+        rime_common.launch(composite_rows.mixed_sources, *operands, **attrs))
+    if select(mixed_sources.MIXED_SOURCES, case).kernel != "rime":
+        return None
+
+    found = iter(composite_rows.mixed_sources(*operands, **attrs))
+    d_explicit = jnp.split(next(found), len(explicit), axis=1) if explicit else []
+    prec = mixed_sources.knot_precision()
+    if scalar_time:
+        dq_eff = jnp.sum(next(found), axis=0)
+        starts_bar = jnp.sum(next(found), axis=0)
+        db_eff = None if bs_f is None else jnp.sum(next(found), axis=0)
+        dk_eff = None if kn_f is None else jnp.sum(next(found), axis=0, keepdims=True)
+        d_partial = () if partial is None else (mixed_sources.Partial(next(found), next(found)),)
+        queries_bar = float32_dot_general(ws_f.T, dq_eff, (((1,), (0,)), ((), ())), precision=prec)
+        bias_bar = (None if db_eff is None else float32_dot_general(
+            ws_f.T, db_eff, (((1,), (0,)), ((), ())), precision=prec).reshape(bs.shape))
+        known_bar = (None if dk_eff is None else float32_dot_general(
+            ws_f.T, dk_eff, (((1,), (0,)), ((), ())), precision=prec))
+        if cfg.weighed:
+            w_ms = float32_dot_general(dq_eff, qs_f.T, (((1,), (0,)), ((), ())), precision=prec)
+            if db_eff is not None:
+                assert bs_f is not None
+                w_ms = w_ms + float32_dot_general(db_eff, bs_f.T, (((1,), (0,)), ((), ())), precision=prec)
+            if dk_eff is not None:
+                assert kn_f is not None
+                w_ms = w_ms + float32_dot_general(dk_eff, kn_f.T, (((1,), (0,)), ((), ())), precision=prec)
+        else:
+            w_ms = None
+    else:
+        queries_bar = jnp.sum(next(found), axis=0)
+        starts_bar = jnp.sum(next(found), axis=0)
+        bias_bar = None if bs is None else jnp.sum(next(found), axis=0).reshape(bs.shape)
+        known_bar = (None if kn is None else float32_dot_general(
+            mixed_sources._expanded_rows(per, ws_f).T, next(found),
+            (((1,), (0,)), ((), ())), precision=prec))
+        d_partial = () if partial is None else (mixed_sources.Partial(next(found), next(found)),)
+        w_ms = (jnp.sum(next(found).reshape(ws.shape[0], per, knots), axis=1) if cfg.weighed else None)
+
+    if cfg.weighed:
+        assert w_ms is not None
+        w_bar = w_ms if w_low_bar is None else (w_ms + w_low_bar)
+    else:
+        w_bar = jnp.zeros_like(ws)
+    s_bars = [
+        *(each.astype(src.dtype) for each, src in zip(d_explicit, explicit, strict=True)),
+        *d_partial,
+    ]
+    return s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, None
+
+
 def _adapted_shift_pulled(
     saved, _ops, cotangent, live, *,
-    tokens: int, width: int, knots: int, rank: int, per: int, pre: int, scaled: bool,
+    tokens: int, width: int, knots: int, rank: int, per: int, pre: int, norm_eps: float, scaled: bool,
     compute: jnp.dtype, wide: jnp.dtype, out_dtype: jnp.dtype, stated: bool,
-    shifted_partial: bool, use_shifted: bool, interpret,
+    folded_starts: tuple[float, ...] | None, shifted_partial: bool, use_shifted: bool, interpret,
 ) -> tuple:
     """Unified reverse pass for `adapted_shift_bound` (rows 18901, 19476, 19479): runs `gemm_t` for `dB`,
     `gemm` for `d_low`, and one pass over `sources`, a tile of rows a trip (`mixed_sources.fitting_tile`),
@@ -646,12 +807,36 @@ def _adapted_shift_pulled(
 
     cfg = _ShiftTileConfig(width, knots, rank, pre, scaled, compute, wide, shifted_partial,
                            need_a, need_queries, need_bias, need_starts, weighed)
-    pull = (functools.partial(_pull_grouped_shift, per=per, knots=knots, rank=rank) if per > 1
-            else _pull_token_shift)
     a_flat = _flat_adapter_a(a_m)
-    s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar = pull(
-        srcs, ws, st_arr, qs, bs, kn, va, a_flat, d_out_narrow, shares, dots, rms_inv, stream_rms_inv, d_low,
-        tokens=tokens, cfg=cfg)
+    last_partial = srcs[-1] if isinstance(srcs[-1], mixed_sources.Partial) else None
+    explicit_srcs = srcs[:-1] if last_partial is not None else srcs
+    src_dtype = last_partial.state.dtype if last_partial is not None else explicit_srcs[0].dtype
+    can_rime = (
+        pre == 0
+        and mixed_sources.launches(srcs)
+        and interpret is None
+        and wide == jnp.float32
+        and src_dtype in (jnp.bfloat16, jnp.float16, jnp.float32)
+        and all(not isinstance(s, mixed_sources.Partial) and s.dtype == src_dtype for s in explicit_srcs)
+        and (last_partial is None
+             or (last_partial.state.dtype == src_dtype and last_partial.anchor.dtype == src_dtype))
+        and (not shifted_partial or (last_partial is not None and out_dtype == src_dtype))
+    )
+    rime_res = (
+        _pull_rime_shift(
+            srcs, ws, st_arr, qs, bs, kn, va, a_flat, d_out_narrow, stream_rms_inv, d_low,
+            tokens=tokens, per=per, knots=knots, norm_eps=norm_eps, src_dtype=src_dtype, cfg=cfg,
+            folded_starts=folded_starts)
+        if can_rime else None
+    )
+    if rime_res is not None:
+        s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar = rime_res
+    else:
+        pull = (functools.partial(_pull_grouped_shift, per=per, knots=knots, rank=rank) if per > 1
+                else _pull_token_shift)
+        s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar = pull(
+            srcs, ws, st_arr, qs, bs, kn, va, a_flat, d_out_narrow, shares, dots, rms_inv,
+            stream_rms_inv, d_low, tokens=tokens, cfg=cfg)
 
     a_bar = (jnp.zeros_like(a_m) if a_bar_w is None
              else a_bar_w.reshape(width, knots, rank).swapaxes(0, 1).astype(compute).astype(a_m.dtype))
@@ -720,8 +905,9 @@ def adapted_shift_bound(
     def forward(*given):
         (srcs, ws, st_f, st_arr, qs, bs, kn, va, a_m, b_m, fx) = given
         shares, normed, dots, rms_inv, stream_rms_inv = mixed_sources._factored_read(
-            srcs, ws, per, qs, starts=st_arr[0], known=kn, valid=va, norm_eps=norm_eps,
-            scaled=scaled, anchored=anchored, dtype=compute, fixed_scores=fx, device_rows=prep.device_rows)
+            srcs, ws, per, qs, starts=folded if folded is not None else st_arr[0], known=kn, valid=va,
+            norm_eps=norm_eps, scaled=scaled, anchored=anchored, dtype=compute, fixed_scores=fx,
+            device_rows=prep.device_rows)
         assert normed is not None and stream_rms_inv is not None
         low_raw = computed_dot(normed, _flat_adapter_a(a_m), dtype=compute).reshape(tokens, knots, rank)
         low = (low_raw * mixed_sources._expanded_rows(per, ws)[..., None]).astype(compute)
@@ -754,8 +940,9 @@ def adapted_shift_bound(
 
     pulled = functools.partial(
         _adapted_shift_pulled, tokens=tokens, width=width, knots=knots, rank=rank, per=per, pre=pre,
-        scaled=scaled, compute=compute, wide=wide, out_dtype=out_dtype, stated=folded is not None,
-        shifted_partial=shifted_partial, use_shifted=use_shifted, interpret=interpret)
+        norm_eps=norm_eps, scaled=scaled, compute=compute, wide=wide, out_dtype=out_dtype,
+        stated=folded is not None, folded_starts=folded, shifted_partial=shifted_partial,
+        use_shifted=use_shifted, interpret=interpret)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
                 Realization(value, forward=forward, pulled=pulled))
     return call(*ops).reshape(*lead, width)

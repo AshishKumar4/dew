@@ -63,7 +63,7 @@ def polar_express(steps: int, safety: float = 1.01) -> tuple[tuple[float, float,
     return tuple(table[:steps] + [table[-1]] * (steps - len(table)))
 
 
-_RELEASED: contextvars.ContextVar[int | None] = _cache.outside_pricing(
+_RELEASED: contextvars.ContextVar[int | None] = _cache.outside_launch(
     contextvars.ContextVar("dew_newton_schulz_group", default=None))
 """The stacks of one shape a plan has `orthogonalized` join at a time where the run states none
 (`released`), as a step's settings carry it (`dew.training._candidates.StepSettings.ns_group`): None joins
@@ -284,6 +284,7 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
         stacks.append((heads, lambda done, back=back, apart=apart: back(apart(done))))
     done: list[jax.Array | None] = [None] * len(leaves)
     heads = [stack for stack, _ in stacks]
+    rate, launch = _join_clock()
 
     def cut(members: Sequence[int]) -> _Cut:
         # A set's spread and kinds, which its iteration runs and a release prices (`JoinedSet`).
@@ -295,7 +296,8 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
         # A stack whose matrices its devices divide and whose share is worth more than a join saves
         # (`_joins`) iterates where it lies alone; the rest of them join.
         alone = [index for index in even
-                 if not _joins(math.prod(heads[index].shape) * moved.itemsize, apart * within, steps)]
+                 if not _joins(math.prod(heads[index].shape) * moved.itemsize, apart * within, steps,
+                               rate=rate, launch=launch)]
         return _Cut(lying, over, apart, within, work, moved, alone,
                     [index for index in even if index not in alone],
                     [index for index in members if heads[index].shape[0] // apart % within])
@@ -425,17 +427,28 @@ def joined_held_at(heads: Sequence[jax.Array], cuts: Sequence[_Cut]) -> int:
                 for part in cuts for kind in (part.even, part.uneven) if len(kind) > 1), default=0)
 
 
-def _joins(nbytes: int, devices: int, steps: int) -> bool:
+def _join_clock() -> tuple[float | None, float | None]:
+    """Current GPU target's memory bandwidth and per-launch overhead seconds (`launch_seconds`, falling back
+    to `fixed_seconds` or `step_seconds / 4` on GPUs whose catalog states clocked step latency without a
+    separate launch capture, e.g. `sm80`/`sm103`)."""
+    from dew.nn.kernels.generation import gpu_target
+
+    target = gpu_target()
+    launch = (target.launch_seconds or target.fixed_seconds
+              or (None if target.step_seconds is None else target.step_seconds / 4))
+    return target.memory_rate, launch
+
+
+def _joins(nbytes: int, devices: int, steps: int, *,
+           rate: float | None = None, launch: float | None = None) -> bool:
     """Whether a stack of `nbytes` as it moves (`moved_in`), spread over `devices`, joins the other stacks
     of its set (`_in_place`): where copying a device's share of it into the joined stack, written and read
     once at the device's stream rate (`GpuTarget.memory_rate`), costs no more than the launches its own
     iteration adds, its three products a step for `steps` steps at the device's launch seconds
-    (`newton_schulz_flops`' products, `GpuTarget.launch_seconds`); always where the device states neither.
+    (`newton_schulz_flops`' products, `_join_clock`); always where the device states neither.
     A large stack (an expert bank on one GPU) iterates alone, its products full without another's."""
-    from dew.nn.kernels.generation import gpu_target
-
-    target = gpu_target()
-    rate, launch = target.memory_rate, target.launch_seconds
+    if rate is None and launch is None:
+        rate, launch = _join_clock()
     share = nbytes // devices
     return rate is None or launch is None or 2 * share / rate <= 3 * steps * launch
 
@@ -557,16 +570,21 @@ def newton_schulz(x: jax.Array, coeffs, steps: int, eps: float,
         return stepped(matrices * scale, a * scale ** 2, triple)
 
     def frobenius(matrices: jax.Array, triple: jax.Array) -> jax.Array:
-        scale = 1 / (jnp.linalg.norm(matrices, axis=(-2, -1), keepdims=True) + eps)
-        polynomial = symmetric_polynomial(gram(matrices) * scale ** 2, triple)
+        # Derive ||X||_F = sqrt(trace(X X^H)) from the Gram's diagonal (O(m) scalars via pure reshape
+        # + strided slice so stage-local `_row_form` verifies M3/Muon row-by-row without `gather`).
+        a = gram(matrices)
+        wide = jnp.promote_types(a.dtype, jnp.float32)
+        side = a.shape[-1]
+        diag = jnp.real(a.reshape(*a.shape[:-2], side * side)[..., ::side + 1]).astype(wide)
+        norm = jnp.sqrt(jnp.maximum(jnp.sum(diag, axis=-1), 0.0))[..., None, None]
+        scale = (1 / (norm + eps)).astype(a.dtype)
+        polynomial = symmetric_polynomial(a * scale ** 2, triple)
         return applied(polynomial * scale, matrices)
 
-    # The two passes over a short-side square cost less than the one over the stack where it is the longer;
-    # a dtype of fp32's exponent range alone holds a small matrix's unnormalized Gram and its scale's square
-    # (fp16's overflows at a norm of 0.004 and flushes a small Gram's entries); and a first step must run,
-    # where the fold normalizes, or no step would.
-    folded = (max(rows, columns) > 2 * min(rows, columns) and steps > 0
-              and jnp.finfo(x.dtype).maxexp >= jnp.finfo(jnp.float32).maxexp)
+    # A dtype of fp32's exponent range holds an unnormalized Gram and its scale's square without
+    # overflow/underflow (fp16's overflows at a norm of 0.004 and flushes a small Gram's entries),
+    # eliminating both the full-stack Frobenius norm sweep and `X / norm` materialization.
+    folded = steps > 0 and jnp.finfo(x.dtype).maxexp >= jnp.finfo(jnp.float32).maxexp
     firsts = {"frobenius": frobenius if folded else base, "spectral": base, "aol": aol, "schatten": schatten}
     if preconditioning not in firsts:
         raise ValueError(f"Muon's preconditioning is one of {sorted(firsts)}, got {preconditioning!r}")

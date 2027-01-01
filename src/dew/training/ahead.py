@@ -69,7 +69,7 @@ from jaxlib import xla_client
 
 from dew import communicators
 from dew._builds import tpu_compiler_identity
-from dew._cache import cuda_libraries, outside_pricing, plugin_builds, rime_build, topology_digest
+from dew._cache import cuda_libraries, outside_launch, plugin_builds, rime_build, topology_digest
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu, xla_flag
 from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON, boolean, record, scoped
@@ -1505,7 +1505,7 @@ def reproducing(target: GpuTarget) -> Iterator[None]:
         yield
 
 
-_WHOLE: contextvars.ContextVar[bool] = outside_pricing(
+_WHOLE: contextvars.ContextVar[bool] = outside_launch(
     contextvars.ContextVar("stepping_whole", default=False))
 
 

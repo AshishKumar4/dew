@@ -393,7 +393,7 @@ def _bank_row_entries(path: tuple, leaf) -> list[tuple[tuple, tuple[int, ...], P
     if not shape or boxed_at(parameter_path(path)) is not None:
         return None
     for pos, entry in enumerate(path):
-        if (isinstance(entry, jax.tree_util.DictKey)
+        if (isinstance(entry, jax.tree_util.DictKey) and isinstance(entry.key, str)
                 and (run := group_layers(entry.key)) is not None and len(run) > 1):
             lead_axes = frozenset(mesh_axes(spec_partitions(spec, leaf.ndim)[0]))
             row_spec = P(*spec_partitions(spec, leaf.ndim)[1:])
@@ -401,6 +401,7 @@ def _bank_row_entries(path: tuple, leaf) -> list[tuple[tuple, tuple[int, ...], P
                 return [((*path[:pos], jax.tree_util.DictKey(f"layers_{layer}"), *path[pos + 1:]),
                          shape[1:], row_spec, lead_axes) for layer in run]
             if (pos + 1 < len(path) and isinstance(path[pos + 1], jax.tree_util.DictKey)
+                    and isinstance(path[pos + 1].key, str)
                     and path[pos + 1].key.isdigit() and len(run) % shape[0] == 0):
                 period = len(run) // shape[0]
                 sub = int(path[pos + 1].key)

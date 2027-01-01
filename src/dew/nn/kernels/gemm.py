@@ -61,6 +61,7 @@ from dew.nn.kernels._gemm.hooks import (
     ColumnLocal,
     Hooks,
     Parted,
+    PlainOptions,
     Residualized,
     ScaledRows,
     held_outputs,
@@ -195,8 +196,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | PackedBank | TernaryWeights
                   prologue=before, lhs=lhs, beside=beside and (before, after, paired, gather, scatter,
                                                                 applied, compute, layer, out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
-    plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
-             'dense': group_sizes is None and layer is None}
+    plain = PlainOptions(transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
+                         precision=precision, dense=group_sizes is None and layer is None)
     groups_read = not banks_shared(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
     rhs, paired, beside, group_sizes, first, weight_copies = _grouped_matrices(
         lhs, rhs, paired, beside, group_sizes, layer, groups_read=groups_read)
@@ -230,7 +231,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | PackedBank | TernaryWeights
         # `applied` (the prologue's operand formed) and `gathered` (a sum's statement) the derivative's alone.
         del applied, gathered
         rhs, paired, beside = _matrices_grouped(*_portable_matrices(rhs, paired, beside, weight_copies))
-        config = XlaConfig(transpose_rhs, precision, compute if straight else None, plain['dense'])
+        config = XlaConfig(transpose_rhs, precision, compute if straight else None, plain.dense)
         lhs = lhs if gather is None else rows_gathered_wide(lhs, gather)
         out = xla_mainloop(config, lhs if straight else lhs.astype(compute), rhs, group_sizes, before,
                            prologue_arrays, prologue_axes, after, epilogue_arrays, epilogue_axes, dtypes,
@@ -393,7 +394,7 @@ class _Call:
     dtypes: tuple
     several: bool
     compute: jnp.dtype
-    plain: dict
+    plain: PlainOptions
     named: tuple[int, ...] = ()
     """The outputs the forward saves under their names (`gemm`'s `named`), in order: its `saved`."""
     keep_applied: bool = False
@@ -402,10 +403,10 @@ class _Call:
 
 
 def _shared_tgmm_gather(multiplied: tuple, active_wanted: tuple[int, ...], by_index: dict,
-                        group_sizes, gather, read, plain: dict, compute, unnarrowed: tuple,
-                        tabled: dict) -> tuple[tuple, dict]:
+                        d_products: Sequence, group_sizes, gather, read, plain: PlainOptions,
+                        compute, unnarrowed: tuple, tabled: dict) -> tuple[tuple, dict]:
     """Materialize gathered rows once outside per-bank TMA TGMM launches (e.g. paired gate + up MoE banks) so
-    XLA emits one 128-bit `rime.gather_row` instead of one per bank."""
+    XLA emits one 128-bit `rime.gather_row` instead of one per bank, ordered after `d_products`."""
     remaining = tuple(i for i in active_wanted if i not in by_index)
     if (len(remaining) >= 2 and group_sizes is not None and multiplied[1] is None
             and gather is not None and read is None and not plain['transpose_rhs']
@@ -414,7 +415,8 @@ def _shared_tgmm_gather(multiplied: tuple, active_wanted: tuple[int, ...], by_in
             and all(unnarrowed[i] is None for i in remaining)):
         from dew.nn.kernels import grouped_matmul
 
-        if (pre := grouped_matmul.gather_for_tgmm(multiplied[0], gather)) is not None:
+        if (pre := grouped_matmul.gather_for_tgmm(
+                multiplied[0], gather, after=d_products[remaining[0]])) is not None:
             return (pre, *multiplied[1:]), {**tabled, 'tables': (None, None)}
     return multiplied, tabled
 
@@ -504,8 +506,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     active_wanted = tuple(i for i, p in enumerate(places) if p in wanted and d_products[i] is not None)
     by_index = _gradients_together(multiplied, active_wanted, (d_products, matrices, given), group_sizes,
                                    compute, unnarrowed, tabled) or {}
-    multiplied, tabled = _shared_tgmm_gather(multiplied, active_wanted, by_index, group_sizes, gather, read,
-                                             plain, compute, unnarrowed, tabled)
+    multiplied, tabled = _shared_tgmm_gather(multiplied, active_wanted, by_index, d_products, group_sizes,
+                                             gather, read, plain, compute, unnarrowed, tabled)
     gradients = [None if p not in wanted else zero_cotangent(own) if dp is None
                  else by_index[i] if i in by_index else as_given(_kernel_gradient(
                      multiplied[0], dp, m, group_sizes, *multiplied[1:], compute, w, tabled), own)
