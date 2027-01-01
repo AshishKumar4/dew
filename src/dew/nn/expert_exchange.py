@@ -22,7 +22,15 @@ from jax.sharding import PartitionSpec as P
 
 from dew.mesh import batch_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
 
-from .derivatives import Realization, Statement, bind, deferred_gradient_barrier, with_gradients_formed
+from .derivatives import (
+    Realization,
+    Statement,
+    bind,
+    deferred_gradient_barrier,
+    with_gradients_formed,
+    zero_cotangent,
+    zero_like,
+)
 from .expert_routes import ExpertOrder, _inverted, expert_order
 from .kernels import formats, generation, projections
 from .kernels.outputs import OUTPUT_DIMS
@@ -625,14 +633,20 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     active_plain = lazy_consts if lazy_plain else cur_plain
     send, pull_send = jax.vjp(rebuilt, rebuilt_held)
     # A copy read beside its master (`copies.WideCopy`) takes no derivative, its master's in its place.
-    unread = jax.tree.map(lambda master: varying_like(jnp.zeros(master.shape, master.dtype), master), wide)
-    given = (leaves, unread, active_plain)
+    # Build dummy zero primals for `wide` inside `round_of` (never captured across `while_loop`) so DCE
+    # eliminates them instead of materializing full fp32 zero banks outside the loop.
     copies = [jax.tree.map(lambda _, master=master: master is not None, leaf)
               for leaf, master in zip(leaves, wide, strict=True)]
-    flags = (copies, jax.tree.map(lambda _: False, unread), jax.tree.map(lambda _: False, active_plain))
-    moves = [not read_through and jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)
-             for read_through, leaf in zip(jax.tree.leaves(flags), jax.tree.leaves(given), strict=True)]
-    moving, fill = holes(given, moves)
+    leaf_moves = [not read_through and jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)
+                  for read_through, leaf in zip(jax.tree.leaves(copies), jax.tree.leaves(leaves),
+                                                strict=True)]
+    wide_moves = [jnp.issubdtype(jnp.result_type(leaf), jnp.inexact) for leaf in jax.tree.leaves(wide)]
+    plain_moves = [jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)
+                   for leaf in jax.tree.leaves(active_plain)]
+    moving_leaves, fill_leaves = holes(leaves, leaf_moves)
+    moving_wide_ref, fill_wide = holes(wide, wide_moves)
+    moving_plain, fill_plain = holes(active_plain, plain_moves)
+    n_leaves, n_wide = len(moving_leaves), len(moving_wide_ref)
     total_cotangent = cotangent[0]
 
     def round_of(carry):
@@ -640,16 +654,19 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
         sent, received, runs_read = runs(runs_held, index * share)
         arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
                              axes=axes)
+        round_unread = [zero_like(m) for m in moving_wide_ref]
 
         def projected_at(arrived, *values):
-            cur_leaves, cur_wide, cur_cap = fill(values)
+            cur_leaves = fill_leaves(values[:n_leaves])
+            cur_wide = fill_wide(values[n_leaves:n_leaves + n_wide])
+            cur_cap = fill_plain(values[n_leaves + n_wide:])
             return plain_call(cur_cap, arrived, cur_leaves, cur_wide, runs_read)[0]
 
         # The round's kernel gradients added into the sums as Rime's kernel gradient forms them (fp32 over
         # the widened matrices, `copies.WideCopy`), its accumulation the launch's own, no barrier between
         # them (`deferred_gradient_barrier`); the sums and the sent rows' cotangent leave together after.
         with deferred_gradient_barrier():
-            rows, pull = jax.vjp(projected_at, arrived, *moving)
+            rows, pull = jax.vjp(projected_at, arrived, *moving_leaves, *round_unread, *moving_plain)
             back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, axes=axes)
             d_arrived, *each = pull(back)
         # The landed rows' cotangent sent back into the rows this round sent, which no other round wrote.
@@ -661,11 +678,15 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     # Each sum typed as its operand, as a round's pullback gives its share: a replicated operand's summed over
     # the devices by the pullback itself, each round once, and never again after the rounds, which counted
     # each device's share once a device; the sent rows' as they are.
-    zeros = (varying_like(jnp.zeros(send.shape, send.dtype), send),
-             [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in moving])
+    zeros = (zero_cotangent(send),
+             [zero_cotangent(leaf) for leaf in (*moving_leaves, *moving_wide_ref, *moving_plain)])
     _, d_send, sums = jax.lax.while_loop(_within(rounds, most_rounds), round_of, (jnp.int32(0), *zeros))
-    _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
-    d_leaves, d_wide, d_plain = formed(sums)
+    _, formed_leaves = holes(jax.tree.map(zero_from_primal, leaves), leaf_moves)
+    _, formed_wide = holes(jax.tree.map(zero_from_primal, wide), wide_moves)
+    _, formed_plain = holes(jax.tree.map(zero_from_primal, active_plain), plain_moves)
+    d_leaves = formed_leaves(sums[:n_leaves])
+    d_wide = formed_wide(sums[n_leaves:n_leaves + n_wide])
+    d_plain = formed_plain(sums[n_leaves + n_wide:])
     (d_rebuilt,) = pull_send(d_send)
     held_still = [jax.tree.map(zero_from_primal, operand) for operand in operands]
     cotangents = (held_still[0], d_leaves, d_wide, held_still[3],
