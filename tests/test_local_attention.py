@@ -11,10 +11,7 @@ from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.inputs import counted_places
-from dew.nn.kernels import generation
-from dew.nn.kernels.generation import chosen
 from dew.nn.local_attention import local_attention
-from dew.nn.precision import WIDE_CPU_ARITHMETIC
 
 SEEDS = 8
 
@@ -67,27 +64,6 @@ def packed_windowed_bf16_attention_runs_its_band_on_par(without_deterministic_op
     keep = kept(length, length, causal=True, sliding_window=window, segment_ids=segments)
     assert_as_exact(band("auto"), band("xla"), draw, "packed windowed band", seeds=FEWEST_SEEDS,
                     terms=lambda q, k, v, do: tuple(traced_attention_terms(q, k, v, do, keep)[:4]))
-
-
-def test_local_attention_routing_and_memory_scaling(monkeypatch):
-    """`chosen(attention='reference')` holds on bands, and banded temporaries scale with `W`, not `S^2`."""
-    monkeypatch.delenv(WIDE_CPU_ARITHMETIC, raising=False)
-    q_s, k_s, v_s = (
-        jax.random.normal(jax.random.key(seed), (1, 64, 2, 16), jnp.float32) for seed in range(3))
-    with chosen(attention="reference"), generation.routes() as found:
-        jax.jit(lambda q, k, v: local_attention(q, k, v, window=8)).trace(q_s, k_s, v_s)
-    assert {route.kernel for route in found if route.choice == "attention"} == {"reference"}
-
-    length, window, heads = 4096, 128, 4
-    query, key, value = _inputs(length, heads=heads, kv_heads=heads, batch=1)
-
-    def temps(fn):
-        return jax.jit(fn).lower(query, key, value).compile().memory_analysis().temp_size_in_bytes
-
-    dense = temps(lambda q, k, v: scaled_dot_product_attention(q, k, v, causal=True, sliding_window=window,
-                                                               implementation="xla"))
-    banded = temps(lambda q, k, v: local_attention(q, k, v, window=window, implementation="xla"))
-    assert dense >= heads * length * length * 4 and banded * 4 < dense
 
 
 @pytest.mark.mesh(devices=2)

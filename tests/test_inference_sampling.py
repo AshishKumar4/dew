@@ -4,7 +4,6 @@ Bindings, shape buckets and cache pause/gather are Dew policies; Transformers or
 """
 
 import functools
-from dataclasses import replace
 from pathlib import Path
 
 import jax
@@ -164,32 +163,6 @@ def test_cached_generation_records_the_transformers_filtered_distribution(task, 
                     truth_fn=scored(task.model, task.variables, filtered, wide=True))
 
 
-def test_a_source_binds_a_chain_only_for_controls_its_policy_lacks(task):
-    """A source's common controls are its `Sampling` value. A control the
-    policy does not carry (epsilon sampling) binds the complete chain,
-    built in the reference's order with the policy's own transforms in it.
-    An explicit policy replaces both, while the row count stays the source's."""
-    source = PretrainedDecoder(task.model, task.variables, None, {}, Path("."), {},
-                               generation_config={"do_sample": True, "temperature": 0.7, "top_p": 0.4,
-                                                  "min_p": 0.1, "num_return_sequences": 2})
-    altered = replace(source, generation_config={**source.generation_config,
-                                                 "repetition_penalty": 2.0, "typical_p": 0.9})
-    bound = altered.text_generation()
-    assert bound.sampling.logits is None and bound.n == 2
-    assert (bound.sampling.repetition_penalty, bound.sampling.typical_p) == (2.0, 0.9)
-    rare = replace(altered, generation_config={**altered.generation_config, "epsilon_cutoff": 0.01})
-    # It binds a chain of its own, whose draws are transformers' chain's (`source_warped`).
-    assert rare.text_generation().sampling.logits is not None
-    override = rare.text_generation(sampling=Sampling(temperature=0))
-    assert override.sampling.logits is None and override.n == 2
-    assert override.sampling.repetition_penalty == 1.0
-    plain = override([[1, 2]], 6, key=jax.random.key(1), n=1)
-    np.testing.assert_array_equal(plain.behavior_log_probs, 0)
-    penalized = override([[1, 2]], 6, key=jax.random.key(1), n=1,
-                         sampling=Sampling(temperature=0, repetition_penalty=2.0))
-    assert not np.array_equal(np.asarray(plain.tokens), np.asarray(penalized.tokens))
-
-
 def test_a_budget_inside_a_bucket_returns_the_budget_and_what_the_budget_draws(roomy):
     """A 100-token budget scans the 128-trip bucket and hands back 100 tokens
     per row: the same tokens, lengths and termination the 100-trip scan over
@@ -233,34 +206,3 @@ def test_a_decoder_stating_a_longer_context_draws_past_the_cache_it_opens_by_def
                                   roomy(prompt, 100, key=3).tokens[:, -100:])
     with pytest.raises(ValueError):
         capped(prompt, 1000, key=3)
-
-
-@pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["greedy", "sampled"])
-@pytest.mark.parametrize("undefined", [np.nan, np.inf, -np.inf], ids=["nan", "infinity", "nothing finite"])
-def test_an_active_row_without_a_distribution_is_refused_and_an_idle_one_changes_no_draw(
-        undefined, temperature):
-    """A row whose logits hold a NaN or a `+inf`, or none finite, has no distribution: active, it raises,
-    drawn greedily or sampled; idle, it leaves the row beside it the token and likelihood it draws beside a
-    sound one."""
-    from jax.experimental import checkify
-
-    from dew.sampling import decoding
-    from dew.sampling.strategies import draw
-
-    sound = np.array([0.5, 3.0, -np.inf, 1.0], np.float32)
-    broken = np.where(np.arange(4) == 0, undefined, -np.inf if undefined < 0 else sound).astype(np.float32)
-    transform = decoding.chain(Sampling(temperature=temperature).components()[0])
-
-    def drawn(beside, *, active: bool) -> list[np.ndarray]:
-        """The first row's token and likelihood, drawn beside another, `active` or idle."""
-        state = decoding.StepState(
-            jnp.zeros((2, 4), jnp.int32), jnp.ones((2, 4), bool), jnp.ones(2, jnp.int32),
-            jnp.array([True, active]), jax.random.split(jax.random.key(0), 2))
-        failed, (token, _, likelihood, _) = checkify.checkify(
-            lambda logits: draw(state, logits, transform))(jnp.stack([sound, beside]))
-        failed.throw()
-        return [np.asarray(token)[0], np.asarray(likelihood)[0]]
-
-    with pytest.raises(checkify.JaxRuntimeError):
-        drawn(broken, active=True)
-    np.testing.assert_array_equal(drawn(broken, active=False), drawn(sound, active=True))

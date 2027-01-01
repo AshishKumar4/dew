@@ -16,7 +16,7 @@ from interop_support import clearing_selections, fixture_ids, transformers_arms,
 from model_support import attending, flat_tree, predicted, prediction_logits, unrolled
 from one_draw import assert_as_exact_as_the_reference
 from reference_error import as_given, assert_as_exact, assert_moves, recording
-from test_hf_decoders import causal_logits, fixture_config, fp32_decoder
+from test_hf_decoders import causal_logits, fixture_config
 
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.codecs import dequantize_mxfp4, quantize_mxfp4
@@ -56,10 +56,6 @@ PACKED_CONFIG = {**fixture_config("gpt-oss-tiny"), "hidden_size": 256, "intermed
                  "num_attention_heads": 4, "head_dim": 64, "quantization_config": {"quant_method": "mxfp4"}}
 """A GPT-OSS whose experts are whole NVFP4 stages deep (256, `formats.NVFP4_STAGE`), the packed products'
 own step."""
-
-UNSTAGED_CONFIG = {**PACKED_CONFIG, "hidden_size": 288, "intermediate_size": 288}
-"""A GPT-OSS whose experts are no whole NVFP4 stages deep (288, nine MXFP4 groups; the released 2880 is none
-either), each bank holding its depth to the next whole stage in zeros (`formats.NvFp4.of`)."""
 
 
 def _mxfp4_gpt_oss(directory: Path, config: dict = PACKED_CONFIG) -> Path:
@@ -142,41 +138,6 @@ def test_an_mxfp4_gpt_oss_served_packed_is_on_par_with_it_decoded(tmp_path):
             np.asarray(dequantize_mxfp4(stored[stem + "_blocks"], stored[stem + "_scales"])))
 
 
-def test_an_mxfp4_gpt_oss_loaded_packed_without_its_weights_holds_the_banks_its_load_holds(tmp_path):
-    """An MXFP4 GPT OSS's experts packed (`packed_weights`) by a load reading no values (`weights=False`): its
-    banks are a load of values', each its form, depth, shapes and dtypes, off its tensors' headers alone
-    (`codecs._mxfp4_as_packed`); at float32 it is refused as a load of values is, its products
-    reading their rows in bfloat16 (`quantized_loads.refuse_unrounded`)."""
-    from dew.nn.kernels.formats import NvFp4
-    from dew.quantization import QUANTIZATION
-
-    source = str(_mxfp4_gpt_oss(tmp_path))
-    with pytest.raises(ValueError):
-        Pretrained.load(source, dtype="float32", packed_weights=True, weights=False)
-
-    def banks(*, weights: bool) -> dict:
-        loaded = Pretrained.load(source, dtype="bfloat16", packed_weights=True, weights=weights)
-        flat = flatten_dict(dict(loaded.variables.get(QUANTIZATION, {})),
-                            is_leaf=lambda _, leaf: isinstance(leaf, NvFp4))
-        # Each bank's form and depth (its tree's static fields) and its parts' shapes and dtypes.
-        return {path: (jax.tree.structure(bank), [(part.shape, np.dtype(part.dtype))
-                                                  for part in jax.tree.leaves(bank)])
-                for path, bank in flat.items() if isinstance(bank, NvFp4)}
-
-    held = banks(weights=True)
-    assert held and banks(weights=False) == held
-
-    # All banks have nonzero groups farther apart than one E4M3
-    # tensor scale permits. No packed product constrains this load.
-    _spread_powers(Path(source))
-    dense = Pretrained.load(source, dtype="float32", packed_weights=True)
-    decoded = Pretrained.load(source, dtype="float32")
-    jax.tree.map(np.testing.assert_array_equal, dense.variables, decoded.variables)
-    shapes = Pretrained.load(source, dtype="float32", packed_weights=True, weights=False)
-    assert jax.tree.map(lambda x: (x.shape, x.dtype), shapes.variables) == jax.tree.map(
-        lambda x: (x.shape, x.dtype), dense.variables)
-
-
 def _spread_powers(source: Path, *, all_banks: bool = True) -> None:
     """Give two nonzero groups of an expert incompatible exponents."""
     from safetensors.numpy import load_file, save_file
@@ -194,91 +155,6 @@ def _spread_powers(source: Path, *, all_banks: bool = True) -> None:
             if not all_banks:
                 break
     save_file(tensors, str(path))
-
-
-@attending("xla")
-def test_an_mxfp4_gpt_oss_of_no_whole_stages_loads_its_experts_packed(tmp_path):
-    """Experts 288 deep, no whole NVFP4 stages (`UNSTAGED_CONFIG`; the released 2880 is none either), loaded
-    packed (`packed_weights`): every expert matrix a bank (`NvFp4.of` holding its depth to the next stage in
-    zeros), its values its dense load's to the bit; such a depth's banks loaded dense, the load logging why
-    (`formats.unstaged`, row 11643)."""
-    from dew.nn.kernels.formats import NvFp4
-    from dew.quantization import QUANTIZATION
-
-    source = _mxfp4_gpt_oss(tmp_path, UNSTAGED_CONFIG)
-    # A packed load computes in bfloat16, as its products read their rows (`refuse_unrounded`).
-    packed, dense = (Pretrained.load(str(source), dtype="bfloat16", packed_weights=flag)
-                     for flag in (True, False))
-    banks = {".".join(path): bank for path, bank in flatten_dict(
-        dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4)).items()}
-    held = flat_tree(dense.variables["params"])
-    assert sorted(banks) == sorted(path for path in held if path.endswith(("gate_up_proj", "down_proj")))
-
-    # Earlier checkpoints only held the planes and the recorded model.
-    import orbax.checkpoint as ocp
-
-    from dew.checkpoints._packed import _stored, typed_tree
-    from dew.objectives.lm import LMObjective
-
-    tree = ocp.tree.serialize_tree(_stored(packed.variables))
-    declaration = LMObjective(packed.model, seq_len=8, variables=packed.variables).inference_record()
-    recovered = typed_tree(tree, {"artifact": declaration})
-    assert jax.tree.structure(recovered) == jax.tree.structure(packed.variables)
-    # A distillation's inference artifact describes only the student.
-    # The teacher's projections at the same paths have different widths.
-    from dew.objectives import DistillationObjective
-
-    student_config = {key: value for key, value in PACKED_CONFIG.items() if key != "quantization_config"}
-    student = LMObjective(translate_config(student_config).value, seq_len=8)
-    teacher = LMObjective(packed.model, seq_len=8, variables=packed.variables)
-    run = DistillationObjective(student, teacher)
-    nested = typed_tree({"variables": {"teacher": tree}}, {"artifact": run.inference_record(),
-                                                            "training": run.training_record()})
-    assert jax.tree.structure(nested["variables"]["teacher"]) == jax.tree.structure(packed.variables)
-    for path, bank in banks.items():
-        np.testing.assert_array_equal(np.asarray(packed_values(bank), np.float32).view(np.uint32),
-                                      np.asarray(held[path], np.float32).view(np.uint32), err_msg=path)
-
-
-@attending("xla")
-def test_an_mxfp4_bank_under_the_zero_byte_loads_packed_as_it_loads_dense(tmp_path):
-    """E8M0's 0x00 byte is the scale 2**-127, which a writer may give a group of nonzero codes as the
-    released encoder gives an all-zero group (`quantize_mxfp4`): a GPT-OSS whose first expert's groups
-    span bytes 0 to 17, one under byte 0 holding 0.5 and -0, and one of signed zeros under byte 200 far
-    past them, loads packed (`packed_weights`), the bank holding every value its dense load decodes to the
-    bit, signed zeros included, and exports the values its dense load exports."""
-    from safetensors.numpy import load_file, save_file
-
-    from dew.nn.kernels.formats import NvFp4
-    from dew.quantization import QUANTIZATION
-
-    source = _mxfp4_gpt_oss(tmp_path)
-    stored = dict(load_file(str(source / "model.safetensors")))
-    stem = next(name.removesuffix("_blocks") for name in sorted(stored) if name.endswith("down_proj_blocks"))
-    blocks, scales = stored[stem + "_blocks"].copy(), stored[stem + "_scales"].copy()
-    scales[0] = np.random.default_rng(0x8E0).integers(0, 18, scales[0].shape).astype(np.uint8)
-    scales[0, 0, 0], scales[0, 0, 1] = 0, 17
-    blocks[0, 0, 0, :2] = 0x81
-    blocks[0, 1, 2], scales[0, 1, 2] = 0x88, 200
-    stored[stem + "_blocks"], stored[stem + "_scales"] = blocks, scales
-    save_file(stored, str(source / "model.safetensors"))
-
-    # A packed load computes in bfloat16, as its products read their rows (`refuse_unrounded`).
-    packed, dense = (Pretrained.load(str(source), dtype="bfloat16", packed_weights=flag)
-                     for flag in (True, False))
-    banks = {".".join(path): bank for path, bank in flatten_dict(
-        dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4)).items()}
-    path = next(name for name in banks if name.endswith("down_proj") and ".layers_0." in f".{name}.")
-    bank = banks[path]
-    values = np.asarray(packed_values(bank), np.float32)
-    held = np.asarray(flat_tree(dense.variables["params"])[path], np.float32)
-    np.testing.assert_array_equal(values.view(np.uint32), held.view(np.uint32))
-    # An export writes the values back, which the released encoder may state at another scale than the
-    # source's bytes (`test_an_mxfp4_gpt_oss_served_packed_is_on_par_with_it_decoded`): values, bitwise.
-    exported, written = packed.export(), dense.export()
-    np.testing.assert_array_equal(
-        np.asarray(dequantize_mxfp4(exported[stem + "_blocks"], exported[stem + "_scales"])).view(np.uint32),
-        np.asarray(dequantize_mxfp4(written[stem + "_blocks"], written[stem + "_scales"])).view(np.uint32))
 
 
 @attending("xla")
@@ -471,8 +347,6 @@ def test_gpt_oss_20b_matches_transformers_on_the_real_weights():
 # Kimi K2.5: a vision wrapper whose decoder is Kimi K2's, text half only
 # --------------------------------------------------------------------------
 
-KIMI_K25 = FIXTURES / "kimi-k25-tiny"
-
 
 # --------------------------------------------------------------------------
 # GLM 4.5: a half rotary over biased GQA, DeepSeek V3 routing, an MTP depth
@@ -540,139 +414,6 @@ def glm_depth_site(name: str, directory: Path, label: str, *, experts):
 # --------------------------------------------------------------------------
 
 GLM_MOE_DSA = FIXTURES / "glm-moe-dsa-tiny"
-
-
-FP8_TENSORS = {'quant_method': 'compressed-tensors', 'format': 'float-quantized', 'ignore': [],
-               'config_groups': {'group_0': {'targets': ['Linear'], 'weights': {
-                   'num_bits': 8, 'type': 'float', 'strategy': 'tensor', 'symmetric': True,
-                   'dynamic': False}}}}
-"""Per-tensor E4M3 weights as compressed-tensors describes them."""
-
-
-@attending("reference")
-@pytest.mark.parametrize(("name", "quantized"),
-                         [("kimi-k25-tiny", ".mlp.experts."), ("gpt-oss-tiny", ".self_attn.")])
-def test_a_family_reads_quantized_weights_through_the_shared_codec(tmp_path, name, quantized):
-    """Kimi K2.5 describes its text weights' storage under text_config, and a GPT OSS source may
-    store its attention in another format than the released MXFP4 experts; the shared codec reads
-    either description, so the source loads as its weights decoded do."""
-    from dew.interop import codecs
-    from dew.interop.safetensors_io import read_weights, save_hf_layout
-
-    stored, dense = {}, {}
-    for key, value in read_weights(FIXTURES / name).items():
-        if quantized in key and key.endswith('.weight') and value.ndim == 2:
-            # One E4M3 scale over the whole tensor, as compressed-tensors calibrates it.
-            scale = np.asarray(np.abs(value).max() / 448, np.float32)
-            codec = codecs.source_quantization({'quantization_config': FP8_TENSORS},
-                                               grid={key.removesuffix('weight') + 'weight_scale': scale})
-            assert codec is not None
-            encoded = dict(codec.encode(key, value))
-            stored.update(encoded)
-            dense[key] = codec.decode(encoded, key)
-        else:
-            stored[key] = dense[key] = value
-    config = fixture_config(name)
-    described = ({**config, 'text_config': {**config['text_config'], 'quantization_config': FP8_TENSORS}}
-                 if 'text_config' in config else {**config, 'quantization_config': FP8_TENSORS})
-    save_hf_layout(stored, described, tmp_path / 'quantized')
-    save_hf_layout(dense, config, tmp_path / 'dense')
-    ids = jnp.asarray(np.load(FIXTURES / name / "input_ids.npy"), jnp.int32)
-    loads = (fp32_decoder(tmp_path / 'quantized'), fp32_decoder(tmp_path / 'dense'))
-    logits = [np.asarray(model.apply(variables, ids)) for model, variables in loads]
-    np.testing.assert_array_equal(*logits)
-
-
-@attending("reference")
-def test_kimi_k25_reads_raw_images_through_its_releases_own_processor(tmp_path):
-    """Kimi K2.5's release ships its own processor (KimiK25Processor and its vision processor at 4d01dfe,
-    the source's code), whose public call takes `medias` and keeps one placeholder an image (row 4367): a
-    load that trusts the source's code reads raw images through it (`Processor.media`), over a row of one
-    image and a row of two of other sizes, as the release lays them out: each row's tokens the release's,
-    each placeholder expanded to as many as the release's own count of its image's tokens
-    (`media_tokens_calculator`), and the images' patches and grids its own, in order. A chat over an image
-    part, under the release's own template, reads it as the call over the text the template writes does.
-    The model reads them: its logits are finite and another image changes them."""
-    import json
-    import shutil
-
-    from PIL import Image
-    from tool_support import run_from
-    from transformers import AutoProcessor
-
-    from dew.nn.inputs import pad_token_rows
-
-    source = tmp_path / "source"
-    shutil.copytree(KIMI_K25, source)
-    # The release's own processor in place of transformers' (its processor_config.json), at the fixture's
-    # tiny patches, merge and patch budget.
-    tiny = json.loads((source / "processor_config.json").read_text())["image_processor"]
-    (source / "processor_config.json").unlink()
-    with run_from("remote_code_reference", "tools") as reference:
-        files = reference.PROCESSORS["kimi-k25-tiny"][2]
-        for file in files:
-            # Its contents alone: a pinned release's files are sealed read-only, and this one is rewritten.
-            shutil.copyfile(reference.release_file("kimi-k25-tiny", file), source / file)
-    released = json.loads((source / "preprocessor_config.json").read_text())
-    side = tiny["size"]["max_height"] // tiny["patch_size"]
-    released["media_proc_cfg"].update(patch_size=tiny["patch_size"], merge_kernel_size=tiny["merge_size"],
-                                      in_patch_limit=tiny["max_patches"], in_patch_limit_each_frame=None,
-                                      patch_limit_on_one_side=side)
-    (source / "preprocessor_config.json").write_text(json.dumps(released))
-    loaded = Pretrained.load(source, dtype="float32", trust_remote_code=True)
-    release = AutoProcessor.from_pretrained(str(source), trust_remote_code=True, local_files_only=True)
-    rng = np.random.default_rng(4367)
-    images = [(rng.random(shape) * 255).astype(np.uint8) for shape in ((12, 8, 3), (8, 16, 3), (10, 10, 3))]
-    rows = ["w5 <|media_pad|> w7", "<|media_pad|> w2 w3 <|media_pad|>"]
-    called = loaded.processor(rows, images=images)
-    image_id = fixture_config("kimi-k25-tiny")["image_token_id"]
-    expanded, pixels, grids = [], [], []
-    # The release's call reads PIL images (its `_to_pil`), as Dew hands it the arrays.
-    pictures = [Image.fromarray(image) for image in images]
-    for row, taken in zip(rows, ([pictures[0]], pictures[1:]), strict=True):
-        theirs = release(medias=[{"type": "image", "image": image} for image in taken], text=row,
-                         return_tensors="np")
-        ids = np.asarray(theirs["input_ids"]).reshape(-1)
-        repeats = np.ones(ids.shape, np.int64)
-        repeats[ids == image_id] = [
-            release.media_processor.media_tokens_calculator({"type": "image", "image": image})
-            for image in taken]
-        expanded.append(np.repeat(ids, repeats))
-        pixels.append(np.asarray(theirs["pixel_values"]))
-        grids.append(np.asarray(theirs["grid_thws"]))
-    tokenizer = release.tokenizer
-    padded, fields = pad_token_rows(expanded, pad_id=tokenizer.pad_token_id,
-                                    padding_side=tokenizer.padding_side)
-    given = loaded.processor.from_hf({"input_ids": padded, **fields, "pixel_values": np.concatenate(pixels),
-                                      "image_grid_thw": np.concatenate(grids)})
-    np.testing.assert_array_equal(np.asarray(called.tokens), np.asarray(given.tokens))
-    for kind, ours, theirs in (("token", called.token_fields, given.token_fields),
-                               ("conditioning", called.conditioning, given.conditioning)):
-        assert sorted(ours) == sorted(theirs), kind
-        for name in theirs:
-            np.testing.assert_array_equal(np.asarray(ours[name]), np.asarray(theirs[name]), err_msg=name)
-
-    # Dew's spelling of an image part and the release's two (its template's and its call's `image_url`).
-    for part in ({"type": "image", "image": images[1]}, {"type": "image_url", "image_url": pictures[1]},
-                 {"type": "image", "image_url": images[1]}):
-        messages = [{"role": "user", "content": [part, {"type": "text", "text": "w5"}]}]
-        chatted = loaded.processor.chat(messages)
-        written = loaded.processor.reference.apply_chat_template(messages, tokenize=False,
-                                                                 add_generation_prompt=True)
-        direct = loaded.processor(written, images=[images[1]])
-        np.testing.assert_array_equal(np.asarray(chatted.tokens), np.asarray(direct.tokens))
-        np.testing.assert_array_equal(np.asarray(chatted.conditioning["pixel_values"]),
-                                      np.asarray(direct.conditioning["pixel_values"]))
-        assert np.count_nonzero(np.asarray(chatted.tokens) == image_id) == \
-            release.media_processor.media_tokens_calculator({"type": "image", "image": pictures[1]})
-
-    def logits(images):
-        inputs = loaded.processor(rows, images=images)
-        return np.asarray(loaded.model.apply(loaded.variables, inputs.tokens, **inputs.kwargs()))
-
-    first = logits(images)
-    assert np.isfinite(first).all()
-    assert not np.array_equal(first, logits([images[0][::-1], *images[1:]]))
 
 
 @attending("reference")

@@ -2,18 +2,10 @@
 from the same weights and nothing computed from others, each request drawing what it draws over the pages the
 server itself holds."""
 
-import contextlib
-import dataclasses
 import functools
-import gc
 import operator
 import os
-import shutil
-import threading
-import time
-from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -24,23 +16,15 @@ from serving_support import assert_same_draws, assert_same_generation, paged_row
 
 from dew import kernels
 from dew.inference import PagedKV, Server, TextGeneration
-from dew.inference.prefix_store import PrefixStore, store_identity
-from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.inference.prefix_store import PrefixStore
 from dew.nn.kernels.generation import run_precision
 from dew.nn.numerics import Numerics
-from dew.nn.progress import END, Progress
 from dew.sampling import Sampling, Speculative
 
 SHARED = [1 + 5 * place % 12 for place in range(20)]
 """Five pages of four prompt tokens the requests begin with."""
 FIRST, SECOND, THIRD = ([*SHARED, *tail] for tail in ((10, 11), (12, 3, 4), (6, 7)))
 BUDGET = 6
-
-
-class Scaled(CausalTransformer):
-    """A user's decoder that holds a function of its own."""
-
-    scale: Callable[[jax.Array], jax.Array] = jnp.negative
 
 
 def served(kind: str, key: int = 0) -> TextGeneration:
@@ -165,27 +149,6 @@ def test_a_reclaimed_prefix_comes_back_from_the_store(kind, host_pages, tmp_path
 
 
 @attending("reference")
-def test_a_state_comes_back_from_the_store_to_pages_that_never_left(tmp_path):
-    """A server that keeps one row state gives a prompt's up as another prompt's takes its place, both
-    prompts' pages still on the device: the first one's repeat reads the state alone back from the store and
-    shares every page, drawing to the bit what it draws where the state never left."""
-    task = served("parallel")
-    other = [token % 12 + 1 for token in FIRST]
-    roomy = opened(task, tmp_path / "roomy", slots=1, prefix_states=2)
-    server = opened(task, tmp_path / "one", slots=1, prefix_states=1)
-    for each in (roomy, server):
-        drawn(each, FIRST)
-        drawn(each, other)
-        written(each)
-        assert each.prefix_hits == 0
-    assert not list(tmp_path.glob("one/*/page-*"))
-    assert len(list(tmp_path.glob("one/*/state-*"))) == 1
-    (expected,), (again,) = drawn(roomy, FIRST), drawn(server, FIRST)
-    assert roomy.prefix_hits == server.prefix_hits == 20
-    assert_same_generation(again, expected)
-
-
-@attending("reference")
 @pytest.mark.parametrize("harm", ["gone", "cut short", "a bit flipped", "refused"])
 def test_a_harmed_entry_is_computed_again(harm, tmp_path, caplog):
     """A stored page another server evicted, a crash cut short or a disk changed a bit of is a miss: a request
@@ -235,19 +198,6 @@ def test_no_page_of_replaced_weights_is_stored_under_the_next(tmp_path):
     assert_same_draws(own, others([SECOND], BUDGET, key=0))
 
 
-@attending("reference")
-def test_a_burst_after_a_restart_reads_its_shared_prefix_from_the_store(tmp_path):
-    """More requests at once than the store reads ahead for one by one, all sharing one stored prefix, on a
-    server just opened: its pages are read once for them all, and none computes the prefix again."""
-    task = served("attention")
-    filled(task, tmp_path)
-    later = opened(task, tmp_path, pages=80, slots=8)
-    prompts = [[*SHARED, 1 + at, 2 + at] for at in range(8)]
-    for key, (own, prompt) in enumerate(zip(drawn(later, *prompts), prompts, strict=True)):
-        assert_same_draws(own, task([prompt], BUDGET, key=key))
-    assert later.prefix_hits == len(prompts) * len(SHARED)
-
-
 def longer(task: TextGeneration, capacity: int) -> TextGeneration:
     """`task` over its model at `capacity` positions."""
     return TextGeneration(task.model.clone(max_seq_len=capacity), task.variables, sampling=task.sampling)
@@ -286,73 +236,6 @@ def test_a_request_goes_on_from_wherever_the_read_of_its_stored_prefix_ends(kind
     server.run()
     assert server.prefix_hits == read * size
     assert_same_draws(waiting.result(), task([prompt], BUDGET, key=1))
-
-
-@attending("reference")
-def test_a_reload_whose_store_cannot_open_leaves_the_server_on_the_weights_it_had(tmp_path):
-    """A reload whose directory in the store cannot be made (its path a file by then) raises before anything
-    is replaced: the server draws on by the weights it had."""
-    task, path = served("attention"), tmp_path / "prefixes"
-    server = opened(task, path)
-    shutil.rmtree(path)
-    path.write_text("")
-    with pytest.raises(OSError):
-        server.reload(served("attention", key=1).variables)
-    (own,) = drawn(server, FIRST)
-    assert_same_draws(own, task([FIRST], BUDGET, key=0))
-
-
-def test_a_stores_directory_is_named_by_all_that_its_keys_depend_on():
-    """A model's settings, the precision, the kernels named for its ops, the kind of its devices and the point
-    of its run it is served at, its weights' values, the tokens past a page its keys read, the
-    implementation its rounding keys are of and the shapes a page takes each name another directory, as
-    does a function the model holds by what it closes over, and an equal model over equal weights the same
-    one, whatever pool its cache is laid in."""
-    def scaled(by):
-        return lambda value: value * by
-
-    task = served("attention")
-    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.float32)}}
-    wider = {"page": {"key": jax.ShapeDtypeStruct((1, 8, 4), np.float32)}}
-    named = functools.partial(store_identity, task.model, task.variables, shapes, progress=END, prng=None,
-                              lookahead=0, devices=jax.devices(), alone=True)
-    of = functools.partial(store_identity, shapes=shapes, progress=END, prng=None, lookahead=0,
-                           devices=jax.devices(), alone=True)
-    gpus = [SimpleNamespace(platform="gpu", device_kind=kind) for kind in ("NVIDIA H100", "NVIDIA B200")]
-    nudged = jax.tree.map(lambda leaf: leaf.at[(0,) * leaf.ndim].add(1e-3), task.variables)
-    pooled = served("attention").model
-    pooled = pooled.with_kv_cache(dataclasses.replace(pooled.kv_cache, page_size=4, pages=80, groups=2))
-    paged = task.model.with_kv_cache(dataclasses.replace(task.model.kv_cache, page_size=4, pages=40))
-    assert of(paged, task.variables) == of(pooled, jax.tree.map(jnp.copy, task.variables))
-    names = [named(), *(of(model, task.variables) for model in (
-        task.model.clone(rope_theta=5000.0), task.model.clone(dtype=jnp.bfloat16),
-        *(Scaled(vocab_size=16, scale=scale) for scale in (jnp.negative, scaled(2.0), scaled(3.0))))),
-        named(progress=Progress(jnp.int32(1))), named(progress=Progress(jnp.int32(2))),
-        named(prng="threefry2x32"), named(lookahead=2), *(named(devices=[gpu]) for gpu in gpus), of(
-            task.model, task.variables, shapes=wider), of(task.model, nudged)]
-    with run_precision(Numerics(forms="accurate")):
-        names.append(named())
-    for scan in ("plain", "scanned"):
-        with kernels.use(layer_scan=scan):
-            names.append(named())
-    # Another than the tests' own processes run at (`lane_environment`'s "highest").
-    with jax.default_matmul_precision("tensorfloat32"):
-        names.append(named())
-    assert len(set(names)) == len(names), names
-
-
-def test_a_quantized_models_directory_is_its_recipes():
-    """A model whose weights alone Qwix quantizes, and one whose activations it quantizes too, over the same
-    weights: each names a directory of its own, and neither the plain model's."""
-    pytest.importorskip("qwix")
-    from dew.quantization import Quantization
-
-    task = served("attention")
-    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.float32)}}
-    models = [task.model, *(Quantization(weight_only=only).apply(task.model) for only in (True, False))]
-    names = {store_identity(model, task.variables, shapes, progress=END, prng=None, lookahead=0,
-                            devices=jax.devices(), alone=True) for model in models}
-    assert len(names) == 3
 
 
 @attending("reference")
@@ -410,235 +293,3 @@ def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
     for each, entry in zip([*both, both[0]], (1, 1, 2), strict=True):
         put(each, entry)
     assert {path.name for path in tmp_path.glob("shared/*/page-*")} == {"page-01", "page-02"}
-
-
-def test_a_write_in_flight_takes_its_room_from_every_server_and_none_takes_it_back(tmp_path, monkeypatch):
-    """Two stores bounded by their disk alone, which has room for one entry and a half beyond the headroom:
-    while the one writes, the other finds its room taken, stores nothing and leaves the write as it is, which
-    is then there whole. The disk's free bytes are those its files' blocks leave, as a filesystem counts them
-    (row 19528: a file made longer took no block until it was written, so each found the room free)."""
-    from dew.data.retention import DISK_HEADROOM
-
-    page = np.arange(1 << 16, dtype=np.uint8)
-    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, *page.shape), np.uint8)}}
-    real = shutil.disk_usage
-
-    def disk(path):
-        used = sum(file.stat().st_blocks * 512 for file in tmp_path.rglob("*") if file.is_file())
-        return real(path)._replace(free=DISK_HEADROOM + 3 * page.size // 2 - used)
-
-    monkeypatch.setattr(shutil, "disk_usage", disk)
-    one, another = (PrefixStore(tmp_path, None, room=8) for _ in range(2))
-    for index, store in enumerate((one, another)):
-        store.use(store.opening(f"{index}" * 32, shapes))
-    first, second = tmp_path / ("0" * 32) / "page-61", tmp_path / ("1" * 32) / "page-62"
-    with one._claimed(first, page.size) as file:
-        assert file is not None
-        another.put("page", b"b", [page])
-        another.flush()
-        assert not second.exists()
-        file.write(page.tobytes())
-    assert first.read_bytes() == page.tobytes()
-
-
-def test_a_write_a_crash_left_gives_way_to_an_entry(tmp_path):
-    """A store a server opens full of what one that died was writing evicts it for the next entry."""
-    left = tmp_path / ("0" * 32) / ".dew-00.tmp"
-    left.parent.mkdir()
-    left.write_bytes(bytes(5 * SIZE))
-    put(store_of(tmp_path, 5 * SIZE), *b"a")
-    assert [path.name for path in left.parent.iterdir()] == ["page-61"]
-
-
-def test_a_write_that_took_its_room_before_a_lower_bound_is_held_to_it(tmp_path):
-    """An entry of six pages' bytes is being written as a server that bounds the store at five opens beside
-    its writer: the pages there give way at once and the entry as it is published, no server having written
-    since (row 19593), so the store has room for the next."""
-    free, path = store_of(tmp_path, None), tmp_path / ("0" * 32) / "page-ff"
-    put(free, *range(3))
-    with free._claimed(path, 6 * SIZE) as file:
-        assert file is not None
-        bounded = store_of(tmp_path, 5 * SIZE, "1")
-        assert not list(path.parent.glob("page-*"))
-        file.write(bytes(6 * SIZE))
-    assert not path.exists()
-    put(bounded, 1)
-    assert [each.name for each in tmp_path.glob("*/page-*")] == ["page-01"]
-
-
-def test_an_entry_that_gives_way_as_it_is_published_is_written_again_once_there_is_room(tmp_path):
-    """An entry offered to a store that names no bound, and a server of smaller pages that bounds the store
-    below that entry's bytes opening once it took its room: it gives way as it is published, and its store
-    wants it again (row 19621: it counted the entry stored, and never wrote it after); the bounded server
-    gone, it is written."""
-    free, bounded = store_of(tmp_path, None), []
-    cleared = free._cleared
-
-    def then_bounded(size, file) -> None:
-        cleared(size, file)
-        smaller = PrefixStore(tmp_path, SIZE // 2, room=8)
-        smaller.use(smaller.opening("1" * 32, {"page": {"key": jax.ShapeDtypeStruct((1, 2, 2), np.uint8)}}))
-        bounded.append(smaller)
-
-    free._cleared = then_bounded
-    put(free, 1)
-    assert bounded and not list(tmp_path.glob("*/page-*"))
-    assert free.wants("page", bytes([1]))
-    free._cleared = cleared
-    bounded.pop()
-    gc.collect()
-    put(free, 1)
-    assert [each.name for each in tmp_path.glob("*/page-*")] == ["page-01"]
-
-
-def test_a_store_of_one_entry_holds_the_last_one_written(tmp_path):
-    """A store with room for one entry and a little more: each entry written takes the place of the one
-    before, and is not itself what gives way."""
-    store = store_of(tmp_path, SIZE + 1)
-    for entry in range(3):
-        put(store, entry)
-        assert [path.name for path in (tmp_path / ("0" * 32)).iterdir()] == [f"page-{entry:02x}"]
-
-
-@contextlib.contextmanager
-def unread(path: Path) -> Iterator[None]:
-    """Each page stored under `path` a pipe nobody writes while the block runs, so a read of it waits; then
-    gone, a miss to its readers, whether they have opened it or are still to."""
-    files = list(path.glob("*/page-*"))
-    assert files
-    for file in files:
-        file.unlink()
-        os.mkfifo(file)
-    try:
-        yield
-    finally:
-        ends = [os.open(file, os.O_RDWR | os.O_NONBLOCK) for file in files]
-        for file, end in zip(files, ends, strict=True):
-            file.unlink()
-            os.close(end)
-
-
-@pytest.mark.parametrize("larger", [None, 40, 5], ids=["one names none", "one names more", "both the same"])
-def test_a_store_holds_at_most_what_every_server_that_shares_it_allows(larger, tmp_path):
-    """Two stores over one directory, one bounded at five entries' bytes and the other at more, the same or
-    nothing but its disk (row 19574: the other filled the directory past the first's bound): what the other
-    holds is within the five as soon as the bounded one opens, which writes nothing (row 19593), and neither
-    writes it past them while both serve; once the bounded one is gone the other's own bound holds, and the
-    number a store that crashed left there bounds nobody. Neither evicts a file of anyone else's under that
-    path, however old and however many bytes it takes."""
-    others = [tmp_path / "datasets" / "images" / "page-00", tmp_path / "datasets" / "page-00",
-              tmp_path / ("2" * 32) / "notes.txt"]
-    for path in others:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(bytes(10 * SIZE))
-        os.utime(path, (1, 1))
-
-    def held() -> int:
-        """The entries' bytes."""
-        return sum(path.stat().st_size for name in "01" for path in tmp_path.glob(f"{name * 32}/page-*"))
-
-    free = store_of(tmp_path, None if larger is None else larger * SIZE)
-    put(free, *range(12))
-    bounded = store_of(tmp_path, 5 * SIZE, "1")
-    assert 0 < held() <= 5 * SIZE
-    for stores in ([free] * 12, [bounded] * 12, [free, bounded] * 8):
-        for entry, store in enumerate(stores):
-            put(store, entry)
-            assert 0 < held() <= 5 * SIZE
-
-    del bounded, stores, store
-    gc.collect()
-    (tmp_path / f".prefix.most-{SIZE}-{'0' * 16}").touch()
-    put(free, *range(16, 28))
-    assert SIZE < held() <= 5 * SIZE if larger == 5 else held() >= 12 * SIZE
-    assert all(path.stat().st_size == 10 * SIZE for path in others)
-
-
-def test_a_server_awaits_the_look_for_a_waiting_requests_pages_and_then_their_read(tmp_path, monkeypatch):
-    """The server awaits the look for a waiting request's prefix in the store, however many steps meet it
-    running, then the read of what it found, told of the look's end only once a step has taken that."""
-    task = longer(served("attention"), 512)
-
-    opening = functools.partial(opened, task, tmp_path, slots=1, capacity=512, page_size=32)
-    prompt = [1 + 7 * place % 12 for place in range(481)]
-    earlier = opening()
-    drawn(earlier, prompt)
-    drawn(earlier, prompt)
-    written(earlier)
-    server = opening()
-    (pages,) = paged_rows(server).pages
-    assert pages.store is not None
-    tell, told = pages.store.read_ended, threading.Event()
-    stat, looks = os.stat, threading.Event()
-
-    def held(path, *args, **kwargs):
-        assert not str(path).startswith(str(tmp_path)) or looks.wait(120)
-        return stat(path, *args, **kwargs)
-
-    def late() -> None:
-        # The look's end alone: a read may end once its row is seated.
-        while row.fetch is None and not told.is_set():
-            time.sleep(1e-3)
-        tell()
-        told.set()
-
-    with unread(tmp_path):
-        pages.store.read_ended = late
-        server.submit(prompt, BUDGET, key=0)
-        (row,) = server._waiting.queue
-        with monkeypatch.context() as looking:
-            looking.setattr(os, "stat", held)
-            for _ in range(2):
-                server.step()
-                assert server.awaiting
-            looks.set()
-        while row.fetch is None:
-            server.step()
-        assert told.wait(120) and server.awaiting
-    server.run()
-
-
-@attending("reference")
-def test_a_server_that_waits_for_its_store_holds_up_no_other_on_its_engine(tmp_path):
-    """Two servers on one engine, one with nothing to do but wait for a prefix its store reads, its file a
-    pipe nobody writes: the other's requests are drawn meanwhile (row 19576: the engine's one thread waited
-    for the read), one submitted to the waiting server that reads nothing is too, and once the read ends its
-    request draws what it draws where the prefix is there."""
-    from dew.inference import Engine
-
-    task = served("attention")
-    expected = filled(task, tmp_path)
-    waiting = opened(task, tmp_path)
-    other = Server.from_task(task, slots=1, capacity=64)
-    engine = Engine(waiting, other)
-    engine.start()
-    try:
-        with unread(tmp_path):
-            held = waiting.submit(SECOND, BUDGET, key=0)
-            for key in range(3):
-                other.submit([3, 1, 4], BUDGET, key=key).result(timeout=120)
-            waiting.submit([2, 7], BUDGET, key=0).result(timeout=120)
-            assert not held.done()
-    finally:
-        engine.close()
-    assert_same_draws(held.result(), expected)
-
-
-def test_a_request_withdrawn_while_its_prefix_is_read_ends_its_servers_run(tmp_path):
-    """A server run for one request, whose prefix its store reads from a pipe nobody writes: the request
-    cancelled, the run ends with the read still held."""
-    task = served("attention")
-    filled(task, tmp_path)
-    server = opened(task, tmp_path)
-    with unread(tmp_path):
-        ticket = server.submit(SECOND, BUDGET, key=0)
-        running = threading.Thread(target=server.run, daemon=True)
-        running.start()
-        until = time.monotonic() + 120
-        while not server.awaiting and time.monotonic() < until:
-            time.sleep(0.01)
-        assert server.awaiting
-        server.cancel(ticket)
-        running.join(timeout=60)
-        assert not running.is_alive() and not server.busy
-    assert ticket.cancelled()

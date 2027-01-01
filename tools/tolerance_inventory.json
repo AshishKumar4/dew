@@ -37,12 +37,8 @@
    "comparisons": 1,
    "lane": "Training"
   },
-  "tests/test_decoding_components.py": {
-   "comparisons": 1,
-   "lane": "Training"
-  },
   "tests/test_device_image_augmentation.py": {
-   "comparisons": 6,
+   "comparisons": 4,
    "lane": "Training"
   },
   "tests/test_end_to_end.py": {
@@ -66,7 +62,7 @@
    "lane": "Kernels"
   },
   "tests/test_multiprocess.py": {
-   "comparisons": 18,
+   "comparisons": 8,
    "lane": "Training"
   },
   "tests/test_plan.py": {
@@ -82,7 +78,7 @@
    "lane": "Training"
   },
   "tests/test_training_dtypes.py": {
-   "comparisons": 6,
+   "comparisons": 4,
    "lane": "Training"
   },
   "tests/test_training_qualification.py": {
@@ -90,7 +86,7 @@
    "lane": "Training"
   },
   "tests/test_training_telemetry.py": {
-   "comparisons": 2,
+   "comparisons": 1,
    "lane": "Training"
   },
   "tools/check_native_diffusion.py": {

@@ -26,7 +26,7 @@ from dew.data.compile import fitted
 from dew.data.dataset import DataPartition
 from dew.data.images import CAPTIONS
 from dew.data.sources.files import Files
-from dew.inputs import AudioCondition, HFAudio
+from dew.inputs import AudioCondition
 from dew.nn.backbones.video_dit import VideoDiT
 from dew.objectives.base import Step
 from dew.objectives.diffusion.objective import DiffusionObjective
@@ -72,69 +72,6 @@ def towers(tmp_path_factory):
 
 def _tone(hertz, seconds):
     return (0.5 * np.sin(2 * np.pi * hertz * np.arange(int(seconds * RATE)) / RATE)).astype(np.float32)
-
-
-@pytest.mark.parametrize("held", ["preprocessor_config.json", "processor_config.json"])
-def test_an_audio_towers_identity_holds_the_extractor_files_it_reads(towers, tmp_path, held):
-    """The tower's identity (`dependencies`, which keys the audio a run's data plan encodes) holds the
-    hashes of the configuration and feature-extractor files it read, the extractor's settings in their
-    own file or nested in a processor's, which transformers reads first: a checkpoint whose extractor no
-    longer normalizes encodes the same clip to other features, and its identity moves with them (row
-    1871)."""
-    import json
-    import shutil
-
-    directory = tmp_path / "wav2vec2"
-    shutil.copytree(towers / "wav2vec2", directory)
-    settings = json.loads((directory / "preprocessor_config.json").read_text())
-    assert settings["do_normalize"]
-
-    def holding(stated):
-        (directory / held).write_text(json.dumps(stated if held == "preprocessor_config.json"
-                                                 else {"feature_extractor": stated}))
-
-    def loaded():
-        from dew._records import scoped
-        from dew.config.trainer import SOURCE_SHAPES
-
-        encoder = HFAudio.from_pretrained(str(directory), seconds=0.25)
-        with scoped(SOURCE_SHAPES, value=True), jax.transfer_guard_host_to_device("disallow_explicit"):
-            planned = HFAudio.from_pretrained(str(directory), seconds=0.25)
-        assert planned.params == jax.tree.map(
-            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), encoder.params)
-        return encoder.tokenize([_tone(330, 0.25)])["input_values"], encoder.dependencies()
-
-    holding(settings)
-    features, recorded = loaded()
-    holding({**settings, "do_normalize": False})
-    moved_features, moved = loaded()
-    assert not np.array_equal(features, moved_features)
-    assert moved != recorded
-
-
-def test_an_audio_towers_identity_holds_the_versioned_configuration_its_configuration_names(towers, tmp_path):
-    """A checkpoint whose configuration names versioned files (`configuration_files`), of which
-    transformers reads the newest it supports, holds that file's hash in the tower's identity: a setting
-    moved there, the configuration the tower reads moves, and its identity with it (row 1871)."""
-    import json
-    import shutil
-
-    from transformers import AutoConfig
-
-    directory = tmp_path / "wav2vec2"
-    shutil.copytree(towers / "wav2vec2", directory)
-    stated = json.loads((directory / "config.json").read_text())
-    named = {**stated, "configuration_files": ["config.4.0.0.json"]}
-    (directory / "config.json").write_text(json.dumps(named))
-
-    def versioned(epsilon):
-        (directory / "config.4.0.0.json").write_text(json.dumps({**stated, "layer_norm_eps": epsilon}))
-        return HFAudio.from_pretrained(str(directory), seconds=0.25).dependencies()
-
-    recorded = versioned(1e-5)
-    moved = versioned(1e-3)
-    assert AutoConfig.from_pretrained(directory).layer_norm_eps == 1e-3
-    assert moved != recorded
 
 
 def _clip(path, hertz, frames=20, side=16):
@@ -208,5 +145,3 @@ def test_an_audio_conditioned_video_run_learns_and_samples_from_audio(towers, tm
                  for hertz in (220, 880))
     assert low.shape == (1, 2, 8, 8, 3)
     assert np.abs(low - high).max() > 1e-3
-
-

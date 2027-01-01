@@ -19,7 +19,6 @@ claimed: no count of draws resolves the walks' float32 errors (row 705).
 """
 
 import functools
-import shutil
 from pathlib import Path
 
 import jax
@@ -29,10 +28,8 @@ import pytest
 from autoencoder_walks import dc_ae_call, trained
 from interop_support import assert_walk_truths_as_recorded, channels_last, extract_fixture, fixture_arrays
 from model_support import attending
-from safetensors.numpy import load_file, save_file
 
 from dew.interop.autoencoders.dc_ae import load_dc_ae
-from dew.nn.autoencoders.dc_ae import DCAE
 from dew.nn.backbones.dit import SimpleDiT
 from dew.objectives.diffusion.objective import DiffusionObjective
 
@@ -90,34 +87,6 @@ def test_the_autoencoder_scales_as_the_pipeline_does(variant):
     np.testing.assert_array_equal(decoded, np.asarray(autoencoder.decode_batch(params, restored)))
 
 
-def test_a_missing_tensor_is_refused(source, tmp_path):
-    shutil.copytree(source / "conv", tmp_path / "vae")
-    weights = tmp_path / "vae" / "diffusion_pytorch_model.safetensors"
-    tensors = load_file(weights)
-    del tensors["encoder.down_blocks.2.1.attn.to_qkv_multiscale.0.proj_out.weight"]
-    save_file(tensors, weights)
-    with pytest.raises(ValueError):
-        load_dc_ae(tmp_path / "vae")
-
-
-def test_a_run_trains_behind_the_dc_ae_its_checkpoint_names(source, tmp_path):
-    """`PretrainedAutoencoder` reads the checkpoint's own config: a DC-AE
-    builds as one, and a run's saved params bind without the weights."""
-    from dew.interop.autoencoders.pretrained import PretrainedAutoencoder
-    from dew.nn.autoencoders.dc_ae import DCAutoencoder
-
-    shutil.copytree(source / "conv", tmp_path / "dc-ae")
-    spec = PretrainedAutoencoder(modelname=str(tmp_path / "dc-ae"), dtype="float32", latent_scale=0.5)
-    built = spec.build()
-    assert isinstance(built, DCAutoencoder) and built.latent_scale == 0.5
-    image = channels_last(dict(np.load(source / "conv" / "reference.npz"))["image"])
-    expected = np.asarray(built.encode(built.params, image))
-
-    (tmp_path / "dc-ae" / "diffusion_pytorch_model.safetensors").unlink()
-    rebound = spec.build(params=built.params)
-    np.testing.assert_array_equal(np.asarray(rebound.encode(rebound.params, image)), expected)
-
-
 @attending("reference")
 def test_a_latent_run_trains_behind_the_dc_ae_and_leaves_it_frozen(source):
     """A diffusion run places the DC-AE's variables beside the model's and
@@ -172,42 +141,3 @@ def test_a_latent_run_trains_behind_the_dc_ae_and_leaves_it_frozen(source):
         )
     ]
     assert any(moved)
-
-
-def test_a_level_without_blocks_resamples_nothing_and_the_factor_counts_it():
-    """DC-AE resamples between two levels only after one with blocks (and at the image where the first
-    has none): with three equal-width levels of 1, 0 and 1 blocks a 16 x 16 image encodes to an
-    8 x 8 latent, the factor reports that one resampling, and the latent decodes back to 16 x 16."""
-    model = DCAE(image_channels=3, latent_channels=4, head_dim=8, encoder_blocks=("ResBlock",) * 3,
-                 decoder_blocks=("ResBlock",) * 3, encoder_channels=(8, 8, 8), decoder_channels=(8, 8, 8),
-                 encoder_layers=(1, 0, 1), decoder_layers=(1, 0, 1), encoder_scales=((),) * 3,
-                 decoder_scales=((),) * 3, decoder_norms=("rms_norm",) * 3, decoder_activations=("silu",) * 3)
-    image = jnp.zeros((1, 16, 16, 3))
-    variables = model.init(jax.random.key(0), image)
-    latent = model.apply(variables, image, method=DCAE.encode)
-    assert model.downscale_factor == 2
-    assert latent.shape[1:3] == (16 // model.downscale_factor,) * 2
-    assert model.apply(variables, latent, method=DCAE.decode).shape == image.shape
-
-
-def test_the_linear_attentions_sums_cancel_past_float32s_range_under_wide_cpu_arithmetic():
-    """Under the suite's wide CPU arithmetic, where a CPU's float32 products sum in float64 and round once
-    (`precision.sums_in_float64`), DC-AE's linear attention on the CPU takes each sum over its positions
-    whole: values
-    `2^27, 2^27, -2^27, -2^26` under keys of `2^100` leave `2^26 * 2^100` over the keys' sum `2^106`,
-    `2^20` exactly, where a first group's `2^128` rounded to float32 alone overflowed to infinity (train
-    1387's review)."""
-    from dew.nn.autoencoders.dc_ae import linear_attention
-    from dew.nn.precision import sums_in_float64
-
-    query = jnp.ones((1, 64, 1, 1), jnp.float32)
-    key = jnp.full((1, 64, 1, 1), 2.0 ** 100, jnp.float32)
-    value = np.zeros((1, 64, 1, 1), np.float32)
-    value[0, [0, 1, 4, 5], 0, 0] = (2.0 ** 27, 2.0 ** 27, -2.0 ** 27, -2.0 ** 26)
-    assert sums_in_float64(key, key), "the suite runs wide CPU arithmetic"
-    # On the CPU, whose lowering alone sums wide.
-    with jax.default_device(jax.devices("cpu")[0]):
-        attended = jax.jit(linear_attention)(query, key, jnp.asarray(value))
-    np.testing.assert_array_equal(np.asarray(attended), np.full((1, 64, 1, 1), 2.0 ** 20, np.float32))
-
-

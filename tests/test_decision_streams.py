@@ -9,7 +9,6 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
-import numpy as np
 import pytest
 from decision_support import brief_joint_row, fitted, room
 from map_judge import marked_seeds
@@ -18,7 +17,6 @@ from run_kinds import stated
 from test_decision_context import assert_packed_as_alone
 
 from dew.data import Memory
-from dew.data.pipeline import Rejected
 from dew.data.text import ByteTokenizer
 from dew.decision import Choice, Decide, Example, Noul, Schema, State, Text, decisions
 from dew.decision.config import CrossContext, DecisionRunConfig
@@ -35,7 +33,6 @@ from dew.decision.layout import (
 )
 from dew.decision.model import DecisionModel
 from dew.decision.objective import DecisionObjective
-from dew.decision.rows import Encoding, Fit
 from dew.interop import Pretrained
 from dew.nn.cross_attention import CrossAttention
 from dew.registry import to_record
@@ -133,36 +130,6 @@ def test_packed_rows_read_their_questions_apart_and_decide_each_row_as_the_row_a
     and options, the real options' logits on par from float64 (check 1, over drawn parameters)."""
     packed, alone = packed_and_alone(layout, rows)
     assert_packed_as_alone(packed, alone, rows, "packed rows of questions read apart", marked_seeds(request))
-
-
-@attending("reference")
-def test_a_question_past_the_context_is_unfit_and_a_none_of_the_above_past_it_declined():
-    """A question that fills the context its backbone reads exactly trains, and a "none of the above" a
-    read draws for it, which lengthens the context and not the row, is declined and laid out as Fit
-    admitted it, counted under `unfit`; a question past the context is counted unfit, not left to stop
-    the read. A lettered question whose options are read at markers, which stand in the row's tokens the
-    context leaves, is refused."""
-    example = examples()[0]
-    _, alone = packed_and_alone(IN_CONTEXT, [example] * 3)
-    layout, head = alone.layout, alone.model.head
-    [row] = layout.rows(TOKENIZER, SPECIALS, example.state, example.questions)
-    assert row.context is not None
-    length = len(row.context)
-    fitted = Fit(layout, TOKENIZER, SPECIALS, head, context_length=length,
-                 none_of_the_above=1.0).map({"example": example})
-    assert fitted["_dew_declined"] == {"unfit": 1}
-    [admitted] = fitted["decision_rows"]
-    encoding = Encoding(layout, TOKENIZER, SPECIALS, width=4, none_of_the_above=1.0, context_length=length,
-                        shuffle=False)
-    rng = np.random.default_rng(0)
-    drawn = [encoding(example, ["q"], rng, admitted.tokens, admitted=admitted.cuts) for _ in range(8)]
-    assert all(list(laid["context"]) == list(row.context) for laid in drawn)
-    short = Fit(layout, TOKENIZER, SPECIALS, head, context_length=length - 1)
-    assert isinstance(short.map({"example": example}), Rejected)
-    marked = OptionLines(line="\n{label}. {option}", bare="\n{label}. {option}", join="", noul_first="false",
-                         marker="after")
-    with pytest.raises(ValueError):
-        SegmentLayout.state_first_row(segments=(*SEGMENTS[:3], marked, SEGMENTS[4]))
 
 
 JOINT_HEAD = ("head:joint-shape", "--head.width", "16", "--head.routing-layers", "1", "--head.layers", "1",

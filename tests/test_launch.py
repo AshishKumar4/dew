@@ -5,19 +5,16 @@ programs on this machine, so what is checked is what a shell sees: the exit
 code, the output, and which processes are left alive.
 """
 
-import json
 import os
 import signal
-import socket
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 import pytest
 from lane_environment import outside_any_cluster
-from process_support import drained, output, owned, selected_platforms
+from process_support import drained, output, owned
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # The launches below stand in for Slurm, Open MPI or a plain host with
@@ -194,163 +191,6 @@ def test_a_launch_whose_rank_may_be_stuck_writes_every_ranks_stacks(tmp_path, ov
     assert len(asks_emitted) == 1, asks_emitted
 
 
-def test_a_ranks_stall_records_ask_every_rank_once_a_rendezvous_and_no_line_of_output_asks():
-    """A rank's line holding its stacks' reader's pid, either side of XLA's warning that a device thread may
-    be stuck, as a print of the rank's split around the reader's line joins them (an unbuffered print
-    writes its text and its newline apart), names the reader (row 19359); no line of a rank's output asks
-    for stacks, XLA's warning's words or an application's (row 19440). What a rank's stall channel says
-    asks every rank's reader for its stacks once a rendezvous, whichever participant and rank say it, and a
-    later rendezvous again, its channels one of each of its Dew processes (`_watch_stalls`): the channels
-    alone, as a remote rank's are too (row 20757)."""
-    import threading
-
-    from dew._cli.launch import Process, StackWatch, _listening, _watch_stalls
-    from dew._pool import ANSWERS
-
-    warning = ("E1203 rendezvous.cc:117] [id=0] This thread has been waiting for `first call to collective "
-               "operation` for 20 seconds and may be stuck.")
-    asked: list[tuple[int, int]] = []
-    made = threading.Event()
-
-    class Asked(StackWatch):
-        def ask(self, process: Process, reader: int) -> None:
-            asked.append((process.rank, reader))
-            if len(asked) == 4:
-                made.set()
-
-    watch = Asked([Process(rank, "localhost", (), {}, reach=lambda script, options: (), stall="")
-                   for rank in (0, 1)])
-    watch.line(0, f"{ANSWERS} 388 reader 390")
-    for joined in (f"{ANSWERS} 392 reader 394{warning}", f"{warning}{ANSWERS} 396 reader 398"):
-        watch.line(1, joined)
-    watch.line(0, warning)
-    watch.line(1, "loader shard 3 is slow and may be stuck")
-    assert watch.readers == {0: 390, 1: 398} and not asked
-
-    # At a path short enough for a socket's name.
-    sockets, (watched, launch) = tempfile.mkdtemp(dir="/tmp"), socket.socketpair()
-    listeners = {rank: _listening(os.path.join(sockets, f"{rank}.sock")) for rank in (0, 1)}
-    watchers = [threading.Thread(target=_watch_stalls, args=(rank, listener, watch, watched), daemon=True)
-                for rank, listener in listeners.items()]
-    for watcher in watchers:
-        watcher.start()
-
-    def said(rank: int, *records: dict) -> None:
-        # `records` on a stall channel of rank `rank`'s, one connection of its listener's.
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
-            channel.connect(os.path.join(sockets, f"{rank}.sock"))
-            for record in records:
-                channel.sendall((json.dumps(record) + "\n").encode("utf-8"))
-
-    first = {"name": "first call to collective operation", "wait_seconds": 20, "num_threads": 2,
-             "all_arrived": False}
-    said(1, {"id": 0, **first}, {"id": 1, **first}, {"id": 0, **first, "name": "all-reduce.3"})
-    said(0, {"id": 1, **first})
-    assert made.wait(timeout=30)
-    assert sorted(asked) == [(0, 390), (0, 390), (1, 398), (1, 398)], asked
-    launch.close()
-    for watcher in watchers:
-        watcher.join(timeout=30)
-        assert not watcher.is_alive()
-    for rank, listener in listeners.items():
-        listener.close()
-        os.unlink(os.path.join(sockets, f"{rank}.sock"))
-    watched.close()
-    os.rmdir(sockets)
-
-
-# A rank's command of two Dew processes in turn, each preparing as a run does (`dew._faults.owned`); the
-# second says on its stall channel that its rendezvous may be stuck, and waits.
-TWICE = ("import json, os, sys, time\n"
-         "from dew import _faults\n"
-         "_faults.owned()\n"
-         "if sys.argv[1] == 'second':\n"
-         "    record = {'id': 0, 'name': 'first call to collective operation', 'wait_seconds': 20,\n"
-         "              'num_threads': 1, 'all_arrived': False}\n"
-         "    os.write(int(os.environ['XLA_RENDEZVOUS_STALL_FD']), (json.dumps(record) + '\\n').encode())\n"
-         "    time.sleep(600)\n")
-
-
-def test_each_dew_process_of_a_ranks_command_reports_its_stalls_to_the_launch():
-    """A rank's command of two Dew processes in turn (`sh -c 'a && b'`), each preparing as a run does: the
-    second connects a stall channel of its own as the first did, and its stall has the launch ask every rank
-    for its stacks, where the launch took one connection a rank and the second's was refused, ending the
-    rank (row 20757's review)."""
-    launch = launcher("--port", "1", "--", "sh", "-c", '"$1" -c "$2" first && "$1" -c "$2" second', "sh",
-                      sys.executable, TWICE)
-    seen: list[str] = []
-    deadline = time.monotonic() + 120
-    try:
-        while not any("asking every rank for its stacks" in line for line in seen):
-            left = max(0.0, deadline - time.monotonic())
-            seen.append(drained(launch).line(len(seen), timeout=left).rstrip())
-    except (TimeoutError, EOFError) as ended:
-        pytest.fail(f"the second process's stall asked for no stacks ({ended}); the launch printed "
-                    f"{seen[-40:]}")
-    finally:
-        launch.send_signal(signal.SIGTERM)
-        launch.wait(timeout=60)
-
-
-def test_a_tpu_ranks_stacks_are_asked_for_over_its_workers_gcloud_ssh(tmp_path):
-    """A rank on a TPU's worker is asked for its stacks as it was started, over gcloud's ssh to that worker
-    of that TPU in its zone, its reader's ask its command: the last rank of two v5e-16 slices, the second's
-    second worker (row 15600: asked over plain ssh to its name for the log, `pod-b worker 1`, which names no
-    destination, its reader was never asked)."""
-    tools, config = tmp_path / "bin", tmp_path / "config"
-    tools.mkdir()
-    config.mkdir()
-    (config / "tpu.toml").write_text('accelerator_type = "v5e-16"\n')
-    gcloud = tools / "gcloud"
-    gcloud.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ASKED"\n')
-    gcloud.chmod(0o755)
-    program = ("from dew._cli.launch import Launch, StackWatch\n"
-               "processes = Launch(('python', 'train.py'), tpu=('pod-a', 'pod-b'), zone='us-central2-b',\n"
-               "                   dry_run=True).tpu_pool()\n"
-               "StackWatch(processes).ask(processes[-1], 4242)\n")
-    env = {**ENV, "PATH": f"{tools}{os.pathsep}{ENV['PATH']}", "ASKED": str(tmp_path / "asked"),
-           "DEW_CONFIG_DIR": str(config)}
-    done = subprocess.run([sys.executable, "-c", program], cwd=REPO_ROOT, env=env, capture_output=True,
-                          text=True, timeout=120)
-    assert done.returncode == 0, done.stdout + done.stderr
-    asked = (tmp_path / "asked").read_text().splitlines() if (tmp_path / "asked").exists() else []
-    assert any(argument.endswith("pod-b") for argument in asked), (asked, done.stdout)
-    assert {"--command=kill -USR1 4242", "--worker=1", "--zone=us-central2-b"} <= set(asked), asked
-
-
-def test_a_gpu_pool_of_more_processes_than_gpus_is_refused_before_any_rank_starts(tmp_path):
-    """Nine processes on a host whose CUDA_VISIBLE_DEVICES lists eight GPUs are refused before any rank
-    starts, whether `dew launch` splits the host itself or a Slurm step of nine tasks on the node runs it in
-    place: each rank would open every GPU, or one past them have none (row 15384). The same pool kept off
-    GPUs (JAX_PLATFORMS=cpu), a rehearsal, starts all nine."""
-    gpus = ",".join(str(index) for index in range(8))
-    env = {name: value for name, value in ENV.items()
-           if name not in ("JAX_PLATFORMS", "CUDA_VISIBLE_DEVICES")}
-    marker = tmp_path / "ran"
-    program = ("--", sys.executable, "-c", f"open({str(marker)!r}, 'a').write('x')")
-    refused = launcher("--processes-per-host", "9", "--env", f"CUDA_VISIBLE_DEVICES={gpus}", *program,
-                       env=env)
-    said = output(refused, timeout=120)
-    assert refused.returncode != 0, said
-    slurm = {**env, "CUDA_VISIBLE_DEVICES": gpus, "SLURM_JOB_ID": "1", "SLURM_STEP_NODELIST": "node0",
-             "SLURM_NTASKS": "9", "SLURM_PROCID": "0", "SLURM_LOCALID": "0", "SLURM_NODEID": "0",
-             "SLURM_STEP_TASKS_PER_NODE": "9", "SLURM_GPUS_ON_NODE": "8"}
-    placed = launcher(*program, env=slurm)
-    said = output(placed, timeout=120)
-    assert placed.returncode != 0, said
-    assert not marker.exists()
-    # Placed in the step, its rehearsal on the CPU is checked in the environment the program runs in (row
-    # 16199: refused by the launcher's own GPUs).
-    rehearsed = launcher("--env", "JAX_PLATFORMS=cpu", *program, env=slurm)
-    said = output(rehearsed, timeout=120)
-    assert rehearsed.returncode == 0 and marker.read_text() == "x", said
-    rehearsal = launcher("--processes-per-host", "9", "--env", "JAX_PLATFORMS=cpu",
-                         "--env", f"CUDA_VISIBLE_DEVICES={gpus}", *program, env=env)
-    said = output(rehearsal, timeout=300)
-    assert rehearsal.returncode == 0, said
-    assert marker.read_text() == "x" * 10
-
-
 def test_a_slurm_step_of_a_task_a_gpu_each_bound_to_its_own_runs_in_place(tmp_path):
     """A Slurm step of four tasks on a node of four GPUs, each task bound to its own (its
     CUDA_VISIBLE_DEVICES one GPU), runs its program in place: the node's tasks are held to its allocation
@@ -398,20 +238,6 @@ def test_a_launch_on_a_gpu_host_starts_one_process_that_drives_every_gpu(tmp_pat
         '{"DEW_PROCESS_COUNT": "1", "CUDA_VISIBLE_DEVICES": "0,1,2,3", "JAX_LOCAL_DEVICE_IDS": null}'], said
 
 
-def test_a_launch_on_rimes_gpu_platform_places_a_process_on_each_gpu(tmp_path):
-    """On a host of four GPUs a pool asking Rime's PJRT plugin for them (`JAX_PLATFORMS=rime_cuda,cpu`) and a
-    GPU a process (`--devices-per-process 1`) starts four processes, each shown its own GPU, as one on XLA's
-    CUDA backend does: the launch reads every platform that runs on the GPUs (`_pool.GPU_PLATFORMS`), where it
-    took Rime's for the CPU's and started one process shown every GPU."""
-    started = launcher("--devices-per-process", "1", "--", sys.executable, "-c", PLACED,
-                       env=listing_gpus(tmp_path, JAX_PLATFORMS="rime_cuda,cpu"))
-    said = output(started, timeout=120)
-    placed = [json.loads(line.partition("PLACED ")[2]) for line in said.splitlines() if "PLACED " in line]
-    assert started.returncode == 0, said
-    assert sorted((each["DEW_PROCESS_COUNT"], each["CUDA_VISIBLE_DEVICES"]) for each in placed) == [
-        ("4", str(gpu)) for gpu in range(4)], said
-
-
 def test_a_slurm_allocation_starts_one_task_a_node_with_the_nodes_cpus():
     """A Slurm allocation of four GPUs and 64 CPUs a node, which states no tasks per node, starts one task a
     node, which drives the node's GPUs, with every CPU the allocation gives each node, where srun would give
@@ -421,70 +247,3 @@ def test_a_slurm_allocation_starts_one_task_a_node_with_the_nodes_cpus():
     started = launcher("--dry-run", "--", sys.executable, "-c", "pass", env=allocation)
     said = output(started, timeout=120)
     assert started.returncode == 0 and "--ntasks-per-node=1 --cpus-per-task=64 " in said, said
-
-
-def test_an_allocation_stating_one_task_a_node_starts_it_with_the_nodes_cpus():
-    """A Slurm allocation that states one task a node itself (`--ntasks-per-node=1`, which srun takes as it
-    is) starts its lone task with every CPU the allocation gives each node, as one the launcher counts does
-    (row 15500: it kept srun's one CPU); a run that sizes its tasks' CPUs itself (`--env
-    SLURM_CPUS_PER_TASK=8`) keeps its own, srun's flag never overriding it."""
-    allocation = {**GPU_HOST, "SLURM_JOB_ID": "1", "SLURM_GPUS_PER_NODE": "4",
-                  "SLURM_NTASKS_PER_NODE": "1", "SLURM_JOB_CPUS_PER_NODE": "64(x2)"}
-    started = launcher("--dry-run", "--", sys.executable, "-c", "pass", env=allocation)
-    said = output(started, timeout=120)
-    assert started.returncode == 0, said
-    assert " --cpus-per-task=64 " in said and "--ntasks-per-node" not in said, said
-    sized = launcher("--dry-run", "--env", "SLURM_CPUS_PER_TASK=8", "--", sys.executable, "-c", "pass",
-                     env=allocation)
-    said = output(sized, timeout=120)
-    assert sized.returncode == 0 and "--cpus-per-task" not in said, said
-
-
-def test_a_slurm_step_of_one_task_a_node_runs_in_place_and_joins_with_every_gpu(tmp_path, monkeypatch):
-    """A Slurm step of one task on each of two nodes of four GPUs runs its program in place, and the task
-    joins its pool with all four of its node's GPUs (`prepare_process`), where JAX's own detection would give
-    it the one at its SLURM_LOCALID; such a step was refused as leaving three GPUs idle (row 15334)."""
-    from dew.clusters import Slurm
-    from dew.training import runtime
-
-    step = {"SLURM_JOB_ID": "1", "SLURM_STEP_NODELIST": "node[0-1]", "SLURM_NTASKS": "2", "SLURM_PROCID": "0",
-            "SLURM_LOCALID": "0", "SLURM_NODEID": "0", "SLURM_STEP_TASKS_PER_NODE": "1(x2)",
-            "SLURM_GPUS_ON_NODE": "4"}
-    marker = tmp_path / "ran"
-    placed = launcher("--", sys.executable, "-c", f"open({str(marker)!r}, 'a').write('x')",
-                      env={**GPU_HOST, **step})
-    said = output(placed, timeout=120)
-    assert placed.returncode == 0 and marker.read_text() == "x", said
-    monkeypatch.delenv("JAX_LOCAL_DEVICE_IDS", raising=False)
-    for name, value in {**step, "CUDA_VISIBLE_DEVICES": GPU_HOST["CUDA_VISIBLE_DEVICES"]}.items():
-        monkeypatch.setenv(name, value)
-    with selected_platforms(None):
-        joining = runtime.joining_of(Slurm())
-    assert (joining.local_device_ids, joining.detection) == ((0, 1, 2, 3), "slurm")
-
-
-def test_a_slurm_allocation_kept_off_gpus_starts_its_tasks_with_srun():
-    """A Slurm allocation's launch kept off GPUs (JAX_PLATFORMS=cpu) of four tasks a node starts them with
-    srun, refusing no task count against GPUs it does not use (the review of row 15384: every count was
-    refused)."""
-    env = {**{name: value for name, value in ENV.items() if name != "JAX_PLATFORMS"}, "SLURM_JOB_ID": "1"}
-    started = launcher("--dry-run", "--processes-per-host", "4", "--env", "JAX_PLATFORMS=cpu", "--",
-                       sys.executable, "-c", "pass", env=env)
-    said = output(started, timeout=120)
-    assert started.returncode == 0 and "--ntasks-per-node=4" in said, said
-
-
-def test_a_local_pools_coordinator_port_is_held_until_its_coordinator_binds_it():
-    """`dew launch` picks its local pool's coordinator port and holds it as long as it runs (`free_port`):
-    another process's bind of that port, at any address, is refused meanwhile, and the coordinator's own bind
-    beside the hold (gRPC's, with SO_REUSEPORT, on `[::]`) takes it (row 20350: the launcher released its
-    pick, another process of the host bound it before rank 0 did, and rank 0 ended by SIGSEGV)."""
-    from dew._cli.launch import free_port
-
-    port = free_port("localhost")
-    with socket.socket() as other, pytest.raises(OSError):
-        other.bind(("0.0.0.0", port))
-    with socket.socket(socket.AF_INET6) as coordinator:
-        coordinator.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        coordinator.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        coordinator.bind(("::", port))

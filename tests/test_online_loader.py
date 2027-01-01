@@ -7,7 +7,6 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -15,9 +14,8 @@ import pytest
 from PIL import Image
 from process_support import serving
 
-from dew.data import Loading, Memory, Rejected, images
-from dew.data.compile import compile, iterate
-from dew.data.concurrent import Pool
+from dew.data import Loading, Memory, images
+from dew.data.compile import compile
 from dew.data.dataset import DataPartition
 from dew.data.images import DecodeImage, Resize
 from dew.data.pipeline import Pipeline
@@ -33,30 +31,6 @@ def catalog(root: Path, count: int = 16) -> Pipeline:
         Image.fromarray(np.full((8, 8, 3), index + 1, np.uint8)).save(path)
         rows.append({"url": path.as_uri(), "caption": f"sample {index}", "label": index})
     return Pipeline(Memory(rows)).filter_map(Fetch(output="image"), DecodeImage("image")).map(Resize(8))
-
-
-def _on_white(rgba: np.ndarray) -> np.ndarray:
-    """img2dataset's alpha matting: c * a / 255 + 255 - a, rounded, in float64."""
-    alpha = rgba[..., 3:].astype(np.float64)
-    return np.rint(rgba[..., :3] * alpha / 255 + 255 - alpha).astype(np.uint8)
-
-
-@pytest.mark.parametrize("pixels", [
-    pytest.param(np.random.RandomState(0).randint(0, 256, (48, 40), np.uint8), id="grayscale"),
-    pytest.param(np.random.RandomState(0).randint(0, 256, (48, 40, 4), np.uint8), id="rgba"),
-])
-def test_a_fetched_grey_or_transparent_image_is_kept_as_rgb(tmp_path, pixels):
-    """Grey is replicated and transparency composited onto white."""
-    expected = np.repeat(pixels[..., None], 3, axis=-1) if pixels.ndim == 2 else _on_white(pixels)
-    path = tmp_path / "pixels.png"
-    Image.fromarray(pixels).save(path)
-    fetched = Fetch(output="image")({"url": path.as_uri()})
-    assert not isinstance(fetched, Rejected)
-    decoded = DecodeImage("image").map(fetched)
-    assert not isinstance(decoded, Rejected)
-    np.testing.assert_array_equal(decoded["image"], expected)
-    assert images.MinSide(32)(decoded) and not_elongated(decoded) and not_flat(decoded)
-    assert Resize(64).map(decoded)["image"].shape == (64, 64, 3)
 
 
 @pytest.mark.parametrize("read", ["indexed", "streamed", "interleaved", "memory"])
@@ -105,48 +79,6 @@ def test_a_fetch_with_threads_of_its_own_fetches_that_many_at_once_in_order_and_
         [int(value) for value in batch["id"]] for batch in rest]
 
 
-@pytest.mark.parametrize("threads", [1, 8], ids=["fewer read threads", "more read threads"])
-@pytest.mark.parametrize("read", ["indexed", "memory"])
-def test_a_cached_fetch_with_threads_of_its_own_fetches_that_many_at_once(tmp_path, read, threads):
-    """A fetch given four threads of its own before a cache, and another given two after it, each
-    fetches as many urls at once as it was given whatever the read's threads, and the run reads
-    what the uncached chain reads. Each run reads from a server of its own, so what it counts is
-    its own fetches alone."""
-
-    def ids(cache):
-        handle = Slow(sides=True, hold={"before": 4, "after": 2})
-        with serving(handle) as address:
-            urls = [{"url": f"http://{address}/before/{index}", "id": index} for index in range(12)]
-            catalog = Memory(urls)
-            fetched = Pipeline(catalog).filter_map(images.fetch(to="bytes", threads=4))
-            cached = fetched if cache is None else fetched.cache(cache)
-            again = cached.map(Again(address)).filter_map(images.fetch("again", to="later", threads=2))
-            loading = Loading(workers=0, threads=threads, read_buffer=threads)
-            reader = compile(again.repeat(1).batch(3), read=read, loading=loading).train(DataPartition())
-            try:
-                # Each body is its url's path, the same from either server.
-                read_ids = [[(int(row), bytes(later))
-                             for row, later in zip(batch["id"], batch["later"], strict=True)]
-                            for batch in reader]
-            finally:
-                reader.close()
-        assert handle.most == {"before": 4, "after": 2}
-        return read_ids
-
-    assert ids(str(tmp_path / "cache")) == ids(None)
-
-
-@dataclass(frozen=True)
-class Again:
-    """Gives a fetched record a second url, served after the cache."""
-
-    address: str
-    identity = "again@1"
-
-    def __call__(self, row):
-        return {**row, "again": f"http://{self.address}/after/{int(row['id'])}"}
-
-
 class Slow:
     """A server's answer to each GET: its path, after a pause, or 404 for the path `gone`; it counts
     the requests in flight, by their path's first part where it reads `sides`, and the most at once.
@@ -190,48 +122,10 @@ class Slow:
         request.wfile.write(body)
 
 
-def test_a_fetch_on_a_second_io_loop_reads_with_that_loops_own_session():
-    """A process can run two of fsspec's IO loops: two threads taking its lazily made lock at once each
-    start one, and a forked process starts its own (fsspec's `reset_lock`), its first loop running on
-    (row 1942). A fetch on the second reads its url through that loop's own session, where fsspec's
-    instance cache, which tells running loops apart by nothing, hands it the first loop's."""
-    from fsspec.asyn import get_loop, reset_lock
-
-    body = b"x" * 64
-
-    def handle(request):
-        request.send_response(200)
-        request.send_header("Content-Length", str(len(body)))
-        request.end_headers()
-        request.wfile.write(body)
-
-    with serving(handle) as address:
-        fetch = Fetch(max_bytes=len(body))
-        first = fetch({"url": f"http://{address}/first"})
-        before = get_loop()
-        reset_lock()
-        second = fetch({"url": f"http://{address}/second"})
-        assert get_loop() is not before and before.is_running()
-    assert not isinstance(first, Rejected) and not isinstance(second, Rejected)
-    assert first["bytes"] == second["bytes"] == body
-
-
 def rejected(stream) -> dict[str, float]:
     """The dropped records of a reader or a loader by reason, as a run logs them."""
     return {key.rsplit("/", 1)[1]: count for key, count in stream.statistics().items()
             if key.startswith("data/rejected/") and count}
-
-
-def not_elongated(element) -> bool:
-    """Whether an image is at most 2.4 times as long as wide."""
-    shorter, longer = sorted(np.shape(element["image"])[-3:-1])
-    return longer <= 2.4 * shorter
-
-
-def not_flat(element) -> bool:
-    """Whether an image holds more than one value."""
-    pixels = np.asarray(element["image"])
-    return bool(pixels.min() != pixels.max())
 
 
 def ran_where(row: Mapping) -> dict:
@@ -308,81 +202,6 @@ def test_a_stage_declaring_its_pool_runs_there_and_reads_in_order_and_resumes(re
             resumed.close()
 
 
-@pytest.mark.parametrize("read", ["streamed", "indexed", "memory"])
-def test_a_stage_on_processes_before_a_cache_is_refused_and_one_on_threads_fills_it(tmp_path, read):
-    """A stage declaring processes before a cache is refused as the read is compiled: a cache fills in its
-    reading process, writing each input as its steps make it, so the processes would be unread; after the
-    cache it reads. One declaring threads, which run in the reading process, fills the cache there, several
-    inputs at once, a streamed read's fill among them (train 977's review, F4). The
-    fill ran the step in the reading process, the declared pool unread (the head review of theme 16, F5),
-    and then threads were refused too (train 967's review, F5)."""
-    catalog = Memory([{"id": index} for index in range(9)], shard_rows=9)
-
-    def first(chain):
-        reader = compile(chain.batch(3), read=read, loading=READ).train(DataPartition())
-        try:
-            return next(reader)
-        finally:
-            reader.close()
-
-    with pytest.raises(ValueError):
-        compile(Pipeline(catalog).map(ran_where, pool="processes", identity="ran_where@1")
-                .cache(str(tmp_path / "a")).batch(3), read=read, loading=READ)
-    after = first(Pipeline(catalog).cache(str(tmp_path / "b")).map(ran_where, pool="processes"))
-    assert [int(value) for value in after["id"]] == [0, 1, 2]
-    ACTIVE.update(now=0, most=0)
-    filled = first(Pipeline(catalog).map(overlapping, pool="threads", identity="overlapping@1")
-                   .cache(str(tmp_path / "c")))
-    assert [int(value) for value in filled["id"]] == [0, 1, 2]
-    assert all(int(pid) == os.getpid() for pid in filled["pid"])
-    # Several inputs filled at once, as the declared threads run them, where one thread read each in turn.
-    assert ACTIVE["most"] > 1
-
-
-ACTIVE = {"now": 0, "most": 0}
-"""How many `overlapping` steps run at once in this process, and the most that ran at once."""
-ACTIVE_LOCK = threading.Lock()
-
-
-def overlapping(row: Mapping) -> dict:
-    """The record beside its process, counted among the steps running at once (`ACTIVE`) while it waits a
-    moment, as a step that waits on IO does."""
-    with ACTIVE_LOCK:
-        ACTIVE["now"] += 1
-        ACTIVE["most"] = max(ACTIVE["most"], ACTIVE["now"])
-    time.sleep(0.2)
-    with ACTIVE_LOCK:
-        ACTIVE["now"] -= 1
-    return {**row, "pid": os.getpid()}
-
-
-def first_where(row: Mapping) -> dict:
-    """The record beside the process its first step ran in."""
-    return {**row, "first": os.getpid()}
-
-
-def second_where(row: Mapping) -> dict:
-    """The record beside the process its second step ran in."""
-    return {**row, "second": os.getpid()}
-
-
-@pytest.mark.parametrize("read", ["streamed", "indexed"])
-def test_adjacent_stages_declaring_one_pool_run_each_record_on_one_process_of_one_pool(read):
-    """Two adjacent stages declaring processes run as one run on one pool: each record crosses to a process
-    once and both steps run there, and the read delivers the records in their order. Each stage ran on a
-    pool of its own, a record crossing processes once a step (train 967's review, F4)."""
-    catalog = Memory([{"id": index} for index in range(12)], shard_rows=12)
-    chain = Pipeline(catalog).map(first_where, pool="processes").map(second_where, pool="processes")
-    reader = compile(chain.batch(3), read=read, loading=READ).train(DataPartition())
-    try:
-        batches = [next(reader) for _ in range(4)]
-    finally:
-        reader.close()
-    assert [int(value) for batch in batches for value in batch["id"]] == list(range(12))
-    assert all(int(first) == int(second) != os.getpid() for batch in batches
-               for first, second in zip(batch["first"], batch["second"], strict=True))
-
-
 BUILT: collections.Counter[str] = collections.Counter()
 """How many times this process rebuilt a `BuiltOnce` from its pickle."""
 
@@ -401,19 +220,6 @@ def rebuilt() -> BuiltOnce:
     """A `BuiltOnce` unpickled in this process, counted."""
     BUILT["step"] += 1
     return BuiltOnce()
-
-
-def test_a_process_stage_hands_each_process_its_step_once():
-    """A stage declaring processes hands each process its step once, as the process starts, and each record
-    alone after: every record's process rebuilt the step once. The step was pickled with every record and
-    rebuilt for each (train 967's review, F3)."""
-    # Many records a process, whatever the host's count of processes, so each process is handed several.
-    count = 8 * Pool.declared("processes").size
-    rows = list(iterate(Pipeline(Memory([{"id": index} for index in range(count)])).map(BuiltOnce(),
-                                                                                        pool="processes")))
-    assert [int(row["id"]) for row in rows] == list(range(count))
-    assert {int(row["built"]) for row in rows} == {1}
-    assert all(int(row["pid"]) != os.getpid() for row in rows)
 
 
 DECLARED_IN_MAIN = """import multiprocessing

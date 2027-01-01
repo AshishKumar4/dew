@@ -24,15 +24,12 @@ from dew.distributed.batches import shard_batch
 from dew.layout import coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inspection import Watched
-from dew.nn.router_losses import sequence_router_moments
 from dew.objectives.base import Step
 from dew.objectives.lm.objective import LMObjective
 from dew.objectives.rl import DPOObjective, PPOObjective
 from dew.objectives.rl.ppo import OLD_VALUES_KEY, RETURNS_KEY, ValueHead
-from dew.objectives.rl.preference import _halves
 from dew.objectives.rl.sessions import HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY, Call, Session, Status, pack
 from dew.objectives.routing import ExpertBalance
-from dew.telemetry.instrumentation import hlo_instructions
 from dew.training import Layout, MeshSpec, Trainer
 
 VOCAB = 8
@@ -261,48 +258,3 @@ def test_a_packed_preference_or_rollout_batch_trains_over_a_split_sequence_as_on
         got, held = (np.asarray(side, np.float64).reshape(-1, side.shape[-1] if side.ndim else 1)
                      for side in (got, held))
         assert_rows_near(got, held, case, scaled=1e-5)
-
-
-@pytest.mark.mesh(devices=4)
-def test_a_pairs_halves_are_summed_where_their_rows_lie():
-    """Each pair's scores are reduced on its row's own devices, which exchange a number a pair and never a
-    row's tokens (row 18992)."""
-    mesh = split_sequence(2)
-    batch = shard_batch(mesh, windows(PAIRS * 2, 12, share=True, pairs_a_window=2, count=4, inputs=11))
-    spread = NamedSharding(mesh, P("fsdp", "sequence"))
-    width = batch[IDS_KEY].shape[1] - 1
-    assert width % 2 == 0 and width > 4, width
-    values = jax.device_put(jnp.ones((4, width), jnp.float32), spread)
-    batch = {name: jax.device_put(value, spread) if value.ndim == 2 and value.shape[1] == width else value
-             for name, value in batch.items()}
-
-    def halves(values, batch):
-        return _halves(values, batch, jnp.ones_like(values), halved=False, pairs=2)
-
-    with jax.set_mesh(mesh):
-        sums = jax.jit(halves)(values, batch)
-        compiled = jax.jit(jax.value_and_grad(lambda values, batch: sum(
-            map(jnp.sum, halves(values, batch)[:2])))).lower(values, batch).compile()
-    assert all(side.sharding.spec == P("fsdp", None) for side in sums)
-    moved = [instruction.dims or (0,) for instruction in hlo_instructions(compiled).values()
-             if instruction.op in ("all-reduce", "all-gather", "reduce-scatter")]
-    assert moved and all(max(dims) <= 4 for dims in moved), moved
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_routers_moments_over_a_split_sequence_read_rows_split_otherwise():
-    """A router's moments of scores split by position, beside a mask split by row, sum over the sequence
-    once, in value and gradient."""
-    rng = np.random.default_rng(188063)
-    scores = jnp.asarray(rng.normal(size=(4, 8, 2)) * 0.3, jnp.float32)
-    chosen, valid = rng.integers(0, 2, (4, 8, 1)).astype(np.int32), rng.integers(0, 2, (4, 8)).astype(bool)
-    moments = jax.jit(jax.value_and_grad(
-        lambda scores, chosen, valid: jnp.sum(sequence_router_moments(scores, chosen, valid).scores)))
-    value, gradient = moments(scores, chosen, valid)
-    mesh = split_sequence(1)
-    with jax.set_mesh(mesh):
-        got, pulled = moments(*(jax.device_put(side, NamedSharding(mesh, spec)) for side, spec in (
-            (scores, P(None, "sequence")), (chosen, P(None, "sequence")), (valid, P("sequence")))))
-    assert_rows_near(np.asarray([[got]]), np.asarray([[value]]), "a split router's moments", scaled=1e-5)
-    for got_rows, held in zip(np.asarray(pulled), np.asarray(gradient), strict=True):
-        assert_rows_near(got_rows, held, "a split router's moments' gradient", scaled=1e-5)

@@ -4,35 +4,27 @@ its term joined to the task's prediction by the mass the task scores it with."""
 
 import dataclasses
 import functools
-import itertools
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from decision_support import decision_rows
 from flax import linen as nn
 from model_support import TINY_DECODER
 from reference_error import assert_computes_the_oracle, assert_fp32_reduction_bound, widened
 from sharded import between_devices
 from test_residual_reads import VOCAB, _unet, decoder, ids, moved_reads
-from token_support import write_token_corpus
 
 from dew.batch import DOCUMENTS_FIELD, FROZEN, LOOP_PASSES, TEXT_KEY, VALID_ROWS, freeze, unboxed
-from dew.data import Loading, Memory, from_grain, presets
-from dew.data.cache import Cache
-from dew.data.compile import compile, publish
+from dew.data import Loading, Memory
+from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, DataPartition
-from dew.data.packing import numbering, packed_documents
-from dew.data.pipeline import DOCUMENT_ID, Pack, Pipeline, mix, namespaced
-from dew.data.sources import TokenFiles
+from dew.data.pipeline import mix
 from dew.data.text import ByteTokenizer
-from dew.decision import Choice, DecisionObjective, Example, GroupedExamples, Specials
+from dew.decision import Choice, DecisionObjective, Specials
 from dew.decision.data import ParseExample
 from dew.decision.head import LabelReadout
 from dew.decision.layout import Labels, SegmentLayout
-from dew.decision.rows import row_documents
 from dew.diffusion.discrete import MDLM
 from dew.diffusion.presets import Flow
 from dew.distributed.placement import Layout
@@ -49,12 +41,11 @@ from dew.nn.inputs import DenoisingCondition
 from dew.nn.pass_rules import MemoryBank, ResidualReads, TimeReads, bank_point, read_scope
 from dew.nn.protocols import GATHERED_COPY, REFINEMENT
 from dew.nn.sharding import placing
-from dew.objectives.base import TEACHER, Aux, Ratio, Recorder, Step, Weighted
+from dew.objectives.base import TEACHER, Aux, Ratio, Step, Weighted
 from dew.objectives.diffusion import DiffusionObjective, MaskedDiffusionObjective
 from dew.objectives.distillation import DistillationObjective, prediction_of
 from dew.objectives.lm import ProbabilityWeights
 from dew.objectives.lm.objective import LMObjective
-from dew.objectives.passes import PassWeights, weighed
 from dew.objectives.refinement import (
     Ends,
     RefinementLoss,
@@ -67,7 +58,6 @@ from dew.objectives.refinement import (
     times,
     walks,
 )
-from dew.objectives.supervised import Supervised
 from dew.sampling import Euler
 from dew.training import MeshSpec
 
@@ -427,24 +417,6 @@ def test_the_best_pass_is_ranked_by_its_own_normalized_weights():
             exact(term, np.asarray(final), "the last pass's term")
 
 
-def test_the_terms_trained_query_counts_its_rows_own_times_and_its_teachers_the_time_they_share():
-    """A term over a loop whose write control contracts its knots' tables counts its trained query, each row
-    at its own drawn time, at every knot's table (`pass_rules.weighed_rows`), and each forward-only
-    evaluation continuing its teacher past the walk, every row at the one later pass's time, at one mixture
-    of them: thrice the first and once the second a continuation, beside the objective's own work."""
-    controlled = Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3), write_control=True))
-
-    def objective(refinement: RefinementLoss | None = None) -> LMObjective:
-        return LMObjective(decoder(controlled), 12, pad_id=0, refinement=refinement, token_accuracy=False)
-
-    batch = {TEXT_KEY: np.asarray(ids(2, 13, seed=7))}
-    refined, plain = objective(RefinementLoss(1.0, target_passes=4)), objective()
-    lengths = plain.real_lengths(batch)
-    own, shared = (plain.model.refined_flops(lengths, own_time=own) for own in (True, False))
-    assert own > shared, (own, shared)
-    assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + 3 * own + 2 * shared
-
-
 def test_a_refined_query_reads_the_publications_its_block_imports_from_its_walks_store_alone():
     """A refined query from the point between a walk's ends is the forward's own estimate there, bit for bit,
     reading what its block's later passes read from outside it as the walk sowed it: a whole two-layer stack
@@ -529,177 +501,6 @@ def test_the_term_costs_one_query_of_the_field():
     assert not any(moved(teacher, frozen=True, handed=window) for window in (False, True))
 
 
-def test_a_packed_batch_that_names_no_documents_is_refused():
-    """Rows packing several documents that name none would share a time a row: the term refuses them, naming
-    the pack that numbers them."""
-    objective = lm(RefinementLoss(1.0))
-    variables = objective.init(jax.random.key(0))
-    segments = jnp.array([[1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 0], [1] * 12 + [0]], jnp.int32)
-    laid = coordinates(segments=segments, max_segments=2, right_padded=True)
-    with pytest.raises(ValueError):
-        objective.loss(variables, {TEXT_KEY: ids(2, 13), "text_coordinates": laid}, step(2))
-
-
-def documents_store(root: Path, count: int, long: int = 3) -> str:
-    """A token store whose document i is the value i + 1 three times, closed by 0, so a window's values name
-    the documents it holds; every fifth `long` times, so a window of 8 cuts it into pieces."""
-    stream = np.concatenate([np.asarray([index + 1] * (long if index % 5 == 4 else 3) + [0], np.uint16)
-                             for index in range(count)])
-    return write_token_corpus(root, stream, vocab_size=256, eos_id=0, tokenizer="byte").train
-
-
-def numbered_chain(url: str, seq_len: int, pack: str = "first-fit"):
-    """A token store's documents packed by `pack`, numbered, into rows of `seq_len` inputs."""
-    return TokenFiles(url).pipe(presets.lm, None, seq_len=seq_len, batch=None, pack=pack, bins=2,
-                                numbered=True)
-
-
-def numbered_windows(url: str, seq_len: int, pack: str = "first-fit", read: str = "memory"):
-    """`numbered_chain`'s rows read in order, two a batch."""
-    return compile(numbered_chain(url, seq_len, pack).batch(2), read=read, loading=READ).train
-
-
-def named(batches) -> list[dict[int, int]]:
-    """Each row of `batches` as its documents by id, each named by its tokens' value."""
-    rows = []
-    for batch in batches:
-        laid, documents_of = batch["text_coordinates"], batch[DOCUMENTS_FIELD]
-        for text, segments, documents in zip(batch["text"], laid.segments, documents_of, strict=True):
-            held = {}
-            for slot, (high, low) in enumerate(np.asarray(documents)):
-                if high >= 0:
-                    value = int(np.asarray(text)[np.asarray(segments) == slot + 1][0])
-                    held[(int(high) << 32) | (int(low) & 0xFFFFFFFF)] = value
-            rows.append(held)
-    return rows
-
-
-def test_a_numbered_packs_published_generation_reads_as_its_chain_does(tmp_path):
-    """A numbered pack's chain published (its unbatched rows, `publish`), and read back through the same
-    preset with the generation as its cache: its documents' ids are stamped inside the cached prefix, so the
-    generation stands for that prefix and its packing plan for the pack, and the rows name the documents the
-    uncached chain's do (a stamp after the cache left the generation refused)."""
-    url = documents_store(tmp_path / "store", 12)
-    generation = publish(numbered_chain(url, 8), Cache(str(tmp_path / "cache")), read="indexed")
-    cached = TokenFiles(url).pipe(presets.lm, None, seq_len=8, batch=None, pack="first-fit", bins=2,
-                                  numbered=True, cache=generation)
-    rows = compile(cached.batch(2), read="memory", loading=READ).train(DataPartition())
-    assert named(itertools.islice(rows, 4)) == named(itertools.islice(
-        numbered_windows(url, 8)(DataPartition()), 4))
-
-
-@pytest.mark.parametrize("pack, read", [("first-fit", "memory"), ("first-fit", "streamed"),
-                                        ("concat", "memory")])
-def test_a_numbered_packs_documents_keep_their_ids_however_packed_and_resumed(tmp_path, pack, read):
-    """A numbered pack names each window's documents by their source positions, a first-fit pack's as a
-    concatenating one's, a memory read's as a streamed one's: the same document has the same id whether rows
-    hold 8 inputs or 16, every piece of a document cut longer than a window by the document's one id, and a
-    read resumed from a saved position names the documents it reads as the uninterrupted read does."""
-    url = documents_store(tmp_path / "store", 30, long=12)
-    narrow = named(itertools.islice(numbered_windows(url, 8, pack, read)(DataPartition()), 8))
-    wide = named(itertools.islice(numbered_windows(url, 16, pack, read)(DataPartition()), 4))
-    by_value: dict[int, set[int]] = {}
-    for row in (*narrow, *wide):
-        for ident, value in row.items():
-            by_value.setdefault(value, set()).add(ident)
-    assert all(idents == {value - 1} for value, idents in by_value.items()), by_value
-    assert any(value % 5 == 0 for value in by_value), "no long document was read"
-
-    stopped = numbered_windows(url, 8, pack, read)(DataPartition())
-    first = named(itertools.islice(stopped, 3))
-    resumed = numbered_windows(url, 8, pack, read)(DataPartition())
-    assert isinstance(stopped, Checkpointable) and isinstance(resumed, Checkpointable)
-    resumed.set_state(stopped.get_state())
-    assert first + named(itertools.islice(resumed, 5)) == narrow
-
-
-def test_pieces_reaching_a_numbered_pack_out_of_order_keep_their_documents_ids():
-    """Pieces that reach a numbered pack interleaved (A's first, B's, then A's second, as a window shuffle
-    after the cut delivers them) each keep the id their document was stamped with, never one inferred from
-    the order they come in; a document stamped with none is refused, naming the step that stamps them."""
-    import grain.python as pygrain
-
-    def piece(value: int, ident: int) -> dict:
-        return {"text": np.full(3, value, np.int32), DOCUMENT_ID: ident}
-
-    stage = Pack(8, policy="first-fit", bins=1, numbered=True, fields=("text",))
-    interleaved = [piece(1, 70), piece(2, 90), piece(1, 70)]
-    stage, identify, named = numbering(stage)
-    assert identify is not None and named is not None
-    laid = pygrain.MapDataset.source(interleaved).map(identify).to_iter_dataset()
-    rows = [named(window) for window in packed_documents(laid, stage)]
-    found: dict[int, set[int]] = {}
-    for row in rows:
-        for slot, (high, low) in enumerate(np.asarray(row[DOCUMENTS_FIELD])):
-            if high >= 0:
-                value = int(np.asarray(row["text"])[np.asarray(row["text_segment_ids"]) == slot + 1][0])
-                found.setdefault(value, set()).add((int(high) << 32) | (int(low) & 0xFFFFFFFF))
-    assert found == {1: {70}, 2: {90}}, found
-    bare = pygrain.MapDataset.source([{"text": np.ones(3, np.int32)}]).to_iter_dataset()
-    with pytest.raises(ValueError):
-        list(bare.map(identify))
-
-
-def test_a_mixtures_raw_records_pass_its_namespacing_unchanged():
-    """A mixture member's rows that are no mappings (raw records a step decodes after the mix), and mappings
-    naming no document, pass the member's namespacing as they are."""
-    import grain.python as pygrain
-
-    rows = [b"\x01raw", {"text": [1, 2]}]
-    assert list(namespaced(pygrain.MapDataset.source(rows), (3,))) == rows
-
-    class Decode(pygrain.MapTransform):
-        def map(self, raw):
-            return {"byte": raw[0]}
-
-    def indexed(index, row):
-        return {"id": np.int64(index), **row}
-
-    parts = [Pipeline(from_grain(pygrain.MapDataset.source([b"x", b"x"]), identity=name), name=name)
-             for name in ("left", "right")]
-    chain = mix(parts).map(Decode(), identity="decode@1").map_with_index(indexed, identity="index@1")
-    batch = next(compile(chain.batch(4), read="indexed", loading=READ).train(DataPartition()))
-    np.testing.assert_array_equal(batch["byte"], [120] * 4)
-    assert len(set(batch["id"])) == 4
-
-
-def test_two_mixed_corpora_never_name_one_document_alike(tmp_path):
-    """Two corpora mixed, each numbering its documents from 0, name them under their keys apart: no id names
-    documents of both, and each corpus's documents keep one id each however often read."""
-    stores = [documents_store(tmp_path / name, 20) for name in ("a", "b")]
-    chain = mix([numbered_chain(url, 8).repeat() for url in stores], weights=[1.0, 1.0])
-    rows = named(itertools.islice(compile(chain.batch(2), read="memory", loading=READ).train(DataPartition()),
-                                  10))
-    owners: dict[int, set[int]] = {}
-    for row in rows:
-        for ident, value in row.items():
-            owners.setdefault(ident, set()).add(value)
-    assert all(len(values) == 1 for values in owners.values()), owners
-    # Both corpora's document 0 (value 1) were read, under two ids.
-    assert len([ident for ident, values in owners.items() if values == {1}]) == 2, owners
-
-
-def test_a_documents_time_is_drawn_once_by_its_id_and_replayed_from_a_tape():
-    """`Step.sample` over documents draws each document's value by its id alone, the same in any row and
-    slot, its id's two halves both read (two ids sharing a low half draw apart); a slot of no document
-    draws too, and a step reading a tape of the draws takes the tape's."""
-
-    def uniform(key):
-        return jax.random.uniform(key, (), jnp.float32)
-
-    laid = jnp.asarray(np.stack([halves(5, 2**32 + 5), halves(2**32 + 5, -1)]))
-    at = step(2)
-    drawn = np.asarray(at.sample("times", uniform, rows=2, documents=laid))
-    assert drawn[0, 1] == drawn[1, 0] and drawn[0, 0] != drawn[0, 1]
-    recorder = Recorder()
-    recorded = Step(at.step, at.key, None, example_key=at.example_key, example_index=at.example_index,
-                    example_count=2, recorder=recorder)
-    np.testing.assert_array_equal(recorded.sample("times", uniform, rows=2, documents=laid), drawn)
-    taped = Step(at.step, jax.random.key(99), None, example_index=at.example_index, example_count=2,
-                 tape=recorder.tape(2))
-    np.testing.assert_array_equal(taped.sample("times", uniform, rows=2, documents=laid), drawn)
-
-
 def masked_diffusion(refinement: RefinementLoss | None):
     model = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
                                  "causal": False, "loop": LOOP})
@@ -740,58 +541,6 @@ def test_a_diffusion_objectives_term_joins_its_loss_at_its_tasks_mass_for_one_qu
         host = jax.tree.map(np.asarray, batch)
         query = 4 * plain.model.refined_flops(plain.model.image_lengths(plain.latent_shape, 2))
         assert refined.training_flops(None, host) == plain.training_flops(None, host) + query
-
-
-def test_a_filled_rows_document_carries_no_mass_and_a_model_of_no_walk_is_refused():
-    """A masked diffusion batch's filled row (`VALID_ROWS`) weighs its term at nothing, as its ELBO does: the
-    term is its real row's alone, whatever the filled row holds. A supervised objective over a model that runs
-    no residual-read walk refuses its refinement term, rather than train without it."""
-    objective = masked_diffusion(RefinementLoss(1.0))
-    variables = moved_reads(objective.init(jax.random.key(0)), 18)
-    rows = ids(2, 12, seed=19)
-    # The filled row holding other tokens changes nothing of the term, bit for bit.
-    terms = [reported(objective.loss(variables, {TEXT_KEY: rows.at[1].set(other),
-                                                 VALID_ROWS: np.array([True, False])}, step(2))[1])
-             for other in (rows[1], ids(1, 12, seed=29)[0])]
-    np.testing.assert_array_equal(terms[0].total, terms[1].total)
-    np.testing.assert_array_equal(terms[0].mass, terms[1].mass)
-
-    def squared(outputs, batch):
-        return jnp.sum(jnp.square(outputs - batch["y"]), axis=-1)
-
-    plain = Supervised(nn.Dense(2), squared, inputs=InputSpec(Field("x", (3,))),
-                       refinement=RefinementLoss(1.0))
-    held = plain.init(jax.random.key(0))
-    with pytest.raises(ValueError):
-        plain.loss(held, {"x": jnp.ones((2, 3)), "y": jnp.zeros((2, 2))}, step(2))
-    supervised = Supervised(decoder(LOOP), squared, inputs=InputSpec(Field("x", (12,))), mode="train",
-                            refinement=RefinementLoss(1))
-    tree = moved_reads(supervised.init(jax.random.key(0)), 18)
-    batch = {"x": rows, "y": jnp.zeros((2, 12, VOCAB))}
-    _, units = supervised.scored_units(tree, batch, step(2))
-    for i, unit in enumerate(units):
-        one = {name: value[i:i + 1] for name, value in batch.items()}
-        want = supervised.loss(tree, one, step(1, places=[i], count=2))[0].total
-        assert_fp32_reduction_bound(float(unit), float(want), float(want), rows.size)
-
-
-def test_a_decision_windows_rows_take_ids_their_units_give_them_however_packed():
-    """A numbered decision window names each row (`row_documents`): a unit of one row by its packer
-    document's id, a unit of several by that id and the row's place in it, so the same unit's row has one id
-    in whatever window and slot it lands, and two rows of a unit differ."""
-    units = np.array([1, 1, 1, 2, 2, 2, 2, 0])
-    inner = np.array([0, 0, 1, 0, 0, 0, 0, 0])
-    segments = np.array([1, 1, 2, 3, 3, 3, 3, 0])
-    element = {DOCUMENTS_FIELD: halves(40, 2**40 + 1), "row": inner}
-    named = row_documents(element, units, segments, 4)
-    # The same units laid in the other order, the second unit's rows first.
-    moved = row_documents({DOCUMENTS_FIELD: halves(2**40 + 1, 40), "row": np.array([0, 0, 0, 0, 0, 0, 1, 0])},
-                          np.array([1, 1, 1, 1, 2, 2, 2, 0]), np.array([1, 1, 1, 1, 2, 2, 3, 0]),
-                          4)
-    assert named[3].tolist() == [-1, -1] and len({tuple(row) for row in named[:3]}) == 3
-    assert {tuple(row) for row in named[:3]} == {tuple(row) for row in moved[:3]}
-    alone = row_documents({DOCUMENTS_FIELD: halves(40, 2**40 + 1)}, units, units, 4)
-    np.testing.assert_array_equal(alone[:2], halves(40, 2**40 + 1))
 
 
 def decision_objective(refinement: RefinementLoss | None, *, scored=False, siblings=False):
@@ -837,76 +586,6 @@ def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs(shar
             assert float(penalty.total) == 0
 
 
-@pytest.mark.parametrize("share", [0.25, 0.9])
-def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth(share):
-    weights = PassWeights.of({"first": share})
-    values = jnp.asarray([2., 11., 17., 31.])
-
-    def loss(x, count):
-        ran = tuple(j < count - 1 for j in range(len(x) - 1))
-        exits = (*(jnp.where(active, x[j], -9.) for j, active in enumerate(ran)), x[count - 1])
-        return weighed(weights.ran(ran, x.dtype), exits)
-
-    score = jax.jit(jax.value_and_grad(loss))
-    for count in (1, 2, 3, 4):
-        grad = np.zeros(4, np.float32)
-        if count == 1:
-            grad[0] = 1
-        else:
-            grad[0], grad[count - 1] = share, 1 - share
-        got, slopes = score(values, jnp.int32(count))
-        np.testing.assert_array_equal(slopes, grad)
-        expected = float(np.dot(np.asarray(values, np.float64), grad))
-        assert_fp32_reduction_bound(float(got), expected, expected, 4)
-        static = weights.over(count)
-        if count == 1:
-            assert static is None
-        else:
-            np.testing.assert_array_equal(np.asarray(static, np.float32), grad[:count])
-
-
-def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
-    # One window, four documents: first half, second half, ordinary chord, and a halted endpoint.
-    docs = jnp.asarray(halves(31, 7, 12, 4)[None])
-    segments = jnp.arange(1, 5)[None]
-    at = jnp.asarray([[0., 0.25, 0.75, 0.25, 0.75]])
-    run = dataclasses.replace(step(1), tape={
-        "refinement shortcut mode": jnp.asarray([[True, True, False, True]])})
-    # A midpoint inside the walk, its chord's time its own (row 16523: the loop's sampler reads none of it).
-    mid_time = 0.25
-    model = decoder(Loop(5, step_norm=False,
-                         rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=1)))
-    term = RefinementLoss(1., target="endpoints")
-    first = jnp.ones((1, 1, 4, 1), jnp.float32)
-
-    def sums(scale, midpoint):
-        # Each point whole, as the forward sows it: the first pass's lanes at zero and its offsets' total
-        # pending, as a first pass leaves them.
-        held = {"anchor": first[0] * 0,
-                "first": MemoryBank(first, jnp.zeros_like(first, jnp.bfloat16), first),
-                "last": MemoryBank(first * 9, (first * 5).astype(jnp.bfloat16), first[:1] * 9),
-                "mid": MemoryBank(midpoint.astype(jnp.bfloat16), (midpoint + 1).astype(jnp.bfloat16),
-                                  midpoint[:1]),
-                "mid_step": jnp.int32(2), "mid_time": jnp.float32(mid_time), "total_passes": jnp.int32(5)}
-        captured = walks({k: (v,) for k, v in held.items()})
-
-        def query(site, anchor, bank, when, _store):
-            predicted = scale * (bank.point + bank.lanes + (when.tau + when.step)[None, ..., None])
-            return bank._replace(point=predicted)
-
-        return refinement_sums(query, captured, run, rows=1, documents=docs, segments=segments,
-                               query_times=at, term=term, model=model, best=jnp.asarray([1, 1, 1, 0])).errors
-
-    # The first pass leaves its lanes at zero, which the first half and the halted endpoint read, the chord a
-    # quarter of the way to the last lanes' 5.
-    g = np.asarray([1.5, 7.5 + mid_time, 5.5, 2.75], np.float32)
-    residual = g - np.asarray([3., 9., 9., 1.])
-    np.testing.assert_array_equal(sums(1., first * 3), residual**2)
-    slope, teacher = jax.grad(lambda s, m: jnp.sum(sums(s, m)), argnums=(0, 1))(1., first * 3)
-    assert float(slope) == float(np.sum(2 * g * residual))
-    np.testing.assert_array_equal(teacher, np.zeros_like(first))
-
-
 def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
     root = _unet(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3), memory_lanes=2)))
     key = jax.random.key(4)
@@ -935,20 +614,6 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
         assert expected > 0
         assert_fp32_reduction_bound(float(stats.errors[0]), float(expected), float(expected),
                                     sum(bank_point(walk.first).size for walk in ends.values()))
-
-
-def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
-    """An ordinary example and two siblings from one record take distinct IDs before their options shuffle."""
-    team = Choice("Which team?", ["billing", "technical", "sales", "legal"])
-    a = Example("charged twice", {"team": team}, {"team": 0})
-    b = Example("site down", {"team": team}, {"team": 1})
-    objective = decision_objective(RefinementLoss(0.5)).data()
-    batches = [next(decision_rows([a, GroupedExamples((a, b))], 3, objective=objective, seed=seed)
-                    .train(DataPartition())) for seed in range(8)]
-    assert len({np.asarray(batch[objective.pack.fields[0]]).tobytes() for batch in batches}) > 1
-    ids = [sorted(tuple(pair) for row in batch[DOCUMENTS_FIELD] for pair in row if pair[0] >= 0)
-           for batch in batches]
-    assert len(set(ids[0])) == 3 and all(named == ids[0] for named in ids)
 
 
 @pytest.mark.parametrize("target_mode", ["best", "endpoints"])

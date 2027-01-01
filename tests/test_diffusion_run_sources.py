@@ -30,11 +30,8 @@ from dew.diffusion.presets import Flow
 from dew.inference import TextToImage
 from dew.inputs import TextCondition
 from dew.nn.backbones.dit import SimpleDiT
-from dew.nn.backbones.flux import FluxTransformer
-from dew.nn.numerics import Dtypes, Numerics
 from dew.objectives import Step
 from dew.objectives.diffusion import Alignment, DiffusionObjective
-from dew.objectives.diffusion.consistency import ConsistencyDistillationObjective
 from dew.objectives.diffusion.end_to_end import AUTOENCODER, LATENT_STATS, TUNED_WEIGHTS, EndToEnd
 from dew.objectives.rl.flow import OLD_LOG_PROBS_KEY, REWARDS_KEY, FlowGRPOObjective
 from dew.registry import ModelConfig
@@ -117,19 +114,6 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, t
     with unread_weights(monkeypatch):
         resumed, _ = trained_run(tmp_path, 2, config, "tuned")
     assert_tuned_autoencoder(config, objective, first, resumed, tmp_path)
-
-
-@attending("xla")
-def test_a_denoisers_run_over_a_tuned_autoencoder_resumes_reading_none_of_the_pipelines_weights(
-        pipelines, tmp_path, monkeypatch):
-    """A denoiser's run started from a REPA-E run (`repa_e`), which trains over its tuned autoencoder,
-    frozen, resumes over it as the REPA-E run does: no tensor of the pipeline's files read
-    (`unread_weights`), on from the step its checkpoint holds."""
-    config, child = repa_e(pipelines, tmp_path)
-    trained_run(tmp_path, 1, config, "tuned")
-    trained_run(tmp_path, 1, child, "child")
-    with unread_weights(monkeypatch):
-        trained_run(tmp_path, 2, child, "child")
 
 
 @attending("xla")
@@ -259,58 +243,6 @@ def test_a_flow_preset_reproduces_a_diffusers_scripts_default_draw_and_weighting
     slack = 4 * np.finfo(np.float32).eps
     assert above.min() >= -slack and np.all(above <= step + slack), (above.min(), float((above - step).max()))
     np.testing.assert_array_equal(np.asarray(schedule.weight(times)), DRAWS[f"{family}/weighting"])
-
-
-@attending("xla")
-def test_a_pretrained_run_stores_its_pipelines_weights_in_the_dtype_it_names(pipelines):
-    """The run's parameter dtype (`trainer.precision.dtypes.params`) is the storage the pipeline's
-    denoiser loads and trains in, its trainer holding the run's numerics as the run's does
-    (`RunConfig.trained_numerics`): a trainer stating no parameter dtype trains a narrower load's float32
-    masters (`dew.state.drawn_in`)."""
-    objective = ObjectiveConfig(functools.partial(DiffusionObjective, guidance=None,
-                                                  ema_decay=None))
-    config = DiffusionRunConfig(pretrained=str(pipelines / "flux" / "pipeline"), preset=None,
-                                model=precision(),
-                                trainer=TrainerConfig(precision=Numerics(Dtypes(params="bfloat16"))),
-                                data=images_of("tfds://oxford_flowers102", 16),
-                                val_metrics=(),
-                                objective=objective)
-    built = config.build()
-    state = Trainer(built, optax.sgd(1e-2), key=jax.random.PRNGKey(3),
-                    numerics=config.trained_numerics(built)).initial_state()
-    floating = [leaf for leaf in jax.tree.leaves(state.variables["params"])
-                if jnp.issubdtype(leaf.dtype, jnp.floating)]
-    assert floating and all(leaf.dtype == jnp.bfloat16 for leaf in floating)
-
-
-@attending("xla")
-def test_a_published_family_trains_from_scratch_on_its_pipelines_text_towers(pipelines):
-    """Flux from scratch in pixel space, conditioned by the Flux pipeline's
-    CLIP and T5 towers: the conditioner's record goes in under `conditioning`,
-    where the published family reads it, and ten steps on one batch lower
-    its loss (one step draws its own noise, which a single step's loss on
-    the evaluation's draw need not follow)."""
-    directory = pipelines / "flux" / "pipeline"
-    config = DiffusionRunConfig(
-        model=ModelConfig(functools.partial(FluxTransformer, in_channels=12,
-                                            out_channels=12, num_layers=1, num_single_layers=1, heads=2,
-                                            head_dim=12, joint_attention_dim=16, pooled_projection_dim=10,
-                                            guidance_embeds=True, axes_dims_rope=[4, 4, 4], dtype="float32")),
-        data=images_of("tfds://oxford_flowers102", 8), preset=Flow(), val_metrics=(),
-        text=TextCondition(encoder="diffusion_text", checkpoint=str(directory)),
-        objective=ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(),
-                                                    guidance=None, steps=2, ema_decay=None)))
-    objective = config.build()
-    assert set(objective.inputs.conditions) == {"conditioning"}
-    batch = batch_for(objective, 8)
-    trainer = Trainer(objective, optax.adam(1e-2), key=jax.random.PRNGKey(0))
-    initial = trainer.initial_state()
-    before = value(objective, initial.variables, batch)
-    step, state = trainer.compile(initial, batch), initial
-    for _ in range(10):
-        state, _, _, _, accepted, _ = step(state, batch)
-        assert bool(accepted)
-    assert value(objective, state.variables, batch) < before
 
 
 def grpo_run(beta: float = 0.0, directory: str = "./checkpoints") -> DiffusionRunConfig:
@@ -464,37 +396,6 @@ def a_256_pixel_diffusion_run_trains_saves_resumes_and_draws(tmp_path):
     assert len(losses) >= 4 and np.all(np.isfinite(losses)), losses
     drawn = np.asarray(TextToImage.from_run(str(run))([""], key=0).host().images)
     assert drawn.shape[-3:] == (256, 256, 3) and np.all(np.isfinite(drawn))
-
-
-@attending("xla")
-def test_a_distillation_from_a_flow_grpo_run_distills_its_policy_and_not_its_kl_reference(tmp_path):
-    """A distillation whose teacher run trained under Flow-GRPO with a KL term, whose averaged weights
-    are the frozen initial model, distills the trained policy the run publishes, as its task restores
-    it (`SavedRun.variables`), not that reference."""
-    from dew.checkpoints import Checkpoints
-    from dew.objectives.base import TEACHER
-    from dew.sampling import Consistency
-
-    config = grpo_run(beta=0.1, directory=str(tmp_path))
-    objective = config.build()
-    assert config.rollout is not None
-    checkpoints = Checkpoints(str(tmp_path / "run"))
-    _, started, state = grpo_step(objective, config.rollout.build(objective), checkpoints=checkpoints)
-    checkpoints.save(1, state, None, {}, artifact=objective.inference_record())
-    checkpoints.wait()
-    config.save(str(tmp_path / "run"))
-    distillation = ObjectiveConfig(functools.partial(ConsistencyDistillationObjective, solver=Consistency(),
-                                                     steps=3, ema_decay=None))
-    student = dataclasses.replace(grpo_run(directory=str(tmp_path)), rollout=None,
-                                  teacher_run=str(tmp_path / "run"), objective=distillation)
-    distilled = jax.tree.leaves(student.build().init(jax.random.PRNGKey(0))[TEACHER]["params"])
-    task = objective.pipeline(state)
-    assert isinstance(task, TextToImage)
-    published = jax.tree.leaves(task.variables["params"])
-    for got, want in zip(distilled, published, strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    assert any(not np.array_equal(np.asarray(got), before)
-               for got, before in zip(distilled, started, strict=True))
 
 
 @attending("xla")

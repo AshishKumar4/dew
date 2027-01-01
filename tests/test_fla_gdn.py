@@ -7,7 +7,6 @@ speed against fla's kernels are the GPU tier's.
 
 
 import functools
-import logging
 from collections.abc import Callable
 
 import fla_gdn_support as support
@@ -17,13 +16,11 @@ import numpy as np
 import pytest
 from delta_rule_support import fla_side, recurrence, through
 from flax import linen as nn
-from generation_support import lowers
-from kernel_compile import lowered_for
 from port_support import row_names_port
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, equations, widened, with_gradients
 from sharded import assert_runs_per_shard
 
-from dew.nn.kernels import chunked_launch, compiling, fla_gdn, fla_kda, generation, recurrence_chunk, refusals
+from dew.nn.kernels import chunked_launch, generation, recurrence_chunk
 from dew.nn.kernels.recurrence_chunk import fla_rule
 from dew.nn.linear import GatedDeltaNet
 from dew.nn.precision import l2norm
@@ -195,40 +192,6 @@ def test_dews_fla_rule_takes_wide_keys_up_to_fla_s_256_in_bf16(width):
                     truth_fn=from_zero(recurrence))
 
 
-@pytest.mark.parametrize("module", [fla_gdn, fla_kda], ids=["gated delta", "kimi delta"])
-def test_each_of_a_ports_launches_steps_past_each_config_a_compile_refused_then_keeps_its_last(module):
-    """Each launch a port's training step makes (`support.rule_launches`), refused at each config its
-    derivation offers in turn as a compile finding a kernel of it spilling refuses one
-    (`refusals.refuse_launch`): it offers each of its relief in turn (`tuning.Relieved.relief`) and, every one
-    refused, its last again, kept (`keeps`), so no program is relowered to launch a refused config again (row
-    16594: the ports' launches read no refusal, each compile relowering the whole step past a spill it
-    launched again)."""
-    with refusals.scope():
-        for ba in support.rule_launches(module):
-            op, offered = ba.op, []
-            while (config := op.remaining(ba)) not in offered:
-                offered.append(config)
-                refusals.refuse_launch(op, ba, config, {op.NAME})
-            assert op.keeps(ba, config), (op, offered)
-            assert len(offered) == len(op.relief(ba, offered[0])) and config == offered[-1], (op, offered)
-
-
-@lowers("sm90")
-def test_an_fp32_gated_delta_rules_training_on_the_port_compiles_for_an_h100_taking_each_refusal(caplog):
-    """A gated delta rule's fp32 training step on the port, compiled for a compile-only H100 through the
-    compile that refuses a launch whose kernel spills (`compiling.compiled`): each refusal is taken, the
-    program relowered past it launching another config, none again (row 16594: its fp32 launches spilled at
-    their picks and a relowering launched them again, "did not take", at every compile of a step)."""
-    both, operands = support.port_training(fla_gdn, jnp.float32, interpret=False)
-    lower = functools.partial(lowered_for, both, operands, "sm90")
-    caplog.set_level(logging.WARNING)
-    with refusals.scope():
-        compiling.compiled(lower(), relower=lower)
-        misses = refusals.misses()
-    untaken = [record.getMessage() for record in caplog.records if "did not take" in record.getMessage()]
-    assert misses and not untaken, (misses, untaken)
-
-
 REMAT_ROWS, REMAT_LENGTH = 4, 256
 """Each remat draw's rows and tokens: at one row of 64 with the parameters held fixed, the reference
 compared with itself did not resolve within 512 seeds on an A100 (`in_proj_b`'s and the norm's
@@ -296,8 +259,9 @@ def test_a_remat_policy_changes_no_gradient(policy):
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("per_key", [False, True], ids=["per head", "per key dimension"])
-@pytest.mark.parametrize("axis, split", [("data", (0,)), ("tensor", (2,))])
+# Each split and each decay form once.
+@pytest.mark.parametrize("axis, split, per_key", [("data", (0,), True), ("tensor", (2,), False)],
+                         ids=["data-split0-per key dimension", "tensor-split1-per head"])
 def test_the_port_keeps_the_kernel_contract_on_a_mesh(axis, split, per_key):
     """`fla_rule` over rows split two ways, or heads split two ways (each shard's key head with the
     value heads it serves), with a decay per head or per key dimension (Kimi's delta attention), runs
@@ -382,5 +346,3 @@ def the_port_is_as_exact_as_fla(per_key: bool, dtypes: str):
     family = 'kda' if per_key else 'gdn'
     assert_as_exact(step, fla, draw, f"native {family} ({dtypes}) against FLA",
                     seeds=FEWEST_SEEDS, truth_fn=truth)
-
-

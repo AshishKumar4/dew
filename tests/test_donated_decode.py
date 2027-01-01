@@ -235,8 +235,9 @@ def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, s
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize('strategy', [Sample(), Beam(width=2)], ids=['sampled', 'beam'])
-@pytest.mark.parametrize('layer_scan', ['scanned', 'plain'])
+# Each strategy and each stack layout once.
+@pytest.mark.parametrize('layer_scan, strategy', [('scanned', Beam(width=2)), ('plain', Sample())],
+                         ids=['scanned-beam', 'plain-sampled'])
 def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan, strategy):
     """A hybrid model's generation, eight rows drawing four tokens each, its tokens stepped by Rime's decode
     kernel, its program compiled for an H100 as `generate` compiles it

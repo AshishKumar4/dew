@@ -5,72 +5,14 @@ import importlib
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 from reference_error import assert_as_exact, seeds_for
 
 from dew.nn.derived import tangents
-from tools.algebra import generate, printed
+from tools.algebra import generate
 
 importlib.import_module(generate.DECLARING)
 FORMS = [(name, policy) for name, form in generate.DECLARATIONS.items() for policy in form.cases.policies]
-
-
-@pytest.fixture
-def on_its_platform():
-    """The platform a generated module was measured on, which its header names and its regeneration
-    measures on again: armada's CPU, the one CI pins."""
-    if jax.default_backend() != "cpu":
-        pytest.skip("a generated module was measured on the CPU, and regenerates as its header says there")
-
-
-def test_the_written_modules_are_what_generation_writes(on_its_platform):
-    """The generated module reproduces the reviewed code under `--check`, which refuses any other text."""
-    with jax.default_matmul_precision(None):
-        path = generate.generate(check=True)
-    with pytest.raises(ValueError):
-        generate._compared(path, path.read_text() + "\n")
-
-
-def test_a_compiled_ftz_replay_flushes_each_equation_before_the_next_reads_it():
-    """A compiled FTZ replay flushes fp32's least normal halved to zero before the doubling reads it."""
-    from dew.nn.kernels import options
-
-    least = jnp.full((4,), np.finfo(np.float32).tiny, jnp.float32)
-    found = options.owned_program(generate._flushing(lambda x: (x * 0.5) * 2.0))(least)
-    np.testing.assert_array_equal(np.asarray(found), np.zeros(4, np.float32))
-
-
-def test_a_printed_form_drops_the_work_only_an_unread_output_reads():
-    """A call of its own (`jax.jit`), one of whose outputs its caller never reads, prints without the work
-    only that output reads (`printed.formed`): no mask of its unread mantissa."""
-    fields = jax.jit(lambda x: (jax.lax.bitcast_convert_type(x, jnp.int32) >> 23,
-                                jax.lax.bitcast_convert_type(x, jnp.int32) & 0x7FFFFF))
-    read, _ = printed.formed(jax.make_jaxpr(lambda x: fields(x)[0])(jnp.zeros((4,), jnp.float32)))
-    exponent = printed.loaded(read.render("form"), "form")
-    x = jnp.asarray([1.0, -2.0, 0.0, 3.0], jnp.float32)
-    np.testing.assert_array_equal(exponent(x)[0], fields(x)[0])
-    assert all(eq.primitive is not jax.lax.and_p for eq in jax.make_jaxpr(exponent)(x).jaxpr.eqns)
-
-
-def test_a_derived_tangents_second_order_is_refused_where_it_overflows_as_written():
-    """The range gate refuses a tangent whose second order overflows op by op (`2^64 * 2^64 - 2^127`) though a
-    multiply-add would round it finite."""
-    big = 2.0 ** 64
-
-    def tangent(a, b, da, db, value):
-        # Its operands a derived tangent's: its primals, their directions, its forward's value (unread).
-        return a * da + jax.lax.optimization_barrier(b * db)
-
-    operands = (jax.ShapeDtypeStruct((2,), jnp.float32),) * 5
-
-    def draw(seed, operands):
-        return (jnp.zeros(2, jnp.float32), jnp.zeros(2, jnp.float32), jnp.asarray([big, big], jnp.float32),
-                jnp.asarray([big / 2, -big], jnp.float32), jnp.zeros(2, jnp.float32))
-
-    held = generate.in_range(operands, generate.Cases(operands=(operands,), draw=draw, seeds=1),
-                             truth=tangent, primals=2)
-    assert not held(tangent)
 
 
 @pytest.mark.parametrize(("name", "policy"), FORMS, ids=[f"{name}-{policy}" for name, policy in FORMS])

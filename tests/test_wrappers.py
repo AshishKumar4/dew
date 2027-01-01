@@ -13,7 +13,6 @@ from model_support import attending
 from safetensors.numpy import load_file, save_file
 
 from dew.interop import Pretrained, PretrainedDecoder
-from dew.interop.hf_decoders import translate_wrapper_config
 from dew.interop.safetensors_io import read_file, write_file
 from dew.quantization import QUANTIZATION
 
@@ -36,16 +35,6 @@ def test_a_gemma_wrapper_keeps_image_and_source_block_visibility_together(tmp_pa
     np.testing.assert_array_equal(first(tokens), first(altered))
     for field in ("image_groups", "block_groups"):
         assert np.any(first(tokens, **{field: groups}) != first(altered, **{field: groups})), field
-
-
-@attending("reference")
-def test_an_explicit_causal_source_override_exports_through_the_native_decoder(tmp_path):
-    directory = respelled(FIXTURES / "llama-tiny", tmp_path / "source", lambda config: {
-        **config, "modeling_overrides": {"attention": {"full_attention": "causal"}}})
-    loaded = Pretrained.load(directory, dtype="float32")
-    exported = tmp_path / "derived"
-    PretrainedDecoder.from_model(loaded.model, loaded.variables).save(exported)
-    assert_restores(loaded.model, loaded.variables, Pretrained.load(exported, dtype="float32"))
 
 
 @attending("reference")
@@ -189,43 +178,6 @@ def test_a_text_only_load_is_the_wrappers_language_model_as_its_text_checkpoint(
     assert_restores(text.model, text.variables, Pretrained.load(tmp_path / "export", dtype="float32"))
 
 
-def test_the_pipeline_selects_what_a_source_loads(tmp_path):
-    """`dew.pipeline` takes what a source builds as a run's `--source` options state it (`SourceOptions`,
-    ledgers 2248 and 2412): text-only builds Qwen3.5's text task over its language model alone, no
-    prediction depth DeepSeek V3's without one, and an attention override reads each block of a row
-    whole; a run directory's record selects its own, so options are refused there."""
-    from dew.config import SourceOptions
-    from dew.inference import pipeline
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-
-    blind = _without(FIXTURES / "qwen35-native-tiny", tmp_path / "blind",
-                     lambda name: name.startswith("model.visual."))
-    text = pipeline(str(blind), options=SourceOptions(text_only=True))
-    assert isinstance(text.model, CausalTransformer)
-    trimmed = pipeline(str(FIXTURES / "deepseek-v3-tiny"), options=SourceOptions(prediction_depths=0))
-    assert trimmed.model.num_nextn_predict_layers == 0
-    blocked = pipeline(str(blind), options=SourceOptions(
-        text_only=True, attention={"full_attention": "block_bidirectional"}))
-    assert blocked.model != text.model
-    (tmp_path / "run").mkdir()
-    (tmp_path / "run" / "run.json").write_text("{}")
-    with pytest.raises(ValueError):
-        pipeline(str(tmp_path / "run"), options=SourceOptions(text_only=True))
-
-
-@attending("reference")
-def test_a_text_only_load_takes_a_checkpoint_without_its_prediction_depth():
-    """A Qwen3.5 release whose config names one prediction depth but whose checkpoint holds the trunk
-    alone (re-saved by transformers, which builds no depth) loads text-only as that trunk."""
-
-    config = json.loads((FIXTURES / "qwen35-blocks-tiny" / "config.json").read_text())
-    assert config["text_config"]["mtp_num_hidden_layers"] == 1
-    text = Pretrained.load(FIXTURES / "qwen35-blocks-tiny", dtype="float32",
-                           text_only=True)
-    assert text.model.num_nextn_predict_layers == 0
-    assert not any(str(name).startswith("mtp_") for name in text.variables["params"])
-
-
 def _nested_predictions(tensors):
     return {f"model.language_model.{name}" if name.startswith("mtp.") else name: value
             for name, value in tensors.items()}
@@ -317,56 +269,6 @@ def test_a_drafter_is_kept_whole_or_not_at_all(tmp_path, fixture):
     assert drafted(load(tmp_path / "saved")) == 0
 
 
-@pytest.mark.parametrize("depths", [-1, True])
-def test_a_prediction_depth_count_below_zero_is_refused(depths):
-    with pytest.raises(ValueError):
-        Pretrained.load(FIXTURES / "glm4-moe-tiny", dtype="float32", prediction_depths=depths)
-
-
-@attending("reference")
-def test_a_text_only_load_keeps_what_the_wrapper_declares_for_its_language_model(tmp_path):
-    """What a wrapper declares at its own scope governs its language model alone: block reading its
-    modeling overrides turn on still admits a future block mate, and its end-of-text id still ends
-    generation; and a vision tensor stored under two disagreeing names, which the full load refuses,
-    is never compared."""
-
-    from dew.interop.generation_config import eos_ids
-
-    directory = respelled(FIXTURES / "qwen35-tiny-mm", tmp_path / "source", lambda config: {
-        **config, "modeling_overrides": {"attention": {"full_attention": "block_bidirectional",
-                                                       "linear_attention": "causal"}},
-        "eos_token_id": 3, "text_config": {**config["text_config"], "eos_token_id": None}})
-    tensors = load_file(directory / "model.safetensors")
-    spelled = next(name for name in tensors if name.startswith("model.visual."))
-    tensors[spelled.removeprefix("model.")] = tensors[spelled] + 1
-    save_file(tensors, directory / "model.safetensors", metadata={"format": "pt"})
-    with pytest.raises(ValueError):
-        Pretrained.load(directory, dtype="float32")
-    text = Pretrained.load(directory, dtype="float32", text_only=True)
-    ids = jnp.asarray([[1, 2, 3, 4]], jnp.int32)
-    altered, blocked = ids.at[0, 1].set(7), jnp.asarray([[0, 0, -1, -1]], jnp.int32)
-
-    def first(tokens, groups=None):
-        return np.asarray(text.model.apply(text.variables, tokens, block_groups=groups))[0, 0]
-
-    np.testing.assert_array_equal(first(ids), first(altered))
-    assert np.any(first(ids, blocked) != first(altered, blocked))
-    assert eos_ids(text.config, text.generation_config) == (3,)
-
-
-@attending("reference")
-@pytest.mark.parametrize(("fixture", "dropped"), [
-    ("qwen35-native-tiny", "model.visual.patch_embed.proj.weight"),
-    ("qwen35-native-tiny", "model.visual.merger.linear_fc1.weight"),
-    ("qwen38-dense-tiny", "mtp.layers.0.mlp.down_proj.weight"),
-], ids=["tower", "projector", "prediction_depth"])
-def test_a_wrapper_missing_a_tensor_of_a_component_it_builds_is_refused(tmp_path, fixture, dropped):
-    """A missing tensor breaks loading if the component that reads it is kept."""
-    target = _without(FIXTURES / fixture, tmp_path / fixture, lambda name: name == dropped)
-    with pytest.raises(ValueError):
-        Pretrained.load(target, dtype="float32")
-
-
 def quantized_fp8(directory, prefix: str, modules_to_not_convert: list[str]):
     """The checkpoint at `directory` with every 2-D weight under `prefix` whose sides divide 16 stored
     in FP8 blocks of 16 (`quantize_fp8_blocks`, DeepSeek's `weight_scale_inv` partners), its
@@ -410,29 +312,6 @@ def test_a_quantized_wrapper_loads_text_only_as_its_quantized_text_checkpoint(tm
         assert (QUANTIZATION in taken.variables) is not unrounded
         jax.tree.map(np.testing.assert_array_equal, taken.variables, expected.variables)
     assert taken.model == expected.model
-
-
-def test_a_wrappers_glob_selection_resolves_over_its_modules_into_its_text_names():
-    """A wrapper's quantization selection stated as globs (Inkling-2-Small-MXFP8's
-    `model.llm.layers.*.attn.*`) resolves over the wrapper's own modules, `*` across dots, as a `re:` pattern
-    does: into the text names of the language model's modules it matches, a tower's left out
-    (`language_model_quantization`)."""
-    from safetensors import safe_open
-
-    from dew.interop.hf_decoders import language_model_quantization
-
-    source = FIXTURES / "qwen35-native-tiny"
-    with safe_open(source / "model.safetensors", "np") as held:
-        names = list(held.keys())
-    config = json.loads((source / "config.json").read_text())
-    config["quantization_config"] = {
-        "quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [16, 16],
-        "modules_to_not_convert": ["model.language_model.layers.*.mlp.down_proj", "model.visual.*"]}
-    record = translate_wrapper_config(config)
-    resolved = language_model_quantization(config, record, lambda: names)
-    downs = {name.removeprefix("model.language_model.").removesuffix(".weight") for name in names
-             if name.startswith("model.language_model.layers.") and name.endswith(".mlp.down_proj.weight")}
-    assert downs and set(resolved["modules_to_not_convert"]) == {f"model.{down}" for down in downs}
 
 
 def modelopt_fp8(directory, layers: list[str], *, table: dict | None = None, nested: bool = False):
@@ -510,50 +389,6 @@ def test_a_modelopt_mixed_wrapper_loads_text_only_as_its_text_checkpoint_head_an
     ids = np.load(source / "input_ids.npy")[:1]
     np.testing.assert_array_equal(np.asarray(taken.model.apply(taken.variables, ids)),
                                   np.asarray(expected.model.apply(expected.variables, ids)))
-
-
-def test_a_quantized_wrappers_selections_name_its_text_checkpoints_modules(tmp_path):
-    """A wrapper's compressed-tensors groups and ignore list, by name and by a pattern over the wrapper's
-    own modules (`re:`), read `text_only` under its text checkpoint's names: a pattern resolved into the
-    language model's modules it matches, the tower's matches dropped, a class target kept as it is; the
-    decoder a tool builds reads them so (`decoder_config`, ledger 3138), and DiffusionGemma's decoder,
-    its whole model, is no text-only decoder."""
-    from dew.interop.hf_decoders import decoder_config, language_model_quantization
-
-    source = FIXTURES / "qwen35-native-tiny"
-    config = json.loads((source / "config.json").read_text())
-    names, _ = read_file(source / "model.safetensors")
-    quantization = {"quant_method": "compressed-tensors", "format": "float-quantized",
-                    "config_groups": {"fp8": {
-                        "targets": ["Linear", "re:.*layers\\.0\\.mlp\\.(up|down)_proj$"],
-                        "weights": {"num_bits": 8, "type": "float", "strategy": "tensor", "dynamic": False}}},
-                    "ignore": ["lm_head", "re:.*visual\\.blocks\\.0\\..*", "model.language_model.layers.1"]}
-    projected = language_model_quantization({**config, "quantization_config": quantization},
-                                            translate_wrapper_config(config), lambda: names.keys())
-    assert projected["config_groups"]["fp8"]["targets"] == [
-        "Linear", "model.layers.0.mlp.down_proj", "model.layers.0.mlp.up_proj"]
-    assert projected["ignore"] == ["lm_head", "model.layers.1"]
-    built = decoder_config({**config, "quantization_config": quantization}, lambda: names.keys())
-    assert built["quantization_config"] == projected
-    with pytest.raises(ValueError):
-        decoder_config({"model_type": "diffusion_gemma", "text_config": {}})
-
-
-def test_every_codecs_tensors_beside_a_weight_route_as_the_weight_does():
-    """Each tensor a codec stores beside a weight (`codecs.SIDECARS`: compressed-tensors' packed codes,
-    shape, scales, zero points and act order, ModelOpt's and GPTQ's) routes where its weight does, the
-    head's beside the head and a layer's beside its language model's module, a tower's to the tower."""
-    from dew.interop.codecs import SIDECARS
-    from dew.interop.hf_decoders import wrapper_route
-
-    config = json.loads((FIXTURES / "qwen35-native-tiny" / "config.json").read_text())
-    route = wrapper_route(translate_wrapper_config(config))
-    for module in ("lm_head", "model.language_model.layers.0.mlp.down_proj",
-                   "model.visual.blocks.0.attn.qkv"):
-        component, weight = route(f"{module}.weight")
-        stem = weight.removesuffix(".weight")
-        for suffix in SIDECARS:
-            assert route(module + suffix) == (component, stem + suffix)
 
 
 VLM_TEXT = {

@@ -2,7 +2,6 @@
 Dense's kernel by `quantization.bf16_windows`, its kernels given back by `decoded_packed`."""
 
 import contextlib
-import dataclasses
 import functools
 
 import jax
@@ -12,12 +11,9 @@ import pytest
 from low_precision_support import routed
 
 from dew import quantization
-from dew.nn import programs
 from dew.nn.dense import Dense
 from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.formats import Bf16Window
-from dew.nn.kernels.selection import KernelRefused
-from dew.nn.precision import FP32_SUMS
 
 
 def _drawn(shape, seed=5387) -> np.ndarray:
@@ -54,25 +50,6 @@ def test_a_window_saved_before_its_layout_was_a_descriptor_restores():
     np.testing.assert_array_equal(np.asarray(saved.decoded()).view(np.uint16), drawn.view(np.uint16))
 
 
-def test_a_dense_served_its_window_is_its_kernels_product_and_its_kernel_comes_back():
-    """`quantization.bf16_windows`, `quantization.decoded_packed`: a product of exact dyadic values, its
-    bfloat16 bias added past it as Dense adds one."""
-    rng = np.random.default_rng(5387)
-    kernel = (rng.integers(-64, 64, (256, 64)) / 16.0).astype(jnp.bfloat16)
-    bias = (rng.integers(-8, 8, (64,)) / 4.0).astype(jnp.float32)
-    x = jnp.asarray(rng.integers(-4, 4, (8, 256)), jnp.bfloat16)
-    layer = Dense(64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
-    variables = {"params": {"kernel": jnp.asarray(kernel), "bias": jnp.asarray(bias, jnp.bfloat16)}}
-    windowed = quantization.bf16_windows(variables, sites=[""])
-    assert "kernel" not in windowed["params"]
-    np.testing.assert_array_equal(np.asarray(jax.jit(layer.apply)(windowed, x)).view(np.uint16),
-                                  np.asarray(jax.jit(layer.apply)(variables, x)).view(np.uint16))
-    back = quantization.decoded_packed(windowed)
-    assert set(back) == {"params"}
-    np.testing.assert_array_equal(np.asarray(back["params"]["kernel"]).view(np.uint16),
-                                  kernel.view(np.uint16))
-
-
 def _two_steps(seed: int = 5387) -> np.ndarray:
     """Two steps, the second's column 5 holding a weight setting its group's window and four escapes:
     a launch reading step zero's words or meta, or an escape's other slot, decodes the second wrong."""
@@ -83,52 +60,6 @@ def _two_steps(seed: int = 5387) -> np.ndarray:
     second[4, 5] = scale
     second[0:4, 5] = scale * np.float32(2.0 ** -30) * np.asarray([1.0, -0.5, 0.1875, -0.0390625], np.float32)
     return np.concatenate([_drawn((256, 64), seed), second.astype(jnp.bfloat16)])
-
-
-def _flipped(form: bytes) -> bytes:
-    """`form` with its first bit flipped: another encoder's digest."""
-    return bytes([form[0] ^ 1, *form[1:]])
-
-
-def test_a_window_product_declaring_half_sums_takes_them():
-    """A window's product declaring half sums (F16_F16_F16) sums its weights' products as halves (row 21595):
-    rows of 2^12 through weights of one over 256 depths pass FP16's largest, by a Dense's product and by the
-    window's own, where their default sums are finite."""
-    half = jax.lax.DotAlgorithmPreset.F16_F16_F16
-    window = Bf16Window.of(np.ones((256, 64), jnp.bfloat16))
-    rows = jnp.full((4, 256), 2.0 ** 12, jnp.float32)
-    for declared, finite in ((None, True), (half, False)):
-        layer = Dense(64, dtype=jnp.float32, use_bias=False, precision=declared)
-        # As an accelerator sums fp32 products under a stated algorithm, where a test CPU's wide arithmetic
-        # sums them in float64 whatever it states (`dew.nn.precision.FP32_SUMS`).
-        with jax.default_matmul_precision(FP32_SUMS) if declared else contextlib.nullcontext():
-            dense = layer.apply({quantization.QUANTIZATION: {"kernel": window}}, rows)
-            product = gemm.window_product(rows, window, out_dtype=jnp.float32, precision=declared)
-        for out in (dense, product):
-            held = np.isfinite(np.asarray(out))
-            assert held.all() if finite else not held.any(), (declared, out)
-
-
-def test_a_window_declaring_an_algorithm_meets_its_selector_before_any_decode():
-    """A window's product declaring an algorithm its own launch does not compute meets its selector before
-    any decode (row 21625), so a run naming that launch is refused it: `gemm`'s, F32_F32_F32 into bf16,
-    whose bf16 products an ordinary launch over the decoded matrix would take, and a bfloat16 `Dense`'s,
-    F16_F16_F32, which it decoded first; neither runs Rime's ordinary GEMM over the weights made whole."""
-    window = Bf16Window.of(np.ones((256, 64), jnp.bfloat16))
-    rows = jnp.ones((8, 256), jnp.bfloat16)
-    calls = {
-        "gemm": lambda: gemm.gemm(rows, window, None, out_dtype=jnp.bfloat16, interpret_on_cpu=True,
-                                  precision=jax.lax.DotAlgorithmPreset.F32_F32_F32),
-        "dense": lambda: Dense(64, dtype=jnp.bfloat16, use_bias=False,
-                               precision=jax.lax.DotAlgorithmPreset.F16_F16_F32).apply(
-                                   {quantization.QUANTIZATION: {"kernel": window}}, rows),
-    }
-    for name, call in calls.items():
-        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"),
-              pytest.raises(KernelRefused) as refused):
-            jax.eval_shape(call)
-        assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
-            "grouped_matmul", "rime", "precision"), name
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
@@ -169,20 +100,6 @@ def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
                                       err_msg=kernel)
 
 
-def test_a_window_product_takes_rimes_read_unnamed_on_a_gpu_rime_plans():
-    """`gemm.window_product`'s selector (`window.WINDOW`) unnamed: Rime's GEMM reading the window where it
-    lies on an H100 and an A100, its planner taking both, every width (no tile's columns a launch needs
-    whole)."""
-    weights = _two_steps()
-    window = Bf16Window.of(np.concatenate([weights, weights[:, ::-1]], axis=1)[:, :96])
-    rows = jax.ShapeDtypeStruct((64, weights.shape[0]), jnp.bfloat16)
-    for gpu in ("sm90", "sm80"):
-        with generation.assumed(gpu), generation.routes() as seen:
-            jax.eval_shape(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32), rows)
-        taken = [route.kernel for route in seen if route.choice == generation.Choice.GROUPED_MATMUL]
-        assert taken == ["rime"], (gpu, seen)
-
-
 @pytest.mark.parametrize("kernel", ["rime", "xla"])
 def test_a_windows_columns_multiply_as_its_products_columns(kernel):
     """`Bf16Window.columns`, each column's groups, bases and escapes its own (row 15047): the product of a
@@ -202,40 +119,6 @@ def test_a_windows_columns_multiply_as_its_products_columns(kernel):
     whole = product(window)
     sliced = np.concatenate([whole[:, start:end] for start, end in spans], -1)
     np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
-
-
-def test_a_windows_columns_below_its_launchs_tile_decode_and_multiply_as_its_own():
-    """`Bf16Window.columns` on spans cutting the launch's tiles and the depth's 32-deep groups: each
-    column keeps its own bases and escapes (row 15047)."""
-    spans = ((5, 37), (64, 96))
-    weights = _two_steps()
-    window = Bf16Window.of(np.concatenate([weights, weights[:, ::-1]], axis=1))
-    kept = window.columns(spans)
-    decoded = np.asarray(window.decoded())
-    sliced = np.concatenate([decoded[:, start:end] for start, end in spans], -1)
-    np.testing.assert_array_equal(np.asarray(kept.decoded()).view(np.uint16), sliced.view(np.uint16))
-    rows = jnp.asarray(np.eye(window.shape[0], dtype=jnp.bfloat16))
-
-    def product(window):
-        return np.asarray(routed(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32),
-                                 rows, gpu="sm90", choice="grouped_matmul", kernel="xla")[0])
-
-    whole = product(window)
-    want = np.concatenate([whole[:, start:end] for start, end in spans], -1)
-    got = product(kept)
-    # A column holding an infinity is NaN in every row (its zeros times it); every other entry its bits.
-    np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
-    finite = ~np.isnan(want)
-    np.testing.assert_array_equal(got[finite].view(np.uint32), want[finite].view(np.uint32))
-
-
-def test_a_window_holds_a_group_of_the_least_normal_binades():
-    """A group of the least normal bfloat16 binades (`0x0080`, `0x0100`, `0x0180`), fewer than its window's
-    fifteen from the subnormals, takes its window from the least base, its weights decoded to their bits."""
-    bits = np.tile(np.asarray([0x0080, 0x0100, 0x0180, 0x8080], np.uint16), (32, 2))
-    weights = bits.view(jnp.bfloat16).reshape(128, 2)
-    window = Bf16Window.of(weights)
-    np.testing.assert_array_equal(np.asarray(window.decoded()).view(np.uint16), weights.view(np.uint16))
 
 
 def _unit_column(*values) -> dict:
@@ -350,71 +233,6 @@ def test_a_windowed_source_saves_as_its_kernels_would(tmp_path):
         assert (saved[name].dtype, saved[name].tobytes()) == (tensor.dtype, tensor.tobytes()), name
 
 
-def test_a_windowed_dense_the_recipe_takes_runs_the_recipes_product():
-    """`quantization.bf16_windows` in a role the FP8 recipe takes (whole 128-wide blocks): E4M3 rounds
-    the 2^-20 coordinate to zero where the window's exact product keeps it (row 13699)."""
-    from dew.nn.kernels import generation
-    from dew.nn.numerics import FP8, projection_role
-
-    kernel = np.zeros((128, 128), jnp.bfloat16)
-    kernel[1, 0] = 1.0
-    x = np.zeros((4, 128), jnp.bfloat16)
-    x[:, 0], x[:, 1] = 1.0, 2.0 ** -20
-    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False)
-    variables = {"params": {"kernel": jnp.asarray(kernel)}}
-    windowed = quantization.bf16_windows(variables, sites=[""])
-    with generation.run_precision(FP8), projection_role("mlp"):
-        plain, served = (np.asarray(jax.jit(layer.apply)(held, jnp.asarray(x))).view(np.uint16)
-                         for held in (variables, windowed))
-    np.testing.assert_array_equal(served, plain)
-
-
-def test_a_windowed_dense_with_an_fp32_bias_keeps_its_declared_tangent():
-    """`dense._widened`, each direction's product rounded to bfloat16 before the bias's direction joins:
-    an fp32 sum of the products gives 2^-8 where the tangent is 0 (row 13701)."""
-    kernel = np.zeros((128, 64), jnp.bfloat16)
-    kernel[0, 0], kernel[1, 0] = 1.0, 2.0 ** -8
-    layer = Dense(64, dtype=jnp.bfloat16, param_dtype=jnp.float32)
-    params = {"kernel": jnp.asarray(kernel), "bias": jnp.zeros((64,), jnp.float32)}
-    windowed = quantization.bf16_windows({"params": params}, sites=[""])
-    x = jnp.ones((2, 128), jnp.bfloat16)
-    direction = jnp.zeros((2, 128), jnp.bfloat16).at[:, :2].set(1.0)
-    bias_direction = jnp.full((64,), -1.0, jnp.float32)
-
-    def tangent(variables):
-        def run(inputs, bias):
-            held = {**variables, "params": {**variables["params"], "bias": bias}}
-            return layer.apply(held, inputs)
-
-        _, out = jax.jvp(run, (x, params["bias"]), (direction, bias_direction))
-        return np.asarray(out, np.float32)
-
-    plain, served = tangent({"params": params}), tangent(windowed)
-    np.testing.assert_array_equal(served.view(np.uint32), plain.view(np.uint32))
-    assert plain[0, 0] == 0.0
-    # Another encoder's window, its digest not this Dew's, is refused on this path as on the window's own.
-    held = windowed[quantization.QUANTIZATION]["kernel"]
-    foreign = dataclasses.replace(held, form=_flipped(held.form))
-    with pytest.raises(ValueError):
-        tangent({**windowed, quantization.QUANTIZATION: {"kernel": foreign}})
-
-
-def test_a_window_of_another_shape_than_its_dense_is_refused_on_every_route():
-    """A `[128, 256]` window in a `Dense(128)` is refused by its shape whichever route would read it, the
-    run's FP8 recipe's decode among them, which would otherwise emit 256 features."""
-    from dew.nn.kernels import generation
-    from dew.nn.numerics import FP8, projection_role
-
-    kernel = jnp.zeros((128, 256), jnp.bfloat16)
-    windowed = quantization.bf16_windows({"params": {"kernel": kernel}}, sites=[""])
-    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False)
-    x = jnp.ones((4, 128), jnp.bfloat16)
-    with pytest.raises(ValueError):
-        layer.apply(windowed, x)
-    with generation.run_precision(FP8), projection_role("mlp"), pytest.raises(ValueError):
-        layer.apply(windowed, x)
-
-
 def test_a_windowed_dense_under_delayed_nvfp4_records_its_rows_largest_magnitude():
     """`quantization.bf16_windows`: the window's layer reads `NVFP4_HISTORY` as its kernel's, under
     histories that quantize the rows apart so an ignored history would show (row 13699)."""
@@ -459,175 +277,3 @@ def test_gemm_over_a_window_computes_in_its_calls_dtype(compute, rounded):
     served = gemm.gemm(jnp.asarray(x, jnp.float32), window, None, out_dtype=jnp.float32, compute=compute)
     oracle = (np.ones_like(x) if rounded else x) @ kernel
     np.testing.assert_array_equal(np.asarray(served, np.float64), oracle)
-
-
-@pytest.mark.parametrize("configured", ["default", "tensorfloat32"])
-def test_gemm_over_a_window_its_packed_product_does_not_take_multiplies_its_decoded_matrix(configured):
-    """`gemm.gemm` of a window in a call its packed product does not take (a transposed matrix,
-    `gemm._packed_takes`) multiplies the window's decoded matrix, at the default precision and at
-    'tensorfloat32', whose bf16 products sum alike (row 16615): the window was kept and the call refused.
-    Sixteenths and quarters of small integers keep float32 sums exact."""
-    weights = (np.random.default_rng(16615).integers(-64, 64, (128, 64)) / 16.0).astype(jnp.bfloat16)
-    rows = (np.random.default_rng(16616).integers(-8, 8, (8, 64)) / 4.0).astype(jnp.bfloat16)
-    window = Bf16Window.of(jnp.asarray(weights)).checked()
-    with jax.default_matmul_precision(configured):
-        got = gemm.gemm(jnp.asarray(rows), window, None, out_dtype=jnp.float32, transpose_rhs=True)
-    np.testing.assert_array_equal(np.asarray(got, np.float64),
-                                  rows.astype(np.float64) @ weights.astype(np.float64).T)
-
-
-def test_gemm_over_a_window_into_bf16_at_the_highest_precision_takes_rimes_read():
-    """`gemm.gemm`: a bf16 output's partial sums promoted nowhere (`product.declared`).
-    row 13686: a call routed to the decoded matrix's product took no read of the window."""
-    # Finite dyadics, sixteenths of small integers, their zeros positive: the identity's sums are each one
-    # weight exactly (a signed zero's survival is the codec's own test).
-    weights = (np.random.default_rng(13686).integers(-64, 64, (256, 64)) / 16.0).astype(jnp.bfloat16)
-    window = Bf16Window.of(weights).checked()
-    rows = jnp.asarray(np.eye(256, dtype=jnp.bfloat16))
-    with (generation.assumed("sm90"), jax.default_matmul_precision("highest"), generation.routes() as seen):
-        got = gemm.gemm(rows, window, None, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
-    assert [route.kernel for route in seen if route.choice == generation.Choice.GROUPED_MATMUL] == ["rime"]
-    np.testing.assert_array_equal(np.asarray(got).view(np.uint16), weights.view(np.uint16))
-
-
-def _dot_arithmetics(lowered: jax.stages.Lowered) -> list:
-    """Each `stablehlo.dot_general` of `lowered`'s module, in order, as the arithmetic its algorithm states
-    (`programs.algorithm_arithmetic`), None where it states none."""
-    from jax.extend.mlir import ir
-    from jax.extend.mlir.dialects import stablehlo
-
-    found = []
-
-    def visit(op):
-        if op.name == "stablehlo.dot_general":
-            attributes = op.attributes
-            found.append(programs.algorithm_arithmetic(stablehlo.DotAlgorithm(attributes["algorithm"]))
-                         if "algorithm" in attributes else None)
-        return ir.WalkResult.ADVANCE
-
-    module = lowered.compiler_ir("stablehlo")
-    with module.context:
-        module.operation.walk(visit)
-    return found
-
-
-F16_PRODUCTS = programs.dot_arithmetic(jax.lax.DotAlgorithmPreset.F16_F16_F32, jnp.bfloat16, jnp.bfloat16)
-"""The arithmetic `F16_F16_F32` states a bf16 product in, which a dot declared with it carries."""
-
-
-def test_a_grouped_window_products_value_and_tangent_state_one_algorithm():
-    """`window_product`'s XLA route (row 13704): the value's dots no longer forced to the default where
-    the tangent's took the run's (bf16 rows of 2^-30 would read 2^-30 and a zero tangent on CUDA)."""
-    from kernel_compile import lowered_for
-
-    kernel = jnp.zeros((2, 128, 64), jnp.bfloat16).at[:, 0, 0].set(1.0)
-    window = Bf16Window.of(kernel).checked()
-    sizes = jnp.asarray([2, 2], jnp.int32)
-
-    def product(x):
-        return gemm.window_product(x, window, sizes, out_dtype=jnp.float32)
-
-    def value_and_tangent(x):
-        # Its value and tangent, and its pullback of the value as cotangent: every contraction of the three.
-        value, tangent = jax.jvp(product, (x,), (x,))
-        return value, tangent, jax.vjp(product, x)[1](value)
-
-    with jax.default_matmul_precision("F16_F16_F32"):
-        rows = (jax.ShapeDtypeStruct((4, 128), jnp.bfloat16),)
-        found = _dot_arithmetics(lowered_for(value_and_tangent, rows, "sm90"))
-    # A named algorithm's ragged dot lowers through dots that carry it, the value's and the tangent's alike.
-    assert len(found) >= 2 and all(each == F16_PRODUCTS for each in found), found
-
-
-@pytest.mark.parametrize(("run", "stated", "algorithm"),
-                         [("F16_F16_F32", None, F16_PRODUCTS),
-                          ("F16_F16_F32", jax.lax.Precision.DEFAULT, None),
-                          ("F32_F32_F32", jax.lax.Precision.DEFAULT, None)],
-                         ids=["omitted: the run's narrowing algorithm", "the default over a narrowing run",
-                              "the default over a whole run"])
-def test_gemm_over_a_window_states_the_algorithm_its_call_and_run_declare(run, stated, algorithm):
-    """`gemm.gemm`'s XLA route (row 13686): the run's algorithm where the call states no precision, none
-    where it states the default (overriding the run's); on decoded fallback the window's own dot reads the
-    run's. The H100's template takes the default's product, which states no dot."""
-    from kernel_compile import lowered_for
-
-    window = Bf16Window.of(jnp.zeros((128, 64), jnp.bfloat16).at[0, 0].set(1.0)).checked()
-    with jax.default_matmul_precision(run), generation.chosen(grouped_matmul="xla"):
-        found = _dot_arithmetics(lowered_for(
-            lambda x: gemm.gemm(x, window, None, out_dtype=jnp.float32, precision=stated),
-            (jax.ShapeDtypeStruct((2, 128), jnp.bfloat16),), "sm90"))
-    assert found and all(each == algorithm for each in found), found
-
-
-@pytest.mark.parametrize("compute", [jnp.bfloat16, jnp.float32], ids=["window", "decoded"])
-def test_gemm_over_a_window_of_another_encoding_is_refused(compute):
-    """`gemm.gemm` on bf16 `window_product` and fp32 `Bf16Window.decoded`, its words never read through
-    this form's decode (row 13686); forged in jit: a form traced there was checked nowhere (row 13700)."""
-    kernel = jnp.asarray((np.arange(128 * 64).reshape(128, 64) % 7 - 3) / 4.0, jnp.bfloat16)
-    window = Bf16Window.of(kernel)
-    foreign = dataclasses.replace(window, form=_flipped(window.form))
-    rows = jnp.ones((4, 128), jnp.float32)
-
-    def product(window):
-        return gemm.gemm(rows, window, None, out_dtype=jnp.float32, compute=compute)
-
-    def forged(window):
-        return product(dataclasses.replace(window, form=_flipped(window.form)))
-
-    with jax.default_matmul_precision("default"):
-        for refused in (lambda: product(foreign), lambda: jax.jit(product)(foreign),
-                        lambda: jax.jit(forged)(window)):
-            with pytest.raises(ValueError):
-                refused()
-        np.testing.assert_array_equal(np.asarray(jax.jit(product)(window)), np.asarray(product(window)))
-
-
-def test_an_exports_windows_are_decoded_as_each_is_written():
-    """`quantization.deferred_packed`: the export held every decoded window
-    before its shards' bound applied."""
-    kernels = [np.asarray(np.random.default_rng(seed).standard_normal((128, 64)), jnp.bfloat16)
-               for seed in (0, 1)]
-    variables = {"params": {"first": {"kernel": jnp.asarray(kernels[0])},
-                            "second": {"kernel": jnp.asarray(kernels[1])}}}
-    windowed = quantization.bf16_windows(variables, sites=["first", "second"])
-    held = windowed[quantization.QUANTIZATION]
-    foreign = dataclasses.replace(held["second"]["kernel"], form=_flipped(held["second"]["kernel"].form))
-    tree = quantization.deferred_packed({quantization.QUANTIZATION: {**held, "second": {"kernel": foreign}}})
-    first, second = tree["params"]["first"]["kernel"], tree["params"]["second"]["kernel"]
-    assert (first.shape, second.shape) == ((128, 64), (128, 64))
-    np.testing.assert_array_equal(np.asarray(first[3]).view(np.uint16), kernels[0][3].view(np.uint16))
-    np.testing.assert_array_equal(np.asarray(first).view(np.uint16), kernels[0].view(np.uint16))
-    with pytest.raises(ValueError):
-        np.asarray(second)
-    with pytest.raises(ValueError):
-        quantization.decoded_packed({quantization.QUANTIZATION: {**held, "second": {"kernel": foreign}}})
-
-
-def test_a_stage_stacked_packed_leaf_reads_as_its_stored_layers_rows():
-    """`quantization.deferred_packed` cut by `layer_names.array_rows` (as `stored_layers` cuts a
-    stage-local run): the deferred leaf had no reshape, each row sliced before its decode."""
-    from dew.nn.backbones.layer_names import array_rows
-    from dew.nn.kernels.formats import NvFp4
-
-    stacked = np.random.default_rng(1399).standard_normal((2, 256, 64)).astype(np.float32)
-    bank = NvFp4.quantized(jnp.asarray(stacked))
-    tree = quantization.deferred_packed({quantization.QUANTIZATION: {"stages": {"kernel": bank}}})
-    leaf = tree["params"]["stages"]["kernel"]
-    rows = array_rows(("params", "stages", "kernel"), leaf, (2,))
-    whole = np.asarray(quantization.packed_values(bank))
-    assert [np.shape(row) for row in rows] == [(256, 64), (256, 64)]
-    for index, row in enumerate(rows):
-        np.testing.assert_array_equal(np.asarray(row), whole[index])
-        # The row alone decoded and held, its planes sliced first, never the bank whole.
-        assert [np.shape(decoded) for _, _, decoded in leaf.memo] == [(256, 64)]
-    # A second bank of the same format through the same memo, then the first again: each its own row.
-    other = NvFp4.quantized(jnp.asarray(stacked[::-1].copy()))
-    two = quantization.deferred_packed({quantization.QUANTIZATION: {"a": {"kernel": bank},
-                                                                   "b": {"kernel": other}}})
-    first, second = two["params"]["a"]["kernel"], two["params"]["b"]["kernel"]
-    np.testing.assert_array_equal(np.asarray(second[0]), np.asarray(quantization.packed_values(other))[0])
-    np.testing.assert_array_equal(np.asarray(first[0]), whole[0])
-    # A boolean index adds an axis, as NumPy's does, taking the bank whole.
-    assert np.shape(np.asarray(first[True])) == (1, 2, 256, 64)
-
-

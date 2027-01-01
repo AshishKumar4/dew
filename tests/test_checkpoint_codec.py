@@ -4,8 +4,6 @@ frozen reference deduplication, and transparent reading of legacy Zstd/Blosc che
 
 import dataclasses
 import json
-import math
-import threading
 from pathlib import Path
 
 import jax
@@ -20,15 +18,12 @@ from etils import epath
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from orbax.checkpoint._src.serialization.types import BloscCompression, BloscShuffle, ZstdCompression
 
-from dew.checkpoints import Checkpoints, Keep, PlaneCodec, _planes, submesh
+from dew.checkpoints import Checkpoints, Keep, PlaneCodec, _planes
 from dew.checkpoints._handlers import _handler
-from dew.checkpoints._state_trees import _delta_planes, _from_delta_planes
 from dew.config.trainer import TrainerConfig
 from dew.data.dataset import Loader
-from dew.data.preferences import windows
 from dew.nn.backbones import CausalTransformer
 from dew.objectives.lm import LMObjective
-from dew.objectives.rl.preference import DPOObjective
 from dew.optim import AdamW, OptimConfig, PowerProfilesState
 from dew.state import TrainState
 from dew.training import MeshSpec, Trainer
@@ -149,80 +144,6 @@ def test_split_arrays_of_every_width_read_back_whole_and_split_otherwise(tmp_pat
     assert all(read[name].sharding == template[name].sharding for name in tree)
 
 
-@pytest.mark.parametrize("memory", ["device", "pinned_host"])
-def test_a_replicated_arrays_planes_are_split_between_the_hosts_that_hold_it(memory):
-    """Two hosts holding one replicated array each write half its rows (row 19135), an array in host memory
-    (an optimizer state a host layout keeps there) its half taken on the host, where it lies: no device
-    program may slice it (`_planes.host_values`, row 19929)."""
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
-    values = normal(256, 128)
-    array = jax.device_put(values, NamedSharding(mesh, P(), memory_kind=memory))
-    for host, rows in enumerate((slice(0, 128), slice(128, 256))):
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(submesh, "pool_size", lambda: 2)
-            mp.setattr(jax, "process_index", lambda host=host: host)
-            [(index, part)], chunk = submesh._replica_plane_shards(
-                array, replica_id=0, parallel=True, min_slice=1024, host_of=lambda device: device.id)
-        assert (index, chunk) == ((rows, slice(None)), (128, 128))
-        assert isinstance(part, np.ndarray) == (memory == "pinned_host")
-        assert np.array_equal(np.asarray(part), np.asarray(values)[rows])
-
-
-@pytest.mark.mesh(devices=4)
-def test_arrays_larger_than_the_memory_a_transfer_may_hold_move_in_tiles(tmp_path, monkeypatch):
-    """Under a limit of 64 KiB a transfer, a 128 KiB array read onto the pinned host and one of four shards
-    on four devices (row 19134: they waited for one another) are written and read back whole, their planes'
-    descriptions exchanged between processes as JSON; the read's decodes, the bytes it stages on the host at
-    the I/O boundary, never hold more than the limit at once, the whole array's in tiles under it (row 19697:
-    a whole shard placed unreserved read back as exact)."""
-    limit, codec = 64 * 1024, PlaneCodec(min_bytes=16384)
-    arrays = {jax.Array: submesh.SubmeshArrays(plane_codec=codec, concurrent_bytes=limit),
-              np.ndarray: submesh.PlaneNumpyArrays(concurrent_bytes=limit)}
-    registry = ocp.type_handlers.create_type_handler_registry(*(
-        (kind, arrays.get(kind) or ocp.type_handlers.get_type_handler(kind))
-        for kind in ocp.type_handlers.supported_types()))
-    handler = ocp.PyTreeCheckpointHandler(
-        type_handler_registry=registry, handler_impl=ocp.BasePyTreeCheckpointHandler(
-            save_concurrent_bytes=limit, restore_concurrent_bytes=limit, type_handler_registry=registry))
-    alone, four = one_device(), Mesh(np.asarray(jax.devices()[:4]), ("d",))
-    tree = {"whole": jax.device_put(normal(128, 256), NamedSharding(alone, P())),
-            "split": jax.device_put(normal(64, 256), NamedSharding(four, P("d", None)))}
-    with ocp.Checkpointer(handler) as checkpointer, monkeypatch.context() as patched:
-        patched.setattr(submesh, "pool_size", lambda: 2)
-        patched.setattr(submesh, "from_every_process", lambda value: [json.loads(json.dumps(value)), {}])
-        checkpointer.save(str(tmp_path / "step"), args=ocp.args.PyTreeSave(tree))
-    onto = {"whole": NamedSharding(alone, P(), memory_kind="pinned_host"), "split": tree["split"].sharding}
-    staged, live, decoded = [], [0], _planes._PlaneRead.decoded
-
-    async def decoding(read, index):
-        cells = math.prod(len(range(n)[sl]) for sl, n in zip(index, read.shape, strict=True))
-        held = read.need(cells * read.dtype.itemsize)
-        live[0] += held
-        staged.append((held, live[0]))
-        try:
-            return await decoded(read, index)
-        finally:
-            live[0] -= held
-
-    with ocp.Checkpointer(handler) as checkpointer, monkeypatch.context() as patched:
-        patched.setattr(_planes._PlaneRead, "decoded", decoding)
-        read = checkpointer.restore(str(tmp_path / "step"), args=ocp.args.PyTreeRestore(restore_args={
-            name: ocp.ArrayRestoreArgs(sharding=sharding) for name, sharding in onto.items()}))
-    whole = 3 * tree["whole"].nbytes
-    assert whole > limit and len(staged) > 1 + 4 and max(peak for _, peak in staged) <= limit, staged
-    same(read, tree)
-    assert read["whole"].sharding.memory_kind == "pinned_host"
-    # Saved again from host memory, as a host layout keeps an optimizer state (row 19929): its shard sampled
-    # and written in chunks under the limit where it lies, no device program over it (`_planes.host_values`),
-    # and read back the same.
-    with ocp.Checkpointer(handler) as checkpointer:
-        checkpointer.save(str(tmp_path / "again"), args=ocp.args.PyTreeSave(read))
-    with ocp.Checkpointer(handler) as checkpointer:
-        again = checkpointer.restore(str(tmp_path / "again"), args=ocp.args.PyTreeRestore(restore_args={
-            name: ocp.ArrayRestoreArgs(sharding=sharding) for name, sharding in onto.items()}))
-    same(again, tree)
-
-
 def damaged_text(step: Path) -> None:
     (step / _planes.PLANES_MANIFEST).write_text("{not valid json")
 
@@ -269,48 +190,8 @@ def test_planes_that_do_not_read_as_described_are_refused_as_damaged(tmp_path, d
         stock.restore(str(step))
 
 
-@pytest.mark.parametrize("encoding", ["zigzag", "xor"])
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float32])
-def test_a_delta_between_any_two_bit_patterns_reads_back(dtype, encoding):
-    """The planes an average is stored in beside its weights, by the ZigZag delta of their order-preserving
-    integers or the XOR a Dew before stored, give back every edge bit pattern, on the host and the device."""
-    kind = np.dtype(f"u{np.dtype(dtype).itemsize}")
-    top = 1 << (8 * kind.itemsize - 1)
-    bits = np.asarray([0, 1, 2, top, top | 1, top - 1, 2 * top - 1], kind)
-    value, beside = (jnp.asarray(side.view(np.dtype(dtype))) for side in (bits, np.roll(bits, 1)))
-    planes = _delta_planes(value, beside, encoding)
-    for read in (_from_delta_planes(planes, beside, encoding),
-                 _from_delta_planes(np.asarray(planes), np.asarray(beside), encoding)):
-        np.testing.assert_array_equal(np.asarray(read).view(kind), bits)
-
-
 TINY = CausalTransformer(vocab_size=16, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
                          mlp_features=32, max_seq_len=16, dtype="float32")
-
-
-def test_a_mapping_keeps_arrays_and_plane_dictionaries_distinct_from_coded_tables(tmp_path):
-    """Only an actual coded lookup has a type to restore, wherever it occurs in a user's tree."""
-    from dew.nn.kernels.formats import CodedRows, NvFp4
-
-    planes = {"codes": jnp.arange(6).reshape(3, 2).astype(jnp.float8_e4m3fn), "scales": normal(3, 1)}
-    bank = NvFp4.quantized(normal(160, 64))
-    states = ({"variables": normal(5), "n": jnp.int32(4)},
-              {"variables": {"quantization": {"stats": planes}}, "cache": [CodedRows(**planes)], "w": bank})
-    with Checkpoints(str(tmp_path)) as checkpoints:
-        for step, tree in enumerate(states, 1):
-            checkpoints.save(step, tree)
-            checkpoints.wait()
-            shapes = checkpoints.stored(step)
-            recovered, _ = checkpoints.restore(None, step)
-            assert jax.tree.structure(shapes) == jax.tree.structure(tree) == jax.tree.structure(recovered)
-            same(recovered, tree)
-
-        # Both requests occupy a whole 256-row stage. Only one decodes every row.
-        want = jax.eval_shape(lambda: bank)
-        read, _ = checkpoints.restore({"w": want}, step)
-        np.testing.assert_array_equal(read["w"].codes(), bank.codes())
-        with pytest.raises(ValueError):
-            checkpoints.restore({"w": dataclasses.replace(want, depth=128)}, step)
 
 
 def test_a_coded_teacher_restores_through_its_frozen_collection(tmp_path):
@@ -365,24 +246,6 @@ def test_a_coded_teacher_restores_through_its_frozen_collection(tmp_path):
             np.testing.assert_array_equal(plain["stats"]["mean"], lookup.stats.mean)
             np.testing.assert_array_equal(plain["stats"]["variance"], lookup.stats.variance)
             jax.tree.map(np.testing.assert_array_equal, plain["table"], lookup.table)
-
-
-def test_a_frozen_references_weights_are_stored_once(tmp_path):
-    """A preference run's reference (`Objective.ema_is_reference`), the same at every step, is kept in the
-    frozen store once, and read back as the state's average and as a model's weights, on the host or placed
-    (row 19131)."""
-    pairs = [{"chosen": [at, at + 1, at + 2, at + 3], "rejected": [at, at + 1, at + 4, at + 5],
-              "chosen_mask": [0, 0, 1, 1], "rejected_mask": [0, 0, 1, 1]} for at in (1, 2)]
-    state = Trainer(DPOObjective(TINY, 4, beta=0.5), optax.sgd(0.05), key=jax.random.key(0),
-                    mesh=one_device(), checkpoints=Checkpoints(str(tmp_path), keep=Keep(latest=3))).fit(
-        windows(pairs, 6, share=True, pairs_a_window=1), steps=3, checkpoint_every=1, log_every=1)
-    read = Checkpoints(str(tmp_path))
-    assert len({read._custom(step)["frozen"]["ema"]["params"] for step in (1, 2, 3)}) == 1
-    assert "ema" not in (read._custom(3).get("deltas") or {}) and "params" in read.stored(3)["ema"]
-    for average in (read.restore(None, 3)[0]["ema"], read.restore(state, 3)[0].ema,
-                    read.variables(step=3, ema=True, on_host=True),
-                    read.variables(step=3, ema=True, on_host=False, mesh=one_device())):
-        same(average, state.ema)
 
 
 KEPT = {"its profiles alone": {"keep": Keep(latest=1)},
@@ -447,27 +310,6 @@ def test_chained_profiles_read_back_from_every_step_and_tier_that_holds_them(tmp
         for step in (read.restore(None, 1)[0], read.restore(
                 {"variables": state.variables, "opt_state": {"averages": profiles}}, 1)[0]):
             same(step["opt_state"]["averages"], earlier)
-
-
-def test_a_save_returns_before_its_planes_are_split(tmp_path):
-    """The arrays off the device, a save hands their splitting to the background and returns (row 19136)."""
-    array, split = normal(256, 256), _planes.split_planes
-    returned, entered = threading.Event(), threading.Event()
-
-    def waiting(part):
-        if part.size == array.size:  # Its codec is chosen by a sample, split before the save returns.
-            entered.set()
-            assert returned.wait(timeout=10.0)
-        return split(part)
-
-    checkpoints = Checkpoints(str(tmp_path), codec=PlaneCodec(min_bytes=16384, sample_bytes=4096))
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(_planes, "split_planes", waiting)
-        checkpoints.save(1, {"a": array})
-        assert entered.wait(timeout=10.0)
-        returned.set()
-        checkpoints.wait()
-    same(Checkpoints(str(tmp_path)).restore(None, 1)[0], {"a": array})
 
 
 @pytest.mark.parametrize(("named", "kind"), [

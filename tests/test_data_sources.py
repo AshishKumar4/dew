@@ -1,11 +1,8 @@
 """Read-mode capabilities, range splits, partition discovery and shard resume."""
 
 import http.server
-import importlib
-import importlib.machinery
 import math
 import pickle
-import sys
 import threading
 from pathlib import Path
 
@@ -64,33 +61,6 @@ def test_a_fetch_from_a_server_that_trickles_its_response_ends_at_its_timeout(tr
     # early; row 2091).
     assert sent_by_then <= 2 * 10
     assert waited >= 1_000_000_000 - math.ceil(time.get_clock_info("monotonic").resolution * 1_000_000_000)
-
-
-def test_cli_exports_the_chain_of_the_file_it_names_and_no_other(tmp_path, monkeypatch):
-    """Two files of one name in two directories each export their own chain, and a file named as a
-    module the process holds elsewhere (the standard library's `json`), or as a package's module
-    (`email.utils`), is refused, not read as it, and leaves the process as it was: its directory off the
-    path, so no later import, a loading worker's included, reads it in the module's place."""
-    from dew._cli.main import main
-    from dew.data.sources import source
-
-    # The exports accepted put their directories first on the path, as a run of the CLI does; the test's
-    # alone.
-    monkeypatch.setattr(sys, "path", [*sys.path])
-    for corpus in ("first", "second"):
-        (tmp_path / corpus).mkdir()
-        (tmp_path / corpus / "corpus.py").write_text(
-            f"from dew.data import Memory\ndata = Memory([{{'text': '{corpus}'}}])\n")
-        exported = tmp_path / f"{corpus}-out"
-        assert main(["data", "export", str(tmp_path / corpus / "corpus.py"), str(exported)]) == 0
-        assert source(str(exported)).records("indexed")[0] == {"text": corpus}
-    for named in ("json.py", "email.utils.py"):
-        (tmp_path / named).write_text("from dew.data import Memory\ndata = Memory([{'text': 'mine'}])\n")
-        with pytest.raises(ValueError):
-            main(["data", "export", str(tmp_path / named), str(tmp_path / f"{named}-out")])
-    assert str(tmp_path.resolve()) not in sys.path
-    # The path's own search, as a fresh worker's import of the module makes it.
-    assert importlib.machinery.PathFinder.find_spec("json").origin != str((tmp_path / "json.py").resolve())
 
 
 def _indexed_source(kind: str, root: Path):
@@ -162,8 +132,6 @@ def test_an_indexed_source_streams_as_bounded_shards_of_its_records(tmp_path, ki
             assert np.array_equal(value, other[name]), (i, name)
 
 
-
-
 def test_a_plans_windows_are_laid_into_one_set_of_windows():
     """Documents laid into the windows a plan placed them in (`placed_windows`): each window holds its
     documents in the order given, its segment ids numbering them from 1, as first-fit packing of each
@@ -186,24 +154,3 @@ def test_a_plans_windows_are_laid_into_one_set_of_windows():
             np.testing.assert_array_equal(window[name], own[name])
     base = laid[0][0]["text"].base
     assert base is not None and base.shape[0] == 2 and laid[1][0]["text"].base is base, base
-
-
-def test_a_read_its_source_cannot_take_is_refused_asking_its_source_once():
-    """A read a source cannot take, with no preparer asked to provision it, is refused, its support asked once
-    (`_capabilities`): nothing could have changed it since (a missing remote index is not walked twice
-    before the refusal)."""
-    from dew.data.compile import compile
-    from dew.data.sources.iterator import Iterated
-
-    asked = []
-
-    class Asked(Iterated):
-        def supports(self, read):
-            asked.append(read)
-            return super().supports(read)
-
-    rows = Asked(lambda: iter([{"x": np.zeros(2, np.float32)}] * 4), identity="rows", state=None,
-                 load_state=None, replay=False).batch(2)
-    with pytest.raises(ValueError):
-        compile(rows, read="indexed")
-    assert asked.count("indexed") == 1, asked

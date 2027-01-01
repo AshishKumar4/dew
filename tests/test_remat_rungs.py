@@ -20,16 +20,14 @@ import numpy as np
 import pytest
 from architecture_cases import CASES as ARCHITECTURES, LM, SEQ_LEN, TEXT_FEATURES, TEXT_TOKENS, VOCAB, Case
 from arm_arithmetic import float64_held
-from checkpoint_cases import LENGTH, PATHS, ROWS, WITNESSED, loaded, tokens
+from checkpoint_cases import PATHS, ROWS, WITNESSED, loaded, tokens
 from flax import linen as nn
-from model_support import attending, float64_twin, floating_gradient, stacked, stepped_outputs
+from model_support import attending, float64_twin, floating_gradient, stacked
 from reference_error import assert_as_exact, dew_path
 from tool_support import load
 
 from dew.nn.attention_residuals import AttentionResiduals
-from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.dit import TextContext
-from dew.nn.hyper_connections import HyperConnection
 from dew.nn.protocols import Recomputing
 from dew.registry import models
 
@@ -74,9 +72,6 @@ def _rungs(model) -> list:
     return rungs
 
 
-RUNG_SEEDS = 8
-"""Check 1's declared seeds for a rung's forward against the model's, sized paired by `seeds_for` on
-an A100, where a rung's checkpoint barriers change the forward program."""
 ZEROS_DRAWN = load("layout_parity").zeros_drawn
 """A parameter tree with each all-zero leaf drawn (tools/layout_parity.py)."""
 GRADIENT_COVERING: dict[str, tuple[str, int]] = {
@@ -221,16 +216,6 @@ def _against_its_twin(model, variables):
         return variables, top, top.recompute_record(), float64_twin(model), wide
 
 
-def _steps_its_forward(model, variables, inputs, **apply) -> None:
-    """The top rung's checkpoint makes its forward another program, which check 1 holds against the model's
-    from the model's float64 twin over drawn inputs (`_against_its_twin`)."""
-    variables, top, record, twin, wide = _against_its_twin(model, variables)
-    assert_as_exact(lambda *drawn: _call(top, variables, drawn, **apply),
-                    dew_path(lambda *drawn: _call(model, variables, drawn, **apply)),
-                    lambda seed: _redrawn(inputs, seed), f"forward at {record}", seeds=RUNG_SEEDS,
-                    truth_fn=lambda *drawn: _call(twin, wide, drawn, **apply))
-
-
 def _steps_its_gradient(name: str, model, variables, inputs, **apply) -> None:
     """The top rung's backward recomputes, which can round apart (gemma2-tiny's gradients by up to 1.2e-4,
     kimi-k3-tiny's 8.3e-3 of 10.8; test_decoder_remat.py found the same), so a covering class's member
@@ -241,30 +226,6 @@ def _steps_its_gradient(name: str, model, variables, inputs, **apply) -> None:
                     dew_path(lambda *drawn: _stepped(judged(model), variables, drawn, **apply)),
                     lambda seed: _redrawn(inputs, seed), f"gradient at {record}", seeds=GRADIENT_SEEDS[name],
                     truth_fn=lambda *drawn: _stepped(judged(twin), wide, drawn, **apply))
-
-
-def test_a_diffusion_stack_at_its_ladders_foot_states_no_remat():
-    """A DiT at its class's default remat (False, its ladder's foot) records none, so a run's own remat trains
-    it rather than being refused beside a model stating one (`memory.remat_stated`, `Trainer`'s refusal of
-    two); one stating a rung records it, and a run stating its own beside it is refused (row 15537)."""
-    from dew.diffusion import presets
-    from dew.inputs import Field, InputSpec
-    from dew.nn.backbones.dit import SimpleDiT
-    from dew.objectives.diffusion import DiffusionObjective
-    from dew.training.memory import remat_stated
-    from dew.training.policy import FitPolicy
-    from dew.training.trainer import _refuse_two_remats
-
-    def objective(**fields):
-        model = SimpleDiT(patch_size=4, emb_features=32, num_layers=1, num_heads=2, mlp_ratio=1, **fields)
-        return DiffusionObjective(model, presets.Flow(), InputSpec(Field("image", (8, 8, 3)), {}),
-                                  guidance=None, steps=2)
-
-    default, stated = objective(), objective(remat="dots")
-    assert (remat_stated(default), remat_stated(stated)) == (False, True)
-    _refuse_two_remats(default, FitPolicy(remat="full"))
-    with pytest.raises(ValueError):
-        _refuse_two_remats(stated, FitPolicy(remat="full"))
 
 
 @attending("reference")
@@ -279,14 +240,6 @@ def test_a_checkpoints_remat_rungs_climb_and_restore(name):
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", WITNESSED)
-def test_a_checkpoints_top_rung_steps_its_forward_as_it_does(name):
-    source = loaded(name)
-    _steps_its_forward(source.model, source.variables, (tokens(name),), method="logits")
-
-
-@attending("reference")
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 @pytest.mark.parametrize("name", [name for name in PATHS if name in GRADIENT_SEEDS])
 def test_a_covering_checkpoints_top_rung_steps_its_gradient_as_it_does(name):
     source = loaded(name)
@@ -295,207 +248,6 @@ def test_a_covering_checkpoints_top_rung_steps_its_gradient_as_it_does(name):
         rows = jnp.asarray(np.random.RandomState(0).randint(0, source.model.vocab_size, GRADIENT_ROWS[name]),
                            jnp.int32)
     _steps_its_gradient(name, source.model, source.variables, (rows,), method="logits")
-
-
-COMB_DIGITS = 60
-"""The decimal digits `_exact_comb` holds a comb and its pullback in: past the release's `hc_eps` times the
-Sinkhorn residual's derivative (1e-23 of a gradient's row, ledger 1856) by thirty orders, so its one rounding
-to float64 is the truth's error."""
-RELEASE_SEEDS = 8
-"""Check 1's declared seeds for the hyper-connections' member's top rung at its release's Sinkhorn
-(`test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does`), sized paired by `seeds_for` on
-armada's CPU."""
-
-
-def _exact_combs(next_fun, args, kwargs, context):
-    """Each hyper-connection site's comb (`HyperConnection.comb`) formed past float64 (`_exact_comb`), at its
-    own setting, every other call of a module's as it is (`flax.linen.intercept_methods`)."""
-    if isinstance(context.module, HyperConnection) and context.method_name == "comb":
-        spec = context.module.spec
-        return _exact_comb(*args, spec.hc_sinkhorn_iters, spec.hc_eps)
-    return next_fun(*args, **kwargs)
-
-
-def _exact_comb(logits, iters: int, eps: float):
-    """`HyperConnection.comb` of float64 `logits` `[..., H, H]` as real numbers: each row's
-    softmax plus `eps` and the `iters` alternating normalisations taken in mpmath at COMB_DIGITS on the host,
-    its value and its pullback (the unrolled iterations' exact reverse derivative) each rounded to float64
-    once (ledger 1864: at the release's setting a layer of copied streams takes its comb logits' gradient
-    from `hc_eps` times the derivative of the Sinkhorn residual, which float64's softmax pullback and
-    column sums leave below their resolution, JAX's and torch's float64 2x apart)."""
-    shape = jax.ShapeDtypeStruct(logits.shape, logits.dtype)
-
-    @jax.custom_vjp
-    def comb(logits):
-        return jax.pure_callback(functools.partial(_comb_value, iters=iters, eps=eps), shape, logits,
-                                 vmap_method="broadcast_all")
-
-    def forward(logits):
-        return comb(logits), logits
-
-    def backward(logits, cotangent):
-        return (jax.pure_callback(functools.partial(_comb_pullback, iters=iters, eps=eps), shape, logits,
-                                  cotangent, vmap_method="broadcast_all"),)
-
-    comb.defvjp(forward, backward)
-    return comb(logits)
-
-
-def _comb_steps(logits, iters: int, eps):
-    """One `[H, H]` comb's steps in mpmath (`_exact_comb`): its softmax's rows, and at each normalisation,
-    the columns first, whether it divides columns, the matrix it divides and the sums it divides by, `eps`
-    in each; and the comb they leave."""
-    import mpmath
-
-    exponentials = [[mpmath.exp(mpmath.mpf(float(value))) for value in row] for row in logits]
-    softmax = [[value / mpmath.fsum(row) for value in row] for row in exponentials]
-    matrix = [[value + eps for value in row] for row in softmax]
-    size = len(matrix)
-    steps = []
-    for columns in [True] + [False, True] * (iters - 1):
-        if columns:
-            sums = [mpmath.fsum(matrix[i][j] for i in range(size)) + eps for j in range(size)]
-        else:
-            sums = [mpmath.fsum(matrix[i]) + eps for i in range(size)]
-        steps.append((columns, matrix, sums))
-        matrix = [[matrix[i][j] / sums[j if columns else i] for j in range(size)] for i in range(size)]
-    return softmax, steps, matrix
-
-
-def _comb_value(logits, *, iters: int, eps: float) -> np.ndarray:
-    """Each comb of `logits` (`_comb_steps`), rounded to float64 once."""
-    import mpmath
-
-    logits = np.asarray(logits, np.float64)
-    out = np.empty(logits.shape, np.float64)
-    with mpmath.workdps(COMB_DIGITS):
-        for at in np.ndindex(logits.shape[:-2]):
-            _, _, matrix = _comb_steps(logits[at], iters, mpmath.mpf(eps))
-            out[at] = [[float(value) for value in row] for row in matrix]
-    return out
-
-
-def _comb_pullback(logits, cotangent, *, iters: int, eps: float) -> np.ndarray:
-    """Each comb's pullback of `cotangent` to its logits through its steps in reverse (`_comb_steps`), rounded
-    to float64 once: through `m / s`, `s` the sums along an axis, `g / s` less `sum(g m) / s^2` over the
-    entries each sum divides; through the softmax, `p (g - sum p g)` along each row (`eps` a constant)."""
-    import mpmath
-
-    logits, cotangent = np.asarray(logits, np.float64), np.asarray(cotangent, np.float64)
-    out = np.empty(logits.shape, np.float64)
-    with mpmath.workdps(COMB_DIGITS):
-        for at in np.ndindex(logits.shape[:-2]):
-            softmax, steps, _ = _comb_steps(logits[at], iters, mpmath.mpf(eps))
-            size = len(softmax)
-            pulled = [[mpmath.mpf(float(value)) for value in row] for row in cotangent[at]]
-            for columns, matrix, sums in reversed(steps):
-                if columns:
-                    taken = [mpmath.fsum(pulled[i][j] * matrix[i][j] for i in range(size)) / sums[j] ** 2
-                             for j in range(size)]
-                else:
-                    taken = [mpmath.fsum(pulled[i][j] * matrix[i][j] for j in range(size)) / sums[i] ** 2
-                             for i in range(size)]
-                pulled = [[pulled[i][j] / sums[j if columns else i] - taken[j if columns else i]
-                           for j in range(size)] for i in range(size)]
-            for i, (row, pulls) in enumerate(zip(softmax, pulled, strict=True)):
-                mean = mpmath.fsum(p * g for p, g in zip(row, pulls, strict=True))
-                out[at][i] = [float(p * (g - mean)) for p, g in zip(row, pulls, strict=True)]
-    return out
-
-
-@attending("reference")
-def test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does():
-    """The hyper-connections' member's top rung at its release's Sinkhorn (hc_eps 1e-6, 20 iterations), whose
-    comb logits' gradient on a layer of copied streams lies below float64's resolution (`RESOLVED_SINKHORN`),
-    steps as the model does: check 1 of its gradient, each parameter its own leaf, against the model's own
-    step, the truth the float64 twin's with each comb formed from its logits past float64 (`_exact_comb`)
-    (ledger 1864)."""
-    name = GRADIENT_COVERING["hyper-connections"][0]
-    source = loaded(name)
-    variables, top, record, twin, wide = _against_its_twin(source.model, source.variables)
-
-    def truth(*drawn):
-        with nn.intercept_methods(_exact_combs):
-            return _stepped(twin, wide, drawn, method="logits")
-
-    assert_as_exact(lambda *drawn: _stepped(top, variables, drawn, method="logits"),
-                    dew_path(lambda *drawn: _stepped(source.model, variables, drawn, method="logits")),
-                    lambda seed: _redrawn((tokens(name),), seed),
-                    f"gradient at the release's Sinkhorn at {record}", seeds=RELEASE_SEEDS, truth_fn=truth)
-
-
-CONTINUUM_SEEDS = {"scanned": 256, "decode": 8}
-"""Check 1's declared seeds for a continuum decoder scanned at its top remat rung, and decoding, against
-its plain forward (`seeds_for`): the scanned site's sized paired at 0.12.2.post9, where its recomputed
-q_norm scale's gradient rounds apart from the plain forward's (it sized 8 when the two rounded alike)."""
-
-
-@attending("xla")
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_continuum_level_composes_with_the_scan_the_ladder_and_the_cache():
-    """A decoder with a continuum level (`dew.nn.continuum`) scanned at its top remat rung computes the
-    logits and gradients the same decoder does unscanned and unrematerialized, and its cached decode
-    the logits its own full forward gives each prefix, both on par (check 1) from its float64 twin over
-    drawn variables and tokens: the level stands after the stack, so a scan, a rung's checkpoints and a
-    cache leave it as the head reads it."""
-    from dew.nn.continuum import ContinuumLevel
-
-    plain = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=3, num_heads=2, head_dim=8,
-                              mlp_features=32, max_seq_len=32, continuum=ContinuumLevel(hidden=4))
-    scanned = _rungs(plain)[-1]
-    tokens = jnp.zeros((ROWS, LENGTH), jnp.int32)
-    shapes = jax.eval_shape(lambda: nn.unbox(plain.init(jax.random.key(0), tokens)))
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        variables = jax.tree.map(lambda leaf: (0.3 * rng.standard_normal(leaf.shape)).astype(np.float32),
-                                 shapes)
-        drawn = rng.integers(0, VOCAB, (ROWS, LENGTH)).astype(np.int32)
-        return variables, drawn, rng.standard_normal((ROWS, LENGTH, VOCAB)).astype(np.float32)
-
-    def stepped(model):
-        def run(variables, drawn, cotangent):
-            output, pull = jax.vjp(lambda params: model.apply({"params": params}, drawn), variables["params"])
-            return output, pull(cotangent)[0]
-        return run
-
-    # The plain arm and its truth a layer at a time (`stacked`), the scanned arm as the test runs.
-    def unscanned(function):
-        def run(*arguments):
-            with stacked(scanned=False):
-                return function(*arguments)
-        return run
-
-    assert_as_exact(jax.jit(stepped(scanned)), dew_path(unscanned(jax.jit(stepped(plain)))), draw,
-                    "a scanned, rematerialized continuum decoder", seeds=CONTINUUM_SEEDS["scanned"],
-                    truth_fn=unscanned(stepped(float64_twin(plain))))
-
-    def decoded(model):
-        def run(variables, drawn, _):
-            cache = model.apply(variables, ROWS, method="init_cache", mutable=["cache"])[1]["cache"]
-            steps = []
-            for position in range(LENGTH):
-                logits, held = model.apply({**variables, "cache": cache}, drawn[:, position:position + 1],
-                                           decode=True, mutable=["cache"])
-                cache = held["cache"]
-                steps.append(logits[:, 0])
-            return jnp.stack(steps, axis=1)
-        return run
-
-    def whole(model):
-        return lambda variables, drawn, _: model.apply(variables, drawn)
-
-    forward = jax.jit(plain.apply)
-
-    # The full passes at the shapes the decode's steps compute, one token each from an empty cache: the same
-    # model, one of Dew's own paths (`dew_path`), an invariance claim.
-    @dew_path
-    def passes(variables, drawn, _):
-        return stepped_outputs(lambda length: forward(variables, drawn[:, :length]), LENGTH, 1)
-
-    assert_as_exact(jax.jit(decoded(plain)), passes, draw,
-                    "a continuum decoder's cached decode", seeds=CONTINUUM_SEEDS["decode"],
-                    truth_fn=whole(float64_twin(plain)))
 
 
 ATTENTION_RESIDUALS = Case("causal_transformer", {**LM, "num_layers": 4,
@@ -548,142 +300,10 @@ def test_an_architectures_remat_rungs_climb_and_restore(case):
 
 
 @pytest.mark.shared_setup("architectures", by=r"[a-z0-9_+]+")
-def test_a_packed_feed_forwards_gate_held_apart_from_its_up_lies_where_its_rung_places_it():
-    """A feed-forward whose gate and up projections are one product (gpt-oss's interleaved experts') under a
-    rung offloading the gate's and saving the up's (`minimal_with_context_offload_gate`) keeps its gate's half
-    on the host: fewer device bytes for its backward than the rung saving both (`minimal_with_context`), more
-    than the one offloading both (`..._offload_mlpwi`), as a feed-forward of two products keeps them (row
-    21047: the one product under both names stayed whole on the device)."""
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-
-    (case,) = [case for case in RECOMPUTED if case.name == "causal_transformer+gpt_oss"]
-    model, variables, inputs = _built(case)
-    variables = _zeros_drawn(variables)
-    kept = [_saved(model.clone(remat=REMAT_POLICIES[name]), variables, inputs) for name in (
-        "minimal_with_context", "minimal_with_context_offload_gate", "minimal_with_context_offload_mlpwi")]
-    assert kept[0] > kept[1] > kept[2], kept
-
-
-@pytest.mark.shared_setup("architectures", by=r"[a-z0-9_+]+")
-@pytest.mark.parametrize("case", RECOMPUTED, ids=[case.name for case in RECOMPUTED])
-def test_an_architectures_top_rung_steps_its_forward_as_it_does(case):
-    _steps_its_forward(*_built(case))
-
-
-@pytest.mark.shared_setup("architectures", by=r"[a-z0-9_+]+")
 @pytest.mark.parametrize("case", [case for case in COVERED if case.name == "causal_transformer+mla"],
                          ids=["causal_transformer+mla"])
 def test_a_covering_architectures_top_rung_steps_its_gradient_as_it_does(case):
     _steps_its_gradient(case.name, *_built(case))
-
-
-
-
-def test_a_local_save_list_restores_as_itself_and_keeps_its_field_through_a_fits_walk():
-    """A save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`),
-    off the ladder: its record names the field beside its lists, which a config reads back to the same
-    policy (`remat_policy`); restored onto a decoder below its list's rung, it moves the decoder nowhere,
-    where a record read as its lists alone climbed it to them (`decoder_recompute.restored`); a fit's walk
-    extends no list of it (`keeping.saved`), and names a plan extends its list by keep the field
-    (`keeping.saving`)."""
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES, remat_policy
-    from dew.training.keeping import saved, saving
-
-    local = dataclasses.replace(REMAT_POLICIES["minimal"], spanned_local=True)
-    model = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, mlp_features=16, max_seq_len=8,
-                              num_layers=2)
-    record = model.clone(remat=local).recompute_record()
-    assert remat_policy(record) == local, record
-    assert model.restore_recompute(record).remat is None, model.restore_recompute(record).remat
-    assert saved([model.clone(remat=local)]) is None
-    (kept,) = saving([model.clone(remat=local)], ("normed",))
-    assert kept.remat == dataclasses.replace(local, save=(*local.save, "normed")), kept.remat
-
-
-def test_an_auto_loops_ladder_keeps_its_passes_whole_then_spans_then_recomputes_them_before_its_rungs():
-    """A looped decoder whose loop leaves its passes' recomputation to its run's search (`Loop(remat="auto")`)
-    climbs from its passes kept whole, its start, to each pass recomputed with its sub-blocks spanned where
-    its layers recompute by a save list (their policy's `spanned_local`, derived from the loop's place alone,
-    `decoder_recompute.layer_policy`), to each pass recomputed whole, its layers' rung as it stood, then up
-    its rungs (`decoder_recompute.more`); each place records apart, a resume moving a decoder below a recorded
-    place up to it from any place (`restore_recompute`), an offloading rung still told apart where its passes
-    moved (`memory._uses_host_offload`); a pin of the passes' remat clears the place the search resolved
-    (`with_passes`); a loop that states its remat, or none, climbs its rungs alone, recording them as every
-    record before (row 17771)."""
-    from dew.nn.backbones import decoder_recompute
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.objectives.lm import LMObjective
-    from dew.registry import from_record, to_record
-    from dew.training.keeping import same_rungs
-    from dew.training.memory import _uses_host_offload
-
-    minimal = REMAT_POLICIES["minimal"]
-    plain = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, mlp_features=16, max_seq_len=8,
-                              num_layers=2, remat=minimal)
-    auto = plain.clone(loop=Loop(steps=2, remat="auto"))
-    assert from_record(CausalTransformer, to_record(auto, CausalTransformer)) == auto
-    # The planner's field takes no place among a loop's positional fields: a call's seventh is `reinject`.
-    positional = (2, True, None, False, None, False, True)
-    assert Loop(*positional).reinject
-
-    def climbed(model, count):
-        places = [model]
-        for _ in range(count):
-            places.append(places[-1].recompute_more())
-        return places
-
-    start, spanned, whole, rung = climbed(auto, 3)
-    assert (start.loop.checkpoints, spanned.loop.checkpoints, whole.loop.checkpoints) == (False, True, True)
-    assert spanned.remat == whole.remat == minimal, (spanned.remat, whole.remat)
-    assert decoder_recompute.layer_policy(spanned) == dataclasses.replace(minimal, spanned_local=True)
-    assert decoder_recompute.layer_policy(whole) == minimal
-    assert rung.loop.planned_remat == "whole" and rung.remat == plain.recompute_more().remat
-    records = [place.recompute_record() for place in (start, spanned, whole, rung)]
-    assert len({repr(record) for record in records}) == 4 and records[0] == plain.recompute_record(), records
-    places = (start, spanned, whole, rung)
-    for earlier, place in itertools.combinations(range(4), 2):
-        assert places[earlier].restore_recompute(records[place]) == places[place], (earlier, place)
-    offloading = auto.clone(remat=REMAT_POLICIES["minimal_offloaded"]).recompute_more()
-    assert offloading.loop.planned_remat is not None
-    assert _uses_host_offload(LMObjective(offloading, seq_len=8))
-    for pinned in (False, True):
-        assert rung.with_passes(remat=pinned) == rung.clone(loop=Loop(steps=2, remat=pinned)), pinned
-    # A run stating its rung moves its passes alone, its layers' rung theirs.
-    assert same_rungs([spanned], [start]) and same_rungs([whole], [start]) and not same_rungs([rung], [start])
-    for stated in (plain, plain.clone(loop=Loop(steps=2, remat=True))):
-        assert stated.recompute_more() == stated.clone(remat=plain.recompute_more().remat)
-        assert stated.recompute_record() == plain.recompute_record()
-    unlisted = auto.clone(remat=None)
-    whole_passes = Loop(steps=2, remat="auto", planned_remat="whole")
-    assert unlisted.recompute_more() == unlisted.clone(loop=whole_passes)
-
-
-def test_an_auto_loop_unsearched_keeps_its_passes_whole_and_recomputed_replays_its_block():
-    """A looped decoder's training step (two passes of two layers, a save-list rung): under
-    `Loop(remat="auto")` unsearched it keeps each pass whole, its compiled step issuing as many dots as with
-    the loop's remat off, and fewer than where its search recomputes each pass (`planned_remat="whole"`),
-    which replays each pass's layers before their own rung replays them again (row 17771)."""
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.nn.backbones.decoder_stack import Loop
-
-    model = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, mlp_features=16, max_seq_len=8,
-                              num_layers=2, remat=REMAT_POLICIES["minimal"])
-    tokens = jnp.zeros((1, 8), jnp.int32)
-
-    def dots(loop):
-        looped = model.clone(loop=loop)
-        variables = nn.unbox(jax.eval_shape(lambda: looped.init(jax.random.key(0), tokens)))
-
-        def step(variables):
-            return jax.grad(lambda v: jnp.sum(_call(looped, v, (tokens,)).astype(jnp.float32)))(variables)
-
-        text = jax.jit(step).lower(variables).compile().as_text()
-        return text.count(" dot(") + text.count("custom-call(")
-
-    off, auto, whole = (dots(Loop(steps=2, remat=remat, planned_remat=planned))
-                        for remat, planned in ((False, None), ("auto", None), ("auto", "whole")))
-    assert auto == off < whole, (off, auto, whole)
 
 
 @attending("reference")

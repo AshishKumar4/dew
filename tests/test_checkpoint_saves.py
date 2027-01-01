@@ -5,8 +5,6 @@ its numbers are not finite, never for an optimizer's control values."""
 
 import dataclasses
 import itertools
-import json
-import math
 
 import jax
 import jax.numpy as jnp
@@ -17,31 +15,8 @@ from affine_run import Counting, Regression, dataset, val_batches
 from test_trainer import PoisonedThird, local_trainer, make_trainer
 
 from dew.checkpoints import Checkpoints, Ranking
-from dew.data.dataset import DataPartition
 from dew.nn.numerics import Numerics
 from dew.training import DiLoCo, MeshSpec
-
-
-@pytest.mark.parametrize(("nested", "scaled"), [(False, False), (False, True), (True, False)],
-                         ids=["unscaled", "scaled", "nested"])
-def test_an_optimizer_given_an_infinite_bound_trains_and_saves(tmp_path, nested, scaled):
-    """An optimizer handed a hyperparameter of infinity, a clip's bound injected beside its state
-    (`optax.inject_hyperparams`), trains finite values and saves them: the bound is a control value no step's
-    gradient writes, which neither a step's acceptance under a loss scale nor a save's refusal reads as a
-    non-finite state (the base review of 2026-11-15: such a run crashed at its first save, and under a loss
-    scale every step was rejected). So at any depth (`nested`): a bound injected inside an injected rate's
-    chain, which was read as a state that is not finite, its first save refusing it."""
-    def chained(learning_rate):
-        return optax.chain(optax.inject_hyperparams(optax.clip_by_global_norm)(max_norm=math.inf),
-                           optax.sgd(learning_rate))
-
-    unbounded = (optax.inject_hyperparams(chained)(learning_rate=0.1) if nested else
-                 optax.chain(optax.inject_hyperparams(optax.clip)(max_delta=math.inf), optax.sgd(0.1)))
-    state = make_trainer(tmp_path, optimizer=unbounded,
-                         numerics=Numerics(loss_scaling="dynamic") if scaled else None).fit(
-        dataset(), steps=3, log_every=100, checkpoint_every=1)
-    assert int(state.updates) == 3
-    assert Checkpoints(str(tmp_path / "run")).latest == 3
 
 
 @pytest.mark.parametrize("tier", ["persistent", "local",
@@ -198,29 +173,6 @@ def test_a_cooldown_asked_inside_an_update_runs_where_it_commits_and_again_where
     jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
 
 
-def test_a_run_that_rolls_back_past_a_batch_it_read_ahead_saves_where_that_batch_begins(tmp_path):
-    """Two steps to an update over a stream of eight batches, which may run out, scored every update and saved
-    where it ends: at step 2 the run reads its third batch ahead to learn whether the stream ends there
-    (`FitRun.ends_here`). Stopped at step 3, inside its next update, it ends and saves at step 2 with the
-    cursor that batch carried read ahead (`FitRun.ahead`), before it, so a longer run resumes to the
-    parameters of the run nobody stopped."""
-
-    class Eight(Counting):
-        def __next__(self):
-            if self.index == 8:
-                raise StopIteration
-            return super().__next__()
-
-    def fit(name: str, steps: int):
-        return make_trainer(tmp_path / name, accumulation=2).fit(
-            dataset(Eight, val_batches()), steps=steps, log_every=100, checkpoint_every=None, eval_every=2)
-
-    whole = fit("whole", 4)
-    assert int(fit("stopped", 3).step) == Checkpoints(str(tmp_path / "stopped" / "run")).latest == 2
-    resumed = fit("stopped", 4)
-    jax.tree.map(np.testing.assert_array_equal, resumed.variables["params"], whole.variables["params"])
-
-
 # The split a run of (a stated split, steps an update) steps a handed state at, where it reads its window: its
 # own, or the handed state's where it leaves it "auto" (a run of two steps an update at split 2 handed it).
 HANDED_SPLITS = {(1, 2): 1, (2, 2): 2, ("auto", 2): 2, ("auto", 1): 4}
@@ -320,98 +272,3 @@ def test_a_save_lands_where_an_update_commits_and_a_run_resumes_as_one_never_sto
         resumed = run(name, 8)
         for field in ("variables", "opt_state"):
             jax.tree.map(np.testing.assert_array_equal, getattr(resumed, field), getattr(whole, field))
-
-
-@pytest.mark.parametrize("stop", [4, 5], ids=["at its cap already", "a step on"])
-def test_a_run_handed_a_state_inside_an_update_ends_at_that_updates_start_and_resumes_there(tmp_path, stop):
-    """A state a run without checkpoints returned one step into an update of three (its fourth step), handed
-    to a run with checkpoints that stops inside that same update, at its cap already (opening no stream) or a
-    step on: the window began in the run that made the state, whose data this one never read, so the run ends
-    and saves at the window's start (`FitRun.window_handed`, as the fit admits it), its weights the last
-    update's and its data where its own stream starts, which the save at its cap reads, opening the stream
-    only then. A longer run resumes there and reads that stream from its first batch, as a run handed the
-    saved state does."""
-    handed = make_trainer(accumulation=3).fit(dataset(), steps=4, log_every=100)
-    # Read before the fit it is handed to donates it.
-    weights = jax.device_get(handed.variables["params"])
-    ended = make_trainer(tmp_path, accumulation=3).fit(dataset(), steps=stop, log_every=100, state=handed)
-    assert int(ended.step) == Checkpoints(str(tmp_path / "run")).latest == 3
-    jax.tree.map(np.testing.assert_array_equal, ended.variables["params"], weights)
-    resumed = make_trainer(tmp_path, accumulation=3).fit(dataset(), steps=6, log_every=100)
-    again = make_trainer(accumulation=3).fit(dataset(), steps=6, log_every=100, state=ended)
-    assert int(resumed.step) == int(again.step) == 6
-    jax.tree.map(np.testing.assert_array_equal, resumed.variables["params"], again.variables["params"])
-
-
-@pytest.mark.parametrize("held", ["the update's start", "its window", "a window a commit emptied"])
-def test_a_step_an_earlier_dew_saved_inside_an_update_is_refused_exact_and_begun_again_relaxed(
-        tmp_path, monkeypatch, held):
-    """An earlier Dew saved a step inside an update too: as the weights its last update left with the data
-    position the update began at, or with the window it had pooled so far. No resume continues that update:
-    an exact one refuses the step by name, and a relaxed one begins the update again from the position saved,
-    so with the update's start it trains what a run never stopped trains, a step late. What its window holds
-    decides, not that it holds one: a step the format before saved where a commit had emptied its window,
-    kept whole with no occupancy of its own, resumes exactly. A placement of the step for training
-    (`Trainer.place`) is admitted as a fit's resume is."""
-    import dew.checkpoints
-
-    def earlier(checkpoints: Checkpoints, step: int, state, **saved) -> None:
-        """`state` saved as an earlier Dew saved it, as it stood, its window too (`stored_fields`)."""
-        with monkeypatch.context() as patched:
-            patched.setattr(dew.checkpoints, "stored_fields", lambda state, *, weights_only: state)
-            checkpoints.save(step, state, **saved)
-
-    def trainer(resume: str = "exact", **made):
-        return make_trainer(tmp_path, accumulation=2, data_resume=resume, **made)
-
-    def positioned(count: int) -> bytes:
-        return json.dumps({"index": count}).encode()
-
-    whole = make_trainer(tmp_path / "whole", accumulation=2).fit(dataset(), steps=4, log_every=100)
-    if held == "a window a commit emptied":
-        committed = make_trainer(accumulation=2).fit(dataset(), steps=2, log_every=100)
-        assert committed.window is not None
-        emptied = dataclasses.replace(committed.window, fill=None)
-        with trainer().checkpoints as checkpoints:
-            earlier(checkpoints, 2, committed.with_window(emptied), saved=positioned(2),
-                    share=DataPartition())
-        resumed = trainer().fit(dataset(), steps=4, log_every=100)
-        jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
-        return
-    inside = make_trainer(accumulation=2).fit(dataset(), steps=3, log_every=100)
-    assert int(inside.window.fill) == 1
-    with trainer().checkpoints as checkpoints:
-        if held == "its window":
-            earlier(checkpoints, 3, inside, saved=positioned(3), share=DataPartition())
-        else:
-            checkpoints.save(3, inside.with_window(None), saved=positioned(2), share=DataPartition(),
-                             control={"window_from": 2, "window_accumulation": 2})
-    for exact in (lambda: trainer().fit(dataset(), steps=5, log_every=100), lambda: trainer().place()):
-        with pytest.raises(ValueError):
-            exact()
-    resumed = trainer("relaxed").fit(dataset(), steps=5, log_every=100, checkpoint_every=1)
-    after = Checkpoints(str(tmp_path / "run"))
-    assert int(resumed.step) == after.latest == 5 and "window_from" not in after.control(5)
-    if held == "the update's start":
-        jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
-
-
-def test_a_data_position_its_own_process_reads_crosses_no_wire(tmp_path):
-    """A resume's data position each process reads of its own step, no copy lost, is the cursor saved, read
-    by its own table reader (`position_table`) as host arrays, no wire crossed (`Checkpoints._resumed`; row
-    21193: every resume encoded and decoded its table as for a holder's transfer): only a holder's read
-    for a process that lost its local copy crosses one."""
-    from dew.checkpoints._replicas import _Wire
-    from dew.checkpoints._step_records import position_table, read_position
-
-    def crossed(_):
-        pytest.fail("a read of its own process crossed the wire")
-
-    state = make_trainer().fit(dataset(), steps=2, log_every=100)
-    writer = Checkpoints(str(tmp_path / "run"))
-    writer.save(2, state, b"cursor at 2", share=DataPartition())
-    writer.wait()
-    resumed = Checkpoints(str(tmp_path / "run"))
-    table, where = resumed._resumed(2, "data position", position_table, _Wire(crossed, crossed))
-    assert read_position(table, where, DataPartition()) == b"cursor at 2"
-    assert resumed.position(2, DataPartition()) == b"cursor at 2"

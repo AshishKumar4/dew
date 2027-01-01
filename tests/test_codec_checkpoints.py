@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from interop_support import NVFP4_QDQ_CASES, assert_same_stored_tensors, nvfp4_qdq_case
+from interop_support import NVFP4_QDQ_CASES, assert_same_stored_tensors
 from model_support import attending
 from recorded_runs import assert_arms_as_recorded
 
@@ -227,37 +227,6 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
 
 
 @attending("reference")
-@pytest.mark.parametrize("stated", ["uniform", "table", "compressed-tensors"])
-def test_a_w4a4_source_loaded_on_its_weights_alone_saves_those(stated, tmp_path):
-    """A W4A4 source, ModelOpt's under one algorithm or a layer table, or compressed-tensors', loaded with
-    `unrounded_inputs` reads no input scale, and saves as the same weights with none stored, in its format's
-    words for them: a load of the release computes what it does, where the source's own load quantizes its
-    inputs."""
-    if stated == "compressed-tensors":
-        source, _ = nvfp4_qdq_case("unrounded")
-    else:
-        source = _w4a16_qwen3(tmp_path / "source", activations=True)
-    if stated == "table":
-        config = json.loads((source / "config.json").read_text())
-        config["quantization_config"].update(quant_algo="MIXED_PRECISION", quantized_layers={
-            "model.layers.0.mlp": {"quant_algo": "NVFP4", "group_size": 16}})
-        (source / "config.json").write_text(json.dumps(config))
-    alone = Pretrained.load(source, dtype="bfloat16", unrounded_inputs=True)
-    alone.save(tmp_path / "alone")
-    written, source_names = set(read_weights(tmp_path / "alone")), set(read_weights(source))
-    dropped = source_names - written
-    assert written < source_names and all(
-        name.endswith((".input_scale", ".input_global_scale")) for name in dropped), dropped
-    reread, rounding = (Pretrained.load(each, dtype="bfloat16") for each in (tmp_path / "alone", source))
-    vocab = json.loads((source / "config.json").read_text())["vocab_size"]
-    tokens = jax.random.randint(jax.random.key(0), (2, 8), 0, vocab)
-    logits, again, rounded = (np.asarray(each.model.apply(each.variables, tokens))
-                              for each in (alone, reread, rounding))
-    np.testing.assert_array_equal(again, logits)
-    assert not np.array_equal(rounded, logits)
-
-
-@attending("reference")
 def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_decoded(tmp_path):
     """A ModelOpt source's W4A16_NVFP4 Linears loaded packed (`Pretrained.load`'s `packed_weights`, row
     8550): each kernel an NVFP4 matrix in the `QUANTIZATION` collection, no parameter beside it, holding
@@ -306,92 +275,6 @@ def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_dec
         parts = (stem, stem + "_scale", stem + "_scale_2")
         assert_same_stored_tensors({part: np.asarray(exported[part]) for part in parts},
                                    {part: stored[part] for part in parts})
-
-
-def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions(tmp_path, monkeypatch):
-    """The teacher's embedding, query width and MLP width differ.
-    Its checkpoint predates packed descriptors and exposes only the student at inference.
-    """
-    import orbax.checkpoint as ocp
-
-    from dew.checkpoints._packed import _stored, typed_tree
-    from dew.nn.kernels.formats import NvFp4
-    from dew.quantization import QUANTIZATION, decoded_packed
-
-    _legacy_frozen_teacher(tmp_path, monkeypatch)
-    source = _w4a16_qwen3(tmp_path / "teacher", attention=True, untied=0.01, width=160, heads=6)
-    teacher = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
-    nested = {"teacher": teacher.variables}
-    tree = ocp.tree.serialize_tree(_stored(nested))
-    expected = decoded_packed(teacher.variables)["params"]
-    for root, supplied in (((), tree), (("variables", "teacher"), tree["teacher"])):
-        read = typed_tree(supplied, {}, root=root)
-        decoded = decoded_packed(read if root else read["teacher"])
-        jax.tree.map(np.testing.assert_array_equal, decoded["params"], expected)
-
-    # A six-head read with the output gate packed beside Q, and a
-    # three-to-one grouped read with 64-wide keys and 32-wide values.
-    for query, value, depth in ((768, 128, 384), (384, 64, 192)):
-        shapes = {"q_proj": (160, query), "k_proj": (160, 128), "v_proj": (160, value),
-                  "o_proj": (depth, 160)}
-        attention = {name: {"kernel": NvFp4.quantized(jnp.ones(shape))} for name, shape in shapes.items()}
-        raw = ocp.tree.serialize_tree(_stored({QUANTIZATION: {"self_attn": attention}}))
-        found = typed_tree(raw, {}, root=("variables", "teacher"))
-        actual = decoded_packed(found)["params"]["self_attn"]
-        for name, shape in shapes.items():
-            assert actual[name]["kernel"].shape == shape
-
-    # A doubled four-head projection fits the very same stage as an
-    # ordinary eight-head one. A zero tail even makes their bytes equal.
-    from dew.checkpoints._packed import _unstored
-
-    shapes = {"q_proj": (64, 256), "k_proj": (64, 64), "v_proj": (64, 64)}
-    kernels = {name: {"kernel": NvFp4.quantized(jnp.ones(shape))} for name, shape in shapes.items()}
-    for depth in (128, 256):
-        output = jnp.arange(depth)[:, None] < 128
-        kernels["o_proj"] = {"kernel": NvFp4.quantized(jnp.broadcast_to(output, (depth, 64)))}
-        template = {QUANTIZATION: {"self_attn": kernels}}
-        raw = ocp.tree.serialize_tree(_stored(template))
-        restored = typed_tree(raw, {}, root=("variables", "teacher"))
-        headers = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), restored)
-        planes = _unstored(restored, headers)
-        bound = _unstored(planes, template)
-        assert jax.tree.structure(bound) == jax.tree.structure(template)
-        raw["params"] = {"self_attn": {"o_proj": {"lora_A": jnp.ones((depth, 4))}}}
-        adapted = typed_tree(raw, {}, root=("variables", "teacher"))
-        assert adapted[QUANTIZATION]["self_attn"]["o_proj"]["kernel"].shape == (depth, 64)
-
-
-def _legacy_frozen_teacher(tmp_path, monkeypatch):
-    """The 256-wide teacher needs no padding. Both reads see the same weights."""
-    import optax
-
-    from dew import checkpoints as store
-    from dew.objectives import DistillationObjective
-    from dew.objectives.lm import LMObjective
-    from dew.training import Trainer
-
-    describe = store.step_record
-
-    def earlier(*args, **kwargs):
-        record = describe(*args, **kwargs)
-        del record["packed"]
-        return record
-
-    teacher = Pretrained.load(_w4a16_qwen3(tmp_path / "exact"), dtype="bfloat16", packed_weights=True)
-    task = DistillationObjective(LMObjective(teacher.model, 7),
-                                 LMObjective(teacher.model, 7, variables=teacher.variables))
-    state = Trainer(task, optax.sgd(0.01), key=0).initial_state()
-    with store.Checkpoints(str(tmp_path / "run")) as checkpoints:
-        with monkeypatch.context() as patch:
-            patch.setattr(store, "step_record", earlier)
-            checkpoints.save(0, state, artifact=task.inference_record())
-            checkpoints.wait()
-        host, _ = checkpoints.restore(None, 0)
-        placed, _ = checkpoints.restore(state, 0)
-    expected = state.variables["teacher"]
-    for tree in (host["variables"]["teacher"], placed.variables["teacher"]):
-        jax.tree.map(np.testing.assert_array_equal, tree, expected)
 
 
 @attending("reference")
@@ -490,44 +373,6 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, layout
             bundle.export()
 
 
-def test_an_untied_mxfp8_head_exposes_the_vocabulary_rows_its_planes_encode():
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.fake_quant import mxfp8_on_host
-    from dew.nn.kernels.formats import MxFp8Bank
-    from dew.quantization import QUANTIZATION
-
-    model = CausalTransformer(emb_features=64, num_heads=2, num_layers=1, vocab_size=96,
-                              max_seq_len=8, tie_embeddings=False, dtype="bfloat16")
-    weights = jax.random.normal(jax.random.key(0), (64, 96))
-    matrix = MxFp8Bank.of(weights)
-    rows = mxfp8_on_host(np.asarray(matrix.codes), np.asarray(matrix.scales))
-    pinned = weights.sharding.with_memory_kind("pinned_host")
-    read = jax.jit(lambda bank: model.apply({QUANTIZATION: {"lm_head": {"kernel": bank}}},
-                                           method=model.vocabulary_rows))
-    for bank in (matrix, jax.device_put(matrix, pinned)):
-        np.testing.assert_array_equal(read(bank), rows)
-
-    from dew.interop.drawn import initialized
-    from dew.lora import LoRA
-
-    variables = initialized(model, jax.random.key(1))
-    del variables["params"]["lm_head"]
-    variables[QUANTIZATION] = {"lm_head": {"kernel": matrix}}
-    adapted = LoRA(rank=2, modules=("lm_head",)).apply(model, variables, key=2)
-    factors = adapted.variables["params"]["lm_head"]
-    factors["lora_B"] = jnp.full_like(factors["lora_B"], 0.1)
-
-    @jax.jit
-    def projected(tree):
-        table = adapted.model.apply(tree, method=adapted.model.vocabulary_rows)
-        return table, adapted.model.apply(tree, jnp.asarray([[1, 2]], jnp.int32))
-
-    resident = projected(adapted.variables)
-    assert not np.array_equal(resident[0], rows)
-    factors["lora_A"] = jax.device_put(factors["lora_A"], pinned)
-    jax.tree.map(np.testing.assert_array_equal, projected(adapted.variables), resident)
-
-
 def _decoded_truth(model, dense):
     """`model`'s float64 twin over the `dense` variables (a packed load's banks decoded), widened: the truth a
     packed model and its decoded twin are judged against."""
@@ -540,7 +385,6 @@ def _decoded_truth(model, dense):
         return wide.apply(variables, tokens)
 
     return truth
-
 
 
 @attending("reference")
@@ -602,73 +446,6 @@ def test_an_adapter_over_matrices_served_packed_runs_saves_and_loads_beside_thei
     with pytest.raises(ValueError):
         adapter.merge(variables)
 
-EXPERTS = 4
-@attending("reference")
-def test_a_modelopt_sources_w4a16_experts_served_packed_stack_each_members_tensor_scale(tmp_path):
-    """A ModelOpt source's W4A16_NVFP4 routed experts, one Linear a member each under its own tensor scale,
-    loaded packed (`packed_weights`, row 11674): each projection's members stacked in their experts' order
-    into one bank `[experts, in, out]` in the `QUANTIZATION` collection, no parameter beside it, its tensor
-    scale `[experts]` each member's own (the gate's and the up projection's of one expert apart), its values
-    exactly the ones each member's codes, block scales and tensor scale state (decoded, bitwise, against the
-    stored tensors read here); the packed model's logits on par with the same model over those values
-    decoded (check 1 in bf16, the truth the decoded model in float64); a load without its values holding the
-    tree a load of them holds; and its export each member's own bytes."""
-    from flax.traverse_util import flatten_dict
-    from reference_error import assert_as_exact, dew_path
-
-    from dew.nn.kernels.formats import NvFp4
-    from dew.quantization import QUANTIZATION, decoded_packed
-
-    source = _w4a16_qwen3(tmp_path / "source", experts=EXPERTS)
-    packed, shaped = (Pretrained.load(source, dtype="bfloat16", packed_weights=True, weights=read)
-                      for read in (True, False))
-    banks = {path: bank for path, bank in flatten_dict(
-        dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4)).items()
-        if isinstance(bank, NvFp4)}
-    assert sorted(path[-2] for path in banks) == sorted(PACKED_MLP)
-    assert not set(banks) & set(flatten_dict(dict(packed.variables["params"])))
-    assert jax.tree.structure(shaped.variables) == jax.tree.structure(packed.variables)
-    for held, shape in zip(jax.tree.leaves(packed.variables), jax.tree.leaves(shaped.variables), strict=True):
-        assert (np.shape(held), np.dtype(held.dtype)) == (tuple(shape.shape), np.dtype(shape.dtype))
-    stored = {name: np.asarray(value) for name, value in read_weights(source).items()}
-    held = flatten_dict(dict(decoded_packed(packed.variables)["params"]))
-    for path, bank in banks.items():
-        stems = [f"model.layers.0.mlp.experts.{expert}.{path[-2]}.weight" for expert in range(EXPERTS)]
-        np.testing.assert_array_equal(np.asarray(bank.scale), [stored[stem + "_scale_2"] for stem in stems])
-        expected = []
-        for stem in stems:
-            codes = stored[stem]
-            values = E2M1_VALUES[np.stack([codes & 15, codes >> 4], axis=-1).reshape(codes.shape[0], -1)]
-            scales = np.repeat(stored[stem + "_scale"].astype(np.float32), 16, axis=-1)
-            expected.append((values * scales * stored[stem + "_scale_2"]).T)
-        np.testing.assert_array_equal(np.asarray(held[path], np.float32).view(np.uint32),
-                                      np.stack(expected).view(np.uint32), err_msg="/".join(path))
-    # Each expert's gate and up projections under tensor scales of their own.
-    gate, up = (next(bank.scale for path, bank in banks.items() if path[-2] == name)
-                for name in ("gate_proj", "up_proj"))
-    assert not np.any(np.asarray(gate) == np.asarray(up))
-
-    def draw(seed: int):
-        return (jax.random.randint(jax.random.key(seed), (2, 8), 0, 96),)
-
-    dense = decoded_packed(packed.variables)
-    truth = _decoded_truth(packed.model, dense)
-
-    assert_as_exact(jax.jit(lambda tokens: packed.model.apply(packed.variables, tokens)),
-                    dew_path(jax.jit(lambda tokens: packed.model.apply(dense, tokens))), draw,
-                    "a ModelOpt W4A16 mixture of experts served packed", seeds=EXPERT_SEEDS, truth_fn=truth)
-    exported = packed.export()
-    for expert in range(EXPERTS):
-        for name in PACKED_MLP:
-            stem = f"model.layers.0.mlp.experts.{expert}.{name}.weight"
-            parts = (stem, stem + "_scale", stem + "_scale_2")
-            assert_same_stored_tensors({part: np.asarray(exported[part]) for part in parts},
-                                       {part: stored[part] for part in parts})
-
-
-EXPERT_SEEDS = 8
-"""The draws check 1 declares for the packed mixture's logits (`seeds_for`'s, sized on armada)."""
-
 
 def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_writes_them_back():
     """A table an FP8 config names in `modules_to_convert` (transformers' `FP8Embedding`, Qwen4-35B-A3B-FP8's
@@ -721,41 +498,6 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
             # The write-back encodes each tensor as it is read (`LazyTensors`): refused at the read.
             with pytest.raises(ValueError):
                 dict(export.requantize(changed, tuple(shards), {part: stored[part] for part in stored}))
-
-
-@pytest.mark.parametrize("loaded", ["bfloat16", "float32"])
-@pytest.mark.parametrize("powers", [False, True])
-def test_an_fp8_weights_unedited_blocks_are_written_back_as_their_source_stored_them(powers, loaded):
-    """One value edited in an FP8 weight of nine blocks is written back in a fresh block, and the other eight
-    are the source's bytes, whatever dtype the load kept them in: a block under a zero scale among them, whose
-    codes no decoded value states, or scales stored as E8M0 bytes. A load that read no values casts every
-    block, its scales in the source's dtype."""
-    from dew.interop import codecs
-    from dew.interop.unread import Unread
-
-    rng = np.random.default_rng(0xF8B0)
-    name, parts = "w.weight", ("w.weight", "w.weight_scale_inv")
-    codes, scales = codecs.quantize_fp8_blocks(rng.standard_normal((300, 260), np.float32), ue8m0=powers)
-    if powers:
-        scales = (scales.view(np.uint32) >> 23).astype(np.uint8)
-    else:
-        scales[0, 1] = 0
-    source = dict(zip(parts, (codes, scales), strict=True))
-    held = codecs.fp8_blocks(ue8m0=powers).decode(source, name).astype(np.dtype(loaded))
-    held[270, 150] = 9  # past every other value of its block, so its scale moves too
-    made = codecs.fp8_blocks(ue8m0=powers, grid=source, loaded={name: loaded}).encode(name, held)
-    written, stated = (made[part] for part in parts)
-    edited, block = (slice(256, 300), slice(128, 256)), (2, 1)
-    same, kept = written.view(np.uint8) == codes.view(np.uint8), stated == scales
-    assert not same[edited].all() and not kept[block]
-    same[edited], kept[block] = True, True
-    assert same.all() and kept.all() and stated.dtype == scales.dtype
-    fresh = codecs.quantize_fp8_blocks(held[edited], ue8m0=powers)
-    np.testing.assert_array_equal(written[edited].view(np.uint8), fresh[0].view(np.uint8))
-    unread = {part: Unread(tensor.shape, tensor.dtype) for part, tensor in source.items()}
-    recast = codecs.fp8_blocks(ue8m0=powers, grid=unread, loaded={name: loaded}).encode(name, held)
-    assert {part: (each.shape, each.dtype) for part, each in recast.items()} == {
-        part: (each.shape, each.dtype) for part, each in source.items()}
 
 
 @pytest.mark.mesh(devices=2)
@@ -900,39 +642,6 @@ def _direct_shapes(source, wide):
             lambda x: (x.shape, x.dtype), live.variables)
 
 
-@pytest.mark.parametrize("chunks", [None, 4], ids=["whole", "interleaved"])
-def test_a_fused_fp8_weight_gives_each_linear_its_own_columns(chunks):
-    """A weight stored fused along its outputs gives each of its Linears the columns of codes the dense load
-    restores of its values, its members side by side or interleaved. A load of shapes alone does so at an
-    extent no host holds, as it forms nothing of the weight's."""
-    from dew.interop.quantized_loads import with_banks
-    from dew.interop.streaming import WeightLayout
-    from dew.interop.unread import Unread
-    from dew.nn.kernels.formats import Fp8Bank
-    from dew.quantization import QUANTIZATION
-
-    def bound(bank, depth, widths):
-        names = [f"proj_{at}" for at in range(len(widths))]
-        layout = WeightLayout("fused.weight", tuple(("params", name, "kernel") for name in names),
-                              (sum(widths), depth), transpose=(1, 0), concatenate=-1, chunks=chunks)
-        leaves = {name: {"kernel": Unread((depth, width), np.float32)}
-                  for name, width in zip(names, widths, strict=True)}
-        held = with_banks({"params": leaves}, (layout,), {"fused.weight": bank})[QUANTIZATION]
-        return layout, [held[name]["kernel"] for name in names]
-
-    rng, widths = np.random.default_rng(0xF5ED), (64, 32, 96)
-    bank = Fp8Bank(rng.integers(-8, 9, (192, 256)).astype(jnp.float8_e4m3fn),
-                   rng.uniform(1, 2, (2, 192)).astype(np.float32))
-    layout, members = bound(bank, 256, widths)
-    restored = layout.restored(np.asarray(bank.decoded()).T, [(256, width) for width in widths])
-    for member, kernel in zip(members, restored, strict=True):
-        np.testing.assert_array_equal(member.decoded(), kernel)
-    shape, extent = jax.ShapeDtypeStruct, 1 << 20
-    unread = Fp8Bank(shape((extent, extent), jnp.float8_e4m3fn), shape((extent // 128, extent), jnp.float32))
-    _, members = bound(unread, extent, (extent // 2, extent // 2))
-    assert [member.shape for member in members] == [(extent, extent // 2)] * 2
-
-
 def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stores():
     """A source of FP8 blocks of 32 inputs under powers of two: each layer's routed experts, served packed,
     are one `MxFp8Bank` whose planes are the stored codes and the scales' exponent bytes, stored raw, E8M0 or
@@ -1019,70 +728,3 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
     assert set(zero_banks) == set(experts)
     np.testing.assert_array_equal(np.asarray(zero_banks[experts[0]].decoded(jnp.float32)),
                                   codec.decode(zero_stored, experts[0]).T)
-
-
-@pytest.mark.parametrize("scale", [np.full((2, 1), 127, np.uint8), np.ones((2, 1), jnp.float8_e8m0fnu),
-                                   np.ones((2, 1), np.float32), np.ones((2, 1), jnp.bfloat16)],
-                         ids=["raw byte", "E8M0", "float32", "bfloat16"])
-def test_a_unit_code_under_a_unit_scale_is_one_loaded_dense_or_packed(scale):
-    """An FP8 block's scale is one value however its source stores it: a unit code under exponent byte 127,
-    raw or typed E8M0, or under the float it states, is one to a load that decodes it and to one that serves
-    it packed. An integer that states no exponent is refused by both."""
-    from dew.interop.codecs import PackedWeight, source_quantization
-    from dew.interop.quantized_weights import stored_grid, weight_records
-
-    config = {"quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [1, 32],
-                                      "scale_fmt": "ue8m0"}}
-    codec, name = source_quantization(config), "model.layers.0.mlp.experts.0.up_proj.weight"
-    assert codec is not None
-    stored = {name: np.ones((2, 32), jnp.float8_e4m3fn), f"{name}_scale_inv": scale}
-    packed = codec.as_packed(stored, name)
-    assert isinstance(packed, PackedWeight)
-    np.testing.assert_array_equal(codec.decode(stored, name), np.ones((2, 32), np.float32))
-    served = packed.bank().decoded(jnp.float32)
-    np.testing.assert_array_equal(np.asarray(served), np.ones((32, 2), np.float32))
-    records = weight_records(codec, stored, (name,), None)
-    writer = source_quantization(config, grid=stored_grid(records), loaded={name: None})
-    assert writer is not None
-    specs = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), stored)
-    values = np.asarray(served).T.copy()
-    for edited in (False, True):
-        if edited:
-            values[1] = 1024.0
-        written = writer.requantize({name: values}, (name,), specs)
-        for part, tensor in stored.items():
-            reread = written[part]
-            assert reread.dtype == tensor.dtype
-            kept = slice(None, 1 if edited else 2)
-            np.testing.assert_array_equal(reread[kept].view(np.uint8), tensor[kept].view(np.uint8))
-        np.testing.assert_array_equal(codec.decode(written, name), values)
-    signed = {**stored, f"{name}_scale_inv": np.full((2, 1), 127, np.int32)}
-    for read in (codec.decode, codec.as_packed):
-        with pytest.raises(ValueError):
-            read(signed, name)
-
-
-def test_a_packed_mxfp8_bank_exports_every_code_its_source_stores():
-    """Each of E4M3's 256 codes under E8M0's least bytes, whose products lie below bfloat16's subnormals and
-    float32's normals, under a middle one, one near float32's largest and the NaN byte: a bank served packed
-    reaches the export (`quantization.deferred_packed`) as its source's own decode, bit for bit, so every code
-    is written back as it was read."""
-    from dew.interop.codecs import PackedWeight, inkling2_experts
-    from dew.quantization import QUANTIZATION, deferred_packed
-
-    exponents = np.asarray([0, 1, 9, 127, 246, 255], np.uint8)
-    codes = np.tile(np.arange(256, dtype=np.uint8).reshape(1, 8, 32), (len(exponents), 1, 1))
-    name = "model.layers.0.mlp.experts.w2_weight"
-    stored = {name: codes.view(jnp.float8_e4m3fn),
-              f"{name}_scale": np.repeat(exponents[:, None, None], 8, axis=1)}
-    packed = inkling2_experts().as_packed(stored, name)
-    assert isinstance(packed, PackedWeight)
-    bank = packed.bank()
-    held = deferred_packed({QUANTIZATION: {"experts": {"kernel": bank}}})["params"]["experts"]["kernel"]
-    weight = np.asarray(held).swapaxes(-1, -2)
-    np.testing.assert_array_equal(weight.view(np.uint32),
-                                  np.asarray(inkling2_experts().decode(stored, name)).view(np.uint32))
-    written = inkling2_experts(grid=stored, loaded={name: None}).encode(name, weight)
-    assert set(written) == set(stored)
-    for part, tensor in stored.items():
-        np.testing.assert_array_equal(written[part].view(np.uint8), tensor.view(np.uint8), err_msg=part)

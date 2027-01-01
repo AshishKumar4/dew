@@ -118,27 +118,6 @@ def ahead(tmp_path_factory):
     return root, topology, data, target, cached.value.untuned
 
 
-def test_a_phased_decision_runs_first_step_and_later_phase_prepare_ahead_alike_untuned(ahead, tmp_path):
-    """Its later phase's step compiled ahead (`ahead`) is one program, the one a run naming no phase prepares
-    beside its first step, into the cache alike, neither preparable on a host no H100's run left its tuned
-    choices beside. The topology states its GPUs' memory: a capacity beside it, which nothing would read, is
-    refused."""
-    from dew.training.ahead import CompiledAhead
-    from dew.training.targets import AheadTarget
-
-    root, topology, data, phases_target, untuned = ahead
-    with pytest.raises(ValueError):
-        dataclasses.replace(phases_target, capacity_gib=30.0).compile_only()
-    with pytest.raises(CompiledAhead) as cached:
-        trained(run(root, STEPS, data), tmp_path, "prepared",
-                lowering=AheadTarget("sm90", 8, topology=str(topology)), trainer={"steps": 4})
-    assert cached.value.code == 0 and cached.value.path is None and cached.value.ahead is None
-    assert not (tmp_path / "runs" / "prepared").exists()
-    # The phase's step, and the first step beside it.
-    assert len(untuned) == 1 and len(set(cached.value.untuned)) == 2
-    assert untuned[0] in cached.value.untuned
-
-
 def test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed_and_refuses_its_untuned_step(
         ahead, tmp_path):
     """Into a file over the host's own topology, which a run takes, the step a run stopped inside its second

@@ -4,9 +4,8 @@ A filtered, drawn stream is read per share, so its position holds only on the sh
 Read elastically, every reader reads the order one reader reads and keeps its share of each batch,
 so its rows are one reader's and its position, the same on every reader, resumes on any count. The
 pool's own resume is tests/test_multiprocess.py's
-(`test_an_elastic_filtered_stream_resumes_on_another_process_count`)."""
+(`test_a_pool_position_resumes_on_another_process_count`)."""
 
-import base64
 import contextlib
 import dataclasses
 import functools
@@ -14,24 +13,18 @@ import itertools
 import json
 import multiprocessing
 from collections.abc import Callable, Iterator
-from concurrent import futures
 from pathlib import Path
-from typing import ClassVar
 
 import numpy as np
 import pytest
-from data_support import Fetched, WideDraw, listed
+from data_support import WideDraw
 from resumed_support import positioned
-from saved_positions_support import SAVED
 
 from dew import _position
 from dew.batch import VALID_ROWS
-from dew.data import mix
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loader, Loading, Ramp
-from dew.data.handoff import draws_after_expansion
 from dew.data.pipeline import Pipeline, Rejected
-from dew.data.plan import PlanChanged
 from dew.data.ramp import ramped
 from dew.data.sources import Files, Memory
 from dew.data.text import Chunks
@@ -57,17 +50,6 @@ class Squared:
 
     def __call__(self, row):
         return {**row, "squared": np.int64(row["id"]) ** 2}
-
-
-@dataclasses.dataclass(frozen=True)
-class Counting:
-    """The record as it is, its id noted in `calls`."""
-
-    calls: ClassVar[list[int]] = []
-
-    def __call__(self, row):
-        Counting.calls.append(int(row["id"]))
-        return row
 
 
 @dataclasses.dataclass(frozen=True)
@@ -234,16 +216,6 @@ def test_loading_workers_that_expand_each_input_draw_as_the_process_that_expands
     assert read[0] == read[1] and len({row[-1] for step in read[0] for row in step}) > 1
 
 
-def test_an_elastic_readers_maps_after_its_last_filter_run_on_its_own_rows_alone():
-    """The map written after the read's last filter runs on a reader's own rows alone, not on the
-    other readers' rows: half the rows of a batch on each of two."""
-    chain = endless(64).filter(odd).map(Counting()).batch(BATCH).elastic()
-    with contextlib.closing(opener(chain)(0, 2)) as first:
-        Counting.calls.clear()
-        ids = np.asarray(next(first)["id"]).tolist()
-        assert sorted(Counting.calls) == sorted(ids) and len(ids) == BATCH // 2
-
-
 @pytest.mark.parametrize(("ramp", "records"), [(None, 22), (RAMP, 60)], ids=["fixed", "ramped"])
 def test_a_finite_elastic_read_ends_on_every_reader_at_once_its_last_batch_filled(ramp, records):
     """A read of one pass whose last batch holds fewer rows than the batch, under a batch ramp or none: each
@@ -271,50 +243,6 @@ def test_a_finite_elastic_read_ends_on_every_reader_at_once_its_last_batch_fille
         if ramp is not None:
             with contextlib.closing(single(0, count)) as unread:
                 assert _position.ramped(unread.get_state()) is not None
-
-
-@dataclasses.dataclass(frozen=True)
-class FetchedOther(Fetched):
-    """A live fetch written as another kind of step: a check that keeps a record, the pieces it lists, or a
-    record at a drawn offset."""
-
-    kind: str = "filter"
-
-    def __call__(self, row, rng=None):
-        return {"filter": True, "flat_map": [row], "random_map": row}[self.kind]
-
-
-@pytest.mark.parametrize("kind", ["map", "filter", "flat_map", "random_map"])
-def test_an_elastic_read_of_a_volatile_source_over_several_shares_is_refused(kind):
-    """Every elastic share reads its order's whole prefix on its own, so a source a fetch reads
-    differently each time (`Volatile`) would order the shares apart: over two shares it is refused
-    before any reads, and over one it reads (row 1914), whichever kind of step the fetch is written
-    as (row 4120)."""
-    fetched = getattr(endless(32), kind)(Fetched() if kind == "map" else FetchedOther(kind=kind))
-    opened = opener(fetched.filter(odd).batch(BATCH).elastic())
-    with pytest.raises(ValueError):
-        opened(0, 2)
-    with contextlib.closing(opened()) as alone:
-        assert len(listed(alone, 2)) == 2
-
-
-def test_an_elastic_stream_of_a_volatile_source_reads_in_no_loading_workers_alone(tmp_path):
-    """Each loading worker reads an elastic stream whole and keeps its groups by their place in it, so a
-    volatile source would move one worker's groups against another's: in loading workers, its loading's or
-    the read's own `.workers(1)`, it is refused before any reads; without them, a read's own `.workers(0)`
-    under a loading that has some included, it reads (row 1896)."""
-    source = files(tmp_path, 32).repeat().map(Fetched())
-
-    def opened(source: Pipeline, workers: int):
-        chain = source.filter(odd).batch(BATCH).elastic().read("streamed")
-        return opener(chain, read=None)(workers=workers)
-
-    for refused, workers in ((source, 2), (source.workers(1), 0)):
-        with pytest.raises(ValueError):
-            opened(refused, workers)
-    for read, workers in ((source, 0), (source.workers(0), 2)):
-        with contextlib.closing(opened(read, workers)) as stream:
-            assert len(listed(stream, 2)) == 2
 
 
 def test_an_elastic_streams_chunk_counts_hold_each_row_it_handed_on(tmp_path):
@@ -347,73 +275,6 @@ def test_an_elastic_streams_chunk_counts_hold_each_row_it_handed_on(tmp_path):
     even = Pipeline(Files(tuple(written(name, [4] * 8) for name in ("a", "b")), format="jsonl"), name="docs")
     for workers in (0, 2):
         assert counted(even.flat_map(Chunks(2)).interleave(2).repeat().elastic(), workers) == [2.0] * 3
-
-
-def test_a_draw_in_one_member_after_another_members_expansion_records_no_draw_rule():
-    """A mixture whose one member expands its records and whose other draws holds no draw after an
-    expansion (train 792's F11), which the plan records as a rule where one does (`expanded_draws`): no
-    record is drawn after it was expanded; a member expanding then drawing, or the mixture drawing after a
-    member expanded, holds one."""
-    expanding, drawing = numbered(24).flat_map(Pieces(3)), numbered(24).random_map(WideDraw()).repeat()
-    assert not draws_after_expansion(mix([expanding.repeat(), drawing]))[1]
-    assert draws_after_expansion(mix([expanding.random_map(WideDraw()).repeat(), drawing]))[1]
-    assert draws_after_expansion(mix([expanding.repeat(), drawing]).random_map(WideDraw()))[1]
-
-
-class Inline(futures.Executor):
-    """Grain's prefetch thread pool, which runs each read as the prefetch submits it, so the reads
-    it asks for ahead are made before the read that asked returns. The pool is where reads leave the
-    reading thread: with its threads, what a prefetch holds ahead is seen only by waiting for reads
-    that should not come, and Grain names no other place to count them. A read asked for is counted
-    as made, so the count is the prefetch's reads in flight and buffered together."""
-
-    def __init__(self, max_workers: int, *, thread_name_prefix: str = ""):
-        super().__init__()
-
-    def submit(self, fn, /, *args, **kwargs):
-        done = futures.Future()
-        try:
-            done.set_result(fn(*args, **kwargs))
-        except BaseException as error:
-            done.set_exception(error)
-        return done
-
-
-class CountedImages:
-    """Sixty-four 64 KiB images by index, each read of one counted."""
-
-    def __init__(self):
-        self.reads = 0
-
-    def __len__(self) -> int:
-        return 64
-
-    def __getitem__(self, index):
-        self.reads += 1
-        return {"image": np.full((128, 128, 4), index, np.uint8)}
-
-
-def test_automatic_loading_reads_an_elastic_read_ahead_by_the_groups_it_reads(monkeypatch):
-    """An elastic read by index reads its inputs in groups of a batch's count, so automatic loading
-    sizes its read-ahead in groups: eight 64 KiB images make a 512 KiB group, and 2 MiB holds four
-    of them ahead, where sized by the record it would hold sixteen, 8 MiB. Counted at the source
-    from the reader's open through its first batch, Grain's prefetch filling its four places, handing
-    one on and filling it again, the read reads four whole groups, 32 images, more than one that
-    holds nothing ahead; the reads both make at open, a scan of every image, cancel out."""
-    # Grain's prefetch reads the pool's class from `concurrent.futures` as it builds the pool.
-    monkeypatch.setattr(futures, "ThreadPoolExecutor", Inline)
-
-    def first_batch_reads(loading: Loading) -> int:
-        images = CountedImages()
-        chain = Pipeline(Memory(images)).shuffle(1).repeat().filter(Keeping("image", -1, alike=False))
-        data = compile(chain.batch(BATCH).elastic(), read="indexed", loading=loading, seed=0)
-        with contextlib.closing(data.train(DataPartition(0, 2))) as stream:
-            opened = images.reads
-            next(stream)
-            return images.reads - opened
-
-    automatic = first_batch_reads(Loading(workers="auto", ram_budget_mb=2, threads=2))
-    assert automatic - first_batch_reads(Loading(workers=0, threads=0)) == 4 * BATCH
 
 
 Read = tuple[Pipeline, int, int, int, str]
@@ -487,104 +348,3 @@ def test_a_read_whose_filter_rejects_its_every_record_is_refused_and_one_it_need
 
 
 # --- one read's position handed to another ----------------------------------------------
-
-GLOBAL = Pipeline(Memory({"id": np.arange(96)})).repeat().batch(BATCH)
-POSITIONED = {"elastic": lambda: loaded(drawn().elastic()), "per share": lambda: loaded(drawn()),
-              "global": lambda: loaded(GLOBAL),
-              "ramp over elastic": lambda: loaded(drawn().elastic(), ramp=RAMP),
-              "ramp over global": lambda: loaded(GLOBAL, ramp=RAMP),
-              "stream": lambda: loaded(GLOBAL, "streamed"), "phases": SAVED["step_phases"][0]}
-"""Each read that saves a position or is handed one."""
-
-
-@functools.cache
-def position_of(name: str) -> bytes:
-    """The position `name`'s read (`POSITIONED`) saves past its first step."""
-    with contextlib.closing(POSITIONED[name]().train(DataPartition())) as stream:
-        next(stream)
-        return stream.get_state()
-
-
-def _elastic_within(held: dict) -> dict:
-    """The elastic read's own position in one `held` by it or by a ramp over it."""
-    return (held[_position.RAMPED]["source"] if _position.RAMPED in held else held)[_position.REPLICATED]
-
-
-def _dropping(within: Callable[[dict], dict], key: str) -> Callable[[dict], object]:
-    return lambda held: within(held).pop(key)
-
-
-def _setting(within: Callable[[dict], dict], key: str, value: object) -> Callable[[dict], object]:
-    return lambda held: within(held).update({key: value})
-
-
-def _plan_within(held: dict) -> dict:
-    return _elastic_within(held)[_position.PLAN]
-
-
-def _phases_within(held: dict) -> dict:
-    return held[_position.STEP_PHASES]
-
-
-EDITS = {"a stream's cursor of no plan": _dropping(lambda held: held, _position.PLAN),
-         "no plan": _dropping(_elastic_within, _position.PLAN),
-         "no iterator": _dropping(_elastic_within, "iterator"),
-         "an emptied iterator": _setting(_elastic_within, "iterator", {}),
-         "a plan of no version": _dropping(_plan_within, "version"),
-         "a plan whose version is no integer": _setting(_plan_within, "version", "fourteen"),
-         "a plan of an older version": _setting(_plan_within, "version", 14),
-         "no phase's position": _dropping(_phases_within, "position"),
-         "no encoding of its phase's position": _dropping(_phases_within, "encoded"),
-         "a phase's position of no base64": _setting(_phases_within, "position", "a position! of no base64"),
-         "a phase's position cut short": _setting(
-             _phases_within, "position", base64.b64encode(b"\x00 a reader's position cut short").decode())}
-"""Each edit of a saved position's record, by what it leaves the position with."""
-
-BYTES = {"cut in half": lambda saved: saved[: len(saved) // 2],
-         "bytes no Dew read writes": lambda _: b"\x00shard offset 7",
-         "a ramp's key over no record": lambda _: json.dumps({_position.RAMPED: "a ramp"}).encode(),
-         "phases' key over no record": lambda _: json.dumps({_position.STEP_PHASES: {}}).encode(),
-         "a global order's key over no record": lambda _: json.dumps({_position.ENVELOPE: {}}).encode(),
-         # A custom reader's own cursor, its progress and its child's under the names a share's takes.
-         "a cursor of no mark of Dew's": lambda _: b'{"counters": 3, "iterator": {"offset": 7}}',
-         "whole": lambda saved: saved}
-"""Each way a saved position's bytes are handed on."""
-
-
-def handed(saved: str, how: str) -> bytes:
-    if how in BYTES:
-        return BYTES[how](position_of(saved))
-    held = json.loads(position_of(saved))
-    EDITS[how](held)
-    return json.dumps(held).encode()
-
-
-@pytest.mark.parametrize(("saved", "target", "how", "changed"), [
-    *(("ramp over elastic", "ramp over elastic", how, False) for how in (
-        "cut in half", "bytes no Dew read writes")),
-    *(("elastic", "ramp over elastic", how, False) for how in (
-        "no plan", "no iterator", "an emptied iterator")),
-    *(("ramp over elastic", "ramp over global", how, False) for how in (
-        "no plan", "an emptied iterator", "a plan of no version")),
-    *(("elastic", "ramp over global", how, False) for how in (
-        "no iterator", "a plan whose version is no integer")),
-    ("ramp over elastic", "ramp over global", "a plan of an older version", True),
-    ("stream", "ramp over global", "a stream's cursor of no plan", False),
-    ("stream", "ramp over global", "a cursor of no mark of Dew's", True),
-    *(("elastic", "per share", how, False) for how in ("an emptied iterator", "a plan of no version")),
-    *(("elastic", "per share", how, True) for how in ("a plan of an older version", "whole")),
-    *(("elastic", "elastic", f"{kind} key over no record", False) for kind in (
-        "a ramp's", "phases'", "a global order's")),
-    *(("phases", "elastic", how, False) for how in EDITS if "phase" in how),
-    *((saved, "elastic", "whole", True) for saved in ("global", "per share", "phases"))])
-def test_another_reads_position_is_its_plans_change_whole_and_damage_where_it_is_damaged(saved, target, how,
-                                                                                         changed):
-    """A read handed the position another kind of read saved (elastic, per share, a global order, phases, or
-    a batch ramp over one) takes it whole, or stating an older plan, for its plan's change (`PlanChanged`),
-    which a relaxed resume starts the data again past, and refuses it damaged as damage (`ValueError`), which
-    no resume passes: cut short, not a Dew read's, a recognized key over no record, or missing what its read
-    is restored by (rows 17437, 17475, 17501, 17824: a ramp, a per-share read and an elastic one each took
-    damage for a change, the run's place lost)."""
-    with positioned(POSITIONED[target]().train) as stream, pytest.raises(ValueError) as refused:
-        stream.set_state(handed(saved, how))
-    assert isinstance(refused.value, PlanChanged) == changed

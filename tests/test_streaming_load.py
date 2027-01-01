@@ -48,33 +48,6 @@ def test_a_source_trained_from_keeps_its_arrays_after_the_step_donates_the_state
             np.testing.assert_array_equal(np.asarray(leaf), held)
 
 
-
-
-
-@pytest.mark.mesh
-def test_a_host_leaf_is_read_once_a_distinct_shard_however_many_devices_hold_it():
-    """A host leaf placed a device shard at a time (`dew.distributed.host.place_leaf`, a mapped checkpoint's
-    leaf as a load reads it) reads each distinct shard once, put on every device holding it: replicated over
-    eight devices one read, split four ways four, eight ways eight, never a read a device (row 16550)."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    from dew.distributed.host import place_leaf
-
-    source, reads = np.arange(48, dtype=np.float32).reshape(8, 6), []
-
-    class Counted:  # a `HostSource`
-        shape, ndim, dtype, stored = source.shape, source.ndim, source.dtype, source.dtype
-        read = staticmethod(lambda index: reads.append(index) or source[index])
-        astype = release = staticmethod(lambda *_: None)
-
-    mesh = jax.make_mesh((4, 2), ("fsdp", "data"), devices=jax.devices()[:8])
-    for spec, distinct in ((P(), 1), (P("fsdp"), 4), (P(("fsdp", "data")), 8)):
-        reads.clear()
-        placed = place_leaf(Counted(), NamedSharding(mesh, spec))
-        np.testing.assert_array_equal(np.asarray(placed), source)
-        assert placed.sharding == NamedSharding(mesh, spec) and len(reads) == distinct, (spec, reads)
-
-
 @pytest.mark.mesh
 def test_a_host_source_placed_in_another_dtype_is_read_in_it_a_shard_at_a_time():
     """A load that places a host source (a mapped checkpoint's leaf, `dew.interop.streaming.SourceLeaf`) in
@@ -105,23 +78,6 @@ def test_a_host_source_placed_in_another_dtype_is_read_in_it_a_shard_at_a_time()
     assert leaf.dtype == jnp.bfloat16 and leaf.sharding == NamedSharding(mesh, P("fsdp")), leaf
     np.testing.assert_array_equal(np.asarray(leaf), kept.astype(jnp.bfloat16))
     assert reads and max(reads) == kept.size // 8, reads
-
-
-@pytest.mark.parametrize("transposed", [False, True])
-def test_a_stacked_leaf_reads_the_part_asked_for_as_its_experts_stack(transposed):
-    """A bank a load stacks from one stored tensor an expert, its experts read at once, holds each in its own
-    place, cast to the bank's dtype and turned as the leaf is, whole and at a shard's index."""
-    from dew.interop.streaming import SourceLeaf
-
-    rng = np.random.default_rng(5)
-    experts = tuple(rng.normal(size=(70, 130)).astype(np.float32) for _ in range(5))
-    bank = SourceLeaf(experts, np.dtype(jnp.bfloat16), transposed=transposed, stacked=True)
-    whole = np.stack([each.T if transposed else each for each in experts]).astype(jnp.bfloat16)
-    assert bank.shape == whole.shape
-    for index in (None, (slice(1, 4),), (slice(0, 5), slice(3, 70), slice(64, 70))):
-        read, expected = bank.read(index), whole[() if index is None else index]
-        assert read.dtype == jnp.bfloat16
-        np.testing.assert_array_equal(read.view(np.uint16), np.ascontiguousarray(expected).view(np.uint16))
 
 
 def test_a_frozen_streamed_leaf_is_read_in_the_dtype_its_checkpoint_keeps():

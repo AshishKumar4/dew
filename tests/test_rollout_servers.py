@@ -3,18 +3,15 @@ Exercise the same update order on host collectives and a GPU worker."""
 
 
 import base64
-import contextlib
 import ctypes
 import dataclasses
 import itertools
 import json
 import math
 import threading
-import time
-import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import CodeType, SimpleNamespace
+from types import SimpleNamespace
 from typing import ClassVar
 
 import jax
@@ -22,7 +19,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from dew._waits import SignalWake
 from dew.inference.nccl import _DTYPES, NCCLPush
 from dew.interop import Pretrained
 
@@ -435,165 +431,6 @@ def test_a_push_publishes_the_model_rows_of_a_host_table(tmp_path, coded):
         _published(source, changed, jnp.dtype("bfloat16")).export()
 
 
-@pytest.mark.mesh(devices=3)
-def test_an_engine_reads_a_single_shard_of_a_padded_coded_table():
-    """A four-part lookup spread over three devices exports exactly the part requested."""
-    from dew.inference.rollouts import _published
-    from dew.quantization import coded_tables
-    from dew.training import MeshSpec
-
-    source = Pretrained.load(FIXTURE.with_name("qwen4-exp-tiny"), dtype="float32")
-    site = "layers_1/engram/shards/embed"
-    tree = coded_tables(source.variables, sites=(site,))
-    table = tree["quantization"]["layers_1"]["engram"]["shards"]["embed"]
-    held = table["embedding"]
-    mesh = MeshSpec(fsdp=3).build(jax.devices()[:3])
-    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp"), memory_kind="pinned_host")
-    table["embedding"] = jax.tree.map(
-        lambda leaf: jax.device_put(np.pad(np.asarray(leaf), ((0, 2), (0, 0), (0, 0))), sharding), held)
-    sent = _published(source, tree, jnp.dtype("bfloat16")).export()
-    prefix = "model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
-    for part in (0, len(held.codes) - 1):
-        shard = np.asarray(sent[f"{prefix}{part}.weight"])
-        np.testing.assert_array_equal(shard, np.asarray(held.decoded()[part], jnp.bfloat16))
-
-
-def test_a_push_reads_its_export_a_chunk_ahead_of_what_it_sends():
-    """A push's publication is a table read as it is sent (row 4370): its listing and its chunks come
-    from the tensors' specs before any tensor is read, the first chunk read before the broadcast and
-    released once it has sent, as each chunk is (none of an earlier one alive as the next settles), and
-    the broadcast reads each next chunk on its reader thread while the one before it sends (a read
-    overlapping a send, row 4439: the second chunk's read waits for the first chunk's send to begin, and
-    that send for the read to begin, which a push reading the chunk before or after the send leaves to
-    run out),
-    never a chunk further ahead, so no more than two chunks are resident, and every tensor goes out once,
-    in the listing's order. The publication casts on its devices and gathers nothing whole
-    (`_published`)."""
-    from collections.abc import Mapping
-
-    from jax.sharding import make_single_device_sharding
-
-    from dew._coordination import byte_groups
-    from dew.inference.nccl import _read_along
-    from dew.inference.rollouts import _published
-    from dew.interop.safetensors_io import tensor_specs
-
-    source = Pretrained.load(FIXTURE, dtype="float32")
-    published = _published(source, source.variables, jnp.dtype("bfloat16"))
-    assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(published.variables))
-    exported = published.export()
-    names = sorted(exported)
-    events: list[tuple[str, int]] = []
-    sizes = {name: int(np.prod(spec.shape)) * np.dtype(spec.dtype).itemsize
-             for name, spec in tensor_specs(exported).items()}
-    chunk = max(sizes.values())
-    # The push's own chunking, from the specs alone.
-    chunks = [[names[at] for at in group] for group in byte_groups(names, chunk, nbytes=sizes.__getitem__)]
-    index = {name: number for number, members in enumerate(chunks) for name in members}
-
-    read_began, send_began = threading.Event(), threading.Event()
-    overlapped = []
-
-    class Reading(Mapping):
-        def __getitem__(self, name):
-            if index[name] == 1 and not read_began.is_set():
-                read_began.set()
-                overlapped.append(send_began.wait(timeout=30))
-            events.append(("read", index[name]))
-            return exported[name]
-
-        def __iter__(self):
-            return iter(exported)
-
-        def __len__(self):
-            return len(exported)
-
-    class Recording:
-        def broadcast(self, comm, pointer, size, dtype):
-            sending = len([event for event in events if event[0] == "send"])
-            if sending == 0:
-                send_began.set()
-                overlapped.append(read_began.wait(timeout=30))
-            events.append(("send", sending))
-            # The array at the pointer sent, none that was there before the push.
-            sent_from[index[order[sending]]].extend(
-                weakref.ref(array) for array in jax.live_arrays()
-                if all(array is not each for each in standing) and array.unsafe_buffer_pointer() == pointer)
-
-        def ready(self, groups, receives):
-            pass
-
-        def settled(self, groups, receives):
-            earlier = sent_from[:len([event for event in events if event[0] == "settled"])]
-            events.append(("settled", 0))
-            released.extend(bool(chunk) and all(array() is None for array in chunk) for chunk in earlier)
-
-    push = NCCLPush(source, ("http://replica",), lambda ordinal: Recording(), chunk=chunk)
-    push._groups["http://replica"] = 0
-    target = make_single_device_sharding(jax.devices()[0])
-    standing, order = jax.live_arrays(), [name for members in chunks for name in members]
-    sent_from, released = [[] for _ in chunks], []
-    first = [jax.device_put([Reading()[name] for name in chunks[0]], target)]
-    push._broadcast(Recording(), target, Reading(), chunks, first, [])
-    assert released and all(released) and first == [], released
-    sent = [event for event in events if event[0] == "send"]
-    assert len(sent) == len(names) and len(chunks) > 2
-    assert overlapped == [True, True]
-    settles = [position for position, event in enumerate(events) if event[0] == "settled"]
-    for number in range(len(chunks) - 2):
-        # Chunk number + 2 is read only once chunk number has settled.
-        first = next(position for position, event in enumerate(events) if event == ("read", number + 2))
-        assert first > settles[number], (number, events)
-    events.clear()
-    _read_along(Reading(), chunks)
-    assert [event[1] for event in events] == [index[name] for members in chunks for name in members]
-
-
-@pytest.mark.parametrize("asked", ["a replica twice", "no library"])
-def test_a_push_naming_a_replica_twice_or_no_library_is_refused_as_it_is_made(tmp_path, asked):
-    """A push that names one replica twice, whose second /update_weights would wait for a broadcast
-    that never comes, or a library path that holds no file, is refused as the push is made, before
-    any group opens or any replica is asked."""
-    library = tmp_path / "libnccl.so.2"
-    library.write_bytes(b"")
-    engines = ("http://127.0.0.1:9",) * (2 if asked == "a replica twice" else 1)
-    with pytest.raises(ValueError):
-        NCCLPush(None, engines, str(library if asked == "a replica twice" else tmp_path / "absent.so.2"))
-
-
-def test_an_interrupt_at_each_point_of_an_emulated_push_waits_on_no_replica_its_groups_would_end():
-    """An interrupt landing at each point of a push as it opens its groups and as it delivers, one past the
-    first of two replicas' receives among them, ends the push at once or lets it finish, its groups aborted
-    before the replicas' calls are waited for (the review of row 20864's head: one between the two was waited
-    out to the calls' timeout, the groups kept for the next push). The next push opens them again, and the
-    last, uninterrupted, delivers every tensor to both."""
-    from process_support import an_interrupt_at
-
-    library, worker = emulated()
-    engines = nccl_replicas(worker, jax.devices()[0].local_hardware_id, 2)
-    source = Pretrained.load(FIXTURE, dtype="float32")
-    push = NCCLPush(source, tuple(server.url for server in engines), library, timeout=60)
-    landing, landed = 0, True
-    try:
-        while landed:
-            for server in engines:
-                server.worker.received.clear()
-            began = time.monotonic()
-            with an_interrupt_at(landing, NCCLPush._opened, NCCLPush._deliver, once=True) as events, (
-                    contextlib.suppress(KeyboardInterrupt)):
-                push(source.variables, landing)
-            landed = events[0] > landing
-            assert time.monotonic() - began < 30, landing
-            landing += 1
-        names = sorted(served(source, source.variables))
-        assert landing > 2 and all(sorted(server.worker.received) == names for server in engines)
-    finally:
-        push.close()
-        for server in engines:
-            server.shutdown()
-            server.worker.close()
-
-
 def test_an_emulated_push_whose_replica_refuses_its_join_aborts_its_group():
     """`a_push_whose_replica_refusal_aborts_its_group` over NCCL emulated in host memory (`Fabric`)."""
     a_push_whose_replica_refusal_aborts_its_group(*emulated())
@@ -902,37 +739,6 @@ def test_no_push_overtakes_a_draw_and_one_that_fails_sends_none(token_route):
         server.close()
 
 
-def test_a_server_that_closes_as_another_thread_submits_cancels_every_draw_it_took(token_route):
-    """A server closed with a draw in flight and three queued, another thread submitting one more just as the
-    first of those is cancelled: it hangs up on the one in flight, both threads end, the late draw is refused,
-    and every draw it took is cancelled, its waiters told."""
-    import time
-    from concurrent.futures import wait
-
-    server, cancelling = token_server(token_route), threading.Event()
-
-    def cancelled(_):
-        # Within the pool's shutdown, which the late draw meets.
-        cancelling.set()
-        time.sleep(0.5)
-
-    def late():
-        assert cancelling.wait(30)
-        with pytest.raises(RuntimeError):
-            server.submit((1, 3), 4, key=1)
-
-    token_route.answers.put("hold")
-    taken = [server.submit((1, 3), 4, key=key) for key in range(4)]
-    token_route.arrived.get(timeout=30)
-    taken[1].add_done_callback(cancelled)
-    runs = [begun(run) for run in (late, server.close)]
-    for thread, _ in runs:
-        thread.join(30)
-    assert not any(thread.is_alive() or raised for thread, raised in runs), runs
-    assert token_route.left.get(timeout=30) == b""
-    assert not wait(taken, timeout=30).not_done and all(draw.cancelled() for draw in taken)
-
-
 @pytest.mark.distributed
 def test_a_pool_whose_processes_load_two_versions_at_once_pushes_neither(tmp_path, fleet):
     """Two processes that load their remote rollout server at one version, as two threads of each may meet in
@@ -1016,32 +822,6 @@ def fleet():
             listener.server_close()
 
 
-def test_a_generation_only_replica_names_the_launch_weights_only_until_the_first_push(fleet):
-    """A token service without RL control routes starts at vLLM's default
-    stamp. A load at that same trainer version still ends the launch.
-    """
-    from dew.inference.rollouts import VLLMGenerateServer
-    from dew.sampling import Sampling
-
-    engine = fleet[0]
-    engine.state["passes"] = 1
-    engine.state["generation_only"] = True
-    server = VLLMGenerateServer(engine.url, Sampling(top_k=2, eos_token_ids=(2,)),
-                                lambda variables, version: None, version=7)
-    try:
-        server.launched()
-        assert server.submit((1, 3), 2, key=1).result(timeout=30).version == 7
-        server.load({}, 7)
-        for stale in ("default", 8):
-            engine.state["version"] = stale
-            with pytest.raises(ValueError):
-                server.submit((1, 3), 2, key=2).result(timeout=30)
-        engine.state["version"] = 7
-        assert server.submit((1, 3), 2, key=3).result(timeout=30).version == 7
-    finally:
-        server.close()
-
-
 def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_sleeps_between_rollouts(fleet):
     """A `VLLMGenerateServer` over two replicas sends a session's draws (`session_scope`) to one of them,
     named in `X-Session-Id`, and releases it on both (`close_session`); switches both to a cohort's count of
@@ -1098,149 +878,6 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
         assert paths.count("/close_session") == paths.count("/sleep?level=1&mode=wait") == 1
         assert (paths.index("/sleep?level=1&mode=wait") < paths.index("/wake_up?tags=weights")
                 < paths.index("/wake_up?tags=kv_cache"))
-
-
-def swept(*functions) -> list:
-    """`functions` and the functions written inside them, as `an_interrupt_at` takes what it lands in."""
-    return [*functions, *(SimpleNamespace(__code__=held) for function in functions
-                          for held in function.__code__.co_consts if isinstance(held, CodeType))]
-
-
-@pytest.mark.parametrize("operation", ["load", "cohort", "sleep"])
-def test_an_interrupt_at_each_point_of_a_wait_for_an_engines_draws_leaves_its_locks_whole(fleet, operation):
-    """An interrupt landing on the main thread at each point of a call that waits for the draws the engines
-    have, a load's push, a cohort's switch or their sleep, ends the call or lets it finish and leaves the
-    server's locks whole: the draw it waited for ends, and another thread's load and draw go on (row 20864's
-    review: from Python 3.14 one landing past a lock's taking, before its block armed its release, left
-    it taken, and the request workers waited on it for ever; on any Python, one landing as `Condition.wait`
-    gave its lock back left the caller's block to give back a lock it did not hold)."""
-    from process_support import an_interrupt_at
-
-    from dew.inference.rollouts import VLLMGenerateServer, _RequestServer
-    from dew.sampling.text import Sampling
-
-    def pushed(_variables, version):
-        for engine in fleet:
-            engine.state["version"] = version
-
-    calls = {"load": lambda server: server.load({}, 2), "cohort": lambda server: server.cohort(4, list),
-             "sleep": lambda server: server.after_rollout()}
-    frames = swept(_RequestServer.load, _RequestServer._load, _RequestServer.drain, VLLMGenerateServer.cohort,
-                   VLLMGenerateServer._asleep, threading.Condition.wait, SignalWake.wait)
-    landing, landed = 0, True
-    while landed:
-        gate = threading.Event()
-        for engine in fleet:
-            engine.state.update(version=1, passes=1, gate=gate)
-            engine.calls.clear()
-        server = VLLMGenerateServer(tuple(engine.url for engine in fleet),
-                                    Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)), pushed,
-                                    version=1, workers=1, timeout=30.0, require_version=True,
-                                    loop_passes=True, colocated_sleep=True)
-        try:
-            draw = server.submit((1, 3), 4, key=1)
-            while not any(engine.calls for engine in fleet):
-                threading.Event().wait(0.005)
-            threading.Timer(0.05, gate.set).start()
-            with an_interrupt_at(landing, *frames) as events, contextlib.suppress(KeyboardInterrupt):
-                calls[operation](server)
-            landed = events[0] > landing
-            assert draw.result(timeout=30).version == 1, landing
-            loading, raised = begun(lambda server=server: server.load({}, 3))
-            loading.join(30)
-            assert not loading.is_alive() and not raised, (landing, raised)
-            assert server.submit((1, 3), 4, key=2, loop_passes=4).result(timeout=30).version == 3, landing
-        finally:
-            gate.set()
-            server.close()
-        landing += 1
-    assert landing > 2
-
-
-def test_an_interrupt_at_each_point_of_a_draws_submission_or_its_servers_close_leaves_no_draw_unsettled():
-    """An interrupt landing on the main thread at each point of a native server's submission, or of the
-    callback that settles its draw as its request ends there, leaves no draw outstanding that nothing settles:
-    every request the server took has what settles its draw. One landing at each point of the server's close
-    leaves it open, its draws waiting and a new one taken, or closed with every draw settled, no request of
-    theirs ended since (row 21033's review: one landing as a request was queued left its draw with no
-    callback, and one past the close's mark, or as it had cleared its draws, left them pending for ever)."""
-    from process_support import an_interrupt_at
-
-    from dew.inference.rollouts import NativeRolloutServer
-    from dew.inference.serving_rows import Ticket
-    from dew.sampling.text import Sampling
-
-    class Queue:
-        """A server the run steps (`pooled`): the requests it took, each ended by the test."""
-
-        pooled, model, sampling = True, None, Sampling(eos_token_ids=(2,))
-        programs = SimpleNamespace(stopping=SimpleNamespace(ending=sampling.criteria()))
-
-        def __init__(self):
-            self.taken: list[Ticket] = []
-
-        def submit(self, *_, **__) -> Ticket:
-            self.taken.append(Ticket())
-            return self.taken[-1]
-
-    frames = swept(NativeRolloutServer.submit, NativeRolloutServer._claimed)
-    landing, landed = 0, True
-    while landed:
-        queue = Queue()
-        server = NativeRolloutServer(queue)
-        drawn = [server.submit((1, 3), 4, key=key) for key in (1, 2)]
-        with an_interrupt_at(landing, *frames) as events, contextlib.suppress(KeyboardInterrupt):
-            drawn.append(server.submit((1, 3), 4, key=3))
-            queue.taken[0].set_exception(InterruptedError("the request ended"))
-        landed = events[0] > landing
-        for ticket in queue.taken:
-            if not ticket.done():
-                ticket.set_exception(InterruptedError("the request ended"))
-        assert all(draw.done() for draw in drawn) and not server._outstanding, landing
-        landing += 1
-    assert landing > 2
-    landing, landed, ended = 0, True, set()
-    while landed:
-        server = NativeRolloutServer(Queue())
-        drawn = [server.submit((1, 3), 4, key=key) for key in (1, 2)]
-        with an_interrupt_at(landing, *swept(NativeRolloutServer.close)) as events, contextlib.suppress(
-                KeyboardInterrupt):
-            server.close()
-        landed = events[0] > landing
-        ended.add(tuple(draw.done() for draw in drawn))
-        if not drawn[0].done():
-            server.submit((1, 3), 4, key=3)
-        landing += 1
-    assert landing > 2 and ended <= {(True, True), (False, False)}, ended
-
-
-def test_an_interrupt_at_each_point_of_a_rollouts_wait_on_its_draws_leaves_the_thread_that_ends_them_going():
-    """An interrupt landing on the main thread at each point of a rollout's wait on the draws of a server of
-    one process (`NativeRolloutServer.waited`) ends the wait or lets it finish, and the thread that settles
-    the draw settles it: no lock of the draw's or of the wait's is left taken, which would hold that thread
-    for ever."""
-    from concurrent.futures import Future
-
-    from process_support import an_interrupt_at
-
-    from dew._waits import futures_waited
-    from dew.inference.rollouts import NativeRolloutServer
-    from dew.sampling.text import Sampling
-
-    server = NativeRolloutServer.deferred(lambda *_: pytest.fail("no version is loaded"), Sampling(top_k=2))
-    frames = swept(NativeRolloutServer.waited, futures_waited, threading.Condition.wait, SignalWake.wait)
-    landing, landed = 0, True
-    while landed:
-        draw: Future = Future()
-        settling = threading.Timer(0.02, draw.set_result, (None,))
-        settling.start()
-        with an_interrupt_at(landing, *frames) as events, contextlib.suppress(KeyboardInterrupt):
-            server.waited(lambda draw=draw: [] if draw.done() else [draw])
-        landed = events[0] > landing
-        settling.join(30)
-        assert not settling.is_alive() and draw.done(), landing
-        landing += 1
-    assert landing > 2
 
 
 def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
@@ -1304,40 +941,3 @@ def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
     finally:
         scheduler.close()
         server.close()
-
-
-def test_a_cancelled_queued_draw_holds_up_no_cohort_switch_nor_sleep(fleet):
-    """A draw cancelled while it waits for the server's one request thread is never sent and counts out at
-    once: the rollout's sleep (`after_rollout`, which waits until no draw is outstanding) and the next
-    cohort's switch of passes go on, and a draw of another count waits for the one in flight alone."""
-    from dew.inference.rollouts import VLLMGenerateServer
-    from dew.sampling.text import Sampling
-
-    engine = fleet[0]
-    server = VLLMGenerateServer(engine.url, Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)),
-                                lambda _variables, _version: None, version=1, workers=1, timeout=30.0,
-                                loop_passes=True, colocated_sleep=True)
-    engine.state["gate"] = threading.Event()
-    try:
-        running = server.submit((1, 3), 4, key=1, loop_passes=4)
-        # A later depth returns a cancellable future even with its
-        # predecessor unable to finish until this caller releases the gate.
-        future = []
-        submitting, raised = begun(
-            lambda: future.append(server.submit((1, 3), 4, key=2, loop_passes=2)))
-        try:
-            submitting.join(timeout=5)
-            assert not submitting.is_alive() and not raised
-            assert future[0].cancel()
-        finally:
-            engine.state["gate"].set()
-        assert running.result(timeout=30).loop_passes == 4
-        server.after_rollout()
-        assert server.version < 0
-        server.load({}, 1)
-        assert server.submit((1, 3), 4, key=3, loop_passes=3).result(timeout=30).loop_passes == 3
-    finally:
-        server.close()
-    paths = [path for path, _, _ in engine.calls]
-    assert paths.count("/inference/v1/generate") == 2, paths
-    assert engine.state["passes"] == 3

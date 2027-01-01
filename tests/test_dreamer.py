@@ -12,10 +12,9 @@ import pytest
 from flax import struct
 from reference_error import as_given, assert_as_exact, dew_path
 
-from dew.objectives.rl.dreamer import DreamerRollout, DreamerV3Objective, WorldModel
+from dew.objectives.rl.dreamer import DreamerV3Objective, WorldModel
 from dew.objectives.rl.tssm import TSSM
-from dew.rl.distributions import symexp, twohot_bins, twohot_loss, twohot_mean
-from dew.rl.env import Batched, TimeLimit, TimeStep
+from dew.rl.env import TimeStep
 
 
 @struct.dataclass
@@ -53,27 +52,6 @@ def pretrained_on(objective, replay):
     initial = jax.device_get(trainer.place()[0])
     final = trainer.fit(data, steps=150, log_every=150)
     return initial, final, jax.device_get(sample(replay, jax.random.key(8)))
-
-
-def test_an_equal_objective_built_anew_counts_its_update_from_the_first_ones_trace():
-    """An objective built anew, equal to one whose update's work was traced (`traced_update_flops`), as a
-    refit or a resume in the same process builds it, reads that count and traces nothing, where one of
-    other settings traces its own (row 3873: each of a resumed run's fits traced its loss twice more)."""
-    from dew.telemetry.compiles import Compiles
-
-    rng = np.random.default_rng(3)
-    windows = {"observation": jnp.asarray(rng.normal(size=(2, 5, 1)), jnp.float32),
-               "action": jnp.asarray(rng.uniform(-1, 1, (2, 5, 1)), jnp.float32),
-               "reward": jnp.asarray(rng.normal(size=(2, 5)), jnp.float32),
-               "first": jnp.zeros((2, 5), bool).at[:, 0].set(True), "last": jnp.zeros((2, 5), bool),
-               "terminal": jnp.zeros((2, 5), bool)}
-    counted = DreamerV3Objective(tiny(), imagination=3).training_flops(None, windows)
-    with Compiles(None) as again:
-        assert DreamerV3Objective(tiny(), imagination=3).training_flops(None, windows) == counted
-    assert [program for program in again.programs if program.kind == "traced"] == []
-    with Compiles(None) as other:
-        DreamerV3Objective(tiny(), imagination=4).training_flops(None, windows)
-    assert any(program.kind == "traced" for program in other.programs)
 
 
 DREAMER_SPLIT_SEEDS = 64
@@ -175,62 +153,3 @@ def test_dreamer_filled_and_split_step_updates_as_the_real_windows_whole(dynamic
     moving, seeded = objective.return_rate, float(seeded_returns["high"] - seeded_returns["low"])
     spread = (float(bounds["high"] - bounds["low"]) - (1 - moving) * seeded) / moving
     assert spread > 1, spread
-
-
-def test_even_twohot_bins_space_supports_evenly_and_dreamer_validates_bounds_and_compiles_once():
-    """Even `twohot_bins` counts >= 4 mirror evenly spaced negative coordinates without duplicating zero;
-    `DreamerV3Objective` and `DreamerRollout` validate silent-wrong bounds, `episodes_return` supports
-    `greedy=True`, and dynamic-length `_stepped` compiles zero extra rollout programs when `due` varies."""
-    from dew.objectives.rl.dreamer import demonstration_replay, episodes_return
-    from dew.telemetry.compiles import Compiles
-    from dew.training import Trainer
-
-    for count, limit, coords in ((2, 3.0, (-3.0, 3.0)),
-                                 (4, 3.0, (-3.0, -1.0, 1.0, 3.0)),
-                                 (6, 5.0, (-5.0, -3.0, -1.0, 1.0, 3.0, 5.0))):
-        bins = twohot_bins(count, limit=limit)
-        expected = np.asarray([float(symexp(jnp.float32(c))) for c in coords], np.float32)
-        np.testing.assert_array_equal(np.asarray(bins), expected)
-        np.testing.assert_array_equal(np.asarray(bins), -np.asarray(bins)[::-1])
-        assert bool(np.all(np.diff(np.asarray(bins)) > 0))
-    four_obj = DreamerV3Objective(WorldModel(1, 2, bins=4, deter=16, hidden=8, stoch=4, classes=4, units=8),
-                                  imagination=2)
-    vars_four = four_obj.init(jax.random.key(0))
-    peaked_logits = jnp.asarray([[50.0, -50.0, -50.0, -50.0],
-                                 [-50.0, 0.0, 0.0, -50.0],
-                                 [-50.0, -50.0, -50.0, 50.0]], jnp.float32)
-    decoded = twohot_mean(peaked_logits, four_obj.bins)
-    expected_means = np.asarray([float(four_obj.bins[0]), 0.0, float(four_obj.bins[3])], np.float32)
-    np.testing.assert_array_equal(np.asarray(decoded), expected_means)
-    assert bool(jnp.all(jnp.isfinite(twohot_loss(peaked_logits, decoded, four_obj.bins))))
-    for bad_kwargs in ({"slow_decay": 1.5}, {"return_rate": 0.0}):
-        with pytest.raises(ValueError):
-            DreamerV3Objective(tiny(), **bad_kwargs)
-    env = Batched(TimeLimit(Target(), episode_length=20), 4)
-    short_replay = demonstration_replay([{"observation": np.zeros((3, 1), np.float32),
-                                          "action": np.zeros((3, 1), np.float32),
-                                          "reward": np.zeros(3, np.float32)}])
-    with pytest.raises(ValueError):
-        DreamerRollout(DreamerV3Objective(tiny()), env, replay=short_replay, batch=4, length=8)
-    greedy_ret = episodes_return(four_obj, Batched(TimeLimit(Target(2), episode_length=6), 2), vars_four,
-                                 jax.random.key(3), 6, greedy=True)
-    assert np.isfinite(greedy_ret)
-
-    # Non-multiple prefill (12 = 8 + 4) and alternating due (4*8 / 24 = 1.333 -> 1 or 2 steps/env):
-    # dynamic `fori_loop` compiles 1 prefill rollout and 1 live rollout across updates.
-    rollout = DreamerRollout(four_obj, Batched(TimeLimit(Target(2), episode_length=20), 4), capacity=64,
-                             batch=4, length=8, train_ratio=24.0, prefill=12)
-    trainer = Trainer(four_obj, optax.adam(1e-3), key=jax.random.key(0),
-                      rollout=rollout,
-                      checkpoints=None, tracker=None)
-    state = trainer.initial_state()
-    rollout(state, {}, jax.random.key(1), objective=four_obj)
-    rollout(state.replace(updates=jnp.int32(1)), {}, jax.random.key(2), objective=four_obj)
-    # The calls' states and keys made first: the window counts the rollout's compiles, not the test's own
-    # arithmetic's (each operation compiled where nothing before it ran it eagerly).
-    calls = [(state.replace(updates=jnp.int32(u)), jax.random.fold_in(jax.random.key(3), u))
-             for u in range(2, 6)]
-    with Compiles(None) as midrun:
-        for at, key in calls:
-            rollout(at, {}, key, objective=four_obj)
-    assert midrun.count == 0

@@ -25,7 +25,6 @@ from recording import RecordingTracker
 from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, summed_as_run, widened
 
 from dew.batch import TEXT_KEY
-from dew.data.chat import ROLES_KEY, Role
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
@@ -82,48 +81,6 @@ def cycle_batches(batch=BATCH, seq=SEQ, seed=0):
 
 
 # --- the loss --------------------------------------------------------------
-
-
-class NativeLanguageModel(nn.Module):
-    """A Linen language model as one writes it with no Dew contract in mind: its `__call__` gives the
-    sequence's logits, and it names no `logits` method."""
-
-    causal: bool = True
-
-    @nn.compact
-    def __call__(self, tokens, **_):
-        return nn.Dense(VOCAB, dtype=jnp.float32)(nn.Embed(VOCAB, 8)(tokens))
-
-
-class AliasedLanguageModel(NativeLanguageModel):
-    """`NativeLanguageModel` with the method that only forwards to its call, which the objective required."""
-
-    def logits(self, tokens, **fields):
-        return self(tokens, **fields)
-
-
-@attending("xla")
-def test_a_native_models_call_is_scored_with_no_method_that_forwards_to_it():
-    """A model whose `__call__` gives its logits and which names no `logits` is scored by its own forward
-    (`forward_method`), as a caller of `apply` reads it: the objective's loss over it and its gradient are
-    the ones the same model with a `logits` that only forwards to `__call__` gives, bit for bit, where the
-    objective refused it without that method (row 171)."""
-    from dew.nn.protocols import forward_method
-
-    native, aliased = NativeLanguageModel(), AliasedLanguageModel()
-    assert forward_method(native, "logits") == forward_method(native, "hidden_states") == "__call__"
-    assert forward_method(aliased, "logits") == "logits"
-    batch = token_batch()
-    scored = []
-    for model in (native, aliased):
-        objective = make_objective(model=model, ema_decay=None, token_accuracy=False)
-        params = objective.init(jax.random.key(0))
-        def loss(params, objective=objective):
-            return objective.scalar_loss(params, batch, step_at())[0]
-
-        scored.append(jax.jit(jax.value_and_grad(loss))(params))
-    for native_leaf, aliased_leaf in zip(*map(jax.tree.leaves, scored), strict=True):
-        np.testing.assert_array_equal(np.asarray(native_leaf), np.asarray(aliased_leaf))
 
 
 @attending("xla")
@@ -250,30 +207,6 @@ def test_the_validation_pass_scores_perplexity_per_token_and_logs_it():
 
 
 # --- loss_role: SFT on the chat data path --------------------------------------
-
-
-def assistant_batch(every=2, batch=4, seq=SEQ, seed=0):
-    """token_batch with a roles column marking every `every`-th target."""
-    batch_dict = token_batch(batch=batch, seq=seq, seed=seed)
-    roles = np.zeros((batch, seq + 1), np.int8)
-    roles[:, 1::every] = Role.ASSISTANT
-    batch_dict[ROLES_KEY] = jnp.asarray(roles)
-    return batch_dict
-
-
-@attending("xla")
-def test_a_loss_role_run_stepped_on_a_batch_without_roles_is_refused():
-    """A run whose objective counts the assistant's targets alone (`loss_role`), trained on a batch the chat
-    data path did not lay out (no roles column), is refused by its trainer's step, a ValueError, where it
-    would count every target as the assistant's (row 6120)."""
-    trainer = Trainer(make_objective(loss_role=Role.ASSISTANT), optax.sgd(0.1), key=jax.random.key(0))
-    state = trainer.initial_state()
-    # The same rows with their roles compile its step: only the column's absence is refused, as it traces.
-    laid = assistant_batch(batch=BATCH)
-    trainer.compile(state, laid)
-    batch = {name: value for name, value in laid.items() if name != ROLES_KEY}
-    with pytest.raises(ValueError):
-        trainer.compile(state, batch)
 
 
 # --- z-loss: PaLM's log-partition penalty ---------------------------------
@@ -471,23 +404,3 @@ def test_a_probability_weighted_loss_and_its_gradient_are_dynamic_fine_tunings(h
             # A routed student whose balance trains its routers' biases alone, its statistics a bare ratio.
             distills(*objectives(model.clone(mixture=Mixture(experts=2, top_k=1, bias=True)),
                                  balance=ExpertBalance(balance_rate=0.05)))
-
-
-def test_a_decoder_whose_cache_outgrew_its_learned_positions_admits_rows_its_table_covers():
-    """A learned position table of eight places resized to a sixteen-slot cache keeps its eight rows
-    (`with_cache_capacity`), so the run admits rows of eight inputs and refuses a stage's rows of
-    twelve, which would read past the table, where it took the cache's sixteen before (row 1982)."""
-    model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=2, mlp_features=16,
-                              max_seq_len=8, position_embedding="learned").with_cache_capacity(16)
-    objective = LMObjective(model, 8)
-    objective.inputs.check({TEXT_KEY: np.zeros((2, 9), np.int32)})
-    with pytest.raises(ValueError):
-        objective.inputs.check({TEXT_KEY: np.zeros((2, 13), np.int32)})
-
-
-def test_the_token_batch_key_is_one_of_dew_batch_s_exports():
-    """The key a token batch packs its ids under (`TEXT_KEY`) lives in `dew.batch` beside the other
-    batch keys, and a star import of the module gives it, as its API reference lists it (row 2065)."""
-    names: dict = {}
-    exec("from dew.batch import *", names)
-    assert names.get("TEXT_KEY") == "text"

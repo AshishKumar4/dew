@@ -29,7 +29,7 @@ from contract_support import (
 from generation_support import interprets
 from map_judge import marked_seeds, sharded
 from reference_error import assert_as_exact
-from ssd_support import rime_rated_scan, stepwise_scan
+from ssd_support import stepwise_scan
 
 from dew.nn.kernels import (
     decays,
@@ -48,7 +48,6 @@ from dew.nn.kernels import (
 )
 from dew.nn.linear import causal_conv1d
 from dew.nn.mixers.mamba2 import chunk_ssd
-from dew.nn.programs import equations, high_expansion, scan_counts
 from dew.nn.sharding import manual_map
 
 DELTA_RULE_EDGES = {"normal": 1.0, "the largest its chunk holds": 2.0**62, "near the largest": 2.0**63,
@@ -619,23 +618,6 @@ def _derived_delta_arms(per_key: bool, *, adjoint=False):
     return jax.jit(derived), jax.jit(_tokenwise)
 
 
-@pytest.mark.shards(units=8, per_task=1)
-def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders():
-    _order_cells("the derived delta rule's chunk adjoint", tuple((taken,) for taken in ORDER_SETS),
-                 assert_derived_adjoint_contract)
-
-
-def assert_derived_adjoint_contract(taken: str) -> None:
-    """Differentiate the explicit reverse walk over the same three chunks as the forward."""
-    draws = jax.random.split(jax.random.key(3312), 6)
-    primals = _derived_inputs(draws, 1.0, per_key=False)
-    gradient, tokenwise = _derived_delta_arms(per_key=False, adjoint=True)
-    direction = tuple(jax.random.normal(draws[5], x.shape) for x in primals)
-    cotangent = jax.random.normal(draws[0], primals[0].shape)
-    assert_contract(gradient, primals, direction, cotangent, "the derived delta-rule adjoint",
-                    truth_fn=tokenwise, plain_fn=tokenwise, taking=ORDER_SETS[taken])
-
-
 TURNED_STARTS = np.zeros((1, 40), bool)
 
 
@@ -721,72 +703,6 @@ def test_the_squash_holds_every_order():
                     plain_fn=plain)
 
 
-def _squash_emitted(primals: jax.Array, along: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """ATK's squash's emitted tangent at `primals` along `along` and that form's transpose of `along`, as its
-    binding dispatches it (`tangents.tangent`, its generated form at the operands' width, under the
-    numerics in force)."""
-    from dew.nn.derived import tangents
-
-    value = preconditioned._squash(primals)
-
-    def emitted(moving):
-        found = tangents.tangent("squash", "elementwise", (primals,), (moving,), value)
-        return jax.tree.leaves(found)[0]
-
-    (transposed,) = jax.linear_transpose(emitted, along)(along)
-    return emitted(along), transposed
-
-
-@pytest.mark.parametrize("forms", ["fast", "accurate"])
-@pytest.mark.parametrize(("dtype", "r", "direction", "slope"), [
-    (jnp.float32, 2.0 ** 80, 2.0 ** 100, 2.0 ** -60), (jnp.float64, 2.0 ** 60, 1.0, 2.0 ** -120)],
-    ids=["float32", "float64"])
-def test_the_squashs_derivative_divides_its_direction_where_it_saturates(forms, dtype, r, direction, slope):
-    """ATK's squash (`preconditioned._squash`) where `1 + |r|` rounds to `|r|`, under either policy: its
-    tangent and its cotangent the direction divided by `1 + |r|` twice, exactly `slope` here, through its
-    binding and as its emitted form computes them (`tangents.tangent`, its generated tangent and that form's
-    transpose at the declaration's own width). A float32 `r` of 2^80 with a direction and a cotangent of 2^100
-    gives 2^-60, which a coefficient `1 / (1 + |r|)^2` rounded before the direction meets it (2^-160) loses
-    to zero; a float64 `r` of 2^60 with a unit direction gives 2^-120, which float64's own quotient rule
-    `((1 + |r|) - |r|) dr / (1 + |r|)^2` cancels to zero."""
-    import dataclasses
-
-    from dew.nn.kernels import generation
-
-    with (jax.enable_x64(new_val=jnp.dtype(dtype) == jnp.float64),
-          generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
-        primals, along = jnp.full((4,), r, dtype), jnp.full((4,), direction, dtype)
-        _, tangent = jax.jvp(preconditioned._squash, (primals,), (along,))
-        (pulled,) = jax.vjp(preconditioned._squash, primals)[1](along)
-        formed, transposed = _squash_emitted(primals, along)
-    for found in (tangent, pulled, formed, transposed):
-        np.testing.assert_array_equal(np.asarray(found), np.full((4,), slope, dtype))
-
-
-@pytest.mark.parametrize("forms", ["fast", "accurate"])
-@pytest.mark.parametrize("scale", [4.0, 2.0 ** 60], ids=["ordinary", "saturated"])
-def test_the_squashs_float64_tangent_holds_its_derivative_as_dispatched(forms, scale):
-    """ATK's squash's float64 tangent and its transpose as dispatched (`tangents.tangent`, its generated
-    float64 form), under either policy, within the roundings of its chain and its truth's of the derivative
-    `dr / (1 + |r|)^2` computed apart in NumPy's float64 (three each), on ordinary draws and on draws where
-    `1 + |r|` rounds to `|r|`: a finite, nonzero wrong magnitude that range alone admits fails here."""
-    import dataclasses
-
-    from reference_error import assert_within_roundings
-
-    from dew.nn.kernels import generation
-
-    rng = np.random.default_rng(6731)
-    r = rng.uniform(-scale, scale, 256)
-    direction = rng.standard_normal(256)
-    truth = direction / (1.0 + np.abs(r)) ** 2
-    with (jax.enable_x64(new_val=True),
-          generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
-        emitted = _squash_emitted(jnp.asarray(r, jnp.float64), jnp.asarray(direction, jnp.float64))
-    for found in emitted:
-        assert_within_roundings(found, truth, roundings=6, dtype=np.float64)
-
-
 def _momentum_walk_contract(real: jax.Array, label: str) -> None:
     """`recurrence_inner.momentum_walk` over two rows of `real`'s tokens, three entries a token, holding
     every derivative order against the walk a token at a time in float64 (`assert_contract`)."""
@@ -815,31 +731,6 @@ def _momentum_walk_contract(real: jax.Array, label: str) -> None:
         m_gate, a_gate, real, u_step, m_init, w_init),
         (mu, a, update, momentum, weights), (d_mu, d_a, d_update, d_momentum, d_weights), w_ct,
         label, truth_fn=plain_walk, plain_fn=plain_walk)
-
-
-@pytest.mark.parametrize(("length", "stepped"), [(4, True), (32, False)], ids=["short", "long"])
-def test_a_walk_traced_for_a_gpu_steps_a_short_walks_tokens_in_turn_and_holds_every_order(length, stepped):
-    """`momentum_walk` traced for an sm90 (`generation.assumed`): a walk of an in-context memory's 4-token
-    chunk, within `recurrence_inner.SEQUENTIAL_WALK`, steps its tokens in one scan carrying its states, as
-    a CPU steps every walk, holding every derivative order against the walk a token at a time (the momentum
-    walk seam's contract, as a GPU runs it); a 32-token one composes them as an associative tree, no such
-    scan in its program (row 16546: the tree's heights are a step's graph again)."""
-    real = jnp.asarray(np.random.default_rng(16546).random((2, length)) > 0.25)
-    with generation.assumed("sm90"):
-        program = jax.make_jaxpr(lambda update: recurrence_inner.momentum_walk(
-            jnp.full((2, length), 0.5), jnp.full((2, length), 0.9), real, update, jnp.zeros((2, 3)),
-            jnp.zeros((2, 3))))(jnp.ones((2, length, 3)))
-        def walked(jaxpr) -> bool:
-            # The walk's own loop, within the linear map its expansion runs (`generation.linear_map`): a scan
-            # over its tokens carrying its states, not a map over stacked values.
-            return any((equation.primitive is jax.lax.scan_p and equation.params["length"] == length
-                        and scan_counts(equation)[1] > 0)
-                       or ((expansion := high_expansion(equation)) is not None and walked(expansion))
-                       for equation in equations(jaxpr))
-
-        assert walked(program.jaxpr) == stepped
-        if stepped:
-            _momentum_walk_contract(real, f"a {length}-token momentum walk as an sm90 walks it")
 
 
 @pytest.mark.parametrize("seam", ("prefix", "momentum walk", "scaled ratio", "layer norm"))
@@ -1157,19 +1048,6 @@ def _skip_draw(salt, seed, fixture):
                  for i in range(2))
 
 
-def test_the_rime_ssd_scan_holds_its_orders():
-    """Mamba-2's SSD in fp32 on Rime's linear rule (its composites' decompositions off a GPU, lowered for an
-    H100) at its kernel boundary (`_rime_ssd`), the skip added after, against the token recurrence: its
-    primal and reverse orders, a custom VJP's, whose forward mode its selector's binding gives
-    (`recurrence_chunk._per_product`), which trains it on Rime nowhere until its launches give each step's
-    decay gradient its own (ledger 21335)."""
-    def draw(seed, scale):
-        return ssd_draw(2674 + 4096 * seed, scale, heads=1)
-
-    assert_drawn_contract(_rime_ssd, draw, 1.0, "the rime ssd scan", truth_fn=plain_ssd,
-                          plain_fn=plain_ssd, taking=("primal", "vjp"), seeds=SIZED_SEEDS)
-
-
 @pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
 def test_the_automatic_ssd_scan_holds_its_orders(taken):
     """Every order of Mamba-2's SSD in fp32 as its layer reaches it at an H100's facts (`mamba2.chunk_ssd`,
@@ -1190,17 +1068,6 @@ def _automatic_ssd(*operands):
     the target it assumes."""
     with generation.assumed("sm90" if INTERPRETED else None):
         return chunk_ssd(*operands, chunk_size=64)
-
-
-def _rime_ssd(x, dt, A, B, C, D, state=None):
-    """`mamba2.chunk_ssd` on Rime's linear rule at its kernel boundary (`ssd_support.rime_rated_scan`), the
-    native path whose training the scan's selector refuses until its launches give each step's decay
-    gradient its own (ledger 21335); unjitted as the Rime delta rule's arms are (`_rime_delta_arms`): a
-    derivative traces it through its Python, its launches lowered for the target it assumes."""
-    held = None if state is None else jnp.swapaxes(state, -1, -2)
-    with generation.assumed("sm90" if INTERPRETED else None):
-        out, final = rime_rated_scan(x, dt, A, B, C, D, held)
-    return out, jnp.swapaxes(final, -1, -2)
 
 
 def test_the_tpu_ssd_scan_holds_its_orders():

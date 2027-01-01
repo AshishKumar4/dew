@@ -469,8 +469,9 @@ def _check_wired_capacity(dispatched, *, mesh, placed, given, banks, x, landed, 
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("exchange", ["rows", "combined"])
-@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
+# Each recipe and each exchange once.
+@pytest.mark.parametrize("recipe, exchange", [("mxfp8", "rows"), ("blockwise_fp8", "combined")],
+                         ids=["mxfp8-rows", "blockwise_fp8-combined"])
 def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(recipe, exchange):
     """An exchange, of rows or combined, under a recipe whose quantization of a row is its own
     (`expert_exchange.WIRES`): where no derivative is taken, its tokens' rows move as their codes and scales

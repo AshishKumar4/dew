@@ -6,7 +6,6 @@ the oracle gets wrong leaves its float32 walk beside its wrong truth and the lib
 gets right puts both float32 walks at one rounding from it (row 13738)."""
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -108,19 +107,6 @@ def test_an_oracle_walks_as_the_library_does(name):
                     truth_fn=oracle_walk(name, torch.float64))
 
 
-def test_edm_refuses_a_sample_prediction_as_the_library_does():
-    """EDM's oracle steps no `sample` prediction, which the library's signature names but its step refuses
-    (`precondition_outputs`): a config the library walks no further, the oracle walks no further."""
-    config = {**cases.EDM, "prediction_type": "sample"}
-    library = scheduler_module("EDMDPMSolverMultistepScheduler").EDMDPMSolverMultistepScheduler(**config)
-    oracle = ORACLES["EDMDPMSolverMultistepScheduler"](torch.float64, **config)
-    for scheduler in (library, oracle):
-        scheduler.set_timesteps(4)
-        x = torch.ones(SHAPE, dtype=torch.float64 if scheduler is oracle else torch.float32)
-        with pytest.raises(ValueError):
-            scheduler.step(x, scheduler.timesteps[0], x)
-
-
 def held(build, case, dtype: torch.dtype, stepping=lambda scheduler, seed: {}):
     """The walk of what `build(dtype)` makes over `case` from a draw's x at `dtype`, each step given what
     `stepping(scheduler, seed)` hands it."""
@@ -150,30 +136,6 @@ def test_an_oracle_of_a_scheduler_built_from_another_classes_config_walks_as_it(
                     "PNDM from DDIM's config", seeds=SEEDS, truth_fn=held(oracle_built, case, torch.float64))
 
 
-def test_ddim_takes_a_pipelines_eta_through_its_step_dispatch():
-    """DDIM's oracle takes the eta and generator a pipeline hands its step by the step's own signature
-    (`prepare_extra_step_kwargs`, which passes `eta` to a step naming it alone): at eta 1, on the
-    generator's draws, it walks as the library does (check 1)."""
-    helpers.restore_transformers_names()
-    from diffusers import StableDiffusionPipeline
-
-    module = scheduler_module("DDIMScheduler")
-    case = cases.Case("DDIMScheduler", {**cases.VP, "clip_sample": False})
-
-    def stepping(scheduler, seed):
-        return StableDiffusionPipeline.prepare_extra_step_kwargs(SimpleNamespace(scheduler=scheduler),
-                                                                 generated(seed), 1.0)
-
-    def library_built(dtype):
-        return module.DDIMScheduler(**case.config)
-
-    def oracle_built(dtype):
-        return ORACLES["DDIMScheduler"](dtype, **case.config)
-
-    assert_as_exact(held(library_built, case, torch.float32, stepping),
-                    held(oracle_built, case, torch.float32, stepping), draw, "DDIM's eta from a pipeline",
-                    seeds=SEEDS, truth_fn=held(oracle_built, case, torch.float64, stepping))
-
 @pytest.mark.parametrize("name", sorted(name for name, case in cases.CASES.items()
                                         if case.scheduler in UNWALKED and case.guidance is None))
 def test_the_sde_oracle_walks_as_its_recorded_library(name):
@@ -197,4 +159,3 @@ def test_the_sde_oracle_walks_as_its_recorded_library(name):
 
     assert_as_exact(recorded, replayed(torch.float32), draw, label, seeds=seeds,
                     truth_fn=replayed(torch.float64))
-

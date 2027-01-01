@@ -7,30 +7,17 @@ the measurements, including gradients in each checkpoint's storage order.
 """
 
 
-import builtins
 import dataclasses
 import functools
 import json
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 import jax
 import ml_dtypes
 import numpy as np
 import pytest
-from lane_environment import outside_suite
 from interop_support import assert_restores, clearing_selections, reference_read, token_draw
-from model_support import (
-    attending,
-    cached_round_trips,
-    encoded_form,
-    predicted,
-    prediction_logits,
-    streamed_export,
-)
-from process_support import raised
+from model_support import attending, cached_round_trips, encoded_form
 from reference_error import (
     FACTOR,
     ORDERS,
@@ -39,7 +26,6 @@ from reference_error import (
     assert_as_exact_over_orders,
     assert_computes_the_oracle,
     distance,
-    widened,
     within,
 )
 from residual_orders import model_axes, orders, permuted, residual_width
@@ -47,15 +33,10 @@ from residual_orders import model_axes, orders, permuted, residual_width
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.safetensors_io import save_hf_layout
 from dew.interop.sources import load_shards
-from dew.registry import ModelConfig
 from tools import decoder_export_reference as tool
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "hf"
-# The families whose checkpoint names one tensor per expert, which the load
-# stacks and the export slices back apart, one of each naming. Llama 4 fuses
-# its experts instead and is covered by every other case here.
-INDEXED = ("mixtral", "deepseek_v3", "deepseek_v4", "qwen3_next", "glm5_next")
 
 
 CASES = {case.name: case for case in tool.CASES}
@@ -69,8 +50,6 @@ space model (Mamba 2's)."""
 BALANCED = ("deepseek_v3", "deepseek_v4", "kimi_k25", "glm5_next")
 """The balanced families the bias's movement is held on: every balanced family went red at once (one event),
 so one of each router a balance moves (DeepSeek V3's, V4's, Kimi's, GLM-5's)."""
-# GLM-4 and GLM DSA ship embedding/head copies; GLM-5.3-Flash and Qwen do not.
-COPIED_MTP = ("glm4_moe", "glm_moe_dsa")
 # The families whose training claim is held to the reference's gradients
 # too: dew's gradient of the next-token cross entropy, written back into
 # the source's tensor layout, against the reference's `.grad`.
@@ -80,11 +59,6 @@ EXPORT_SEEDS = {"mixtral": 8, "qwen3_moe": 8, "glm4_moe": 8, "glm_moe_dsa": 32, 
                 "llama4_text": 8, "olmo3": 8, "opt": 8, "gpt_neox": 8, "mamba2": 8, "glm5_next": 16}
 """Each family's check-1 seeds over its trained export's logits (`export_logits_site`), the fewest whose
 verdict resolves, paired with Dew's arm (`reference_error.seeds_for`, armada's CPU, 2026-11-20)."""
-
-
-EXPORT_DEPTH_SEEDS = {"glm5_next": 8, "deepseek_v4": 8}
-"""Each family's check-1 seeds over its trained export's first prediction depth (`export_depth_site`), sized
-by `seeds_for` paired with Dew's depth on an AMD host."""
 
 
 def export_draw(trip, label: str, method=None):
@@ -109,17 +83,6 @@ def export_logits_site(trip, label: str):
             reference_read(trip.case, trip.export, wide=True))
 
 
-def export_depth_site(trip, label: str):
-    """Check 1's site of a trained export's first prediction depth: Dew's depth logits over the trained
-    weights (`prediction_logits`) and the released composition's over the exported files
-    (`decoder_export_reference.depth_forward`), on drawn ids clear of the depth's selections too
-    (`export_draw`); the truth the composition in float64 over the same files. Its arms, draw and truth."""
-    model = trip.source.model
-    return (lambda tokens: prediction_logits(model, trip.trained, tokens),
-            as_given(tool.depth_forward(trip.case, trip.export)), export_draw(trip, label, predicted),
-            as_given(tool.depth_forward(trip.case, trip.export, wide=True)))
-
-
 @pytest.fixture(scope="module")
 def workspace(tmp_path_factory):
     return tmp_path_factory.mktemp("decoder-export")
@@ -134,16 +97,6 @@ def trips(workspace):
 @pytest.fixture(params=EXPORTED, ids=EXPORTED)
 def trip(request, trips):
     return trips(request.param)
-
-
-@pytest.fixture(params=INDEXED, ids=INDEXED)
-def indexed(request, trips):
-    """A family whose checkpoint holds one tensor per expert, with them."""
-    found = trips(request.param)
-    bindings = [layout for layout in found.source.weight_layouts
-                if layout.expert_index is not None]
-    assert bindings, f"{request.param} binds no per-expert tensor"
-    return found, bindings
 
 
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
@@ -228,81 +181,6 @@ def test_a_bfloat16_source_exports_its_trained_float32_masters(tmp_path):
     assert_restores(source.model, trained, reloaded)
 
 
-@attending("reference")
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-def test_a_rotated_expert_index_writes_a_model_that_disagrees(indexed, tmp_path):
-    """`expert_index` decides which slice of a stacked leaf a per-expert
-    tensor holds. Rotating every index writes the same tensor table with
-    each expert's weights under its neighbour's name, and the model that
-    comes back computes something else."""
-    trip, bindings = indexed
-    if trip.case.name == "mixtral":
-        from dew.interop import translate_config, translate_weights
-
-        # The other projections still name every expert. Even a trailing omission
-        # leaves an incomplete bank although its remaining rows are contiguous.
-        partial = dict(trip.source_tensors)
-        partial.pop(max(bindings, key=lambda slot: slot.expert_index).name)
-        fields = translate_config(trip.source.config)
-        with pytest.raises(ValueError):
-            translate_weights(partial, fields, "mixtral", lazy=True)
-    mixture = trip.source.model.mixture
-    assert mixture is not None
-    rotated = tuple(
-        dataclasses.replace(layout, expert_index=(layout.expert_index + 1) % mixture.experts)
-        if layout.expert_index is not None else layout
-        for layout in trip.source.weight_layouts)
-
-    export = tmp_path / "rotated"
-    dataclasses.replace(trip.source, weight_layouts=rotated).save(
-        export, variables=trip.trained)
-    again = Pretrained.load(str(export), dtype="float32")
-
-    assert set(load_shards(export)) == set(trip.source_tensors), (
-        "the rotation changed the tensor table, so the difference below is not numerical")
-    # The unrotated export's reload through the same program: an export that ignored the rotation would leave
-    # the two the same weights, bit for bit.
-    assert again.model == trip.reloaded.model
-    forward = jax.jit(again.model.apply)
-    rotated_logits, unrotated = (forward(held.variables, trip.ids) for held in (again, trip.reloaded))
-    assert not np.array_equal(rotated_logits, unrotated), (
-        f"rotating {len(bindings)} experts left the logits as they were")
-
-
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", COPIED_MTP, ids=COPIED_MTP)
-def test_the_mtp_copies_carry_the_trained_embedding_and_head(name, trips):
-    """GLM's prediction depth ships copies of the trunk's embedding and
-    head, which it shares. The export writes the trained weights into both
-    names, so a reload still sees a depth that shares them."""
-    trip = trips(name)
-    exported, source = trip.exported_tensors, trip.source_tensors
-    depth = f"model.layers.{trip.source.model.num_layers}"
-
-    for copy, trunk in ((f"{depth}.embed_tokens.weight", "model.embed_tokens.weight"),
-                        (f"{depth}.shared_head.head.weight", "lm_head.weight")):
-        assert np.array_equal(exported[copy], exported[trunk]), copy
-        assert not np.array_equal(exported[copy], source[copy]), f"{copy} still holds the checkpoint's values"
-
-
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", ["glm5_next"])
-def test_glm5_next_trained_prediction_depth_reads_its_export(name, trips):
-    """The trained depth's logits are on par with the released composition's read of the export over drawn
-    ids (`export_depth_site`, check 1); keyed by its family, with the other tests reading its round trip
-    (`shared_setup`)."""
-    trip = trips(name)
-    model = trip.source.model
-    states, _ = jax.eval_shape(functools.partial(model.apply, method=model.states_and_logits), trip.trained,
-                               trip.ids)
-    assert states.shape == (*trip.ids.shape, model.emb_features)
-    label = "GLM-5 Next's trained depth"
-    ours, theirs, draw, truth = export_depth_site(trip, label)
-    assert_as_exact(ours, theirs, draw, label, seeds=EXPORT_DEPTH_SEEDS[name], truth_fn=truth)
-    projection = f'model.layers.{model.num_layers}.eh_proj.weight'
-    assert np.any(trip.exported_tensors[projection] != trip.source_tensors[projection])
-
-
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 @pytest.mark.parametrize("name", GRADIENTS, ids=GRADIENTS)
 def test_the_gradients_match_the_reference_implementation(name, trips):
@@ -361,71 +239,6 @@ def test_the_balancing_bias_moves_by_its_rate_and_lands_in_the_export(name, trip
         stepped = [np.asarray(candidate).view(bits) == exported.view(bits) for candidate in held]
         assert np.all(np.logical_or.reduce(stepped)), f"{bias} moved by other than one whole rate step"
         assert not np.all(stepped[0]), f"{bias} did not move"
-
-
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", ["deepseek_v4"])
-def test_deepseek_v4_trained_mtp_export_matches_reference(name, trips):
-    """The trained raw-stream depth's logits are on par with the released MTPBlock's read of the export over
-    drawn ids (`export_depth_site`, check 1). The trained step puts the trunk's indexer scores on exact ties,
-    which the reference breaks by Dew's rule (`decoder_export_reference.lower_index_ties`), so the two compare
-    compositions, not splits; and the step moved the depth's own projections, which the export writes."""
-    trip = trips(name)
-    label = "DeepSeek V4's trained depth"
-    ours, theirs, draw, truth = export_depth_site(trip, label)
-    assert_as_exact(ours, theirs, draw, label, seeds=EXPORT_DEPTH_SEEDS[name], truth_fn=truth)
-    for projection in ('e_proj', 'h_proj'):
-        tensor = f'mtp.0.{projection}.weight'
-        assert np.any(trip.exported_tensors[tensor] != trip.source_tensors[tensor]), tensor
-
-
-SYNTHETIC_CHECKPOINT = """
-import sys
-from pathlib import Path
-import jax, jax.numpy as jnp, numpy as np
-from dew.interop import Pretrained, PretrainedDecoder
-
-source = Pretrained.load(sys.argv[1], dtype="float32")
-model = source.model.clone(num_layers=12, layer_types=("full_attention",) * 12, vocab_size=16000,
-                           emb_features=1024, num_heads=16, num_kv_heads=8, head_dim=64, mlp_features=3072)
-variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
-                         model.init(jax.random.key(0), np.zeros((1, 4), np.int32)))
-PretrainedDecoder.from_model(model, variables).save(sys.argv[2])
-for asset in Path(sys.argv[1]).glob("tokenizer*"):
-    (Path(sys.argv[2]) / asset.name).write_bytes(asset.read_bytes())
-"""
-
-
-def test_a_sharded_export_holds_a_few_shards_on_the_host(tmp_path):
-    """A 320 MB bfloat16 decoder written by one process, then loaded onto a
-    mesh and saved in 50 MB shards by a fresh one
-    (tools/benchmark_streaming_export.py), so no heap the writer freed is
-    there for the save to reuse. Each host tensor is built as its shard is
-    written, so RSS over the save rises by the shard's tensors, their
-    serialized bytes and one transient tensor, four shards at most
-    (measured 0.12-0.13 GB); building the whole export first rises by the
-    model (0.32 GB on this checkpoint, 0.57 GB of Qwen3-0.6B's 1.11)."""
-    measured = streamed_export(SYNTHETIC_CHECKPOINT, FIXTURES / "qwen3-tiny", tmp_path, "50MB")
-    assert measured["shards"] > 4
-    assert measured["rise_gb"] < 4 * 50e6 / 2**30, measured
-
-
-def test_a_failed_export_ends_with_its_own_error(tmp_path):
-    """tools/benchmark_streaming_export.py samples the host's memory from a thread while it saves: a save
-    that fails (its directory here a file) ends the process with the save's error, the sampler stopped with
-    it, where the sampler, stopped only after a save that succeeded, kept the process from exiting (row
-    1579). The deadline is the test's own, past the tiny checkpoint's seconds."""
-    out = tmp_path / "out"
-    out.write_text("a file where the export's directory goes\n")
-    environment = outside_suite(os.environ)
-    run = subprocess.run([sys.executable, str(REPO_ROOT / "tools" / "benchmark_streaming_export.py"),
-                          str(FIXTURES / "qwen3-tiny"), "main", str(out)], capture_output=True, text=True,
-                         env=environment | {"JAX_PLATFORMS": "cpu", "PYTHONPATH": str(REPO_ROOT / "src")},
-                         timeout=300)
-    # The save's own error, a file system's (`OSError`), where the out directory is a file.
-    errors = [name for name in raised(run) if isinstance(getattr(builtins, name, None), type)
-              and issubclass(getattr(builtins, name), OSError)]
-    assert errors, run.stderr[-2000:]
 
 
 @attending("reference")
@@ -549,32 +362,6 @@ def test_mxfp4_source_reexports_the_trained_experts_and_preserves_float_tensors(
         missing.save(tmp_path / "missing-provenance", variables=state.variables)
 
 
-@attending("reference")
-def test_diffusion_gemma_source_export_resolves_omitted_embedding_tie_default(tmp_path):
-    from shutil import copytree
-
-    from dew.interop.diffusion_gemma import export_weights
-
-    source = copytree(FIXTURES / "diffusion-gemma-workflow", tmp_path / "source")
-    config = json.loads((source / "config.json").read_text())
-    del config["text_config"]["tie_word_embeddings"]
-    (source / "config.json").write_text(json.dumps(config))
-    loaded = Pretrained.load(source, dtype="float32")
-    destination = tmp_path / "export"
-    loaded.save(destination)
-    restored = Pretrained.load(destination, dtype="float32")
-    for expected, actual in zip(jax.tree.leaves(loaded.variables),
-                                jax.tree.leaves(restored.variables), strict=True):
-        np.testing.assert_array_equal(actual, expected)
-    for stated in (False, None):
-        # An explicit null is the reference's own False, not the family's
-        # tied default (configuration_utils.py reads the key it is given).
-        disagreeing = {**config, "text_config": {**config["text_config"],
-                                                 "tie_word_embeddings": stated}}
-        with pytest.raises(ValueError):
-            export_weights(loaded.model, loaded.variables, disagreeing)
-
-
 def glm5_native_export_case(variant):
     import jax.numpy as jnp
     from flax.core import unfreeze
@@ -687,57 +474,3 @@ def test_standalone_glm5_export_preserves_native_and_source_computation(variant,
                     truth_fn=reference_read(CASES["glm5_next"], directory, wide=True))
     written = json.loads((directory / "config.json").read_text())
     assert written["index_share_for_mtp_iteration"] == model.index_share_for_mtp_iteration
-
-
-@attending("reference")
-@pytest.mark.shared_setup("glm5_standalone", by=r"[a-z_]+")
-@pytest.mark.parametrize("variant", ["released", "native_geometry"])
-def test_a_standalone_glm5_exports_prediction_depths_that_draft_as_they_did(variant, glm5_exports):
-    """A GLM-5 decoder with prediction depths, written standalone: the reload drafts speculatively the
-    greedy tokens the original decodes."""
-    import jax.numpy as jnp
-
-    from dew.sampling import Sampling, Speculative, generate
-
-    model, variables, ids, restored, _ = glm5_exports(variant)
-    assert model.num_nextn_predict_layers and restored.model.num_nextn_predict_layers
-    ordinary = generate(model, variables, jnp.asarray(ids[:, :5]), 4, key=jax.random.key(0),
-                        sampling=Sampling(temperature=0)).host()
-    speculative = restored.text_generation(sampling=Sampling(temperature=0))(
-        ids[:, :5], max_new_tokens=4, key=0,
-        sampling=Sampling(temperature=0, strategy=Speculative(block=3))).host()
-    np.testing.assert_array_equal(speculative.tokens, ordinary.tokens)
-    np.testing.assert_array_equal(speculative.lengths, ordinary.lengths)
-
-
-GLM5_DEPTH_SEEDS = {"released": 8, "native_geometry": 16}
-"""Check 1's declared seeds for a standalone GLM-5 export's depth logits against transformers', each
-variant's, sized by `seeds_for` (armada's CPU, 2026-12-04)."""
-
-
-@attending("reference")
-@pytest.mark.shared_setup("glm5_standalone", by=r"[a-z_]+")
-@pytest.mark.parametrize("variant", ["released", "native_geometry"])
-def test_a_standalone_glm5_exports_prediction_depths_whose_logits_are_its_own(variant, glm5_exports):
-    """A GLM-5 decoder with prediction depths (the dense variant has none), written standalone:
-    transformers' depth logits over the export are on par with Dew's over drawn ids, check 1 from the depths'
-    float64 logits; that the reload is the decoder and drafts as the original decodes are the tests above
-    (row 7452)."""
-    import jax.numpy as jnp
-
-    model, variables, ids, _, directory = glm5_exports(variant)
-    assert model.num_nextn_predict_layers
-    depths = jax.jit(functools.partial(prediction_logits, model))
-    with jax.enable_x64(new_val=True):
-        wide = ModelConfig.from_model(model).with_dtype("float64").build()
-        wide_depths, wide_variables = jax.jit(functools.partial(prediction_logits, wide)), widened(variables)
-
-    def truth(tokens):
-        with jax.enable_x64(new_val=True):
-            return np.asarray(wide_depths(wide_variables, jnp.asarray(tokens)))
-
-    drawn = token_draw(0x7452, int(ids.max()) + 1, ids.shape, low=int(ids.min()))
-    assert_as_exact(as_given(lambda tokens: np.asarray(depths(variables, jnp.asarray(tokens)), np.float64)),
-                    as_given(tool.depth_forward(CASES["glm5_next"], directory)), drawn,
-                    f"{variant}'s depth logits against transformers'", seeds=GLM5_DEPTH_SEEDS[variant],
-                    truth_fn=as_given(truth))

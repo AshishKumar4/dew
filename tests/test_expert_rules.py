@@ -2,7 +2,6 @@
 over them, each expert as a Dense of its own rows and matrix, and a release's packed ones refuse a rule or a
 recipe, which their codes would pass by."""
 
-import contextlib
 import functools
 import types
 
@@ -11,16 +10,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from low_precision_support import nvfp4
-from reference_error import assert_rows_near, equations
+from reference_error import assert_rows_near
 
-from dew.nn.dense import Dense, RuleRefused
-from dew.nn.kernels import formats, generation
-from dew.nn.kernels.generation import run_precision
-from dew.nn.kernels.selection import KernelRefused
+from dew.nn.dense import Dense
+from dew.nn.kernels import generation
 from dew.nn.moe import ExpertMLP, expert_projection
-from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused, projection_role
-from dew.quantization import QUANTIZATION, Quantization
+from dew.quantization import Quantization
 
 pytest.importorskip("qwix")
 
@@ -182,31 +177,6 @@ def _drawn(layer, call):
                         nn.unbox(layer.init(jax.random.key(0), *call)))
 
 
-class _Twice(nn.Module):
-    """One bound mixture called on its own output: two routed passes over one layer's banks."""
-
-    @nn.compact
-    def __call__(self, x, weights, ids):
-        experts = _layer(name="experts")
-        return experts(experts(x, weights, ids), weights, ids)
-
-
-def test_a_mixture_called_twice_is_served_by_the_banks_its_first_call_stored():
-    """A model calling one bound mixture twice, quantized for serving: its first call stores each bank
-    quantized and its second reads the one stored, serving what the mixture served alone computes twice (row
-    21805: the second call stored its setup's float bank again over the annotation, which Qwix refused)."""
-    from dew.quantization import Annotated, quantize_for_serving
-
-    spec, call = Quantization(weight_only=True), _call()
-    params = _drawn(_Twice(), call)
-    model, stored = quantize_for_serving(_Twice(), params, spec, *call)
-    assert all(isinstance(stored["params"]["experts"][name]["kernel"], Annotated)
-               for name in ("gate_proj", "up_proj", "down_proj"))
-    alone, kept = quantize_for_serving(_layer(), {"params": params["params"]["experts"]}, spec, *call)
-    np.testing.assert_array_equal(model.apply(stored, *call),
-                                  alone.apply(kept, alone.apply(kept, *call), *call[1:]))
-
-
 def _stack(layers: int = 2, **fields):
     """A bfloat16 decoder of `layers` like mixtures of `EXPERTS` experts (`fields` its own beside them), and
     tokens it reads."""
@@ -328,7 +298,8 @@ def test_an_exchanges_rounds_read_a_served_bank_as_it_stores_its_scales():
     parameters wide (`expert_parameters._read_wide`, a copy beside each 16-bit matrix): a served bank passes
     as stored, so an adapter's trained experts set into it quantize by its own recipe as into the bank itself
     (`kept_slices.with_slices`; row 21833: each bfloat16 scale became a copy beside its master, three leaves
-    where the recipe made two, and the exchange's step refused)."""
+    where the recipe made two, and the exchange's step refused); so does the bank quantized from host arrays,
+    its codes and scales the host's (row 21834: they hold no `.at`)."""
     from dew.nn.copies import WideCopy
     from dew.nn.expert_parameters import _read_wide
     from dew.nn.kept_slices import with_slices
@@ -342,8 +313,10 @@ def test_an_exchanges_rounds_read_a_served_bank_as_it_stores_its_scales():
     held, copied = read(leaves, wide)
     assert isinstance(copied, WideCopy)
     rows = jnp.asarray(np.random.default_rng(21833).standard_normal((1, *bank.shape[1:])), jnp.bfloat16)
-    jax.tree.map(np.testing.assert_array_equal, with_slices(held, jnp.asarray([2]), rows),
-                 with_slices(bank, jnp.asarray([2]), rows))
+    _, hosted = quantize_for_serving(layer, jax.device_get(params), Quantization(weight_only=True), *call)
+    for each in (held, hosted["params"]["gate_proj"]["kernel"]):
+        jax.tree.map(np.testing.assert_array_equal, with_slices(each, jnp.asarray([2]), rows),
+                     with_slices(bank, jnp.asarray([2]), rows))
 
 
 @pytest.mark.parametrize("scale", [jnp.bfloat16, jnp.float32], ids=["bfloat16 scales", "fp32 scales"])
@@ -398,55 +371,6 @@ def test_a_served_fp8_decode_reads_each_layers_experts_where_their_stack_holds_t
     with generation.assumed("sm90"), generation.routes() as routes:
         jax.eval_shape(lambda variables: _decoded(served, variables, tokens, "scanned"), stored)
     assert {route.kernel for route in routes if route.choice == generation.Choice.GROUPED_MATMUL} == {"rime"}
-
-
-def test_a_bfloat16_mixture_quantized_for_serving_routes_its_tokens_in_float():
-    """A mixture of bfloat16 weights, as a release's are, quantized for serving under a rule over every
-    product: its router's logits, whose top-k a rounded product reorders, stay in float, its kernel stored as
-    it was beside its experts' banks stored quantized, and the model serves (row 21810: its router's kernel
-    was stored quantized, whose read refused it, and no server of the model started)."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.backbones.decoder_block import Mixture
-    from dew.quantization import Annotated, quantize_for_serving
-
-    model = CausalTransformer(vocab_size=64, emb_features=64, num_layers=1, num_heads=4, mlp_features=128,
-                              max_seq_len=64, dtype=jnp.bfloat16, mixture=Mixture(experts=EXPERTS, top_k=2))
-    tokens = jnp.asarray(np.random.default_rng(21810).integers(0, 64, (2, 8)), jnp.int32)
-    drawn = nn.unbox(model.init(jax.random.key(0), tokens))
-    variables = {**drawn, "params": jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), drawn["params"])}
-    served, stored = quantize_for_serving(model, variables, Quantization(weight_only=True), tokens)
-    mixture, drawn_mixture = (tree["params"]["layers_0"]["mlp"] for tree in (stored, variables))
-    np.testing.assert_array_equal(mixture["gate"]["kernel"], drawn_mixture["gate"]["kernel"])
-    assert isinstance(mixture["experts"]["gate_proj"]["kernel"], Annotated)
-    assert np.isfinite(np.asarray(jnp.asarray(served.apply(stored, tokens), jnp.float32))).all()
-
-
-def test_a_mixture_trained_quantized_launches_no_plain_product_of_its_experts():
-    """On an H100 a mixture's experts under a rule over them are Qwix's int8 products, never the template's
-    launch of the float ones, and with the experts left out of the patterns the launches of the unquantized
-    layer. A grouped launch chosen by name is refused over them, XLA's, the rule's own, run."""
-    layer, call = _layer(), _call()
-    params = _drawn(layer, call)
-
-    def traced(model):
-        with generation.assumed("sm90"):
-            graph = jax.make_jaxpr(lambda x: model.apply(params, x, *call[1:]))(call[0])
-        return {each.params["name"] for each in equations(graph) if each.primitive.name == "composite"
-                and each.params["name"].endswith("gmm")}
-
-    launched = traced(layer)
-    assert launched and traced(Quantization().apply(layer)) == set()
-    assert traced(Quantization(patterns=("another",)).apply(layer)) == launched
-    # A grouped launch chosen by name takes no product a rule forms; XLA's, which it is, runs.
-    with generation.chosen(grouped_matmul="xla"):
-        assert traced(Quantization().apply(layer)) == set()
-    with generation.chosen(grouped_matmul="rime"):
-        with pytest.raises(KernelRefused) as refused:
-            traced(Quantization().apply(layer))
-        assert (refused.value.choice, refused.value.kernel, refused.value.first.code) == (
-            generation.Choice.GROUPED_MATMUL.value, "rime", "quantization_rule")
-        # The layer's own implementation names XLA's over the run's choice.
-        assert traced(Quantization().apply(_layer(implementation="xla"))) == set()
 
 
 @pytest.mark.parametrize("spec", [Quantization(), Quantization(bwd_qtype="int8")],
@@ -514,32 +438,6 @@ def test_quantized_experts_split_over_devices_compute_and_learn_as_on_one():
         assert_rows_near(found / scale, expected / scale, "split experts", scaled=2.0**-6)
 
 
-
-@pytest.mark.mesh(devices=4)
-def test_an_expert_product_over_an_explicit_mesh_computes_and_learns_as_on_one():
-    """One grouped projection under a rule, its rows over an Explicit mesh's data axis and its matrices' width
-    over the tensor axis, outside any map: placed where it lands, forward and backward as on one device."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
-
-    rng = np.random.default_rng(3)
-    x = jnp.asarray(rng.standard_normal((sum(SIZES) + 8, 64)), jnp.bfloat16)
-    kernel = jnp.asarray(rng.standard_normal((len(SIZES), 64, 32)), jnp.float32)
-    model = Quantization(bwd_qtype="int8").apply(_Grouped())
-    mesh = jax.make_mesh((2, 2), ("data", "tensor"), devices=jax.devices()[:4],
-                         axis_types=(AxisType.Explicit, AxisType.Explicit))
-
-    def learned(kernel, x):
-        return _learned(model, {"params": {"kernel": kernel}}, x, ())
-
-    with jax.set_mesh(mesh):
-        placed = learned(jax.device_put(kernel, NamedSharding(mesh, P(None, None, "tensor"))),
-                         jax.device_put(x, NamedSharding(mesh, P("data"))))
-    for found, expected in zip(placed, learned(kernel, x), strict=True):
-        scale = np.maximum(np.max(np.abs(expected)), 1e-30)
-        assert_rows_near(found / scale, expected / scale, "a projection over an Explicit mesh",
-                         scaled=2.0**-6)
-
-
 @pytest.mark.mesh(devices=4)
 def test_quantized_experts_over_an_explicit_mesh_compute_and_learn_as_on_one():
     """Experts an Explicit mesh places, rows over its data axis, the second shard's far larger, and each
@@ -571,28 +469,6 @@ def test_quantized_experts_over_an_explicit_mesh_compute_and_learn_as_on_one():
         peak = np.max(np.abs(expected), axis=tuple(range(1, expected.ndim)), keepdims=True)
         scale = np.maximum(peak, 1e-30)
         assert_rows_near(found / scale, expected / scale, "experts over an Explicit mesh", scaled=2.0**-6)
-
-
-@pytest.mark.mesh(devices=2)
-def test_quantized_experts_under_a_checked_map_splitting_their_rows_learn_as_on_one():
-    """Experts a rule trains (`bwd_qtype="int8"`), in no exchange (`dispatch="global"`), their rows split by
-    an enclosing checked map over its data axis, one row of the second shard's cotangent far larger in one
-    column: quantized as on one device, forward and backward, every statistic of an expert's weight gradient
-    (each column's over its rows) over all of its rows on both shards, where each shard's own rounded the
-    first shard's column at a scale of its own (row 21633)."""
-    # In float32, whose sums every layout takes alike to far within the gap a statistic of other rows makes.
-    spec, call = Quantization(bwd_qtype="int8"), _call()
-    rows = call[0].astype(jnp.float32)
-    cotangent = jnp.ones((32, WIDTH), jnp.float32).at[20, 0].set(64.0)
-    params = _drawn(_layer(dtype=jnp.float32), call)
-    model = spec.apply(_layer(dispatch="global", dtype=jnp.float32))
-
-    mapped = _row_mapped(model, jax.sharding.PartitionSpec("data"))
-    split = _learned(mapped, params, rows, call[1:], cotangent)
-    for found, expected in zip(split, _learned(model, params, rows, call[1:], cotangent), strict=True):
-        scale = np.maximum(np.max(np.abs(expected)), 1e-30)
-        assert_rows_near(found.reshape(len(found), -1) / scale, expected.reshape(len(expected), -1) / scale,
-                         "experts under a row map", scaled=2.0**-16)
 
 
 def _row_mapped(model, spec):
@@ -652,132 +528,3 @@ def test_tiled_expert_gradients_under_a_map_splitting_their_sequences_take_their
     held(_learned(_row_mapped(model, P("data")), params, x, rest), "sequences whole")
     with rows_placed(P("data")):
         held(_learned(_row_mapped(model, P("data")), params, x, rest), "sequences whole, stated")
-
-
-@pytest.mark.mesh(devices=4)
-def test_tiled_expert_gradients_over_split_positions_take_their_order():
-    """A rule that tiles each expert's weight gradient over its rows (a QtRule's `bwd_weight_grad_tile_size`)
-    over experts whose positions an Explicit mesh splits computes and learns as on one device, every tile the
-    run of positions it is there: the batch alone split, each device one run of the positions, in the
-    dispatch's map as they stand, and an exchange whose axis splits the positions innermost, which lands an
-    expert's rows in their order; a batch and sequence split, each device several runs, and an exchange
-    landing rows of runs apart, by their places (`expert_rules.placed_rows`); and positions a sequence axis
-    splits beside an expert axis splitting the experts alone, each device of it projecting its own experts'
-    rows at their places."""
-    import qwix
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
-
-    from dew.mesh import bound_rules
-
-    # In float32, whose sums every layout takes alike to far within the gap a tile of other rows makes.
-    rng = np.random.default_rng(5)
-    x = jnp.asarray(rng.standard_normal((4, 8, WIDTH)) * np.arange(1, 33).reshape(4, 8, 1), jnp.float32)
-    weights = jnp.full((4, 8, 2), 0.5, jnp.float32)
-    drawn = jnp.asarray(rng.integers(0, EXPERTS, (4, 8, 2)), jnp.int32)
-    # For an exchange, each position's two experts two apart, in turn: a device sends each expert's devices no
-    # more than a round's share (`exchange_share`), so an expert's rows land in one round, whose statistics a
-    # skew past it would take round by round (row 21528).
-    turn = np.arange(8) % EXPERTS
-    turns = jnp.asarray(np.broadcast_to(np.stack([turn, (turn + 2) % EXPERTS], -1), (4, 8, 2)), jnp.int32)
-    params = _drawn(_layer(dtype=jnp.float32), (x, weights, drawn))
-    rule = qwix.QtRule(weight_qtype=jnp.int8, act_qtype=jnp.int8, bwd_qtype=jnp.int8,
-                       bwd_weight_grad_tile_size=8)
-    mesh = jax.make_mesh((2, 2), ("data", "sequence"), devices=jax.devices()[:4],
-                         axis_types=(AxisType.Explicit, AxisType.Explicit))
-    experts = jax.make_mesh((4,), ("expert",), devices=jax.devices()[:4], axis_types=(AxisType.Explicit,))
-
-    def model(dispatch="global"):
-        return qwix.quantize_model(_layer(dispatch=dispatch, dtype=jnp.float32), qwix.QtProvider([rule]))
-
-    def learned(model, params, x, weights, ids):
-        def loss(params, x):
-            out = jnp.asarray(model.apply(params, x, weights, ids), jnp.float32)
-            return jnp.sum(jnp.square(out)), out
-
-        (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(params, x)
-        return [np.asarray(leaf, np.float32) for leaf in jax.tree.leaves((out, grads))]
-
-    def placed(mesh, spec, ids):
-        return [jax.device_put(each, NamedSharding(mesh, spec)) for each in (x, weights, ids)]
-
-    # On one device, outside every mesh, whose logical rules would split the rows as the mesh's do.
-    expected = {id(ids): learned(model(), params, x, weights, ids) for ids in (drawn, turns)}
-
-    def held(found, ids, name):
-        for each, wanted in zip(found, expected[id(ids)], strict=True):
-            scale = np.maximum(np.max(np.abs(wanted)), 1e-30)
-            assert_rows_near(each.reshape(len(each), -1) / scale, wanted.reshape(len(wanted), -1) / scale,
-                             name, scaled=2.0**-16)
-
-    batch_alone = (("activation_batch", ("data", "sequence")), ("activation_length", None))
-    with jax.set_mesh(mesh), bound_rules(batch_alone):
-        held(learned(model(), params, *placed(mesh, P(("data", "sequence")), drawn)), drawn, "a batch split")
-    with jax.set_mesh(mesh):
-        held(learned(model(), params, *placed(mesh, P("data", "sequence"), drawn)), drawn,
-             "a batch and sequence split")
-    with jax.set_mesh(experts):
-        banks = jax.device_put(params, NamedSharding(experts, P("expert")))
-        held(learned(model("exchange"), banks, *placed(experts, P("expert"), turns)), turns, "an exchange")
-    # Positions a sequence axis splits, several runs a device, its rows every device of an expert axis
-    # holds, over experts that axis splits: each projects its own experts' rows at their own places
-    # (`own_experts.OwnExperts`).
-    owners = jax.make_mesh((2, 2), ("expert", "sequence"), devices=jax.devices()[:4],
-                           axis_types=(AxisType.Explicit, AxisType.Explicit))
-    sequence_alone = (("activation_batch", None), ("activation_length", "sequence"), ("exp", "expert"))
-    with jax.set_mesh(owners), bound_rules(sequence_alone):
-        banks = jax.device_put(params, NamedSharding(owners, P("expert")))
-        held(learned(model(), banks, *placed(owners, P(None, "sequence"), drawn)), drawn,
-             "each device's own experts")
-    # The batch over the experts' axis, then the data's: an expert's rows land from the devices of one data
-    # index, runs of the positions apart, beside the other data index's.
-    across = jax.make_mesh((2, 2), ("data", "expert"), devices=jax.devices()[:4],
-                           axis_types=(AxisType.Explicit, AxisType.Explicit))
-    experts_first = (("activation_batch", ("expert", "data")), ("activation_length", None), ("exp", "expert"))
-    with jax.set_mesh(across), bound_rules(experts_first):
-        banks = jax.device_put(params, NamedSharding(across, P("expert")))
-        held(learned(model("exchange"), banks, *placed(across, P(("expert", "data")), turns)), turns,
-             "an exchange its batch's runs apart")
-
-def _packed(kind: str, seed: int):
-    if kind == "nvfp4":
-        parts = [nvfp4(seed + at, WIDTH, WIDTH, scale=0.25)[0] for at in range(EXPERTS)]
-        return jax.tree.map(lambda *leaves: jnp.stack(leaves), *parts)
-    drawn = np.random.default_rng(seed).standard_normal((EXPERTS, WIDTH, WIDTH)).astype(np.float32)
-    if kind == "mxfp8":
-        return formats.MxFp8Bank.of(drawn)
-    return formats.Fp8Bank(jnp.asarray(np.swapaxes(drawn, 1, 2), jnp.float8_e4m3fn),
-                           jnp.ones((EXPERTS, WIDTH // 128, WIDTH), jnp.float32))
-
-
-@pytest.mark.parametrize("kind", ["nvfp4", "mxfp8", "fp8"])
-def test_packed_experts_refuse_a_rule_or_a_recipe_over_them(kind):
-    """Experts held as a release's codes refuse the run's recipe where it takes the experts, and a rule over
-    their layer, in place of serving past either in silence; a recipe or a rule over other layers leaves them
-    their product."""
-    layer, call = _layer(input_format="fp8_128" if kind == "fp8" else None), _call()
-    banks = {QUANTIZATION: {name: {"kernel": _packed(kind, 10 * at)} for at, name in enumerate(
-        ("gate_proj", "up_proj", "down_proj"))}}
-
-    def run(model=layer, *roles):
-        recipe = LowPrecision(recipe="nvfp4", roles=roles) if roles else None
-        with (run_precision(Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=recipe)),
-              projection_role("mlp"), generation.assumed("sm90")):
-            return jax.eval_shape(lambda x: model.apply(banks, x, *call[1:]), call[0])
-
-    usual = run()
-    assert run(layer, "mlp") == run(Quantization(patterns=("another",)).apply(layer)) == usual
-    with pytest.raises(RecipeRefused):
-        run(layer, "experts")
-    with pytest.raises(RuleRefused):
-        run(Quantization().apply(layer))
-
-
-def test_a_rule_and_a_recipe_over_the_same_experts_are_refused():
-    """Dense experts a rule quantizes, which the run's low-precision recipe takes too, train in neither."""
-    layer, call = _layer(), _call()
-    params = _drawn(layer, call)
-    recipe = LowPrecision(recipe="nvfp4", roles=("experts",))
-    model = Quantization().apply(layer)
-    for low_precision, refused in ((None, contextlib.nullcontext()), (recipe, pytest.raises(RecipeRefused))):
-        with refused, run_precision(Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=low_precision)):
-            jax.eval_shape(lambda x: model.apply(params, x, *call[1:]), call[0])

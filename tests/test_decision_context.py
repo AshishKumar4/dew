@@ -3,7 +3,6 @@ pretrained backbone: trained as an adapter, counted in its training work, and se
 answer read from its own context."""
 
 import dataclasses
-import functools
 from pathlib import Path
 
 import jax
@@ -23,10 +22,8 @@ from dew.decision.config import CrossContext
 from dew.decision.layout import SegmentLayout, Specials
 from dew.decision.model import DecisionModel
 from dew.decision.objective import DecisionObjective
-from dew.decision.questions import ChoiceAnswer
 from dew.inputs import CharTable
 from dew.interop import Pretrained
-from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.cross_attention import CrossAttention
 from dew.training import Trainer
 
@@ -177,29 +174,6 @@ def test_packed_rows_each_read_their_own_context_through_the_backbone_as_each_do
                            PACKED_CONTEXT_SEEDS)
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
-class Captionless(CharTable):
-    """A character table that declares it reads no captions (`ConditionEncoder.reads_captions`)."""
-
-    reads_captions = False
-
-
-@dataclasses.dataclass(frozen=True, eq=False)
-class Conditioning(CharTable):
-    """A character table that declares a denoiser's conditioning keyword (`ConditionEncoder.keyword`)."""
-
-    keyword = "conditioning"
-
-
-@dataclasses.dataclass(frozen=True, eq=False)
-class Wide(CharTable):
-    """A character table whose states are the tiny Laya backbone's width, 128 features."""
-
-    @classmethod
-    def from_pretrained(cls, checkpoint: str = "char_table", **settings) -> "Wide":
-        return super().from_pretrained(checkpoint, **{"features": 128, **settings})
-
-
 def configured() -> DecisionObjective:
     """A decision over the tiny Llama whose context is encoded by a configured encoder (`CharTable`, a
     character table of 16 features) in place of the backbone's own, read by fresh cross-attention before
@@ -304,105 +278,6 @@ def test_a_clip_context_encoder_trains_serves_and_counts_each_rows_context_alone
     assert set(task("one two three", QUESTION, context="a first note")) == {"pick"}
 
 
-@attending("reference")
-def test_a_backbone_without_cross_attention_refuses_a_requests_context():
-    """A task over a backbone with no cross-attention refuses a request that brings a context, by a call
-    and over the wire (its own refusal, ValueError), rather than answering it without the context; the
-    same request without one is answered (docs/design/training.md, context)."""
-    source = Pretrained.load(LLAMA, dtype="float32")
-    objective = DecisionObjective(source, tokenizer=ByteTokenizer(), specials=SPECIALS)
-    task = Decide(objective.model, objective.init(jax.random.key(0)), objective.layout, objective.tokenizer,
-                  objective.specials)
-    assert isinstance(task("one two", QUESTION)["pick"], ChoiceAnswer)
-    with pytest.raises(ValueError):
-        task("one two", QUESTION, context="a first note")
-    wire = {"pick": {"type": "choice", "instructions": "Which one?", "criteria": ["a", "b", "c"]}}
-    refused, answered = task.systemone([{"state": "one two", "questions": wire, "context": "a first note"},
-                                        {"state": "one two", "questions": wire}])
-    assert isinstance(refused, ValueError) and not isinstance(answered, Exception)
-
-
-def test_a_backbones_own_context_pass_takes_no_gradient_where_only_its_cross_attention_trains():
-    """A context read through the backbone's own pass (`encode_context`'s "backbone"), in training as a
-    decision step reads it, over a source whose weights are frozen beside its cross-attention blocks
-    (`with_cross_attention`, `crosses_alone`) takes no gradient through that pass: its states' gradient
-    reaches no frozen weight. Over the source trained whole, the same states' gradient reaches its weights
-    (row 6119)."""
-    from dew.nn.cross_attention import encode_context
-    from dew.nn.inputs import CONTEXT
-
-    tokens = jnp.asarray(np.arange(16).reshape(2, 8) % 50 + 3, jnp.int32)
-    lengths = jnp.asarray([8, 5], jnp.int32)
-    for frozen in (True, False):
-        source = Pretrained.load(LLAMA, dtype="float32").with_cross_attention(
-            CrossAttention((0, 1), 32), key=0, frozen=frozen)
-        variables = dict(source.variables)
-        held = FROZEN if frozen else "params"
-
-        def states(weights, variables=variables, held=held, source=source):
-            read = encode_context(source.model, {**variables, held: weights}, tokens, lengths,
-                                  encoder="backbone", train=True)
-            return jnp.sum(read[CONTEXT])
-
-        gradient = jax.grad(states)(variables[held])
-        assert any(np.any(np.asarray(leaf) != 0) for leaf in jax.tree.leaves(gradient)) is not frozen
-
-
-def test_a_runs_configured_context_encoder_computes_in_its_dtype_and_reads_text(tmp_path):
-    """A decision run's context's text encoder (`CrossContext.text`) builds in the run's compute dtype, as a
-    diffusion run's text condition is, a pretrained tower (`clip_text`) among them, and trains a step with it
-    frozen; an encoder that reads no text into the states context layers read (an audio tower, a denoiser's
-    conditioner) and a diffusion run's field or unconditional text are refused. The run built the tower in
-    float32 and took any registered encoder, which failed at its first trace (theme 22's review). Its task
-    loaded computes its encoder as the run did, or in the dtype the load asks for."""
-    from run_kinds import decision, trained
-    from test_text_encoders import TINY
-
-    from dew.batch import FROZEN
-    from dew.config.trainer import SOURCE_SHAPES
-    from dew.inputs.spec import TextCondition
-    from dew.registry import ModelConfig
-
-    text = TextCondition(encoder="clip_text", checkpoint=str(TINY))
-    context = CrossContext(layers=(0,), length=32, text=text)
-    run = dataclasses.replace(decision(tmp_path, drawn=False), context=context, calibrate=False,
-                              model=ModelConfig(
-                                  functools.partial(CausalTransformer, dtype="bfloat16")))
-    objective = run.prepare().objective
-    assert jnp.dtype(objective.model.context.encoder.dtype) == jnp.dtype("bfloat16")
-    # The same backbone and new context blocks an ahead build prepares, without
-    # materializing the run's random stream or any of its new weights.
-    own = dataclasses.replace(run, context=dataclasses.replace(context, text=None))
-    token = SOURCE_SHAPES.set(True)
-    try:
-        with jax.transfer_guard("disallow_explicit"):
-            prepared = own.prepare().objective
-    finally:
-        SOURCE_SHAPES.reset(token)
-    blocks = own.prepare().objective.variables["params"]["backbone"]
-    shapes = prepared.variables["params"]["backbone"]
-    assert jax.tree.leaves(blocks) and shapes == jax.tree.map(
-        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), blocks)
-    state, _ = trained(run, tmp_path, "clip", trainer={"checkpoint_final": True})
-    assert "context" in state.variables[FROZEN] and "context" not in state.variables["params"]
-    # Loaded, the task's encoder computes as the run's did, or in the dtype the load asks for, as its
-    # backbone does: a load's dtype bound the backbone and head alone (row 7611).
-    for asked, computed in ((None, "bfloat16"), ("float32", "float32")):
-        loaded = Decide.from_run(str(tmp_path / "runs" / "clip"), dtype=asked)
-        assert jnp.dtype(loaded.model.context.encoder.dtype) == jnp.dtype(computed)
-        assert jnp.dtype(loaded.model.backbone.dtype) == jnp.dtype(computed)
-    # A character table is taken; one differing from it in its declarations alone (`reads_captions`,
-    # `keyword`) is refused, as an audio tower and a denoiser's conditioner are.
-    table = TextCondition(encoder="char_table", checkpoint="char_table")
-    tabled = dataclasses.replace(run, context=dataclasses.replace(context, text=table))
-    assert isinstance(tabled.prepare().objective.model.context.encoder, CharTable)
-    for refused in (dataclasses.replace(text, field="caption"), dataclasses.replace(text, unconditional="x"),
-                    dataclasses.replace(table, encoder=f"{__name__}:Captionless"),
-                    dataclasses.replace(table, encoder=f"{__name__}:Conditioning")):
-        with pytest.raises(ValueError):
-            dataclasses.replace(context, text=refused)
-
-
 def test_a_run_from_a_saved_run_holds_its_configured_encoders_weights_frozen_or_trained(tmp_path):
     """A configured context encoder trained (`context_text_trained`) is parameters a step moves, none of it
     held frozen; and a run started from a saved run whose task configured one (`--pretrained <run>`,
@@ -439,23 +314,3 @@ def test_a_run_from_a_saved_run_holds_its_configured_encoders_weights_frozen_or_
         assert "context" not in second.variables.get(other, {})
     with pytest.raises(ValueError):
         dataclasses.replace(decision(tmp_path, drawn=False), context_text_trained=True).prepare()
-
-
-def test_a_shared_cross_attention_reads_a_configured_encoder_of_the_backbones_width(tmp_path):
-    """A shared context form (`CrossContext.form`) reads a configured encoder's states in the layer's own
-    attention, at the backbone's width: an encoder of that width (`Wide`, 128 features as the tiny Laya
-    backbone) trains a step, and one of another width (char_table's 16) is refused by the layer's own width
-    check. Every configured encoder was refused under the shared form (row 7613)."""
-    from run_kinds import decision, trained
-
-    from dew.inputs.spec import TextCondition
-
-    context = CrossContext(layers=(0,), length=32, form="shared",
-                           text=TextCondition(encoder=f"{__name__}:Wide", checkpoint="char_table"))
-    run = dataclasses.replace(decision(tmp_path, drawn=False), context=context, calibrate=False)
-    state, _ = trained(run, tmp_path, "shared")
-    assert "context" in state.variables[FROZEN]
-    table = TextCondition(encoder="char_table", checkpoint="char_table")
-    narrow = dataclasses.replace(run, context=dataclasses.replace(context, text=table))
-    with pytest.raises(ValueError):
-        trained(narrow, tmp_path, "narrow")

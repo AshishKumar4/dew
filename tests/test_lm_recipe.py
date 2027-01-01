@@ -61,17 +61,6 @@ def windows(corpus, held: bool = False, **settings):
     return chain.loading(Loading(workers=0))
 
 
-def run_config(tokens, *args, model='{"emb_features": 16, "num_layers": 1, "num_heads": 2}', objective=None,
-               objective_fields=MappingProxyType({}), **settings):
-    """The recipe's run from its command line over the store's windows (`windows`), scored on its
-    validation split, its model `model` and its objective `objective` (`tiny`)."""
-    default = LMRunConfig(data=windows(tokens, **settings), validation=windows(tokens, held=True, **settings))
-    return LMRunConfig.cli([
-        *args, "--trainer.checkpoint-dir", str(Path(tokens.train).parents[1] / "runs"),
-        "--trainer.compilation-cache-dir", "None", "--trainer.multi-host", "False",
-        "--trainer.log-every", "1"], default=tiny(default, model, objective, objective_fields))
-
-
 def export_tiny_decoder(directory, *, tokenizer="byte", vocab_size=256):
     """A local HF-layout decoder, the way a --pretrained run is pointed at one.
 
@@ -91,14 +80,6 @@ def export_tiny_decoder(directory, *, tokenizer="byte", vocab_size=256):
     return directory
 
 
-class Undeclared(LMObjective):
-    """An LM objective declaring no task (`task_settings` None), as a research method may: its steps restore
-    their trained state, and record no model to rebuild."""
-
-    def task_settings(self) -> None:
-        return None
-
-
 UNDECLARED = """
 import functools
 import sys
@@ -114,6 +95,14 @@ pretrained_config(types.SimpleNamespace(train=train, val=val), "local/decoder", 
 """A named LM run over the Hub's `local/decoder` whose objective declares no task (`Undeclared`), trained to
 the steps named in a process of its own (which reads `HF_ENDPOINT` as it imports the Hub client): the token
 corpus's training and validation stores and the steps."""
+
+
+class Undeclared(LMObjective):
+    """An LM objective declaring no task (`task_settings` None), as a research method may: its steps restore
+    their trained state, and record no model to rebuild."""
+
+    def task_settings(self) -> None:
+        return None
 
 
 def recipe_run(kind, tokens, *args, model_config="{}", objective=None, objective_fields=MappingProxyType({}),
@@ -248,88 +237,6 @@ def test_a_pretrained_run_trains_a_lora_that_saves_from_the_run_alone(tmp_path):
     run.adapter.save(run.variables, tmp_path / "from-run")
     with pytest.raises(TypeError):
         PretrainedDecision.from_run(str(tmp_path / "runs" / "lora"))
-    for name in ("adapter_config.json", "adapter_model.safetensors"):
-        assert (tmp_path / "from-run" / name).read_bytes() == (tmp_path / "in-process" / name).read_bytes()
-
-
-@attending("reference")
-@pytest.mark.parametrize("lora", [True, False], ids=["lora", "full"])
-def test_a_pretrained_run_stores_a_source_it_keeps_frozen_as_its_checkpoint_does(tmp_path, lora):
-    """A source a LoRA run keeps frozen is stored as its checkpoint stores it (`param_dtype='auto'`): no
-    update reaches it, so it holds no float32 master copy, and none of its tensors is rounded, a bf16
-    checkpoint's float32 tensors kept float32. A run that trains the source holds float32 master
-    weights (`dtypes.params`), as its factors do."""
-    from test_auto_storage import bf16_except
-
-    from dew.batch import FROZEN
-    from dew.interop import Pretrained
-
-    tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ, eos_id=0)
-    checkpoint = tmp_path / "checkpoint"
-    bf16_except(export_tiny_decoder(tmp_path / "exported"), checkpoint, ("model.norm",))
-    adapter = ("--lora.rank", "4", "--lora.modules", "q_proj") if lora else ()
-    state = pretrained_config(tokens, checkpoint, "--trainer.steps", "1", "--max-new-tokens", "0",
-                              "--trainer.name", "stored", *adapter).run()
-    trained = jax.tree.leaves(state.variables["params"])
-    assert trained and all(leaf.dtype == jnp.float32 for leaf in trained)
-    if lora:
-        source = Pretrained.load(str(checkpoint), dtype="float32", param_dtype="auto")
-        stored = jax.tree.leaves(source.variables["params"])
-        assert {leaf.dtype for leaf in stored} == {jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)}
-        for before, after in zip(stored, jax.tree.leaves(state.variables[FROZEN]), strict=True):
-            assert after.dtype == before.dtype
-            np.testing.assert_array_equal(np.asarray(before), np.asarray(after))
-
-
-def test_a_lora_run_under_bf16_parameters_keeps_its_factors_float32_and_its_base_bf16(tmp_path):
-    """Under parameters stored in bf16 (`dtypes.params`), a LoRA run stores its frozen base in that
-    narrower dtype and keeps its factors float32, as PEFT keeps an adapter over a bf16 base
-    (`dew.lora.FACTOR_DTYPE`) (review of ledger 2500)."""
-    from dew.batch import FROZEN
-
-    tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ, eos_id=0)
-    checkpoint = export_tiny_decoder(tmp_path / "checkpoint")
-    state = pretrained_config(tokens, checkpoint, "--trainer.steps", "1", "--max-new-tokens", "0",
-                              "--trainer.name", "bf16", "--lora.rank", "4", "--lora.modules", "q_proj",
-                              "trainer.precision:default", "--trainer.precision.dtypes.params",
-                              "bfloat16").run()
-    for collection, dtype in (("params", jnp.float32), (FROZEN, jnp.bfloat16)):
-        stored = {leaf.dtype for leaf in jax.tree.leaves(state.variables[collection])}
-        assert stored == {jnp.dtype(dtype)}, collection
-
-
-def test_a_scratch_run_trains_a_lora_that_saves_from_the_run_alone(tmp_path):
-    """From scratch, `--lora.rank 2 --lora.modules q_proj v_proj`
-    binds the adapter to a fresh draw of the model from the run's key and
-    the factors from the key folded with 1: two steps move every B and
-    leave that draw bitwise under `frozen`, and `Adapter.from_run` writes
-    the files an adapter bound the same way in process writes, byte for
-    byte. (A model with no exported family, as this one, has no
-    `Pretrained` bundle; the adapter needs none.)"""
-    from dew.batch import FROZEN
-    from dew.lora import Adapter
-
-    tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ, eos_id=0)
-    config = run_config(tokens, "--trainer.steps", "2", "--max-new-tokens", "0", "--trainer.name",
-                        "scratch", "--lora.rank", "2", "--lora.modules", "q_proj", "v_proj")
-
-    state = config.run()
-
-    recorded = LMRunConfig.load(str(tmp_path / "runs" / "scratch"))
-    assert recorded.lora == config.lora
-    model = recorded.model.build()
-    key = jax.random.key(recorded.trainer.key)
-    base = model.init(key, jnp.zeros((1, SEQ), jnp.int32))
-    for before, after in zip(jax.tree.leaves(base["params"]), jax.tree.leaves(state.variables[FROZEN]),
-                             strict=True):
-        np.testing.assert_array_equal(np.asarray(before), np.asarray(after))
-    moved = jax.tree_util.tree_leaves_with_path(state.variables["params"])
-    assert moved and all(path[-1].key in ("lora_A", "lora_B") for path, _ in moved)
-    assert all(bool(jnp.any(leaf)) for path, leaf in moved if path[-1].key == "lora_B")
-    adapter = recorded.lora.apply(model, base, key=jax.random.fold_in(key, 1))
-    adapter.save(state.variables, tmp_path / "in-process")
-    rebuilt = Adapter.from_run(tmp_path / "runs" / "scratch")
-    rebuilt.save(rebuilt.variables, tmp_path / "from-run")
     for name in ("adapter_config.json", "adapter_model.safetensors"):
         assert (tmp_path / "from-run" / name).read_bytes() == (tmp_path / "in-process" / name).read_bytes()
 

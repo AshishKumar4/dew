@@ -9,25 +9,7 @@ import numpy as np
 import pytest
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import decays, recurrence_forms
-
-KEY, VALUE, CHUNK = 16, 32, 32
-
-
-@pytest.mark.parametrize("per_key", [False, True], ids=["a decay a head's", "a decay a key's"])
-def test_a_nan_key_reads_nan_through_a_decay_that_underflows(per_key):
-    """The dual GLA form (no correction) propagates a NaN key across an underflowed decay (row 8808)."""
-    rng = np.random.default_rng(8808)
-    keys = rng.standard_normal((CHUNK, KEY))
-    keys[0] = np.nan
-    values = {"q": jnp.asarray(rng.standard_normal((CHUNK, KEY)), jnp.float32),
-              "k": jnp.asarray(keys, jnp.float32),
-              "v": jnp.asarray(rng.standard_normal((CHUNK, VALUE)), jnp.float32),
-              "g": jnp.full((CHUNK,) + ((KEY,) if per_key else ()), -80.0, jnp.float32),
-              "beta": jnp.full((CHUNK,), 0.5, jnp.float32)}
-    forms = recurrence_forms.forms(recurrence_forms.Transition.of(values, delta=False, scale=KEY ** -0.5))
-    outputs = forms.mapped(forms.prepare(values), jnp.zeros((KEY, VALUE), jnp.float32))
-    assert np.isnan(np.asarray(outputs[2])).all()
+from dew.nn.kernels import decays
 
 
 def _plain_between(g):

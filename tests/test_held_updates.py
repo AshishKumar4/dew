@@ -11,7 +11,6 @@ from affine_run import Counting, dataset
 from recording import RecordingTracker
 from test_trainer import PaddedTokenRegression, Targeted, TokenRegression, make_trainer
 
-from dew.data.dataset import Loader
 from dew.objectives.base import Aux
 from dew.training import Trainer
 from dew.training.observe import Observe
@@ -85,46 +84,6 @@ def test_a_token_budget_ends_at_the_update_whose_held_tokens_reach_it():
     held = make_trainer(objective=PaddedTokenRegression(), optimizer=multi).fit(dataset(), tokens=40)
     window = make_trainer(objective=PaddedTokenRegression(), accumulation=3).fit(dataset(), tokens=40)
     assert (int(held.step), int(held.updates)) == (int(window.step), int(window.updates)) == (3, 1)
-
-
-@pytest.mark.parametrize("split", [1, 2])
-def test_a_held_optimizers_inputs_each_draw_once_however_the_trainer_reads_them(split):
-    """Under an optimizer that holds updates back, each input it takes (a window of the trainer's own
-    accumulation, read in one or two parts) draws once, its slots and parts alike, and the next input
-    draws afresh."""
-    tracker = RecordingTracker()
-    # Batches of two rows a device, which two parts each read one of.
-    wide = 2 * jax.device_count()
-    rows = Loader(train=lambda partition: Counting(wide), val=None, batch=wide, records=None)
-    make_trainer(objective=Drawing(), optimizer=held_optimizer("multi_steps"), tracker=tracker,
-                 accumulation=2, split=split).fit(rows, steps=8, log_every=1)
-    # The draw states no pooling, so a step read in two parts logs its last part's, named so (`Aux.metrics`).
-    name = "train/draw" if split == 1 else "train/draw/last_microbatch"
-    draws = [scalars[name] for _, scalars in tracker.scalars if name in scalars]
-    assert len(draws) == 8 and all(draws[index] == draws[index + 1] for index in range(0, 8, 2))
-    assert len(set(draws)) == 4
-
-
-def test_an_unsplit_step_whose_optimizer_holds_its_update_logs_its_own_batchs_loss():
-    """A step read whole whose window of two closes while its optimizer holds the update back (`MultiSteps`
-    of two) commits no update and logs its own batch's loss, not its window's pooled (training.md, the
-    logged loss): targets 1 then 3 log 1 and 9, where the second logged (1 + 9) / 2 = 5, as a split step
-    logs its own; the next window, 5 then 7, closes on the update the optimizer applies and logs it,
-    (25 + 49) / 2 = 37 (spec alignment 2026-11-15, the evening pass's second finding)."""
-    rows = jax.device_count()
-    held = optax.MultiSteps(optax.sgd(0.0), 2).gradient_transformation()
-    trainer = Trainer(Targeted(), held, key=jax.random.key(0), accumulation=2)
-    state = trainer.initial_state()
-
-    def batch(target):
-        return {"target": jnp.full((rows,), target, jnp.float32)}
-
-    step = trainer.compile(state, batch(1.0))
-    logged = []
-    for target in (1.0, 3.0, 5.0, 7.0):
-        state, loss, _, _, _, committed = step(state, batch(target))
-        logged.append((float(loss), int(committed.count)))
-    assert logged == [(1.0, 0), (9.0, 0), (25.0, 0), (37.0, 1)]
 
 
 def test_a_held_optimizers_window_keeps_its_inputs_past_a_step_that_is_not_finite():

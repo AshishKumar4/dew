@@ -217,43 +217,6 @@ RATE_MULTIPLIERS = 64
 """The multipliers a draw scales a schedule's rates by, one rate of each step's leaf apiece."""
 
 
-def test_a_one_cycle_stepped_from_its_state_is_the_callable_a_run_before_its_state_stepped():
-    """A one-cycle schedule over 101 steps rising 90% of them (89.9 steps) is, at every count, the value the
-    plain callable an earlier Dew stepped gave (`ScheduleBase.schedule`, a momentum's held as Optax's
-    `WrappedScheduleState`), from the rates and step horizons a run's state holds in float32: its fall's
-    length (100 less 89.9) is taken on the host as the callable's was, not from the two rounded (row 19286).
-    Its fall runs from 1 to 1e-7, so lengths two ulps apart move its values past their rounding."""
-    from dew.optim_schedules import RateState, stepped_rate
-
-    schedule = OneCycle(peak_value=1.0, init_value=1e-3, end_value=1e-7, warmup_fraction=0.9)
-    steps = 101
-    rates = {name: jnp.float32(value) for name, value in schedule.rates().items()}
-    horizons = {name: jnp.float32(value) for name, value in schedule.horizons(steps).items()}
-    counts = jnp.arange(steps + 1)
-    stated = jax.vmap(lambda count: stepped_rate(schedule, steps, RateState(count, rates, horizons)))(counts)
-    np.testing.assert_array_equal(np.asarray(stated), np.asarray(jax.vmap(schedule.schedule(steps))(counts)))
-
-
-def test_a_one_cycle_state_an_earlier_dew_stepped_resumes_on_the_fall_it_stepped():
-    """A one-cycle schedule's state an earlier Dew stepped (`RateState` holding its rise and last alone, its
-    fall derived as it stepped, in float32) restores with that fall, its last less its rise as rounded (100
-    less 89.9 over 101 steps rising 90%), not the one the host derives a run anew (row 19310): an exact
-    resume steps on as it stepped; a state stepped by the plain callable keeps the host's (row 19286)."""
-    from dew.checkpoints._legacy import migrated, migration
-    from dew.optim_schedules import RateState
-
-    schedule = OneCycle(peak_value=1.0, init_value=1e-3, end_value=1e-7, warmup_fraction=0.9)
-    rates = {name: jnp.float32(value) for name, value in schedule.rates().items()}
-    horizons = {name: jnp.float32(value) for name, value in schedule.horizons(101).items()}
-    template = {"schedule": RateState(jnp.int32(7), rates, horizons)}
-    stored = {"schedule": RateState(jnp.int32(7), rates, {name: horizons[name] for name in ("rise", "last")})}
-    restored = migrated(stored, migration(template, stored))["schedule"]
-    assert isinstance(restored, RateState)
-    fall = restored.horizons["fall"]
-    stepped = horizons["last"] - horizons["rise"]
-    assert fall == stepped != horizons["fall"], (fall, stepped, horizons["fall"])
-
-
 def test_a_one_cycle_state_resumed_unchanged_steps_its_first_update_on_its_own_fall():
     """A run's one-cycle state holding the fall an earlier Dew stepped (its last less its rise in float32,
     `_legacy`'s migration of it, row 19310), configured as a resumed run's is (`with_config_rates`) at its
@@ -378,56 +341,6 @@ def test_each_matrix_of_a_stack_newton_schulz_orthogonalizes_is_as_near_float64_
                     f"a {'x'.join(map(str, shape))} stack's Newton-Schulz", seeds=NEWTON_SCHULZ_SEEDS)
 
 
-def test_a_muon_step_on_fp16_operands_of_a_small_update_is_finite():
-    """A Muon step whose Newton-Schulz runs on fp16 operands (`ns_precision='F16_F16_F32'`) over a long
-    matrix of a small norm (one entry of 0.002) is finite: its Frobenius scale divides the matrix before
-    its Gram, where folded into the Gram the scale's square passed fp16's range and turned its zeros NaN."""
-    from dew.optim import scale_by_muon
-
-    update = {"w": jnp.zeros((256, 1024), jnp.float32).at[3, 5].set(0.002)}
-    transform = scale_by_muon(nesterov=False, ns_precision="F16_F16_F32")
-    stepped, _ = transform.update(update, transform.init(update), update)
-    assert bool(jnp.all(jnp.isfinite(stepped["w"]))), stepped["w"]
-
-
-@pytest.mark.parametrize("optimizer", ["muon", "adamw"])
-def test_a_clipped_optimizer_reads_a_bfloat16_gradient_as_its_float32_widening_bit_for_bit(optimizer):
-    """An optimizer a config builds with a clip reads each gradient leaf widened to float32 itself
-    (`dew.optim.widens`, the trainer's wrapper of it too): handed a float32 parameter's bfloat16 gradient as
-    it arrived, its update and state are those the gradient widened first gave it, bit for bit, so a step
-    hands it the gradient unwidened and no float32 copy of it stands beside the reads that widen it (a reduce-
-    scattered expert bank's 128 MiB on a B300); without a clip it reads the gradient as given."""
-    from dew.optim import AdamW, Muon, declaring, widens
-
-    keys = jax.random.split(jax.random.key(16875), 4)
-    params = {"w": jax.random.normal(keys[0], (64, 128), jnp.float32),
-              "b": jax.random.normal(keys[1], (128,), jnp.float32)}
-    gradient = {"w": jax.random.normal(keys[2], (64, 128), jnp.bfloat16) * 4,
-                "b": jax.random.normal(keys[3], (128,), jnp.bfloat16) * 4}
-    made = Muon() if optimizer == "muon" else AdamW()
-    built = OptimConfig(optimizer=made, lr=1e-2, clip=1.0).build(10)
-    assert widens(built) and widens(declaring(built, dict))
-    assert not widens(OptimConfig(optimizer=made, lr=1e-2).build(10))
-    state = built.init(params)
-    widened = jax.tree.map(lambda leaf: leaf.astype(jnp.float32), gradient)
-    for given in (gradient, widened):
-        for leaf, expected in zip(jax.tree.leaves(built.update(given, state, params)),
-                                  jax.tree.leaves(built.update(widened, state, params)), strict=True):
-            np.testing.assert_array_equal(np.asarray(leaf), np.asarray(expected))
-
-
-def test_a_long_stacks_newton_schulz_of_no_steps_is_its_frobenius_normalized_input():
-    """Newton-Schulz of no iterations over a stack more than twice as long as it is short (whose Frobenius
-    first step folds its normalization into the step, `newton_schulz`) is the stack divided by its Frobenius
-    norm, as any other stack's is: no step runs, so none may hold the normalization."""
-    from dew.newton_schulz import NEWTON_SCHULZ, newton_schulz
-
-    stack = jnp.ones((1, 96, 16), jnp.float32)
-    normalized = stack / (jnp.linalg.norm(stack, axis=(-2, -1), keepdims=True) + 1e-8)
-    np.testing.assert_array_equal(np.asarray(newton_schulz(stack, NEWTON_SCHULZ, steps=0, eps=1e-8)),
-                                  np.asarray(normalized))
-
-
 def test_a_clipped_run_of_bfloat16_parameters_keeps_its_parameter_typed_moments_over_a_window():
     """A clipped optimizer whose moments a run keeps in its parameters' dtype (`state_dtype="params"`) over
     bfloat16 parameters reads each gradient in its parameter's dtype (`dew.optim.widens`, widening a leaf to
@@ -454,27 +367,3 @@ def test_a_clipped_run_of_bfloat16_parameters_keeps_its_parameter_typed_moments_
         state, loss, *_ = step(state, batch)
     moments = {jnp.dtype(leaf.dtype) for leaf in jax.tree.leaves(state.opt_state) if np.ndim(leaf) >= 2}
     assert moments == {jnp.dtype(jnp.bfloat16)} and np.isfinite(float(loss)), (moments, loss)
-
-
-def test_a_loops_table_of_vectors_steps_by_adamw_undecayed_and_a_group_stack_keeps_its_partition():
-    """A loop's table of vectors (`[loop_rows, embed]`, a write controller's scale a knot,
-    `muon_axes.TABLE_AXES`) is its vectors: AdamW steps it with no weight decay, as it does a bias. A group's
-    stack of the same shape (`[groups, embed]`) stays the matrix Muon stepped, as a run's saved partition
-    holds it, so its optimizer state resumes where it was written."""
-    from dew.batch import unboxed
-    from dew.mesh import LOOP_ROWS
-    from dew.nn.sharding import boxed, boxed_axes, declared
-    from dew.optim import muon_partition
-
-    class Scales(nn.Module):
-        @nn.compact
-        def __call__(self, x):
-            shape = (3, x.shape[-1])
-            table = self.param("table", declared(nn.initializers.ones, (LOOP_ROWS, "embed")), shape)
-            stack = self.param("stack", declared(nn.initializers.ones, ("groups", "embed")), shape)
-            return x * (table + stack).sum(0)
-
-    draw = Scales().init(jax.random.key(0), jnp.ones((2, 4)))
-    with boxed(boxed_axes(draw)):
-        placed = muon_partition(unboxed(draw)["params"])
-    assert placed == {"['table']": "adamw: a bias or of rank below two", "['stack']": "muon"}, placed

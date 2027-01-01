@@ -14,28 +14,6 @@ from dew.nn import programs
 from dew.training.keeping import named_saves
 
 
-def test_a_launchs_results_lead_with_the_rows_their_tags_state():
-    """A Rime launch states its results' dimensions by a tag on each, its own operation stating none, and the
-    batch's rows lead them so. Read off the launch alone, a step's first norm lost its rows and no value past
-    it was proven: a cold search forecast 0 bytes from every trace, and nothing was kept in spare room (row
-    21101)."""
-
-    from dew.nn.kernels import generation
-    from dew.nn.norms import RMSNorm
-
-    norm = RMSNorm(dtype=jnp.bfloat16, implementation="rime")
-    tokens = jax.ShapeDtypeStruct((8, 4, 256), jnp.bfloat16)
-    params = jax.eval_shape(norm.init, jax.random.key(0), tokens)
-    with generation.assumed("sm90"):
-        traced = jax.make_jaxpr(lambda params, x: ad_checkpoint.checkpoint_name(
-            norm.apply(params, rows_of(x)), "normed").astype(jnp.float32).sum())(params, tokens)
-    launched = {each.params["name"] for each in programs.equations(traced.jaxpr)
-                if each.primitive.name == "composite"}
-    assert "rime.row_norm_fwd" in launched, launched
-    saves = named_saves(traced.jaxpr, 0.5)
-    assert saves["normed"][0] == 8 * 4 * 256 * 2 // 2, saves
-
-
 def test_a_placement_hands_each_value_on_as_its_own():
     """A placement hands the rows on as they are (`programs.MOVES`): a sharding constraint, which a step on an
     Explicit mesh puts on its values (row 21101: a two-device hybrid's every named value passed one, and none

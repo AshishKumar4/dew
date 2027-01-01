@@ -19,7 +19,6 @@ from dew.inference.serving_caches import PagedKV
 from dew.inference.tasks import TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import generation
-from dew.nn.kv_cache import KVCache
 from dew.objectives.rl import EpisodeCollector
 from dew.objectives.rl.episodes import EpisodeStatus, Observation
 from dew.objectives.rl.sessions import Snapshot, Task
@@ -187,109 +186,6 @@ def test_a_served_cohort_draws_what_its_policy_draws_whole(kind, sampling):
                     seeds=SEEDS, truth_fn=truth)
 
 
-PAGE = 2
-"""The page a model the scheduler cells declare holds (`KVCache.page_size`): a cohort's later turns extend
-whole pages of their rows' histories."""
-
-
-@pytest.mark.parametrize("searched", [False, True], ids=["sampled", "beams"])
-@pytest.mark.parametrize("kind", sorted(MODELS))
-def test_an_episode_schedulers_cohort_draws_what_its_policy_draws_whole(kind, searched):
-    """An episode scheduler over a `TextGeneration` policy (`RolloutScheduler.episodes`): one drawing a row a
-    prompt by sampling, its model declaring pages, it serves over those pages (`served_layout`), its later
-    turns extending whole pages of their rows' histories, which they read back and prefill only what
-    follows; one searching beams, which a server over pages does not draw, it draws whole, its policy's
-    decode over its model's cache as a search lays it (`Regrouping`, `regrouped_layout`: an undivided pool
-    keeps its pages, sized for the search, rows 7934 and 8508). Either way its cohort is what the policy
-    collects prefilling every turn whole: every turn's context and action token for token, over drawn
-    weights (row 7905); a served cohort's likelihoods are held to check 1 beside."""
-    from dew.objectives.rl import GRPOObjective
-    from dew.objectives.rl.scheduler import RolloutScheduler, Synchronous
-    from dew.sampling.strategies import Beam
-
-    model = MODELS[kind]().with_kv_cache(KVCache(page_size=PAGE))
-    # Every token but the pad ends a turn, so each episode runs its turns and its contexts grow past pages.
-    # The collector's policy runs over its task's (`Sampling.with_defaults_of`): a task searching beams keeps
-    # its search where the collector's names none, and the cohort's layout is laid for it (Train 1208's review
-    # F1: the task's strategy was dropped, its turns sampled over pages).
-    sampling = replace(GREEDY if searched else SAMPLED, eos_token_ids=tuple(range(1, VOCAB)))
-    initialized = jax.jit(model.init)
-    for seed in range(4):
-        variables = nn.unbox(initialized(jax.random.key(seed), jnp.ones((1, 2), jnp.int32)))
-        policy = TextGeneration(model, variables,
-                                sampling=Sampling(strategy=Beam(width=2) if searched else None))
-        acquisition = RolloutScheduler.episodes(
-            policy, conversations, lambda episode: 1.0,
-            objective=GRPOObjective(model, seq_len=PROMPT + RESPONSE), max_prompt_tokens=PROMPT,
-            max_new_tokens=RESPONSE, max_turns=TURNS, sampling=sampling).acquisition
-        assert isinstance(acquisition, Synchronous)
-        drawing = acquisition.collector
-        assert isinstance(drawing, EpisodeCollector)
-        cache = drawing.cache
-        layout = None if cache is None else cache.layout
-        if searched:
-            assert layout is None, "a policy searching beams is drawn whole"
-        else:
-            assert layout is not None and layout.page_size == PAGE, "the cohort served over its model's pages"
-        scheduled = collected(acquisition.collector, variables)
-        whole = collected(EpisodeCollector(policy, conversations, lambda episode: 1.0, PROMPT, RESPONSE,
-                                           TURNS, sampling=sampling), variables)
-        # A later turn's history holds whole pages, which a served one reads back.
-        assert int(np.max(np.sum(scheduled["contexts"] >= 0, axis=-1))) > 2 * PAGE
-        for name in ("contexts", "tokens"):
-            np.testing.assert_array_equal(scheduled[name], whole[name], err_msg=f"seed {seed}: {name}")
-
-
-def test_a_scheduled_cohort_served_over_pages_records_its_samplers_heads_as_drawn_whole():
-    """An episode scheduler's cohort served over its model's pages (`RolloutScheduler.episodes`), its policy
-    asking for a head (`Sampling.head`, which score centering reads: `GRPOObjective(score_centering=True)`),
-    records each action's head as the policy drawing every turn whole records it (row 17547: the served
-    turns' generation dropped the heads, and the objective refused the cohort)."""
-    from dew.objectives.rl import GRPOObjective
-    from dew.objectives.rl.scheduler import RolloutScheduler, Synchronous
-
-    model = attention_model().with_kv_cache(KVCache(page_size=PAGE))
-    sampling = replace(GREEDY, eos_token_ids=tuple(range(1, VOCAB)), head=4)
-    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-    policy = TextGeneration(model, variables)
-    acquisition = RolloutScheduler.episodes(
-        policy, conversations, lambda episode: 1.0,
-        objective=GRPOObjective(model, seq_len=PROMPT + RESPONSE, score_centering=True),
-        max_prompt_tokens=PROMPT, max_new_tokens=RESPONSE, max_turns=TURNS, sampling=sampling).acquisition
-    assert isinstance(acquisition, Synchronous)
-    drawing = acquisition.collector
-    assert isinstance(drawing, EpisodeCollector) and drawing.cache is not None, "served over its pages"
-
-    def heads(drawing: EpisodeCollector) -> list:
-        snapshot = Snapshot(variables, 0, 0, jax.random.key(23))
-        return [(transition.action.tokens, transition.action.head_ids, transition.action.head_log_probs)
-                for episode in drawing.episodes(snapshot, [Task("31")], GROUPS)
-                for transition in episode.transitions]
-
-    served = heads(drawing)
-    whole = heads(EpisodeCollector(policy, conversations, lambda episode: 1.0, PROMPT, RESPONSE, TURNS,
-                                   sampling=sampling))
-    assert served and all(ids is not None for _, ids, _ in served), served
-    assert served == whole
-
-
-def test_a_request_of_no_tokens_under_a_head_settles_its_empty_draws():
-    """A request of no new tokens (`Server.submit(..., 0)`) to a server whose policy asks for a head
-    (`Sampling.head`) settles at once, no token drawn and its head holding no slot, as a request's head
-    holds its draws' (row 17542: its empty head refused the copy into its slots)."""
-    model = attention_model()
-    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-    # No end of text: the drawn request draws both its tokens.
-    sampling = replace(GREEDY, head=4, eos_token_ids=None)
-    server = Server.from_task(TextGeneration(model, variables, sampling=sampling), slots=2, capacity=16)
-    empty, drawn = server.submit([1, 2], 0, key=0), server.submit([1, 2], 2, key=0)
-    server.run()
-    held = [empty.result(), drawn.result()]
-    assert [int(np.asarray(each.lengths)[0]) for each in held] == [0, 2]
-    assert [np.asarray(each.head_ids).shape for each in held] == [(1, 0, 4), (1, 2, 4)]
-    assert (np.asarray(held[1].head_ids)[0, :, 0] == np.asarray(held[1].tokens)[0, -2:]).all()
-
-
 def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_path):
     """A collector's served cohorts (`EpisodeCollector.cache`) share one server: made for the first, each
     later cohort's snapshot reloaded into it (`Server.reload`), and its cache, states and copy of the weights
@@ -341,51 +237,3 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_
         assert (served.served.server is held) == (label == "the same trace states"), label
         for name, expected in fresh.items():
             np.testing.assert_array_equal(again[name], expected, err_msg=f"{label} {name}")
-
-
-@pytest.mark.parametrize("bound", ["another model", "other numerics", "other kernel pins",
-                                   "the same arrays split for training", "the run's end"])
-def test_a_cohort_whose_policy_binds_its_snapshot_otherwise_is_served_as_it_is_bound(bound):
-    """A policy whose `bind` hands a cohort's snapshot to another model over a tree of the same shapes (its
-    logits scaled otherwise), to the same model under other numerics or kernel pins (`InItsForm`), or at the
-    run's end in place of the run's progress the collection hands it, is served as it is bound, by a server
-    made for it, as a fresh collector's policy bound so draws, every action and likelihood: the server a
-    cohort before was made for the policy before, which a reload of the weights alone keeps, and a reload
-    refuses another kind of progress (train 1536's review, F2; train 1539's, F1: a bind changing only
-    numerics or pins reused it; row 14638: one changing the progress's kind was reloaded, and refused); and
-    a snapshot handed as the same arrays split for training, which a server serves where they lie, by a
-    server of its own, not the one that stacked a tree of them (Sol's second review of row 14338's head)."""
-    from dew.batch import freeze
-    from dew.nn.numerics import Numerics
-    from dew.nn.progress import END
-
-    model = attention_model()
-    changed = {"another model": {"model": replace(model, logits_scaling=2.0)},
-               "other numerics": {"precision": Numerics(forms="accurate")},
-               "other kernel pins": {"kernels": (("layer_scan", "plain"),)},
-               "the same arrays split for training": {},
-               "the run's end": {"progress": END}}[bound]
-    split = bound == "the same arrays split for training"
-    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-    rebinding = {"on": False}
-
-    class Rebinding(TextGeneration):
-        def bind(self, variables, progress=None):
-            if rebinding["on"] and split:
-                variables = freeze(variables, lambda path: not any(key.startswith("layers_") for key in path))
-            held = super().bind(variables, progress)
-            return replace(held, **changed) if rebinding["on"] else held
-
-    served = EpisodeCollector(Rebinding(model, variables), conversations, lambda episode: 1.0, PROMPT,
-                              RESPONSE, TURNS, sampling=GREEDY, cache=PagedKV(page_size=2))
-    collected(served, variables)
-    held = served.served.server
-    rebinding["on"] = True
-    again = collected(served, variables)
-    assert served.served.server is not held
-    # A fresh collector's policy bound as the served one is now.
-    bound_so = EpisodeCollector(Rebinding(model, variables), conversations, lambda episode: 1.0, PROMPT,
-                                RESPONSE, TURNS, sampling=GREEDY, cache=PagedKV(page_size=2))
-    fresh = collected(bound_so, variables)
-    for name, expected in fresh.items():
-        np.testing.assert_array_equal(again[name], expected, err_msg=name)

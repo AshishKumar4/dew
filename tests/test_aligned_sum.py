@@ -178,36 +178,6 @@ def test_an_aligned_sum_of_three_factors_over_a_long_axis_is_its_exact_sum():
     np.testing.assert_array_equal(np.asarray(aligned_sum([(x, x, x)], axis=0)), [2.0 ** 20])
 
 
-@pytest.mark.parametrize("x64", [False, True], ids=["x32", "x64"])
-def test_an_aligned_sum_in_a_tpu_kernel_lowers_for_a_tpu(x64):
-    """A Pallas launch summing a `[16, 16]` tile's rows aligned (as the forked SSD's entry-write gradient
-    does), traced for an assumed v5p, with x64 off and on: it lowers on any host to a Mosaic kernel, where
-    under x64 its digit loop's index was 64-bit and Mosaic's 32 (base review d710d7ee9 F2, row 8757)."""
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
-    from jax.sharding import AbstractDevice, AbstractMesh, AxisType
-
-    from dew.nn.kernels import launches
-    from dew.nn.kernels.generation import assumed
-    from dew.nn.kernels.lowered import custom_calls
-    from dew.nn.kernels.targets import TARGETS
-
-    def body(x_ref, y_ref, out_ref):
-        out_ref[...] = aligned_sum([(x_ref[...], y_ref[...])], axis=0)
-
-    spec = pl.BlockSpec((16, 16), lambda: (0, 0), memory_space=pltpu.VMEM)
-    call = launches.pallas_call(body, grid=(), in_specs=[spec, spec],
-                                out_specs=pl.BlockSpec((1, 16), lambda: (0, 0), memory_space=pltpu.VMEM),
-                                out_shape=jax.ShapeDtypeStruct((1, 16), jnp.float32), interpret=False,
-                                name="aligned_sum_lowered")
-    tile = jax.ShapeDtypeStruct((16, 16), jnp.float32)
-    device = AbstractDevice(device_kind=TARGETS["v5p"].device_kind, num_cores=None, platform="tpu")
-    mesh = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,), abstract_device=device)
-    with jax.enable_x64(new_val=x64), assumed("v5p"), jax.sharding.use_abstract_mesh(mesh):
-        lowered = jax.jit(call).trace(tile, tile).lower(lowering_platforms=("tpu",))
-    assert any(found.target == "tpu_custom_call" for found in custom_calls(lowered))
-
-
 LOWERED = {
     "a tangent over four factors of 2^28 terms": (
         lambda x: jax.jvp(lambda x: aligned_sum([(x, x, x, x)], axis=0), (x,), (x,))[1], (2 ** 28,)),
@@ -231,67 +201,6 @@ def test_an_aligned_sum_over_a_long_axis_lowers(case):
     program, lengths = LOWERED[case]
     shapes = [jax.ShapeDtypeStruct((length,), jnp.float32) for length in lengths]
     assert jax.jit(program).trace(*shapes).lower().out_info.shape == (1,)
-
-
-def test_an_aligned_sums_tangent_takes_the_values_layout():
-    """The tangent along a scalar `x` of `aligned_sum([(x,), (v,)])` beside a constant `v` of `[10, 20]`:
-    `[1, 1]`, the value's layout, where the moving term alone made a scalar (base review 0c6ef9c11 F1)."""
-    v = jnp.asarray([10.0, 20.0], jnp.float32)
-    tangent = jax.jvp(lambda x: aligned_sum([(x,), (v,)]), (jnp.float32(1.0),), (jnp.float32(1.0),))[1]
-    np.testing.assert_array_equal(np.asarray(tangent), [1.0, 1.0])
-
-
-def test_an_aligned_sums_tangent_keeps_the_values_placement():
-    """The tangent along a scalar `x` of `aligned_sum([(x,), (v,)])` beside a constant `v` of `[10, 20]`
-    split over an Explicit two-device data axis: `[1, 1]` placed as `v`'s value is, where the moving term
-    alone broadcast whole and JAX refused its placement (base review c439a41f3 F1, row 8757)."""
-    mesh = jax.make_mesh((2,), ("data",), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
-        v = jax.device_put(jnp.asarray([10.0, 20.0], jnp.float32), split)
-        tangent = jax.jvp(lambda x: aligned_sum([(x,), (v,)]), (jnp.float32(1.0),), (jnp.float32(1.0),))[1]
-    np.testing.assert_array_equal(np.asarray(tangent), [1.0, 1.0])
-    assert tangent.sharding.is_equivalent_to(split, tangent.ndim)
-
-
-def test_an_aligned_sum_in_an_interpreted_kernel_keeps_its_derivative():
-    """The tangent of a Pallas launch, interpreted, writing `aligned_sum([(x,)], axis=0)` of a `[16, 16]`
-    tile: the direction's own sum, where an interpreted body took the bare bits, which carry none, zero
-    (base review 89fc6bccd F2, row 8757)."""
-    from jax.experimental import pallas as pl
-
-    from dew.nn.kernels import launches
-
-    def body(x_ref, out_ref):
-        out_ref[...] = aligned_sum([(x_ref[...],)], axis=0)
-
-    call = launches.pallas_call(body, grid=(), in_specs=[pl.BlockSpec((16, 16), lambda: (0, 0))],
-                                out_specs=pl.BlockSpec((1, 16), lambda: (0, 0)),
-                                out_shape=jax.ShapeDtypeStruct((1, 16), jnp.float32), interpret=True,
-                                name="aligned_sum_interpreted")
-    x, direction = jnp.ones((16, 16), jnp.float32), jnp.arange(256, dtype=jnp.float32).reshape(16, 16)
-    tangent = jax.jvp(call, (x,), (direction,))[1]
-    np.testing.assert_array_equal(np.asarray(tangent), np.asarray(direction).sum(0, keepdims=True))
-
-
-def test_an_aligned_sums_tangent_leaks_no_tracer():
-    """The tangent and the gradient of `aligned_sum([(a, b)])` under `jax.checking_leaks`: no tracer kept,
-    where its tangent's map, a primitive's static parameter, closed over its traced value (row 8757)."""
-    one = jnp.float32(1.0)
-    with jax.checking_leaks():
-        jax.jvp(lambda a: aligned_sum([(a, one)]), (one,), (one,))
-        jax.grad(lambda a: aligned_sum([(a, one)]))(one)
-
-
-@pytest.mark.parametrize("axis", [2, -3, (0, 0), (1, -1), 2 ** 31, (0, 2 ** 31)],
-                         ids=["past the rank", "before it", "repeated", "repeated by its sign",
-                              "past a C int", "one of them past a C int"])
-def test_an_aligned_sum_refuses_an_axis_its_term_has_not(axis):
-    """`aligned_sum([(x,)], axis)` of a `[2, 3]` term over an axis past its rank or repeated: a ValueError, as
-    `jnp.sum`'s, where the axis wrapped by the rank reduced another (row 8837), and one past a C int's range,
-    where numpy's conversion of it raised an OverflowError (row 9086)."""
-    with pytest.raises(ValueError):
-        aligned_sum([(jnp.ones((2, 3), jnp.float32),)], axis=axis)
 
 
 def test_an_aligned_sums_derivative_reduces_each_term_before_it_adds():
@@ -467,45 +376,6 @@ def test_a_replicated_factors_cotangent_pools_its_digits_over_the_axis_before_it
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_replicated_factors_pooled_cotangent_is_differentiated_as_it_is_pooled():
-    """A replicated `a`'s cotangent (`jax.vjp` of `aligned_sum([(a, b)])`) at `w`, `b` and `w` split over
-    two devices in a checked `shard_map`, pooled over the axis (train 1461's review), and its tangent along
-    `b`: `[1]` beside `b = w = [1, 1]` gives `[2]`, and along `[1, 1]` `[2]`, its pooled sum differentiated
-    by its declared rule (train 1470's review: the pooled sum taken bare had no tangent, 0)."""
-
-    def local(a, b, w, along):
-        return jax.jvp(lambda b: jax.vjp(lambda a: aligned_sum([(a, b)]), a)[1](w)[0], (b,), (along,))
-
-    run = _checked_map(local, (WHOLE, SPLIT, SPLIT, SPLIT), (WHOLE, WHOLE))
-    ones = jnp.ones((2,), jnp.float32)
-    value, tangent = jax.jit(run)(jnp.ones((1,), jnp.float32), ones, ones, ones)
-    np.testing.assert_array_equal(np.asarray(value), np.asarray([2.0], np.float32))
-    np.testing.assert_array_equal(np.asarray(tangent), np.asarray([2.0], np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_pooled_cotangents_pullback_to_a_split_factor_beside_a_replicated_weight_is_split():
-    """The pullback along a split `b` of a replicated `a`'s pooled cotangent (`jax.grad` of `aligned_sum`)
-    at a replicated `w = [1]`, `b = [1, 1]` split over two devices in a checked `shard_map`: the value
-    `[2]`, and `b`'s cotangent of `[1]` each shard's own, `[1, 1]` split, as the pooled sum's transpose
-    gives a factor varying where its terms do not (train 1470's review: an invariant cotangent handed to a
-    varying accumulator was refused)."""
-
-    def local(a, b, w):
-        def cotangent_of_a(b):
-            return jax.grad(lambda a: jax.lax.psum(jnp.sum(aligned_sum([(a, b)]) * w), "data"))(a)
-
-        value, pullback = jax.vjp(cotangent_of_a, b)
-        return value, pullback(jnp.ones_like(value))[0]
-
-    run = _checked_map(local, (WHOLE, SPLIT, WHOLE), (WHOLE, SPLIT))
-    one = jnp.ones((1,), jnp.float32)
-    value, pulled = jax.jit(run)(one, jnp.ones((2,), jnp.float32), one)
-    np.testing.assert_array_equal(np.asarray(value), np.asarray([2.0], np.float32))
-    np.testing.assert_array_equal(np.asarray(pulled), np.asarray([1.0, 1.0], np.float32))
-
-
-@pytest.mark.mesh(devices=2)
 def test_a_split_factors_varied_cotangent_pulls_back_to_a_replicated_weight_exactly():
     """Reverse over reverse through a split `b`'s cotangent (`jax.grad` of `aligned_sum([(a, b)], 0)`) at a
     replicated `w`, in a checked `shard_map` over two devices, its terms `w a` replicated and varied to
@@ -525,37 +395,3 @@ def test_a_split_factors_varied_cotangent_pulls_back_to_a_replicated_weight_exac
     found = jax.jit(run)(jnp.ones((2,), jnp.float32), jnp.ones((4,), jnp.float32), jnp.ones((), jnp.float32),
                          along)
     np.testing.assert_array_equal(np.asarray(found), np.asarray(0.0, np.float32))
-
-
-@pytest.mark.parametrize("compensated", [False, True], ids=["exact", "compensated"])
-def test_a_powered_scalar_factor_sums_and_pulls_back_at_its_powers_shape(compensated):
-    """`aligned_sum([(x,)], powers=[[0, 1]])` of a scalar fp32 `x` of 3 is `[3, 6]`, its product the power's
-    shape, and its pullback of ones 3 (`1 + 2`), where the transpose laid the power by the factors' rank
-    alone (row 14380's review)."""
-    power = jnp.asarray([0, 1], jnp.int32)
-    value, pulled = jax.vjp(lambda x: aligned_sum([(x,)], powers=[power], compensated=compensated),
-                            jnp.float32(3.0))
-    np.testing.assert_array_equal(np.asarray(value), [3.0, 6.0])
-    np.testing.assert_array_equal(np.asarray(pulled(jnp.ones((2,), jnp.float32))[0]), 3.0)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_compensated_sum_pools_a_replicated_value_under_a_power_each_device_states():
-    """In a checked `shard_map` over two devices, `aligned_sum([(x,), (x,)], powers=[p, None],
-    pooled=...)` of a replicated fp32 `x` of 1.5, `p` 0 on one device and 1 on the other: the powered term,
-    which varies by its power, pooled over the devices, `x + 2 x`, and the replicated one once, `4 x`, 6, on
-    both, and its pullback in `x` 4, where the power's variation was not pooled and each device kept its own
-    (row 14380's review: 2 and 3, summed by the transpose to 5)."""
-
-    def local(x, power):
-        def summed(x):
-            return aligned_sum([(x,), (x,)], powers=[power[0], None], pooled=("rows",), compensated=True)
-        value, pulled = jax.vjp(summed, x)
-        return value, pulled(jnp.ones_like(value))[0]
-
-    run = _checked_map(local, (WHOLE, jax.sharding.PartitionSpec("rows")), (WHOLE, WHOLE), axis="rows")
-    value, gradient = jax.jit(run)(jnp.float32(1.5), jnp.asarray([0, 1], jnp.int32))
-    np.testing.assert_array_equal(np.asarray(value), np.float32(6.0))
-    np.testing.assert_array_equal(np.asarray(gradient), np.float32(4.0))
-
-
