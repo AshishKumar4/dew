@@ -447,13 +447,16 @@ def fp8_reloaded(incoming, served,
     olds, served_tree = jax.tree.flatten(served, is_leaf=_fp8_bank)
 
     def whole(bank):
-        if not isinstance(bank.codes, Stacked) or not isinstance(bank.scales, Stacked):
-            return dataclasses.replace(bank, codes=held(bank.codes), scales=held(bank.scales)).unlaid()
-        rows = [whole(dataclasses.replace(bank, codes=codes, scales=scales))
-                for codes, scales in zip(bank.codes.rows, bank.scales.rows, strict=True)]
-        return dataclasses.replace(bank, codes=Stacked(tuple(row.codes for row in rows), bank.codes.leading),
-                                   scales=Stacked(tuple(row.scales for row in rows), bank.scales.leading),
-                                   laid=None)
+        codes, scales = bank.codes, bank.scales
+        if isinstance(codes, Stacked) and isinstance(scales, Stacked):
+            rows = [whole(dataclasses.replace(bank, codes=each, scales=scale))
+                    for each, scale in zip(codes.rows, scales.rows, strict=True)]
+            return dataclasses.replace(bank, codes=Stacked(tuple(row.codes for row in rows), codes.leading),
+                                       scales=Stacked(tuple(row.scales for row in rows), scales.leading),
+                                       laid=None)
+        # A run's rows still to stack hold both planes so.
+        assert not isinstance(codes, Stacked) and not isinstance(scales, Stacked)
+        return dataclasses.replace(bank, codes=held(codes), scales=held(scales)).unlaid()
 
     def paired(new, old) -> tuple:
         if not _fp8_bank(old) or (_fp8_bank(new) and new.laid == old.laid):
