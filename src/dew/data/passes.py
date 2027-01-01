@@ -274,7 +274,7 @@ class CutIterator(pygrain.DatasetIterator):
 
 
 class Carrier:
-    """The counts a rewind hands a program's Grain step's input (`INPUT_DRAWS`), held by the one read of the
+    """The counts a program's Grain step's stream hands its input (`INPUT_DRAWS`), held by the one read of the
     step's stream that holds the input's own copy (`DrawnIterator`, `owned`), which takes them as it opens on
     whatever thread opens it, none past that read's next row (the review of row 21691's fix: a read's
     context reached no input a thread of the step's own opened)."""
@@ -426,17 +426,21 @@ class DrawnIterator(pygrain.DatasetIterator):
 
     def set_state(self, state) -> None:
         # Its own mark taken off, the stream it wraps given its own position, a mark of a stream beneath it
-        # kept for that stream (the review of row 21676's fix: a program's iterator was handed the mark).
-        if DRAWS_HIDDEN in state and not self._said:
+        # kept for that stream (the review of row 21676's fix: a program's iterator was handed the mark). The
+        # counts handed a step's input (`dew.data.mixing.drawn_onto`) are a Grain step's stream's own unless
+        # its input's mark stands beside them, its input open within its own position, whose step beneath
+        # takes them (row 21741: the input of a lazy step read through another dropped those handed it).
+        takes = self._mark == COUNTS_NATIVE_DRAWS and DRAWN_INPUT not in state
+        if takes and DRAWS_HIDDEN in state and not self._said:
             self._said = True
             _log.warning("%s holds a random map's draws within a part of its position that opens afresh "
                          "each pass, past any step of Dew's, so each pass draws as the first did",
                          self._drawn.name)
         if self._carrier is not None:
-            handed = state.get(INPUT_DRAWS)
+            handed = state.get(INPUT_DRAWS) if takes else None
             self._carrier.handed = handed if isinstance(handed, Mapping) else None
-        self._rows.set_state({key: part for key, part in state.items()
-                              if key not in (self._mark, INPUT_DRAWS, DRAWS_HIDDEN)})
+        taken = (self._mark, INPUT_DRAWS, DRAWS_HIDDEN) if takes else (self._mark,)
+        self._rows.set_state({key: part for key, part in state.items() if key not in taken})
 
 
 class Passes(pygrain.IterDataset):

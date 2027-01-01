@@ -53,11 +53,11 @@ from tyro.conf._confstruct import _SubcommandConfig
 import dew.io
 from dew import _computing, _records, registry, training
 from dew._cleanup import attempted, exited
-from dew._coordination import agree_process_phase, agreed, agreed_from_process_zero, agreed_same
+from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
 from dew._flags import flag_selected, implied_subcommand
 from dew._members import declared_type, member_fields, parameters
-from dew._records import JSON, scoped, text
+from dew._records import JSON, scoped
 from dew.checkpoints import RUN_FILE, Checkpoints, location
 from dew.config.release import Release
 from dew.config.sweep import RandomSearch, Search, Space, read_ledger, write_ledger
@@ -112,7 +112,7 @@ from dew.training.profiling import ProfileReport, ProfileWindow
 from dew.training.quantization import quantize_trunk
 from dew.training.rollout import Rollout
 from dew.training.targets import AheadTarget, LowerFor
-from dew.training.tracker import LocalTracker, Tracker, Trackers, WandbTracker
+from dew.training.tracker import RunJournal, Tracker, Trackers, WandbTracker
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -270,9 +270,9 @@ def partitioned(groups: Sequence[ParamGroup]) -> tuple[tuple[str, tuple[str, ...
     return tuple((group.name, group.patterns, group.bounds is not None) for group in groups)
 
 
-def _local_tracker(directory: str, name: str):
+def _local_tracker(directory: str, name: str) -> RunJournal:
     """Return the journal of a run, kept where its local records are (`local_records`)."""
-    return LocalTracker(local_records(directory, name, "tracking"))
+    return RunJournal(local_records(directory, name, "tracking"))
 
 
 def _closed(tracker, primary: BaseException | None,
@@ -1145,16 +1145,11 @@ class RunConfig:
         return type(self)._from_saved({name: value for name, value in named[1].items() if name not in CHAINS})
 
     @staticmethod
-    def _saved_record(directory: str, timing: Callable[[], str | None] | None = None
-                      ) -> Mapping[str, object] | None:
-        """The record of the saved run in its checkpoints' `directory` (`run_record`), its memory's residual
-        reads stating no timing, as a record written before the timing was recorded holds them, read at the
-        one `timing` gives (its step's stored tables, `Checkpoints.memory_timing`; row 17554); None where none
-        was saved."""
-        saved = epath.Path(directory) / RUN_FILE
-        if not saved.exists():
-            return None
-        return run_record(_memory_timed(json.loads(saved.read_text()), timing))
+    def _read_record(text: str, timing: Callable[[], str | None] | None = None) -> Mapping[str, object]:
+        """The saved run's record `text` holds (`run_record`), its memory's residual reads stating no timing,
+        as a record written before the timing was recorded holds them, read at the one `timing` gives (its
+        step's stored tables, `Checkpoints.memory_timing`; row 17554)."""
+        return run_record(_memory_timed(json.loads(text), timing))
 
     @classmethod
     def cli(cls, args: Sequence[str] | None = None, *, default: Self | None = None) -> Self:
@@ -1819,11 +1814,8 @@ class RunConfig:
             # state restored: the record held, and written as the fit starts, past its directory's check
             # (row 21680: written here, a directory the run could not write ended it before that check).
             admitted = self._agree_resume(read, built, dataset)
-            standing = epath.Path(checkpoints.directory) / RUN_FILE
-            found = agreed_from_process_zero("the run's record admitted",
-                                             lambda: standing.read_text() if standing.exists() else None)
-            checkpoints.hold_run(_launched_apart(self.record()),
-                                 None if found is None else text(found, "the run's admitted record"))
+            # The record the resume read, none read afresh outside the fit's recovery (row 21726).
+            checkpoints.hold_run(_launched_apart(self.record()), read.accepted)
             agreed("run metadata", record_run)
             with self.traced():
                 finish = None if after is None else lambda state: after(state, checkpoints.directory)

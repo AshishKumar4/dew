@@ -1285,6 +1285,11 @@ class Files(Dataset):
             return {"class_names": self._metadata.get("class_names", {})}
         return {}
 
+    def committed_facts(self) -> Mapping[str, object]:
+        """What its committed manifest says (`stated`), no record's file opened; none of files not committed
+        (`dew.data.sources.base.committed_facts`)."""
+        return self._metadata if self.committed is not None else {}
+
     @cached_property
     def _metadata(self) -> Mapping[str, object]:
         if self.committed is not None:

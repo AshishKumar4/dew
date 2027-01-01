@@ -190,8 +190,9 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
     from dew.decision.layout import SegmentLayout, Specials
     from dew.decision.objective import tokenizer_of
     from dew.decision.task import DecideSettings, _held_processor
-    from dew.inference.tasks import RunProcessor, _hold, recorded_files, recorded_tokenizer
+    from dew.inference.tasks import RunProcessor, recorded_files, recorded_tokenizer
     from dew.interop.processors import source_files
+    from dew.interop.saved_sources import _hold
     from dew.interop.sources import SourceReference
     from dew.registry import trust_sources, trusts_source
 

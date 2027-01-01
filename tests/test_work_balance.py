@@ -27,6 +27,7 @@ from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, concat
 from dew.data.balance import _WholeBatches, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
+from dew.data.facts import removed
 from dew.data.pipeline import LAID_DOCUMENTS, Mixture, Phases, Pipeline, Rejected
 from dew.data.plan import PlanChanged
 from dew.data.ramp import ramped
@@ -1416,31 +1417,41 @@ class _Counted(Memory):
 
 
 @dataclasses.dataclass(frozen=True)
-class SixteenRows(pygrain.MapTransform):
-    """A step that says it keeps `text` of rows stated sixteen, and no field of rows stated otherwise."""
+class TextKeptAt(pygrain.MapTransform):
+    """A step that says it keeps `text` of rows stated `rows`, and drops it of rows stated otherwise, whatever
+    shape it holds (`dew.data.facts.removed`)."""
 
-    def declared(self, facts):
-        fields = dict(facts.get("fields", {}))
-        return {**facts, "fields": fields if facts.get("rows") == 16 else {
-            name: shape for name, shape in fields.items() if name != "text"}}
+    rows: int
+
+    def declared(self, stated):
+        return stated if stated.get("rows") == self.rows else removed(stated, "text")
 
     def map(self, element: dict) -> dict:
         return element
 
 
-def test_a_balanced_join_gives_the_steps_past_it_its_members_counts_added():
+@pytest.mark.parametrize("read", ["indexed", "streamed"])
+def test_a_balanced_join_gives_the_steps_past_it_its_members_counts_added(read):
     """A join of two chains, each a read stating eight rows (a join of chains, not of stores, which one store
     joins), past it a step keeping `text` only of rows stated sixteen, balanced by its rows' work: the
     balance gives the step the join's sixteen rows, its members' counts added, so its work is read along
-    `text` and every row is dealt once (row 21657: the balance merged a join's facts as a mixture's, its
-    counts not added; row 21712: its witness read the facts alone, not what the balanced read gave the
-    step)."""
+    `text` and every row is dealt once; the step keeping it only of rows stated eight, a member's count, keeps
+    none, and no work is read (row 21657: the balance merged a join's facts as a mixture's, its counts not
+    added; row 21712: its witness read the facts alone, not what the balanced read gave the step; row 21739:
+    its step dropped `text` of a fixed shape alone, which the rows held of none, and kept it of any count);
+    read by index or as a stream (row 21788: a stream's join was given none of its stores' stated rows)."""
     rows = [[{"index": np.asarray(start + index), "text": np.full(4, start + index + 1, np.int32)}
              for index in range(8)] for start in (0, 8)]
-    joined = concat([Pipeline(_Counted(rows[0])), Pipeline(_Counted(rows[1]))]).map(SixteenRows())
-    balanced = joined.batch(4, balance=WorkBalance(steps=2))
-    assert balance.arriving_work(balanced).field == "text"
-    assert sorted(itertools.chain(*steps_of(opened(balanced), 4))) == list(range(16))
+
+    def balanced(kept: int) -> Pipeline:
+        joined = concat([Pipeline(_Counted(rows[0])), Pipeline(_Counted(rows[1]))]).map(TextKeptAt(kept))
+        return joined.batch(4, balance=WorkBalance(steps=2))
+
+    with pytest.raises(ValueError):
+        balance.arriving_work(balanced(8))
+    assert balance.arriving_work(balanced(16)).field == "text"
+    data = compile(balanced(16), read=read, loading=READ)
+    assert sorted(itertools.chain(*steps_of(data.train, 4))) == list(range(16))
 
 
 def test_a_balanced_join_of_caption_chains_tokenized_past_it_is_read_along_the_text_it_makes():
