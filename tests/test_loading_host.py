@@ -196,7 +196,8 @@ def test_a_corpus_in_memory_starts_a_loading_worker_only_where_one_has_room_for_
         assert sorted(read) == list(range(64))
         started.append({*readers.read_text().split()} - {str(os.getpid())})
     assert [bool(each) for each in started] == [worked] * 2
-    assert branch == "training" or not worked or len(started[1]) < len(started[0]), started
+    if worked and branch == "validation":
+        assert len(started[1]) < len(started[0]), started
 
 
 def slowed(row):
