@@ -482,6 +482,48 @@ def test_a_value_the_checkouts_code_makes_and_a_module_pytest_rewrites_are_their
     assert reused() == [True, True, False], "a name of a module of a class of its own"
 
 
+EFFECTS = {
+    "reg.py": "REG = []\n\n\ndef _install():\n    REG.append(1)\n\n\n_install()\nREG = []\n",
+    "snap.py": "import sys\n\nLIMIT = 1\nSNAPSHOT = vars(sys.modules[__name__])['LIMIT']\n",
+    "keyed.py": "registry = []\n\n\nclass Key:\n    def __hash__(self):\n        registry.append(1)\n"
+                "        return 0\n\n\nkey = Key()\n",
+    "helper.py": "registry = []\n\n\nclass Adapter:\n    @property\n    def size(self):\n"
+                 "        registry.append(2)\n        return 0\n\n\nadapter = Adapter()\n",
+    "lent.py": "from helper import adapter\n",
+    "shadow.py": "from functools import partial\n\nREG = []\n\n\ndef partial(*given):\n    REG.append(1)\n",
+    "made.py": "from __future__ import annotations\n\nimport dataclasses\n\nLIMIT = 1\nSPARE = 1\n\n\n"
+               "@dataclasses.dataclass\nclass Point:\n    x: int = 0\n",
+}
+
+
+def test_what_a_modules_import_does_is_the_input_of_the_runs_that_read_what_it_changed(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """Each statement of a module's import that may change what a run reads reruns it once it is edited,
+    moved or added: a name bound again moved before the call that fills it, a name the module reads of its
+    own namespace by hand, a set hashing the module's own object, a property of an imported object read, and
+    a call of a name that shadows an import. A function added changes none of it, and a dataclass made as
+    its module is imported keeps its module's other names apart."""
+    readers = {"reg": "reg.REG == []", "snap": "snap.SNAPSHOT == 1", "keyed": "keyed.registry == []",
+               "lent": "helper.registry == []", "shadow": "shadow.REG == []", "made": "made.LIMIT == 1"}
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        f"test_{name}.py": f"{ON_SRC}import helper, {name}\ndef test_{name}():\n    assert {check}\n"
+        for name, check in readers.items()}, EFFECTS)
+    assert reused() == [True] * 6
+    edits = [("reg.py", EFFECTS["reg.py"] + "\n\ndef spare():\n    return 1\n", None, "a function added"),
+             ("made.py", EFFECTS["made.py"].replace("SPARE = 1", "SPARE = 2"), None, "a name no run read"),
+             ("reg.py", EFFECTS["reg.py"].replace("_install()\nREG = []", "REG = []\n_install()"), 0,
+              "a name bound again moved before the call that fills it"),
+             ("snap.py", EFFECTS["snap.py"].replace("LIMIT = 1", "LIMIT = 2"), 1, "a namespace read by hand"),
+             ("keyed.py", EFFECTS["keyed.py"] + "unused = {key}\n", 2, "a set hashing the module's object"),
+             ("lent.py", EFFECTS["lent.py"] + "unused = adapter.size\n", 3, "an imported object's property"),
+             ("shadow.py", EFFECTS["shadow.py"] + "unused = partial(print)\n", 4,
+              "a name shadowing an import")]
+    for name, text, rerun, said in edits:
+        (tmp_path / "src" / name).write_text(text)
+        assert reused() == [index != rerun for index in range(6)], said
+        (tmp_path / "src" / name).write_text(EFFECTS[name])
+
+
 def test_what_a_run_sees_of_code_it_never_entered_is_its_input(ci, tmp_path, monkeypatch, cache_worker):
     """What a run sees of a function it never entered is its input as the code it ran is: the function
     value's kind (a generator's), its code object (`__code__`), the module's text it compiled itself, and

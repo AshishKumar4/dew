@@ -15,9 +15,11 @@ imports."""
 
 import atexit
 import contextlib
+import dataclasses
 import dis
 import functools
 import importlib.machinery
+import inspect
 import os
 import pathlib
 import subprocess
@@ -179,6 +181,9 @@ def code_units(code: types.CodeType, root: str) -> list[str]:
     return [unit, *(f"{path}{CODE}{BIND}{name}" for name in globals_read(code))]
 
 
+CLASS_MAKERS = frozenset({dataclasses.__file__, inspect.get_annotations.__code__})
+"""The code that reads a module's namespace whole as a class of it is made: the standard library's dataclasses
+(the globals of the methods it makes, an annotation given as text, `_is_type`) and `inspect.get_annotations`."""
 _WATCHING: dict[type, tuple[str, Callable[[str], None]]] = {}
 """Each watched module class (`_watched`), by the module and the writer it watches for."""
 
@@ -189,13 +194,15 @@ def _watched(path: str, write: Callable[[str], None], base: type = types.ModuleT
     own = frozenset(dir(types.ModuleType)) - WHOLE_NAMESPACE
 
     def whole(module: types.ModuleType) -> None:
-        # Not while its own body runs: what reads its namespace then (a dataclass's annotations) runs as its top
-        # level does, which that top level's own unit holds.
-        namespace, frame = types.ModuleType.__getattribute__(module, "__dict__"), sys._getframe(2)
-        while frame is not None:
-            if frame.f_code.co_name == TOP and frame.f_globals is namespace:
-                return
-            frame = frame.f_back
+        # But a class's own making as the module's body runs (`CLASS_MAKERS`): the names it reads are those of
+        # the class's annotations, which the top level holding the class statement holds (digests.py's `_loads`).
+        reader = sys._getframe(2)
+        if reader.f_code.co_filename in CLASS_MAKERS or reader.f_code in CLASS_MAKERS:
+            namespace, frame = types.ModuleType.__getattribute__(module, "__dict__"), reader
+            while frame is not None:
+                if frame.f_code.co_name == TOP and frame.f_globals is namespace:
+                    return
+                frame = frame.f_back
         write(f"{path}{CODE}{BOUND}")
 
     class Watched(base):
