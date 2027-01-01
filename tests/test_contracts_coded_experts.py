@@ -1623,22 +1623,26 @@ def test_a_placement_over_tensor_and_sequence_lays_an_fp8_matrix_for_the_shares_
     assert_rows_near(np.asarray(other), np.asarray(whole), 'a matrix laid for four read in two', scaled=1e-6)
 
 
-@pytest.mark.parametrize('split', [
-    pytest.param('two devices', marks=pytest.mark.mesh(devices=2)),
-    pytest.param('an Explicit axis of four', marks=pytest.mark.mesh(devices=4))])
-def test_unrounded_rows_read_a_laid_fp8_banks_planes_where_they_lie(split):
+@pytest.mark.parametrize('split, laid', [
+    pytest.param('two devices', 2, marks=pytest.mark.mesh(devices=2)),
+    pytest.param('two devices', 4, marks=pytest.mark.mesh(devices=2)),
+    pytest.param('an Explicit axis of four', 4, marks=pytest.mark.mesh(devices=4))],
+    ids=['two devices', 'two devices, laid for four', 'an Explicit axis of four'])
+def test_unrounded_rows_read_a_laid_fp8_banks_planes_where_they_lie(split, laid):
     """Rows no FP8 rounds (the down projection a model leaves unrounded beside its rounded gate and up,
     `CausalTransformer.with_expert_inputs`) through an FP8 release's experts laid for the two devices
     splitting their 384 inputs inside a step read each device's planes as they lie, the rows laid alike
     (`expert_shares.laid_depth`, row 21776: each device's share was read as the whole laid bank and
-    refused), and compute what the experts whole compute, forward and back. Their features split over an
-    Explicit tensor axis of four (MiniMax-M2's experts' 24 hidden features, a rounded gate's and up's
-    output), each device lays its own share of them within its product (`coded_rows.share_laid`, row 21822:
-    the rows were laid whole before the map, cut into shares of an Explicit axis's share, and refused)."""
+    refused), and compute what the experts whole compute, forward and back; laid for four (a snapshot of
+    another mesh), they are laid for the two first (row 21845: four's planes met rows two laid). Their
+    features split over an Explicit tensor axis of four (MiniMax-M2's experts' 24 hidden features, a rounded
+    gate's and up's output), each device lays its own share of them within its product
+    (`coded_rows.share_laid`, row 21822: the rows were laid whole before the map, cut into shares of an
+    Explicit axis's share, and refused)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     explicit = split != 'two devices'
-    depth, shares = (24, 4) if explicit else (384, 2)
+    depth = 24 if explicit else 384
     rng = np.random.default_rng(21776)
     bank = _fp8(21776, depth, 256, 4)
     x = jnp.asarray(rng.standard_normal((12, depth)), jnp.float32)
@@ -1655,8 +1659,8 @@ def test_unrounded_rows_read_a_laid_fp8_banks_planes_where_they_lie(split):
             if explicit else MeshSpec(tensor=2).build(jax.devices()[:2]))
     with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
         rows = jax.device_put(x, NamedSharding(mesh, PartitionSpec(None, 'tensor'))) if explicit else x
-        laid = jax.jit(functools.partial(both, bank=bank.laid_over(shares)))(rows)
-    for name, one, held in zip(('value', 'gradient'), whole, laid, strict=True):
+        read = jax.jit(functools.partial(both, bank=bank.laid_over(laid)))(rows)
+    for name, one, held in zip(('value', 'gradient'), whole, read, strict=True):
         assert_rows_near(np.asarray(held), np.asarray(one), f'unrounded rows, {name}', scaled=1e-5)
 
 
@@ -1688,6 +1692,42 @@ def test_a_reload_from_a_scanned_stores_laid_fp8_rows_checks_their_shapes_and_pl
         bank = reloaded[f'layers_{layer}']['kernel']
         assert bank.laid == (2, 384)
         jax.tree.map(np.testing.assert_array_equal, whole_fp8_shares(bank),
+                     jax.tree.map(lambda plane, layer=layer: plane[layer], stack))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_reload_cuts_a_runs_laid_rows_where_its_participants_read_them_before_unlaying_them():
+    """A server holding an FP8 release's matrices whole reloads them from a scanned store's banks laid for two
+    devices, each layer's row read only as it is read (`layer_names.StoredRow`): each row's planes are handed
+    to the reload's read (`engine`'s `_selected`, its row cut out where the reload's participants read it)
+    before they are unlaid, a run's rows still to stack among them (row 21847: the rows were unlaid off their
+    whole banks, over every device a snapshot lies on), and read back as the store's layers."""
+    from dew.nn.backbones.layer_names import Stacked, StoredRow
+    from dew.nn.coded_rows import fp8_reloaded, laid_fp8_shares
+
+    mesh = MeshSpec(tensor=2).build(jax.devices()[:2])
+    stack = jax.tree.map(lambda plane: plane.reshape(2, 3, *plane.shape[1:]), _fp8(21847, 384, 256, 6))
+    stacked = laid_fp8_shares(_placed_fp8(stack, mesh, 'tensor'))
+    rows = [StoredRow(stacked.codes, (layer,)) for layer in range(2)], [
+        StoredRow(stacked.scales, (layer,)) for layer in range(2)]
+    incoming = {'layer': dataclasses.replace(stacked, codes=rows[0][0], scales=rows[1][0]),
+                'run': dataclasses.replace(stacked, codes=Stacked(tuple(rows[0]), (2,)),
+                                           scales=Stacked(tuple(rows[1]), (2,)))}
+    served = {'layer': _fp8(21848, 384, 256, 3), 'run': stack}
+    handed = []
+
+    def read(plane):
+        handed.append(plane)
+        return plane.bank[plane.index] if isinstance(plane, StoredRow) else plane
+
+    reloaded, _ = fp8_reloaded(incoming, served, read)
+    assert handed and all(isinstance(plane, StoredRow) for plane in handed), handed
+    jax.tree.map(np.testing.assert_array_equal, reloaded['layer'],
+                 jax.tree.map(lambda plane: plane[0], stack))
+    for layer in range(2):
+        jax.tree.map(np.testing.assert_array_equal,
+                     jax.tree.map(lambda plane, layer=layer: plane.rows[layer], reloaded['run'],
+                                  is_leaf=lambda plane: isinstance(plane, Stacked)),
                      jax.tree.map(lambda plane, layer=layer: plane[layer], stack))
 
 
