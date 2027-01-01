@@ -307,8 +307,10 @@ cost measured on one part cannot establish that cost on another part. Missing ev
 unknown.
 
 **Pallas launches.** The Triton backend runs on Dew's pinned JAX stack. The first Pallas launch
-registers the marked call, correctly rounded divide and reduced-precision lowering together. TPU
-schedules use the chip's own tile, DMA and scoped-memory constraints.
+registers the marked call, correctly rounded divide and reduced-precision lowering together.
+`dew._rime.triton.launch` reads the actual grid and static loop counts from a Triton program and
+prices the work of the slices its instructions read and write. An operation with no price cannot
+contribute zero by omission. TPU schedules use the chip's own tile, DMA and scoped-memory constraints.
 
 **Qualification.** Check each mainloop against an independent high-precision oracle and the stability
 suite, including hooks, partial tiles and training gradients. Exercise deterministic mode repeatedly

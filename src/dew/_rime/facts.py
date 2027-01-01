@@ -11,14 +11,15 @@ import dataclasses
 import functools
 import logging
 import math
-from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, NamedTuple
 
 import rime as _rime
 
 if TYPE_CHECKING:
     import numpy as np
     from jax.experimental import pallas as pl
+    from rime._rime import LaunchFeatureDict
 
 CUDA_EXPONENTIALS: float = _rime.CUDA_EXPONENTIALS
 INTEGER_PER_CLOCK: float = _rime.INTEGER_PER_CLOCK
@@ -30,6 +31,7 @@ RegisterRaises = _rime.RegisterRaises
 Control = _rime.Control
 Multiprocessor = _rime.Multiprocessor
 Architecture = _rime.Architecture
+CandidateSelection = _rime.CandidateSelection
 NodeSiliconProfile = _rime.NodeSiliconProfile
 ResidualEstimate = _rime.ResidualEstimate
 ResidualCalibrator = _rime.ResidualCalibrator
@@ -166,6 +168,86 @@ def default_calibrator() -> ResidualCalibrator:
     return ResidualCalibrator.shipped()
 
 
+def launch_feature_input(
+    work: Work,
+    programs: int,
+    resident: int,
+    warps: float,
+    live: Sequence[int] = (),
+    *,
+    shared_bytes_cta: int | None = None,
+) -> LaunchFeatureDict:
+    """Canonical per-launch summary dict accepted by `extract_residual_features`, preserving
+    unknown `shared_bytes_cta=None` (omitted) distinctly from explicit `shared_bytes_cta=0`."""
+    out: LaunchFeatureDict = {
+        "work": work,
+        "programs": max(1, int(programs)),
+        "resident": max(1, int(resident)),
+        "warps": float(warps),
+        "live_regs": float(max(live)) if live else 0.0,
+    }
+    if shared_bytes_cta is not None:
+        out["shared_bytes_cta"] = int(shared_bytes_cta)
+    return out
+
+
+def extract_quote_features(
+    target: TargetLike | str,
+    launches: Sequence[LaunchFeatureDict],
+    physics_seconds: float,
+    *,
+    sm_clock_mhz: float | None = None,
+) -> tuple[float, ...] | None:
+    """Extract canonical 23-d residual features for a pinned-SKU native quote, or `None` when the
+    target has no pinned hardware facts or zero extractable work."""
+    if physics_seconds <= 0 or not launches:
+        return None
+    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
+    if sku is None or not any(launch["work"].has_lean_work for launch in launches):
+        return None
+    _, features = extract_residual_features(
+        sku, launches, rime_seconds=physics_seconds, sm_clock_mhz=sm_clock_mhz
+    )
+    return tuple(features)
+
+
+def silicon_profile(
+    target: TargetLike | str,
+    *,
+    sm_clock_mhz: float | None = None,
+    dram_bytes_per_s: float | None = None,
+    l2_bytes_per_s: float | None = None,
+    tensor16_flops_per_s: float | None = None,
+    launch_gap_seconds: float | None = None,
+) -> NodeSiliconProfile | None:
+    """Resolve a pinned-SKU `NodeSiliconProfile` from live probe measurements or catalog defaults,
+    returning `None` for non-pinned SKUs."""
+    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
+    if sku is None:
+        return None
+    if (
+        sm_clock_mhz is None
+        and dram_bytes_per_s is None
+        and l2_bytes_per_s is None
+        and tensor16_flops_per_s is None
+        and launch_gap_seconds is None
+    ):
+        return NodeSiliconProfile.catalog(sku)
+    clock = (
+        float(sm_clock_mhz)
+        if sm_clock_mhz is not None
+        else NodeSiliconProfile.catalog(sku).spec_clock_mhz
+    )
+    return NodeSiliconProfile.from_probe(
+        sku,
+        clock,
+        dram_bytes_per_s=dram_bytes_per_s,
+        l2_bytes_per_s=l2_bytes_per_s,
+        tensor16_flops_per_s=tensor16_flops_per_s,
+        launch_gap_seconds=launch_gap_seconds,
+    )
+
+
 _log = logging.getLogger(__name__)
 
 
@@ -201,6 +283,61 @@ def validated_silicon_profile(
     if rejected:
         _log.warning("silicon probe of %s: out-of-range readings left out: %s", sku, rejected)
     return profile
+
+
+def normalize_measured_to_catalog(
+    measured_seconds: float,
+    profile: NodeSiliconProfile,
+    *,
+    features: Sequence[float] | None = None,
+    launch_count: int = 1,
+) -> float:
+    """Map a live-device pure-kernel CUPTI duration (`DeviceTime.behind`, excluding inter-launch
+    host gaps) onto the pinned catalog operating point (`catalog_work + launch_count *
+    spec_launch_gap_seconds`) so locally fitted calibrators match `profile.adjust_estimate`."""
+    if not math.isfinite(measured_seconds) or measured_seconds <= 0.0:
+        return measured_seconds
+    n_launches = max(0, int(launch_count))
+    mult = (
+        float(profile.runtime_multiplier_for_features(features))
+        if features is not None
+        else 1.0 / float(profile.clock_scale)
+    )
+    if not math.isfinite(mult) or mult <= 0.0:
+        return measured_seconds
+    catalog_s = measured_seconds / mult + n_launches * float(profile.spec_launch_gap_seconds)
+    return catalog_s if math.isfinite(catalog_s) and catalog_s > 0.0 else measured_seconds
+
+
+class EmittedLaunch(NamedTuple):
+    """The grid and per-program resources Rime prices for one native launch."""
+
+    name: str
+    work: Work
+    programs: int
+    resident: int
+    warps: float
+    live: tuple[int, ...] = ()
+    shared_bytes_cta: int | None = None
+
+
+class NativeQuote(NamedTuple):
+    """Rime's analytical quote of a sequence of emitted native launches on a GPU target
+    (`facts_quote_emitted`): their seconds, each launch's residual feature inputs, and their seconds by kernel
+    name."""
+
+    seconds: float
+    launches: tuple[LaunchFeatureDict, ...]
+    by_kernel: Mapping[str, float]
+
+
+def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> NativeQuote:
+    """Each `EmittedLaunch` priced on `target` once by Rime (`facts_quote_emitted`): their native seconds,
+    canonical residual feature inputs and seconds by kernel (row 18914)."""
+    quoted = _rime.facts_quote_emitted(launches, target, by_kernel=True)
+    if TYPE_CHECKING:  # the key it was asked for, which Rime's stub types as one that may be missing
+        assert "by_kernel" in quoted
+    return NativeQuote(quoted["total"], tuple(quoted["launch_inputs"]), quoted["by_kernel"])
 
 
 @functools.cache
