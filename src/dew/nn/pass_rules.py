@@ -1353,19 +1353,18 @@ def _fused_lane_dots(lanes: jax.Array, queries: jax.Array, *, eps: float) -> jax
     )(lanes, queries)
 
 
-def _local_lane_dots(lanes: jax.Array, queries: jax.Array, eps: float, *,
-                     chunk_bytes: int | None = None) -> jax.Array:
+def _local_lane_dots(lanes: jax.Array, queries: jax.Array, eps: float) -> jax.Array:
     """Normalized dot products `[*lead, H, J]` of local `lanes` `[H, *lead, D]` against `queries` `[H, J, D]`
     under the shared `streaming_working_bytes` / `streaming_row_chunk` working-set policy."""
     count, width = lanes.shape[0], lanes.shape[-1]
     lead = lanes.shape[1:-1]
     local_rows = math.prod(lead)
-    if chunk_bytes is None and 0 < queries.shape[1] <= 8:
+    if 0 < queries.shape[1] <= 8:
         return _fused_lane_dots(lanes, queries, eps=eps)
     elem_bytes = max(4, jnp.dtype(lanes.dtype).itemsize)
-    budget = streaming_working_bytes() if chunk_bytes is None else chunk_bytes
-    chunk_rows = streaming_row_chunk(local_rows, width * elem_bytes, chunk_bytes=budget)
-    scan_lanes = count > 1 and (chunk_rows < local_rows or count * local_rows * width * elem_bytes > budget)
+    chunk_rows = streaming_row_chunk(local_rows, width * elem_bytes)
+    scan_lanes = count > 1 and (chunk_rows < local_rows
+                                or count * local_rows * width * elem_bytes > streaming_working_bytes())
     inv_sqrt_d = width ** -0.5
     if not scan_lanes and chunk_rows >= local_rows:
         rows, inverse = _rows_and_inverse(lanes, eps)
@@ -1405,8 +1404,7 @@ def _local_lane_dots(lanes: jax.Array, queries: jax.Array, eps: float, *,
     return dots.reshape(*lead, count, queries.shape[1])
 
 
-def _lane_dots(lanes: jax.Array, queries: jax.Array, eps: float, *,
-               chunk_bytes: int | None = None) -> jax.Array:
+def _lane_dots(lanes: jax.Array, queries: jax.Array, eps: float) -> jax.Array:
     """Normalized dot products `[*lead, H, J]` of `lanes` `[H, *lead, D]` against `queries` `[H, J, D]`,
     chunking within each device's local token shard via `manual_map` when Explicit axes split leading dims."""
     placed = explicit_placement(jax.typeof(lanes))
@@ -1424,10 +1422,10 @@ def _lane_dots(lanes: jax.Array, queries: jax.Array, eps: float, *,
             lane_spec = jax.sharding.PartitionSpec(None, *lead_parts, None)
             out_spec = jax.sharding.PartitionSpec(*lead_parts, None, None)
             return manual_map(
-                lambda l_loc, q_loc: _local_lane_dots(l_loc, q_loc, eps, chunk_bytes=chunk_bytes),
+                lambda l_loc, q_loc: _local_lane_dots(l_loc, q_loc, eps),
                 (lane_spec, q_spec), out_spec, over=tuple(sorted(lead_axes)),
             )(lanes, queries)
-    return _local_lane_dots(lanes, queries, eps, chunk_bytes=chunk_bytes)
+    return _local_lane_dots(lanes, queries, eps)
 
 
 def _memory_read_body(lanes, weights, query, bias, eps: float):

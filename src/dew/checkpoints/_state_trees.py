@@ -107,8 +107,7 @@ def _profile_location(custom: Mapping[str, object] | None
     return at_path, node_path
 
 
-def _located_profiles(opt_state, node: TreePath | None, *, allow_partial: bool = True
-                  ) -> tuple[TreePath | None, object]:
+def _located_profiles(opt_state, node: TreePath | None) -> tuple[TreePath | None, object]:
     """Where `opt_state` holds the post-hoc EMA profiles and what it holds there (`PowerProfilesState`, or a
     retained partial `averages` mapping): the recorded `node` path where it holds them there, else none
     and the node tree discovery finds; resolved once for a read, a strip and a reinsert of their averages
@@ -118,18 +117,18 @@ def _located_profiles(opt_state, node: TreePath | None, *, allow_partial: bool =
     if node is not None:
         located = _at(opt_state, node)
         if located is not None and (
-                _is_profiles(located, allow_partial=allow_partial)
-                or (allow_partial and isinstance(located, Mapping) and "averages" in located)):
+                _is_profiles(located, allow_partial=True)
+                or (isinstance(located, Mapping) and "averages" in located)):
             return node, located
-    return None, _power_profiles(opt_state, allow_partial=allow_partial)
+    return None, _power_profiles(opt_state, allow_partial=True)
 
 
-def _replace_profile_averages(opt_state, averages, at: TreePath | None, *, allow_partial: bool = True):
+def _replace_profile_averages(opt_state, averages, at: TreePath | None):
     """`opt_state` with its profiles' `averages` replaced where `_located_profiles` resolved them (`at`), else
     where tree discovery finds them."""
     if at is not None:
         return _with(opt_state, (*at, "averages"), averages)
-    return _with_averages(opt_state, averages, allow_partial=allow_partial)
+    return _with_averages(opt_state, averages, allow_partial=True)
 
 
 def _profile_metadata(tree, profiles: tuple[TreePath, object] | None) -> dict[str, JSON] | None:
@@ -461,7 +460,7 @@ def _not_ahead(what: str, key: tuple, refused: BaseException) -> None:
     logger.warning("%s %s did not lower ahead; a resume compiles it\n%s", what, key, traceback_text(refused))
 
 
-def decoded_ahead(planes: jax.Array, live: jax.Array, dtype, encoding: str = DELTA_ENCODING) -> None:
+def decoded_ahead(planes: jax.Array, live: jax.Array, dtype) -> None:
     """Compile the program a restore reads `planes` back by (`_decode_delta`, over the planes and the
     weight they are the difference from as a restore holds them, typed `dtype`) where the save that wrote
     them runs (`compile_ahead`), so a resume compiles no program the runs before it did not (testing.md, a
@@ -469,8 +468,8 @@ def decoded_ahead(planes: jax.Array, live: jax.Array, dtype, encoding: str = DEL
     abstract = [jax.ShapeDtypeStruct(array.shape, array.dtype, sharding=array.sharding)
                 for array in (planes, live)]
     key = ("ema-decode", *((each.shape, each.dtype, each.sharding) for each in abstract),
-           np.dtype(dtype), encoding)
-    compile_ahead(key, lambda: _decode_delta, *abstract, np.dtype(dtype), encoding,
+           np.dtype(dtype), DELTA_ENCODING)
+    compile_ahead(key, lambda: _decode_delta, *abstract, np.dtype(dtype), DELTA_ENCODING,
                   what="a checkpoint average's restore decode")
 
 

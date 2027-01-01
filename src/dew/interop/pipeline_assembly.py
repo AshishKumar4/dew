@@ -40,7 +40,7 @@ from dew.interop.conditioners import (
     T5Segment,
     WanConditioner,
 )
-from dew.interop.safetensors_io import LazyTensors
+from dew.interop.safetensors_io import named_tensors
 from dew.interop.sources import StoredWeights
 from dew.interop.streaming import LazyTree, WeightLayout
 from dew.interop.unread import Stored, unread as unread_specs
@@ -863,10 +863,7 @@ def _bind_language_model[C: ConditionEncoder](
             }
         elif stored is not None and (held := stored.specs("text_encoder")) is not None:
             kept = stored.tensors({name: held[name] for name in unread})
-            retained = LazyTensors(
-                {f"text_encoder/{name}": kept.specs[name] for name in unread},
-                lambda name: kept[name.removeprefix("text_encoder/")],
-            )
+            retained = named_tensors(kept, {f"text_encoder/{name}": name for name in unread})
         else:
             retained = {}
         return conditioner({"text_encoder": variables}), bound, retained
@@ -876,9 +873,8 @@ def _bind_language_model[C: ConditionEncoder](
     # by shape: no value of the encoder's is read where the supplied variables hold its weights.
     _, bound, unread = read(unread_specs({name: spec for name, (_, spec) in held.items()}), lazy=True)
     kept = stored.tensors({name: held[name] for name in unread})
-    return conditioner(params), bound, LazyTensors(
-        {f"text_encoder/{name}": kept.specs[name] for name in unread},
-        lambda name: kept[name.removeprefix("text_encoder/")])
+    return conditioner(params), bound, named_tensors(
+        kept, {f"text_encoder/{name}": name for name in unread})
 
 def _text_name(name: str) -> str:
     """A multimodal text encoder's language-model tensor under its decoder's own name, its head too, as a

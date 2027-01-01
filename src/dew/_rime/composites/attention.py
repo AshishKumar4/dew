@@ -730,8 +730,8 @@ def _gate_pulled(dout: jax.Array, out_u: jax.Array, gate: Gate) -> tuple[jax.Arr
 def _key_block(width: int, keys: int) -> int:
     """The keys the decomposition's walk takes a block (`_Walk`): at most as many as a row's values are wide,
     a block's scores then no larger than the output they weigh, and the most that divide the keys, so none is
-    padded: on a mesh XLA inlines a composite that holds a pad (row 20153). Where that takes more than twice
-    the blocks, as many as the values are wide, the last block padded."""
+    padded. Where that takes more than twice the blocks, as many as the values are wide, the last block
+    padded."""
     most = min(keys, max(width, 1))
     filling = next(block for block in range(most, 0, -1) if keys % block == 0)
     return filling if 2 * filling >= most else most

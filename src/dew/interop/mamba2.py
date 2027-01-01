@@ -258,9 +258,6 @@ def tensors_from_mamba_ssm(tensors: Mapping[str, Stored]) -> Mapping[str, Stored
     `Mamba2Model.load_hook` (modeling_mamba2.py) is the whole rename:
     `embedding.` becomes `embeddings.` wherever a name holds it.
     """
-    from dew.interop.safetensors_io import LazyTensors, tensor_specs
+    from dew.interop.safetensors_io import named_tensors
 
-    specs = tensor_specs(tensors)
-    names = {name.replace("embedding.", "embeddings."): name for name in specs}
-    return LazyTensors({renamed: specs[name] for renamed, name in names.items()},
-                       lambda renamed: tensors[names[renamed]])
+    return named_tensors(tensors, {name.replace("embedding.", "embeddings."): name for name in tensors})

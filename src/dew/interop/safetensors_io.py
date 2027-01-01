@@ -380,6 +380,13 @@ class LazyTensors[T: np.ndarray | Unread](Mapping[str, T]):
         return len(self.specs)
 
 
+def named_tensors(tensors: Mapping[str, Stored], names: Mapping[str, str]) -> LazyTensors:
+    """Those of `tensors` that `names` names, each under its new name (`names`' key) in place of its own, and
+    built from `tensors` as it is read."""
+    specs = tensor_specs(tensors)
+    return LazyTensors({name: specs[own] for name, own in names.items()}, lambda name: tensors[names[name]])
+
+
 def joined_tensors(tables: Mapping[str, Mapping[str, Stored]]) -> LazyTensors:
     """The tensors of `tables` (each named by what it holds: a release's backbone, its readout) as one
     table by name, each built from its own table as it is read, so a composite export holds no more than

@@ -1007,7 +1007,8 @@ def _mix_plan(first, rest, axes, whole: int, peers) -> MixPlan | None:
     operands = (first, *rest)
     if not split_axes(*operands) or shard_spec(axes, *operands, peers=peers) is None:
         return None
-    typed, parts, placed = whole_rows_plan(first, axes, whole, *rest, peers=peers, keep_trailing=min(whole, 1))
+    typed, parts, placed = whole_rows_plan(first, axes, whole, *rest, peers=peers,
+                                           keep_trailing=min(whole, 1))
     lead, feat = parts[:-1], parts[-1]
     P = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(*operands))
     streams = P(*lead, None, feat) if whole else P(None, *lead, feat)
@@ -1055,13 +1056,14 @@ def _blend_launches(lanes, mixing, rate, total):
 
 MEMORY_BLEND: Op[MixCase] = _mix_op(
     Choice.MEMORY_BLEND, "memory blend",
-    "nonempty lanes [H, ..., D], a mixing [..., H, H], rates [..., H] and a total [..., D] over the same rows")
+    "nonempty lanes [H, ..., D], a mixing [..., H, H], rates [..., H] and a total [..., D] over the same "
+    "rows")
 """The cross-pass memory blend's selector."""
 
 
 def blend_kernel(implementation: str, lanes, mixing, rate, total, *,
                  axes=None) -> tuple[str, MixPlan | None]:
-    """The kernel a cross-pass memory blend runs by (`rime` or `xla`), beside its placement (`_mix_kernel`)."""
+    """The kernel a cross-pass memory blend runs by (`rime` or `xla`) and its placement (`_mix_kernel`)."""
     size, rows = (lanes.shape[0], lanes.shape[1:-1]) if lanes.ndim >= 2 else (0, ())
     shape_fits = (size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
                   and rate.shape == (*rows, size) and total.shape == lanes.shape[1:])
@@ -1083,20 +1085,18 @@ def streaming_working_bytes() -> int:
     return 64 << 20
 
 
-def streaming_row_chunk(local_rows: int, row_bytes: int, *, chunk_bytes: int | None = None) -> int:
-    """Bounded row chunk size for `local_rows` rows of `row_bytes` widened bytes each under `chunk_bytes`
-    (`streaming_working_bytes()` by default)."""
-    budget = streaming_working_bytes() if chunk_bytes is None else chunk_bytes
-    chunk_rows = max(1, budget // max(1, row_bytes))
+def streaming_row_chunk(local_rows: int, row_bytes: int) -> int:
+    """Bounded row chunk size for `local_rows` rows of `row_bytes` widened bytes each under
+    `streaming_working_bytes`."""
+    chunk_rows = max(1, streaming_working_bytes() // max(1, row_bytes))
     return local_rows if local_rows <= chunk_rows else chunk_rows
 
 
-def _mix_rate_gradients(flat, flat_lanes, flat_mixing, flat_rate, flat_total, size: int, width: int, *,
-                        chunk_bytes: int | None = None):
+def _mix_rate_gradients(flat, flat_lanes, flat_mixing, flat_rate, flat_total, size: int, width: int):
     """Mixing and rate cotangents for `memory_blend` in FP32, contracting `dot_fl = <f, l>` and
     `dot_ft = <f, t>` directly (`drate = dot_ft - sum_j mixing_ij * dot_fl_ij`) so no `[H, T, D]` FP32
     intermediate is materialized; streams over `streaming_row_chunk` only when `declares_fp32_products`
-    widens narrow operands or `chunk_bytes` is explicitly supplied."""
+    widens narrow operands."""
     precision = exact_float32(None)
     wide = functools.partial(jnp.einsum, precision=precision, preferred_element_type=jnp.float32)
     matrices = flat_mixing.reshape(-1, size, size).astype(jnp.float32)
@@ -1116,9 +1116,9 @@ def _mix_rate_gradients(flat, flat_lanes, flat_mixing, flat_rate, flat_total, si
 
     rows_n = flat_total.shape[0]
     widens = fp32_inputs and any(jnp.dtype(op.dtype) != jnp.float32 for op in (flat, flat_lanes, flat_total))
-    if not widens and chunk_bytes is None:
+    if not widens:
         return mix_rate_chunk(flat, flat_lanes, matrices, rates_f32, flat_total)
-    chunk_rows = streaming_row_chunk(rows_n, size * width * 4, chunk_bytes=chunk_bytes)
+    chunk_rows = streaming_row_chunk(rows_n, size * width * 4)
     if rows_n <= chunk_rows:
         return mix_rate_chunk(flat, flat_lanes, matrices, rates_f32, flat_total)
     n_full = rows_n // chunk_rows
