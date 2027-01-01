@@ -1873,17 +1873,20 @@ class StageSplit(NamedTuple):
     suffix: int
 
 
-def split_stages(specs: Sequence[LayerSpec], stages: int) -> StageSplit:
+def split_stages(specs: Sequence[LayerSpec], stages: int,
+                 selected: Sequence[tuple[tuple[str, ...], ...]]) -> StageSplit:
     """The split of the layers `specs` describe over `stages` that leaves the fewest layers on every
     stage (`StageSplit`), a shorter suffix first. The run the stages repeat holds `stages` equal
     stretches of `count` layers, layer `j` of each matching layer `j` of the first in every field of
-    its spec, and none of its layers shares keys and values with another, which a stage's program
-    cannot carry: what a provider leaves is its own (`LayerSpec.provider`), and a sharing layer reads
-    a store no stage holds. A dense prefix before routed layers, a sharing tail and a pattern whose
-    period divides no stage's length each run beside the pipeline. A stack with no such run of
-    `stages` layers or more raises `LayoutRefused`."""
+    its spec and in what a quantization's rules select of it (`selected`, `stored_rules.selected_at`; row
+    21859: layers selected otherwise ran one stage's program, which refused their rules), and none of its
+    layers shares keys and values with another, which a stage's program cannot carry: what a provider
+    leaves is its own (`LayerSpec.provider`), and a sharing layer reads a store no stage holds. A dense
+    prefix before routed layers, a sharing tail and a pattern whose period divides no stage's length each
+    run beside the pipeline. A stack with no such run of `stages` layers or more raises `LayoutRefused`."""
     layers = len(specs)
     pipelined = [spec.provider is None and not spec.kv_shared and not spec.pass_names for spec in specs]
+    runs_as = list(zip(specs, selected, strict=True))
     for outside in range(layers - stages + 1):
         if (layers - outside) % stages:
             continue
@@ -1892,7 +1895,7 @@ def split_stages(specs: Sequence[LayerSpec], stages: int) -> StageSplit:
             prefix = outside - suffix
             end = layers - suffix
             if (all(pipelined[prefix:end])
-                    and specs[prefix:end - count] == specs[prefix + count:end]):
+                    and runs_as[prefix:end - count] == runs_as[prefix + count:end]):
                 return StageSplit(prefix, count, suffix)
     raise LayoutRefused(
         f"no run of {stages} or more of the {layers} layers splits into {stages} stages that repeat "

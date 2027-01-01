@@ -38,7 +38,6 @@ from .decoder_stack import (
     on_stored_layers,
     run_pipeline,
     run_stack,
-    split_stages,
     stored_by_stage,
     weights_on_host,
 )
@@ -571,7 +570,7 @@ def pipelined(decoder: CausalTransformer, x, stages: int, *, decode: bool, banke
             f"layer, which a store already banked by run cannot be reshaped "
             f"into; {list(banked)} arrived banked. Place the weights per layer "
             f"for a pipeline, or run the stack whole")
-    split = split_stages(decoder.specs, stages)
+    split = decoder.stage_split(stages)
     hc = decoder.hyper_connections
     if hc is not None and hc.single_pass and any(
             spec.streams is not None
@@ -667,7 +666,7 @@ def stage_view(decoder: CausalTransformer, stages: int) -> StackView:
     scan setting. Otherwise choose the runs from each stage's pattern."""
     if stages == 1:
         return resident_view(decoder, staging=True)
-    return _pipeline_view(decoder, stages, split_stages(decoder.specs, stages))
+    return _pipeline_view(decoder, stages, decoder.stage_split(stages))
 
 
 def _pipeline_view(decoder: CausalTransformer, stages: int, split: StageSplit) -> StackView:

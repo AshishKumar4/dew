@@ -912,10 +912,10 @@ class CausalTransformer(LinearProducts):
         # method returns among them) are no stored variable (row 11882).
         stored = {name: tree for name, tree in self.variables.items() if name != _INTERMEDIATES}
         structures = layer_structures(stored, self.num_layers)
-        selected = tuple(selected_at((*self.path, f'layers_{index}'), structure_scopes(structure))
-                         for index, structure in enumerate(structures))
-        self.scan_keys = tuple(self.scanned_like(index, key)
-                               for index, key in enumerate(zip(specs, structures, selected, strict=True)))
+        self.rule_sites = tuple(selected_at((*self.path, f'layers_{index}'), structure_scopes(structure))
+                                for index, structure in enumerate(structures))
+        self.scan_keys = tuple(self.scanned_like(index, key) for index, key in enumerate(
+            zip(specs, structures, self.rule_sites, strict=True)))
         self.block = block
         self.layers = [block(index, f'layers_{index}') for index in range(self.num_layers)]
         self.groups = (StackView.planned(self.scan_keys, self.loop_spans(), limit=self.bank_layers).groups
@@ -1977,9 +1977,13 @@ class CausalTransformer(LinearProducts):
     @nn.nowrap
     def stage_split(self, stages: int) -> StageSplit:
         """How the stack runs over `stages` pipeline stages (`split_stages`): the layers before and
-        after the run its stages repeat run on every stage."""
+        after the run its stages repeat run on every stage. Bound, by what a quantization's rules select of
+        its layers too (`rule_sites`); unbound, holding no variables to select, by their specs alone."""
+        if self.scope is not None:
+            return split_stages(self.specs, stages, self.rule_sites)
         types = self.per_layer_types
-        return split_stages(self.layer_specs(types, self.layer_kinds(types), self.layer_mixer), stages)
+        return split_stages(self.layer_specs(types, self.layer_kinds(types), self.layer_mixer), stages,
+                            ((),) * self.num_layers)
 
     @property
     def drops_masks(self) -> bool:

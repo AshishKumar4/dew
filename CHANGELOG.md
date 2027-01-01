@@ -13,7 +13,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   codes out of the stack and widened them into a bfloat16 bank. A stack's rules are read at the layers its
   scanned runs and pipeline stages stand for, a periodic run's positions and every stage's layer among them
   (they matched no rule); layers a pattern each quantize alike share a run, layers a policy selects otherwise
-  run apart and draw alike; a run serving its attention from the host reads its experts as stored; and an
+  run apart (a pipeline's stages repeating only layers it selects alike) and draw alike; a run serving its
+  attention from the host reads its experts as stored; and an
   adapter's experts set into a served bank read through an expert exchange or from host arrays quantize by
   the bank's recipe.
 - A mixture quantized for serving serves: its router's logits stay in float (a product no layer projects,

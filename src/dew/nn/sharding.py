@@ -1869,28 +1869,17 @@ def whole_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
     return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*(None,) * ndim))
 
 
-def rows_sharding(x: jax.Array, like: jax.Array, *,
-                  ndim: int | None = None) -> jax.sharding.NamedSharding | None:
-    """A placement for `x` with `like`'s Explicit row axis on its first dimension and its remaining
-    dimensions whole (`rows_spec`), preserving any untouched reduction metadata on `x`; None where no
-    Explicit axis splits `like`."""
-    rank = x.ndim if ndim is None else ndim
-    placed = rows_spec(like, rank)
-    if placed is None:
-        return None
-    own = explicit_placement(jax.typeof(x))
-    if own is None or not (own.spec.reduced or own.spec.unreduced):
-        return placed
-    spec = with_partitions(own.spec, spec_partitions(placed.spec, rank))
-    return jax.sharding.NamedSharding(placed.mesh, spec)
-
-
 def rows_like(x: jax.Array, like: jax.Array) -> jax.Array:
-    """`x` with its rows placed as `like`'s are, where an Explicit axis splits
-    them, preserving any untouched reduction metadata on `x`: a whole `x` is cut
-    to each device's rows, without a collective."""
-    placed = rows_sharding(x, like)
-    return x if placed is None else jax.sharding.reshard(x, placed)
+    """`x` with its rows placed as `like`'s are, where an Explicit axis splits them (`rows_spec`: that axis on
+    its first dimension, the rest whole), preserving any untouched reduction metadata on `x`: a whole `x` is
+    cut to each device's rows, without a collective."""
+    placed, own = rows_spec(like, x.ndim), explicit_placement(jax.typeof(x))
+    if placed is None:
+        return x
+    if own is not None and (own.spec.reduced or own.spec.unreduced):
+        placed = jax.sharding.NamedSharding(placed.mesh,
+                                            with_partitions(own.spec, spec_partitions(placed.spec, x.ndim)))
+    return jax.sharding.reshard(x, placed)
 
 
 def varying(*operands) -> frozenset[str]:
@@ -2390,10 +2379,9 @@ def stored_names(names: Suffix, at: Suffix) -> Suffix:
 
 
 def _on_layers(run: Suffix, first: int, period: int, rest: Suffix) -> Iterator[Suffix]:
-    """The scope `rest` below a scanned run at `run` (first stored layer `first`, its iterations each a
-    repeat of `period` layers) at each stored layer it runs as, lazily, its first repeat's first: a body's
-    position (`layers_1`, a periodic run's or a sub-block's of one layer) at that position of each repeat
-    (row 21830: at its first repeat's alone), a flat scan's at each of its layers."""
+    """The scope `rest` below a scanned run at `run` (first stored layer `first`, an iteration a repeat of
+    `period` layers) at each stored layer it runs as, lazily: a body's position (`layers_1`) at that position
+    of each repeat (row 21830: of its first alone), a flat scan's at each of its layers."""
     from dew.nn.backbones.layer_names import LAYERS, group_layers
 
     layers = group_layers(run[-1]) or range(1)
