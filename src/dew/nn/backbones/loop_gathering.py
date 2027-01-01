@@ -312,22 +312,24 @@ def _one_pass(module, x, *, span: tuple[int, int], train: bool, inputs: Mapping,
 
 
 def handed_copy(leaf: jax.Array, axes: Collection[str],
-                mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh, *, spec=None) -> jax.Array:
-    """Hand each shard of `axes` its own copy of `leaf` while retaining any non-`axes` placement (such as
-    tensor parallelism; row 17651). The leading axis partitions the copies and their partial gradients,
-    which the caller reduces once after the last read."""
+                mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh, *, spec=None,
+                released: Collection[str] = ()) -> jax.Array:
+    """Hand each shard of `axes` its own copy of `leaf` while retaining any non-`axes`/non-`released`
+    placement (rows 17651, 21802). Storage-only `released` axes are gathered once here and restored at
+    commit. The leading axis partitions the copies and their partial gradients."""
     stacked = stacked_axes(mesh, axes)
     leaf_sharding = leaf.sharding if isinstance(leaf, jax.ShapeDtypeStruct) else (
         jax.typeof(leaf).sharding if isinstance(leaf, jax.Array) else None)
     leaf_spec = (spec if spec is not None
                  else leaf_sharding.spec if isinstance(leaf_sharding, jax.sharding.NamedSharding) else None)
-    placement = handed_spec(leaf_spec, leaf.ndim, stacked)
+    placement = handed_spec(leaf_spec, leaf.ndim, stacked, released)
     if spec is not None:
-        # Rearrange any dimension mixing stacked before retained axes once at handoff, then gather over
-        # `stacked` alone so non-`stacked` shards stay in place (row 17651).
-        aligned = handed_aligned_spec(spec, stacked)
+        # Rearrange any dimension mixing stacked/released before retained axes once at handoff, then gather
+        # over `stacked | released` so non-gathered shards stay in place (rows 17651, 21802).
+        gathered = (*stacked, *(a for a in released if a not in stacked))
+        aligned = handed_aligned_spec(spec, gathered)
         assert aligned is not None
-        gather_spec = kept_axes(aligned, set(stacked).__contains__)
+        gather_spec = kept_axes(aligned, set(gathered).__contains__)
         moved = reordered_placement(leaf, spec, aligned)
         return manual_map(lambda local: _all_gathered(local, gather_spec)[None],
                           in_specs=aligned, out_specs=placement)(moved)
@@ -380,9 +382,10 @@ def _named_leaves(tree):
 
 
 def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], bool], *, scope=(),
-                  per_path: Callable[[tuple[str, ...]], tuple[str, ...]] | None = None) -> dict:
+                  per_path: Callable[[tuple[str, ...]], tuple[str, ...]] | None = None,
+                  released_for: Callable[[tuple[str, ...]], tuple[str, ...]] | None = None) -> dict:
     """Stack the selected matrices at their paths beneath params, retaining exchange-owned expert axes in
-    place and stacking over any remaining non-exchange axes (`per_path` or `retained_expert_axes`)."""
+    place, releasing storage-only axes once at handoff, and stacking over remaining non-exchange axes."""
     from ..expert_parameters import NO_RETAINED, retained_expert_axes
 
     layout, copies = placed_layout() if scope else None, {}
@@ -412,14 +415,16 @@ def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], boo
                 continue
             if per_path is not None:
                 leaf_axes: Collection[str] = per_path(path)
+                leaf_rel: Collection[str] = () if released_for is None else released_for(path)
             elif layout is not None and stored is not None:
-                if spec is not None and (spec_axes(spec) & (state_only - owned.owned)):
-                    continue
                 leaf_axes = tuple(a for a in ordered_axes if a not in owned.owned)
+                rel_set = ((spec_axes(spec) & (state_only - owned.owned)) if spec is not None else frozenset()
+                           ) | owned.release
+                leaf_rel = tuple(a for a in mesh.axis_names if a in rel_set)
             else:
-                leaf_axes = axes
+                leaf_axes, leaf_rel = axes, ()
             if leaf_axes:
-                copies[path] = handed_copy(leaf, leaf_axes, mesh, spec=spec)
+                copies[path] = handed_copy(leaf, leaf_axes, mesh, spec=spec, released=leaf_rel)
     return unflatten_dict(copies)
 
 
@@ -694,11 +699,14 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
                 h_axes = tuple(a for a in ordered_axes if a not in entry.owned)
                 if not h_axes or math.prod(mesh.shape[a] for a in h_axes) != handed_leaf.shape[0]:
                     h_axes = ordered_axes
+            release = (spec_axes(stored_spec) & (state_only - entry.owned)) | entry.release
+            target_spec = (kept_axes(stored_spec, lambda a, _r=release: a not in _r)
+                           if release else stored_spec)
             h_reqs, h_targets = handed_by_axes.setdefault(h_axes, ([], []))
             if path in copies:
-                h_reqs.append((unboxed(copies[path]), stored_spec))
+                h_reqs.append((unboxed(copies[path]), target_spec))
                 h_targets.append(('copy', path))
-            h_reqs.append((handed_leaf, stored_spec))
+            h_reqs.append((handed_leaf, target_spec))
             h_targets.append(('param', index))
             continue
         if not (replicated or active):
