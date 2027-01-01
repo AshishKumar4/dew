@@ -165,8 +165,7 @@ class Diagnostics:
     the compilation cache for every later run that sets it too, each pick read for
     its own launch alone. It measures each of Dew's own launches that declares
     variants to time (the kernel templates and the norms); Rime's launches take the
-    configs Rime's plan derives, and tokamax's flash kernel (`"triton"`) runs at
-    tokamax's heuristic config, unmeasured.
+    configs Rime's plan derives.
     Unset, nothing is measured or read: every launch takes the config it derives
     from the GPU's facts (row 4837).
     """

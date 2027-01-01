@@ -518,12 +518,10 @@ def carried(compiled) -> set[tuple[str, str | None]]:
 def usable_picks(launch):
     """Each config of `launch` but its own that a stored timing may pick for it, in one order on every run: a
     launch's configs are a set."""
-    import tokamax
-
     from dew.nn.kernels import tuning_run
 
     for config in sorted(launch.keyed.autotuning_configs, key=repr):
-        timed = tuning.Timings({config: tokamax.BenchmarkData(
+        timed = tuning.Timings({config: tuning.BenchmarkData(
             compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(1.0,), metadata={})})
         if config != launch.config and (pick := tuning_run._usable(timed, [launch])) is not None:
             yield pick

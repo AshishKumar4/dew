@@ -20,10 +20,10 @@ from dew.nn.kernels.kernel_names import kernel_of, launch_name
 from dew.nn.kernels.refusals import _LAUNCHES, _TRACING, Launch, _digest, _identity, guarded
 
 if TYPE_CHECKING:
-    import tokamax
     from jax.extend import core as jax_core
 
     from dew.nn.kernels.options import KernelContext, PriceContext
+    from dew.nn.kernels.tuning import BoundArguments
 
 _log = logging.getLogger("dew.kernels")
 
@@ -74,7 +74,7 @@ class _Pending:
         return self.caller.portable
 
 
-def hooked(op, ba: "tokamax.BoundArguments") -> bool:
+def hooked(op, ba: "BoundArguments") -> bool:
     """Whether a hook field of the op or its arguments reaches a function, including through a
     tuple, frozen mapping or dataclass."""
     seen = set()
@@ -96,7 +96,7 @@ def hooked(op, ba: "tokamax.BoundArguments") -> bool:
 
 
 @contextlib.contextmanager
-def launching(op, arguments: "tokamax.BoundArguments", config: Hashable) -> Iterator[bool]:
+def launching(op, arguments: "BoundArguments", config: Hashable) -> Iterator[bool]:
     """Within the block, the kernels a template's launch traces carry its digest in their names (`named`),
     portable where the caller is, and their binaries name the launch (`Binary.launched`, `traced`)."""
     hooks = hooked(op, arguments)

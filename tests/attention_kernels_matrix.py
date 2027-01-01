@@ -1,5 +1,5 @@
 """Public attention-op kernels Check-1 matrix: training-step parity across
-generations, kernels (`flash`, `triton`, `cudnn`, `rime`, `tpu`, the split forwards), widths, heads, and
+generations, kernels (`flash`, `cudnn`, `rime`, `tpu`, the split forwards), widths, heads, and
 masks."""
 
 import contextlib
@@ -130,14 +130,14 @@ def supported(case: dict[str, str]) -> bool:
 
 CASES = (
     ('sm90', 'flash', '64', 'mha', 'causal', 'bfloat16'),
-    ('sm90', 'triton', '128', 'gqa-8-2', 'full', 'float32'),
+    ('sm90', 'rime', '128', 'gqa-8-2', 'full', 'float32'),
     ('sm80', 'flash', '256', 'gqa-8-2', 'documents', 'float16'),
     ('v5e', 'rime', '64', 'mha', 'documents', 'float32'),
     ('sm80', 'cudnn', '64', 'mha', 'full', 'float16'),
     ('v5e', 'tpu', '128', 'gqa-8-2', 'causal', 'bfloat16'),
     ('sm90', 'flash_inference', '128', 'mha', 'documents', 'float16'),
     ('sm90', 'cudnn_inference', '256', 'mha', 'full', 'bfloat16'),
-    ('sm80', 'triton', '256', 'mha', 'causal', 'float32'),
+    ('sm80', 'rime', '256', 'mha', 'causal', 'float32'),
     ('sm80', 'cudnn', '128', 'gqa-8-2', 'documents', 'bfloat16'),
     ('sm80', 'cudnn_inference', '64', 'gqa-8-2', 'causal', 'float16'),
     ('v5e', 'rime', '256', 'gqa-8-2', 'full', 'bfloat16'),
@@ -145,7 +145,6 @@ CASES = (
     ('sm90', 'rime', '128', 'mha', 'causal', 'float16'),
     ('v5e', 'tpu', '64', 'mha', 'full', 'float32'),
     ('sm90', 'cudnn', '256', 'mha', 'causal', 'bfloat16'),
-    ('sm90', 'triton', '64', 'mha', 'causal', 'bfloat16'),
     ('sm90', 'flash', '128', 'mha', 'full', 'bfloat16'),
     ('sm90', 'cudnn_inference', '128', 'mha', 'documents', 'bfloat16'),
     ('sm90', 'flash_inference', '256', 'mha', 'full', 'bfloat16'),

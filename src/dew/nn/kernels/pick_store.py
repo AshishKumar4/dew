@@ -15,61 +15,67 @@ from collections.abc import Mapping
 from typing import NamedTuple
 
 import filelock
-import tokamax
 
 from dew import _cache, _records
 from dew._files import is_uri, write_atomically
 from dew._records import JSON
 from dew.nn.kernels import tuning
-from dew.nn.kernels.tuning import KernelOp, Timings, _identity, _launch_key, _LaunchKey, _Picks
+from dew.nn.kernels.tuning import (
+    BenchmarkData,
+    BoundArguments,
+    KernelOp,
+    Timings,
+    _identity,
+    _launch_key,
+    _LaunchKey,
+    _Picks,
+)
 from dew.nn.kernels.value_json import Unreadable, decoded, encoded, keyed_pairs, read_field
 
 _log = logging.getLogger(__name__)
 
 
-def _launch_json(ba: tokamax.BoundArguments) -> dict[str, JSON]:
+def _launch_json(ba: BoundArguments) -> dict[str, JSON]:
     """A launch as JSON: its op as its picks name it (`_identity`) and its arguments, a hook among them
     by what it computes (`KernelOp.identified`)."""
     op = ba.op
-    hooks = op.HOOKS if isinstance(op, KernelOp) else ()
     return {"op": encoded(_identity(op)),
-            "arguments": {name: encoded(op.identified(name, value) if isinstance(op, KernelOp)
-                                        and name in hooks else value)
+            "arguments": {name: encoded(op.identified(name, value) if name in op.HOOKS else value)
                           for name, value in ba.arguments.items()}}
 
 
-def _launch(entry: object) -> tokamax.BoundArguments:
+def _launch(entry: object) -> BoundArguments:
     """The launch `_launch_json` wrote; `Unreadable` where this checkout cannot rebuild it: its op's
     class or fields, or arguments that are not exactly its kernel's parameters."""
     if not isinstance(entry, dict) or not isinstance(entry.get("arguments"), dict):
         raise Unreadable(f"a stored launch is no mapping of an op and its arguments: {entry!r}")
     arguments = entry["arguments"]
     op = decoded(entry.get("op"))
-    if not isinstance(op, tokamax.Op):
-        raise Unreadable(f"a stored launch's op is no tokamax Op: {op!r}")
-    if isinstance(op, KernelOp) and op.pulled is not False:
+    if not isinstance(op, KernelOp):
+        raise Unreadable(f"a stored launch's op is no KernelOp: {op!r}")
+    if op.pulled is not False:
         raise Unreadable("this launch needs a forward timing independent of its pullback")
-    ba = tokamax.BoundArguments(op, {name: decoded(value) for name, value in arguments.items()})
-    if set(arguments) != set(ba.signature.parameters) - {"config"}:
+    ba = BoundArguments(op, {name: decoded(value) for name, value in arguments.items()})
+    if set(arguments) != set(ba.signature.parameters):
         raise Unreadable(f"{type(op).__name__}'s stored arguments are not this checkout's: "
                          f"{sorted(arguments)}")
     return ba
 
 
-def _timing_json(timing: tokamax.BenchmarkData) -> dict[str, JSON]:
+def _timing_json(timing: BenchmarkData) -> dict[str, JSON]:
     """Every field of one config's times as JSON, which `_timing` reads back."""
     return {"compile_time_ms": timing.compile_time_ms, "lower_time_ms": timing.lower_time_ms,
             "evaluation_times_ms": list(timing.evaluation_times_ms),
             "metadata": encoded(dict(timing.metadata)), "peak_memory_mb": timing.peak_memory_mb}
 
 
-def _timing(fields: dict[str, JSON]) -> tokamax.BenchmarkData:
+def _timing(fields: dict[str, JSON]) -> BenchmarkData:
     """The times `_timing_json` wrote; `Unreadable` where a field is not its type."""
     metadata = decoded(fields["metadata"])
     if not isinstance(metadata, dict):
         raise Unreadable(f"a stored timing's metadata is no mapping: {metadata!r}")
     peak = fields["peak_memory_mb"]
-    return tokamax.BenchmarkData(
+    return BenchmarkData(
         compile_time_ms=read_field(_records.number, fields["compile_time_ms"], "compile_time_ms"),
         lower_time_ms=read_field(_records.number, fields["lower_time_ms"], "lower_time_ms"),
         evaluation_times_ms=read_field(_records.numbers, fields["evaluation_times_ms"],
@@ -78,15 +84,8 @@ def _timing(fields: dict[str, JSON]) -> tokamax.BenchmarkData:
         peak_memory_mb=None if peak is None else read_field(_records.number, peak, "peak_memory_mb"))
 
 
-_TIMING_FIELDS = frozenset(_timing_json(tokamax.BenchmarkData(
-    compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(), metadata={}, peak_memory_mb=None)))
-"""The fields of `tokamax.BenchmarkData` a launch's stored timings keep (`_timing_json`, `_timing`): every
-field of the dependency's dataclass."""
-
-
-if {field.name for field in dataclasses.fields(tokamax.BenchmarkData)} != _TIMING_FIELDS:
-    raise ImportError(f"tokamax.BenchmarkData's fields are {dataclasses.fields(tokamax.BenchmarkData)}, and "
-                      f"the stored timings keep {sorted(_TIMING_FIELDS)}")
+_TIMING_FIELDS = frozenset(field.name for field in dataclasses.fields(BenchmarkData))
+"""The fields a launch's stored timings keep (`_timing_json`, `_timing`): every field of `BenchmarkData`."""
 
 
 def _timings_json(timings: Timings) -> list[JSON]:
@@ -122,11 +121,9 @@ def _entry(description: dict[str, JSON], timings: Timings) -> dict[str, JSON]:
     return {**description, "timings": _timings_json(timings)}
 
 
-def _described(ba: tokamax.BoundArguments) -> dict[str, JSON]:
+def _described(ba: BoundArguments) -> dict[str, JSON]:
     """Record the launch and its derived configuration at the caller's placement."""
-    config = ba.heuristics_config
-    knobs = ba.op.tuning_config(config) if isinstance(ba.op, KernelOp) else config
-    return {**_launch_json(ba), "derived": encoded(knobs)}
+    return {**_launch_json(ba), "derived": encoded(ba.op.tuning_config(ba.heuristics_config))}
 
 
 type _Fresh = Mapping[_LaunchKey, tuple[dict[str, JSON], Timings]]
@@ -134,7 +131,7 @@ type _Fresh = Mapping[_LaunchKey, tuple[dict[str, JSON], Timings]]
 
 class _Pick(NamedTuple):
     """Preserve a launch's exact JSON when another launch is remeasured, including its original hooks."""
-    launch: tokamax.BoundArguments
+    launch: BoundArguments
     entry: dict[str, JSON]
     timings: Timings
 
@@ -142,7 +139,7 @@ class _Pick(NamedTuple):
 type _Store = dict[_LaunchKey, _Pick]
 
 
-def _stored_key(ba: tokamax.BoundArguments) -> _LaunchKey:
+def _stored_key(ba: BoundArguments) -> _LaunchKey:
     """Only a saved launch can carry another checkout's operand types or unhashable fields."""
     try:
         key = _launch_key(ba)
@@ -203,15 +200,15 @@ def _stored(path: str, held: bytes | None, *, merging: bool = False) -> list:
         return []
 
 
-def _stored_picks(kind: str) -> dict[tuple[tokamax.Op, str], _Picks]:
+def _stored_picks(kind: str) -> dict[tuple[KernelOp, str], _Picks]:
     """The picks stored for GPUs of `kind` that this checkout reads (`_read`), by op,
     none where the process keeps no picks (`dew._cache.keeps_picks`)."""
     if not _cache.keeps_picks():
         return {}
     stored, _ = _read(_cache.kernel_picks_path(kind))
-    picks: dict[tuple[tokamax.Op, str], _Picks] = {}
+    picks: dict[tuple[KernelOp, str], _Picks] = {}
     for (op, key), pick in stored.items():
-        if isinstance(op, KernelOp) and pick.timings:
+        if pick.timings:
             picks.setdefault((_identity(op), kind), _Picks())[key] = pick.timings
     return picks
 

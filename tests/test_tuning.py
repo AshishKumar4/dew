@@ -19,7 +19,6 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 import pytest
-import tokamax
 from lane_environment import DETERMINISTIC_OPS
 from process_support import READ_ONLY, an_interrupt_at, fresh, interrupted_at, keeping_picks
 
@@ -159,7 +158,7 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
         taken(64)
     assert (refused.value.kernel, refused.value.config) == (kind.__name__, _Other(1))
     # The picks a GPU measured, stored for this device, as a fresh process finds them: each launch's config.
-    timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
+    timing = tuning.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
                                    metadata={})
     picks = pick_store.dumps_picks(jax.devices()[0].device_kind, tuple(
         (launch.keyed, tuning.Timings({launch.config: timing})) for launch in found))
@@ -198,7 +197,7 @@ def test_a_fresh_process_takes_a_two_config_launchs_stored_pick_over_its_heurist
     keyed = op.keyed(op.bind(TILE, None))
     heuristic = keyed.heuristics_config
     other = next(config for config in keyed.autotuning_configs if config != heuristic)
-    timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
+    timing = tuning.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
                                    metadata={})
     picks = pick_store.dumps_picks(jax.devices()[0].device_kind, ((keyed, tuning.Timings({other: timing})),))
     flags = f"{keeping_picks()} {READ_ONLY}".strip()
@@ -398,7 +397,7 @@ def test_a_process_allowed_three_cpus_compiles_one_at_a_time_reading_no_quota(tm
 
 
 def test_a_launch_is_chosen_for_the_gpu_its_mesh_names():
-    """`tuning_run._mesh_kind` reads the context's placement through public jax, as tokamax keys its cache:
+    """`tuning_run._mesh_kind` reads the context's placement through public jax, as a launch keys its picks:
     under a mesh of abstract A100s (`generation.gpu_mesh`) a launch is the A100's, whatever this host is."""
     mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
     with jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm80")):
@@ -519,9 +518,9 @@ class _Facted(tuning.KernelOp):
     UNSPACED: ClassVar = None
     asked: ClassVar[list] = []
 
-    def _fwd(self, x, *, config, return_residuals=False):
-        del config, return_residuals
-        return x, None
+    def _fwd(self, x, *, config):
+        del config
+        return x
 
     def _get_heuristics_config(self, ba):
         return _Blocks(4 if generation.gpu_target().multiprocessors == 76 else 8, 4)
@@ -547,9 +546,9 @@ class _Fixed(tuning.KernelOp):
 
     config_cls: ClassVar[type] = _Blocks
 
-    def _fwd(self, x, *, config, return_residuals=False):
-        del config, return_residuals
-        return x, None
+    def _fwd(self, x, *, config):
+        del config
+        return x
 
     def _get_heuristics_config(self, ba):
         return _Blocks(8, 4)
@@ -561,12 +560,12 @@ def _facted_calls(*placements: tuning.Placement) -> list[tuning.Observed]:
     arguments = op.bind(jax.ShapeDtypeStruct((16, 64), jnp.float32))
     keyed = op.keyed(arguments)
     # Two of the configs an RTX 4080's catalog placement spaces, neither placement's heuristic (which every
-    # space holds, tokamax's `autotuning_configs`), restricted at 76 multiprocessors.
+    # space holds, `BoundArguments.autotuning_configs`), restricted at 76 multiprocessors.
     _Facted.REFUSED = _Facted.UNSPACED = None
     spaces, heuristics = [], set()
 
     def probed() -> tuple:
-        probe = tokamax.BoundArguments(op, keyed.arguments)
+        probe = tuning.BoundArguments(op, keyed.arguments)
         return probe.autotuning_configs, probe.heuristics_config
 
     for placed in _rtx_4080_placements():
@@ -630,24 +629,26 @@ def test_a_held_profiler_stops_a_sweep_keeping_what_it_read():
     assert read == {viable[0]: "a session"} and isinstance(timings[viable[2]], CuptiHeld), timings
 
 
-def test_a_sweep_ignoring_tokamaxs_cache_calibrates_on_its_own_measurements_alone():
-    """A sweep in a process ignoring tokamax's cache (`--tokamax_ignore_autotuning_cache`, whose stored picks
+def test_a_sweep_keeping_no_picks_calibrates_on_its_own_measurements_alone(monkeypatch):
+    """A sweep in a process keeping no picks (`dew._cache.keeps_picks`: deterministic ops, whose stored picks
     `_timings_of` reads none of) calibrates its prices on none of the measurements its GPU model's other
     sweeps hold, its own alone, which join it as they are measured (row 17604)."""
-    from tokamax._src import config as tokamax_config
-
     kind, row = "an ignoring GPU", ("an ignoring GPU", "rows", 1.0, 1.0)
+    # Each policy stated, as the cuda lane's own flags hold deterministic ops already.
+    keeping, ignoring = keeping_picks(), f"{keeping_picks()} {DETERMINISTIC_OPS}"
     try:
+        monkeypatch.setenv("XLA_FLAGS", keeping)
         tuning_run._calibration(kind).measured([row] * tuning_run.CALIBRATED)
-        with tokamax_config.ignore_autotuning_cache(value=True):
-            ignoring = tuning_run._calibration(kind)
-            assert ignoring.counted("rows") == 0
-            ignoring.measured([row])
+        with monkeypatch.context() as deterministic:
+            deterministic.setenv("XLA_FLAGS", ignoring)
+            alone = tuning_run._calibration(kind)
+            assert alone.counted("rows") == 0
+            alone.measured([row])
             assert tuning_run._calibration(kind).counted("rows") == 1
         assert tuning_run._calibration(kind).counted("rows") == tuning_run.CALIBRATED
     finally:
         for ignored in (False, True):
-            tuning_run._CALIBRATIONS.pop((kind, ignored), None)
+            tuning_run._CALIBRATIONS.pop((kind, None, ignored), None)
 
 
 def test_clock_reader_resolves_pci_bus_via_devices_gpu_place():
@@ -1199,7 +1200,7 @@ def test_a_thread_reads_the_picks_its_own_stream_settled():
         jax.make_jaxpr(step())(*_shapes(64))
         observed, pick = next((observed, held) for observed in found
                               for config in observed.keyed.autotuning_configs
-                              if (held := tuning_run._usable(tuning.Timings({config: tokamax.BenchmarkData(
+                              if (held := tuning_run._usable(tuning.Timings({config: tuning.BenchmarkData(
                                   compile_time_ms=0.0, lower_time_ms=0.0, metadata={},
                                   evaluation_times_ms=(1.0,))}), [observed])) is not None)
 

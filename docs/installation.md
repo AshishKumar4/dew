@@ -110,7 +110,7 @@ On a machine with an NVIDIA GPU, a run stops with `dew.training.CPUOnlyJax` if J
 Dew requires `jax>=0.12.2.post57,<0.12.3`.
 <!-- END JAX requirement -->
 
-Dew runs on its own build of JAX: upstream JAX's main branch plus fixes that Dew's kernels and compile path need and no JAX release has yet. The source is [AshishKumar4/jax](https://github.com/AshishKumar4/jax), and Dew's package index serves `jax`, `jaxlib` and the CUDA and PJRT plugins that the `cuda12` and `cuda13` extras install, all built from it. The index also serves Dew's releases, [Rime](https://rime.dewml.dev) and Dew's builds of Flax, Qwix and tokamax.
+Dew runs on its own build of JAX: upstream JAX's main branch plus fixes that Dew's kernels and compile path need and no JAX release has yet. The source is [AshishKumar4/jax](https://github.com/AshishKumar4/jax), and Dew's package index serves `jax`, `jaxlib` and the CUDA and PJRT plugins that the `cuda12` and `cuda13` extras install, all built from it. The index also serves Dew's releases, [Rime](https://rime.dewml.dev) and Dew's builds of Flax and Qwix.
 
 <!-- BEGIN Dew's JAX builds (site/scripts/gen_install.py) -->
 Dew's CUDA and PJRT plugins are post57's on x86_64 and aarch64 (a GH200's Grace) alike, and the `kernel-compile` extra's (x86_64 only) are post57's. Dew ships jaxlib post57 on Linux x86_64 and post57 on Linux aarch64. The plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
@@ -197,8 +197,6 @@ The `profile` extra excludes XProf 2.23.2, which cannot be installed beside PyTo
 On Linux, the `cuda12` and `cuda13` extras also install a kernel wheel that Dew builds: `dew-flash-attn-cu12` or `-cu13` holds FlashAttention-2 for SM 8.x and 12.0 GPUs and FlashAttention-3 for Hopper (SM 9.0). Dew runs it where it is the fastest kernel measured on that GPU and the call meets its requirements, and logs once when a call does not.
 
 Dew derives each kernel's configuration from the GPU's facts and the call's shape, so no tuning is needed. An opt-in tuner times a few variants of each kernel on a free GPU and keeps the fastest for that GPU model: `python tools/kernel_picks.py`, or a configured run's `--diagnostics.tune-kernels`. Only runs that turn tuning on read its picks. [Kernels and precision](concepts/distributed.md#kernels-and-precision) says how Dew chooses the kernel for each call.
-
-Dew needs its own build of tokamax. Upstream's releases pin `typeguard==2.13.3`, which tyro excludes, so installing one by hand breaks the command line of every recipe.
 
 ## Development install
 

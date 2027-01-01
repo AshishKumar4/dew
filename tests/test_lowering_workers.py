@@ -248,7 +248,7 @@ def test_a_certification_keeps_the_callers_precision_through_settlement(standalo
             return _solved(op, k, g, beta)
         bound = _solved(op, k, g, beta, bound=True)
         config = bound.heuristics_config
-        values = _solved(op.replace(config=config), k, g, beta)
+        values = _solved(dataclasses.replace(op, config=config), k, g, beta)
         report.certified(op, bound, config)
         return values
 

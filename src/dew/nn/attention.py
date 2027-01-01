@@ -30,7 +30,7 @@ from dew._rime.composites import common as rime_common
 from dew._rime.composites.attention import Bias, Dropping, Gate, GateForm, band_dense
 from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_tangents_formed_at
+from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.programs import holes, own_preset
 from dew.nn.residuals import Residual, coalesced_context
@@ -113,8 +113,8 @@ from .visibility import window_sides
 if TYPE_CHECKING:
     from .rope import RimePrologued
 
-AttentionImpl = Literal["auto", "reference", "xla", "cudnn", "triton", "flash", "tpu", "rime",
-                        "flash_inference", "cudnn_inference"]
+AttentionImpl = Literal["auto", "reference", "xla", "cudnn", "flash", "tpu", "rime", "flash_inference",
+                        "cudnn_inference"]
 """Names which kernel an attention call runs.
 
 A run names it once for every attention layer it traces (`generation.chosen(attention=...)`, a run's
@@ -123,8 +123,7 @@ A run names it once for every attention layer it traces (`generation.chosen(atte
 
 'reference' is the portable einsum and softmax, and the only path that reads
 dtype, precision and force_fp32_for_softmax. 'xla' and 'cudnn' are
-`jax.nn.dot_product_attention`'s own two. 'triton' is tokamax's Pallas-Triton
-flash kernel (`triton_attention`). 'flash' is FlashAttention (`flash_attention`),
+`jax.nn.dot_product_attention`'s own two. 'flash' is FlashAttention (`flash_attention`),
 FlashAttention-3 on Hopper and FlashAttention-2 elsewhere, from the
 dew_flash_attn wheel (docs/installation.md). 'tpu' is the
 pallas splash kernel, with the older pallas flash kernel behind it for the
@@ -142,7 +141,7 @@ named here, so a run naming any of them (`dew.kernels.use(attention="flash_infer
 so a configuration logged as 'auto' runs on the next machine too: the attention selector (`ATTENTION`,
 `dew.nn.kernels.selection.select`) takes the call's declared old route where a receipt measured it faster,
 else Rime's, where its requirements hold (each kernel's `SUPPORTS`), else the first of flash,
-triton, cuDNN, splash, xla and the reference path that takes it; a call of few
+cuDNN, splash, xla and the reference path that takes it; a call of few
 positions over key lengths is the decode selector's (`DECODE`). Validity reaches
 the kernels as coordinates (causality, a window, documents, key lengths); an
 arbitrary mask only the generic paths take. A call off the kernel the target's
@@ -440,136 +439,6 @@ def flash_attention(query, key, value, causal: bool, sliding_window=None, sinks=
                       segment_ids=(queries, ("activation_batch", None)),
                       key_segment_ids=(keys if isinstance(segment_ids, CrossDocuments) else None,
                                        ("activation_batch", None)))
-
-
-def _triton_tile(query, resident, streamed, config, *, backward, measured, causal=False):
-    """Fit tokamax's power-of-two tiles to one block's shared memory.
-
-    Both VJP sweeps hold two operand panels on each axis (K/V and Q/dO), a transposed
-    probability tile and three pipelined fp32 row statistics. Forward holds Q beside
-    the staged K/V panels. The Pallas loads pad the head width to a power of two.
-    Keep the resident axis a multiple of the inner one on the causal VJP diagonal.
-    """
-    from jax.experimental import pallas as pl
-
-    from .kernels.targets import WARP_PRODUCT_ROWS
-
-    target = generation.gpu_target()
-    budget = generation.shared_budget(target)
-    sm = target.multiprocessor
-    threads = config.num_warps * sm.warp_threads
-    word = jnp.dtype(jnp.float32).itemsize
-    registers = word * min(sm.block_registers, threads * sm.thread_registers)
-    stages = config.num_stages
-    size = query.dtype.itemsize
-    width = pl.next_power_of_2(query.shape[-1])
-    panel, accumulator = width * size, width * word
-    if causal:
-        # The masked half-tiles stop at a full tile boundary. An asymmetric tune
-        # in the other direction would skip part of dQ or repeat part of dK/dV.
-        streamed = math.gcd(resident, streamed)
-    while resident > 1 or streamed > 1:
-        if backward:
-            panels = 2 * (resident + streamed * max(1, stages - 1))
-            stats = 3 * streamed * (stages - 1) * word
-            # dK/dV holds K, V and both sums. Q, dO and its transpose feed the
-            # products that form P, dP, dS and their transposed tiles.
-            live = 2 * resident * (panel + accumulator) + 3 * streamed * panel
-            live += 4 * resident * streamed * word
-        else:
-            panels = resident + streamed * stages
-            stats = resident * (stages - 1) * size
-            # Q and the running sum stay live across the loop. Budget each
-            # pipelined K/V load and the transpose feeding QK, beside S and P.
-            live = resident * (panel + accumulator) + 3 * streamed * panel * stages
-            live += 2 * resident * streamed * word
-        # A measured tile already paid for its register pressure. Only shrink an
-        # unmeasured one for it, down to one warp product on each axis.
-        fits = measured or live <= registers or max(resident, streamed) <= WARP_PRODUCT_ROWS
-        if fits and panels * panel + resident * streamed * size + stats <= budget:
-            break
-        if not fits and not backward:
-            # Keep the forward's tile aspect as the QK and PV products
-            # shrink together. A narrow K tile alone replicates its fragment
-            # over the query warps, spilling even at a half-full register file.
-            resident = max(resident // 2, WARP_PRODUCT_ROWS)
-            streamed = max(streamed // 2, WARP_PRODUCT_ROWS)
-        elif resident > streamed:
-            resident //= 2
-        else:
-            streamed //= 2
-    return resident, streamed
-
-
-def _triton_selected(op, operands, *, backward, **options):
-    """Ask the original op about the actual AD arm and batch, then fit the selected config."""
-    import tokamax
-    from tokamax._src.batching import capture_batched_args
-
-    @capture_batched_args
-    def selected(*values, batched_args):
-        bound = op.bind(*batched_args.args, **options)
-        if tokamax.config.autotuning_cache_miss_fallback.value == "heuristics":
-            timings = bound.cached_autotuning_data
-            measured = timings is not None and bool(timings.items())
-            config = timings.fastest_config if measured else bound.heuristics_config
-        else:
-            config, measured = bound.default_config, True
-        fit = functools.partial(_triton_tile, config=config, backward=backward, measured=measured)
-        if backward:
-            query = values[3]
-            mask = options["mask"]
-            causal = mask is not None and mask.is_causal
-            n1, m1 = fit(query, config.block_n1, config.block_m1, causal=causal)
-            m2, n2 = fit(query, config.block_m2, config.block_n2, causal=causal)
-            tile = dataclasses.replace(config, block_m1=m1, block_n1=n1, block_m2=m2, block_n2=n2)
-        else:
-            q, k = fit(values[0], config.block_q, config.block_k)
-            tile = dataclasses.replace(config, block_q=q, block_k=k)
-        output = op.replace(config=tile)(*values, **options)
-        if options.get("return_residuals"):
-            # Tokamax batches the saved operands with the result. In particular a key
-            # shared across mapped queries is batched when its pullback is tuned.
-            out, residuals = output
-            return out, (residuals, out, *values)
-        return output
-
-    return selected(*operands)
-
-
-def triton_attention(query, key, value, causal: bool):
-    """tokamax's Pallas-Triton flash kernel over `[B, S, H, D]` arrays, with the selected
-    forward and backward tiles fitted to the GPU and jax.nn's default scale of 1/sqrt(D).
-
-    It takes grouped key heads and any length itself. A Pallas call has no
-    partitioning rule, so on a mesh it runs per shard (`on_attention_shards`).
-
-    The queries reach it scaled once, at its scale 1: its forward and dQ
-    sweep scale the queries but its dK/dV sweep the keys (tokamax 0.0.15,
-    pallas_triton_vjp), so at large logits that sweep's scores round apart
-    from the forward's and the weights it rebuilds from the forward's
-    residuals diverge exponentially at large logits.
-    """
-    from tokamax._src.ops.attention.pallas_triton import PallasTritonFlashAttention
-
-    op = PallasTritonFlashAttention()
-    options = {"logits_scale": 1., "is_causal": causal, "precision": None}
-
-    def primal(q, k, v):
-        return _triton_selected(op, (q, k, v), backward=False, **options)
-
-    def forward(q, k, v):
-        return _triton_selected(op, (q, k, v), backward=False, return_residuals=True, **options)
-
-    def backward(saved, dout):
-        residuals, out, q, k, v = saved
-        bound = op.bind(q, k, v, **options)
-        grads = _triton_selected(op.vjp, (residuals, out, dout, q, k, v), backward=True, **bound.kwargs)
-        return grads["q"], grads["k"], grads["v"]
-
-    local = bind(Statement("test_a_fused_attention_kernel_holds_every_order", law=Reverse(forward, backward)),
-                 Realization(primal, kind=KernelGlue()))
-    return on_attention_shards(local, query * query.shape[-1] ** -0.5, key, value)
 
 
 def products_precision(dtype, precision) -> str:
@@ -1676,8 +1545,6 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
     if implementation == 'cudnn':
         out = cudnn_attention(query, key, value, bias, mask, causal, sliding_window, key_value_seq_lengths,
                               segment_ids, max_segments)
-    elif implementation == 'triton':
-        out = triton_attention(query, key, value, causal)
     elif implementation == 'flash':
         out = flash_attention(query, key, value, causal, sliding_window, sinks, segment_ids, max_segments)
     elif implementation == 'xla' and folds(query, key, bias, mask, causal, sliding_window):

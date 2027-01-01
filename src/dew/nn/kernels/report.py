@@ -70,10 +70,8 @@ from dew.nn.kernels.refusals import (
 )
 
 if TYPE_CHECKING:
-    import tokamax
-
     from dew.nn.kernels.options import PriceContext
-    from dew.nn.kernels.tuning import KernelOp
+    from dew.nn.kernels.tuning import BoundArguments, KernelOp
 
 _log = logging.getLogger("dew.kernels")
 
@@ -115,7 +113,7 @@ class _AsideLaunch:
     its one replay's verdict, row 12007), and its replay's kernels to come once its call was reached
     (`_capture`), from a lowering the block reserved (`owned`) or another caller's it reads."""
     op: "KernelOp"
-    arguments: "tokamax.BoundArguments"
+    arguments: "BoundArguments"
     config: Hashable
     device: Hashable
     stored: str | None
@@ -238,7 +236,7 @@ def _offered_again(identity: str, each: _AsideLaunch) -> bool:
     return offered
 
 
-def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable
+def _certifying_key(op, arguments: "BoundArguments", config: Hashable
                     ) -> tuple[_Certificate, object] | None:
     """Keep certificates separate by program, configuration, device and portable context."""
     device = _certifying_device() if certifying_kind() is not None else None
@@ -253,7 +251,7 @@ def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable
     return _Certificate(identity, config, (shared, device.id, device.device_kind), context.portable), device
 
 
-def _stored_certification(op, arguments: "tokamax.BoundArguments", key: _Certificate, device) -> tuple:
+def _stored_certification(op, arguments: "BoundArguments", key: _Certificate, device) -> tuple:
     """The key the launch certified as `key` keeps its verdict under for `device`'s generation, and that
     verdict where its store holds one (`verdict_store.stored_verdict`), else None."""
     target = verdict_target(device)
@@ -262,7 +260,7 @@ def _stored_certification(op, arguments: "tokamax.BoundArguments", key: _Certifi
     return stored, None if stored is None else verdict_store.stored_verdict(target, stored)
 
 
-def certified(op, arguments: "tokamax.BoundArguments", config: Hashable, *,
+def certified(op, arguments: "BoundArguments", config: Hashable, *,
               tracing: bool = False) -> tuple[Binary, ...] | Callable | None:
     """The binaries the assembler refused, empty on success or pending, None for a launch
     that must compile in its enclosing program. A caller tracing this config may receive
@@ -456,7 +454,7 @@ def uncertified() -> dict[tuple, str]:
         return dict(_UNCERTIFIED)
 
 
-def missed(op, arguments: "tokamax.BoundArguments", config: Hashable, refused: Sequence["Binary"],
+def missed(op, arguments: "BoundArguments", config: Hashable, refused: Sequence["Binary"],
            *, stepped: bool) -> None:
     """Each of `refused`'s kernels (`certified`'s, at `config`) recorded as a miss (`misses`): `stepped`
     where its launch's derivation took another config after its refusal (`refuse_launch`), not where it
@@ -526,7 +524,7 @@ def _certifying_device():
     return devices[0]
 
 
-def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
+def lowered_launch(op, arguments: "BoundArguments", config: Hashable,
                    placement: lowering_workers.Certifying) -> jax.stages.Lowered:
     """Lower the launch alone at the caller's placement."""
     from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec

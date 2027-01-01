@@ -39,40 +39,8 @@ def a_shared_bias_step_repeats_bit_for_bit() -> None:
                         names=[f"the {name}'s gradient" for name in ("query", "key", "value", "bias")])
 
 
-def _cached_causal_pullback():
-    """An asymmetric cached tile must visit every causal pair once in both sweeps."""
-    import tokamax
-    from tokamax._src.ops.attention import pallas_triton, pallas_triton_vjp
-
-    from dew.nn.kernels.tuning import Timings
-
-    q = jnp.zeros((1, 128, 2, 64), jnp.bfloat16)
-    k = q.at[:, 0, :, 0].set(1)
-    dy = q.at[:, (31, 63), :, 0].set(1)
-    launch = pallas_triton.PallasTritonFlashAttention()
-    bound = launch.bind(q, k, k, is_causal=True, precision=None, logits_scale=1., return_residuals=True)
-    reverse = pallas_triton_vjp.PallasTritonFlashAttentionVjp().bind(**bound.vjp_arg_spec)
-    tile = pallas_triton_vjp.Config(block_m1=64, block_n1=32, block_m2=32, block_n2=64,
-                                    num_stages=2, num_warps=4)
-    measured = tokamax.BenchmarkData(1., 1., (1.,), {})
-    picks = ((bound, Timings({bound.heuristics_config: measured})), (reverse, Timings({tile: measured})))
-
-    def pullback(implementation):
-        def call(x, y, z):
-            return scaled_dot_product_attention(x, y, z, implementation=implementation, causal=True)
-        return jax.jit(lambda x, y, z, cot: jax.vjp(call, x, y, z)[1](cot))(q, k, k, dy)
-
-    device, = q.devices()
-    with (tokamax.AutotuningResult(device.device_kind, picks),
-          tokamax.config.autotuning_cache_miss_fallback("error")):
-        actual = pullback("triton")
-    jax.tree.map(np.testing.assert_array_equal, actual, pullback("reference"))
-
-
 def test_the_attention_kernels_run_on_this_gpu_part3():
     run_cells([
-        Cell("cached Triton pullback covers the causal diagonal", _cached_causal_pullback,
-             at_run="exact gradient of two dyadic uniform rows under a device-local tuning result"),
         Cell("a step with a bias every row shares repeats bit for bit: a key bias",
              a_shared_bias_step_repeats_bit_for_bit,
              at_run="no check-1 site: six runs of one step its run computes and compares bit for bit"),

@@ -203,8 +203,7 @@ class KktSolve(_Launch):
 
     def _fwd(self, k: jax.Array, g: jax.Array, g_lo: jax.Array | None, beta: jax.Array,
              chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int, sub: int, interpret: bool,
-             config: Tiles,
-             return_residuals: bool = False):
+             config: Tiles):
         geometry = laid(k, beta, chunk_spans, sequence_spans, chunk)
         gated = geometry.gates()
         decays, decayed = _decays(g, g_lo, gated)
@@ -218,7 +217,7 @@ class KktSolve(_Launch):
             out_shape=jax.ShapeDtypeStruct((geometry.tokens, geometry.value_heads, chunk), k.dtype),
             name="fla_kkt_solve",
         )(geometry.spans.chunks, *_flat(k), decays, *_flat(beta))
-        return solved.reshape(*k.shape[:2], geometry.value_heads, chunk), None
+        return solved.reshape(*k.shape[:2], geometry.value_heads, chunk)
 
 
 _KKT_SOLVE = KktSolve()
@@ -270,7 +269,7 @@ class RecomputeWU(_Launch):
 
     def _fwd(self, k: jax.Array, v: jax.Array, beta: jax.Array, a: jax.Array, g: jax.Array,
              g_lo: jax.Array | None, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
-             interpret: bool, config: Tiles, return_residuals: bool = False):
+             interpret: bool, config: Tiles):
         bk, bv = config.bk, config.bv
         geometry = laid(k, v, chunk_spans, sequence_spans, chunk)
         spans, batch, length, _, width, value_heads, columns, _, tokens, aligned = geometry
@@ -287,7 +286,7 @@ class RecomputeWU(_Launch):
                        jax.ShapeDtypeStruct((tokens, value_heads, columns), v.dtype)],
             name="fla_recompute_w_u",
         )(spans.chunks, *_flat(k, v, beta, a), decays)
-        return (w.reshape(batch, length, value_heads, width), u.reshape(v.shape)), None
+        return (w.reshape(batch, length, value_heads, width), u.reshape(v.shape))
 
 
 _RECOMPUTE_W_U = RecomputeWU()
@@ -437,10 +436,10 @@ class ChunkFwdH(_Launch):
 
     def _fwd(self, k: jax.Array, w: jax.Array, u: jax.Array, g: jax.Array, g_lo: jax.Array | None,
              h0: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int, interpret: bool,
-             config: Tiles, return_residuals: bool = False):
+             config: Tiles):
         h, corrected, final = _walk(k, w, u, g, g_lo, h0, chunk_spans, sequence_spans,
                                     chunk=chunk, interpret=interpret, config=config)
-        return (h, corrected.reshape(u.shape), final), None
+        return (h, corrected.reshape(u.shape), final)
 
 
 _CHUNK_FWD_H = ChunkFwdH()
@@ -559,11 +558,10 @@ class ChunkBwdDhu(_Launch):
 
     def _fwd(self, q: jax.Array, k: jax.Array, w: jax.Array, g: jax.Array, g_lo: jax.Array | None,
              dht: jax.Array, do: jax.Array, dv: jax.Array, chunk_spans: jax.Array,
-             sequence_spans: jax.Array, *, scale: float, chunk: int, interpret: bool, config: Tiles,
-             return_residuals: bool = False):
+             sequence_spans: jax.Array, *, scale: float, chunk: int, interpret: bool, config: Tiles):
         dh, dh0, dv2 = _walk(k, w, do, g, g_lo, dht, chunk_spans, sequence_spans, chunk=chunk,
                              interpret=interpret, config=config, adjoint=(q, dv, scale))
-        return (dh, dh0, dv2.reshape(dv.shape)), None
+        return (dh, dh0, dv2.reshape(dv.shape))
 
 
 _CHUNK_BWD_DHU = ChunkBwdDhu()
@@ -623,7 +621,7 @@ class ChunkBwdDvLocal(_Launch):
 
     def _fwd(self, q: jax.Array, k: jax.Array, g: jax.Array, g_lo: jax.Array | None, do: jax.Array,
              chunk_spans: jax.Array, sequence_spans: jax.Array, *, scale: float, chunk: int, interpret: bool,
-             config: Tiles, return_residuals: bool = False):
+             config: Tiles):
         bk, bv = config.bk, config.bv
         geometry = laid(q, do, chunk_spans, sequence_spans, chunk)
         spans, _, _, _, width, value_heads, columns, _, tokens, aligned = geometry
@@ -639,7 +637,7 @@ class ChunkBwdDvLocal(_Launch):
             out_shape=jax.ShapeDtypeStruct((tokens, value_heads, columns), do.dtype),
             name="fla_chunk_bwd_dv_local",
         )(spans.chunks, *_flat(q, k), decays, *_flat(do))
-        return dv.reshape(do.shape), None
+        return dv.reshape(do.shape)
 
 
 _CHUNK_BWD_DV_LOCAL = ChunkBwdDvLocal()
@@ -771,7 +769,7 @@ class ChunkBwdDqkwg(_Launch):
     def _fwd(self, q: jax.Array, k: jax.Array, v: jax.Array, w: jax.Array, g: jax.Array,
              g_lo: jax.Array | None, h: jax.Array, dv: jax.Array, do: jax.Array, dh: jax.Array,
              chunk_spans: jax.Array, sequence_spans: jax.Array, *, scale: float, chunk: int, interpret: bool,
-             config: Tiles, return_residuals: bool = False):
+             config: Tiles):
         bk, bv = config.bk, config.bv
         spans, _, _, key_heads, width, value_heads, columns, group, tokens, aligned = laid(
             q, v, chunk_spans, sequence_spans, chunk)
@@ -797,7 +795,7 @@ class ChunkBwdDqkwg(_Launch):
             name="fla_chunk_bwd_dqkwg",
         )(spans.chunks, *_flat(q, k, v), decays, h, *_flat(do), dh, *_flat(dv))
         terms = dp.sum(0).reshape(*g.shape, chunk), dg.sum(0).reshape(g.shape)
-        return (dq.reshape(q.shape), dk.reshape(k.shape), dw.reshape(w.shape), terms), None
+        return (dq.reshape(q.shape), dk.reshape(k.shape), dw.reshape(w.shape), terms)
 
 
 _CHUNK_BWD_DQKWG = ChunkBwdDqkwg()
@@ -952,7 +950,7 @@ class PrepareWyReprBwd(_Launch):
     def _fwd(self, k: jax.Array, v: jax.Array, beta: jax.Array, g: jax.Array, g_lo: jax.Array | None,
              a: jax.Array, dw: jax.Array, du: jax.Array, dk: jax.Array | None, pairs: jax.Array,
              after: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
-             interpret: bool, config: Tiles, return_residuals: bool = False):
+             interpret: bool, config: Tiles):
         bk, bv = config.bk, config.bv
         geometry = laid(k, v, chunk_spans, sequence_spans, chunk)
         spans, batch, length, key_heads, width, value_heads, columns, group, tokens, aligned = geometry
@@ -977,7 +975,7 @@ class PrepareWyReprBwd(_Launch):
         )(spans.chunks, *_flat(k, v, beta), decays, *_flat(a, dw, du, pairs, after, *earlier))
         dk = parts.reshape(batch, length, key_heads, group, width).sum(3).astype(k.dtype) if group > 1 else \
             parts.reshape(k.shape)
-        return (dk, dv.reshape(v.shape), db.reshape(beta.shape), dg.reshape(g.shape)), None
+        return (dk, dv.reshape(v.shape), db.reshape(beta.shape), dg.reshape(g.shape))
 
 
 _PREPARE_WY_REPR_BWD = PrepareWyReprBwd()
@@ -1046,7 +1044,7 @@ class ChunkFwdO(_Launch):
 
     def _fwd(self, q: jax.Array, k: jax.Array, v: jax.Array, h: jax.Array, g: jax.Array,
              g_lo: jax.Array | None, chunk_spans: jax.Array, sequence_spans: jax.Array, *, scale: float,
-             chunk: int, interpret: bool, config: Tiles, wide: bool = False, return_residuals: bool = False):
+             chunk: int, interpret: bool, config: Tiles, wide: bool = False):
         bk, bv = config.bk, config.bv
         geometry = laid(q, v, chunk_spans, sequence_spans, chunk)
         spans, _, _, _, width, value_heads, columns, _, tokens, aligned = geometry
@@ -1062,7 +1060,7 @@ class ChunkFwdO(_Launch):
             out_shape=jax.ShapeDtypeStruct((tokens, value_heads, columns), jnp.float32 if wide else v.dtype),
             name="fla_chunk_fwd_o",
         )(spans.chunks, *_flat(q, k, v), h, decays)
-        return out.reshape(v.shape), None
+        return out.reshape(v.shape)
 
 
 _CHUNK_FWD_O = ChunkFwdO()

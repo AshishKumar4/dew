@@ -1,5 +1,5 @@
 """dew.nn.kernels.tuning's picks in Dew's own JSON: every launch a step traces, its op, its arguments and
-its timings, written and read back equal, through tokamax's public API alone."""
+its timings, written and read back equal."""
 
 import dataclasses
 import functools
@@ -14,7 +14,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import tokamax
 from jax._src import mesh as mesh_lib
 from process_support import assert_exits_cleanly
 from reference_error import assert_computes_the_oracle
@@ -60,8 +59,8 @@ def test_a_steps_launches_and_their_timings_round_trip_through_dews_json(tmp_pat
     assert keyed
     expected = [(tuning._identity(ba.op), ba.autotuning_cache_key) for ba in keyed]
     assert [(ba.op, ba.autotuning_cache_key) for ba in stored(keyed)] == expected
-    timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=2.0, evaluation_times_ms=(3.0, 4.0),
-                                   metadata={"kernels": ["state", "scan"]}, peak_memory_mb=5.0)
+    timing = tuning.BenchmarkData(compile_time_ms=1.0, lower_time_ms=2.0, evaluation_times_ms=(3.0, 4.0),
+                                  metadata={"kernels": ["state", "scan"]}, peak_memory_mb=5.0)
     picks = [(ba, tuning.Timings({ba.heuristics_config: timing})) for ba in keyed]
     path = tmp_path / "picks"
     # A superseded derivation can no longer be compared, but its measured configs are still usable.
@@ -80,8 +79,8 @@ def test_a_steps_launches_and_their_timings_round_trip_through_dews_json(tmp_pat
 
 
 def _timed(ms):
-    return tokamax.BenchmarkData(compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(ms,),
-                                 metadata={})
+    return tuning.BenchmarkData(compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(ms,),
+                                metadata={})
 
 
 def _choice():
@@ -225,8 +224,8 @@ class _HookedKernel(tuning.KernelOp):
     config_cls = int
     prologue: object = None
 
-    def _fwd(self, x, hooks, *, config, return_residuals=False):
-        return x, None
+    def _fwd(self, x, hooks, *, config):
+        return x
 
     def _get_heuristics_config(self, ba):
         return 1

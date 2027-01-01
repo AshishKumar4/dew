@@ -33,9 +33,8 @@ from dew.nn.kernels import admission, generation, kept_lowerings
 from dew.telemetry.records import traceback_text
 
 if TYPE_CHECKING:
-    import tokamax
-
     from dew.nn.kernels.targets import GpuTarget
+    from dew.nn.kernels.tuning import BoundArguments, KernelOp
 
 _log = logging.getLogger(__name__)
 
@@ -60,7 +59,7 @@ _BACKENDS = frozenset({"jax_platforms", "jax_platform_name"})
 (`_ON_THE_CPU`), never from its parent's states (`_recipe`): a CUDA host's parent, its platforms unset, had
 its worker's first launch open a CUDA backend its hidden GPUs refuse ("No visible GPU devices")."""
 
-_PACKAGES = frozenset({"dew", "jax", "jaxlib", "flax", "tokamax", "qwix"})
+_PACKAGES = frozenset({"dew", "jax", "jaxlib", "flax", "qwix"})
 """The packages whose context variables a recipe carries, by their module and name (`_variable_names`): the
 libraries a trace of Dew's reads states of. A variable of another's (a user's own module, a `__main__`) is
 left out: a worker imports no module but these and the ones their values name."""
@@ -170,7 +169,7 @@ class Recipe:
     module and name, each value pickled apart), and the directory this process
     keeps lowerings in, which the worker reads (None where it keeps none)."""
 
-    op: "tokamax.Op"
+    op: "KernelOp"
     arguments: dict
     config: Hashable
     target: "GpuTarget"
@@ -212,8 +211,8 @@ class _Taken:
     """A launch as it is shipped, read on the thread that certifies it: its states as they stand there, which
     a worker's thread names and pickles (`_recipe`)."""
 
-    op: "tokamax.Op"
-    arguments: "tokamax.BoundArguments"
+    op: "KernelOp"
+    arguments: "BoundArguments"
     config: Hashable
     target: "GpuTarget"
     placement: Certifying
@@ -652,10 +651,10 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
     """`recipe`'s launch lowered under its states over its placement's compile-only devices: each lowering
     JAX's provider was handed, the parts of the keys of those it read, and those it keyed none of, with what
     its keying logged (`_NOTED`)."""
-    import tokamax
     from flax import linen as nn
 
     from dew.nn.kernels import launch_names, report
+    from dew.nn.kernels.tuning import BoundArguments
 
     placed = recipe.placement.certifying()
     mesh = placed.mesh
@@ -663,7 +662,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
                                                               jax.sharding.AxisType.Manual))
     operands = jax.tree.map(lambda leaf: leaf.spec(held) if isinstance(leaf, _Array) else leaf,
                             recipe.arguments)
-    arguments = tokamax.BoundArguments(recipe.op, operands)
+    arguments = BoundArguments(recipe.op, operands)
     provider = _Making(recipe.directory, launch_names.kernel_identity)
 
     devices = {device.id: device for device in mesh.devices.flat}

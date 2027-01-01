@@ -88,12 +88,6 @@ dependencies = [
     # dew.nn.kernels.restarts keeps each program a server ran as jax.export serializes it, with flatbuffers,
     # which JAX declares for no install.
     "flatbuffers>=25.12.19",
-    # dew.nn.kernels.tuning: every Pallas launch is a tokamax Op, whose config
-    # is measured per GPU model and shape. 0.0.13 and 0.0.14 pin
-    # typeguard==2.13.3, which tyro excludes. Dew's build, 0.0.15.post1
-    # (pypi.dewml.dev), makes its JAX user contexts importable without its
-    # autotuner and ops, which `import dew` makes first (dew._cache).
-    "tokamax==0.0.15.post1",
 ]
 license = "MIT"
 # Third-party code Dew carries keeps its notice: each file translated or

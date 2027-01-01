@@ -8,7 +8,6 @@ absl-py==2.5.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64')
     # via
     #   array-record
     #   dm-tree
-    #   einshape
     #   etils
     #   grain
     #   optax
@@ -18,7 +17,6 @@ absl-py==2.5.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64')
     #   tensorboard
     #   tensorflow-datasets
     #   tensorflow-metadata
-    #   tokamax
     #   xprof
 accelerate==1.15.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:5654f8c5eaa0d4fa68b33e287a97765da6849bf6d51dcac874e73fbbddfb6134 \
@@ -1672,10 +1670,6 @@ einops==0.8.2 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') 
     # via
     #   dewml (pyproject.toml)
     #   etils
-einshape==1.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:42da4c2dea3a27f87ee45a7cee5072a636b97cb184bb07bf5d6412ba0ff7b965 \
-    --hash=sha256:53538d75dd099f4ead4a4f786fafdcb0b729bb587e0b3afeca25ceef18c9ac14
-    # via tokamax
 email-validator==2.3.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:80f13f623413e6b197ae73bb10bf4eb0908faf509ad8362c5edeb0be7fd450b4 \
     --hash=sha256:9fc05c37f2f6cf439ff414f8fc46d917929974a82244c20eb10231ba60c54426
@@ -2494,9 +2488,7 @@ imageio-ffmpeg==0.6.0 ; (platform_machine == 'aarch64' or platform_machine == 'x
 immutabledict==4.3.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:c9facdc0ff30fdb8e35bd16532026cac472a549e182c94fa201b51b25e4bf7bf \
     --hash=sha256:f844a669106cfdc73f47b1a9da003782fb17dc955a54c80972e0d93d1c63c514
-    # via
-    #   tensorflow-datasets
-    #   tokamax
+    # via tensorflow-datasets
 importlib-metadata==9.0.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:ab830580bc0ef3db61ce8fae716389e5462b67e033018bab6d8f80ef17172f99 \
     --hash=sha256:bba5600596a7e21f3eef53281cf28d6a5195634d2f2b78ff9501a3272c6eaab0
@@ -2604,7 +2596,6 @@ jax==0.12.2.post57 ; (platform_machine == 'aarch64' or platform_machine == 'x86_
     #   optax
     #   orbax-checkpoint
     #   qwix
-    #   tokamax
 jax-cuda12-pjrt==0.12.2.post57 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:3b126594774e65a62d6ba82e3ad3606d13f9cade85391de73251ba8be9206048 \
     --hash=sha256:cc6278fe31a232bb97c31759b53dbbfe3739c200cd38b84af392862297292c09
@@ -2631,11 +2622,6 @@ jaxlib==0.12.2.post57 ; (platform_machine == 'aarch64' or platform_machine == 'x
     #   jax
     #   optax
     #   qwix
-    #   tokamax
-jaxtyping==0.3.11 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:8a4bedc4e3f963fa82df41bd13c7ebc2bad925601eb48614c65798f21329d4e3 \
-    --hash=sha256:b09c14acf6686feb9e0df5b0d8c6e7c5b6f8d36bf059ee54cd522a186c2ef050
-    # via tokamax
 jedi==0.20.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:7bdd9c2634f56713299976f4cbd59cb3fa92165cc5e05ea811fb253480728b67 \
     --hash=sha256:c3f4ccbd276696f4b19c54618d4fb18f9fc24b0aef02acf704b23f487daa1011
@@ -4102,7 +4088,6 @@ numpy==2.5.4 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') a
     #   datatrove
     #   diffusers
     #   dm-tree
-    #   einshape
     #   etils
     #   evaluate
     #   fasttext-numpy2-wheel
@@ -4132,7 +4117,6 @@ numpy==2.5.4 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') a
     #   skops
     #   spacy
     #   tensorboard
-    #   tensorboardx
     #   tensorflow-datasets
     #   tensorstore
     #   thinc
@@ -4552,7 +4536,6 @@ packaging==26.3 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64'
     #   skops
     #   spacy
     #   tensorboard
-    #   tensorboardx
     #   thinc
     #   transformers
     #   typepy
@@ -5039,7 +5022,6 @@ protobuf==6.33.6 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64
     #   orbax-checkpoint
     #   proto-plus
     #   tensorboard
-    #   tensorboardx
     #   tensorflow-datasets
     #   tensorflow-metadata
     #   wandb
@@ -5268,7 +5250,6 @@ pydantic==2.14.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64
     #   pydantic-settings
     #   spacy
     #   thinc
-    #   tokamax
     #   wandb
     #   weasel
 pydantic-core==2.50.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
@@ -5780,9 +5761,7 @@ pyzmq==27.2.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') 
     #   jupyter-server
 qwix==0.1.8.post13 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:2b7ffede3f8580f06be42cf1b688d0eb73e9f69cb25192b70e2469d93ff3cbc0
-    # via
-    #   dewml (pyproject.toml)
-    #   tokamax
+    # via dewml (pyproject.toml)
 referencing==0.37.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231 \
     --hash=sha256:44aefc3142c5b842538163acb373e24cce6632bd54bdb01b21ad5863489f50d8
@@ -6956,10 +6935,6 @@ tensorboard-data-server==0.7.2 ; (platform_machine == 'aarch64' or platform_mach
     --hash=sha256:9fe5d24221b29625dbc7328b0436ca7fc1c23de4acf4d272f1180856e32f9f60 \
     --hash=sha256:ef687163c24185ae9754ed5650eb5bc4d84ff257aabdc33f0cc6f74d8ba54530
     # via tensorboard
-tensorboardx==2.6.5 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:c10b891d00af306537cb8b58a039b2ba41571f0da06f433a41c4ca8d6abe1373 \
-    --hash=sha256:ca176db3997ee8c07d2eb77381225956a3fd1c10c91beafab1f17069adc47017
-    # via tokamax
 tensorflow-datasets==4.9.10 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:7ec065f0a628e28152b487ba9cbe72fa36d3854705d9f3abd04c6cf5d7a91527 \
     --hash=sha256:c681c9b0e5de2acbec79ece2ad41712dfda3f1bfdb3ffc34d5c0afd786eba0f6
@@ -7068,9 +7043,6 @@ tldextract==5.4.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_6
     --hash=sha256:6c9223212c15c25c0da2bf7313893c14f175cb36b64a0c42da67a468e0c61ee3 \
     --hash=sha256:7f02aed30bd3b6ad5717192eb859a39b20aafc7caf3917d9cf6cb00a58efb34f
     # via datatrove
-tokamax==0.0.15.post1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:2e400e8409c3bc28b1979c7f82d42991b4b328a5da6720ff8740981a3008c811
-    # via dewml (pyproject.toml)
 tokenizers==0.23.3 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:114e2b55ed177179d59f4ab98200a4471e11e78f9e4b5a922d146740f96fcf52 \
     --hash=sha256:1554a6eed34d9d6a78d23360f4e06df8dffab1ae08c7e8488e0b3e3b36cc266f \
@@ -7287,7 +7259,6 @@ tqdm==4.70.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') a
     #   proglog
     #   spacy
     #   tensorflow-datasets
-    #   tokamax
     #   transformers
 trafilatura==1.11.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:20f016be873a2cf3e02b9798f9537d09808559fcc667d42e1c019560ca45dce7 \
@@ -7530,10 +7501,6 @@ uvloop==0.23.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64')
     --hash=sha256:fefea5cf8cdda9053b962ca8a90216fb0b1d40907dcb6819382b42e483e6e9f6 \
     --hash=sha256:ff7144d8167e513fe39fbb46bffb4f6f192dfb1f4b0b4e9102e1fd4f212e4747
     # via orbax-checkpoint
-wadler-lindig==0.1.7 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:81d14d3fe77d441acf3ebd7f4aefac20c74128bf460e84b512806dccf7b2cd55 \
-    --hash=sha256:e3ec83835570fd0a9509f969162aeb9c65618f998b1f42918cfc8d45122fe953
-    # via jaxtyping
 wandb==0.30.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:1f2cc20c033f1650d387ca073177e629f1e2a1b5c4be393698e3db4752b9cf3a \
     --hash=sha256:217bde0a7c49482f26166a1a7bee760bb9e2658135b2d45a33aacabffec68817 \
@@ -7943,9 +7910,7 @@ xprof==2.23.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') 
     --hash=sha256:96701f868b7a736a789d0a4b5efeeb269feaed63348117707e853a72e006c722 \
     --hash=sha256:ad7727676b1808eb4b92fd87b121b4661ea25d30e9542339ab867843354e2253 \
     --hash=sha256:e56b7e7940f903f3ef27aa113b8b491c859f161fc55815541a58e54ecd0ca4d8
-    # via
-    #   dewml (pyproject.toml)
-    #   tokamax
+    # via dewml (pyproject.toml)
 xxhash==3.8.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
     --hash=sha256:000435984a0469b0f822fe76f35bddea0f96a4d6521b3339a60a6428cdee1edc \
     --hash=sha256:00de40f3b42240db23a82a5c682b55d7263d84a26a953240c1aee463409660e3 \

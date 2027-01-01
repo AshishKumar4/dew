@@ -418,7 +418,7 @@ def covered(check) -> list[tuple[str, dict[str, str]]]:
 
 
 BF16_PRODUCTS = "needs a GPU whose bf16 products run, sm80 or later"
-"""Why a library kernel's cell skips (`when`): flash, cuDNN, tokamax's Triton and the band run wherever bf16
+"""Why a library kernel's cell skips (`when`): flash, cuDNN and the band run wherever bf16
 products do (`bf16_dot_runs`), an A10 and an L4 among them, whatever Dew's own launches' sizes."""
 
 
