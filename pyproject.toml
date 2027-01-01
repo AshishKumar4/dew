@@ -34,7 +34,7 @@ dependencies = [
     "jaxlib==0.12.2.post57",
     # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as
     # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64 by Dew's package index (pypi.dewml.dev).
-    "rime>=0.2.23rc18,<0.3",
+    "rime>=0.2.23rc19,<0.3",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -88,12 +88,6 @@ dependencies = [
     # dew.nn.kernels.restarts keeps each program a server ran as jax.export serializes it, with flatbuffers,
     # which JAX declares for no install.
     "flatbuffers>=25.12.19",
-    # dew.nn.kernels.tuning: every Pallas launch is a tokamax Op, whose config
-    # is measured per GPU model and shape. 0.0.13 and 0.0.14 pin
-    # typeguard==2.13.3, which tyro excludes. Dew's build, 0.0.15.post1
-    # (pypi.dewml.dev), makes its JAX user contexts importable without its
-    # autotuner and ops, which `import dew` makes first (dew._cache).
-    "tokamax==0.0.15.post1",
 ]
 license = "MIT"
 # Third-party code Dew carries keeps its notice: each file translated or

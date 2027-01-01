@@ -23,7 +23,7 @@ def test_a_launchs_trace_reads_the_gpu_it_lowers_for_inside_a_lowering():
 
 
 def test_a_program_launching_no_kernel_runs_without_loading_the_launch_base_or_certification():
-    """A launch's base (`tuning`, over tokamax's ops) and kernel certification (`report`: a launch's kernels
+    """A launch's base (`tuning`) and kernel certification (`report`: a launch's kernels
     compiled alone, their binaries read, a spilling config refused) load where a launch traces: a dense
     layer's value and gradient on a CPU, which launch no template's kernel, trace, compile and run with
     neither imported (its refusals and blocks read in `refusals` alone), so their code is none of such a

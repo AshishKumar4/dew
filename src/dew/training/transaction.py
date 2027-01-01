@@ -328,7 +328,8 @@ def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies
         stack = stacked.get(dict_keys(path))
         if stack is None:
             return own
-        layout = handed_layout(sharding.spec, own.ndim, handed.axes_for(dict_keys(path)))
+        key = dict_keys(path)
+        layout = handed_layout(sharding.spec, own.ndim, handed.axes_for(key), handed.released_for(key))
 
         def added(local: jax.Array, shard: jax.Array) -> jax.Array:
             # The shard's window of the device's copy (`local`, the stack's one place): each dimension
@@ -359,15 +360,20 @@ def folded_partials(gradient: Variables, handed: HandedCopies, placed: Variables
     def folded(path, grad: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
         if dict_keys(path) not in paths:
             return grad
-        leaf_axes = handed.axes_for(dict_keys(path))
-        layout = handed_layout(sharding.spec, grad.ndim - 1, leaf_axes)
+        key = dict_keys(path)
+        leaf_axes, leaf_released = handed.axes_for(key), handed.released_for(key)
+        layout = handed_layout(sharding.spec, grad.ndim - 1, leaf_axes, leaf_released)
 
-        def reduced(local: jax.Array, _axes=leaf_axes) -> jax.Array:
+        def reduced(local: jax.Array, _axes=leaf_axes, _rel=leaf_released) -> jax.Array:
             whole = local[0]
             for dim, axes in layout.splits:
                 for axis in axes:
                     if axis in _axes:
                         whole = jax.lax.psum_scatter(whole, axis, scatter_dimension=dim, tiled=True)
+                    elif axis in _rel:
+                        size = whole.shape[dim] // jax.lax.axis_size(axis)
+                        whole = jax.lax.dynamic_slice_in_dim(
+                            whole, jax.lax.axis_index(axis) * size, size, axis=dim)
             return jax.lax.psum(whole, layout.replicas) if layout.replicas else whole
         folded_out = manual_map(reduced, in_specs=layout.stack, out_specs=layout.aligned)(grad)
         return reordered_placement(folded_out, layout.aligned, sharding.spec)

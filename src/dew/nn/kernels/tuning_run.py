@@ -22,10 +22,8 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import rime as _rime
-import tokamax
 from jax.extend import core as jcore
 from jax.extend.backend import get_default_device
-from tokamax._src import config as tokamax_config
 
 from dew import _cache, _coordination, _records
 from dew._records import JSON
@@ -36,6 +34,8 @@ from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 from dew.nn.kernels.pick_store import _described, _launch_json, _read, _store, _timings, _timings_json
 from dew.nn.kernels.tuning import (
     _TIMINGS,
+    BenchmarkData,
+    BoundArguments,
     KernelOp,
     Observed,
     Placement,
@@ -134,7 +134,7 @@ def _gaps(stored: _Store) -> list[Gap]:
 
 
 def _mesh_kind(placed: Placement) -> str:
-    """The GPU model a launch traced at `placed` keys its picks by, matching tokamax's cache lookup
+    """The GPU model a launch traced at `placed` keys its picks by, as its own lookup does
     (`Placement.device_kind`)."""
     return placed.device_kind()
 
@@ -176,14 +176,14 @@ def past_block(binaries: Sequence[assembled.Binary], multiprocessor) -> list[str
         > multiprocessor.block_registers)]
 
 
-def materialized(op: KernelOp, ba: tokamax.BoundArguments):
+def materialized(op: KernelOp, ba: BoundArguments):
     """The arrays the tuner times `ba` on and `fill(arrays) -> (args, kwargs)`, its arguments with those
     arrays (or traced ones) in their places (`KernelOp.drawn`: its traced operands' stand-ins drawn, a
     host constant as the call states it)."""
     return op.drawn(ba)
 
 
-def _candidates(op: KernelOp, ba: tokamax.BoundArguments) -> list[Hashable]:
+def _candidates(op: KernelOp, ba: BoundArguments) -> list[Hashable]:
     """The configs of `ba`'s launch (at its key's shapes) the tuner times (`_measured`): each of the op's
     space the call takes (`KernelOp.pinnable`: one it refuses, measured, raises `Unpinnable`) and the GPU's
     assembler does not refuse alone, as a derivation certifies a config (`report.certified`: it spills, or
@@ -191,7 +191,7 @@ def _candidates(op: KernelOp, ba: tokamax.BoundArguments) -> list[Hashable]:
     return list(_candidate_compiles(op, ba, (), lambda _: True))
 
 
-def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> bool:
+def _timeable(op: KernelOp, ba: BoundArguments, config: Hashable) -> bool:
     """Whether the tuner may time `config` for `ba`'s launch (`_candidates`): the launch takes it as a pin
     (`KernelOp.pinnable`), and the GPU's assembler does not refuse it alone (`report.certified`)."""
     from dew.nn.kernels import report
@@ -280,9 +280,10 @@ class _CellPolicy:
 
 class _Calibration:
     """A GPU model's calibration of Dew's prices over a process's tuning runs: seeded by the calibration
-    Rime ships as `baseline` (`facts.default_calibrator`, omitted when tokamax's cache is
-    ignored), with local store and sweep rows (`_stored_rows`, `measured`) taking over a family once native
-    fitting activates Layer 2 with real splits (and matches shipped cell coverage on pre-calibrated cells)."""
+    Rime ships as `baseline` (`facts.default_calibrator`, omitted where the process keeps no picks,
+    `dew._cache.keeps_picks`), with local store and sweep rows (`_stored_rows`, `measured`) taking over a
+    family once native fitting activates Layer 2 with real splits (and matches shipped cell coverage on
+    pre-calibrated cells)."""
 
     def __init__(
         self,
@@ -401,16 +402,16 @@ class _Calibration:
 
 _CALIBRATIONS: dict[tuple[str, str | None, bool], _Calibration] = {}
 """Each physical GPU `(kind, bus_id)` calibration (`_calibration`), its stores read once a process;
-a process ignoring tokamax's cache its own apart."""
+a process keeping no picks (`dew._cache.keeps_picks`) its own apart."""
 
 
 def _calibration(kind: str, *, bus_id: str | None = None) -> _Calibration:
     """The calibration of Dew's prices on physical device `(kind, bus_id)`, seeded by the
-    calibration Rime ships and its pick stores on its first sweep; where
-    tokamax's cache is ignored (`--tokamax_ignore_autotuning_cache`), neither is read."""
+    calibration Rime ships and its pick stores on its first sweep; where the process keeps no picks
+    (`dew._cache.keeps_picks`, none under deterministic ops), neither is read."""
     from dew._rime import facts as cost
 
-    ignored = bool(tokamax_config.ignore_autotuning_cache.value)
+    ignored = not _cache.keeps_picks()
     cache_key = (kind, bus_id, ignored)
     if (held := _CALIBRATIONS.get(cache_key)) is None:
         held = _CALIBRATIONS[cache_key] = (
@@ -457,7 +458,7 @@ def _calibration_code(op: KernelOp) -> str | None:
     return _calibration_code_of(type(op))
 
 
-def _sweep_group_id(ba: tokamax.BoundArguments) -> str:
+def _sweep_group_id(ba: BoundArguments) -> str:
     """Canonical persisted-launch group ID shared between `_stored_rows` and `_measured`, derived from
     the exact persisted launch identity (`_launch_json`: op identity, static
     options, traced hooks, and keyed arguments)."""
@@ -521,7 +522,7 @@ def _profile_from_metadata(
 def _calibration_rows(
     kind: str,
     family: str,
-    timing: tokamax.BenchmarkData,
+    timing: BenchmarkData,
     *,
     group_id: str | None = None,
     profile: cost.NodeSiliconProfile | None = None,
@@ -605,7 +606,7 @@ def _clock_reader(device, *, nvml=None,
 
 def _timed(op: KernelOp, fill: Callable, config: Hashable) -> Callable:
     """The program priced and timed for this config on the call's actual operands."""
-    configured = op.replace(config=config)
+    configured = dataclasses.replace(op, config=config)
 
     def run(*arrays):
         args, kwargs = fill(list(arrays))
@@ -889,7 +890,7 @@ def _ranked(
     return [space[at] for at in order], len(kept_priced) + len(unpriced_at)
 
 
-def _swept[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed],
+def _swept[Compiled](op: KernelOp, ba: BoundArguments, calls: Sequence[Observed],
                      compiled: Callable[[Hashable], Compiled], ranked: Sequence[Hashable], wanted: int,
                      measure: Callable[[dict[Hashable, Compiled]], int]) -> None:
     """Compile and measure `ranked`'s configs in turn (`_candidate_compiles`; `measure`, how many of those
@@ -902,7 +903,7 @@ def _swept[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[O
         held += measure(_candidate_compiles(op, ba, calls, compiled, batch))
 
 
-def _shortlist(op: KernelOp, ba: tokamax.BoundArguments, space: Sequence[Hashable],
+def _shortlist(op: KernelOp, ba: BoundArguments, space: Sequence[Hashable],
                prices: Mapping[Hashable, _Priced | None], *,
                placed: Placement, kind: str,
                family: str, profile: cost.NodeSiliconProfile | None = None,
@@ -950,7 +951,7 @@ def _shortlist(op: KernelOp, ba: tokamax.BoundArguments, space: Sequence[Hashabl
 
 
 def _abstract_specs_and_fill(
-    ba: tokamax.BoundArguments,
+    ba: BoundArguments,
 ) -> tuple[list[jax.ShapeDtypeStruct], Callable]:
     """Abstract operand specs of `ba`'s traced operands and `fill(arrays) -> (args, kwargs)`,
     with zero concrete device allocations."""
@@ -970,7 +971,7 @@ class _OracleSelection(NamedTuple):
 
 def _oracle_measured(
     op: KernelOp,
-    ba: tokamax.BoundArguments,
+    ba: BoundArguments,
     calls: Sequence[Observed] = (),
     *,
     export_platforms: tuple[str, ...] = ("cuda",),
@@ -1054,7 +1055,7 @@ def _oracle_measured(
     # Admit ONLY candidates that actually received observed simulator timings as BenchmarkData;
     # untimed candidates keep their analytical priors without fabricating timings (row 19165).
     observations = Timings({
-        cfg: tokamax.BenchmarkData(
+        cfg: BenchmarkData(
             compile_time_ms=0.0,
             lower_time_ms=0.0,
             metadata={"oracle": "nvgpu-lean"},
@@ -1070,12 +1071,12 @@ def _oracle_measured(
     return _OracleSelection(observations, winner)
 
 
-def _space(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed]) -> list[Hashable]:
+def _space(op: KernelOp, ba: BoundArguments, calls: Sequence[Observed]) -> list[Hashable]:
     """The configs a launch's sweep takes: those every one of `calls` takes (`_takes`), else its bucket's."""
     return _takes(calls) if calls else list(_live_bucket(op, ba).autotuning_configs)
 
 
-def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed],
+def _candidate_compiles[Compiled](op: KernelOp, ba: BoundArguments, calls: Sequence[Observed],
                                   compiled: Callable[[Hashable], Compiled],
                                   configs: Sequence[Hashable] | None = None) -> dict[Hashable, Compiled]:
     """As soon as a config of `configs` (the launch's space where None, `_space`) passes certification at
@@ -1116,7 +1117,7 @@ def _device_calibration(
             device,
             read_clock=read_clock,
             bus_id=bus_id,
-            use_cache=not bool(tokamax_config.ignore_autotuning_cache.value),
+            use_cache=_cache.keeps_picks(),
         )
         if probed is not None:
             cal.profile = probed
@@ -1131,8 +1132,8 @@ def _record_measured_calibration(
     family: str,
     calls: Sequence[Observed],
     op: KernelOp,
-    ba: tokamax.BoundArguments,
-    measured: Mapping[Hashable, tokamax.BenchmarkData],
+    ba: BoundArguments,
+    measured: Mapping[Hashable, BenchmarkData],
     clocks: Mapping[Hashable, float | None],
 ) -> None:
     """Update live clock drift (filtering out idle P8 spikes before taking the median) and feed
@@ -1153,7 +1154,7 @@ def _record_measured_calibration(
     ])
 
 
-def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed] = ()) -> Timings:
+def _measured(op: KernelOp, ba: BoundArguments, calls: Sequence[Observed] = ()) -> Timings:
     """Time admitted candidates individually on the device, with an eviction before each run.
     Each configuration pays for its own kernels (`dew.telemetry.benchmark.device_time`)."""
     from dew._rime import facts as cost
@@ -1205,7 +1206,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     ranked, wanted = _shortlist(op, ba, space, prices, placed=placed, kind=kind,
                                 family=family, profile=cal.profile, bus_id=bus_id,
                                 timed_by_cfg=timed_by_cfg, specs=specs)
-    timings: dict[Hashable, tokamax.BenchmarkData | Exception] = {}
+    timings: dict[Hashable, BenchmarkData | Exception] = {}
     read = {}
     clocks: dict[Hashable, float | None] = {}
     def timed_on(timer, candidates) -> None:
@@ -1289,7 +1290,7 @@ def _benchmarks(read: Mapping,
                 *,
                 calibration_code: str | None = None,
                 profile: cost.NodeSiliconProfile | None = None,
-                kind: str | None = None) -> dict[Hashable, tokamax.BenchmarkData]:
+                kind: str | None = None) -> dict[Hashable, BenchmarkData]:
     """The configs `_measured` timed, each run's time the sum of its own kernels' (`DeviceTime.behind`),
     the kernels it ran named in its metadata (`kernels`) and the median SM clock NVML read as each of its runs
     returned (`sm_clock_after_mhz`, which `silicon_profile` is refined by). Where Dew prices it, its native
@@ -1300,7 +1301,7 @@ def _benchmarks(read: Mapping,
 
     prices, clocks = prices or {}, clocks or {}
     clk_target = kind if kind is not None else (None if profile is None else profile.sku)
-    built: dict[Hashable, tokamax.BenchmarkData] = {}
+    built: dict[Hashable, BenchmarkData] = {}
     for config, (runs, lowering, compiled_ms, named) in read.items():
         metadata: dict[str, JSON] = {"kernels": sorted({kernel.name for run in runs for kernel in run})}
         if (entry := prices.get(config)) is not None:
@@ -1334,7 +1335,7 @@ def _benchmarks(read: Mapping,
             }
         if clk is not None:
             metadata["sm_clock_after_mhz"] = clk
-        built[config] = tokamax.BenchmarkData(
+        built[config] = BenchmarkData(
             compile_time_ms=compiled_ms, lower_time_ms=lowering, metadata=metadata,
             evaluation_times_ms=tuple(sum(kernel.milliseconds for kernel in run) for run in runs),
         )
@@ -1507,7 +1508,7 @@ def reach(found: generation.Seen, lowered: jax.stages.Lowered) -> Reach:
     return Reach(tuple(reached), tuple(foreign))
 
 
-def _distinct_key(observed: Observed) -> tuple[str, tokamax.Op, Hashable]:
+def _distinct_key(observed: Observed) -> tuple[str, KernelOp, Hashable]:
     """A launch is shared only within one GPU model's store."""
     return _mesh_kind(observed.placed), _identity(observed.keyed.op), observed.keyed.autotuning_cache_key
 
@@ -1515,7 +1516,7 @@ def _distinct_key(observed: Observed) -> tuple[str, tokamax.Op, Hashable]:
 def _agreed_reach(reached: Reach, *, collective: bool = True) -> tuple[str | None, list[list[Observed]]]:
     """Agree on the launch order and every call a pick must satisfy before any rank settles or leaves.
     Construct the groups inside the agreement so that a failure to name a launch reaches all ranks."""
-    calls: dict[tuple[str, tokamax.Op, Hashable], dict[tuple[Placement, str], Observed]] = {}
+    calls: dict[tuple[str, KernelOp, Hashable], dict[tuple[Placement, str], Observed]] = {}
 
     def stated() -> list:
         for call in reached.observed:
@@ -1542,7 +1543,7 @@ def _call_signature(observed: Observed) -> str:
     own, hooks = observed.arguments.arguments, observed.op.HOOKS
     arguments = {name: value if name in hooks or name not in own else shapes(own[name])
                  for name, value in observed.keyed.arguments.items()}
-    return json.dumps(_launch_json(tokamax.BoundArguments(observed.keyed.op, arguments)), sort_keys=True)
+    return json.dumps(_launch_json(BoundArguments(observed.keyed.op, arguments)), sort_keys=True)
 
 
 def _placement_facts(placed: Placement) -> str:
@@ -1582,9 +1583,9 @@ def _effective(call: Observed) -> Hashable | None:
     return _placed_in(call.placed, lambda: call.op._measured_pick(call.arguments, _pick(call.op, call.keyed)))
 
 
-def _is_oracle_timing(reading: tokamax.BenchmarkData | Exception) -> bool:
+def _is_oracle_timing(reading: BenchmarkData | Exception) -> bool:
     """Whether `reading` is an off-GPU `nvgpu-lean` simulator estimate rather than a physical timing."""
-    return isinstance(reading, tokamax.BenchmarkData) and reading.metadata.get("oracle") == "nvgpu-lean"
+    return isinstance(reading, BenchmarkData) and reading.metadata.get("oracle") == "nvgpu-lean"
 
 
 def _filtered_timings(timings: Timings, *, allow_oracle: bool) -> Timings | None:
@@ -1597,11 +1598,11 @@ def _filtered_timings(timings: Timings, *, allow_oracle: bool) -> Timings | None
 def _timings_of(observed: Observed, *, allow_oracle: bool = True) -> Timings | None:
     """Every timing that ran of `observed`'s launch on its GPU model (`_TIMINGS`: its store's and this
     process's measurements, whatever pick a settlement installed since), else its cached pick's, whichever
-    its space at its placement holds, which `_usable` filters by every call; none where tokamax's cache is
-    ignored (`--tokamax_ignore_autotuning_cache`), as a launch's own read takes none. When `allow_oracle` is
+    its space at its placement holds, which `_usable` filters by every call; none where the process keeps no
+    picks (`dew._cache.keeps_picks`), as a launch's own read takes none. When `allow_oracle` is
     False (physical silicon measurement on an attached GPU), off-GPU simulator estimates are excluded so
     they never satisfy a native `measure=True` sweep."""
-    if tokamax_config.ignore_autotuning_cache.value:
+    if not _cache.keeps_picks():
         return None
     kind, (op, key) = _mesh_kind(observed.placed), _launch_key(observed.keyed)
     observed.op.get_autotuning_cache(kind)  # its store read in
@@ -1620,7 +1621,7 @@ class Measurer(NamedTuple):
 
     kind: str
     target: targets.GpuTarget
-    measured: Callable[[KernelOp, tokamax.BoundArguments, Sequence[Observed]], Timings]
+    measured: Callable[[KernelOp, BoundArguments, Sequence[Observed]], Timings]
     store: Callable[[str, _Fresh], None]
 
 

@@ -19,6 +19,7 @@ from dew.data.sources.base import (
     ShardManifest,
     Source,
     _consumed,
+    committed_facts,
     counted,
     records_of,
     stated,
@@ -73,6 +74,12 @@ class Concatenate(Dataset):
     def stated(self) -> Mapping[str, object]:
         """What every part states of its records without reading them, merged as `metadata` is."""
         return self._merged([stated(source) for source in self.sources])
+
+    def committed_facts(self) -> Mapping[str, object]:
+        """What every part's commitment states of its records (`committed_facts`), none of their files
+        opened, merged as `metadata` is: a stream's lazily drawn join of committed stores states their
+        fields as its parts' manifests do (row 21842: it stated none, and no field was held to its shape)."""
+        return self._merged([committed_facts(source) for source in self.sources])
 
     def _merged(self, stated: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
         contract = tokenizer_contract((source.describe(), facts)

@@ -1,8 +1,9 @@
 """Each Pallas launch's blocks, warps and stages, and the wall-clock timing every benchmark in Dew measures
 with (`dew.telemetry.benchmark.samples`).
 
-A launch is a `KernelOp`, tokamax's `Op` for one `pallas_call` on primal arrays, declaring its config
-dataclass, space (`_get_autotuning_configs`) and heuristic (`_get_heuristics_config`). The kernel's
+A launch is a `KernelOp`, one `pallas_call` on primal arrays, declaring its config dataclass, space
+(`_get_autotuning_configs`) and heuristic (`_get_heuristics_config`), its arguments bound by name
+(`BoundArguments`) and its configs timed as `BenchmarkData`. The kernel's
 `custom_vjp`, shard placement and remat names stay around it. Tile choice changes a kernel's reduction order
 and its error is not monotone in tiles, warps or programs, so the space declares only proven configs: each
 kernel's GPU tests hold its float64 gate at every config (`pinned`, tests/tuned.py's `each_config`); one that
@@ -12,13 +13,14 @@ Space, heuristic and measurement are read at the key's shapes (`KernelOp.keyed`)
 shape its key covers and no other key. At trace time a launch takes its kernel's pinned config (`pinned`),
 else its own shapes' heuristic, its derived config; only within an opt-in tuning run (`reading`,
 `tuning_run.tune`, which measures, stores and settles the picks) does it take its key's pick on its target
-GPU model (`KernelOp.get_autotuning_cache`), where the space holds it. Dew resolves the config itself, so no
-tokamax policy measures or refuses inside a trace. A tuning run reads launches as lowering traces them
-(`generation.seen`). Picks are held in Dew's own JSON (`value_json`).
+GPU model (`KernelOp.get_autotuning_cache`), where the space holds it, so nothing measures or refuses inside
+a trace. A tuning run reads launches as lowering traces them (`generation.seen`). Picks are held in Dew's own
+JSON (`value_json`).
 """
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -30,13 +32,12 @@ import secrets
 import threading
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping
-from typing import ClassVar, NamedTuple, Protocol
+from typing import Any, ClassVar, NamedTuple, Protocol
 
 import jax
 import jax.core
 import jax.numpy as jnp
 import numpy as np
-import tokamax
 from jax._src import config as jax_config, mesh as mesh_lib
 from jax.extend import core as jax_core
 from jax.extend.backend import get_default_device
@@ -54,9 +55,26 @@ from .value_json import class_name, encoded, held_key
 _log = logging.getLogger(__name__)
 
 
+@dataclasses.dataclass(frozen=True)
+class BenchmarkData:
+    """One config's times, as the tuner measures them (`tuning_run`) and a store keeps them (`pick_store`):
+    its compile's and lowering's milliseconds, each evaluation's, what it states beside them (`metadata`: its
+    prices, an estimate's provenance) and its peak memory, None where unmeasured."""
+
+    compile_time_ms: float
+    lower_time_ms: float
+    evaluation_times_ms: tuple[float, ...]
+    metadata: Mapping[str, Any]
+    peak_memory_mb: float | None = None
+
+    @property
+    def median_evaluation_time_ms(self) -> float:
+        return float(np.median(self.evaluation_times_ms))
+
+
 class Timings(dict):
-    """One launch's timings by config: `tokamax.BenchmarkData` where a config ran, the exception where
-    it did not; tokamax's cache lookup returns it as a launch's pick (`KernelOp.get_autotuning_cache`)."""
+    """One launch's timings by config: `BenchmarkData` where a config ran, the exception where it did not; a
+    launch's pick where its store holds it (`KernelOp.get_autotuning_cache`)."""
 
     @property
     def fastest_config(self) -> Hashable:
@@ -66,9 +84,8 @@ class Timings(dict):
             raise ValueError(f"no config ran: {list(self.values())}")
         return best[0]
 
-    def _ran(self) -> Iterator[tuple[Hashable, tokamax.BenchmarkData]]:
-        return ((config, timing) for config, timing in self.items()
-                if isinstance(timing, tokamax.BenchmarkData))
+    def _ran(self) -> Iterator[tuple[Hashable, BenchmarkData]]:
+        return ((config, timing) for config, timing in self.items() if isinstance(timing, BenchmarkData))
 
     def prune_errors(self) -> Timings:
         """The configs that ran."""
@@ -94,16 +111,15 @@ class Unpinnable(ValueError):
 
 
 class _Picks(dict):
-    """One op's picks on one GPU model, by key; a key without one reads None,
-    tokamax's miss."""
+    """One op's picks on one GPU model, by key; a key without one reads None, a miss."""
 
     def __missing__(self, key):
         return None
 
 
-_PICKS: dict[tuple[tokamax.Op, str], _Picks] = {}
-_SETTLED_PICKS: dict[tuple[str | None, tokamax.Op, str], _Picks] = {}
-_TIMINGS: dict[tuple[tokamax.Op, str], _Picks] = {}
+_PICKS: dict[tuple[KernelOp, str], _Picks] = {}
+_SETTLED_PICKS: dict[tuple[str | None, KernelOp, str], _Picks] = {}
+_TIMINGS: dict[tuple[KernelOp, str], _Picks] = {}
 """Every timing of each op's launches on each GPU model, by key, as its store holds them or this process
 measured them: what a settlement chooses its picks from (`_timings_of`); kept apart from the picks launches
 read (`_PICKS`), which a settlement replaces with the one its calls take, and from `_SETTLED_PICKS`, the
@@ -176,7 +192,7 @@ class _Settled(NamedTuple):
     stream: str | None
 
 
-def settled_picks(op: tokamax.Op, kind: str, stream: str | None) -> _Picks:
+def settled_picks(op: KernelOp, kind: str, stream: str | None) -> _Picks:
     """The picks `stream`'s ranks agreed for the launches of `op`'s identity on a `kind` GPU."""
     return _SETTLED_PICKS.setdefault((stream, op, kind), _Picks())
 
@@ -202,24 +218,102 @@ the first of them collected, and a lookup whose references no longer reach its c
 object took) is none."""
 
 
-@dataclasses.dataclass(frozen=True)
-class KernelOp(tokamax.Op):
-    """One Pallas launch: its heuristic (a template's derived) config, or, where an opt-in tuning run
-    measured its variants on this GPU model (`tune`), the fastest of them.
+class Arguments(Mapping[str, Any]):
+    """A launch's arguments by name, in its `_fwd`'s order (`BoundArguments.arguments`), or as its picks are
+    keyed (`KernelOp._get_autotuning_cache_key`): a mapping, hashable as its items are, and weakly referenced
+    where a kernel call's table holds what it built of them (`call_scope.once_a_call`: a launch's identity),
+    so the table holds no trace's tracers past the trace."""
 
-    A subclass declares `config_cls` (a frozen dataclass), `_fwd(..., config,
-    return_residuals)` returning `(outputs, None)` and `_get_heuristics_config`,
-    and states its tunable neighbours in `variants`. `revision` is part of its
-    stored picks' identity: a kernel whose speed changes raises it, and picks
-    measured for the old revision stop matching. A kernel whose inputs must
-    hold more than random values to run (group sizes, indices) overrides
-    `operands`. A template names in `HOOKS`
-    its fields and arguments that hold the plain functions it traces in (a
-    score or epilogue hook, closures as often as not), and keys its picks on
-    what each computes (`traced`, through `program`), never on the function
+    __slots__ = ("__weakref__", "_items")
+
+    def __init__(self, named: Mapping[str, object]) -> None:
+        self._items: dict[str, Any] = dict(named)
+
+    def __getitem__(self, name: str):
+        return self._items[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __hash__(self) -> int:
+        return hash(frozenset(self._items.items()))
+
+    def __repr__(self) -> str:
+        return f"Arguments({self._items!r})"
+
+    def __reduce__(self) -> tuple:
+        return Arguments, (self._items,)
+
+
+@dataclasses.dataclass(frozen=True)
+class BoundArguments:
+    """A launch's arguments bound to its op (`KernelOp.bind`): each by name, in its `_fwd`'s order and its
+    defaults applied, `config` none of them."""
+
+    op: KernelOp
+    arguments: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "arguments", Arguments(self.arguments))
+
+    @property
+    def signature(self) -> inspect.Signature:
+        return _signature(type(self.op))
+
+    @property
+    def args(self) -> tuple:
+        return inspect.BoundArguments(self.signature, collections.OrderedDict(self.arguments)).args
+
+    @property
+    def kwargs(self) -> Mapping[str, object]:
+        return inspect.BoundArguments(self.signature, collections.OrderedDict(self.arguments)).kwargs
+
+    @property
+    def heuristics_config(self) -> Hashable:
+        return self.op._get_heuristics_config(self)
+
+    @property
+    def autotuning_configs(self) -> set[Hashable]:
+        """Its heuristic config and every one a tuning run times (`KernelOp.variants`)."""
+        return {self.heuristics_config} | self.op._get_autotuning_configs(self)
+
+    @property
+    def autotuning_cache_key(self) -> Arguments:
+        return self.op._get_autotuning_cache_key(self)
+
+    @property
+    def cached_autotuning_data(self) -> Timings | None:
+        """Its op's pick on the placement's GPU model (`KernelOp.get_autotuning_cache`), None where none."""
+        return self.op.get_autotuning_cache()[self.autotuning_cache_key]
+
+
+@functools.cache
+def _signature(op: type[KernelOp]) -> inspect.Signature:
+    """The parameters a launch of `op` binds (`KernelOp.bind`): its `_fwd`'s, but the `config` it is given."""
+    parameters = inspect.signature(op._fwd).parameters
+    return inspect.Signature([parameter for name, parameter in parameters.items()
+                              if name not in ("self", "config")])
+
+
+@dataclasses.dataclass(frozen=True)
+class KernelOp[C: Hashable]:
+    """One Pallas launch: its heuristic (a template's derived) config, or, where an opt-in tuning run
+    measured its variants on this GPU model (`tune`), the fastest of them; `config` given, that one.
+
+    A subclass declares `config_cls` (a frozen dataclass), `_fwd(..., config)` returning its outputs and
+    `_get_heuristics_config`, and states its tunable neighbours in `variants`. Its fields after `config` are
+    keyword-only. `revision` is part of its stored picks' identity: a kernel whose speed changes raises it,
+    and picks measured for the old revision stop matching. A kernel whose inputs must hold more than random
+    values to run (group sizes, indices) overrides `operands`. A template names in `HOOKS` its fields and
+    arguments that hold the plain functions it traces in (a score or epilogue hook, closures as often as
+    not), and keys its picks on what each computes (`traced`, through `program`), never on the function
     object, so every launch's picks store and read back alike.
     """
 
+    config_cls: ClassVar[type]
     HOOKS: ClassVar[tuple[str, ...]] = ()
     calibration_family: ClassVar[str | None] = None
 
@@ -228,6 +322,8 @@ class KernelOp(tokamax.Op):
         """Canonical cost-model calibration family for this op (explicit class declaration or module stem)."""
         return self.calibration_family or type(self).__module__.rsplit(".", 1)[-1]
 
+    config: C | None = None
+    _: dataclasses.KW_ONLY
     revision: int = 1
     pulled: bool = dataclasses.field(default=False, repr=False)
     """Stored timing provenance. Each surviving op measures one launch, while a store
@@ -240,12 +336,21 @@ class KernelOp(tokamax.Op):
             if field.name in self.HOOKS:
                 object.__setattr__(self, field.name, self.prepared(field.name, getattr(self, field.name)))
 
-    def bind(self, *args, **kwargs) -> tokamax.BoundArguments:
-        # Each hook argument as every launch takes it (`prepared`), as the fields are at construction.
-        bound = super().bind(*args, **kwargs)
-        hooks = {name: self.prepared(name, value) for name, value in bound.arguments.items()
-                 if name in self.HOOKS}
-        return tokamax.BoundArguments(self, {**bound.arguments, **hooks}) if hooks else bound
+    def _fwd(self, *args, **kwargs):
+        """The launch of its arguments at the `config` among them: its outputs."""
+        raise NotImplementedError(f"{type(self).__name__} states no launch")
+
+    def _get_heuristics_config(self, ba: BoundArguments) -> C:
+        """The config its derivation takes for `ba`."""
+        raise NotImplementedError(f"{type(self).__name__} states no heuristic config")
+
+    def bind(self, *args, **kwargs) -> BoundArguments:
+        """Its arguments bound by name (`_signature`), defaults applied, each hook argument as every launch
+        takes it (`prepared`), as the fields are at construction."""
+        bound = _signature(type(self)).bind(*args, **kwargs)
+        bound.apply_defaults()
+        return BoundArguments(self, {name: self.prepared(name, value) if name in self.HOOKS else value
+                                     for name, value in bound.arguments.items()})
 
     def prepared(self, name: str, value):
         """The hook field or argument `name`'s `value` as every launch of the op takes it, explicit or
@@ -283,18 +388,18 @@ class KernelOp(tokamax.Op):
                                                 Placement.current()))
             return self._captured(config, ba.args, ba.kwargs, hooks, capture)
 
-    def _captured(self, config: Hashable, args: tuple, kwargs: dict, hooked: bool,
+    def _captured(self, config: Hashable, args: tuple, kwargs: Mapping[str, object], hooked: bool,
                   capture: Callable | None = None):
         """Name hooked kernels and certify the same program the launch executes."""
         from dew.nn.kernels import launch_names
 
         if capture is None and not hooked:
-            return self._fwd(*args, config=config, **kwargs)[0]
+            return self._fwd(*args, config=config, **kwargs)
         arrays, fill = programs.holes((args, kwargs), lambda leaf: isinstance(leaf, jax.Array))
 
         def call(*xs):
             args, kwargs = fill(xs)
-            return self._fwd(*args, config=config, **kwargs)[0]
+            return self._fwd(*args, config=config, **kwargs)
 
         closed, shapes = jax.make_jaxpr(call, return_shape=True)(*arrays)
         closed = closed.replace(jaxpr=launch_names.kernels_renamed(closed.jaxpr))
@@ -302,13 +407,13 @@ class KernelOp(tokamax.Op):
             capture(closed)
         return jax.tree.unflatten(jax.tree.structure(shapes), jax_core.jaxpr_as_fun(closed)(*arrays))
 
-    def exhausted(self, ba: tokamax.BoundArguments) -> refusals.Exhausted:
+    def exhausted(self, ba: BoundArguments) -> refusals.Exhausted:
         """The refusal of a call of `ba` no config holds (`taken` None): none fits, or certification refused
         each that did."""
         return refusals.Exhausted(f"no config of {type(self).__name__} holds this call: none fits, or "
                                 f"certification refused each that did (refusals.misses names them)")
 
-    def chosen(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None
+    def chosen(self, ba: BoundArguments, *, keyed: BoundArguments | None = None
                ) -> Hashable | None:
         """The caller's pin or a measured pick admitted at this call. A cache
         miss leaves the derived tile and competing routes to their usual price."""
@@ -319,19 +424,19 @@ class KernelOp(tokamax.Op):
         picks_held(Placement.current().device_kind())
         return self._measured_pick(ba, _pick(self, self.keyed(ba) if keyed is None else keyed))
 
-    def _checked(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
+    def _checked(self, ba: BoundArguments, config: Hashable) -> Hashable:
         if not self.pinnable(ba, config):
             raise Unpinnable(type(self).__name__, config, self.unpinnable(ba, config))
         return config
 
-    def _measured_pick(self, ba: tokamax.BoundArguments, pick: Timings | None) -> Hashable | None:
+    def _measured_pick(self, ba: BoundArguments, pick: Timings | None) -> Hashable | None:
         """A timed bucket's winner can be illegal at a particular caller's shape."""
         if pick is None:
             return None
         config = self.completed(ba, pick.fastest_config)
         return config if self.pinnable(ba, config) else None
 
-    def _certified(self, ba: tokamax.BoundArguments) -> tuple[Hashable, Callable | None]:
+    def _certified(self, ba: BoundArguments) -> tuple[Hashable, Callable | None]:
         """Take the launch's next legal config. A deferred certification consumes this call's trace."""
         from dew.nn.kernels import report
 
@@ -355,17 +460,17 @@ class KernelOp(tokamax.Op):
             refusals.keep_refusal(self, ba, config)
         return config, None
 
-    def remaining(self, ba: tokamax.BoundArguments) -> Hashable | None:
+    def remaining(self, ba: BoundArguments) -> Hashable | None:
         """The config the launch's derivation offers `ba` now, its refusals read (`_get_heuristics_config`'s);
         None where it offers none (a template's, `Template.remaining`)."""
         return self._get_heuristics_config(ba)
 
-    def keeps(self, ba: tokamax.BoundArguments, config: Hashable, *, identity: str | None = None) -> bool:
+    def keeps(self, ba: BoundArguments, config: Hashable, *, identity: str | None = None) -> bool:
         """Only a shape-based derivation can promise the same offer after a refusal.
         The settle can ask after the trace that supplied the operands has ended."""
         return False
 
-    def variants(self, ba: tokamax.BoundArguments) -> tuple[Hashable, ...]:
+    def variants(self, ba: BoundArguments) -> tuple[Hashable, ...]:
         """The configs an opt-in tuning run (`tune`) times for `ba`: the launch's heuristic alone, or, where
         it states them, its derived config first and a few legal neighbours (next legal block either side, a
         stage more or fewer), each proven against the accuracy gate at its tests' shapes (tests/tuned.py).
@@ -377,10 +482,10 @@ class KernelOp(tokamax.Op):
         """The knobs a timing names; `completed` binds their execution-only fields at the live call."""
         return config
 
-    def _get_autotuning_configs(self, ba: tokamax.BoundArguments) -> set[Hashable]:
+    def _get_autotuning_configs(self, ba: BoundArguments) -> set[Hashable]:
         return {self.tuning_config(config) for config in self.variants(ba)}
 
-    def pinned(self, ba: tokamax.BoundArguments, *, exact: bool = False) -> Hashable | None:
+    def pinned(self, ba: BoundArguments, *, exact: bool = False) -> Hashable | None:
         """The pin a block holds for this launch: its launch's (the pin at its `_launch_key` in the store:
         its op whole, a scaled attention forward's apart from its common one), else its kind's, as the
         launch of `ba` takes it (`completed`); None where none is held. An exact lookup does not inherit
@@ -391,34 +496,33 @@ class KernelOp(tokamax.Op):
             return self.completed(ba, config)
         return self.completed(ba, pins[type(self)]) if not exact and type(self) in pins else None
 
-    def completed(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
+    def completed(self, ba: BoundArguments, config: Hashable) -> Hashable:
         """A pinned or explicit `config` as the launch of `ba` takes it, the parts it leaves to the launch
         derived once (`MosaicForward.completed`): itself, where the launch derives nothing beside it."""
         del ba
         return config
 
-    def pinnable(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
+    def pinnable(self, ba: BoundArguments, config: Hashable) -> bool:
         """Whether a pin (or a stored pick) may name `config` for the launch of `ba`: any config of its
         type, where the launch states no rules of its own."""
         del ba
         return isinstance(config, self.config_cls)
 
-    def unpinnable(self, ba: tokamax.BoundArguments, config: Hashable) -> str:
+    def unpinnable(self, ba: BoundArguments, config: Hashable) -> str:
         """Why the launch of `ba` cannot take `config`."""
         del ba, config
         return f"it is no {self.config_cls.__name__}"
 
-    def keyed(self, ba: tokamax.BoundArguments) -> tokamax.BoundArguments:
+    def keyed(self, ba: BoundArguments) -> BoundArguments:
         """`ba` as its key reads it, where its space, heuristic and measurement are read: its arrays
         as their shapes and dtypes, the op as its picks name it (`_identity`). A launch's GPU model is
         then read from the context, never from a traced array: asking one for its devices raises an error."""
-        return tokamax.BoundArguments(_identity(self), {name: shapes(value)
-                                                        for name, value in ba.arguments.items()})
+        return BoundArguments(_identity(self), {name: shapes(value) for name, value in ba.arguments.items()})
 
     def get_autotuning_cache(self, device_kind: str | None = None) -> _Picks:
-        """Dew's picks for this op on GPUs of `device_kind` (the default
-        device's for None), the cache tokamax reads a launch's pick from; the
-        store is read in at the first lookup of each GPU model."""
+        """Dew's picks for this op on GPUs of `device_kind` (the placement's, `Placement.device_kind`, for
+        None), which a launch reads its pick from (`BoundArguments.cached_autotuning_data`); the store is read
+        in at the first lookup of each GPU model."""
         kind = device_kind or Placement.current().device_kind()
         if isinstance(reads := _cache.TUNING_READS.value, _Settled):
             return settled_picks(_identity(self), kind, reads.stream)
@@ -426,21 +530,19 @@ class KernelOp(tokamax.Op):
         with _LOADING:
             return _PICKS.setdefault((_identity(self), kind), _Picks())
 
-    def _get_autotuning_cache_key(self, ba: tokamax.BoundArguments) -> Mapping[str, object]:
-        # tokamax's key states every array by its shape; a host constant's values its launch reads too.
-        key, given = super()._get_autotuning_cache_key(ba), ba.arguments
+    def _get_autotuning_cache_key(self, ba: BoundArguments) -> Arguments:
+        """`ba`'s arguments as its picks are keyed: an array by its shape and dtype, a host constant by its
+        values too (`Stated`), which its launch reads as it traces, a hook by what it computes
+        (`identified`)."""
+        def stated(leaf):
+            if isinstance(leaf, np.ndarray):
+                return Stated.of(leaf)
+            return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) if isinstance(leaf, jax.Array) else leaf
 
-        def stated(name: str, spec):
-            held = jax.tree.leaves(given.get(name))
-            if not any(isinstance(leaf, np.ndarray) for leaf in held):
-                return spec
-            return jax.tree.map(lambda leaf, abstract: Stated.of(leaf) if isinstance(leaf, np.ndarray)
-                                else abstract, given[name], spec)
+        return Arguments({name: self.identified(name, value) if name in self.HOOKS
+                          else jax.tree.map(stated, value) for name, value in ba.arguments.items()})
 
-        return type(key)({name: self.identified(name, spec) if name in self.HOOKS else stated(name, spec)
-                          for name, spec in key.items()})
-
-    def padded(self, ba: tokamax.BoundArguments, config) -> float | None:
+    def padded(self, ba: BoundArguments, config) -> float | None:
         """The share of the launch's tile grid at `config` outside its operands' extents
         (`refusals.Launch.padded`); None where the launch states none, as a launch of no template's."""
         return None
@@ -462,7 +564,7 @@ class KernelOp(tokamax.Op):
         if value is None or isinstance(value, str):
             return self.traced(name, value)
         layout = tuple((f.name, getattr(self, f.name)) for f in dataclasses.fields(self)
-                       if f.name not in (*self.HOOKS, "config", "vjp"))
+                       if f.name not in (*self.HOOKS, "config"))
         key = ("identified", type(self), name, layout)
         try:
             hash(key)
@@ -491,7 +593,7 @@ class KernelOp(tokamax.Op):
         return identity
 
 
-    def lowering(self, ba: tokamax.BoundArguments, config) -> tuple[Callable, tuple]:
+    def lowering(self, ba: BoundArguments, config) -> tuple[Callable, tuple]:
         """The launch of `ba` at `config` as a resource derivation lowers it (never run), or with `config`
         None at the config `__call__` takes (derived; where a device certifies launches as it traces,
         `report.certified`, a config whose kernels spill refused for the next): a function of the call's
@@ -520,7 +622,7 @@ class KernelOp(tokamax.Op):
                                  weak_type=each.weak_type)
             for leaf, each in zip(dynamic, typed, strict=True))
 
-    def drawn(self, ba: tokamax.BoundArguments, seed: int = 0) -> tuple[list[jax.Array], Callable]:
+    def drawn(self, ba: BoundArguments, seed: int = 0) -> tuple[list[jax.Array], Callable]:
         """The arrays the tuner times `ba`'s launch on, `operands` of its traced operands' stand-ins
         (a host constant none, its values as the call states them), and `fill(arrays) ->
         (args, kwargs)`, its arguments with those arrays in their places."""
@@ -535,18 +637,18 @@ class KernelOp(tokamax.Op):
 
 
 @dataclasses.dataclass(frozen=True)
-class Relieved[C: Hashable](KernelOp):
+class Relieved[C: Hashable](KernelOp[C]):
     """A launch whose derivation, from its operands' shapes alone, steps past its refusals
     (`refusals.refused`: a compile found a kernel of it spilling): its heuristic, else the first config its
     relief (`relief`) steps it to that no compile refused, else the relief's last again, kept (`keeps`), so no
     program is relowered for a refusal it cannot take. A launch reading none relowered its whole program each
     compile and launched the spilling config again (row 16594)."""
 
-    def relief(self, ba: tokamax.BoundArguments, config: C) -> tuple[C, ...]:
+    def relief(self, ba: BoundArguments, config: C) -> tuple[C, ...]:
         """`config`, then each config a spill steps it to in turn, read from `ba`'s shapes alone."""
         raise NotImplementedError(f"{type(self).__name__} states no relief")
 
-    def remaining(self, ba: tokamax.BoundArguments, *, identity: str | None = None) -> C:
+    def remaining(self, ba: BoundArguments, *, identity: str | None = None) -> C:
         """Take the first unrefused tile in this trace, or in the original trace at settlement."""
         walk = self.relief(ba, self._get_heuristics_config(ba))
         held = (refusals.refusals_at(self, ba, generation.gpu_target()) if identity is None
@@ -554,7 +656,7 @@ class Relieved[C: Hashable](KernelOp):
         refused = {config for config, kernels in held if kernels}
         return next((config for config in walk if config not in refused), walk[-1])
 
-    def keeps(self, ba: tokamax.BoundArguments, config: Hashable, *, identity: str | None = None) -> bool:
+    def keeps(self, ba: BoundArguments, config: Hashable, *, identity: str | None = None) -> bool:
         return self.remaining(ba, identity=identity) == config
 
 
@@ -666,16 +768,13 @@ def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
     return tuning_evidence.fingerprint(closed)
 
 
-def _identity(op: tokamax.Op) -> tokamax.Op:
-    """`op` as its picks name it: without the config and the vjp a call sets, its hook fields by what they
-    compute, read once per hook while it lives so a model's shared hooks trace once (`KernelOp.identified`,
-    row 14185: the digest picks persist under across checkouts and every launch's identity reads,
-    `refusals._identity`)."""
-    if not isinstance(op, KernelOp):
-        return op.replace(config=None, vjp=None)
+def _identity(op: KernelOp) -> KernelOp:
+    """`op` as its picks name it: without the config a call sets, its hook fields by what they compute, read
+    once per hook while it lives so a model's shared hooks trace once (`KernelOp.identified`, row 14185: the
+    digest picks persist under across checkouts and every launch's identity reads, `refusals._identity`)."""
     fields = {field.name for field in dataclasses.fields(op)}
     hooks = {name: op.identified(name, getattr(op, name)) for name in op.HOOKS if name in fields}
-    return op.replace(config=None, vjp=None, **hooks)
+    return dataclasses.replace(op, config=None, **hooks)
 
 
 class Placement(NamedTuple):
@@ -706,13 +805,13 @@ class Placement(NamedTuple):
         return Placement, (self.abstract, mesh_lib.empty_concrete_mesh, self.assumption)
 
 
-def _live_bucket(op: KernelOp, keyed: tokamax.BoundArguments) -> tokamax.BoundArguments:
+def _live_bucket(op: KernelOp, keyed: BoundArguments) -> BoundArguments:
     """The executable op on the key's shapes. Its persisted fingerprint names its hooks, but cannot
     determine whether they fit at a candidate's tile."""
-    return tokamax.BoundArguments(op, keyed.arguments) if keyed.op is not op else keyed
+    return BoundArguments(op, keyed.arguments) if keyed.op is not op else keyed
 
 
-def _pick(op: KernelOp, keyed: tokamax.BoundArguments) -> Timings | None:
+def _pick(op: KernelOp, keyed: BoundArguments) -> Timings | None:
     """Reuse a measured winner when the live launch still offers it for this bucket."""
     stored = keyed.cached_autotuning_data
     if isinstance(stored, Timings) and stored.fastest_config in _live_bucket(op, keyed).autotuning_configs:
@@ -720,13 +819,13 @@ def _pick(op: KernelOp, keyed: tokamax.BoundArguments) -> Timings | None:
     return None
 
 
-Launch = tuple[KernelOp, tokamax.BoundArguments]
+Launch = tuple[KernelOp, BoundArguments]
 """One launch a lowering traced, its op and keyed arguments (`generation.seen`)."""
 
-type _LaunchKey = tuple[tokamax.Op, Hashable]
+type _LaunchKey = tuple[KernelOp, Hashable]
 
 
-def _launch_key(ba: tokamax.BoundArguments) -> _LaunchKey:
+def _launch_key(ba: BoundArguments) -> _LaunchKey:
     """A launch's key in the picks store, a stored launch's and a fresh one's alike."""
     return ba.op, ba.autotuning_cache_key
 
@@ -813,9 +912,9 @@ class Observed(NamedTuple):
     trace ends)."""
 
     op: KernelOp
-    keyed: tokamax.BoundArguments
+    keyed: BoundArguments
     config: Hashable
-    arguments: tokamax.BoundArguments
+    arguments: BoundArguments
     digest: str | None
     placed: Placement
 
@@ -825,15 +924,15 @@ class Observed(NamedTuple):
         return self.op, self.keyed
 
 
-def shaped(ba: tokamax.BoundArguments) -> tokamax.BoundArguments:
+def shaped(ba: BoundArguments) -> BoundArguments:
     """`ba` as a record of its launch holds it (`Observed.arguments`): its arrays as their shapes and
     dtypes (`shapes`), so no record holds a tracer of the trace it was made in, past that trace or within
     it (a marked span's jit, traced within its caller's record)."""
-    return tokamax.BoundArguments(ba.op, {name: shapes(value) for name, value in ba.arguments.items()})
+    return BoundArguments(ba.op, {name: shapes(value) for name, value in ba.arguments.items()})
 
 
 @contextlib.contextmanager
-def pinned(configs: Mapping[type[KernelOp] | tuple[tokamax.Op, Hashable], Hashable]) -> Iterator[None]:
+def pinned(configs: Mapping[type[KernelOp] | tuple[KernelOp, Hashable], Hashable]) -> Iterator[None]:
     """Each launch of a kernel `configs` names, traced within, takes that config where its space at the
     launch's key holds it, any stored pick or heuristic set aside: for the float64 gate at every config
     of a space and a lab timing one. A launch named as the store keys it (`(op, key)`, `_launch_key` of its
@@ -846,7 +945,7 @@ def pinned(configs: Mapping[type[KernelOp] | tuple[tokamax.Op, Hashable], Hashab
         yield
 
 
-def _pin_name(pinned: type[KernelOp] | tuple[tokamax.Op, Hashable]) -> str:
+def _pin_name(pinned: type[KernelOp] | tuple[KernelOp, Hashable]) -> str:
     """A pin's kind's name (`_named`), its launch's op and key beside it where it names one (as their `repr`s
     state them)."""
     if isinstance(pinned, tuple):

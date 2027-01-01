@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import tier_wire
 from arm_arithmetic import ahead_on_the_host, drawn_on_the_host
-from attention_oracle import ATTENTION_SEEDS, attention_and_grads, attention_on_par, exact_attention, kept
+from attention_oracle import ATTENTION_SEEDS, attention_on_par, exact_attention, kept
 from contract_support import normal_drawn
 from reference_error import assert_as_exact, with_gradients
 
@@ -176,88 +176,6 @@ def cudnn_trains_odd_lengths_and_agrees_with_xla(q_len, kv_len, causal, head_dim
     1/(kv+1) of the value mass, 12% at 7 keys, and a pad query row left in the
     output changes its shape."""
     trains_on_par_with_xla('cudnn', q_len, kv_len, 4, 4, head_dim, causal)
-
-
-@pytest.mark.parametrize("q_len, kv_len, heads, kv_heads, head_dim, causal", [
-    (256, 256, 12, 12, 64, False),   # SimpleDiT-B's image tokens
-    (512, 512, 12, 12, 64, True),    # the small decoder
-    (1024, 1024, 16, 8, 128, True),  # Qwen3-0.6B's grouped heads
-    (333, 333, 4, 4, 64, True),      # an odd length, which cudnn pads
-    (1024, 77, 4, 4, 64, False),     # cross-attention over CLIP's 77 tokens
-    (256, 256, 8, 8, 80, True),      # a head width that is no power of two
-])
-def triton_trains_and_agrees_with_xla(q_len, kv_len, heads, kv_heads, head_dim, causal):
-    """tokamax's kernel at its heuristic config, the one 'auto' runs, at the
-    shapes it is sent, on par with the xla kernel forward and backward
-    (`trains_on_par_with_xla`), as cudnn is. One of its VJP configs returns
-    gradients off by orders of magnitude (64/32/32/64 blocks at 1024 causal
-    tokens), so each shape's gradients are checked, not its forward alone."""
-    pytest.importorskip("tokamax")
-    trains_on_par_with_xla('triton', q_len, kv_len, heads, kv_heads, head_dim, causal)
-
-
-LARGE_LOGIT_SEEDS = 16
-"""The seeds of the triton route's large-logit site, sized by `seeds_for` (paired) on an A100."""
-
-
-def _large_logits(spread: bool):
-    """Draws of bf16 queries, keys and values `[2, 64, 2, 32]` at logits near 1e4, as a small DiT's
-    trained projections give them: one channel of each query drawn in [200, 300], the same channel of the
-    keys all 256 where the softmax spreads over every key (`spread`), else drawn in [200, 300] too, which
-    saturates most rows on one key; the other channels standard normal."""
-    shape = (2, 64, 2, 32)
-
-    def draw(seed):
-        streams = jax.random.split(jax.random.PRNGKey(seed), 5)
-        query, key, value = (jax.random.normal(stream, shape, jnp.float32) for stream in streams[:3])
-        query = query.at[..., 0].set(jax.random.uniform(streams[3], shape[:3], minval=200, maxval=300))
-        channel = (jnp.full(shape[:3], 256.0) if spread
-                   else jax.random.uniform(streams[4], shape[:3], minval=200, maxval=300))
-        key = key.at[..., 0].set(channel)
-        return tuple(x.astype(jnp.bfloat16) for x in (query, key, value))
-
-    return draw
-
-
-def _pulled(implementation):
-    """`implementation`'s output and its query, key and value gradients under a squared-output loss."""
-    step = attention_and_grads(implementation)
-
-    def run(query, key, value):
-        (_, out), grads = step(query, key, value, None)
-        return (out, *grads)
-
-    return run
-
-
-def triton_trains_at_large_logits_on_par_with_xla():
-    """tokamax's kernel, as 'triton' runs it, at logits near 1e4 that its softmax spreads over every key
-    (`_large_logits`): its output and its query, key and value gradients on par with the xla kernel's from
-    float64 (check 1). Its dK/dV sweep scaled the keys where its forward and dQ scale the queries, so its
-    scores there rounded apart from the forward's residuals by units, and the weights it rebuilt from them
-    were off by their exponential (row 1676: a MeanFlow step's key and value gradients 1e35 to 1e62 times
-    xla's error); the route hands it the queries scaled once (`triton_attention`)."""
-    pytest.importorskip("tokamax")
-    assert_as_exact(_pulled("triton"), _pulled("xla"), _large_logits(spread=True), "triton at large logits",
-                    seeds=LARGE_LOGIT_SEEDS)
-
-
-@pytest.mark.compiles_at_run(reason="compares the two kernels' finiteness on drawn inputs, no check-1 site")
-def triton_at_saturated_large_logits_is_finite_where_xla_is():
-    """tokamax's kernel at logits near 1e4 whose rows mostly saturate on one key (`_large_logits`): the
-    route is the default form, FlashAttention's math, whose D (rowsum(dO * O), the output rounded to bf16)
-    cancels against the saturated key's product where the reference's softmax derivative does not, so it
-    holds testing.md's default-form rule there, not check 1: every output and gradient finite wherever
-    xla's is (row 1676; measured 3.6 times xla's dQ error and rows of float64 zero it misses, on an A100 and
-    an H100). The Mosaic template, which replaces this route, takes D about each query's anchor."""
-    pytest.importorskip("tokamax")
-    draw, ours, xla = _large_logits(spread=False), jax.jit(_pulled("triton")), jax.jit(_pulled("xla"))
-    for seed in range(LARGE_LOGIT_SEEDS):
-        inputs = draw(seed)
-        for name, mine, theirs in zip(("out", "dq", "dk", "dv"), ours(*inputs), xla(*inputs), strict=True):
-            mine, theirs = np.asarray(mine, np.float32), np.asarray(theirs, np.float32)
-            lost = np.isfinite(theirs) & ~np.isfinite(mine)
-            assert not lost.any(), f"{name} seed {seed}: {int(lost.sum())} values not finite where xla's are"
 
 
 PACKED_SINK_SEEDS = 128
@@ -766,7 +684,7 @@ def eligibility_call(dtype, head_dim, causal, window=None, documents=None, max_s
 
 
 @pytest.mark.compiles_at_run(reason="runs each kernel forced on this GPU, no check-1 site")
-@pytest.mark.parametrize("kernel", ["flash", "triton", "cudnn", "xla", "rime"])
+@pytest.mark.parametrize("kernel", ["flash", "cudnn", "xla", "rime"])
 @pytest.mark.parametrize("call", eligibility_cases(),
                          ids=lambda call: "-".join(f"{name}={value}" for name, value in call.items()))
 def a_kernels_requirements_are_what_the_kernel_takes_on_this_gpu(kernel, call,

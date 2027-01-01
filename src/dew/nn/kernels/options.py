@@ -2193,9 +2193,8 @@ def price_states(traced: tuple, names: tuple[str, ...], *,
                  provenance: bool = True, symbol: bool = False) -> tuple[tuple[str, Hashable], ...]:
     """JAX's trace states `traced` (named `names`) as a price states them, the same in every process whatever
     order its modules registered them in: each named state by its name and each of Dew's contexts by its
-    label (`_cache.STATE_LABELS`), in the order of those; then each other library's context, in its order,
-    where it is configured (tokamax's unset configuration, its ops' `user_context`, configures nothing: as no
-    context); none Dew leaves unpriced (`_cache.UNPRICED_STATES`). Its devices with where they run, or
+    label (`_cache.STATE_LABELS`), in the order of those; then each other library's context, in its order;
+    none Dew leaves unpriced (`_cache.UNPRICED_STATES`). Its devices with where they run, or
     without (`_price_device`'s `provenance`)."""
     named, others = [], []
     for at, (name, value) in enumerate(zip(names, traced, strict=True)):
@@ -2204,7 +2203,7 @@ def price_states(traced: tuple, names: tuple[str, ...], *,
         label = _cache.STATE_LABELS.get(at, name)
         if label != "user_context":
             named.append((label, _price_state(value, provenance=provenance)))
-        elif not symbol and not unconfigured(value):
+        elif not symbol:
             others.append((label, _price_state(value, provenance=provenance)))
     return (*sorted(named, key=lambda state: state[0]), *others)
 
@@ -2224,16 +2223,6 @@ def _lowering_mode() -> tuple[str, bool, bool] | None:
     return (generation.device_generation(), False, False) if generation.backend() == "gpu" else None
 
 
-def unconfigured(value) -> bool:
-    """Whether `value` is tokamax's unset configuration (its `_DEFAULT`, the `user_context` a tokamax op
-    traces under), which no kernel's body reads: a kernel named under it and under no user context is one."""
-    if type(value) is not object:
-        return False
-    from tokamax._src.config import _DEFAULT
-
-    return value is _DEFAULT
-
-
 def _price_state(value, *, provenance: bool = True):
     """Only typed selector data; an unknown extension value or a callable cannot name a store entry, but a
     class its module defines (a pinned op's, `tuning.pinned`), named by where it is defined. Its devices with
@@ -2241,8 +2230,6 @@ def _price_state(value, *, provenance: bool = True):
     priced = functools.partial(_price_state, provenance=provenance)
     if value is jax_config.config_ext.unset:
         return ("jax unset",)
-    if unconfigured(value):
-        return ("tokamax default",)
     if value is None or type(value) in (bool, int, float, str):
         return value
     if isinstance(value, xla_metadata_lib.XlaMetadata):

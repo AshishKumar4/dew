@@ -333,6 +333,26 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     assert any(c.name == 'grouped_gmm' for c, _ in kernel_launches(served))
 
 
+def _abstract_banks(form: str, experts: int, width: int, hidden: int) -> dict:
+    """An `ExpertMLP`'s three banks as shapes under the collection its call reads them from: bfloat16
+    matrices ('bf16') or a served checkpoint's NVFP4 codes ('nvfp4')."""
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels import formats
+
+    shape = jax.ShapeDtypeStruct
+
+    def bank(depth: int, out: int) -> dict:
+        if form == "bf16":
+            return {"kernel": shape((experts, depth, out), jnp.bfloat16)}
+        return {"kernel": formats.NvFp4(shape((experts, out, depth // 8), jnp.uint32),
+                                        shape((experts, out, depth // 16), jnp.float8_e4m3fn),
+                                        shape((experts,), jnp.float32))}
+
+    banks = {name: bank(*((hidden, width) if name == "down_proj" else (width, hidden)))
+             for name in ("gate_proj", "up_proj", "down_proj")}
+    return {"params" if form == "bf16" else QUANTIZATION: banks}
+
+
 def _layer_pulled(layer, weights, ids):
     """`layer`'s output at its routes `weights` and `ids`, and its gradients of its parameters and input at
     that output as their cotangent."""
@@ -341,6 +361,47 @@ def _layer_pulled(layer, weights, ids):
         return out, pull(out)
 
     return pulled
+
+
+@pytest.mark.parametrize("axes", [
+    pytest.param({"tensor": 2}, marks=pytest.mark.mesh(devices=2)),
+    pytest.param({"expert": 2, "tensor": 2}, marks=pytest.mark.mesh(devices=4))],
+    ids=["tensor", "expert and tensor"])
+@pytest.mark.parametrize("top_k", [1, 4])
+@pytest.mark.parametrize("form", ["bf16", "nvfp4"])
+def test_experts_a_tensor_axis_adds_its_shares_sums_a_row_a_token(form, top_k, axes):
+    """Routed experts whose hidden features a tensor axis splits under a combined dispatch: each device's
+    share of the down projection's fp32 sums is summed into its tokens first (the combine is linear,
+    `expert_shares.summed_landed`), so the devices add a row a token where they would a row a route (four
+    routes a token), the rows as before where a route a token is as many, over dense banks and a served
+    checkpoint's NVFP4 ones; beside an expert axis whose devices each project their own experts' rows too
+    (a global dispatch's, `own_experts.OwnExperts`), each device's rows read where they lie among every
+    device's (`Combined.places`)."""
+    from flax import linen as nn
+    from reference_error import equations
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.training import MeshSpec
+
+    experts, width, hidden, tokens, shape = 8, 256, 256, 16, jax.ShapeDtypeStruct
+    layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16,
+                          dispatch="global" if "expert" in axes else "auto")
+
+    def drawn(banks, x, weights, ids):
+        with moe.inference_exchanges():
+            return layer.apply(banks, x, weights, ids)
+
+    mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        program = jax.make_jaxpr(drawn)(_abstract_banks(form, experts, width, hidden),
+                                        shape((tokens, width), jnp.bfloat16),
+                                        shape((tokens, top_k), jnp.float32),
+                                        shape((tokens, top_k), jnp.int32))
+    summed = [each.aval.size * each.aval.dtype.itemsize for equation in equations(program)
+              if equation.primitive.name.startswith("psum") and "tensor" in equation.params["axes"]
+              for each in equation.invars]
+    assert summed and max(summed) <= tokens * width * 4, (summed, tokens * width * 4)
 
 
 @pytest.mark.mesh(devices=4)
@@ -495,26 +556,16 @@ def test_experts_an_expert_axis_splits_launch_their_products_over_rows_every_dev
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn import moe
-    from dew.nn.dense import QUANTIZATION
-    from dew.nn.kernels import formats, gemm, generation
+    from dew.nn.kernels import gemm, generation
     from dew.training import MeshSpec
 
     experts, width, hidden, tokens, shape = 8, 256, 256, _own_rows(axes, 15), jax.ShapeDtypeStruct
     layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global")
-
-    def bank(depth: int, out: int) -> dict:
-        if form == "bf16":
-            return {"kernel": shape((experts, depth, out), jnp.bfloat16)}
-        return {"kernel": formats.NvFp4(shape((experts, out, depth // 8), jnp.uint32),
-                                        shape((experts, out, depth // 16), jnp.float8_e4m3fn),
-                                        shape((experts,), jnp.float32))}
-
-    banks = {name: bank(*((hidden, width) if name == "down_proj" else (width, hidden)))
-             for name in ("gate_proj", "up_proj", "down_proj")}
+    banks = _abstract_banks(form, experts, width, hidden)
 
     def drawn(banks, x, weights, ids):
         def call(x):
-            return layer.apply({"params" if form == "bf16" else QUANTIZATION: banks}, x, weights, ids)
+            return layer.apply(banks, x, weights, ids)
 
         with moe.inference_exchanges():
             out = call(x)
@@ -609,29 +660,41 @@ def test_experts_scaling_their_inputs_over_rows_every_device_holds_sum_a_tokens_
 
 
 @OWN_EXPERTS
+@pytest.mark.parametrize("routed", ["experts", "experts past a capacity", "GPT-OSS's experts"])
 @pytest.mark.parametrize("top_k", [1, 4])
-def test_experts_over_rows_every_device_holds_add_the_fewest_bytes_across_their_owners(top_k, axes):
-    """A global dispatch's own experts (`own_experts.OwnExperts`) under a combined dispatch: the devices add
-    each token's fp32 accumulator, each device's own routes summed into it first, where that is fewer bytes
+def test_experts_over_rows_every_device_holds_add_the_fewest_bytes_across_their_owners(top_k, routed, axes):
+    """A global dispatch's own experts (`own_experts.OwnExperts`) under a combined dispatch, forward and
+    back: the devices add each token's fp32 accumulator, each device's own routes summed into it first, and
+    each token's fp32 cotangent, each device's own routes' summed into it first, where that is fewer bytes
     than its routes' bf16 rows (four routes a token), and the rows where it is not (one), so no sum over
-    the experts' owners carries more, alone, beside a tensor axis or beside fsdp."""
+    the experts' owners carries more, alone, beside a tensor axis or beside fsdp: an `ExpertMLP`'s, one
+    dropping routes past a capacity, a dropped route's row the zeros its owners lay (`ZeroesUngrouped`), and
+    GPT-OSS's, whose routes the dispatch weighs (row 21757)."""
     from flax import linen as nn
     from reference_error import equations
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn import moe
+    from dew.nn.gpt_oss import GptOssExperts
     from dew.training import MeshSpec
 
     experts, width, hidden, shape = 8, 256, 256, jax.ShapeDtypeStruct
     tokens = _own_rows(axes, 15)
-    layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global")
-    banks = {name: {"kernel": shape((experts, *((hidden, width) if name == "down_proj" else (width, hidden))),
-                                    jnp.bfloat16)} for name in ("gate_proj", "up_proj", "down_proj")}
-    mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
-    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES):
-        program = jax.make_jaxpr(lambda banks, *given: layer.apply({"params": banks}, *given))(
-            banks, shape((tokens, width), jnp.bfloat16), shape((tokens, top_k), jnp.float32),
+    layer = (GptOssExperts(width, hidden, experts, dispatch="global", dtype=jnp.bfloat16)
+             if routed.startswith("GPT") else
+             moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global",
+                           capacity_factor=2.0 if "capacity" in routed else None))
+    call = (shape((tokens, width), jnp.bfloat16), shape((tokens, top_k), jnp.float32),
             shape((tokens, top_k), jnp.int32))
+    banks = jax.tree.map(lambda leaf: shape(leaf.shape, jnp.bfloat16), jax.eval_shape(
+        lambda *call: nn.unbox(layer.init(jax.random.key(0), *call))["params"], *call))
+    mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
+    def pulled(banks, x, weights, ids):
+        out, pull = jax.vjp(lambda x: layer.apply({"params": banks}, x, weights, ids), x)
+        return pull(out)
+
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        program = jax.make_jaxpr(pulled)(banks, *call)
     # The owners' axis: the expert axis, or fsdp beside rows the expert axis splits.
     owners, local = ("fsdp", tokens // 2) if "fsdp" in axes else ("expert", tokens)
     summed = [each.aval.size * each.aval.dtype.itemsize for equation in equations(program)
@@ -642,36 +705,330 @@ def test_experts_over_rows_every_device_holds_add_the_fewest_bytes_across_their_
 
 
 @pytest.mark.mesh(devices=2)
-def test_experts_over_rows_every_device_holds_sum_their_tokens_in_the_whole_sums_accumulator():
+@pytest.mark.parametrize("adapted", [False, True], ids=["plain", "adapted"])
+def test_experts_over_rows_every_device_holds_sum_their_tokens_in_the_whole_sums_accumulator(adapted):
     """A combined dispatch's own experts (`own_experts.OwnExperts`) under float64 routing weights, eight
     routes a token: each device's sum of its own routes into their tokens is kept in the whole sum's float64
     accumulator until the devices' are added, so two alike experts on two devices, weighed 1 + 2**-40 and
-    -1, leave each token the residual a float32 sum would lose, as one device does."""
+    -1, leave each token the residual a float32 sum would lose, as one device does; and so under an adapter
+    whose one pair of factors every expert shares (`LoRA`'s `expert_groups` of one), its update one dense
+    product added to each device's sum (`expert_low_rank.prior_product`) in that accumulator."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.lora import LoRA
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.nn.sharding import LOW_RANK_FACTORS
+    from dew.training import MeshSpec
+
+    experts, width, hidden, tokens, residual = 8, 64, 64, 15, 2.0**-40
+    rng = np.random.default_rng(0x666)
+
+    class Routed(nn.Module):
+        # The expert layer as a mixture holds it (`experts`), whose banks an adapter finds by that name.
+        @nn.compact
+        def __call__(self, x, weights, ids):
+            return moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global",
+                                 name="experts")(x, weights, ids)
+
+    def alike(path, leaf):
+        # Expert 4, the other device's, as expert 0; the adapter's B drawn, the one every expert shares.
+        name = getattr(path[-1], "key", None)
+        if name == LOW_RANK_FACTORS[1]:
+            return jnp.asarray(rng.standard_normal(leaf.shape), leaf.dtype)
+        return leaf.at[4].set(leaf[0]) if name == "kernel" else leaf
+
+    with jax.enable_x64(new_val=True):
+        layer = Routed()
+        x = jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16)
+        ids = jnp.asarray(np.tile([0, 4, 1, 2, 3, 5, 6, 7], (tokens, 1)), jnp.int32)
+        weights = jnp.asarray(np.tile([1 + residual, -1, 0, 0, 0, 0, 0, 0], (tokens, 1)), jnp.float64)
+        variables = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))
+        if adapted:
+            adapter = LoRA(rank=2, modules=("down_proj",), expert_groups=1).apply(layer, variables, key=1)
+            layer, variables = adapter.model, adapter.variables
+        variables = jax.tree_util.tree_map_with_path(alike, variables)
+        apply = jax.jit(lambda variables, x: layer.apply(variables, x, weights, ids))
+        whole = apply(variables, x)
+        mesh = MeshSpec(expert=2).build(jax.devices()[:2])
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            split = apply(variables, x)
+    # The residuals at their rows' own magnitude (a power of two's scaling, exact).
+    found, wanted = (np.asarray(each, np.float64) / residual for each in (split, whole))
+    assert np.abs(wanted).max() > 0
+    assert_rows_near(found, wanted, "tokens", scaled=2e-2)
+
+
+def test_a_devices_own_rows_read_in_an_adapters_order_weigh_and_sum_into_their_tokens_as_before():
+    """A combine whose rows lie in an order of their own (`Combined.places`: a device's own experts' rows
+    among every device's routes, `own_experts.OwnExperts`), its rows read again in another order (an
+    adapter's, each of its factor groups' rows together, `expert_low_rank._reordered`), weighs and sums each
+    row into its token at its own route's weight as before, forward and back."""
+    from dew.nn.expert_low_rank import _reordered
+    from dew.nn.expert_routes import _combined_with
+    from dew.nn.kernels.combined import Combined
+
+    tokens, top_k, width, held = 6, 2, 8, 7
+    rng = np.random.default_rng(0x5A7)
+    order = jnp.asarray(rng.permutation(tokens * top_k), jnp.int32)
+    weights = jnp.asarray(rng.uniform(0.5, 2.0, (tokens, top_k)), jnp.float32)
+    # This device's rows: seven of the twelve sorted routes, each route's row the rows' count for none.
+    mine = np.sort(rng.choice(tokens * top_k, held, replace=False))
+    place = np.full(tokens * top_k, held, np.int32)
+    place[mine] = np.arange(held)
+    combine = Combined(order, jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k), weights,
+                       jax.lax.stop_gradient(weights.ravel()[order]),
+                       places=(jnp.asarray(mine, jnp.int32), jnp.asarray(place)))
+    rows = jnp.asarray(rng.standard_normal((held, width)), jnp.float32)
+    moved = jnp.asarray(rng.standard_normal((tokens, width)), jnp.float32)
+    read = jnp.asarray(rng.permutation(held), jnp.int32)
+
+    def summed(rows, combine):
+        out, pull = jax.vjp(lambda rows: _combined_with(rows, combine), rows)
+        return out, pull(moved)[0]
+
+    out, back = summed(rows, combine)
+    assert np.abs(np.asarray(out)).max() > 0
+    again, back_again = summed(rows[read], _reordered(combine, read))
+    np.testing.assert_array_equal(np.asarray(again), np.asarray(out))
+    np.testing.assert_array_equal(np.asarray(back_again), np.asarray(back)[np.asarray(read)])
+
+
+@pytest.mark.mesh(devices=2)
+def test_each_devices_own_experts_hand_their_landing_to_the_gathered_projection_the_dispatch_names():
+    """A combined global dispatch over rows every device holds, each device projecting its own experts
+    (`own_experts.OwnExperts`): each device's rows and their landing are the projection's the dispatch names
+    for them (`gathered_project`), its `project` a plain grouped product of sorted rows alone, and the
+    tokens' sums are one device's."""
     from flax import linen as nn
     from reference_error import assert_rows_near
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn import moe
+    from dew.nn.expert_parameters import EXPERT_AXES
     from dew.training import MeshSpec
 
-    experts, width, hidden, tokens, residual = 8, 64, 64, 15, 2.0**-40
-    rng = np.random.default_rng(0x666)
+    experts, width, tokens = 4, 64, 15
+    rng = np.random.default_rng(0x6A7)
+    bank = jnp.asarray(rng.standard_normal((experts, width, width)) / 8, jnp.bfloat16)
+    x = jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16)
+    # Four routes a token, so each device sums its own into their tokens first (`combined.summed_first`).
+    ids = jnp.asarray(np.stack([rng.permutation(experts) for _ in range(tokens)]), jnp.int32)
+    weights = jnp.asarray(rng.dirichlet(np.ones(experts), tokens), jnp.float32)
+
+    def project(rows, sizes, experts, kernel):
+        return jax.lax.ragged_dot(rows, kernel, sizes), ()
+
+    def gathered_project(rows, sizes, experts, kernel):
+        return moe.expert_projection(rows, kernel, sizes, jnp.bfloat16, "auto", None, scatter=rows.slots), ()
+
+    def dispatched(x, weights, bank):
+        out, _ = moe.expert_dispatch(project, x, ids, bank, [EXPERT_AXES["gate_proj"]], num_experts=experts,
+                                     dispatch="global", output_dtype=jnp.bfloat16, input_weights=weights,
+                                     gathered_project=gathered_project, combined=True)
+        return out
+
+    whole = jax.jit(dispatched)(x, weights, bank)
+    with jax.set_mesh(MeshSpec(expert=2).build(jax.devices()[:2])), nn.logical_axis_rules(DEFAULT_RULES):
+        split = jax.jit(dispatched)(x, weights, bank)
+    assert_rows_near(np.asarray(split, np.float32), np.asarray(whole, np.float32), "tokens", scaled=2.0**-7)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_dispatch_refuses_a_bank_of_other_experts_than_it_routes():
+    """An expert dispatch of four experts whose gate bank holds two, held whole beside an up bank its
+    expert axis splits, over rows every device holds, is refused before any device reads its own experts
+    (`expert_parameters.admitted_banks`), where each device's read of its own two would clamp into the two
+    the bank holds, the second device's routes to experts 2 and 3 taking experts 0 and 1's gate."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.nn.expert_parameters import EXPERT_AXES
+
+    experts, width, tokens = 4, 32, 7
+    rng = np.random.default_rng(0x6A8)
+    bank = jnp.asarray(rng.standard_normal((experts, width, width)), jnp.float32)
+    ids = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+
+    def project(rows, sizes, experts, banks):
+        gate, up = (moe.expert_projection(rows, each, sizes, jnp.float32, "auto", None) for each in banks)
+        return gate * up, ()
+
+    mesh = jax.make_mesh((2,), ("expert",), devices=jax.devices()[:2], axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        banks = (jax.device_put(bank[:2], NamedSharding(mesh, P())),
+                 jax.device_put(bank, NamedSharding(mesh, P("expert"))))
+        x = jax.device_put(jnp.asarray(rng.standard_normal((tokens, width)), jnp.float32),
+                           NamedSharding(mesh, P()))
+        with pytest.raises(ValueError):
+            moe.expert_dispatch(project, x, ids, banks, [EXPERT_AXES["gate_proj"], EXPERT_AXES["up_proj"]],
+                                num_experts=experts, dispatch="global", output_dtype=jnp.float32)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_stacks_packed_planes_its_experts_axis_splits_apart_compute_as_one_device_does():
+    """A scanned load's stacked NVFP4 bank read in place (`Layered`) whose words an expert axis splits by
+    their experts and whose block scales another axis does: each plane's experts' placement is read
+    (`expert_parameters._parameter_specs`), so no device projects its own experts' words through scales it
+    holds none of its own, and the dispatch computes what one device does."""
+    import dataclasses
+
+    from flax import linen as nn
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.nn.expert_parameters import EXPERT_AXES, Layered
+    from dew.nn.kernels import formats
+
+    layers, experts, width, tokens = 2, 4, 64, 7
+    rng = np.random.default_rng(0x6A9)
+    bank = formats.NvFp4.quantized(jnp.asarray(rng.standard_normal((layers * experts, width, width)),
+                                               jnp.float32))
+    stack = jax.tree.map(lambda plane: plane.reshape(layers, experts, *plane.shape[1:]), bank)
+    x = jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16)
+    ids = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+
+    def project(rows, sizes, experts, kernel):
+        return moe.expert_projection(rows, kernel, sizes, jnp.bfloat16, "auto", None), ()
+
+    def dispatched(x, stack):
+        out, _ = moe.expert_dispatch(project, x, ids, Layered(stack, jnp.int32(1)),
+                                     [EXPERT_AXES["gate_proj"]], num_experts=experts, dispatch="auto",
+                                     output_dtype=jnp.bfloat16)
+        return out
+
+    whole = jax.jit(dispatched)(x, stack)
+    mesh = jax.make_mesh((2, 1), ("expert", "fsdp"), devices=jax.devices()[:2],
+                         axis_types=(AxisType.Explicit,) * 2)
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        placed = dataclasses.replace(
+            stack, words=jax.device_put(stack.words, NamedSharding(mesh, P(None, "expert"))),
+            scales=jax.device_put(stack.scales, NamedSharding(mesh, P(None, "fsdp"))),
+            scale=jax.device_put(stack.scale, NamedSharding(mesh, P(None, "expert"))))
+        split = jax.jit(dispatched)(jax.device_put(x, NamedSharding(mesh, P())), placed)
+    assert_rows_near(np.asarray(split, np.float32), np.asarray(whole, np.float32), "tokens", scaled=1e-6)
+
+
+@pytest.mark.parametrize("routed", ["one device", *(pytest.param(routed, marks=pytest.mark.mesh(devices=2))
+                                                    for routed in ("exchange", "own experts"))])
+def test_gpt_oss_experts_sum_their_routes_in_their_weights_width(routed):
+    """GPT-OSS's bf16 experts under float32 routing weights weigh and sum each token's routes in the
+    weights' width and return that sum, as a layer weighing its routes' rows itself does, on one device,
+    over an exchange or each device's own experts (`expert_dispatch`'s `summed_dtype`): a token's routes
+    to two alike experts, on two devices where the experts split, weighed 1 and 2**-12, leave it 2**-12 of
+    the one route's row beyond that row, which a bf16 sum rounds away; and a capacity admitting none of a
+    token's routes returns zeros of that width."""
+    import contextlib
+
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.gpt_oss import GptOssExperts
+    from dew.training import MeshSpec
+
+    experts, hidden, inner, tokens, small = 4, 64, 32, 15, 2.0**-12
+    dispatch = "exchange" if routed == "exchange" else "global"
+    layer = GptOssExperts(hidden, inner, experts, dispatch=dispatch, dtype=jnp.bfloat16)
+    rng = np.random.default_rng(0x6F55)
+    x = jnp.asarray(rng.standard_normal((tokens, hidden)), jnp.bfloat16)
+    ids = jnp.asarray(np.tile([0, 2], (tokens, 1)), jnp.int32)
+    weights = jnp.asarray(np.tile([1.0, small], (tokens, 1)), jnp.float32)
+    params = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))["params"]
+    # Its biases drawn, and expert 2, the other device's where the experts split, as expert 0.
+    params = {name: leaf + jnp.asarray(rng.standard_normal(leaf.shape), leaf.dtype) * 0.1
+              for name, leaf in params.items()}
+    params = {name: leaf.at[2].set(leaf[0]) for name, leaf in params.items()}
+    empty = GptOssExperts(hidden, inner, experts, dispatch=dispatch, capacity_factor=0.5, dtype=jnp.bfloat16)
+
+    def run(layer):
+        return jax.jit(lambda x, weights, ids: layer.apply({"params": params}, x, weights, ids))
+
+    mesh = MeshSpec(expert=2).build(jax.devices()[:2]) if routed != "one device" else None
+    with jax.set_mesh(mesh) if mesh else contextlib.nullcontext(), nn.logical_axis_rules(DEFAULT_RULES):
+        both, one = run(layer)(x, weights, ids), run(layer)(x, weights[:, :1], ids[:, :1])
+        none = run(empty)(x[:1], weights[:1], ids[:1])
+    found = (np.asarray(both, np.float64) - np.asarray(one, np.float64)) / small
+    assert_rows_near(found, np.asarray(one, np.float64), "the second route's row", scaled=2.0**-8)
+    assert none.dtype == both.dtype
+    np.testing.assert_array_equal(np.asarray(none), np.zeros((1, hidden), np.float32))
+
+
+@pytest.mark.parametrize("gathered", [False, True], ids=["projected", "gathered"])
+def test_a_combined_dispatch_rounds_its_sums_once_to_the_dtype_asked_of_them(gathered):
+    """A combined dispatch over bf16 products and float64 routing weights, asked its sums in float32
+    (`expert_dispatch`'s `summed_dtype`): each token's routes summed in their float64 accumulator, as asked
+    in float64, and rounded once to float32, its projection summing them or a gathered one."""
+    from dew.nn import moe
+    from dew.nn.expert_parameters import EXPERT_AXES
+
+    rng = np.random.default_rng(0x5F32)
     with jax.enable_x64(new_val=True):
-        layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16, dispatch="global")
-        x = jnp.asarray(rng.standard_normal((tokens, width)), jnp.bfloat16)
-        ids = jnp.asarray(np.tile([0, 4, 1, 2, 3, 5, 6, 7], (tokens, 1)), jnp.int32)
-        weights = jnp.asarray(np.tile([1 + residual, -1, 0, 0, 0, 0, 0, 0], (tokens, 1)), jnp.float64)
-        params = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))["params"]
-        # Expert 4, the other device's, as expert 0.
-        params = jax.tree.map(lambda bank: bank.at[4].set(bank[0]), params)
-        apply = jax.jit(lambda params, x: layer.apply({"params": params}, x, weights, ids))
-        whole = apply(params, x)
-        mesh = MeshSpec(expert=2).build(jax.devices()[:2])
-        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
-            split = apply(params, x)
-    # The residuals at their rows' own magnitude (a power of two's scaling, exact).
-    found, wanted = (np.asarray(each, np.float64) / residual for each in (split, whole))
-    assert_rows_near(found, wanted, "tokens", scaled=2e-2)
+        bank = jnp.asarray(rng.standard_normal((4, 16, 8)), jnp.bfloat16)
+        x = jnp.asarray(rng.standard_normal((5, 16)), jnp.bfloat16)
+        ids = jnp.asarray(np.stack([rng.permutation(4)[:2] for _ in range(5)]), jnp.int32)
+        weights = jnp.asarray(rng.uniform(0.1, 1.0, (5, 2)) / 3, jnp.float64)
+
+        def project(rows, sizes, experts, kernel):
+            return moe.expert_projection(rows, kernel, sizes, jnp.bfloat16, "auto", None), ()
+
+        def gathered_project(rows, sizes, experts, kernel):
+            out = moe.expert_projection(rows, kernel, sizes, jnp.bfloat16, "auto", None, scatter=rows.slots)
+            return out, ()
+
+        def summed(dtype):
+            return moe.expert_dispatch(project, x, ids, bank, [EXPERT_AXES["gate_proj"]], num_experts=4,
+                                       dispatch="global", output_dtype=jnp.bfloat16, input_weights=weights,
+                                       combined=True, summed_dtype=dtype,
+                                       gathered_project=gathered_project if gathered else None)[0]
+
+        narrow, wide = summed(jnp.float32), summed(jnp.float64)
+    assert narrow.dtype == jnp.float32 and wide.dtype == jnp.float64, (narrow.dtype, wide.dtype)
+    np.testing.assert_array_equal(np.asarray(narrow), np.asarray(wide).astype(np.float32))
+
+
+def test_an_adapted_expert_layers_routes_weights_take_no_grouped_product_of_their_own():
+    """An expert layer adapting its down projections (`LoRA`) in bf16, its tokens' routes combined in one
+    wide accumulator its caller rounds (`combined.deferred_wide`): the routes' weights take their gradient
+    from the down projection's input-gradient product, whose cotangent the compute dtype holds whole, no
+    grouped product of their own beside it (`gemm._pulled`): the gradient's grouped products are those of
+    the same gradient taken of the rows and parameters alone."""
+    from flax import linen as nn
+    from reference_error import equations
+
+    from dew.lora import LoRA
+    from dew.nn import moe
+
+    class Routed(nn.Module):
+        # The expert layer as a mixture holds it (`experts`), whose banks an adapter finds by that name.
+        @nn.compact
+        def __call__(self, x, weights, ids):
+            return moe.ExpertMLP(4, 32, 32, dtype=jnp.bfloat16, dispatch="global", name="experts")(
+                x, weights, ids)
+
+    rng = np.random.default_rng(0x1A4D)
+    layer = Routed()
+    x = jnp.asarray(rng.standard_normal((8, 32)), jnp.bfloat16)
+    ids = jnp.asarray(np.stack([rng.permutation(4)[:2] for _ in range(8)]), jnp.int32)
+    weights = jnp.asarray(rng.dirichlet(np.ones(2), 8), jnp.float32)
+    adapter = LoRA(rank=2, modules=("down_proj",)).apply(
+        layer, nn.unbox(layer.init(jax.random.key(0), x, weights, ids)), key=1)
+
+    def loss(params, x, weights):
+        out = adapter.model.apply({**adapter.variables, "params": params}, x, weights, ids)
+        return jnp.sum(jnp.square(jnp.asarray(out, jnp.float32)))
+
+    def products(argnums: tuple[int, ...]) -> int:
+        program = jax.make_jaxpr(jax.grad(loss, argnums=argnums))(adapter.variables["params"], x, weights)
+        return sum(equation.primitive.name == "ragged_dot_general"
+                   for equation in equations(program, platform="cpu"))
+
+    assert products((0, 1, 2)) == products((0, 1)), (products((0, 1, 2)), products((0, 1)))
 
 
 @pytest.mark.mesh(devices=2)

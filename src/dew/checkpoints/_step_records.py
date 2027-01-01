@@ -9,6 +9,7 @@ import contextlib
 import copy
 import dataclasses
 import errno
+import json
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
@@ -76,6 +77,9 @@ class Selected:
     local: int | None
     custom: Mapping[str, object]
     legacy_commit: int | None = None
+    apart: bool = False
+    """Whether the step is the local tier's, chosen as some process failed to list the persistent tier
+    (`_newest_agreed`), which every process agrees."""
 
     @classmethod
     def of(cls, checkpoints: Checkpoints, prepared: Selected | None = None, *, fresh: bool = False
@@ -84,9 +88,10 @@ class Selected:
         touching the run record or the data, even if a newer step exists beside it. A run started afresh
         (`fresh`, `resume="never"`) chooses none, listing nothing (row 21711)."""
         alone = pool_size() == 1
+        apart = prepared is not None and prepared.apart
         if prepared is None or prepared.step is None:
             local = checkpoints._local_latest()
-            step = None if fresh else _newest_agreed(checkpoints, local, alone=alone)
+            step, apart = (None, False) if fresh else _newest_agreed(checkpoints, local, alone=alone)
             if prepared is not None and step is not None:
                 raise ValueError(f"a checkpoint appeared in {checkpoints.directory} after preparation")
             if step is None:
@@ -106,7 +111,7 @@ class Selected:
             if prepared is not None and (prepared.custom.get("save") != identity or (
                     identity is None and (stamp is None or stamp != prepared.legacy_commit))):
                 raise ValueError(f"checkpoint {step} in {checkpoints.directory} was replaced during resume")
-            return cls(step, local, custom, stamp)
+            return cls(step, local, custom, stamp, apart)
 
         if alone:
             return metadata()
@@ -120,45 +125,69 @@ class Selected:
 
             custom = checkpoints._from_holder(recovery.holders, held)
             if selected is None:
-                selected = cls(step, local, record(custom, "local checkpoint"))
+                selected = cls(step, local, record(custom, "local checkpoint"), apart=apart)
         assert selected is not None
         agreed_same("checkpoint generation", lambda: selected.custom.get("save"))
         return selected
 
 
-def any_step(checkpoints: Checkpoints) -> int | None:
+def saved_metrics(step: str) -> Mapping[str, float] | None:
+    """The scores a committed step's save recorded beside it, read where the step's directory `step` holds
+    them (Orbax's own `metrics` item, which `CheckpointManager.metrics` restores), no store opened; none
+    where it holds none (row 21729's review: the step's header holds none of them, and a reopened run read
+    its ranked steps as scoreless)."""
+    path = epath.Path(step) / "metrics" / "metrics"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def any_step(checkpoints: Checkpoints) -> tuple[int | None, bool]:
     """The newest step `checkpoints` hold of either tier, whatever it holds, which a run started afresh
-    (`resume="never"`) never writes beside (`Checkpoints.resumed`); None where none does, or where its storage
-    fails the persistent tier's listing, said, the directory's check as the fit starts saying what fails it
-    (`dew.checkpoints._room.preflight`; row 21711: an unreadable directory ended a run that resumes none),
-    whatever the local tier holds kept (its review: a local step a failed listing hid was written beside)."""
+    (`resume="never"`) never writes beside (`Checkpoints.resumed`), and whether its storage failed the
+    persistent tier's listing, said, the local tier's step kept, which the run's first save checks again
+    (`dew.checkpoints._room.fresh_confirmed`; row 21711: an unreadable directory ended a run that resumes
+    none; its review: a local step a failed listing hid was written beside; row 21814: the directory's steps
+    were never read again before its first save wrote beside them)."""
+    from dew.checkpoints._room import storage_failed
+
     local = checkpoints._local_latest()
     try:
-        return checkpoints._newest(None, local)
-    except OSError as unread:
+        return checkpoints._newest(None, local), False
+    except Exception as unread:
+        if not storage_failed(unread):
+            raise
         _log.warning("resume='never' starts the run afresh, and the persistent checkpoints in %s could not "
-                     "be listed (%s)", checkpoints.directory, repr(unread))
-        return local
+                     "be listed (%s); its first save lists them again", checkpoints.directory, repr(unread))
+        return local, True
 
 
-def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) -> int | None:
+def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) -> tuple[int | None, bool]:
     """The newest step a resume reads (`Checkpoints._newest`) of the persistent tier and this process's
-    `local` one, as every process agrees it (`agreed_same`): where some process's storage fails the
-    persistent tier's listing (an `OSError`), every process's local step, where each holds that same one,
-    said; the listing's failure raised on every process otherwise, the failing process's own, a peer's on the
-    others, never read as a tier with no step (row 21711: an I/O error listing the persistent tier ended a
-    run whose local tier held its resume)."""
+    `local` one, as every process agrees it (`agreed_same`), and whether it is the local one apart from the
+    persistent tier: where some process's storage fails the persistent tier's listing (`storage_failed`, a
+    bucket's transport's among it), every process's local step, where each holds that same one, said; the
+    listing's failure raised on every process otherwise, the failing process's own, a peer's on the others,
+    never read as a tier with no step (row 21711: an I/O error listing the persistent tier ended a run whose
+    local tier held its resume); a failure of the program's raised so, every process told it first (row
+    21784: a transport's failure on one process left its peers at the agreement)."""
     from dew.checkpoints._payloads import RESUME
+    from dew.checkpoints._room import storage_failed
 
-    unread: OSError | None = None
+    unread: Exception | None = None
     try:
         found = checkpoints._newest(RESUME, local)
-    except OSError as failure:
+    except Exception as failure:
         found, unread = local, failure
-    told = by_rank(from_every_process([unread is not None, local]))
-    failing = [rank for rank, (failed, _) in told.items() if failed]
+    kind = None if unread is None else "storage" if storage_failed(unread) else "program"
+    told = by_rank(from_every_process([kind, local]))
+    failing = [rank for rank, (said, _) in told.items() if said is not None]
+    if (program := next((rank for rank in failing if told[rank][0] == "program"), None)) is not None:
+        if kind == "program" and unread is not None:
+            raise unread
+        raise PeerFailure(f"process {program}'s listing of the persistent checkpoints in "
+                          f"{checkpoints.directory} failed, no fault of its storage",
+                          phase="newest checkpoint", rank=program)
     if not failing:
-        return found if alone else agreed_same("newest checkpoint", lambda: found)
+        return (found if alone else agreed_same("newest checkpoint", lambda: found)), False
     if local is None or {held for _, held in told.values()} != {local}:
         if unread is not None:
             raise unread
@@ -167,7 +196,7 @@ def _newest_agreed(checkpoints: Checkpoints, local: int | None, *, alone: bool) 
                           phase="newest checkpoint", rank=failing[0])
     _log.warning("the persistent checkpoints in %s could not be listed on process(es) %s; the run resumes "
                  "its local step %d", checkpoints.directory, failing, local)
-    return local
+    return local, True
 
 
 @contextlib.contextmanager

@@ -29,7 +29,7 @@ from dew.nn.kernels import generation, targets
 AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "attention_kernels": {
         "generation": ("sm90", "sm80", "v5e"),
-        "kernel": ("flash", "triton", "cudnn", "rime", "flash_inference", "cudnn_inference", "tpu"),
+        "kernel": ("flash", "cudnn", "rime", "flash_inference", "cudnn_inference", "tpu"),
         "width": ("64", "128", "256"),
         "heads": ("mha", "gqa-8-2"),
         "mask": ("causal", "full", "documents"),

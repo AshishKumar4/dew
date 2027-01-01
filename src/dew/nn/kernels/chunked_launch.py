@@ -475,8 +475,7 @@ class ChunkLocalCumsum(_Launch):
     PICKS = _picks(Tiles(0, 0, 2, 1))
 
     def _fwd(self, g: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
-             scale: float | None, interpret: bool, config: Tiles, form: Cumulation = "fp32",
-             return_residuals: bool = False):
+             scale: float | None, interpret: bool, config: Tiles, form: Cumulation = "fp32"):
         spans = Sequences(chunk_spans, sequence_spans)
         batch, length, heads, *columns = (int(size) for size in g.shape)
         aligned = _aligned(spans, batch, length, chunk)
@@ -495,7 +494,7 @@ class ChunkLocalCumsum(_Launch):
             name="recurrence_cumulated",
         )(spans.chunks, *_flat(g))
         out = tuple(part.reshape(g.shape) for part in out)
-        return (out if compensated else out[0]), None
+        return out if compensated else out[0]
 
 
 CHUNK_LOCAL_CUMSUM = ChunkLocalCumsum()

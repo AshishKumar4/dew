@@ -106,7 +106,8 @@ class GptOssExperts(nn.Module):
     """Interleaved gate/up matrices with the reference's clamped 1.702 SwiGLU.
 
     `implementation` names the grouped matmul, as `moe.expert_projection` takes it;
-    `dispatch` and `capacity_factor` move the tokens, as `moe.expert_dispatch` takes them.
+    `dispatch` and `capacity_factor` move the tokens, as `moe.expert_dispatch` takes them, which weighs
+    and sums each token's routes (`combined`).
     """
 
     hidden_size: int
@@ -173,17 +174,23 @@ class GptOssExperts(nn.Module):
                   for leaf in expert_leaf_axes(parameter, named)), *((),) * len(scales))
         project = GptOssProjection(self.implementation, self.precision, compute_dtype,
                                    (histories[0] is not None, histories[1] is not None))
-        slots, observed = expert_dispatch(
+        # Each token's routes weighed and summed by the dispatch (`combined`), in one wide sum rounded once
+        # to the rows' dtype promoted with their weights' (`slots * weights`'), so a dispatch over devices
+        # each holding some of a token's experts sums its own into the token before they add
+        # (`own_experts.OwnExperts`), a row a token, not a row a route.
+        out, observed = expert_dispatch(
             project, x.astype(compute_dtype), indices, (*parameters, *scales), axes,
             num_experts=self.num_local_experts,
             dispatch=self.dispatch, output_dtype=compute_dtype, initializing=self.is_initializing(),
+            input_weights=weights, combined=True,
+            summed_dtype=jnp.promote_types(compute_dtype, weights.dtype),
             capacity_factor=self.capacity_factor, wire_dtype=compute_dtype)
         # What each bank holding a history quantized, recorded here, outside the dispatch's transformations.
         held = [name for name, history in zip(("gate_up_proj", "down_proj"), histories, strict=True)
                 if history is not None]
         for name, amax in zip(held, observed, strict=True):
             noted_amax(self, name, amax)
-        return jnp.sum(slots * weights[..., None], axis=-2)
+        return out
 
 
 class GptOssMLP(nn.Module):

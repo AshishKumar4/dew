@@ -305,7 +305,7 @@ def skewed_commit(args) -> dict:
 
 def late_plan(args) -> dict:
     """Two processes saving step 1 of a fit's state, then publishing a late score for it
-    (`Checkpoints.scored`), process 1's read of the published scores the run's retention is planned by
+    (`Checkpoints.scored`), process 0's read of the published scores it plans the pool's retention by
     failing with an I/O error (`late_plan`) or an interrupt landing there (`late_plan_interrupted`), or, the
     score published by a fresh handle on the run, process 1's read of the step's record failing with an I/O
     error (`late_read`): reports what the late score raised, whether the process then holds a plan to cut its
@@ -342,8 +342,8 @@ def late_plan(args) -> dict:
             return super()._cache_step(*given)
 
     def globbing(path, *given):
-        # Process 1's read of the published scores, as the run's retention is planned with them.
-        if args.mode != "late_read" and jax.process_index() == 1 and path.name == SCORES:
+        # Process 0's read of the published scores, as it plans the run's retention with them for the pool.
+        if args.mode != "late_read" and jax.process_index() == 0 and path.name == SCORES:
             if args.mode == "late_plan_interrupted":
                 raise KeyboardInterrupt
             raise OSError(errno.EIO, "Input/output error reading the published scores")
@@ -376,6 +376,205 @@ def late_plan(args) -> dict:
     report = {"raised": raised, "planned": planned, "committed": checkpoints.committed(), "scored": scored[1]}
     checkpoints.close()
     return report
+
+
+def unopened_inventory(args) -> dict:
+    """Two processes saving steps 1 and 2 of a fit's state, each scored by a ranking, then a fresh handle on
+    the run, its store never opened, ranking a worse evaluation (`_room.ranked_candidates`), whose steps
+    process 0 reads alone, and reading its newest step (`Checkpoints.latest`): reports how many candidates it
+    ranked and the step it read."""
+    import dataclasses
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.checkpoints import Checkpoints, Ranking
+    from dew.checkpoints._room import ranked_candidates
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    run = str(args.out.parent / "run")
+    with Checkpoints(run, keep=10) as checkpoints:
+        checkpoints.save(1, state, ranking=Ranking("loss", 0.5, "min", 1))
+        checkpoints.save(2, dataclasses.replace(state, step=state.step + 1),
+                         ranking=Ranking("loss", 0.4, "min", 1))
+        checkpoints.wait()
+    reopened = Checkpoints(run, keep=10)
+    candidates = ranked_candidates(reopened, [Ranking("loss", 0.9, "min", 1)])
+    latest = reopened.latest
+    reopened.close()
+    return {"candidates": len(candidates), "latest": latest}
+
+
+def planned_save(args) -> dict:
+    """Two processes saving steps 1, 2 and 3 of a fit's state, a late score published for step 1, process 1's
+    read of the published scores step 2's retention is planned by, within that save's submission, failing
+    with an I/O error: reports whether each save was taken and the steps committed."""
+    import dataclasses
+    import functools
+    from unittest import mock
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+    from etils import epath
+
+    from dew.checkpoints import Checkpoints
+    from dew.checkpoints._published import SCORES
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    run, armed = str(args.out.parent / "run"), []
+    paths = type(epath.Path(run))
+    glob = paths.glob
+
+    class Armed(Checkpoints):
+        def _submit(self, persistent, step, *given):
+            armed[:] = [True] if step == 2 and jax.process_index() == 1 else []
+            super()._submit(persistent, step, *given)
+
+    def globbing(path, *given):
+        if armed and path.name == SCORES:
+            armed.clear()
+            raise OSError(errno.EIO, "Input/output error reading the published scores")
+        return glob(path, *given)
+
+    checkpoints, taken = Armed(run, keep=10), []
+    with mock.patch.object(paths, "glob", globbing):
+        for step in (1, 2, 3):
+            saved = dataclasses.replace(state, step=state.step + step - 1)
+            write = functools.partial(checkpoints.save, step, saved)
+            taken.append(checkpoints.written(step, write, final=False, say=print))
+            checkpoints.wait()
+            if step == 1:
+                checkpoints.scored(1, {"val/loss": 1.0})
+    report = {"taken": taken, "committed": checkpoints.committed()}
+    checkpoints.close()
+    return report
+
+
+def _one_step(args):
+    """A fit's state after one step, and the run's directory beside `args.out`."""
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    return state, str(args.out.parent / "run")
+
+
+def stale_plan(args) -> dict:
+    """Two processes saving step 1 of a fit's state, scoring it late by a ranking that keeps its one best,
+    then saving steps 2 and 3, keeping the newest alone beside it, process 1's view of the published scores
+    stale throughout, missing step 1's: reports the steps its store holds."""
+    import dataclasses
+    from unittest import mock
+
+    import jax
+    from etils import epath
+
+    from dew.checkpoints import Checkpoints, Keep, Ranking
+    from dew.checkpoints._published import SCORES
+
+    state, run = _one_step(args)
+    paths = type(epath.Path(run))
+    glob = paths.glob
+
+    def globbing(path, *given):
+        return iter(()) if jax.process_index() == 1 and path.name == SCORES else glob(path, *given)
+
+    checkpoints = Checkpoints(run, keep=Keep(latest=1))
+    with mock.patch.object(paths, "glob", globbing):
+        checkpoints.save(1, state)
+        checkpoints.wait()
+        checkpoints.scored(1, {"val/loss": 0.1}, [Ranking("val/loss", 0.1)])
+        for step in (2, 3):
+            checkpoints.save(step, dataclasses.replace(state, step=state.step + step - 1))
+            checkpoints.wait()
+        steps = sorted(checkpoints._open().all_steps())
+    checkpoints.close()
+    return {"steps": steps}
+
+
+def unread_metrics(args) -> dict:
+    """Two processes saving step 1 of a fit's state, then scoring it late through a fresh handle on the run,
+    process 1's first read as the handle's store opens failing: of a step's scores
+    (`CheckpointManager.metrics`), with an I/O error; or, as `unlooked_root`, its look for the run's directory
+    itself, as a bucket's transport fails (`TransportError`): reports the steps its store holds."""
+    from unittest import mock
+
+    import jax
+    import orbax.checkpoint as ocp
+    from etils import epath
+    from room_support import TransportError
+
+    from dew.checkpoints import Checkpoints
+
+    state, run = _one_step(args)
+    with Checkpoints(run, keep=10) as saves:
+        saves.save(1, state)
+        saves.wait()
+    root, failing = args.mode == "unlooked_root", [jax.process_index() == 1]
+    owner, name = (type(epath.Path(run)), "exists") if root else (ocp.CheckpointManager, "metrics")
+    held = getattr(owner, name)
+
+    def reading(read, *given):
+        if failing[0] and (not root or Path(str(read)) == Path(run)):
+            failing[0] = False
+            if root:
+                raise TransportError(f"the transport ended looking for {run}")
+            raise OSError(errno.EIO, "Input/output error reading a step's scores")
+        return held(read, *given)
+
+    reopened = Checkpoints(run, keep=10)
+    with mock.patch.object(owner, name, reading):
+        reopened.scored(1, {"val/loss": 1.0})
+        steps = sorted(reopened._open().all_steps())
+    reopened.close()
+    return {"steps": steps}
+
+
+def named_resume(args) -> dict:
+    """Two processes training a configured run named "run" for two steps, then again for four, resuming it,
+    process 1's every read of the run's record (`RUN_FILE`) failing with an I/O error in the second: reports
+    the step the second ended at."""
+    from unittest import mock
+
+    import jax
+    from affine_run import BATCH, Counting, Regression
+    from etils import epath
+
+    from dew.checkpoints import RUN_FILE
+    from dew.config import RunConfig, TrainerConfig
+    from dew.data.dataset import Loader
+
+    root = str(args.out.parent / "runs")
+    paths = type(epath.Path(root))
+    read = paths.read_text
+
+    def config(steps: int) -> RunConfig:
+        return RunConfig(trainer=TrainerConfig(checkpoint_dir=root, steps=steps, checkpoint_every=1,
+                                               log_every=1, eval_every=None))
+
+    def reading(path, *given, **asked):
+        if jax.process_index() == 1 and path.name == RUN_FILE:
+            raise OSError(errno.EIO, f"Input/output error reading {path}")
+        return read(path, *given, **asked)
+
+    data = Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH)
+    config(2).train(Regression(), data, name="run")
+    with mock.patch.object(paths, "read_text", reading):
+        state = config(4).train(Regression(), data, name="run")
+    return {"steps": int(state.step)}
 
 
 def unswept(args) -> dict:
@@ -465,7 +664,7 @@ def unclearable(args) -> dict:
     import orbax.checkpoint as ocp
     from affine_run import Regression
     from etils import epath
-    from room_support import Quota, Quoted, nospace, scheduled
+    from room_support import Quota, Quoted, TransportError, nospace, scheduled
 
     import dew.checkpoints as checkpointing
     from dew.checkpoints import Checkpoints, Keep, _room
@@ -487,9 +686,6 @@ def unclearable(args) -> dict:
 
         def start(self) -> None:
             raise RuntimeError("can't start new thread")
-
-    class TransportError(Exception):
-        """A bucket's transport failing, which no backend raises as an `OSError`."""
 
     def refused(*options) -> None:
         if name == "reload":
@@ -1415,7 +1611,9 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "cancelled_failed_write": failed_write,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit, "three_failures": three_failures, "blind_rank": blind_rank,
-         "blind_record": blind_rank, "signalled_wait": signalled_wait}
+         "blind_record": blind_rank, "signalled_wait": signalled_wait,
+         "unopened_inventory": unopened_inventory, "named_resume": named_resume, "planned_save": planned_save,
+         "stale_plan": stale_plan, "unread_metrics": unread_metrics, "unlooked_root": unread_metrics}
 
 
 def main(argv=None) -> None:

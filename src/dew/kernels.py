@@ -38,7 +38,7 @@ class Kernels:
 
     # The kernel choices, written by tools/kernel_choices.py from the selectors: edit none by hand.
     attention: Literal['blockwise', 'cudnn', 'cudnn_inference', 'flash', 'flash_inference', 'reference',
-                       'rime', 'tpu', 'triton', 'xla'] | None = None
+                       'rime', 'tpu', 'xla'] | None = None
     blockwise_fp8: Literal['rime', 'rime_sums', 'xla'] | None = None
     decode: Literal['blockwise', 'cudnn', 'reference', 'rime', 'xla'] | None = None
     delta_decode: Literal['fused', 'rime', 'xla'] | None = None

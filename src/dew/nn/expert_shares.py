@@ -23,11 +23,12 @@ from jax.sharding import PartitionSpec as P
 
 from dew.mesh import LogicalAxes, mesh_axes, spec_partitions
 
+from .coded_rows import share_laid
 from .copies import WideCopy
 from .expert_parameters import EXPERT_AXES, Layered, _parameter_specs, recipe_takes_experts
-from .expert_routes import Gathered, entered_rows, input_operands, with_row_axes
+from .expert_routes import Gathered, _combined_with, _scattered, entered_rows, input_operands, with_row_axes
 from .kernels import formats
-from .kernels.combined import Combined
+from .kernels.combined import Combined, summed_first
 from .precision import rounded_operand, rounded_to, sums_apart, widened
 from .sharding import _newly_manual_axes, automatic_axes, manual_map
 
@@ -182,11 +183,17 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
     entered, depth = entered_rows(input_operands(x), mesh), frozenset(shares[0].depth)
     newly = _newly_manual_axes(mesh) - depth
 
-    def scoped_product(*args):
-        with with_row_axes((*entered.varying, *depth), replicated=(*entered.replicated, *newly)):
-            return product(*args)
+    x, banks, lays = laid_depth(x, banks, shares[0])
 
-    x, banks = laid_depth(x, banks, shares[0])
+    def scoped_product(x, *args):
+        if lays:
+            # Each device's share of the rows laid where its share of the bank's planes lies (row 21822: laid
+            # whole before the map, a cut of an Explicit axis's share the map then split again).
+            tokens = share_laid(x.tokens if isinstance(x, Gathered) else x, shares[0].depth)
+            x = dataclasses.replace(x, tokens=tokens) if isinstance(x, Gathered) else tokens
+        with with_row_axes((*entered.varying, *depth), replicated=(*entered.replicated, *newly)):
+            return product(x, *args)
+
     x_wide = _widened(x)
     tokens = dataclasses.replace(whole(x_wide), tokens=rows) if isinstance(x_wide, Gathered) else rows
     landed = (dataclasses.replace(whole(scatter), initial=None if scatter.initial is None else columns)
@@ -209,55 +216,57 @@ def _padded(bank: Bank) -> tuple[formats.NvFp4, int] | None:
 
 
 def laid_depth(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares) -> tuple:
-    """The rows and banks as a split of the first bank's depth lays them: a bank whose codes hold depths past
-    its own (`_padded`) is split along their whole depth, the rows zero past their own, so each device's share
-    of the rows meets its share of the codes, the zero codes past the depth adding zeros to its partial sum;
-    an FP8 release's bank its placement laid (`formats.Fp8Bank.laid`) as `_fp8_laid` reads it; as given where
+    """The rows and banks as a split of the first bank's depth lays them, and whether each device lays its
+    share of the rows within the split (`share_laid`): a bank whose codes hold depths past its own
+    (`_padded`) is split along their whole depth, the rows zero past their own, so each device's share of the
+    rows meets its share of the codes, the zero codes past the depth adding zeros to its partial sum; an FP8
+    release's bank its placement laid (`formats.Fp8Bank.laid`) as `_fp8_laid` reads it; as given where
     nothing splits the depth or the bank holds none past its own."""
     bank = banks[0]
     stack = bank.stack if isinstance(bank, Layered) else bank
     if first.depth and isinstance(stack, formats.Fp8Bank) and stack.laid is not None:
         return _fp8_laid(x, banks, first, stack, stack.laid[0])
     if not first.depth or (padded := _padded(bank)) is None:
-        return x, banks
+        return x, banks, False
     stack, past = padded
     whole = dataclasses.replace(stack, depth=None)
     tokens = x.tokens if isinstance(x, Gathered) else x
     padded = jnp.pad(tokens, ((0, 0), (0, past)))
     laid = bank.replace(stack=whole) if isinstance(bank, Layered) else whole
     return ((dataclasses.replace(x, tokens=padded) if isinstance(x, Gathered) else padded),
-            (laid, *banks[1:]))
+            (laid, *banks[1:]), False)
 
 
 def _fp8_laid(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares, stack: formats.Fp8Bank,
               shares: int) -> tuple:
     """The rows and banks as a split of the first bank's depth (`first`) reads an FP8 release's bank `stack`
     its placement laid for `shares` devices (`formats.Fp8Bank.laid`, a stack's at its layer where `banks[0]`
-    is one): a product reading its blocks itself (`Shares.blocks`, `coded_rows.fp8_share`) takes it as it
-    lies where the split's are as many, and whole (`unlaid`) where they are another count, laid anew in each
-    call (row 21772); any other product reads its planes as they lie (`as_planes`), a bank of their whole
-    steps, and its rows laid alike (`laid_rows`), so each device's rows meet its planes, however many whole
-    steps each holds (row 21776)."""
+    is one), and whether each device lays its rows: a product reading its blocks itself (`Shares.blocks`,
+    `coded_rows.fp8_share`) takes it as it lies where the split's are as many, and whole (`unlaid`) where they
+    are another count, laid anew in each call (row 21772); any other product reads its planes as they lie
+    (`as_planes`), a bank of their whole steps, each device's share of the rows laid alike within the split
+    (`share_laid`), so each device's rows meet its planes, however many whole steps each holds (row 21776),
+    and no cut of a share an Explicit axis holds is split again (row 21822)."""
     if first.blocks:
         mesh = jax.sharding.get_abstract_mesh().shape
         if shares == math.prod(mesh[axis] for axis in first.depth):
-            return x, banks
-        held = stack.unlaid()
+            return x, banks, False
+        held, lays = stack.unlaid(), False
     else:
-        tokens = x.tokens if isinstance(x, Gathered) else x
-        x = (dataclasses.replace(x, tokens=stack.laid_rows(tokens)) if isinstance(x, Gathered)
-             else stack.laid_rows(tokens))
-        held = stack.as_planes()
+        held, lays = stack.as_planes(), True
     bank = banks[0]
-    return x, (bank.replace(stack=held) if isinstance(bank, Layered) else held, *banks[1:])
+    return x, (bank.replace(stack=held) if isinstance(bank, Layered) else held, *banks[1:]), lays
 
 
 def _widened(x: jax.Array | Gathered) -> jax.Array | Gathered:
     """`x`'s rows in at least fp32, a map's operand whose gradient each device holds a share of, summed over
-    the devices before its one rounding; for `Gathered`, keeps token/table operands unmaterialized while
-    recording `token_dtype` and rounding `scales` straight-through so the gathered product fuses scaling."""
-    if not isinstance(x, Gathered):
-        return widened(x)
+    the devices before its one rounding (`widened_rows` of `Gathered` ones)."""
+    return widened_rows(x) if isinstance(x, Gathered) else widened(x)
+
+
+def widened_rows(x: Gathered) -> Gathered:
+    """`_widened`'s `Gathered` rows: its tokens and table kept unmaterialized, the tokens' own dtype recorded
+    (`token_dtype`) and its `scales` rounded straight-through, so the gathered product fuses its scaling."""
     wide_tokens = widened(x.tokens)
     token_dt = jnp.dtype(x.tokens.dtype) if x.token_dtype is None else x.token_dtype
     wide_scales = (None if x.scales is None else
@@ -274,6 +283,22 @@ def summed_shares(partial: jax.Array, axes: tuple[str, ...], dtype: Dtype) -> ja
     if not axes:
         return partial
     return rounded_to(jax.lax.psum(partial, axes), dtype).astype(dtype)
+
+
+def summed_landed(partial: jax.Array, axes: tuple[str, ...], dtype: Dtype,
+                  landing: jax.Array | Combined | None) -> jax.Array:
+    """`summed_shares` of `partial`, the rows' sums each device's share of the depth holds, landed as
+    `landing` says (`expert_routes._scattered`): rows weighed and summed into their tokens (`Combined`) are
+    summed into them on each device first where that moves fewer bytes (`combined.summed_first`), the
+    combine being linear, so the devices add a token's accumulator where they would its routes' rows, its
+    first term after, rounded once to `dtype` (kept so where the combine is wide); any other landing after
+    the rows are added."""
+    if (axes and isinstance(landing, Combined)
+            and (first := summed_first(landing, partial.shape[0], partial.dtype)) is not None):
+        out = jax.lax.psum(_combined_with(partial, first), axes)
+        out = out if landing.initial is None else landing.initial.astype(out.dtype) + out
+        return out if landing.wide else rounded_to(out, dtype).astype(dtype)
+    return _scattered(summed_shares(partial, axes, dtype), landing)
 
 
 def own_bias(bias: jax.Array | None, axes: tuple[str, ...]) -> jax.Array | None:

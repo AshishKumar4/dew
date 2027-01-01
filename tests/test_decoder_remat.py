@@ -595,28 +595,78 @@ def test_body_and_backend_derived_scan_unroll_and_active_span_ownership():
     as_u = _train_unrolls(active_spanned, 2)
     assert len(as_u) >= 2 and all(u == 1 for u in as_u), as_u
 
+    _check_unbanked_cuda_stack_skip(ids, moe_short, short_dense, wide_periodic)
+
     # 3:1 GDN+attention hybrid: unrolls on CUDA with `prevent_cse=True` and matches plain stack (check 1).
     h_vars = nn.unbox(jax.jit(hybrid.init)(jax.random.key(0), ids))
     with stacked(scanned=True), generation.assumed("sm103"), generation.chosen(attention="xla"):
         h_jaxpr = jax.make_jaxpr(jax.grad(lambda p: jnp.mean(
             jnp.asarray(hybrid.apply({**h_vars, "params": p}, ids, train=True), jnp.float32) ** 2
         )))(h_vars["params"]).jaxpr
-    layer_scans = [eqn for eqn in equations(h_jaxpr)
-                   if eqn.primitive.name == "scan" and eqn.params.get("length") == 3]
-    assert layer_scans and all(eqn.params.get("unroll") == 3 for eqn in layer_scans), layer_scans
-    remats = [eqn for eqn in equations(h_jaxpr) if eqn.primitive.name == "remat2"]
-    assert remats and all(eqn.params.get("prevent_cse", True) for eqn in remats), remats
-
-    init_hybrid = jax.jit(lambda key: nn.unbox(hybrid.init(key, ids)))
-    with stacked(scanned=True), generation.assumed("sm103"), generation.chosen(attention="xla"):
+        layer_scans = [e for e in equations(h_jaxpr)
+                       if e.primitive.name == "scan" and e.params.get("length") == 3]
+        assert layer_scans and all(e.params.get("unroll") == 3 for e in layer_scans), layer_scans
+        remats = [e for e in equations(h_jaxpr) if e.primitive.name == "remat2"]
+        assert remats and all(e.params.get("prevent_cse", True) for e in remats), remats
+        init_hybrid = jax.jit(lambda key: nn.unbox(hybrid.init(key, ids)))
         assert_as_exact(
-            gradient_step(hybrid),
-            unrolled(dew_path(gradient_step(hybrid))),
+            gradient_step(hybrid), unrolled(dew_path(gradient_step(hybrid))),
             lambda seed: (init_hybrid(jax.random.key(seed)),
                           jax.random.key_data(jax.random.key(seed + (1 << 20)))),
-            "unrolled CUDA 3:1 hybrid training scan against plain stack",
-            seeds=STEP_SEEDS,
-            truth_fn=unrolled(jax.jit(gradient_step(hybrid.clone(dtype=jnp.float64)))),
-        )
+            "unrolled CUDA 3:1 hybrid training scan against plain stack", seeds=STEP_SEEDS,
+            truth_fn=unrolled(jax.jit(gradient_step(hybrid.clone(dtype=jnp.float64)))))
+
+
+def _check_unbanked_cuda_stack_skip(ids, moe_short, short_dense, wide_periodic) -> None:
+    """Unbanked short CUDA runs (<= _UNROLL_WORK_LIMIT stacked layers, non-periodic) skip jnp.stack + scan
+    by default on CUDA training, while forced scanned, CPU, periodic, and longer unbanked runs stay
+    scanned."""
+    from flax import linen as nn
+
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels import generation
+    from dew.nn.programs import equations
+
+    loop2 = Loop(steps=2, step_norm=False, remat=True)
+
+    def _default_scans(model, length: int, *, target: str = "sm103", forced_scan: bool = False) -> list:
+        looped_model = model.clone(loop=loop2)
+        variables = nn.unbox(jax.eval_shape(looped_model.init, jax.random.key(0), ids))
+        others = {k: v for k, v in variables.items() if k != "params"}
+        scan_ctx = generation.chosen(layer_scan="scanned") if forced_scan else contextlib.nullcontext()
+        with scan_ctx, generation.assumed(target), generation.chosen(attention="xla"):
+            jaxpr = jax.make_jaxpr(jax.grad(
+                lambda p, o, x_ids: jnp.mean(
+                    jnp.asarray(looped_model.apply({**o, "params": p}, x_ids, train=True),
+                                jnp.float32) ** 2),
+                argnums=0,
+            ))(variables["params"], others, ids).jaxpr
+        return [eqn for eqn in equations(jaxpr)
+                if eqn.primitive.name == "scan" and eqn.params.get("length") == length]
+
+    assert not _default_scans(moe_short, 3, target="sm103")
+    assert _default_scans(moe_short, 3, target="sm103", forced_scan=True)
+    assert _default_scans(moe_short, 3, target="cpu")
+    assert _default_scans(wide_periodic, 3, target="sm103")
+    assert _default_scans(short_dense.clone(num_layers=6), 6, target="sm103")
+
+    # 21827: a collection holding both a stored `layers_0_2` bank and individual `layers_N` leaves
+    # (e.g. partially frozen weights beside a banked run) must still merge through `StackView` on CUDA.
+    base_vars = nn.unbox(jax.jit(short_dense.init)(jax.random.key(7), ids))
+    base_params = dict(base_vars["params"])
+    stacked_rest = jax.tree.map(
+        lambda *xs: jnp.stack(xs, axis=0),
+        *({k: v for k, v in base_params[f"layers_{i}"].items() if k != "mlp"} for i in range(3)),
+    )
+    mixed_params = {
+        **{k: v for k, v in base_params.items() if k not in ("layers_0", "layers_1", "layers_2")},
+        "layers_0_2": stacked_rest,
+        **{f"layers_{i}": {"mlp": base_params[f"layers_{i}"]["mlp"]} for i in range(3)},
+    }
+    mixed_vars = {**base_vars, "params": mixed_params}
+    with generation.assumed("sm103"), generation.chosen(attention="xla"):
+        ref_out = jax.jit(lambda v: short_dense.apply(v, ids, train=True))(base_vars)
+        mixed_out = jax.jit(lambda v: short_dense.apply(v, ids, train=True))(mixed_vars)
+    np.testing.assert_array_equal(np.asarray(mixed_out), np.asarray(ref_out))
 
 

@@ -22,6 +22,9 @@ from dew.nn.stored_rules import drawn_alike
 from ..attention_residuals import ReadBank, SpanReads
 from ..dense import QUANTIZATION, captures_any_method
 from ..hyper_connections import Carried
+from ..kernels import generation
+from ..kernels.generation import Choice
+from ..kernels.selection import forced
 from ..kv_cache import STAGED
 from ..pass_rules import WriteSpec, residual_reads
 from ..precision import widened
@@ -274,6 +277,24 @@ def _packed_rows(decoder: CausalTransformer, view: StackView) -> tuple[str, ...]
             and view.holds(held) else ())
 
 
+def _skips_unbanked_stack(decoder: CausalTransformer, view: StackView, *, decode: bool) -> bool:
+    """Skip packing separately-stored short runs into `jnp.stack` + `while` on CUDA training when total
+    stacked layers stay within `_UNROLL_WORK_LIMIT` and no run intersects a stored layer bank
+    (`banked_layers`): packing and unpacking 2-3 unbanked layers adds stack and `dynamic_update_slice`
+    gradient copies without compile-time gain."""
+    from .decoder_block import _UNROLL_WORK_LIMIT
+
+    if decode or not view.repeats or any(view.periods) or forced(Choice.LAYER_SCAN) == 'scanned':
+        return False
+    if generation.capability(generation.device_generation()) is None:
+        return False
+    stored = banked_layers(decoder.variables)
+    if stored and any(layer in stored for start, count in view.groups if count > 1
+                      for layer in range(start, start + count)):
+        return False
+    return sum(count for _, count in view.groups if count > 1) <= _UNROLL_WORK_LIMIT
+
+
 def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tuple[str, ...], first: int,
                end: int, span: tuple[int, int] | None, decode: bool, *,
                reading: bool = False, period: int | None = None) -> tuple[StackView, StageSplit] | None:
@@ -288,7 +309,12 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
         return (_staged_view(decoder, view, staged, decode) if held else view), whole
     if reading:
         view = StackView.planned(decoder.scan_keys, ((first, end),), periodic=True, limit=decoder.bank_layers)
-        return (view, whole) if view.repeats and _explicit_stackable(decoder, view) else None
+        if not view.repeats or not _explicit_stackable(decoder, view):
+            return None
+        if not staged and not banked and 'streaming' not in decoder.variables and _skips_unbanked_stack(
+                decoder, view, decode=decode):
+            return None
+        return view, whole
     if staged:
         view = resident_view(decoder, decode=decode)
         if span is not None:
@@ -306,7 +332,8 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
     formed = _formed(decoder, view, decode)
     # Arbitrary captures can return non-arrays. A formed bank still has to be read as stored.
     if not view.repeats or not _explicit_stackable(decoder, view) or (
-            not formed and 'streaming' not in decoder.variables and captures_any_method(decoder)):
+            not formed and 'streaming' not in decoder.variables and (
+                captures_any_method(decoder) or _skips_unbanked_stack(decoder, view, decode=decode))):
         return None
     if formed != banked:
         view = dataclasses.replace(view, banked=formed)

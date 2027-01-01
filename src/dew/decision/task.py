@@ -435,8 +435,8 @@ class DecideSettings:
     processor_files: Mapping[str, str] | None = field(default=None, metadata={_records.ADDED: True})
     """What the media processor's source is: each of its metadata files' hash
     (`dew.interop.processors.Processor.source_files`), which the run holds a copy of
-    (`dew.inference.tasks.hold_sources`) and a load reads, its source gone (row 15383); None where the run
-    records no processor, or recorded none of its files, as runs before it did."""
+    (`dew.interop.saved_sources.hold_sources`) and a load reads, its source gone (row 15383); None where the
+    run records no processor, or recorded none of its files, as runs before it did."""
     tokenizer_subfolder: str | None = field(default=None, metadata={_records.ADDED: True})
 
     def reader(self, directory: str) -> Tokenizer:
@@ -836,15 +836,16 @@ class Decide(SavedRunTask, InItsForm):
 
     def native_plan(self, why: str) -> "ReleasePlan":
         """Keep products absent from the head's file format with their activation rules and calibration."""
-        from dew.inference.tasks import hold_sources
         from dew.interop.releases import HeadFiles, native_plan
+        from dew.interop.saved_sources import declared_tokenizer, hold_sources
 
         weights = self.weights or Weights(0, ema=False)
         saved = _SavedTask(weights, self.calibration, self.budget, self.name)
         artifact = self._inference_record()
 
         def write_task(path: Path) -> None:
-            hold_sources(artifact, str(path.parent), self.tokenizer)
+            declared = None if self.tokenizer is None else declared_tokenizer(artifact, self.tokenizer)
+            hold_sources(artifact, str(path.parent), declared)
             write_atomically(path, saved.written())
 
         plan = native_plan(self.model, self.variables, record(artifact, "decision"), weights.step, why=why,

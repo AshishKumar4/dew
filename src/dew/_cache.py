@@ -582,9 +582,9 @@ _CONTEXTS: list = []
 
 
 UNPORTABLE: list = []
-"""The contexts Dew carries whose values no other process states alike (tokamax's cross-compile option, whose
-unset value is its own sentinel object): carried to another thread (`carried`), held in no program's key
-(`Carried.traced`)."""
+"""The contexts Dew carries whose values no other process states alike (Qwix's interceptor around a call and
+its suspension, `QWIX_AROUND`, `QWIX_SUSPENDED`): carried to another thread (`carried`), held in no program's
+key (`Carried.traced`)."""
 
 
 UNPRICED_STATES: set[int] = set()
@@ -1580,24 +1580,17 @@ INPUT_ROWS = _context(default_value=None)
 (`dew.nn.coded_rows.rows_dot_general`), None for none (`dew.quantization.InputQuantization`)."""
 
 
-def _tokamax_contexts() -> None:
-    """tokamax's own JAX user contexts, its config options' and its autotuning cache overlay's
-    (tokamax/_src/config.py `_ConfigOption`, tokamax/_src/contexts.py `AUTOTUNING_CACHE_OVERLAY_JAX_CONFIG`),
-    made here beside Dew's: where a kernel's first launch imported tokamax, it made them mid-trace, so every
-    program traced before it missed its cache and traced again (row 6133), and JAX makes a user context only
-    beside no other JAX call. Its two modules alone, which Dew's build of tokamax lets import without its
-    autotuner and ops (0.0.15.post1): those took about 1.3 s of `import dew` (row 5556's cost)."""
-    # An assumed GPU lifts tokamax's host check. Carry its JAX context into compiler threads,
-    # including the default sentinel where no target is assumed. No kernel's body reads it, so no price or
-    # kernel's name states it: a GPU's own unassumed lowering and an assumption of it name kernels alike.
-    # Its unset value is tokamax's own sentinel, which no other process states (`portable`): a linear map's
-    # program carries Dew's assumption (`KERNEL_ASSUMED`) in its stead.
-    _registered(importlib.import_module("tokamax._src.config").cross_compile.config, priced=False,
-                portable=False)
-    importlib.import_module("tokamax._src.contexts")
+def _lowering_states() -> None:
+    """JAX's own states a kernel's lowering defines, made here beside Dew's contexts: Pallas's fuser's
+    (`jax.experimental.pallas.fuser`, its `pallas_fuser_disable_nested_fuse`, a trace context's), which
+    Pallas imports at a launch's first lowering (its einshape, its Mosaic lowering). Made then, mid-run, it
+    grows every trace context after it: a kernel's name and price read before it differ from those read
+    after it (a certified launch's, a worker's lowering of its parent's), and a span held before it is traced
+    again (row 6133's miss, which tokamax's import at `import dew` covered until tokamax left)."""
+    importlib.import_module("jax.experimental.pallas.fuser")
 
 
-_tokamax_contexts()
+_lowering_states()
 
 TUNING_READS = _context(default_value=None, priced=False)
 """Whether traces read stored tuning picks (`tuning.reading`), keyed in JAX's trace context so a tuned

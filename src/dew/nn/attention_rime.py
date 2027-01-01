@@ -491,13 +491,14 @@ def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_
                     sinks: bool, spans: bool, sources: bool = False, in_key: bool = False,
                     quantized: KVDtype | None = None, query_sinks: bool = False,
                     precision: str, band_width: int | None = None, walks: int | None = None,
-                    carried: bool = False) -> str | None:
+                    carried: bool = False, gate: rime_attention.GateForm | None = None) -> str | None:
     """Why Rime's planner declines on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
     length, or within `spans` of its own, its queries and keys `dtype` and its values `value_dtype`, the
     keys' leading columns where `in_key`, or codes and their scales in a cache's `quantized` format; its
     `sinks` a head's, or each query's own (`query_sinks`); from a `carried` state of keys read elsewhere; of
-    whose keys a row walks at most `walks`, which its split is planned over (`planned_keys`).
+    whose keys a row walks at most `walks`, which its split is planned over (`planned_keys`); its output
+    gated in its launch where it states the `gate`'s form (its values' own dtype, row 21572).
     The planner is asked of its split (`decode_plans`, its verdict's reason), then of the launches
     themselves, traced abstractly on no mesh, as a device runs them (`rime_common.declined`, their verdicts'
     reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`)
@@ -506,7 +507,7 @@ def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_
     return _decode_declined(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim,
                             dtype, value_dtype, page_size, softcap, sinks, generation.numerics().accurate,
                             spans, sources, in_key, quantized, query_sinks, precision, band_width, walks,
-                            carried)
+                            carried, gate)
 
 
 @on_device
@@ -515,7 +516,8 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
                      page_size: int, softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool,
                      in_key: bool,
                      quantized: KVDtype | None, query_sinks: bool, precision: str,
-                     band_width: int | None, walks: int | None, carried: bool) -> str | None:
+                     band_width: int | None, walks: int | None, carried: bool,
+                     gate: rime_attention.GateForm | None) -> str | None:
     """`decode_declined`'s verdict on the device whose `facts` its launches' plans read (`decode_plans`,
     `rime_common._plan_of`), in the run's forms (`accurate`) its launches state."""
     _, reason = decode_plans(sm, rows, queries, planned_keys(keys, walks), heads, kv_heads, head_dim,
@@ -544,17 +546,20 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
                       for pool, kind in zip(pools, stored, strict=True)),
                 whole(owner) if page_size or sources else None,
                 whole((rows, queries)), whole((rows, queries)), whole((rows,)),
-                held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band, state)
+                held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band, state,
+                None if gate is None else held((rows, queries, heads, 1 if gate.per_head else value_dim),
+                                               gate.dtype))
 
-    def launch(query, pools, owner, start, end, lengths, sink, scales, band, state):
+    def launch(query, pools, owner, start, end, lengths, sink, scales, band, state, gating):
         bias = None if not band else rime_attention.Bias("band", (band[0],), band[1])
         cache = rime_attention.DecodeCache(*pools, table=owner if page_size else None,
                                            sources=owner if sources else None, scales=scales or None,
                                            value_dim=value_dim if in_key else None)
         seen = KeySpans(start, end, None, None, keys=keys, lengths=None if spans else lengths)
+        gated = None if gate is None else rime_attention.Gate(gating, gate.activation, gate.scale)
         return _decoded(sm, query, cache, seen, sinks=sink if sinks else None, bias=bias,
                         softcap=1.0 if softcap else None, scale=None, precision=precision, walks=walks,
-                        carried=rime_attention.Carried(*state) if state else None)
+                        carried=rime_attention.Carried(*state) if state else None, gate=gated)
 
     return generation.unplaced(lambda: rime_common.declined(sm, launch, *operands))
 
@@ -596,8 +601,9 @@ def decode(query: jax.Array, cache: rime_attention.DecodeCache, spans: KeySpans,
     after both: keys read elsewhere, as a loop's later pass reads its own window's beside its first pass's
     store (`pass_keys.carried`) and a block drafter its block's beside its context
     (`block_draft.block_state`). An output `gate` (`rime_attention.Gate`, a model's `activations.Gated` hook
-    as `attention._rime_gate` takes it) gates the output in f32: in the merge's epilogue where the step
-    splits, its output rounded once, and on the direct launch's output where it does not."""
+    as `attention._rime_gate` takes it, in its own dtype) gates the output in f32 in the epilogue of the
+    launch that rounds it once: the merge's where the step splits, the direct launch's where it does not (row
+    21547)."""
     from dew.nn.attention import products_precision
 
     return _decoded(target_sm(), query, cache, spans, reach=reach, sinks=sinks, bias=bias, softcap=softcap,
@@ -630,7 +636,6 @@ def _decoded(sm: str | None, query: jax.Array, cache: rime_attention.DecodeCache
     given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "precision": precision,
              "sinks": sinks, "carried": carried}
     if splits == 1:
-        out = rime_attention.attention_decode_direct(query, cache, lengths, **given)[0]
-        return out if gate is None else rime_attention.gate_applied(out, gate).astype(query.dtype)
+        return rime_attention.attention_decode_direct(query, cache, lengths, gate=gate, **given)[0]
     return rime_attention.attention_decode_split(query, cache, lengths, splits=splits, gate=gate, **given)
 

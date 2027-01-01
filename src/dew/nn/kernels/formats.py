@@ -304,10 +304,17 @@ class NvFp4(_Packed):
     FACTORY: ClassVar[str] = "NvFp4.of"
 
     def checked(self) -> "NvFp4":
-        """Itself, its form this Dew's (`_Packed.checked`) and its tensor scale one a matrix or one a column
-        of each (`scale`)."""
+        """Itself, its form this Dew's (`_Packed.checked`), its words uint32 and its block scales E4M3 of the
+        same matrices, columns and depth (`scales` `[..., width, words / 2]`: sixteen depths a scale, eight a
+        word), and its tensor scale one a matrix or one a column of each (`scale`)."""
         super().checked()
-        *leading, width, _ = jnp.shape(self.words)
+        *leading, width, words = jnp.shape(self.words)
+        blocks = (*leading, width, words // 2)
+        if (jnp.dtype(self.words.dtype), jnp.dtype(self.scales.dtype), tuple(jnp.shape(self.scales))) != (
+                jnp.dtype(jnp.uint32), jnp.dtype(jnp.float8_e4m3fn), blocks) or words % 2:
+            raise ValueError(f"an NVFP4 matrix holds uint32 words under float8_e4m3fn block scales {blocks}, "
+                             f"got {self.words.dtype} {jnp.shape(self.words)} and {self.scales.dtype} "
+                             f"{jnp.shape(self.scales)}")
         if tuple(jnp.shape(self.scale)) not in (tuple(leading), (*leading, width)):
             raise ValueError(f"an NVFP4 matrix's tensor scale is one a matrix {tuple(leading)} or one a "
                              f"column {(*leading, width)}, not {tuple(jnp.shape(self.scale))}")
@@ -1623,17 +1630,24 @@ class Fp8Bank(_Packed):
 
     def checked(self) -> "Fp8Bank":
         super().checked()
-        *leading, width, held = jnp.shape(self.codes)
+        self._planes_checked((jnp.dtype(self.codes.dtype), jnp.dtype(self.scales.dtype)))
+        return self
+
+    def _planes_checked(self, dtypes: tuple[np.dtype, np.dtype] | None) -> None:
+        """Refuse planes that are not the shapes it holds as it lies (`laid`), and where `dtypes` (its codes'
+        and scales') are given, not float8_e4m3fn codes under float32 scales: read off their shapes alone,
+        however each plane is held (a row read only as it is read, a run's rows still to stack)."""
+        *leading, width, held = np.shape(self.codes)
         shares, depth = (1, held) if self.laid is None else self.laid
         steps = -(-depth // STEP) if self.laid is None else fp8_share_steps(depth // shares)
         lies = held == (depth if self.laid is None else shares * steps * STEP)
-        planes = (jnp.dtype(self.codes.dtype), jnp.dtype(self.scales.dtype), tuple(jnp.shape(self.scales)))
-        if not lies or planes != (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float32),
-                                  (*leading, shares * steps, width)):
+        scales = tuple(np.shape(self.scales))
+        if not lies or scales != (*leading, shares * steps, width) or dtypes not in (
+                None, (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float32))):
             raise ValueError(f"an Fp8Bank {depth} deep laid {self.laid} holds float8_e4m3fn codes under "
-                             f"float32 scales {(*leading, shares * steps, width)}, got {self.codes.dtype} "
-                             f"{jnp.shape(self.codes)} and {self.scales.dtype} {jnp.shape(self.scales)}")
-        return self
+                             f"float32 scales {(*leading, shares * steps, width)}, got "
+                             f"{np.shape(self.codes)} codes and {scales} scales"
+                             + ("" if dtypes is None else f" of {dtypes}"))
 
     def admitted(self) -> "Fp8Bank":
         """Itself checked as it lies whole (`unlaid`): what a product reading the whole bank reads."""
@@ -1685,16 +1699,10 @@ class Fp8Bank(_Packed):
             return codes, scales
         return None
 
-    def laid_rows(self, x: jax.Array) -> jax.Array:
-        """`x` `[..., depth]`, the rows of a product of this bank, laid as its codes lie (`laid`): each
-        share's inputs where its codes lie, zeros beside them, so the product of the rows laid and its planes
-        as they lie (`as_planes`) is the product of `x` and the bank, a split of them into whole steps reading
-        them where they lie (row 21776); `x` itself for a bank lying whole."""
-        return x if self.laid is None else jnp.asarray(_fp8_laid_depth(x, *self.laid))
-
     def as_planes(self) -> "Fp8Bank":
         """Its planes as they lie, a bank as deep as its codes (`laid` none), of whole 128-deep steps where it
-        is laid: whose product with rows laid alike (`laid_rows`) is its own."""
+        is laid: whose product with rows laid alike, each device its share (`coded_rows.share_laid`), is its
+        own, a split of them into whole steps reading them where they lie (row 21776)."""
         return self if self.laid is None else dataclasses.replace(self, laid=None)
 
     def whole_shapes(self) -> "Fp8Bank":
@@ -1702,10 +1710,13 @@ class Fp8Bank(_Packed):
         statics and its planes' shapes and placements, never traced or moved, of the format's dtypes a laid
         bank holds (`checked`) however each plane is held (a row read only as it is read, a run's rows still
         to stack): its codes placed where the laid ones lie and its scales whole along the depth. What a
-        reload's preflight checks a tree against (row 21774) and a restore asks a checkpoint for (row 21775);
+        reload's preflight checks a tree against (row 21774) and a restore asks a checkpoint for (row 21775),
+        its laid planes checked first for the shapes its statics state (row 21819: a reload's plane short of a
+        share's scales passed as the whole shapes its statics made, and its placement padded it with zeros);
         a bank lying whole as it is."""
         if self.laid is None:
             return self
+        self._planes_checked(None)
         from dew.mesh import spec_partitions
 
         (*leading, width, _), depth = jnp.shape(self.codes), self.laid[1]
@@ -1718,6 +1729,19 @@ class Fp8Bank(_Packed):
         codes, scales = (jax.ShapeDtypeStruct(shape, dtype, sharding=where) for shape, dtype, where in zip(
             shapes, (jnp.float8_e4m3fn, jnp.float32), wheres, strict=True))
         return dataclasses.replace(self, codes=codes, scales=scales, laid=None)
+
+    def whole(self) -> "Fp8Bank":
+        """Itself as it lies whole (`unlaid`), its device planes placed where `whole_shapes` places them: the
+        one whole placement of a laid bank, a checkpoint's record of it saved and asked back alike (row 21823:
+        a save held its codes whole along an Explicit depth axis its restore asked split), and the one a bank
+        laid for another placement is moved from (`coded_rows.laid_fp8_shares`)."""
+        if self.laid is None:
+            return self
+        wheres, held = self.whole_shapes().placements(), self.unlaid()
+        if wheres is None or isinstance(held.codes, np.ndarray):
+            return held
+        return dataclasses.replace(held, codes=jax.device_put(held.codes, wheres[0]),
+                                   scales=jax.device_put(held.scales, wheres[1]))
 
     def _depth_whole(self) -> "Fp8Bank":
         """Itself with its planes' depth whole on every device where an Explicit axis splits it
@@ -1776,8 +1800,8 @@ class Fp8Bank(_Packed):
 def _fp8_laid_depth(plane, shares: int, depth: int):
     """`plane` `[..., depth]` as an FP8 bank `depth` deep laid for `shares` devices lays its codes
     (`Fp8Bank.laid`): each share of `depth / shares` entries where it lies in the 128-deep steps it spans
-    (`fp8_share_steps`), zeros beside it, share after share; a bank's codes, and the rows a product of its
-    planes as they lie reads (`Fp8Bank.laid_rows`). Static slices and zeros, on the host's arrays or the
+    (`fp8_share_steps`), zeros beside it, share after share: a bank's codes, as each device's share is laid
+    within a split (`coded_rows.share_laid`). Static slices and zeros, on the host's arrays or the
     devices'."""
     share, xp = depth // shares, np if isinstance(plane, np.ndarray) else jnp
     steps, laid = fp8_share_steps(share), []
@@ -1858,10 +1882,10 @@ def placement_leaf(node) -> jax.Array | np.ndarray:
 def record_of(matrix, form):
     """Packed `matrix`'s record (`RECORDS`) holding `form` as its digest leaf (an array, or a restore's asked
     one), `matrix`'s other leaves and static fields its own (`matrix` a restore's template too): a bank its
-    placement laid as it lies whole, its arrays unlaid (`Fp8Bank.unlaid`), a template's shapes whole
-    (`Fp8Bank.whole_shapes`), as a checkpoint holds every bank (row 21775)."""
+    placement laid as it lies whole, its arrays unlaid and a template's shapes alike placed where whole
+    (`Fp8Bank.whole`, `Fp8Bank.whole_shapes`), as a checkpoint holds every bank (rows 21775, 21823)."""
     if isinstance(matrix, Fp8Bank) and matrix.laid is not None:
-        matrix = matrix.whole_shapes() if isinstance(matrix.codes, jax.ShapeDtypeStruct) else matrix.unlaid()
+        matrix = matrix.whole_shapes() if isinstance(matrix.codes, jax.ShapeDtypeStruct) else matrix.whole()
     record = RECORDS[type(matrix)]
     held = {name: getattr(matrix, name) for name in (*record.leaves, *record.static)}
     return record.type(**held, form=form)

@@ -18,9 +18,9 @@ BLOSC_CODEC: CompressionSpec = _DEFAULT_FALLBACK
 
 
 def codec_for(name: str) -> CompressionSpec | PlaneCodec:
-    """Resolve a configured checkpoint codec name (`'plane'`/`'planes'`, `'blosc'`, or `'zstd'`) to its
+    """Resolve a configured checkpoint codec name (`'plane'`, `'blosc'`, or `'zstd'`) to its
     `Checkpoints.codec` (row 19138)."""
-    if name in ("plane", "planes"):
+    if name == "plane":
         return CODEC
     if name == "blosc":
         return BLOSC_CODEC

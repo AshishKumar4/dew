@@ -116,8 +116,6 @@ def agrees_with_xla(kernel: str) -> None:
 
 def meanflow_trains_through_a_fused_attention_kernel():
     """A fused attention kernel defines only its reverse-mode derivative, so MeanFlow's target JVP
-    traces for forward mode (`forward_mode_attention`): a step through Triton's kernel and one through
-    cuDNN's each agree with the xla kernel's (`agrees_with_xla`), under the cuda lane's
-    --xla_gpu_deterministic_ops as the lane runs."""
-    agrees_with_xla("triton")
+    traces for forward mode (`forward_mode_attention`): a step through cuDNN's agrees with the xla kernel's
+    (`agrees_with_xla`), under the cuda lane's --xla_gpu_deterministic_ops as the lane runs."""
     agrees_with_xla("cudnn")

@@ -3290,39 +3290,34 @@
       "sm103": 4
      }
     },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
-      "sm103": 3
-     }
-    },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 bf16 bf16 bf16 bf16 f32 f32 f32 f32 f32 f32 f32 f32 -> bf16": {
-      "sm103": 3
-     }
-    },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/shard_map/dot_general": {
-     "bf16 bf16 f32 -> bf16": {
-      "sm103": 3
-     }
-    },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_5_6.scanned/layers_5_6/dew_rung/layers_5_6._forward/layers_5_6._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
-      "sm103": 3
-     }
-    },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_5_6.scanned/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 bf16 bf16 bf16 bf16 f32 f32 f32 f32 f32 f32 f32 f32 -> bf16": {
-      "sm103": 3
-     }
-    },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_5_6.scanned/shard_map/dot_general": {
-     "bf16 bf16 f32 -> bf16": {
-      "sm103": 3
-     }
-    },
     "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/layers_4/dew_rung/layers_4._forward/layers_4._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
       "sm103": 3
+     }
+    },
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/layers_5/dew_rung/layers_5._forward/layers_5._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
+      "sm103": 3
+     }
+    },
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/layers_6/dew_rung/layers_6._forward/layers_6._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
+      "sm103": 3
+     }
+    },
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
+      "sm103": 3
+     }
+    },
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 bf16 bf16 bf16 bf16 f32 f32 f32 f32 f32 f32 f32 f32 -> bf16": {
+      "sm103": 9
+     }
+    },
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/shard_map/dot_general": {
+     "bf16 bf16 f32 -> bf16": {
+      "sm103": 9
      }
     },
     "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/loop_read_4.shifted/shard_map/cond/branch_0_fun/composite": {
@@ -3335,100 +3330,118 @@
       "sm103": 3
      }
     },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.stack/CausalTransformer.stacked/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.stack/layers_4/dew_rung/layers_4._forward/layers_4._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
       "sm103": 1
      }
     },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_4_6.scanned/layers_4_6/dew_rung/layers_4_6._forward/layers_4_6._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.stack/layers_5/dew_rung/layers_5._forward/layers_5._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
       "sm103": 1
      }
     },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_11/dew_rung/layers_11._forward/layers_11._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.stack/layers_6/dew_rung/layers_6._forward/layers_6._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
       "sm103": 1
      }
     },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_2/dew_rung/layers_2._forward/layers_2._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.stack/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
       "sm103": 1
      }
     },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_3.step/layers_3/dew_rung/layers_3._forward/layers_3._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
       "sm103": 1
      }
     },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_0_1.scanned/layers_0_1/dew_rung/layers_0_1._forward/layers_0_1._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1.step/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
-      "sm103": 2
+      "sm103": 1
      }
     },
-    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_8_10.scanned/layers_8_10/dew_rung/layers_8_10._forward/layers_8_10._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_10.step/layers_10/dew_rung/layers_10._forward/layers_10._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
-      "sm103": 3
+      "sm103": 1
      }
     },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/jvp()/shard_map/dot_general": {
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_11.step/layers_11/dew_rung/layers_11._forward/layers_11._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
+      "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_2.step/layers_2/dew_rung/layers_2._forward/layers_2._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
+      "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_3.step/layers_3/dew_rung/layers_3._forward/layers_3._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
+      "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_8/dew_rung/layers_8._forward/layers_8._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
+      "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_9.step/layers_9/dew_rung/layers_9._forward/layers_9._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
+      "sm103": 1
+     }
+    },
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.one_pass/CausalTransformer.stack/jvp()/shard_map/dot_general": {
      "bf16 bf16 f32 -> bf16": {
-      "sm103": 2
+      "sm103": 6
      }
     },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/shard_map/cond/branch_0_fun/composite": {
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.one_pass/CausalTransformer.stack/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 s32 -> f32": {
-      "sm103": 2
+      "sm103": 6
      },
      "bf16 f32 -> bf16": {
-      "sm103": 2
+      "sm103": 6
      }
     },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/shard_map/while/body/dot_general": {
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.one_pass/CausalTransformer.stack/shard_map/while/body/dot_general": {
      "bf16 f32 f32 f32 -> f32 f32": {
-      "sm103": 2
-     }
-    },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
-      "sm103": 2
-     },
-     "bf16 bf16 f32 s32 -> bf16": {
-      "sm103": 2
-     },
-     "bf16 bf16 f32 s32 -> f32": {
-      "sm103": 2
-     }
-    },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_5_6.scanned/layers_5_6.scanned/jvp()/shard_map/dot_general": {
-     "bf16 bf16 f32 -> bf16": {
-      "sm103": 4
-     }
-    },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_5_6.scanned/layers_5_6.scanned/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> f32": {
-      "sm103": 4
-     },
-     "bf16 f32 -> bf16": {
-      "sm103": 4
-     }
-    },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_5_6.scanned/layers_5_6.scanned/shard_map/while/body/dot_general": {
-     "bf16 f32 f32 f32 -> f32 f32": {
-      "sm103": 4
-     }
-    },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_5_6.scanned/layers_5_6/dew_rung/layers_5_6._forward/layers_5_6._feedforward/mlp/experts/layers_5_6.scanned/layers_5_6/dew_rung/layers_5_6._forward/layers_5_6._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
-      "sm103": 4
-     },
-     "bf16 bf16 f32 s32 -> bf16": {
-      "sm103": 4
-     },
-     "bf16 bf16 f32 s32 -> f32": {
-      "sm103": 4
+      "sm103": 6
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/layers_4/dew_rung/layers_4._forward/layers_4._feedforward/mlp/experts/CausalTransformer.one_pass/CausalTransformer.stack/layers_4/dew_rung/layers_4._forward/layers_4._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 2
+     },
+     "bf16 bf16 f32 s32 -> bf16": {
+      "sm103": 2
+     },
+     "bf16 bf16 f32 s32 -> f32": {
+      "sm103": 2
+     }
+    },
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/layers_5/dew_rung/layers_5._forward/layers_5._feedforward/mlp/experts/CausalTransformer.one_pass/CausalTransformer.stack/layers_5/dew_rung/layers_5._forward/layers_5._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 2
+     },
+     "bf16 bf16 f32 s32 -> bf16": {
+      "sm103": 2
+     },
+     "bf16 bf16 f32 s32 -> f32": {
+      "sm103": 2
+     }
+    },
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/layers_6/dew_rung/layers_6._forward/layers_6._feedforward/mlp/experts/CausalTransformer.one_pass/CausalTransformer.stack/layers_6/dew_rung/layers_6._forward/layers_6._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 2
+     },
+     "bf16 bf16 f32 s32 -> bf16": {
+      "sm103": 2
+     },
+     "bf16 bf16 f32 s32 -> f32": {
+      "sm103": 2
+     }
+    },
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/CausalTransformer.one_pass/CausalTransformer.stack/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
       "sm103": 2
      },
@@ -3457,7 +3470,7 @@
       "sm103": 2
      }
     },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_11/dew_rung/layers_11._forward/layers_11._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_11/dew_rung/layers_11._forward/layers_11._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
       "sm103": 1
      },
@@ -3468,7 +3481,7 @@
       "sm103": 1
      }
     },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_2/dew_rung/layers_2._forward/layers_2._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_2/dew_rung/layers_2._forward/layers_2._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1.step/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1.step/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
       "sm103": 1
      },
@@ -3479,7 +3492,7 @@
       "sm103": 1
      }
     },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_3.step/layers_3/dew_rung/layers_3._forward/layers_3._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_3.step/layers_3/dew_rung/layers_3._forward/layers_3._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_10.step/layers_10/dew_rung/layers_10._forward/layers_10._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_10.step/layers_10/dew_rung/layers_10._forward/layers_10._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
       "sm103": 1
      },
@@ -3490,26 +3503,59 @@
       "sm103": 1
      }
     },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_0_1.scanned/layers_0_1/dew_rung/layers_0_1._forward/layers_0_1._feedforward/mlp/experts/layers_0_1.scanned/layers_0_1/dew_rung/layers_0_1._forward/layers_0_1._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_11.step/layers_11/dew_rung/layers_11._forward/layers_11._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_11.step/layers_11/dew_rung/layers_11._forward/layers_11._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
-      "sm103": 2
+      "sm103": 1
      },
      "bf16 bf16 f32 s32 -> f32": {
-      "sm103": 2
+      "sm103": 1
      },
      "bf16 f32 f32 s32 -> bf16": {
-      "sm103": 2
+      "sm103": 1
      }
     },
-    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_8_10.scanned/layers_8_10/dew_rung/layers_8_10._forward/layers_8_10._feedforward/mlp/experts/layers_8_10.scanned/layers_8_10/dew_rung/layers_8_10._forward/layers_8_10._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_2.step/layers_2/dew_rung/layers_2._forward/layers_2._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_2.step/layers_2/dew_rung/layers_2._forward/layers_2._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
-      "sm103": 3
+      "sm103": 1
      },
      "bf16 bf16 f32 s32 -> f32": {
-      "sm103": 3
+      "sm103": 1
      },
      "bf16 f32 f32 s32 -> bf16": {
-      "sm103": 3
+      "sm103": 1
+     }
+    },
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_3.step/layers_3/dew_rung/layers_3._forward/layers_3._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_3.step/layers_3/dew_rung/layers_3._forward/layers_3._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 1
+     },
+     "bf16 bf16 f32 s32 -> f32": {
+      "sm103": 1
+     },
+     "bf16 f32 f32 s32 -> bf16": {
+      "sm103": 1
+     }
+    },
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_8/dew_rung/layers_8._forward/layers_8._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_8/dew_rung/layers_8._forward/layers_8._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 1
+     },
+     "bf16 bf16 f32 s32 -> f32": {
+      "sm103": 1
+     },
+     "bf16 f32 f32 s32 -> bf16": {
+      "sm103": 1
+     }
+    },
+    "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_9.step/layers_9/dew_rung/layers_9._forward/layers_9._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_9.step/layers_9/dew_rung/layers_9._forward/layers_9._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 1
+     },
+     "bf16 bf16 f32 s32 -> f32": {
+      "sm103": 1
+     },
+     "bf16 f32 f32 s32 -> bf16": {
+      "sm103": 1
      }
     }
    },

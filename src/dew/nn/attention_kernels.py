@@ -9,6 +9,7 @@ import importlib
 import importlib.util
 import math
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -23,6 +24,9 @@ from .kernels.generation import INHERENT, Choice, device_generation, gpu_placed
 from .kernels.selection import Kernel, Op, Refusal, Requirement, analysed
 from .kernels.targets import capability
 from .precision import wide_cpu_arithmetic
+
+if TYPE_CHECKING:
+    from dew._rime.composites.attention import GateForm
 
 SIXTEEN_BIT = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
@@ -61,8 +65,6 @@ FLASH_MAX_HEAD_DIM = 256
 # FlashAttention backward >192 requires sm80 or sm90+.
 FLASH_MAX_BACKWARD_HEAD_DIM = 192
 FLASH_PACKED_SEGMENTS = 64
-# tokamax Triton miscomputes 16-bit heads <= 8 wide.
-TRITON_NARROWEST = 9
 
 
 @_facts.traced_fact
@@ -171,6 +173,9 @@ class AttentionCase:
     products: str = "default"
     """The launch's product precision (`attention.products_precision`), resolved from the call and run
     at the same point as the arithmetic requirement. Its planner takes that precision too."""
+    gate: "GateForm | None" = None
+    """The output gate Rime's launch takes in its epilogue (`attention._rime_gate`), in its values' own dtype,
+    which a decode step's plan is asked of (`_decode_refusal`, row 21572)."""
 
     @property
     def splash_mask(self) -> bool:
@@ -209,8 +214,8 @@ _FAST_HANDOFF = _Need('form', lambda case: case.form == "fast", "no accurate for
 
 def _one_dtype(kind: str = 'capability') -> _Need:
     """A kernel takes one dtype on its queries, keys and values, and would round values of another to the
-    query's (jax.nn's `_check_shape_and_dtype` refuses them, FlashAttention's wheel raises, Splash and
-    tokamax store the query's): a call of wider values takes a route keeping them (`BLOCKWISE`, the
+    query's (jax.nn's `_check_shape_and_dtype` refuses them, FlashAttention's wheel raises, Splash stores
+    the query's): a call of wider values takes a route keeping them (`BLOCKWISE`, the
     reference, or Rime's launch where its planner takes them)."""
     return _Need('one_dtype', lambda case: case.key_dtype == case.dtype == case.value_dtype,
                  lambda case: f"the query is {case.dtype}, the keys {case.key_dtype} and the values "
@@ -359,45 +364,6 @@ CUDNN_SUPPORTS = (
     _Need('dropout', lambda case: not case.dropout,
           "the call drops attention weights, which cuDNN's fused path here does not take",
           row='roadmap: attention dropout in cuDNN'),
-    _ARITHMETIC,
-)
-TRITON_SUPPORTS = (
-    _FAST,
-    _WHOLE_PRODUCTS,
-    _ON_GPU,
-    _Need('capability', lambda case: generation.cuda_at_least(8, 0), "tokamax's Triton kernel needs sm80",
-                row=INHERENT),
-    ONE_DTYPE,
-    VALUE_WIDTH,
-    _Need('dtype', lambda case: case.dtype in SIXTEEN_BIT,
-                lambda case: f"the query is {case.dtype}, where it was measured on bf16 and fp16 alone",
-                row='measured: tokamax Triton attention (docs/performance.md)', kind='measured'),
-    _Need('fp16', lambda case: case.dtype != np.dtype(np.float16),
-                "the query is float16, whose dQ tokamax's backward narrows before the scale the route "
-                "applies outside it (`triton_attention`), so a finite gradient's store can overflow: Rime's "
-                "attention takes the call", row=INHERENT),
-    _Need('narrow', lambda case: case.head_dim <= 64,
-                lambda case: f"the heads are {case.head_dim} wide, where it measured no faster than "
-                             "cuDNN",
-                row='measured: tokamax Triton attention (docs/performance.md)', kind='measured'),
-    _Need('head_dim', lambda case: case.head_dim >= TRITON_NARROWEST,
-                lambda case: f"the heads are {case.head_dim} wide, narrower than the {TRITON_NARROWEST} it "
-                             "computes right",
-                row=INHERENT),
-    *(_Need(code, test, detail, row=INHERENT) for code, test, detail in (
-        ('window', lambda case: case.window is None, "the call has a sliding window"),
-        ('mask', lambda case: not case.mask, "the call has an arbitrary mask"),
-        ('spans_only', lambda case: not case.spans_only,
-         "the call has block groups, key validity or counted places"),
-        ('bias', lambda case: not case.bias, "the call has a bias"),
-        ('sinks', lambda case: not case.sinks, "the call has attention sinks"),
-        ('softcap', lambda case: case.softcap is None, "the call has a logit softcap"),
-        ('documents', lambda case: case.documents is None, "the call packs documents"),
-        ('key_lengths', lambda case: not case.lengths, "the call ends its keys by lengths"),
-        ('key_starts', lambda case: not case.starts, "the call starts its keys by starts"),
-    )),
-    _Need('dropout', lambda case: not case.dropout, "tokamax's Triton kernel takes no probability dropout",
-          row=INHERENT),
     _ARITHMETIC,
 )
 NATIVE_FLOAT16 = _Need('float16', lambda case: (case.dtype != np.dtype(np.float16)
@@ -638,7 +604,8 @@ def _decode_refusal(case: AttentionCase) -> str | None:
         sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, 0, value_dtype=jnp.dtype(case.value_dtype).name,
         softcap=case.softcap is not None, sinks=case.sinks,
-        query_sinks=case.query_sinks, spans=case.starts, in_key=case.in_key, precision=case.products)
+        query_sinks=case.query_sinks, spans=case.starts, in_key=case.in_key, precision=case.products,
+        gate=case.gate)
 
 
 
@@ -791,7 +758,6 @@ def unlowered(kernel: str) -> str | None:
 
 ATTENTION = Op[AttentionCase](Choice.ATTENTION, (
     FLASH,
-    Kernel[AttentionCase]('triton', TRITON_SUPPORTS, reverse_only=True),
     CUDNN,
     Kernel[AttentionCase]('tpu', TPU_SUPPORTS),
     XLA,

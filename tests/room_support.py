@@ -17,6 +17,10 @@ from dew.checkpoints import Checkpoints
 from dew.checkpoints._room import MARGIN, Room
 
 
+class TransportError(Exception):
+    """A bucket's transport failing past its retries, which no backend raises as an `OSError`."""
+
+
 def uncommitted(path: Path) -> Path:
     """Where Orbax writes `path`, a step or a frozen collection, until it commits: a temporary name beside it,
     or on a store that renames nothing its own."""
@@ -194,18 +198,20 @@ class Quoted(Roomed):
 
 class Unreachable(Quoted):
     """`Quoted` checkpoints whose store, let go by a save its storage refused, does not open the first time
-    it is opened again: a storage still down past the skip. Each step whose refusal it failed past is kept
-    in `unopened`."""
+    it is opened again: a storage still down past the skip, failing as `reopening` says, else as the save
+    did. Each step whose refusal it failed past is kept in `unopened`."""
 
     def __init__(self, directory: str, refuses: Callable[[int, int], bool],
-                 failure: Callable[[int], BaseException], **options):
+                 failure: Callable[[int], BaseException], *,
+                 reopening: Callable[[int], BaseException] | None = None, **options):
         super().__init__(directory, refuses, failure, **options)
         self.unopened: list[int] = []
+        self.reopening = failure if reopening is None else reopening
 
     def _opened(self):
         if self.refused and self.unopened[-1:] != self.refused[-1:]:
             self.unopened.append(self.refused[-1])
-            raise self.failure(self.refused[-1])
+            raise self.reopening(self.refused[-1])
         return super()._opened()
 
 

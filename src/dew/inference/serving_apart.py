@@ -36,7 +36,7 @@ from dew.inference.serving_kernel import (
 from dew.inference.serving_moves import on_mesh, row_groups
 from dew.inference.serving_rows import PagedRows, Rows
 from dew.mesh import batch_axes
-from dew.nn.coded_rows import laid_fp8_shares
+from dew.nn.coded_rows import fp8_moved_to, laid_fp8_shares
 from dew.nn.kernels.options import shapes_of
 from dew.nn.progress import Progress
 from dew.nn.sharding import FORWARD, placing, whole
@@ -75,10 +75,10 @@ class PrefillMesh:
 
     def copied(self, variables: Variables) -> Variables:
         """A copy of a server's `variables` on the mesh, each host table at the mesh's multiple of its rows
-        (`on_mesh`), an FP8 release's matrix laid for the server's devices moved as it lies, kept so where the
-        mesh's devices split it alike and laid once for them where they split it otherwise
-        (`laid_fp8_shares`), where each prefill laid it anew (row 21778)."""
-        return laid_fp8_shares(on_mesh(variables, self.mesh, self.tables))
+        (`on_mesh`), an FP8 release's matrix laid for the server's devices moved as it lies where the mesh's
+        devices split it alike, and where they split it otherwise moved whole and laid once for them
+        (`fp8_moved_to`, `laid_fp8_shares`), where each prefill laid it anew (rows 21778, 21821)."""
+        return laid_fp8_shares(on_mesh(fp8_moved_to(variables, self.mesh), self.mesh, self.tables))
 
     def lending(self, model: nn.Module, weights: Variables, rows: Rows, slots: int, count: int
                 ) -> tuple[int, int | None, tuple | None]:

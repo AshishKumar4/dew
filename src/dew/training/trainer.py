@@ -1564,9 +1564,10 @@ class Trainer(Generic[Loss, Effects]):
         if checkpoints is not None and self._continued(run, checkpoints) is not None:
             saved = durable = current
             # A step resumed from the local tier alone is not yet the persistent store's: its end saves it
-            # there (a state handed to the run is saved by no such rule).
-            if run.resumed is not None and not agreed_same("persisted checkpoint",
-                                                           lambda: saved in checkpoints.committed()):
+            # there (a state handed to the run is saved by no such rule), one chosen apart unlisted (21811),
+            # whose save there the store, listing again, may hold already (`Checkpoints.save`; 21840).
+            if run.resumed is not None and (checkpoints.apart(saved) or not agreed_same(
+                    "persisted checkpoint", lambda: saved in checkpoints.committed())):
                 durable = None
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
         first = Interval.resumed(run.stop_control, last_saved=durable, resumable=saved,
@@ -2370,7 +2371,7 @@ class Trainer(Generic[Loss, Effects]):
         before step 0, not at the first checkpoint (train 972's and 978's reviews). `previewed` is the pool's
         preview (`fit`'s ask where rank 0's tracker takes it), so each refusal is every rank's."""
         if self.checkpoints is not None:
-            from dew.inference.tasks import declared_tokenizer
+            from dew.interop.saved_sources import declared_tokenizer
 
             declared_tokenizer(self._artifact(), self.objective.run_tokenizer())
             given = {"a rollout (rollout=)": _rollout_admitted(self.rollout),

@@ -208,20 +208,27 @@ def _owners(path: Path, candidates: tuple[str, ...]) -> tuple[str, ...]:
 
 @functools.cache
 def dependencies() -> frozenset[str]:
-    """The packages Dew's metadata declares it runs on, and each one's own, by their normalized names."""
+    """The packages Dew's metadata declares it runs on, its extras' among them (Qwix for `dew.quantization`,
+    which no required package brings once tokamax left), and each one's own, by their normalized names: a
+    library Dew declares is stated by its release, never walked as an installed plugin's code."""
     import importlib.metadata
+    import itertools
     import tomllib
 
     from packaging.requirements import Requirement
 
     try:
         declared = importlib.metadata.requires("dewml") or []
+        offered = frozenset(importlib.metadata.metadata("dewml").get_all("Provides-Extra") or ())
     except importlib.metadata.PackageNotFoundError:
         project = Path(__file__).resolve().parents[2] / "pyproject.toml"
         if not project.is_file():
             raise Unestablished("Dew's dependencies, which neither its metadata nor a source tree's "
                                 "pyproject.toml declares") from None
-        declared = list(tomllib.loads(project.read_text())["project"].get("dependencies", []))
+        table = tomllib.loads(project.read_text())["project"]
+        declared = [*table.get("dependencies", []),
+                    *itertools.chain.from_iterable(table.get("optional-dependencies", {}).values())]
+        offered = frozenset()
 
     def applicable(texts: list[str], extras: frozenset[str]) -> list[Requirement]:
         held = [Requirement(text) for text in texts]
@@ -229,7 +236,7 @@ def dependencies() -> frozenset[str]:
                 or any(requirement.marker.evaluate({"extra": extra}) for extra in extras or {""})]
 
     pending = [(requirement, frozenset(requirement.extras))
-               for requirement in applicable(declared, frozenset())]
+               for requirement in applicable(declared, offered)]
     found: set[str] = set()
     seen: set[tuple[str, frozenset[str]]] = set()
     while pending:
@@ -370,10 +377,14 @@ def _frame_module(file: str) -> str:
     return relative.replace(os.sep, ".").removesuffix(".__init__")
 
 
+def library_module(name: str | None) -> bool:
+    """Whether `name` is a library module whose definitions `_stated` states by name rather than walking."""
+    return name not in (None, "__main__") and not _walked(name)
+
+
 def library_function(function: types.FunctionType) -> bool:
     """Whether `function` was defined in a library module rather than user code."""
-    module = function.__globals__.get("__name__")
-    return module not in (None, "__main__") and not _walked(module)
+    return library_module(function.__globals__.get("__name__"))
 
 
 def _lexical_class(function: types.FunctionType) -> type | None:
@@ -699,27 +710,39 @@ def _pytreedef_synthetic(tree, at: str, entry: _Entry) -> _rime.StatedNode:
 
 
 def _bound_in_module(source: types.ModuleType, parts: tuple[str, ...],
-                     function: types.FunctionType) -> bool:
-    """Whether `source` still binds `function` at `parts` (`qualname.split('.')`)."""
+                     target: types.FunctionType | type) -> bool:
+    """Whether `source` still binds `target` at `parts` (`qualname.split('.')`)."""
     if len(parts) == 1:
-        return source.__dict__.get(parts[0]) is function
+        return source.__dict__.get(parts[0]) is target
     held: object = source
     for part in parts:
         held = getattr(held, part, None)
-    return held is function
+    return held is target
 
 
-def live_function_module(function: types.FunctionType) -> types.ModuleType | None:
-    """Return the live defining module in `sys.modules` if `function` is still bound at its module qualname
-    (non-local, non-`__main__`), else None so reloaded or rebound functions never reuse stale cached keys."""
-    module, qualname = function.__module__, function.__qualname__
-    if (not isinstance(module, str) or not isinstance(qualname, str)
-            or module == "__main__" or "<locals>" in qualname):
+def live_function_module(target: types.FunctionType | type | types.ModuleType, *,
+                         allow_local: bool = False) -> types.ModuleType | None:
+    """Return the live defining module in `sys.modules` if `target` (function, class, or module) is still
+    bound at its module qualname (non-local, non-`__main__`), or—for a local or `@functools.wraps` function
+    with `allow_local=True`—if its globals dict is still its live defining module's dict."""
+    if isinstance(target, types.ModuleType):
+        return target if sys.modules.get(target.__name__) is target else None
+    module, qualname = target.__module__, target.__qualname__
+    if not isinstance(module, str) or not isinstance(qualname, str) or module == "__main__":
+        return None
+    if allow_local and isinstance(target, types.FunctionType):
+        def_mod = target.__globals__.get("__name__")
+        if isinstance(def_mod, str) and def_mod != "__main__":
+            source = sys.modules.get(def_mod)
+            if source is not None and target.__globals__ is source.__dict__:
+                return source
+        return None
+    if "<locals>" in qualname:
         return None
     source = sys.modules.get(module)
-    if source is None or not _bound_in_module(source, tuple(qualname.split(".")), function):
+    if source is None:
         return None
-    return source
+    return source if _bound_in_module(source, tuple(qualname.split(".")), target) else None
 
 
 @jax_util.weakref_lru_cache(maxsize=4096, trace_context_in_key=False)

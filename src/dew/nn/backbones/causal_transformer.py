@@ -85,6 +85,7 @@ from ..pass_rules import PassRule, read_modules, relaying, residual_reads, taps_
 from ..precision import at_least_fp32, float32_dot_general, l2norm
 from ..progress import Progress
 from ..protocols import (
+    COPIES,
     EXITS,
     ExitPasses,
     IndexedMixer,
@@ -1892,7 +1893,7 @@ class CausalTransformer(LinearProducts):
         streams = x.streams if isinstance(x, Carried) else x
         assert self.scope is not None, "a bound decoder's stack"
         opened = self.scope.mutable
-        held = self.layer_shapes((first,))[0]
+        held = {name: tree for name, tree in self.layer_shapes((first,))[0].items() if name != COPIES}
         kv_in = (layer_store(kv_store, self.specs[first], first) if kv_store is not None
                  else ({} if self.opens_store else None))
         per_layer_slice = None if per_layer_input is None else per_layer_input.layer(first)

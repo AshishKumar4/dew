@@ -690,7 +690,10 @@ class Dense(_LinearEnvelope, nn.Dense):
                 return None
             matrix = fetched(matrix)
             if form is not None:
-                if not isinstance(matrix, Fp8Bank):
+                from .coded_rows import codes_take
+
+                # Rows whose blocks are no steps of the codes multiply its values, as its whole call does.
+                if not isinstance(matrix, Fp8Bank) or not codes_take(form, depth):
                     return None
                 kept = None if bias is None else columns_of(bias, spans, -1)
                 return self._over_codes(self._coded, inputs, matrix.columns(spans), form, kept)
@@ -799,10 +802,13 @@ class Dense(_LinearEnvelope, nn.Dense):
         if INPUT_ROWS.value is not None and isinstance(kernel, Fp8Bank):
             # A release's codes own the layer's product whichever arithmetic forms its sums, a rule or the
             # run's recipe over it refused first (row 21635): a launch over the codes where the layer's
-            # product states no sums of its own (`plainly_summed`); else the codes decoded in its dtype for
-            # that product, a product of FP8 rows taking a matrix (`coded_rows.rows_dot_general`), which may
-            # make anything of its sums, run as the codes' owner's.
-            if plainly_summed(self.dot_general):
+            # product states no sums of its own (`plainly_summed`) and the rows' blocks are the codes' steps
+            # (`coded_rows.codes_take`); else the codes decoded in its dtype for that product, a product of
+            # FP8 rows taking a matrix (`coded_rows.rows_dot_general`), which may make anything of its sums,
+            # run as the codes' owner's.
+            from .coded_rows import codes_take
+
+            if plainly_summed(self.dot_general) and codes_take(INPUT_ROWS.value, width):
                 return self._over_codes(self._coded, inputs, kernel, INPUT_ROWS.value, fetched(bias))
             return self._over_codes(functools.partial(self._over_values, Dense._multiplied), inputs, kernel,
                                     bias, self.dtype or jnp.bfloat16)
