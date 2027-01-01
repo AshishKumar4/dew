@@ -4,12 +4,15 @@ alone, measured once as Grain's spawned workers run, which automatic loading siz
 (`first_worker_bytes`), which sizes the read past it."""
 
 import base64
+import dataclasses
 import functools
 import logging
 import math
 import pickle
 import subprocess
+import sys
 import time
+import types
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
@@ -18,7 +21,9 @@ import grain.python as pygrain
 import numpy as np
 
 if TYPE_CHECKING:
-    from dew.data.dataset import Loading
+    from dew.data.dataset import DataPartition
+    from dew.data.lowering import _Build
+    from dew.data.pipeline import Pipeline
     from dew.data.storage import Mirrored
 
 _log = logging.getLogger(__name__)
@@ -103,19 +108,77 @@ class _Counted:
         self.written += memoryview(part).nbytes
 
 
-def fitted(loading: "Loading", records: pygrain.IterDataset) -> "tuple[Loading, dict[str, float]]":
-    """`loading`'s automatic workers kept to as many as its memory holds of `records`' first, measured once it
-    has read, and what its mirrors did in that read (`first_worker_bytes`). None starts where the memory holds
-    no worker with the read it is sent: Grain pickles `records` to it whole, a corpus in memory among them,
-    and it keeps those bytes beside what it unpickles from them (row 19943)."""
-    assert loading.sized is not None, "automatic workers are sized before one starts"
-    sent = _Counted()
+_ATOMS = frozenset({bool, bytes, complex, float, int, str, type(None)})
+_CACHED = frozenset(range(-5, 257))
+"""The integers CPython makes once, which every list that holds one shares."""
+_NAMED = (type, types.BuiltinFunctionType, types.FunctionType, types.ModuleType, np.dtype)
+"""What a pickle names, and the process that reads it holds already."""
+_ROUNDED = 8
+"""What an allocation rounded up to sixteen bytes takes past its object's own size, on average."""
+
+
+class _Unpickled(cloudpickle.Pickler):
+    """Counts the bytes a read `holds` in a process that unpickles it, by the objects its pickle visits
+    (Python's and arrays' data, no more of an extension's own than it pickles): a list of token ids takes
+    thirteen times the bytes it is sent in."""
+
+    def __init__(self) -> None:
+        super().__init__(_Counted())
+        self.holds = 0
+        self._flat: dict[int, object] = {}
+
+    def persistent_id(self, pickled) -> int | None:
+        """None, which pickles `pickled`; an id where it holds atoms alone, sized here in one pass over
+        them: a call for each of a corpus's tokens would cost many times its pickling."""
+        boxed = isinstance(pickled, (list, tuple, set, frozenset))
+        if boxed and (kinds := {*map(type, pickled)}) <= _ATOMS:
+            if id(pickled) not in self._flat:
+                self._flat[id(pickled)] = pickled  # Held, so no other object takes its id.
+                self.holds += sum(map(sys.getsizeof, pickled), sys.getsizeof(pickled))
+                self.holds += _ROUNDED * len(pickled)
+                if kinds == {int}:
+                    self.holds -= (sys.getsizeof(1) + _ROUNDED) * sum(map(_CACHED.__contains__, pickled))
+            return 0
+        if isinstance(pickled, pickle.PickleBuffer):
+            self.holds += memoryview(pickled).nbytes  # An array's own data, or an Arrow table's.
+        elif boxed or isinstance(pickled, dict) or type(pickled) in _ATOMS:
+            self.holds += sys.getsizeof(pickled) + _ROUNDED
+        elif not isinstance(pickled, _NAMED):
+            self.holds += object.__sizeof__(pickled) + 2 * _ROUNDED
+        return None
+
+
+def _sent_bytes(records: pygrain.IterDataset) -> int:
+    """The bytes a worker holds of `records` before it reads one: Grain pickles them to it whole, a corpus in
+    memory among them, and it keeps the pickle beside what it unpickles from it (row 19943)."""
+    sent, unpickled = _Counted(), _Unpickled()
     cloudpickle.dump(records, sent)
-    admitted = loading.fitted(loading.sized.worker_bytes + 2 * sent.written)
-    if not admitted.worker_count:
-        return admitted, {}
-    held, mirrored = first_worker_bytes(records)
-    return loading.fitted(held), mirrored
+    unpickled.dump(records)
+    return sent.written + unpickled.holds
+
+
+def kept_workers(build: "_Build", pipeline: "Pipeline", partition: "DataPartition"
+                 ) -> "tuple[_Build, dict[str, float]]":
+    """`build` with the automatic workers a reader of `partition` opens, its pool's alike: as many as keep up
+    with its run's step (`Loading.kept_up`) and as the memory holds (`Loading.fitted`) of its first, measured
+    once it has read where nothing stated a worker's bytes, none where the memory holds not even the read
+    that one is sent; and what the measured one's mirrors did. Workers the chain writes are as it writes
+    them."""
+    if pipeline.writes_workers:
+        return build, {}
+    loading, mirrored = build.loading.kept_up(partition.step), {}
+    if loading.worker_count and loading.sized is not None and not loading.sized.stated:
+        with build.serially(pipeline, partition) as records:
+            admitted = loading.fitted(loading.sized.worker_bytes + _sent_bytes(records))
+            if admitted.worker_count:
+                held, mirrored = first_worker_bytes(records)
+                loading = loading.fitted(held)
+            else:
+                loading = admitted
+    if loading is build.loading:
+        return build, mirrored
+    pool = None if build.pool is None else dataclasses.replace(build.pool, count=loading.worker_count)
+    return dataclasses.replace(build, loading=loading, pool=pool), mirrored
 
 
 def first_worker_bytes(records: pygrain.IterDataset) -> tuple[int, dict[str, float]]:

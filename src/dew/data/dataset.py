@@ -548,8 +548,8 @@ class Loading:
         take no Python to speak of, or one whose length nothing states (None), which no measure shows they
         pay for, reads in the process, as does one the least a worker holds fits none of; no sizing runs the
         main module again (`worker_start` imports alone). The reader that owns the read's workers starts its
-        first, a real one, as it opens, where the memory holds what it is sent (`dew.data.workers.fitted`),
-        and keeps the rest to its bytes once it has read (`fitted`).
+        first, a real one, as it opens, where the memory holds what it is sent, and keeps the rest to its
+        bytes once it has read (`dew.data.workers.kept_workers`).
 
         Each worker holds as many batches ahead (`worker_buffer`, where none is asked) as its slowest
         sampled batch takes mean ones to make (`_ahead`), within the memory its share of the budget

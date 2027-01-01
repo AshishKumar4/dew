@@ -190,6 +190,7 @@ from dew.data.sources.base import (
 from dew.data.staging import PhaseStaging, phase_stages, stages_from
 from dew.data.steps.generic import Coordinated
 from dew.data.storage import Mirrored
+from dew.data.workers import kept_workers
 
 _DEFAULT_LOADING = Loading()
 _TRAINING_LOADING = Loading(workers="auto")
@@ -1828,18 +1829,9 @@ def _training_reader(
     statistics: _Statistics,
 ) -> Iterator[Batch]:
     named = _training_plan(partition, pipeline=pipeline, build=build, plan=plan, host=host)
-    # Its automatic workers, none it writes, kept to its run's step (`TrainingRead.kept`), its pool's alike,
-    # and to the memory its first real worker's bytes leave them, the reader that owns them measuring it
-    # (`Loading.fitted`), where nothing stated a worker's bytes.
-    kept = build.loading.kept_up(partition.step)
-    if (kept.worker_count and kept.sized is not None and not kept.sized.stated
-            and not pipeline.writes_workers):
-        kept, mirrored = build.fitted(pipeline, partition, kept)
-        # Its reads a loading worker's, as the run counts each of its workers' (row 4339).
-        statistics.probed(mirrored)
-    if kept is not build.loading and not pipeline.writes_workers:
-        pool = None if build.pool is None else dataclasses.replace(build.pool, count=kept.worker_count)
-        build = dataclasses.replace(build, loading=kept, pool=pool)
+    build, mirrored = kept_workers(build, pipeline, partition)
+    # The measured worker's reads are a loading worker's, as the run counts each of its workers' (row 4339).
+    statistics.probed(mirrored)
     opened: Iterator[Batch]
     if build.global_order:
         opened = GlobalStream(
@@ -1943,13 +1935,18 @@ class _Held:
     pipeline: Pipeline
     build: _Build
     host: tuple[HostStep, ...]
+    kept: dict[DataPartition, _Build] = dataclasses.field(default_factory=dict, repr=False)
+    """The build each share's passes open by, its workers measured at its first (`kept_workers`)."""
 
     def __call__(self, partition: DataPartition) -> Iterator[Batch]:
         _one_shape(self.host, partition)
-        build = self.build
         opened: Iterator[Batch]
-        if not build.global_order:
-            build = dataclasses.replace(build, loading=dataclasses.replace(build.loading, workers=0))
+        if (build := self.kept.get(partition)) is None:
+            build = self.build
+            if not build.global_order:
+                build = dataclasses.replace(build, loading=dataclasses.replace(build.loading, workers=0))
+            build, _ = kept_workers(build, self.pipeline, partition)
+            self.kept[partition] = build
         # A token budget is fixed-length rows by now (`_budgeted`).
         if build.read == "streamed":
             opened = _CanonicalPass(functools.partial(build.batches, self.pipeline, fill=False), partition,
