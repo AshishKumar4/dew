@@ -15,7 +15,7 @@ from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.mesh import TENSOR_AXIS
-from dew.nn.dense import Dense, _promoted
+from dew.nn.dense import Dense, _promoted_read
 from dew.nn.dropout import Dropout
 from dew.nn.residuals import Residual, chain_names, gate_up_apart
 
@@ -383,16 +383,20 @@ class GatedMLP(nn.Module):
                 or any(rows.dtype != dtype for rows, _, _ in inputs)
                 or jnp.dtype(down_proj.dtype or jnp.result_type(dtype, down_matrix.dtype)) != dtype):
             return None
-        promoted = [_promoted(layer, x, kernel, None)
+        # Each matrix its master where the chain's quantizations round it as they read it (`rounded_to`),
+        # as an expert MLP's chain reads its banks (`moe._recipe_chain`), else as the layer promotes it.
+        promoted = [_promoted_read(layer, x, kernel, None)
                     for layer, kernel in zip(first, before, strict=True)]
         rows = promoted[-1][0]
-        down = _promoted(down_proj, rows, down_matrix, None)[1]
-        gate = promoted[0][1] if len(before) == 2 else None
+        promoted.append(_promoted_read(down_proj, rows, down_matrix, None))
+        *firsts, down = (kernel if master is None else master for _, kernel, _, master in promoted)
+        rounding = {"rounded_to": dtype} if any(read[3] is not None for read in promoted) else {}
+        gate = firsts[0] if len(before) == 2 else None
         if squares:
             selected(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(form=Refusal(
                 'recipe', "the run's recipe chains the down projection's rows through its quantizing "
                 "epilogue, which stores no consumer", row=INHERENT)))
-        out = plan(rows, promoted[-1][1], down, activation, out_dtype=dtype, gate=gate)
+        out = plan(rows, firsts[-1], down, activation, out_dtype=dtype, gate=gate, **rounding)
         return checkpoint_name(out, Residual.DOWN_PROJ)
 
     def _down(self, hidden, train: bool, *, gated: bool = True, squares: RmsRead | None = None):

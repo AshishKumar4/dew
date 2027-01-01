@@ -1,8 +1,8 @@
-"""A layer's projections through the GEMM template (`dot_general`, as flax's `Dense` takes a product): its
+"""A layer's projections through Rime's GEMM launches (`dot_general`, as flax's `Dense` takes a product): its
 matrix product in the run's low-precision recipe where its role takes it (`recipe_projection`: the blockwise
 FP8, MXFP8 and NVFP4 recipes, each quantizing its operands and differentiated by its own products, a surrogate
-of the quantized product's derivative), else through the template's dense product (`gemm.gemm`) where a
-launch takes any of its products, else XLA's own program."""
+of the quantized product's derivative), else through the dense GEMM (`gemm.gemm`) where a Rime launch
+takes any of its products, else XLA's own program."""
 
 import collections
 import contextlib
@@ -1246,10 +1246,10 @@ def _codes_held(x) -> bool:
 def _offered_codes(retained: Callable[[], tuple | None], *operands) -> tuple:
     """`operands`, an MX product's rows and matrices, each offered the codes its backward reads of it where
     its rung kept them (`residuals.offer`), as its forward's own retention plan holds them (`retained`: the
-    codes it holds of each operand, in order, or none, traced abstractly under a rung keeping them,
-    `jax.eval_shape`, so no operation of it joins the step traced around it): each operand's codes' bytes,
-    an operand coded already or one the plan holds none of offered none (rows 19356, 19385)."""
-    with RETAINED(new_value=(*RETAINED.value, Residual.MX_CODES)):
+    codes it holds of each operand, in order, or none, a shape-only probe under a rung keeping them whose
+    routes and launches are its own, `generation.probing`): each operand's codes' bytes, an operand coded
+    already or one the plan holds none of offered none (rows 19356, 19385, 19666)."""
+    with RETAINED(new_value=(*RETAINED.value, Residual.MX_CODES)), generation.probing():
         held = jax.eval_shape(retained)
     if held is None:
         return operands
@@ -1896,13 +1896,13 @@ _recipe_chain = bind(
 def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], jax.Array] | None = None):
     """`xla`, a layer's product (a `jax.lax.dot_general`, as flax's `Dense` takes one), in the run's
     low-precision recipe where its role takes the matrix product (`recipe_projection`), else through the
-    template's dense product (`gemm` of one group) where the call is a matrix product (`lhs`'s last axis
+    dense GEMM (`gemm` of one group) where the call is a matrix product (`lhs`'s last axis
     against a matrix's first, no batch axes, both of one dtype), or its grouped product where it batches
     (each batch member a group, `grouped_rows`), and a launch takes any of its products: the forward, the
     input gradient or the kernel gradient (`launched`). A call no launch takes is `xla`'s own
     program, differentiated by JAX, each of its products' routes reported with the reason no launch takes
     it (a declared cell's old route, a mesh axis splitting the operands, a CPU), so a layer runs as it ran
-    before wherever the template declares XLA faster; every other product is `xla`'s. On a mesh whose
+    before wherever its selector takes XLA's; every other product is `xla`'s. On a mesh whose
     automatic axes split the rows alone, where a launch takes a device's rows' product, each device's rows
     are its own call (`mapped_shards`), its matrix, the parameter at its variables `path`, placed by the
     traced program's layout: a kernel launch per device on its own rows (testing.md; rows 1306 and 1923).
@@ -1919,7 +1919,7 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
     Only a matrix product takes it. The bias already has those columns, and the recipe is asked once
     for that selection (`dew.nn.dense.column_product`)."""
     def product(lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None, bias=None,
-                tensor_scale=None, widened=None, **kwargs):
+                tensor_scale=None, widened=None, master=None, **kwargs):
         given = (lhs, rhs)
 
         def added(out):
@@ -1940,7 +1940,7 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
 
         def recipe(matrix, **whole):
             # The run's low-precision recipe takes the product where the projection's role takes it; kept
-            # columns at the whole matrix's scales (`kept_columns`).
+            # columns at the whole matrix's scales (`kept_columns`), a layer's `master` at `rhs`'s dtype.
             return None if kwargs else recipe_general(lhs, matrix, dimension_numbers, out_dtype,
                                                       tensor_scale=tensor_scale, **whole)
 
@@ -1959,7 +1959,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
                 raise ValueError("a product rounded once with its bias is given one")
             return summed(widened, bias)
         # Kept columns are asked once, of the matrix they keep (below, inside the map where one maps it).
-        if columns is None and (taken := recipe(rhs)) is not None:
+        read = {} if master is None else {"rounded_to": rhs.dtype}
+        if columns is None and (taken := recipe(rhs if master is None else master, **read)) is not None:
             return added(taken)
         if (plain and (path is not None or not jax.sharding.get_abstract_mesh().auto_axes)
                 and (shards := mapped_shards(lhs, (rhs,), (path,), out_dtype, precision)) is not None):
@@ -2015,7 +2016,7 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
 
 
 def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Array | None:
-    """`lhs @ rhs` and `bias` as one template launch where the launch takes the bias in its epilogue
+    """`lhs @ rhs` and `bias` as one Rime launch where the launch takes the bias in its epilogue
     (`bias_hook`): its kernel placed as its layout holds it (`held_whole` at `path`), the recipe it is not
     reported (`declined_recipe`), in the arithmetic the layer's contract states: a bias of the output's dtype
     after the product's rounding, its derivatives the launch's; a bias the caller rounds once with the
@@ -2040,7 +2041,7 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
 
 
 def _launched(lhs, rhs, **options) -> jax.Array:
-    """`lhs @ rhs` through the template's dense product (`gemm`'s `options`: an accepted bias epilogue), its
+    """`lhs @ rhs` through the dense GEMM (`gemm`'s `options`: an accepted bias epilogue), its
     rows `lhs`'s leading axes."""
     out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, **options)
     return out.reshape(*lhs.shape[:-1], rhs.shape[1])
@@ -2249,8 +2250,8 @@ def _bias_added(acc: jax.Array, bias: jax.Array) -> jax.Array:
     spread over the rows at the accumulator's width, so JAX's derivative of the epilogue sums the bias's
     gradient over the rows at fp32 or wider, the sum rounded once to the output's dtype by the epilogue's
     store. Elementwise past that one spread of a column's value, so a launch runs it on its tile alone
-    (`templates.gemm.locality`): `precision.biased_value`'s spread, a CPU branch of products by ones
-    (`precision.spread`), is no tile's."""
+    (Rime's element program of it, `dew._rime.hooks`): `precision.biased_value`'s spread, a CPU branch of
+    products by ones (`precision.spread`), is no tile's."""
     return acc + bias.astype(acc.dtype)
 
 
@@ -2284,7 +2285,7 @@ def _column_hook(bias: jax.Array, out_dtype, *, rounded_once: bool) -> Hook | No
 
 
 def bias_epilogue(bias: jax.Array, width: int, out_dtype, *, rounded_once: bool = False) -> Hook | None:
-    """The template's epilogue adding `bias` to a dense product of `width` columns in `out_dtype`: the
+    """The launch's epilogue adding `bias` to a dense product of `width` columns in `out_dtype`: the
     contract's arithmetic exactly (`_ROUNDED_THEN_BIASED`; `_bias_added` where the caller rounds the bias
     once with the product, `rounded_once`), the bias one value a column (`[width]`, or a DenseGeneral's
     `[1, ..., width]`) as a rank-equal `[1, N]` side over the columns (`(None, 'columns')`, folded to
@@ -2346,8 +2347,8 @@ def declined_recipe(depth: int, width: int) -> None:
 
 
 def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype, *,
-                   tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None
-                   ) -> jax.Array | None:
+                   tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None,
+                   rounded_to: DTypeLike | None = None) -> jax.Array | None:
     """A layer's product (`jax.lax.dot_general`'s `dimension_numbers`) in the run's low-precision recipe
     (`recipe_projection`), as matrices (`grouped_rows`): a dense projection's free rows against its kernel's
     contracted axes, a batched one's (a grouped output projection's, DeepSeek V4's `o_a_proj`) each batch
@@ -2356,7 +2357,7 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
     out as matrices: an operand an explicit mesh axis splits takes no reshape that does not state where its
     rows lie. `tensor_scale`, the rows' tensor scale under the run's delayed scaling, an operand of the
     product as `recipe_projection` takes it (a traced value: a scale held in no trace's key would serve a
-    later scale's call the first one's program). `weight_scale`, `recipe_projection`'s (`kept_columns`)."""
+    later scale's call the first one's program). `weight_scale` and `rounded_to`, `recipe_projection`'s."""
     # An empty product is its layer's plain dot, whatever the recipe: no quantizer takes zero work, and no
     # empty operand lays out as matrices (row 13328).
     if lhs.size == 0 or rhs.size == 0:
@@ -2377,23 +2378,23 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
 
         def local(lhs, rhs, tensor_scale, weight_scale):
             return _recipe_general(lhs, rhs, dimension_numbers, recipe, out_dtype, tensor_scale,
-                                   weight_scale, split, allow_map=False)
+                                   weight_scale, split, rounded_to, allow_map=False)
 
         return on_shards(local, spec, (lhs, rhs, tensor_scale, weight_scale), whole=(1, 2, 3))
     return _recipe_general(lhs, rhs, dimension_numbers, recipe, out_dtype, tensor_scale, weight_scale,
-                           stated_row_axes(), allow_map=True)
+                           stated_row_axes(), rounded_to, allow_map=True)
 
 
-def _recipe_general(lhs, rhs, dimension_numbers, recipe, out_dtype, tensor_scale, weight_scale, split, *,
-                    allow_map: bool) -> jax.Array:
+def _recipe_general(lhs, rhs, dimension_numbers, recipe, out_dtype, tensor_scale, weight_scale, split,
+                    rounded_to, *, allow_map: bool) -> jax.Array:
     """`recipe_general`'s already-normalized product laid out as matrices (`grouped_rows`), each device's
     share's where its map splits the rows over `split` (`_recipe_projection_normalized`)."""
     rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
     batched = bool(dimension_numbers[1][0])
     sizes = jnp.full((matrices.shape[0],), count, jnp.int32) if batched else None
     out = _recipe_projection_normalized(rows, matrices, sizes, recipe, out_dtype=out_dtype,
-                                        tensor_scale=tensor_scale, weight_scale=weight_scale, split=split,
-                                        allow_map=allow_map)
+                                        tensor_scale=tensor_scale, weight_scale=weight_scale,
+                                        rounded_to=rounded_to, split=split, allow_map=allow_map)
     return out.reshape(shape)
 
 

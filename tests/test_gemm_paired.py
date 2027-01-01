@@ -14,46 +14,83 @@ from test_gemm_template import SEEDS, _rounded_through
 from dew.nn.kernels import gemm, generation, xla_products
 from dew.nn.kernels.hooks import Hook
 
+PAIRED_ROWS, PAIRED_DEPTH, PAIRED_WIDTH = 136, 128, 256
+PAIRED_SIZES = (70, 66)
+"""A paired product's rows, depth and width, over two groups of rows."""
+
+
+def _paired_draw(seed):
+    """A draw of fp32 rows, the pair's two groups' matrices and the cotangent."""
+    rng = np.random.default_rng(seed)
+    return (jnp.asarray(rng.normal(size=(PAIRED_ROWS, PAIRED_DEPTH)), jnp.float32),
+            *(jnp.asarray(rng.normal(size=(2, PAIRED_DEPTH, PAIRED_WIDTH)) / 8, jnp.float32)
+              for _ in range(2)),
+            jnp.asarray(rng.normal(size=(PAIRED_ROWS, PAIRED_WIDTH)), jnp.float32))
+
+
+def _paired_plain(x, gate, up, dtype=jnp.bfloat16):
+    """The pair's composed program: each product's XLA program in `dtype`, then the epilogue."""
+    sizes = jnp.asarray(PAIRED_SIZES, jnp.int32)
+    g, u = (xla_products.portable_projection(x, matrix, sizes, dtype, "default",
+                                               out_dtype=jnp.promote_types(dtype, jnp.float32))
+            for matrix in (gate, up))
+    return g * u
+
+
+def _paired_truth(x, gate, up):
+    """The law's operands rounded to the compute dtype, everything after them exact."""
+    return _paired_plain(*(_rounded_through(array, jnp.bfloat16) for array in (x, gate, up)),
+                         dtype=jnp.float64)
+
 
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90"))
 def test_a_paired_products_epilogue_reads_its_fp32_accumulators_in_every_mode(generation_name):
     """`gemm.gemm`'s paired epilogue, whole on warpgroup MMA or apart on mma.sync: derivatives of one
     function, the composed program's (check 1)."""
-    rows, depth, width = 136, 128, 256
-    sizes = jnp.asarray([70, 66], jnp.int32)
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.normal(size=(rows, depth)), jnp.float32),
-                *(jnp.asarray(rng.normal(size=(2, depth, width)) / 8, jnp.float32) for _ in range(2)),
-                jnp.asarray(rng.normal(size=(rows, width)), jnp.float32))
+    sizes = jnp.asarray(PAIRED_SIZES, jnp.int32)
 
     def dew(x, gate, up):
         return gemm.gemm(x, gate, sizes, paired=up, epilogue=Hook(lambda g, u: g * u), compute=jnp.bfloat16,
                              out_dtype=jnp.float32, precision="default", interpret_on_cpu=True)
 
-    def plain(x, gate, up, dtype=jnp.bfloat16):
-        g, u = (xla_products.portable_projection(x, matrix, sizes, dtype, "default",
-                                                   out_dtype=jnp.promote_types(dtype, jnp.float32))
-                for matrix in (gate, up))
-        return g * u
-
     def tangent(f):
         """`f`'s forward-mode tangent along the drawn direction (the cotangent's draw, the rows')."""
         return lambda x, gate, up, direction: jax.jvp(f, (x, gate, up),
-                                                      (direction[:, :depth], gate, up))[1]
-
-    def truth(x, gate, up):
-        # The law's operands rounded to the compute dtype, everything after them exact.
-        return plain(*(_rounded_through(array, jnp.bfloat16) for array in (x, gate, up)), dtype=jnp.float64)
+                                                      (direction[:, :PAIRED_DEPTH], gate, up))[1]
 
     with generation.assumed(generation_name):
-        assert_as_exact(with_gradients(dew), jax.jit(with_gradients(plain)), draw,
+        assert_as_exact(with_gradients(dew), jax.jit(with_gradients(_paired_plain)), _paired_draw,
                         f"paired epilogue's gradients ({generation_name})", seeds=SEEDS,
-                        truth_fn=with_gradients(truth))
-        assert_as_exact(tangent(dew), jax.jit(tangent(plain)), draw,
+                        truth_fn=with_gradients(_paired_truth))
+        assert_as_exact(tangent(dew), jax.jit(tangent(_paired_plain)), _paired_draw,
                         f"paired epilogue's tangent ({generation_name})", seeds=SEEDS,
-                        truth_fn=tangent(truth))
+                        truth_fn=tangent(_paired_truth))
+
+
+def test_a_paired_product_named_apart_runs_each_product_and_its_derivatives_on_their_own_launches():
+    """A paired product with its epilogue (a gated MLP's gate and up) in a run naming the grouped products
+    apart (`grouped_matmul="apart"`): the pair's products each run apart, each of them and each product of
+    their derivatives a call of one product that hands the name on to the launch taking it (row 21608: each
+    refused the name, "the call is one product"), its value and gradients on par with the composed
+    program's (check 1)."""
+    sizes = jnp.asarray(PAIRED_SIZES, jnp.int32)
+
+    def paired(x, gate, up):
+        return gemm.gemm(x, gate, sizes, paired=up, epilogue=Hook(lambda g, u: g * u), compute=jnp.bfloat16,
+                         out_dtype=jnp.float32, precision="default")
+
+    def apart(*drawn):
+        with generation.chosen(grouped_matmul="apart"):
+            return with_gradients(paired)(*drawn)
+
+    with generation.routes() as routes:
+        jax.make_jaxpr(apart)(*_paired_draw(0))
+    grouped = [route for route in routes if route.choice == generation.Choice.GROUPED_MATMUL]
+    assert {route.forced for route in grouped} == {"apart"}, grouped
+    # The pair apart, then each product and each of its derivative's on the launch taking one product.
+    assert {route.kernel for route in grouped} == {"apart", "xla"}, grouped
+    assert_as_exact(apart, jax.jit(with_gradients(_paired_plain)), _paired_draw,
+                    "a paired product named apart", seeds=SEEDS, truth_fn=with_gradients(_paired_truth))
 
 
 WIDTHS = (512, 128, 128)

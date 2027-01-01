@@ -427,3 +427,49 @@ def test_experts_gated_by_situ_run_fused_as_their_products_apart(generation_name
     assert_as_exact(named({"gated_mlp": "fused", "grouped_matmul": "rime"}),
                     jax.jit(named({"gated_mlp": "apart"})), draw, "fused SiTU experts", seeds=SEEDS,
                     truth_fn=with_gradients(exact))
+
+
+@COMPILES_ON_CPU
+def test_a_tensor_split_expert_mlp_scaling_its_inputs_reads_each_routed_row_where_it_lies():
+    """A bf16 `ExpertMLP(scale_inputs=True)` of two routes a token on two sm103s of a tensor axis, compiled:
+    its gate and up run Rime's grouped launch over the tokens' rows gathered in place
+    (`gather_mode="gathered_rows"`), each routed slot's input scale read at its slot
+    (`routed_prologue_a`), and the compiled program gathers no routed rows `[routes, features]` of its own
+    (row 21661)."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.moe import ExpertMLP
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.telemetry import hlo
+    from dew.training import Layout, MeshSpec
+
+    tokens, routes = 32, 2
+    layer = ExpertMLP(num_experts=4, hidden_features=HIDDEN, out_features=FEATURES, scale_inputs=True,
+                      dtype=jnp.bfloat16)
+    shapes = (jax.ShapeDtypeStruct((tokens, FEATURES), jnp.bfloat16),
+              jax.ShapeDtypeStruct((tokens, routes), jnp.float32),
+              jax.ShapeDtypeStruct((tokens, routes), jnp.int32))
+    abstract = jax.eval_shape(layer.init, jax.random.key(0), *shapes)
+    axes, layout = boxed_axes(abstract), Layout(min_shard=1)
+    mesh = MeshSpec(tensor=2).build(generation.compile_only_gpus("sm103", 2, 268 << 30))
+    whole = NamedSharding(mesh, PartitionSpec())
+    with boxed(axes):
+        placed = layout.shardings(mesh, nn.unbox(abstract))
+    variables = jax.tree.map(lambda leaf, sharding: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
+                                                                          sharding=sharding),
+                             nn.unbox(abstract), placed)
+    inputs = [jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=whole) for each in shapes]
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout), boxed(axes),
+          generation.assumed("sm103")):
+        lowered = jax.jit(layer.apply).lower(variables, *inputs)
+    launches = [call.config for call in kernel_calls(lowered, unrun=True) if call.kind == "rime"
+                and call.name == "grouped_gmm"]
+    assert any('gather_mode = "gathered_rows"' in config and "prologue_a =" in config
+               and "routed_prologue_a = true" in config for config in launches), launches
+    module, = hlo.compiled_modules(lowered.compile())
+    gathered = [op.name for op in hlo.instructions(module) if op.opcode == "gather"
+                and tuple(op.proto.shape.dimensions) == (tokens * routes, FEATURES)]
+    assert not gathered, gathered

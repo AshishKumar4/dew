@@ -129,6 +129,34 @@ def test_a_rung_keeping_mx_codes_keeps_them_where_the_kernel_gradient_decodes_it
     _assert_rung_sums_alike(_pulled_step(step), shapes, retained=products)
 
 
+@pytest.mark.parametrize("form", ["projection", "chain"])
+def test_an_mx_products_derivative_reports_the_routes_of_its_forward_alone(form):
+    """An MX projection or chain in a rung keeping no codes, lowered for a B200: its derivative's forward
+    (`jax.vjp`'s) reports the routes its forward alone does. The trace sizing the codes it offers the
+    memory plan (`_offered_codes`: the codes a rung keeping them holds, a shape-only probe) reports none of
+    its own (row 19666: its quantizations' and products' routes were reported as the step's)."""
+    from dew.nn.residuals import Residual
+
+    blocks = jnp.asarray([3], jnp.int32)
+    shapes = ((384, 256), (1, 256, 512), (1, 256, 512), (1, 512, 128))
+
+    def call(rows, gate, up, down):
+        if form == "projection":
+            return projections.mxfp8_projection(rows, up, blocks, out_dtype=jnp.bfloat16)
+        return projections._chained(
+            "mxfp8", rows, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=jnp.bfloat16, gate=gate,
+            live=rows.shape[0], interpret=False, names=(Residual.GATE_PROJ, Residual.UP_PROJ),
+            group_blocks=blocks)
+
+    def reported(function: Callable) -> list:
+        with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
+              generation.routes() as routes):
+            jax.eval_shape(function, *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+        return sorted((str(route.choice), route.kernel) for route in routes)
+
+    assert reported(lambda *operands: jax.vjp(call, *operands)[0]) == reported(call)
+
+
 def _pulled_step(function: Callable) -> Callable:
     """A step of `function`: its output, then its operands' cotangents of a cotangent, its last operand."""
     def step(*operands):

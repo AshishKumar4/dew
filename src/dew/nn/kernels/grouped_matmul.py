@@ -675,10 +675,12 @@ RIME = selection.Kernel[GroupedCase]('rime', (
 planner takes the launch."""
 
 PRODUCTS_APART = selection.Kernel[GroupedCase](
-    APART.name, (_Need('single', lambda case: case.paired, "the call is one product", row=INHERENT),),
+    APART.name, (_Need('single', lambda case: case.paired, "the call is one product", row=INHERENT,
+                       kind='handoff'),),
     generic=True, portable=True)
 """A paired call's or products' in one launch: each product its own call (`APART`), the launches that take
-each its own."""
+each its own. A call of one product (each of a pair's taken apart, and their derivatives' products) hands
+the name on to the launches that take it, whatever named its products apart."""
 
 GROUPED: selection.Op[GroupedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
     PRODUCTS_APART, RIME, XLA), preferred=_preferred_grouped)

@@ -15,6 +15,7 @@ from reference_error import (
     as_given,
     assert_as_exact,
     assert_fp32_reduction_bound,
+    assert_rows_near,
     equations,
     widened,
     with_gradients,
@@ -125,6 +126,50 @@ def test_the_experts_kernel_gradient_keeps_the_master_dtype():
     np.testing.assert_array_equal(np.asarray(gradient), np.full(stack.shape, 257.0, np.float32))
 
 
+@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
+def test_a_dense_recipe_projections_kernel_gradient_keeps_the_master_dtype(recipe):
+    """A bf16 layer's fp32 masters under a recipe, each projection reading its master rounded as its
+    quantization reads it, as an expert bank's (`dense._promoted_read`): a `Dense`'s product apart and an
+    MLP's one chain (row 19365) sum their kernels' gradients over 257 rows in fp32, the masters' dtype, never
+    rounded through bf16, which holds 257 as 256 and the MLP's 128 x 257 as 32,768."""
+    numerics = RECIPE_NUMERICS[recipe]
+    rows = jnp.ones((257, WIDTH), jnp.bfloat16)
+    dense = Dense(WIDTH, use_bias=False, dtype=jnp.bfloat16)
+    mlp = GatedMLP(hidden_features=WIDTH, out_features=WIDTH, activation="gelu", dtype=jnp.bfloat16)
+
+    def gradients(layer):
+        params = jax.tree.map(jnp.ones_like, nn.unbox(layer.init(jax.random.key(0), rows)))
+
+        def summed(params):
+            return jnp.sum(layer.apply(params, rows).astype(jnp.float32))
+
+        with generation.run_precision(numerics), projection_role("mlp"):
+            products = _recipe_regions(jax.make_jaxpr(summed)(params))
+            return len(products), jax.grad(summed)(params)["params"]
+
+    products, apart = gradients(dense)
+    assert products == 1 and apart["kernel"].dtype == jnp.float32, (products, apart)
+    np.testing.assert_array_equal(np.asarray(apart["kernel"]), np.full((WIDTH, WIDTH), 257.0, np.float32))
+    # One chain of the MLP's projections, its up and down reading rows of 128 over 257 tokens.
+    chains, chained = gradients(mlp)
+    assert chains == 1, chains
+    for name in ("up_proj", "down_proj"):
+        np.testing.assert_array_equal(np.asarray(chained[name]["kernel"]),
+                                      np.full((WIDTH, WIDTH), 128.0 * 257, np.float32))
+
+
+def _recipe_regions(graph) -> list:
+    """The recipe's products a traced program runs: its surrogate spans that quantize, an 8-bit code among
+    their values, and not a master's rounding before a recipe reads it (`precision.rounded_operand`, a
+    surrogate span of its own)."""
+    def quantizes(equation) -> bool:
+        inner = equations(equation.params["call_jaxpr"])
+        return any(jnp.dtype(var.aval.dtype).itemsize == 1
+                   for each in inner for var in each.outvars if hasattr(var.aval, "dtype"))
+
+    return [eq for eq in equations(graph) if isinstance(eq.params.get("kind"), Surrogate) and quantizes(eq)]
+
+
 def laid_projection(dtype, recipe: str = "blockwise_fp8"):
     """`projections.recipe_projection` under `recipe`, each group's rows in whole 128-row blocks:
     `run(rows, matrices, sizes)`, a row past `sizes`' sum zero; block-scaled ones need concrete `sizes`."""
@@ -193,7 +238,9 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
     """`joined.side_by_side` for a `GatedMLP`'s gate and up, a 2^24 up beside unit gate weights: one recipe
     product of both, one NVFP4 tensor scale for both kernels rounded every gate code to zero;
     each one's own (`projections.joined_columns`, row 16536) leaves the one product the projections' apart,
-    and under NVFP4, whose gradients are each one's own, every gradient too, one program's."""
+    and under NVFP4, whose gradients are each one's own, every gradient too: the masters' fp32 sums, which
+    the joined product and the projections apart reduce in their own orders, within fp32's reduction of
+    them (the gate's codes each rounded to zero under one tensor scale moved them by whole units)."""
     from dew.nn.joined import side_by_side
     from dew.nn.kernels.generation import Choice
 
@@ -223,7 +270,9 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
     np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(apart, np.float32))
     np.testing.assert_array_equal(np.asarray(taken[:, 0], np.float32), 128.0)
     for apart_leaf, joined_leaf in zip(jax.tree.leaves(held), jax.tree.leaves(joined), strict=True):
-        np.testing.assert_array_equal(np.asarray(joined_leaf, np.float32), np.asarray(apart_leaf, np.float32))
+        assert_rows_near(np.asarray(joined_leaf, np.float32).reshape(-1, 128),
+                         np.asarray(apart_leaf, np.float32).reshape(-1, 128), f"{recipe} joined gradient",
+                         scaled=2.0 ** -15)
 
 
 @pytest.mark.mesh(devices=4)
@@ -599,8 +648,9 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         rows = x.reshape(-1, x.shape[-1])
 
         def projected(rows, name):
-            kernel = variables["params"][name]["kernel"].astype(x.dtype)
-            return projections.recipe_projection(rows, kernel, out_dtype=x.dtype)
+            # Each projection reads its master as the layer's dtype rounds it (`rounded_to`).
+            master = variables["params"][name]["kernel"]
+            return projections.recipe_projection(rows, master, out_dtype=x.dtype, rounded_to=x.dtype)
 
         up = projected(rows, "up_proj")
         hidden = (gated_product(activation)(projected(rows, "gate_proj"), up) if gated
@@ -614,8 +664,7 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         with recomputing((), retained=(Residual.GATED_PRODUCT,)):
             return mlp.apply(variables, x)
 
-    def regions(graph):
-        return [eq for eq in equations(graph) if isinstance(eq.params.get("kind"), Surrogate)]
+    regions = _recipe_regions
 
     if gated:
         block = mixed().counted_blocks()[0]
