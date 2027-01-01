@@ -32,7 +32,6 @@ from room_support import (
     TransportError,
     nospace,
     scheduled,
-    uncommitted,
     wrapped,
 )
 from test_multiprocess import (

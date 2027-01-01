@@ -10,7 +10,6 @@ joins before any JAX backend opens.
 
 from __future__ import annotations
 
-
 from multiprocess_worker import TINY, dump_params, token_data, token_trainer
 from process_support import serve_mode, worker_parser
 
