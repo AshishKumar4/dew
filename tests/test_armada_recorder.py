@@ -30,7 +30,7 @@ def test_a_python_child_uv_runs_over_this_environment_joins_its_files_record(ci,
     launched = ["uv", "run", "--offline", "--no-project", "--python", "{python}", "--with", str(wheel),
                 "python", "-c", "import layered, plain"]
     written(tmp_path, {
-        "plain.py": "VALUE = 1\n",
+        "plain.py": "print('plain')\n",
         "test_layered.py": "import subprocess, sys\ndef test_layered():\n"
                            f"    words = [sys.executable if word == '{{python}}' else word\n"
                            f"             for word in {launched!r}]\n"
@@ -40,8 +40,8 @@ def test_a_python_child_uv_runs_over_this_environment_joins_its_files_record(ci,
     [row] = json.loads((tmp_path / "verdict.json").read_text())["rows"]
     assert row["exitCode"] == 0, row["output"]
     assert reusable_now(ci, ["tests/test_layered.py"]) == [True]
-    # The child executed plain.py's module code: a change to it moves the file's key.
-    (tmp_path / "tests/plain.py").write_text("VALUE = 2\n")
+    # The child executed plain.py's module code: a change to what it does moves the file's key.
+    (tmp_path / "tests/plain.py").write_text("print('plain, again')\n")
     assert reusable_now(ci, ["tests/test_layered.py"]) == [False]
 
 
@@ -86,12 +86,12 @@ def test_what_runs_after_the_last_test_is_every_files_input(ci, tmp_path, monkey
     )
     modules = ("late_fixture.py", "late_finish.py", "late_atexit.py", "late_hook.py", "late_wrapper.py")
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, PASSING,
-                           dict.fromkeys(modules, "VALUE = 1\n"))
+                           dict.fromkeys(modules, "print('late')\n"))
     assert reused() == [True, True]
     for name in modules:
-        (tmp_path / "src" / name).write_text("VALUE = 2\n")
+        (tmp_path / "src" / name).write_text("print('late, again')\n")
         assert reused() == [False, False], name
-        (tmp_path / "src" / name).write_text("VALUE = 1\n")
+        (tmp_path / "src" / name).write_text("print('late')\n")
         assert reused() == [True, True], name
 
 
