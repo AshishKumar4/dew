@@ -193,8 +193,60 @@ def reread_local(args) -> dict:
             "weights": _held_digest(restored)}
 
 
+def unlisted_generation(args) -> dict:
+    """Two processes saving step 1 of a fit's state under one generation, then, through a fresh handle on the
+    run whose listing on process 1 misses the step, that step again under its generation and then step 2,
+    each as a run's save mid-run is taken (`Checkpoints.written`): reports whether each save was taken and the
+    steps committed."""
+    import dataclasses
+    import functools
+    from unittest import mock
+
+    import jax
+    import orbax.checkpoint as ocp
+
+    from dew.checkpoints import Checkpoints
+
+    state, run = _one_step(args)
+    with Checkpoints(run, keep=10) as saves:
+        saves.save(1, state, _save="generation-1")
+        saves.wait()
+    names = type(ocp.step.standard_name_format())
+    find_all = names.find_all
+
+    def listed(name_format, root):
+        found = list(find_all(name_format, root))
+        return [held for held in found if held.step != 1] if jax.process_index() == 1 else found
+
+    checkpoints, taken = Checkpoints(run, keep=10), []
+    with mock.patch.object(names, "find_all", listed):
+        for step, save in ((1, "generation-1"), (2, None)):
+            saved = dataclasses.replace(state, step=state.step + step - 1)
+            write = functools.partial(checkpoints.save, step, saved, _save=save)
+            taken.append(checkpoints.written(step, write, final=False, say=print))
+            checkpoints.wait()
+    report = {"taken": taken, "committed": checkpoints.committed()}
+    checkpoints.close()
+    return report
+
+
+def _one_step(args):
+    """A fit's state after one step, and the run's directory beside `args.out`."""
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=1)
+    return state, str(args.out.parent / "run")
+
+
 MODES = {"one_process_full": one_process_full,
-         "replace_local": replace_local, "reread_local": reread_local}
+         "replace_local": replace_local, "reread_local": reread_local,
+         "unlisted_generation": unlisted_generation}
 
 
 def main(argv=None) -> None:
