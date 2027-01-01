@@ -130,6 +130,7 @@ class BoundArguments:
         return Arguments({name: self.op.identified(name, value) if name in self.op.HOOKS
                           else jax.tree.map(stated, value) for name, value in self.arguments.items()})
 
+
 @functools.cache
 def _signature(op: type[KernelOp]) -> inspect.Signature:
     """The parameters a launch of `op` binds (`KernelOp.bind`): its `_fwd`'s, but the `config` it is given."""
