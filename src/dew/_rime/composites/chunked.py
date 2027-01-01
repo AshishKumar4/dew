@@ -520,17 +520,20 @@ def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, entrie
 
 def _o_decomp(*operands, decay: str, has_own: bool = False, has_chunks: bool = False, readout: str = "after",
               ranks: int = 1, wide: bool = False, score_tape: bool = False, query_tape: bool = False,
-              whole: bool = False, step_exponents: bool = False, **attrs):
+              whole: bool = False, step_exponents: bool = False, has_write_gate: bool = False, **attrs):
     """The output launch's meaning: `O = (Q 2^gq) H_c + (Q K^T 2^(gq_i - g_j), read) V_new` in the tokens'
     dtype, or fp32 where its caller reads it `wide`, the queries scaled as the layer reads them, each reading
     the state its `readout` names (`_read`, `_queried`) of its document's writes alone, and the entering state
     only in its chunk's first document (`_ends`); with `has_own` (a readout before the update), each token's
     own write weighed in the diagonal that readout leaves empty, `(q_i^T diag(own) k_i) v_i`, undecayed, the
     score in the tokens' dtype as every other; the states and scores fp32 where `whole`, a head's exponents
-    its steps' sums where `step_exponents` (`_exponents`)."""
+    its steps' sums where `step_exponents` (`_exponents`). The linear rule's write gate (`has_write_gate`,
+    after the states) scales each written token's column of the scores in fp32 before their one rounding,
+    `V_new` the values as they come, as it scales the states' launch's keys (`_h_decomp`)."""
     del attrs
     q, k, corrected, states = operands[:4]
-    (g, own, table), _ = _take_optional(operands, 4, decay != "none", has_own, has_chunks)
+    (gate, g, own, table), _ = _take_optional(operands, 4, has_write_gate, decay != "none", has_own,
+                                              has_chunks)
     batch, length, heads, _ = corrected.shape
     per_key = decay == "per_key_dim"
     table = dense_table(batch, length) if table is None else table
@@ -543,7 +546,10 @@ def _o_decomp(*operands, decay: str, has_own: bool = False, has_chunks: bool = F
     tape = jnp.float32 if whole else q.dtype
     seen = _scaled(qc, exponents.queried) * first[..., None, None]
     entering = jnp.einsum("bnihd,bhndv->bnihv", seen, _product_operand(states, tape))
-    scores = _product_operand(_scores(qc, kc, exponents, documents, per_key, readout, ranks), tape)
+    scores = _scores(qc, kc, exponents, documents, per_key, readout, ranks)
+    if gate is not None:
+        scores = scores * jnp.moveaxis(_chunked(gate, at), 2, -1)[..., None, :]
+    scores = _product_operand(scores, tape)
     within = jnp.einsum("bnhij,bnjhv->bnihv", scores, vc)
     if own is not None:
         diagonal = _product_operand(jnp.einsum("bnihd,hd,bnihd->bnih", qc, widened(own), kc), tape)
@@ -559,10 +565,10 @@ def _readout(readout: str, ranks: int) -> dict:
     return {} if readout == "after" else {"readout": readout, "ranks": ranks}
 
 
-def recurrence_chunk_o(q, k, corrected, states, g=None, chunks=None, *, own=None, decay: str = "per_head",
-                       readout: str = "after", ranks: int = 1, wide: bool = False, score_tape: bool = False,
-                       query_tape: bool = False, whole: bool = False, accurate: bool | None = None,
-                       uses_pdl: bool = False):
+def recurrence_chunk_o(q, k, corrected, states, g=None, chunks=None, *, beta=None, own=None,
+                       decay: str = "per_head", readout: str = "after", ranks: int = 1, wide: bool = False,
+                       score_tape: bool = False, query_tape: bool = False, whole: bool = False,
+                       accurate: bool | None = None, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_o`: each token's output of the scaled queries, keys, `V_new` and each
     chunk's entering state, the cumulative decays, a packed row's table where given, each query reading the
     state its `readout` names (`READOUTS`, apart from each group of `ranks` tokens' writes); `own` `F32 [Hv,
@@ -572,10 +578,12 @@ def recurrence_chunk_o(q, k, corrected, states, g=None, chunks=None, *, own=None
     the own-write term, one token row at a time, for the state adjoint; with `query_tape` (a decay per key
     dimension), after them each query as it reads the entering state, `Q 2^gq` of its chunk's first document
     `[B, T, Hv, Dk]` in its dtype, which the state adjoint reads in the queries' place (`_dq_dh_decomp`); the
-    states and scores fp32 where `whole`."""
-    ops = [x for x in (q, k, corrected, states, g, own, chunks) if x is not None]
+    states and scores fp32 where `whole`. The linear rule's write gate `beta` `F32 [B, T, Hv]` where given
+    (`has_write_gate`), `corrected` its values as they come (`_o_decomp`)."""
+    ops = [x for x in (q, k, corrected, states, beta, g, own, chunks) if x is not None]
     weighed = {} if own is None else {"has_own": True}
-    return _emit("rime.recurrence_chunk_o", _o_decomp, *ops, decay=decay, **weighed,
+    gated = {} if beta is None else {"delta_rule": False, "has_write_gate": True}
+    return _emit("rime.recurrence_chunk_o", _o_decomp, *ops, decay=decay, **weighed, **gated,
                  has_chunks=chunks is not None, **_readout(readout, ranks),
                  **({"wide": True} if wide else {}), **({"score_tape": True} if score_tape else {}),
                  **({"query_tape": True} if query_tape else {}), **_whole(whole), **_stepped(decay),
@@ -786,7 +794,8 @@ def _step_decays(qc, kc, ds, decays, entered, leaving, through, last, readout: s
 
 
 def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = False, readout: str = "after",
-                   ranks: int = 1, whole: bool = False, step_exponents: bool = False, **attrs):
+                   ranks: int = 1, whole: bool = False, step_exponents: bool = False,
+                   has_write_gate: bool = False, **attrs):
     """The per-chunk backward's meaning, a value head's gradients in the tokens' dtype: `dQ` through the
     entering state and the chunk's scores (`dS = dO V_new^T`, each query reading the state its `readout`
     names), `dK` through the exit state's adjoint and the scores, `dW = -dV_new H_c^T` under the delta rule,
@@ -800,10 +809,13 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
     inside their reverse sum to a step's (a score's own pair in `Q dQ` and in `K dK`, each pair spanning no
     step between its ends) to the rounding of a product a step's gradient is orders below under a decay near
     zero or a saturated gate (row 21335). The entering states and exit adjoints its products read in fp32
-    where `whole`, else in the tokens' dtype."""
+    where `whole`, else in the tokens' dtype. The linear rule's write gate (`has_write_gate`, after `dV_new`'s
+    place) scales each written token's values in fp32 before any product reads them, `V_new` the values as
+    they come (`_o_decomp`'s)."""
     del attrs
     q, k, corrected, dout, states, exits = operands[:6]
-    (dcorrected, g, table), _ = _take_optional(operands, 6, delta_rule, decay != "none", has_chunks)
+    (dcorrected, gate, g, table), _ = _take_optional(operands, 6, delta_rule, has_write_gate, decay != "none",
+                                                     has_chunks)
     batch, length, heads, _ = corrected.shape
     per_key = decay == "per_key_dim"
     table = dense_table(batch, length) if table is None else table
@@ -812,6 +824,8 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
     first, leaving, spanning = _ends(documents)
     qc, kc, vc, doc = (_chunked(x, at, held)
                        for x in (_grouped(q, heads), _grouped(k, heads), corrected, dout))
+    if gate is not None:
+        vc = vc * _chunked(gate, at)[..., None]
     exponents = _exponents(g, at, held, last, vc.shape[:4], per_key=per_key, steps=step_exponents,
                            readout=readout)
     entering, dh = (_product_operand(states, jnp.float32 if whole else q.dtype),
@@ -857,15 +871,17 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
 
 
 def recurrence_chunk_bwd_wy_key(q, k, corrected, dout, states, exits, dcorrected=None, g=None, chunks=None,
-                                *, decay: str = "per_head", delta_rule: bool = True, readout: str = "after",
-                                ranks: int = 1, whole: bool = False, accurate: bool | None = None,
-                                uses_pdl: bool = False):
+                                *, beta=None, decay: str = "per_head", delta_rule: bool = True,
+                                readout: str = "after", ranks: int = 1, whole: bool = False,
+                                accurate: bool | None = None, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_bwd_wy_key`: `(dQ, dK[, dW][, dG])`, a value head's, of the scaled queries,
     keys, `V_new`, the output's gradient, each chunk's entering state (`H_c`) and exit adjoint (`dH_{c+1}`),
     `dV_new` under the delta rule, the decays (`_stepped`: `dG` a head's each token's step's gradient,
     `_step_decays`) and a packed row's table where given; each query reading the state its `readout` names
-    (`recurrence_chunk_o`'s); its tapes read in fp32 where `whole`."""
-    ops = [x for x in (q, k, corrected, dout, states, exits, dcorrected, g, chunks) if x is not None]
+    (`recurrence_chunk_o`'s); its tapes read in fp32 where `whole`; the linear rule's write gate `beta` where
+    given, `corrected` its values as they come (`recurrence_chunk_o`'s)."""
+    ops = [x for x in (q, k, corrected, dout, states, exits, dcorrected, beta, g, chunks) if x is not None]
+    gated = {} if beta is None else {"has_write_gate": True}
     return _emit("rime.recurrence_chunk_bwd_wy_key", _wy_key_decomp, *ops, decay=decay, delta_rule=delta_rule,
-                 has_chunks=chunks is not None, **_readout(readout, ranks), **_whole(whole),
+                 **gated, has_chunks=chunks is not None, **_readout(readout, ranks), **_whole(whole),
                  **_stepped(decay, gradient=True), accurate=accurate, uses_pdl=uses_pdl)
