@@ -152,10 +152,13 @@ def test_paired_grouped_backward_joins_depth_to_avoid_fp32_prior_on_sm103():
             low = lowered_for(step, (x_s, w_s, w_s, d_s, d_s), "sm103")
         gmm_calls = [c for c in kernel_calls(low, unrun=True)
                      if c.kind == "rime" and c.name == "grouped_gmm"]
-        # One joined-depth backward grouped_gmm (`K = 2 * hidden`, plain epilogue, zero FP32 prior).
+        # One joined-depth backward grouped_gmm (`k_parts=2` or `K = 2 * hidden`, plain epilogue, zero prior).
         assert len(gmm_calls) == 1, gmm_calls
         assert 'epilogue = "plain"' in gmm_calls[0].config, gmm_calls[0]
-        assert any(shape[-1] == 2 * hidden for shape, _ in gmm_calls[0].signature[0]), gmm_calls[0]
+        k_parted = ('k_parts = 2' in gmm_calls[0].config
+                    and sum(shape[-1] == hidden for shape, _ in gmm_calls[0].signature[0]) == 4)
+        assert k_parted or any(
+            shape[-1] == 2 * hidden for shape, _ in gmm_calls[0].signature[0]), gmm_calls[0]
 
         x_a = jnp.asarray(rng.normal(size=(tokens, depth)) * 0.2, jnp.bfloat16)
         g_a = jnp.asarray(rng.normal(size=(n_banks, depth, hidden)) * 0.2, jnp.bfloat16)
@@ -202,3 +205,131 @@ def test_paired_grouped_backward_joins_depth_to_avoid_fp32_prior_on_sm103():
           jax.default_matmul_precision("F16_F16_F16")):
         dx_f16 = jax.jit(f16_bwd)(x_h, gate_w, up_w, dg_h, du_h)
     np.testing.assert_allclose(float(dx_f16[0, 0]), 2.0**-12, rtol=0.0, atol=0.0)
+
+
+def _paired_grouped_vjp_step(x, gate, up, d_gate, d_up, sz):
+    _, pull = jax.vjp(
+        lambda x_in, g_in, u_in: gemm.gemm(
+            x_in, g_in, sz, paired=u_in, out_dtype=jnp.bfloat16,
+            out_dtypes=(jnp.bfloat16, jnp.bfloat16)),
+        x, gate, up,
+    )
+    return pull((d_gate, d_up))
+
+
+def _explicit_2d_shardings(devices):
+    from dew.distributed.placement import MeshSpec
+
+    mesh = MeshSpec(fsdp=2, tensor=2).build(devices)
+    explicit = jax.sharding.Mesh(
+        mesh.devices, mesh.axis_names,
+        axis_types=(jax.sharding.AxisType.Explicit,) * len(mesh.axis_names))
+    return (
+        explicit,
+        jax.sharding.NamedSharding(explicit, jax.sharding.PartitionSpec()),
+        jax.sharding.NamedSharding(explicit, jax.sharding.PartitionSpec("fsdp", "tensor")),
+        jax.sharding.NamedSharding(explicit, jax.sharding.PartitionSpec(None, None, "tensor")),
+        jax.sharding.NamedSharding(explicit, jax.sharding.PartitionSpec("fsdp", None)),
+        jax.sharding.NamedSharding(
+            explicit, jax.sharding.PartitionSpec("fsdp", None, reduced=frozenset({"tensor"}))),
+    )
+
+
+def _assert_explicit_joined_dx(step, counts, sizes, explicit_cpu, c_x, c_w, c_d, c_rep,
+                               rows, groups, depth, hidden, seed: int, label: str, *,
+                               expect_unreduced: frozenset[str] = frozenset(),
+                               chosen: str | None = "xla"):
+    """Run paired grouped backward on `explicit_cpu` and assert float64 parity (settling distinct partial
+    shards manually when `expect_unreduced` is non-empty)."""
+    import contextlib
+
+    from reference_error import assert_rows_near
+
+    rng = np.random.default_rng(seed)
+    x_a = jax.device_put(jnp.asarray(rng.normal(size=(rows, depth)) * 0.2, jnp.bfloat16), c_x)
+    g_a = jax.device_put(jnp.asarray(rng.normal(size=(groups, depth, hidden)) * 0.2, jnp.bfloat16), c_w)
+    u_a = jax.device_put(jnp.asarray(rng.normal(size=(groups, depth, hidden)) * 0.2, jnp.bfloat16), c_w)
+    dg_a = jax.device_put(jnp.asarray(rng.normal(size=(rows, hidden)) * 0.2, jnp.bfloat16), c_d)
+    du_a = jax.device_put(jnp.asarray(rng.normal(size=(rows, hidden)) * 0.2, jnp.bfloat16), c_d)
+    sz_a = jax.device_put(sizes, c_rep)
+    pick = contextlib.nullcontext() if chosen is None else generation.chosen(grouped_matmul=chosen)
+    with jax.set_mesh(explicit_cpu), pick:
+        dx_out = jax.jit(step)(x_a, g_a, u_a, dg_a, du_a, sz_a)[0]
+    if expect_unreduced:
+        assert dx_out.sharding.spec.unreduced == expect_unreduced, dx_out.sharding
+        base_sh = jax.sharding.NamedSharding(
+            explicit_cpu, jax.sharding.PartitionSpec(*dx_out.sharding.spec.partitions))
+        idx_map = base_sh.devices_indices_map((rows, depth))
+        by_slice: dict[tuple, list[np.ndarray]] = {}
+        for shard in dx_out.addressable_shards:
+            by_slice.setdefault(idx_map[shard.device], []).append(np.asarray(shard.data, np.float32))
+        dx_got = np.zeros((rows, depth), np.float32)
+        for idx, parts in by_slice.items():
+            assert len(parts) == 2 and not np.array_equal(parts[0], parts[1]), "distinct partials expected"
+            dx_got[idx] = parts[0] + parts[1]
+    else:
+        dx_got = np.asarray(dx_out, np.float32)
+    dx_ref = np.zeros((rows, depth), np.float64)
+    offs = np.concatenate([[0], np.cumsum(counts)])
+    g_np, u_np = np.asarray(g_a, np.float64), np.asarray(u_a, np.float64)
+    dg_np, du_np = np.asarray(dg_a, np.float64), np.asarray(du_a, np.float64)
+    for e in range(groups):
+        sl = slice(offs[e], offs[e + 1])
+        dx_ref[sl] = dg_np[sl] @ g_np[e].T + du_np[sl] @ u_np[e].T
+    assert_rows_near(dx_got, dx_ref, label, scaled=5e-2)
+
+
+def _assert_2d_explicit_sm103(step, explicit_gpu, s_rep, s_d, s_w, s_x_fsdp, s_x_red,
+                              rows: int, groups: int, depth: int, hidden: int, *, require_k_parts: bool):
+    from dew._rime.composites import gemm as rime_gemm
+    from dew.nn.kernels.lowered import kernel_calls
+
+    for x_sh, want_spec in (
+        (s_x_fsdp, jax.sharding.PartitionSpec("fsdp", None)),
+        (s_x_red, jax.sharding.PartitionSpec("fsdp", None, unreduced=frozenset({"tensor"}))),
+    ):
+        x_s = jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16, sharding=x_sh)
+        w_s = jax.ShapeDtypeStruct((groups, depth, hidden), jnp.bfloat16, sharding=s_w)
+        d_s = jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16, sharding=s_d)
+        sz_s = jax.ShapeDtypeStruct((groups,), jnp.int32, sharding=s_rep)
+        with jax.set_mesh(explicit_gpu), generation.assumed("sm103"):
+            out_shape = jax.eval_shape(step, x_s, w_s, w_s, d_s, d_s, sz_s)[0]
+            low = jax.jit(step).lower(x_s, w_s, w_s, d_s, d_s, sz_s)
+        assert out_shape.sharding.spec == want_spec, (out_shape.sharding.spec, want_spec)
+        gmm_calls = [c for c in kernel_calls(low, unrun=True)
+                     if c.kind == "rime" and c.name == "grouped_gmm"]
+        assert len(gmm_calls) == 1 and 'epilogue = "plain"' in gmm_calls[0].config, gmm_calls
+        if require_k_parts and rime_gemm.K_PARTS:
+            assert 'k_parts = 2' in gmm_calls[0].config, gmm_calls[0]
+            in_shapes = [shape for shape, _ in gmm_calls[0].signature[0]]
+            assert sum(shape == (rows // 2, hidden // 2) for shape in in_shapes) == 2, in_shapes
+            assert sum(shape == (groups, depth, hidden // 2) for shape in in_shapes) == 2, in_shapes
+
+
+@pytest.mark.mesh(devices=4)
+def test_row_sharded_explicit_fsdp_tp_paired_backward_uses_k_parts_2_across_split_groups():
+    """On a 4-device Explicit FSDP+TP mesh (`P('fsdp', 'tensor')` cotangents) with uneven group sizes
+    crossing the row-shard boundary, `_joined_route_choice` prices the row-sharded local Rime case via
+    `_local_rime_row_case` and emits one per-shard `k_parts=2` `rime.grouped_gmm` (no concatenation) with
+    exact float64 reverse parity for both replicated and `unreduced={'tensor'}` outputs (row 21672)."""
+    rows, groups, depth, hidden = 2048, 4, 256, 128
+    # Group 1 spans rows [300, 1200), crossing the 1024 FSDP row-shard edge cleanly.
+    counts = np.asarray([300, 900, 600, 248], np.int32)
+    sizes = jnp.asarray(counts, jnp.int32)
+
+    explicit_gpu, s_rep, s_d, s_w, s_x_fsdp, s_x_red = _explicit_2d_shardings(
+        generation.compile_only_gpus("sm103", 4, 268 << 30))
+    _assert_2d_explicit_sm103(_paired_grouped_vjp_step, explicit_gpu, s_rep, s_d, s_w, s_x_fsdp, s_x_red,
+                              rows, groups, depth, hidden, require_k_parts=True)
+
+    explicit_cpu, c_rep, c_d, c_w, c_x_fsdp, c_x_red = _explicit_2d_shardings(jax.devices()[:4])
+    # Run live on 4 CPUs under `generation.assumed("sm103")` without forcing XLA so `_mapped_kp` executes
+    # `device_rows` `local_sizes` slicing and `rime.grouped_gmm(k_parts=2)` across the split group.
+    with generation.assumed("sm103"):
+        _assert_explicit_joined_dx(
+            _paired_grouped_vjp_step, counts, sizes, explicit_cpu, c_x_fsdp, c_w, c_d, c_rep,
+            rows, groups, depth, hidden, 21672, "explicit fsdp+tp k_parts=2 split-group dx", chosen=None)
+        _assert_explicit_joined_dx(
+            _paired_grouped_vjp_step, counts, sizes, explicit_cpu, c_x_red, c_w, c_d, c_rep,
+            rows, groups, depth, hidden, 216720, "explicit fsdp+tp k_parts=2 unreduced split-group dx",
+            expect_unreduced=frozenset({"tensor"}), chosen=None)

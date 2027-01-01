@@ -961,3 +961,94 @@ def test_distillations_columns_scored_a_chunk_at_a_time_score_as_the_whole_batch
             else:
                 assert_rows_near(cut.reshape(-1, cut.shape[-1]), once.reshape(-1, once.shape[-1]),
                                  f"{column} scored {chunk_rows} rows at a time", scaled=1e-5)
+
+
+def test_replayed_cross_pass_memory_matches_forward_gradients_and_drops_carried_sm103_lanes():
+    """`_Passes.once` replays `CrossPassMemory` outside `one_pass` through `derivatives.bind` so
+    `[lanes, ...]` banks are never retained across recomputed passes: verify exact float64 forward, reverse,
+    and forward-mode JVP parity across `backprop_steps` cuts and `step_gate` settings (including
+    `SpanOffsets`), and verify compiled sm103 peak live buffers carry zero `loop_memory` lane banks."""
+    from cold_compiles import uncached
+    from kernel_compile import lowered_for
+    from test_residual_reads import VOCAB, ids, moved_reads
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels import generation
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+    from dew.nn.protocols import REFINEMENT
+    from dew.training.memory import LiveSet
+
+    tokens = ids()
+    for step_gate, backprop_steps in ((True, 2), (True, None), (True, 1), (True, 3), (False, 2),
+                                      (False, None)):
+        reads = ResidualReads(
+            block_size=1, read_at=TimeReads(knots=3, anchor_shift=True, shortcut=True),
+            adapter_rank=4, step_gate=step_gate, memory_lanes=4)
+        loop = Loop(4, step_norm=False, backprop_steps=backprop_steps, exits=False, sampler="spread",
+                    rule=reads, remat=True)
+        model = CausalTransformer(
+            vocab_size=VOCAB, num_layers=2, emb_features=32, num_heads=4, num_kv_heads=2,
+            head_dim=8, mlp_features=64, max_seq_len=16, dtype="float64", loop=loop)
+        with jax.enable_x64(new_val=True):
+            variables = moved_reads(jax.jit(model.init)(jax.random.key(0), tokens), 21830)
+            params64 = jax.tree.map(
+                lambda x: x.astype(jnp.float64) if jnp.issubdtype(x.dtype, jnp.floating) else x,
+                variables["params"])
+
+            def loss_replayed(params, model=model, variables=variables):
+                out = model.apply({**variables, "params": params}, tokens, train=True)
+                return jnp.sum(jnp.square(jnp.asarray(out)))
+
+            def loss_carried(params, model=model, variables=variables):
+                # Mutable `REFINEMENT` keeps the exact same `once()` path with carried `lanes` as truth.
+                out, _ = model.apply({**variables, "params": params}, tokens, train=True,
+                                     mutable=[REFINEMENT])
+                return jnp.sum(jnp.square(jnp.asarray(out)))
+
+            got_val, got_grad = jax.jit(jax.value_and_grad(loss_replayed))(params64)
+            ref_val, ref_grad = jax.jit(jax.value_and_grad(loss_carried))(params64)
+            if step_gate and backprop_steps == 2:
+                tangents = jax.tree.map(jnp.ones_like, params64)
+                got_jvp = jax.jit(lambda p, t: jax.jvp(loss_replayed, (p,), (t,))[1])(params64, tangents)
+                ref_jvp = jax.jit(lambda p, t: jax.jvp(loss_carried, (p,), (t,))[1])(params64, tangents)
+                assert_rows_near(np.asarray(got_jvp, np.float64).reshape(1, 1),
+                                 np.asarray(ref_jvp, np.float64).reshape(1, 1),
+                                 "replayed memory jvp", scaled=1e-11)
+        label = f"replayed memory step_gate={step_gate} cut={backprop_steps}"
+        assert_rows_near(np.asarray(got_val, np.float64).reshape(1, 1),
+                         np.asarray(ref_val, np.float64).reshape(1, 1), label, scaled=1e-11)
+        assert any(np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(got_grad["loop_memory"])), label
+        for (path, g_leaf), (_, r_leaf) in zip(
+                jax.tree_util.tree_leaves_with_path(got_grad),
+                jax.tree_util.tree_leaves_with_path(ref_grad), strict=True):
+            assert_rows_near(np.asarray(g_leaf, np.float64).reshape(-1, 1),
+                             np.asarray(r_leaf, np.float64).reshape(-1, 1),
+                             f"{label} {path}", scaled=1e-11)
+
+    # Compiled sm103 bf16 witness: no `loop_memory` lane bank stays live at the step's memory peak across
+    # recomputed passes.
+    batch, seq, width, lanes = 2, 256, 256, 4
+    reads = ResidualReads(
+        block_size=1, read_at=TimeReads(knots=3, anchor_shift=True, shortcut=True),
+        adapter_rank=4, step_gate=True, memory_lanes=lanes)
+    big = CausalTransformer(
+        vocab_size=128, num_layers=3, emb_features=width, num_heads=4, num_kv_heads=2,
+        head_dim=width // 4, mlp_features=4 * width, max_seq_len=seq, dtype="bfloat16",
+        loop=Loop(4, layers=(1, 2), step_norm=False, backprop_steps=2, exits=False, sampler="spread",
+                  rule=reads, remat=True))
+    tok_sp = jax.ShapeDtypeStruct((batch, seq), jnp.int32)
+    v_big = jax.eval_shape(big.init, jax.random.key(0), tok_sp)
+
+    def sm103_loss(params, toks):
+        out = jnp.asarray(big.apply({**v_big, "params": params}, toks, train=True), jnp.float32)
+        return jnp.sum(jnp.square(out))
+
+    with uncached(), generation.chosen(attention="xla"):
+        comp = lowered_for(jax.value_and_grad(sm103_loss), (v_big["params"], tok_sp), "sm103").compile()
+    live = LiveSet.of(comp, frozenset(), profiled=True)
+    assert live is not None
+    lane_bytes = lanes * batch * seq * width * 2
+    peak_mem_updates = [(sz, cnt, op) for sz, cnt, op, _ in live.heaviest(40)
+                        if "loop_memory" in op and sz >= lane_bytes]
+    assert not peak_mem_updates, peak_mem_updates

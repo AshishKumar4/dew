@@ -486,12 +486,16 @@ class StageLocal(HeldForm):
             if (not self.sites or held != self.stages or jax.tree.structure(state.variables)
                     != jax.tree.structure(self.staged_shapes(objective.drawn_shapes()))):
                 if state.form is not None:
-                    return state.form.unstacked(state)
-                shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(np.shape(x), x.dtype), state.variables)
-                sites = objective.stage_sites(shapes, held)
-                state = self.state(state, lambda tree: _walked(
-                    tree, sites, lambda site, where, node: site.view.layer_form(node, _layer_rows)))
-        return state
+                    state = state.form.unstacked(state)
+                else:
+                    shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(np.shape(x), x.dtype),
+                                          state.variables)
+                    sites = objective.stage_sites(shapes, held)
+                    state = self.state(state, lambda tree: _walked(
+                        tree, sites, lambda site, where, node: site.view.layer_form(node, _layer_rows)))
+        from dew.training._windows import normalized_supplied
+
+        return normalized_supplied(state, self.mesh)
 
     def placement(self, rows):
         """The placement of a stage-local tree from `rows`, its stored layers' placement: a run's leaf

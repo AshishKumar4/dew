@@ -752,45 +752,70 @@ def _joined_route_choice(
     """Select `(kp_launch, can_concat)` for `joined_input_cotangent`: return `(None, False)` with zero
     probes when neither concatenation nor `k_parts=2` is eligible; otherwise check the separate route once,
     carry its quote directly to compete against `k_parts=2`, and gate concatenation on traffic parity."""
-    from dew.nn.kernels.gemm import _local_rime_row_programs
-    from dew.nn.kernels.projections import rows_split
+    from dew.nn.kernels.gemm import _local_rime_row_case
+    from dew.nn.kernels.projections import device_rows as device_rows_spec, rows_split
+    from dew.nn.programs import on_each_device
 
     concat_fits = concat_bytes < prior_bytes
     if not concat_fits and not can_k_part:
         return None, False
 
     def route_of(lhs_arg, rhs_arg, out_dtype, first_arg, opts, *, need_quote: bool = False
-                 ) -> tuple[str, selection.Refusal | None, float | None]:
+                 ) -> tuple[str, selection.Refusal | None, float | None, jax.sharding.PartitionSpec | None]:
         w = launched_whole(lhs_arg, rhs_arg, sz_probe, (), (), None, first_arg, None, None, ())
         sp = None if w else rows_split(lhs_arg)
-        if sp is not None and _local_rime_row_programs(
+        if sp is not None:
+            local_case = _local_rime_row_case(
                 sp, lhs_arg, rhs_arg, sz_probe, None, (), (), None, (), (), (out_dtype,), first_arg,
                 several=False, transpose_rhs=opts['transpose_rhs'], precision=opts['precision'],
-                dense=opts['dense'], summed_as=(operand_dtype,), stages=(),
-                derived=opts['derived']) is not None:
-            return grouped_matmul.RIME.name, None, None
+                dense=opts['dense'], summed_as=(operand_dtype,), stages=(), derived=opts['derived'])
+            if grouped_matmul.row_programs(local_case, lhs_arg.shape[0]) is not None:
+                secs = (local_case.rime.quote.seconds
+                        if (need_quote and isinstance(local_case.rime, grouped_matmul.RimeLaunch)) else None)
+                return grouped_matmul.RIME.name, None, secs, sp
         case = _case(lhs_arg, rhs_arg, sz_probe, (None, (), (), (out_dtype,)), (operand_dtype,), opts)
         route = selection.decided(grouped_matmul.GROUPED, case)
         secs = (case.rime.quote.seconds
                 if (need_quote and route.kernel == grouped_matmul.RIME.name
                     and isinstance(case.rime, grouped_matmul.RimeLaunch)) else None)
-        return route.kernel, route.refusal, secs
+        return route.kernel, route.refusal, secs, None
 
     with probe_ctx, _cache.trial():
-        sep_kernel, sep_refusal, sep_s = route_of(
+        sep_kernel, sep_refusal, sep_s, sep_split = route_of(
             d0_probe, m0_probe, wide, first, options, need_quote=can_k_part)
         can_concat = False
         if concat_fits:
-            join_kernel, join_refusal, _ = route_of(d_sds, m_sds, local_out_dtype, None, joined_options)
+            join_kernel, join_refusal, _, _ = route_of(
+                d_sds, m_sds, local_out_dtype, None, joined_options)
             can_concat = join_kernel == sep_kernel and not (sep_refusal is None and join_refusal is not None)
         kp_launch: Callable | None = None
         if can_k_part and sep_kernel == grouped_matmul.RIME.name and sep_s is not None:
-            planned = grouped_matmul.k_parted_plan(
-                d0_probe, m0_probe, d0_probe, m0_probe, sz_probe, out_dtype=local_out_dtype, first=first,
-                precision=options['precision'])
+            if sep_split is None:
+                planned = grouped_matmul.k_parted_plan(
+                    d0_probe, m0_probe, d0_probe, m0_probe, sz_probe, out_dtype=local_out_dtype,
+                    first=first, precision=options['precision'], summed_as=(operand_dtype,))
+            else:
+                a_kp = device_rows_spec(d0_probe, sep_split)
+                m_kp = jax.ShapeDtypeStruct(m0_probe.shape, m0_probe.dtype)
+                s_kp = jax.ShapeDtypeStruct(sz_probe.shape, jnp.int32)
+                f_kp = None if first is None else jax.ShapeDtypeStruct(first.shape, first.dtype)
+                planned = on_each_device(lambda: grouped_matmul.k_parted_plan(
+                    a_kp, m_kp, a_kp, m_kp, s_kp, out_dtype=local_out_dtype, first=f_kp,
+                    precision=options['precision'], summed_as=(operand_dtype,)))
             if (planned is not None and planned.quote.seconds is not None
                     and planned.quote.seconds <= 2.0 * sep_s):
-                kp_launch = planned.launch
+                if sep_split is None:
+                    kp_launch = planned.launch
+                else:
+                    raw_launch = planned.launch
+
+                    def _mapped_kp(a0, w0, a1, w1, sizes, first_in):
+                        return device_rows(
+                            lambda a0_s, w0_s, sz_s, a1_s, w1_s, f_s: raw_launch(
+                                a0_s, w0_s, a1_s, w1_s, sz_s, f_s),
+                            a0, w0, sizes, (a1,), (('rows', None),), dense=False, extra=(w1, first_in))
+
+                    kp_launch = _mapped_kp
     return kp_launch, can_concat
 
 

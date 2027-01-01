@@ -344,8 +344,8 @@ def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies
                 share = jnp.where(jax.lax.axis_index(layout.replicas) == 0, share, jnp.zeros_like(share))
             window = jax.lax.dynamic_slice(local, starts, share.shape)
             return jax.lax.dynamic_update_slice(local, window + share, starts)
-        return manual_map(added, in_specs=(layout.stack, layout.aligned), out_specs=layout.stack)(
-            stack, reordered_placement(own, sharding.spec, layout.aligned))
+        return manual_map(added, in_specs=(layout.stack, layout.inserted), out_specs=layout.stack)(
+            stack, reordered_placement(own, sharding.spec, layout.inserted))
     return jax.tree_util.tree_map_with_path(joined, gradient, placed)
 
 

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import Tracer
 
 from dew._cache import holding
 from dew.batch import TOKENS, Batch, Variables
@@ -16,7 +17,16 @@ from dew.distributed.host import released
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import GATHERED_COPY
-from dew.state import Accumulation, TrainState, kept_window, occupied, paired, relays, started_fields
+from dew.state import (
+    Accumulation,
+    TrainState,
+    kept_window,
+    occupied,
+    paired,
+    relays,
+    started_fields,
+    update_open,
+)
 from dew.training.narrow import dict_keys, handed_in, stacked_in
 from dew.training.transaction import (
     batch_statistics_shapes,
@@ -191,6 +201,33 @@ def laid_out(state: TrainState, window: int) -> tuple[TrainState, Accumulation |
         state, accumulation=None,
         microstep=jax.device_put(np.asarray(microstep, state.microstep.dtype), state.microstep.sharding),
         window_size=jax.device_put(np.int32(window), state.window_size.sharding)), state.window
+
+
+def normalized_supplied(state: TrainState, mesh: jax.sharding.Mesh) -> TrainState:
+    """Normalize a supplied state's accumulation window and cached gathered copies before destination
+    validation on `mesh` (row 21837): drop closed windows (stale buffers replaced unread on the next
+    microbatch) and foreign-mesh `GATHERED_COPY` caches, and fold occupied foreign-mesh stacked partials
+    onto unstacked parameter shapes on their donor mesh so destination `relaid` rebuilds them cleanly."""
+    compute = state.compute
+    if compute is not None and GATHERED_COPY in compute:
+        copy_leaves = jax.tree.leaves(compute[GATHERED_COPY])
+        if any(isinstance(sh := getattr(leaf, "sharding", None), jax.sharding.NamedSharding)
+               and sh.mesh != mesh for leaf in copy_leaves):
+            compute = {name: tree for name, tree in compute.items() if name != GATHERED_COPY} or None
+    acc = state.accumulation
+    if acc is not None and isinstance(acc.fill, jax.Array) and not isinstance(acc.fill, Tracer):
+        if not update_open(state, "a supplied state's window"):
+            acc = None
+        elif (held := stacked_in(acc.gradient, state.variables["params"])) is not None and held.mesh != mesh:
+            donor_placed = jax.tree.map(lambda leaf: leaf.sharding, state.variables["params"])
+            with jax.set_mesh(held.mesh):
+                folded = owned_program(
+                    lambda grad: folded_partials(grad, held, donor_placed),
+                    out_shardings=donor_placed)(acc.gradient)
+            acc = dataclasses.replace(acc, gradient=folded)
+    if acc is state.accumulation and compute is state.compute:
+        return state
+    return dataclasses.replace(state, accumulation=acc, compute=compute)
 
 
 def resumed_stepping[L, E](stepping: Stepping[L, E], window_size: int, *, held: bool, pools: bool,
