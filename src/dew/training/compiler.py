@@ -1314,7 +1314,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         def held() -> dict[str, JSON]:
             look()
             ahead = self.ahead
-            ready = ahead is not None and ahead.pretrace_key is not None and ahead.target is not None
+            ready = ahead is not None and ahead.pretrace_key is not None
             return {"ready": ready, "id": _ahead_identity(
                 ahead, stepping.settings.inspection is not None,
                 split_preparation(stepping.device, stepping.settings.objective))}
@@ -2119,7 +2119,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         if not agreed_ready and not self._agreed_pretrace_ready(stepping):
             return None
         ahead = self.ahead
-        assert ahead is not None and ahead.target is not None
+        assert ahead is not None
         devices = list(mesh.devices.flat)
         on_cpu = bool(devices) and devices[0].platform == "cpu"
         has_sampled = settings.inspection is not None
@@ -2130,17 +2130,15 @@ class StepCompiler[L, E](Ladder[L, E]):
         def build_local_choice() -> dict[str, JSON] | None:
             if not (isinstance(first, int) and first in candidates):
                 return None
-            ahead_target = ahead.target
-            assert ahead_target is not None
             scope = contextlib.nullcontext() if on_cpu else handed_ahead(ahead)
             sites = tuple("/".join((*site.root, *site.namespace)) for site in stepping.staging.sites)
             ahead_copies = {path: jax.numpy.dtype(name) for path, name in ahead.copies}
             gathered = layer_gathers(self.objective, placed_vars, mesh.devices.size, copies=ahead_copies)
             with scope:
                 live_digest = self._pretrace_digest(stepping, state, batch, mesh, placement, first,
-                                                    ahead_target)
+                                                    ahead.target)
                 live_key = pretrace_key_for(
-                    live_digest, target=ahead_target, devices=devices, mesh_shape=mesh.shape,
+                    live_digest, target=ahead.target, devices=devices, mesh_shape=mesh.shape,
                     links=resolved_links, gathered=gathered, inspection=has_sampled,
                     sampled_passes=stepping.sampled_passes, staging_sites=sites,
                     split=first, rung=self.current(), examples=stepping.shape.examples)
