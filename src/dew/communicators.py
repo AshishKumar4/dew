@@ -634,14 +634,19 @@ def held() -> Sizing | None:
 
 
 def joined(barrier: Callable[[], None]) -> None:
-    """Meet the pool's other processes by one route every process takes, agreed before any enters a
-    collective (row 21790): where each opens XLA's CUDA backend (`opens_xla_gpu`), the process group's first
-    collective on CUDA's devices (`_across_processes`), whose communicators a sized process (`held`)
-    measures, allocator growth excluded, and holds; where any does not, `barrier`, which JAX's default
-    backend runs. A process's own sizing, which another may lack (a platform allocator, a GPU whose memory
-    is unread), decides its accounting alone, never the route."""
-    _, opened = agreed_values("the pool's join", opens_xla_gpu, bool)
-    if not all(opened):
+    """Meet the pool's other processes on the backend every process names for it (`_join_backend`), agreed
+    on the coordination service before any enters a collective (row 21790): CUDA's, where each opens XLA's
+    CUDA backend, by the process group's first collective on CUDA's devices (`_across_processes`), whose
+    communicators a sized process (`held`) measures, allocator growth excluded, and holds; another that every
+    process names, by `barrier` there (the default backend's, whose first collective, Gloo's on a CPU,
+    rendezvouses while the processes are together); none common to them all, by the agreement's own round,
+    which met them, and no device collective, which no backend runs across them. A process's own sizing,
+    which another may lack (a platform allocator, a GPU whose memory is unread), decides its accounting
+    alone, never the route."""
+    _, backends = agreed_values("the pool's join", _join_backend, str)
+    if len(set(backends)) > 1:
+        return
+    if backends[0] != "cuda":
         barrier()
         return
     # CUDA's devices, ordered by rank, the ones NCCL's groups join, whatever backend JAX opens first (a CPU
@@ -652,6 +657,12 @@ def joined(barrier: Callable[[], None]) -> None:
     _across_processes(devices)
     if sizing is not None:
         hold(_RESIDENT.joined(sizing, _assignment(devices), jax.process_count(), before, _free(local)))
+
+
+def _join_backend() -> str:
+    """The backend this process meets its pool on (`joined`): CUDA's where it opens XLA's CUDA backend
+    (`opens_xla_gpu`), whatever it opens first, else JAX's default, which `barrier` runs on."""
+    return "cuda" if opens_xla_gpu() else jax.default_backend()
 
 
 def _across_processes(devices: Sequence) -> None:

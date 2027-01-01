@@ -368,23 +368,29 @@ def test_a_pool_is_sized_for_nccl_where_its_process_opens_xla_cuda_alone(platfor
     assert _printed(SIZED, env) is sized
 
 
-def test_a_pool_whose_peer_opens_no_xla_cuda_joins_at_its_barrier_though_this_process_is_sized():
+
+JOINED = """
+import json, os
+from dew import _coordination, communicators
+needs = communicators.Needs({}, {}, {}, {}, {}, 0.)
+communicators.hold(communicators.Sizing(needs, 0.95, 0.9, {}, {}))
+met = []
+with _coordination.round_through(lambda phase, word: [word, os.environ["DEW_TEST_PEER"]]):
+    communicators.joined(lambda: met.append("barrier"))
+print(json.dumps(met))
+"""
+
+
+@pytest.mark.parametrize(("peer", "met"), [("cpu", ["barrier"]), ("cuda", [])])
+def test_a_sized_process_meets_its_pool_on_the_backend_every_process_names(peer, met):
     """A pool's join route is agreed before any process enters a collective (`communicators.joined`): a
-    process holding a sizing whose peer opens no XLA CUDA backend (here a stated peer's word) meets it at the
-    default backend's barrier, as the peer does, and enters no CUDA collective the peer would never meet
+    process holding a sizing, selecting the CPU alone, meets a peer (its word stated) that names the CPU at
+    the CPU's barrier, and one that opens XLA's CUDA backend, no backend common to them, by the agreement's
+    round alone, entering no CUDA collective and no barrier on its own backend the peer would never meet
     (row 21790)."""
-    from dew import _coordination, communicators
-
-    met = []
-    needs = communicators.Needs({}, {}, {}, {}, {}, 0.)
-    communicators.hold(communicators.Sizing(needs, 0.95, 0.9, {}, {}))
-    try:
-        with _coordination.round_through(lambda phase, word: [word, "= false"]):
-            communicators.joined(lambda: met.append("barrier"))
-    finally:
-        communicators.hold(None)
-    assert met == ["barrier"]
-
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(ROOT / "src"),
+           "DEW_TEST_PEER": f"= {json.dumps(peer)}"}
+    assert _printed(JOINED, env) == met
 
 def test_a_shared_keys_target_is_read_of_this_processs_own_device():
     """A key every process of a pool shares (a restart's, a kept step's, a rung's) resolves its target from
