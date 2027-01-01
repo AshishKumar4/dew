@@ -431,6 +431,10 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     assert kept.built is not None and here.memory is not None
     peer = dataclasses.replace(here, memory=here.memory - (4 << 30))
     assert kept.built.differences(peer) == kept.built.differences(here)
+    # What it states is what the step compiled ahead of the same run states, the bytes held and built beside
+    # each of its programs counted (`ahead.planned_need`: the prefetched batches, the prepare's resident
+    # model), never its programs' own memory alone (row 21843).
+    assert ahead.built is not None and kept.built.memory == ahead.built.memory, (kept.built, ahead.built)
 
     # Build one shared CPU pre-trace artifact through public `Trainer.fit` (`19002`), verifying
     # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`.
@@ -917,19 +921,6 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
     prep_held, prep_built = by_exe[planned.prepare.executable]
     assert prep_built == 0
     assert prep_held == placed_bytes(st, memory="device") + planned.candidate.held, (prep_held, prep_built)
-    # The need a kept step states (`ahead.planned_need`, which `kept_steps.packaged` records) admits a GPU
-    # whose pool is that need, as the planner admits the plan there (`Planned.fits`): the bytes its prepare
-    # runs beside and its step's prefetched batches counted, on a GPU its device stands in for (row 21843).
-    from dew._devices import STATED_GPUS, StatedGpu
-    from dew.training.ahead import planned_need
-
-    stand_in = next(iter(one_mesh.devices.flat))
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setitem(STATED_GPUS, stand_in, StatedGpu(memory=1 << 40, share=1.0))
-        need = planned_need(planned, st, stand_in)
-        assert need is not None
-        mp.setitem(STATED_GPUS, stand_in, StatedGpu(memory=need, share=1.0))
-        assert planned.fits(one_mesh, planned.candidate.held, placed=True).fit, need
     _check_compile_only_prepare_state_residency(_model, one_mesh, toks, st, planned, ahead_split)
 
     # Row 18951: abstract `_host_run` keeps `window_size` as `ShapeDtypeStruct` (no concrete `device_put`).
