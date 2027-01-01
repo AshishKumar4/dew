@@ -344,21 +344,21 @@ def unused(x):
 
 def test_a_name_a_module_binds_is_the_input_of_the_runs_that_read_it_alone(ci, tmp_path, monkeypatch,
                                                                               cache_worker):
-    """A module's names are each the input of the runs that read one, by a function of the module's, as an
-    attribute, by `getattr`, or all at once through its globals (the last file's): an unused name imported
-    beside one or an unused function added reruns no file but the one that read them all, a name an unedited
-    function reads changed or removed reruns that function's runs alone, and what importing it does beyond
-    binding names (a module more imported, a call, a decorator that registers) reruns every file that
-    imported it."""
+    """A module's names are each the input of the runs that read one, by a function of the module's or as an
+    attribute, or all at once by a name no instruction gives (`getattr` of a name it builds, its globals: the
+    last two files'): an unused name imported beside one or an unused function added reruns no file but those
+    that read them all, a name an unedited function reads changed or removed reruns that function's runs and
+    theirs, and what importing it does beyond binding names (a module more imported, a call, a decorator that
+    registers) reruns every file that imported it."""
     edits = [
         ("an unused name imported beside one", ("from helper import one", "from helper import one, two"),
-         [False, False, False, True]),
+         [False, False, True, True]),
         ("an unused function added", ("def unused(x):", "def added():\n    return 0\n\n\ndef unused(x):"),
-         [False, False, False, True]),
+         [False, False, True, True]),
         ("a constant an unedited function reads", ("LIMIT = 3", "LIMIT = 4"), [True, False, True, True]),
         ("a name an unedited function reads, no longer imported", ("from helper import one",
                                                                    "from helper import two"),
-         [True, False, False, True]),
+         [True, False, True, True]),
         ("a module more imported", ("from helper import one", "import json\nfrom helper import one"),
          [True, True, True, True]),
         ("a call as it is imported", ("LIMIT = 3", "LIMIT = 3\nprint('imported')"), [True, True, True, True]),

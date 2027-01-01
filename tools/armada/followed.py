@@ -14,6 +14,7 @@ It imports the standard library alone, since the `.pth` runs it in every child b
 imports."""
 
 import atexit
+import bisect
 import contextlib
 import dis
 import functools
@@ -296,6 +297,12 @@ def module_reads(code: types.CodeType, frame: types.FrameType, root: str) -> lis
     at = 0
     while at < len(instructions):
         now = instructions[at]
+        if now.argval == "TYPE_CHECKING" and now.opname in (*MODULE_LOADS, "LOAD_ATTR"):
+            # An `if TYPE_CHECKING:` block, which never runs (digests.py's `_TopLevel.alone` too): past it.
+            then = at + 1 + (instructions[at + 1].opname == "TO_BOOL")
+            if instructions[then].opname == "POP_JUMP_IF_FALSE":
+                at = bisect.bisect_left([each.offset for each in instructions], instructions[then].argval)
+                continue
         if now.opname == "IMPORT_NAME":
             # Its level and its names taken (`from`'s, None for a plain import) the two constants before it.
             level, taking = (each.argval for each in instructions[at - 2:at])
