@@ -266,10 +266,12 @@ def test_chained_profiles_read_back_from_every_step_and_tier_that_holds_them(tmp
         return Checkpoints(str(tmp_path / "run"), codec=SMALL, **{**KEPT[kept], **local})
 
     batch = {"text": np.arange(1, 9, dtype=np.int32) + np.arange(2, dtype=np.int32)[:, None]}
+    saving = opened()
     state = Trainer(LMObjective(TINY, 7, ema_decay=0.9), OptimConfig(
         optimizer=AdamW(), lr=1e-3, ema_profiles=(0.05, 0.1, 0.2)), key=jax.random.key(1), mesh=one_device(),
-        checkpoints=opened()).fit(batch, steps=3, checkpoint_every=10 if local else 1, log_every=1,
-                                  checkpoint_final=not local)
+        checkpoints=saving).fit(batch, steps=3, checkpoint_every=10 if local else 1, log_every=1,
+                                checkpoint_final=not local)
+    saving.close()  # Its last cut of the earlier steps, which runs on behind the fit, has ended.
     assert isinstance(state.opt_state, PowerProfilesState)
     read, profiles = opened(), state.opt_state.averages
     assert read.latest == 3
