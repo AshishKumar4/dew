@@ -71,7 +71,7 @@ from dew.checkpoints._step_records import (
     DELETED,
     UnsharedDirectory,
     _check_shared,
-    empty,
+    absent,
     recorded,
     stands,
     unfinished,
@@ -297,9 +297,9 @@ def cleared(directory: str) -> None:
         # A first local save that found no room to make its directory wrote nothing.
         return
     store = root / FROZEN_STORE
-    # A step is named by its number, a temporary one by its number and Orbax's suffix, one being deleted by
-    # `DELETED` and its number; no other entry is.
-    steps = [entry for entry in root.iterdir() if entry.name.startswith(DELETED)
+    # A step is named by its number, a temporary one by its number and Orbax's suffix, one being deleted as
+    # `DELETED` says; no other entry is.
+    steps = [entry for entry in root.iterdir() if DELETED.fullmatch(entry.name)
              or (entry.name.partition(".")[0].isdigit() and (not entry.name.isdigit() or recorded(entry)))]
     for entry in [*steps, *(store.iterdir() if store.exists() else ())]:
         if unfinished(entry):
@@ -312,7 +312,7 @@ def set_aside(step: epath.Path) -> epath.Path:
     removes it. A bucket, which renames nothing, has its step deleted where it lies."""
     if is_uri(str(step)):
         return step
-    gone = step.with_name(f"{DELETED}{step.name}-{secrets.token_hex(4)}")
+    gone = step.with_name(f"dew-deleted-{step.name}-{secrets.token_hex(4)}")
     step.rename(gone)
     return gone
 
@@ -440,16 +440,17 @@ def ranked_candidates(checkpoints: Checkpoints, rankings: Sequence[Ranking]) -> 
                                                      what="a list of rankings"))
 
 
-def recovered(checkpoints: Checkpoints, step: int, save: str | None, fault: Fault) -> bool:
+def recovered(checkpoints: Checkpoints, step: int, save: str | None, fault: Fault) -> Fault | None:
     """What a save its storage failed (`fault`) left in the checkpoints' directory cleared by its owner
     (`cleared`, `by_owner`), best-effort (`maintained`), the steps committed before the save untouched; none
     where another run's record stood there, which the save never wrote into, every process alike (row 21728:
     the clearing deleted the other run's partial writes), or where a run started afresh has not yet read the
     directory it saves to (`fresh_confirmed`). The store's manager is let go (`reopened`): it lists the steps
-    from before the save. Whether the save of `step`, submitted under `save` (None where it was not), had
-    committed all the same, every process alike: one that failed past its commit, in its retention's deletion
-    or a transport's acknowledgement, has landed, what failed said, and is neither made room for, tried again
-    nor skipped; where its storage fails to say, it has not."""
+    from before the save. Then the fault the save of `step`, submitted under `save` (None where it was not),
+    is left with, every process alike: none where it had committed all the same, as one that failed past its
+    commit, in its retention's deletion or a transport's acknowledgement, has landed, what failed said, and is
+    neither made room for, tried again nor skipped; where its storage fails to say, no want of room, which
+    would delete steps to write again what may stand."""
     if not fault.foreign and not checkpoints._unconfirmed:
         try:
             by_owner("a failed save's partial writes cleared", lambda: cleared(checkpoints.directory))
@@ -463,11 +464,12 @@ def recovered(checkpoints: Checkpoints, step: int, save: str | None, fault: Faul
             and checkpoints._custom(step).get("save") == save))
     except Exception as unread:
         maintained(checkpoints, "a failed save's commit read", unread)
-        return False
-    if committed:
-        _log.warning("the checkpoint of step %d is committed in %s; what follows its commit failed %s, and "
-                     "is tried again at a later save", step, checkpoints.directory, fault.said())
-    return committed
+        return fault._replace(room=False)
+    if not committed:
+        return fault
+    _log.warning("the checkpoint of step %d is committed in %s; what follows its commit failed %s, and is "
+                 "tried again at a later save", step, checkpoints.directory, fault.said())
+    return None
 
 
 def fresh_confirmed(checkpoints: Checkpoints) -> None:
@@ -508,7 +510,7 @@ def landed_held(checkpoints: Checkpoints, step: int, save: str | None, payloads:
         if stands(path):
             return "held" if (save is not None and checkpoints._custom(step).get("save") == save
                               and set(payloads) <= set(checkpoints._payloads(step))) else "taken"
-        return "free" if empty(path) or (recorded(path) and unfinished(path)) else "taken"
+        return "free" if absent(path) or (recorded(path) and unfinished(path)) else "taken"
 
     with checkpoints._storage(seam=True):
         found = agreed_same("a save's destination read", read)
@@ -567,8 +569,8 @@ def settled(checkpoints: Checkpoints, failed: BaseException | None,
         return
     step, size, save = unlanded
     fault = agreed_fault(checkpoints, failed, size)
-    if fault is not None and not recovered(checkpoints, step, save, fault):
-        skip(checkpoints, step, size, fault, say)
+    if fault is not None and (left := recovered(checkpoints, step, save, fault)) is not None:
+        skip(checkpoints, step, size, left, say)
 
 
 def skip(checkpoints: Checkpoints, step: int, size: int, fault: Fault, say: Callable[[str], None]) -> None:
@@ -668,7 +670,7 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     # Waited for and agreed by the pool: its one outcome, which no later wait settles again (`landed`).
     unlanded, checkpoints._unlanded = checkpoints._unlanded, None
     save = None if unlanded is None else unlanded[2]
-    return None if fault is None or recovered(checkpoints, step, save, fault) else fault
+    return None if fault is None else recovered(checkpoints, step, save, fault)
 
 
 def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> Iterator[int]:

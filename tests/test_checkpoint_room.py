@@ -400,15 +400,27 @@ def test_a_run_ends_on_its_last_save_where_its_storage_deletes_no_older_step(
     jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
 
 
-def test_a_full_disks_failed_deletion_past_a_commit_costs_no_step_the_run_keeps(tmp_path, monkeypatch):
+@pytest.mark.parametrize("unread", [False, True])
+def test_a_full_disks_failed_deletion_past_a_commit_costs_no_step_the_run_keeps(
+        tmp_path, monkeypatch, unread):
     """A run keeping every second step beside its newest, whose last save commits on a disk with room for no
-    other and whose deletion of the step before it then fails for room: the save has landed, and the step kept
-    beside it stands (it went to make room to write the committed step again)."""
+    other and whose deletion of the step before it then fails for room, the committed step's directory read at
+    once or, `unread`, a stale handle the first time: the save has landed, and the step kept beside it stands
+    (it went to make room to write the committed step again)."""
     directory, keep = tmp_path / "run", Keep(latest=1, every=2, ranked=False)
     kept_run(directory, 3, keep=keep, checkpoint_every=1)
     assert named_steps(directory) == [2, 3]
-    with undeletable(monkeypatch, directory / "3", errno.ENOSPC) as stood:
+    listdir, stale = os.listdir, [directory / "5"] if unread else []
+    with undeletable(monkeypatch, directory / "3", errno.ENOSPC) as stood, monkeypatch.context() as patched:
+        def read(path="."):
+            if stood and not isinstance(path, int) and Path(os.fsdecode(path)) in stale:
+                stale.clear()
+                raise OSError(errno.ESTALE, f"Stale file handle reading {path}")
+            return listdir(path)
+
+        patched.setattr(os, "listdir", read)
         kept_run(directory, 5, keep=keep, room=Stated(0))
+    assert not stale
     assert named_steps(directory) == [2, 3, 5] and stood == {"5": digest(directory / "5")}
 
 
@@ -465,14 +477,17 @@ def test_a_run_started_afresh_where_a_directory_is_only_named_as_a_step_is_refus
     assert named_steps(tmp_path) == [42] and digest(tmp_path / "42") == held
 
 
-@pytest.mark.parametrize("named", [2, 4, 9])
-def test_a_directory_only_named_as_a_step_stays_as_it_is_beside_a_run(tmp_path, named):
-    """A run keeping its newest step alone, resumed from step 3 with another run's directory `named` for a
-    step before it, one it comes to save, or one past its end: it resumes its own step, skips the save whose
-    place is taken, ends on its last, and the other run's directory stays as it was (retention deleted it
-    whole, as what a deletion had left of a step)."""
+@pytest.mark.parametrize(("named", "holds"), [(2, True), (4, True), (4, False), (9, True)])
+def test_a_directory_only_named_as_a_step_stays_as_it_is_beside_a_run(tmp_path, named, holds):
+    """A run keeping its newest step alone, resumed from step 3 with another run's directory, or one that
+    `holds` nothing, `named` for a step before it, one it comes to save, or one past its end: it resumes its
+    own step, skips the save whose place is taken, ends on its last, and the directory stays as it was, as
+    does one named much as a step being deleted is (retention deleted it whole, as what a deletion had left of
+    a step)."""
     kept_run(tmp_path, 3)
-    held = another_run(tmp_path / str(named))
+    kept = another_run(tmp_path / "dew-deleted-backups")
+    (tmp_path / str(named)).mkdir()
+    held = another_run(tmp_path / str(named)) if holds else {}
     tracker = RecordingTracker()
     checkpoints = Checkpoints(str(tmp_path), keep=Keep(latest=1, ranked=False))
     Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
@@ -481,6 +496,7 @@ def test_a_directory_only_named_as_a_step_stays_as_it_is_beside_a_run(tmp_path, 
     started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
     assert (started.start_step, checkpoints.skipped) == (3, [4] if named == 4 else [])
     assert named_steps(tmp_path) == sorted([named, 5]) and digest(tmp_path / str(named)) == held
+    assert digest(tmp_path / "dew-deleted-backups") == kept
 
 
 @pytest.mark.parametrize("failure", ["io", "transport"])

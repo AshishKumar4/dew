@@ -11,6 +11,7 @@ import dataclasses
 import errno
 import json
 import logging
+import re
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
 
@@ -70,9 +71,15 @@ def _held(path: epath.Path) -> frozenset[str]:
         return frozenset()
 
 
-def empty(path: epath.Path) -> bool:
-    """Whether nothing stands at `path`, or a directory that holds nothing."""
-    return not _held(path)
+def absent(path: epath.Path) -> bool:
+    """Whether nothing is at `path`: a directory that holds nothing is there, and Orbax lists it as a step."""
+    try:
+        next(iter(path.iterdir()), None)
+    except FileNotFoundError:
+        return True
+    except NotADirectoryError:
+        return False
+    return False
 
 
 def recorded(path: epath.Path) -> bool:
@@ -80,16 +87,16 @@ def recorded(path: epath.Path) -> bool:
     return "_CHECKPOINT_METADATA" in _held(path)
 
 
-DELETED = "dew-deleted-"
-"""What the directory of a step its owner deletes is named with, before its step
-(`dew.checkpoints._room.set_aside`): a name no listing of Orbax's reads, as a step or as one's temporary."""
+DELETED = re.compile(r"dew-deleted-\d+-[0-9a-f]{8}")
+"""The whole name of a step's directory its owner was deleting (`dew.checkpoints._room.set_aside`), its step
+and a token: one no listing of Orbax's reads, as a step or as one's temporary, and no other entry has."""
 
 
 def unfinished(path: epath.Path) -> bool:
     """Whether `path` is where a write Orbax never committed lies, or a step its owner was deleting
     (`DELETED`): by its name, or where Orbax commits by a marker, a bucket that renames nothing, by the want
     of one."""
-    if ocp.path.atomicity_types.TMP_DIR_SUFFIX in path.name or path.name.startswith(DELETED):
+    if ocp.path.atomicity_types.TMP_DIR_SUFFIX in path.name or DELETED.fullmatch(path.name):
         return True
     commits = atomicity_defaults.get_default_temporary_path_class(path)
     return (commits is ocp.path.atomicity.CommitFileTemporaryPath
