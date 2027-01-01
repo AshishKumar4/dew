@@ -257,7 +257,7 @@ def test_an_image_rows_grid_states_its_whole_row_block_as_a_packed_window_does()
     """A row collated alone, as a request with images is scored, states that its one block is the whole row
     where its layout splits it so, which its backbone reads by the non-causal attention a packed window
     takes; a layout of two blocks a row states none."""
-    whole = dataclasses.replace(ASKED, split="whole")
+    whole = replace(ASKED, split="whole")
     for layout in (whole, ASKED):
         rows = layout.rows(TOKENIZER, SPECIALS, TICKET, {"team": TEAM})
         inputs = DecisionInputs.collate(rows, SPECIALS.pad, whole_blocks=whole_blocks_of(layout))

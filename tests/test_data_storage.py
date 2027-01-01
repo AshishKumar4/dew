@@ -229,8 +229,9 @@ def test_a_runs_mirror_metrics_count_its_loading_workers_reads(tmp_path, workers
 
 @pytest.mark.parametrize("read", ["indexed", "streamed"])
 def test_an_exports_records_are_read_in_the_codec_its_manifest_names(tmp_path, read):
-    """A sharded export is read as its manifest says its records are written: Dew's rows decoded, and one in a
-    codec this Dew has no reader for refused, never handed on as the bytes it holds.""" import hashlib
+    """A sharded export is read as its manifest says its records are written: Dew's rows decoded, and one in
+    a codec this Dew has no reader for refused, never handed on as the bytes it holds."""
+    import hashlib
 
     import numpy as np
 
